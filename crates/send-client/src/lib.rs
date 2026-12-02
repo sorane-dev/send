@@ -8,13 +8,15 @@ use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, C
 use send_crypto::cose::{
     CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
     open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
+    verify_matrix_binding, verify_well_known_descriptor,
 };
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
     AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryBody, DeliveryPayload,
     DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
-    ManifestEncryptionKey, RelayEndpoint, TrustLevel,
+    ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint, TrustLevel,
+    WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -533,6 +535,40 @@ impl SendClient {
         dec.finish()?;
         Ok(plain)
     }
+
+    /// Resolves `https://<domain>/.well-known/sorane-send.json` with SSRF guard
+    /// and verifies the self-signed `WellKnownSendDescriptor` (`key_hash` + COSE proof).
+    pub async fn resolve_well_known(
+        &self,
+        domain: &str,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let trimmed = domain.trim().trim_start_matches("web:");
+        let url = format!("https://{trimmed}/.well-known/sorane-send.json");
+        validate_notification_url(&url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        self.fetch_and_verify_well_known_url(&url).await
+    }
+
+    pub async fn fetch_and_verify_well_known_url(
+        &self,
+        url: &str,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let resp = self.http.get(url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let desc: WellKnownSendDescriptor = resp.json().await?;
+        verify_well_known_descriptor(&desc)?;
+        Ok(desc)
+    }
+
+    /// Verifies a bidirectional Matrix `dev.sorane.send.endpoint` binding without trusting the Homeserver.
+    pub fn verify_matrix_endpoint(binding: &MatrixEndpointBinding) -> Result<(), ClientError> {
+        Ok(verify_matrix_binding(binding)?)
+    }
 }
 
 /// 2-pass constant-memory chunked encryption helper:
@@ -802,5 +838,117 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err_ssrf, ClientError::UnsafeUrl(_)));
+    }
+
+    #[tokio::test]
+    async fn discovery_well_known_and_matrix_binding_preserve_host_independent_bcp() {
+        use axum::{Json, Router, routing::get};
+        use send_crypto::cose::{sign_matrix_binding, sign_well_known_descriptor};
+
+        // 1. Independent Sorane Send Relay (host A)
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let relay_base = format!("http://{relay_addr}/api/delivery/v1");
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: relay_base.clone(),
+            blind_read_token: None,
+            notification_hosts: std::collections::HashSet::new(),
+        };
+        tokio::spawn(async move {
+            axum::serve(relay_listener, build_router(state))
+                .await
+                .unwrap();
+        });
+
+        let alice = IdentityBundle::generate().unwrap();
+        let bob = IdentityBundle::generate().unwrap();
+        let bob_relay_client = SendClient::new(&relay_base);
+        bob_relay_client.publish_manifest(&bob, 1).await.unwrap();
+
+        // 2. Separate Web Domain serving /.well-known/sorane-send.json (host B)
+        let wk_signed = sign_well_known_descriptor(
+            WellKnownSendDescriptor {
+                schema: "sorane.delivery.wellknown.v1".into(),
+                did: bob.signing.did.clone(),
+                key_hash: bob.key_hash().unwrap(),
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: relay_base.clone(),
+                    provider: "independent-relay".into(),
+                }],
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+
+        let wk_clone = wk_signed.clone();
+        let wk_app = Router::new().route(
+            "/.well-known/sorane-send.json",
+            get(move || {
+                let payload = wk_clone.clone();
+                async move { Json(payload) }
+            }),
+        );
+        let wk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wk_addr = wk_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(wk_listener, wk_app).await.unwrap();
+        });
+
+        // 3. Alice discovers Bob via .well-known, verifies proof, then sends E2EE directly to independent relay
+        let discovery_client = SendClient::new("https://unused-default.example");
+        assert!(matches!(
+            discovery_client.resolve_well_known("127.0.0.1").await,
+            Err(ClientError::UnsafeUrl(_))
+        ));
+
+        let resolved = discovery_client
+            .fetch_and_verify_well_known_url(&format!(
+                "http://{wk_addr}/.well-known/sorane-send.json"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resolved.key_hash, bob.key_hash().unwrap());
+
+        let alice_client = SendClient::new(&resolved.relays[0].url);
+        let sent = alice_client
+            .send_text(&alice, &resolved.key_hash, "bcp via well-known")
+            .await
+            .unwrap();
+        let inbox = bob_relay_client.fetch_inbox(&bob).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].envelope_id, sent.envelope_id);
+
+        // 4. Matrix bidirectional binding verification & tamper rejection
+        let mx_binding = sign_matrix_binding(
+            MatrixEndpointBinding {
+                schema: "dev.sorane.send.endpoint.v1".into(),
+                matrix_id: "@bob:matrix.example.org".into(),
+                did: bob.signing.did.clone(),
+                key_hash: bob.key_hash().unwrap(),
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: relay_base,
+                    provider: "independent-relay".into(),
+                }],
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+        SendClient::verify_matrix_endpoint(&mx_binding).unwrap();
+
+        // Rogue Matrix Homeserver swapping key_hash is rejected
+        let mut tampered = mx_binding;
+        tampered.key_hash = alice.key_hash().unwrap();
+        assert!(SendClient::verify_matrix_endpoint(&tampered).is_err());
     }
 }

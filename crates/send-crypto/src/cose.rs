@@ -21,7 +21,8 @@ use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
 use rand_core::{OsRng, RngCore};
 use send_types::{
-    DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert, PublicJwk,
+    DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert,
+    MatrixEndpointBinding, PublicJwk, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -989,6 +990,95 @@ pub fn verify_key_succession(cert: &KeySuccessionCert) -> Result<(), CoseError> 
     let new_pub = cert.new_did.decode_public_jwk()?;
     let new_ver = verify_cose_sign1(&new_cose, &new_pub, &[])?;
     if new_ver.payload != expected {
+        return Err(CoseError::InvalidSignature);
+    }
+    Ok(())
+}
+
+pub fn sign_well_known_descriptor(
+    mut desc: WellKnownSendDescriptor,
+    signer: &Es256SigningKeyPair,
+) -> Result<WellKnownSendDescriptor, CoseError> {
+    desc.schema = "sorane.delivery.wellknown.v1".into();
+    desc.did = signer.did.clone();
+    desc.key_hash = key_hash_from_did(&signer.did)?;
+    desc.proof = None;
+    let payload = serde_json::to_vec(&desc).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let sig = sign_cose_sign1(
+        &payload,
+        signer,
+        &format!("{}#root", signer.did),
+        &[],
+        vec![],
+    )?;
+    desc.proof = Some(Base64UrlUnpadded::encode_string(&sig));
+    Ok(desc)
+}
+
+pub fn verify_well_known_descriptor(desc: &WellKnownSendDescriptor) -> Result<(), CoseError> {
+    if desc.schema != "sorane.delivery.wellknown.v1" {
+        return Err(CoseError::Manifest("invalid well-known schema".into()));
+    }
+    if key_hash_from_did(&desc.did)? != desc.key_hash {
+        return Err(CoseError::InvalidSignature);
+    }
+    let proof_b64 = desc
+        .proof
+        .as_deref()
+        .ok_or_else(|| CoseError::Manifest("missing well-known proof".into()))?;
+    let cose = Base64UrlUnpadded::decode_vec(proof_b64).map_err(|_| CoseError::InvalidSignature)?;
+    let mut unsigned = desc.clone();
+    unsigned.proof = None;
+    let expected = serde_json::to_vec(&unsigned).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let pub_jwk = desc.did.decode_public_jwk()?;
+    let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    if verified.payload != expected {
+        return Err(CoseError::InvalidSignature);
+    }
+    Ok(())
+}
+
+pub fn sign_matrix_binding(
+    mut binding: MatrixEndpointBinding,
+    signer: &Es256SigningKeyPair,
+) -> Result<MatrixEndpointBinding, CoseError> {
+    binding.schema = "dev.sorane.send.endpoint.v1".into();
+    binding.did = signer.did.clone();
+    binding.key_hash = key_hash_from_did(&signer.did)?;
+    binding.proof = None;
+    let payload = serde_json::to_vec(&binding).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let sig = sign_cose_sign1(
+        &payload,
+        signer,
+        &format!("{}#root", signer.did),
+        &[],
+        vec![],
+    )?;
+    binding.proof = Some(Base64UrlUnpadded::encode_string(&sig));
+    Ok(binding)
+}
+
+pub fn verify_matrix_binding(binding: &MatrixEndpointBinding) -> Result<(), CoseError> {
+    if binding.schema != "dev.sorane.send.endpoint.v1" {
+        return Err(CoseError::Manifest("invalid matrix binding schema".into()));
+    }
+    if !binding.matrix_id.starts_with('@') || !binding.matrix_id.contains(':') {
+        return Err(CoseError::Manifest("invalid matrix_id".into()));
+    }
+    if key_hash_from_did(&binding.did)? != binding.key_hash {
+        return Err(CoseError::InvalidSignature);
+    }
+    let proof_b64 = binding
+        .proof
+        .as_deref()
+        .ok_or_else(|| CoseError::Manifest("missing matrix binding proof".into()))?;
+    let cose = Base64UrlUnpadded::decode_vec(proof_b64).map_err(|_| CoseError::InvalidSignature)?;
+    let mut unsigned = binding.clone();
+    unsigned.proof = None;
+    let expected = serde_json::to_vec(&unsigned).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let pub_jwk = binding.did.decode_public_jwk()?;
+    let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    if verified.payload != expected {
         return Err(CoseError::InvalidSignature);
     }
     Ok(())

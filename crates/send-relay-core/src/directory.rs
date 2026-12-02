@@ -36,6 +36,39 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
         }
         return None;
     }
+    if let Some(rest) = trimmed.strip_prefix("matrix:") {
+        let mxid = rest.trim().to_ascii_lowercase();
+        if let Some(without_at) = mxid.strip_prefix('@')
+            && let Some((local, server)) = without_at.split_once(':')
+            && !local.is_empty()
+            && !server.is_empty()
+            && server.contains('.')
+            && !server.contains('/')
+            && local
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'='))
+            && server
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b':'))
+        {
+            return Some(format!("matrix:@{local}:{server}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("web:") {
+        let domain = rest.trim().to_ascii_lowercase();
+        if !domain.is_empty()
+            && domain.contains('.')
+            && !domain.contains('/')
+            && !domain.contains(':')
+            && domain
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        {
+            return Some(format!("web:{domain}"));
+        }
+        return None;
+    }
     if let Some(rest) = trimmed.strip_prefix("local:") {
         let name = rest.trim().to_ascii_lowercase();
         if !name.is_empty()
@@ -57,6 +90,8 @@ pub fn is_reserved_alias_prefix(alias_key: &str) -> bool {
         || alias_key.starts_with("google:")
         || alias_key.starts_with("corp:jp:")
         || alias_key.starts_with("person:blind:")
+        || alias_key.starts_with("matrix:")
+        || alias_key.starts_with("web:")
 }
 
 pub fn is_blind_alias(alias_key: &str) -> bool {
@@ -119,6 +154,18 @@ mod tests {
         assert!(is_reserved_alias_prefix("corp:jp:1234567890123"));
         assert!(!is_reserved_alias_prefix("local:alice"));
         assert!(is_blind_alias(&format!("person:blind:{}", "a".repeat(64))));
+        assert_eq!(
+            normalize_alias_key("matrix:@Alice:Example.ORG "),
+            Some("matrix:@alice:example.org".into())
+        );
+        assert!(normalize_alias_key("matrix:alice:example.org").is_none());
+        assert!(is_reserved_alias_prefix("matrix:@alice:example.org"));
+        assert_eq!(
+            normalize_alias_key("web:Example.JP "),
+            Some("web:example.jp".into())
+        );
+        assert!(normalize_alias_key("web:https://example.jp").is_none());
+        assert!(is_reserved_alias_prefix("web:example.jp"));
     }
 
     #[test]

@@ -374,6 +374,31 @@ pub struct KeySuccessionCert {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WellKnownSendDescriptor {
+    pub schema: String,
+    pub did: DidJwk,
+    pub key_hash: KeyHash,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixEndpointBinding {
+    pub schema: String,
+    pub matrix_id: String,
+    pub did: DidJwk,
+    pub key_hash: KeyHash,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReceiptProof {
     #[serde(rename = "type")]
     pub proof_type: String,
