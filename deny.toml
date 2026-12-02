@@ -25,12 +25,14 @@ allow = [
   "CDLA-Permissive-2.0",
   "0BSD",
   "Unlicense",
+  "MPL-2.0",
 ]
 exceptions = []
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 skip = []
 skip-tree = []
