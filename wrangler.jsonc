@@ -5,6 +5,7 @@
   "compatibility_date": "2026-12-02",
   "workers_dev": false,
   "preview_urls": false,
+  "vars": { "DELIVERY_RELAY_ENABLED": "true" },
   "routes": [{ "pattern": "send.sorane.dev", "custom_domain": true, "zone_name": "sorane.dev" }],
   "assets": {
     "directory": "./dist",

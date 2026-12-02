@@ -37,8 +37,7 @@ data require a separate cutover.
 Build the product and developer pages with `npm run build:site`. The build
 renders the API reference from the checked-in OpenAPI and publishes both
 schema files alongside it. The published OpenAPI points to the local relay.
-The site deployment leaves the relay disabled. The local Worker command
-enables it for development. To deploy to the configured Cloudflare account,
+To deploy the site to the configured Cloudflare account,
 build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
 available.
 
