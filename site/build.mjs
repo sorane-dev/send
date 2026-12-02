@@ -109,6 +109,7 @@ npm start</code></pre>
       <section>
         <h2>公開リレーに接続する</h2>
         <p>公開リレーのベース URL は <code>${publicBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
+        <p>HTTP クライアントから接続する場合は、<code>User-Agent</code> にアプリ名とバージョンを設定してください。Cloudflare がライブラリ既定の値を拒否することがあります。</p>
         <p>Inbox の取得や受領確認では鍵の所有証明が必要です。チャレンジは一度だけ使用できます。再試行では新しいチャレンジを取り、同じ文書の再送時は封筒 ID を維持します。</p>
         <p><a href="/developers/reference/">API リファレンスへ</a></p>
       </section>
