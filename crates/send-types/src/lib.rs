@@ -15,6 +15,8 @@ pub enum TypeError {
     InvalidDidJwk(String),
     #[error("invalid manifest schema: {0}")]
     InvalidSchema(String),
+    #[error("invalid {field}: {reason}")]
+    InvalidField { field: &'static str, reason: String },
 }
 
 /// A 32-byte SHA-256 digest represented internally as `[u8; 32]` and serialized
@@ -460,6 +462,218 @@ pub struct AliasBindingRecord {
     pub updated_at: u64,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedContactCard {
+    pub schema: String,
+    pub did: DidJwk,
+    pub key_hash: KeyHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encryption_keys: Vec<ManifestEncryptionKey>,
+    pub issued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WebFingerLink {
+    pub rel: String,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WebFingerResponse {
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WebFingerLink>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DnsTxtSendRecord {
+    pub key_hash: KeyHash,
+    pub did: Option<DidJwk>,
+    pub relays: Vec<String>,
+}
+
+impl DnsTxtSendRecord {
+    /// Parses a DNS TXT record formatted as:
+    /// `v=sorane-send1; kh=<64-hex-key_hash>; did=<did:jwk:...>; r=https://relay1,https://relay2`
+    pub fn parse(txt: &str) -> Result<Self, TypeError> {
+        let mut version_ok = false;
+        let mut key_hash: Option<KeyHash> = None;
+        let mut did: Option<DidJwk> = None;
+        let mut relays: Vec<String> = Vec::new();
+
+        for part in txt.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "v" if v == "sorane-send1" => version_ok = true,
+                "kh" => key_hash = Some(KeyHash::from_str(v)?),
+                "did" => did = Some(DidJwk::from_str(v)?),
+                "r" => {
+                    for r in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        relays.push(r.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !version_ok {
+            return Err(TypeError::InvalidField {
+                field: "v",
+                reason: "missing v=sorane-send1".into(),
+            });
+        }
+        let key_hash = key_hash.ok_or(TypeError::InvalidField {
+            field: "kh",
+            reason: "missing key_hash".into(),
+        })?;
+        Ok(Self {
+            key_hash,
+            did,
+            relays,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SendUri {
+    pub key_hash: KeyHash,
+    pub did: Option<DidJwk>,
+    pub relays: Vec<String>,
+    pub display_name: Option<String>,
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode_component(input: &str) -> Result<String, TypeError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(TypeError::InvalidField {
+                    field: "send_uri",
+                    reason: "truncated percent-encoding".into(),
+                });
+            }
+            let hex_str =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| TypeError::InvalidField {
+                    field: "send_uri",
+                    reason: "invalid percent-encoding".into(),
+                })?;
+            let val = u8::from_str_radix(hex_str, 16).map_err(|_| TypeError::InvalidField {
+                field: "send_uri",
+                reason: "invalid hex in percent-encoding".into(),
+            })?;
+            out.push(val);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| TypeError::InvalidField {
+        field: "send_uri",
+        reason: "non-utf8 percent-decoded value".into(),
+    })
+}
+
+impl SendUri {
+    pub fn format(&self) -> String {
+        let mut params = Vec::new();
+        if let Some(did) = &self.did {
+            params.push(format!("did={}", percent_encode_component(did.as_str())));
+        }
+        for r in &self.relays {
+            params.push(format!("relay={}", percent_encode_component(r)));
+        }
+        if let Some(name) = &self.display_name {
+            params.push(format!("name={}", percent_encode_component(name)));
+        }
+        if params.is_empty() {
+            format!("send://v1/{}", self.key_hash)
+        } else {
+            format!("send://v1/{}?{}", self.key_hash, params.join("&"))
+        }
+    }
+
+    pub fn parse(uri: &str) -> Result<Self, TypeError> {
+        let rest = uri
+            .trim()
+            .strip_prefix("send://v1/")
+            .ok_or(TypeError::InvalidField {
+                field: "send_uri",
+                reason: "expected send://v1/<key_hash>".into(),
+            })?;
+        let (kh_str, query) = match rest.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        let key_hash = KeyHash::from_str(kh_str.trim_end_matches('/'))?;
+        let mut did = None;
+        let mut relays = Vec::new();
+        let mut display_name = None;
+
+        if let Some(q) = query {
+            for pair in q.split('&').filter(|s| !s.is_empty()) {
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                let val = percent_decode_component(v)?;
+                match k {
+                    "did" => did = Some(DidJwk::from_str(&val)?),
+                    "relay" if !val.is_empty() => {
+                        relays.push(val);
+                    }
+                    "name" if !val.is_empty() => {
+                        display_name = Some(val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            key_hash,
+            did,
+            relays,
+            display_name,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +701,41 @@ mod tests {
         assert_eq!(parsed.decode_public_jwk().unwrap(), jwk);
         assert!(DidJwk::from_str("did:web:example.com").is_err());
         assert!(DidJwk::from_str("did:jwk:not_valid_json").is_err());
+    }
+
+    #[test]
+    fn send_uri_and_dns_txt_roundtrip() {
+        let jwk = PublicJwk::Ec {
+            crv: "P-256".into(),
+            x: "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU".into(),
+            y: "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0".into(),
+            kid: None,
+        };
+        let did = DidJwk::from_public_jwk(&jwk).unwrap();
+        let kh = KeyHash::from_str(&"b".repeat(64)).unwrap();
+        let uri = SendUri {
+            key_hash: kh,
+            did: Some(did.clone()),
+            relays: vec!["https://send.sorane.dev".into()],
+            display_name: Some("Alice Tanaka".into()),
+        };
+        let encoded = uri.format();
+        let decoded = SendUri::parse(&encoded).unwrap();
+        assert_eq!(decoded, uri);
+
+        let txt = format!(
+            "v=sorane-send1; kh={}; did={}; r=https://send.sorane.dev,https://backup.example",
+            kh, did
+        );
+        let parsed_txt = DnsTxtSendRecord::parse(&txt).unwrap();
+        assert_eq!(parsed_txt.key_hash, kh);
+        assert_eq!(parsed_txt.did, Some(did));
+        assert_eq!(
+            parsed_txt.relays,
+            vec![
+                "https://send.sorane.dev".to_string(),
+                "https://backup.example".to_string()
+            ]
+        );
     }
 }

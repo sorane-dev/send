@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 const root = new URL('../', import.meta.url);
@@ -27,6 +27,7 @@ function page(title, description, content, current = '') {
   <header class="site-head"><div class="shell header-inner">
     <a class="brand" href="/"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
     <nav aria-label="メインメニュー">
+      ${nav('/app/', 'Web クライアント')}
       ${nav('/developers/', '開発者ガイド')}
       ${nav('/developers/phase4/', 'Phase 4 統合ガイド')}
       ${nav('/developers/reference/', 'API リファレンス')}
@@ -334,6 +335,10 @@ async function output(path, write) {
   await write(target);
 }
 
+const appFiles = await readdir(new URL('site/app/', root));
+const protocolFiles = (await readdir(new URL('protocol/', root))).filter((f) => f.endsWith('.js'));
+const vendorFiles = (await readdir(new URL('protocol/vendor/', root))).filter((f) => f.endsWith('.mjs'));
+
 await Promise.all([
   ...Object.entries({
     'index.html': home,
@@ -343,8 +348,14 @@ await Promise.all([
     '404.html': notFound,
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n",
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/app/*\n' +
+      '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
+      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: http:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'\n",
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
+  ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
+  ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),
+  ...vendorFiles.map((f) => output('app/protocol/vendor/' + f, (target) => copyFile(new URL('protocol/vendor/' + f, root), target))),
   output('assets/site.css', (target) => copyFile(new URL('site/site.css', root), target)),
   output('developers/spec/delivery-relay-v1.openapi.json', (target) => writeFile(target, JSON.stringify({
     ...openapi, servers: [{ url: localBase, description: 'Local SQLite relay' }],

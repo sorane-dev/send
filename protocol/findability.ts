@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Findability (WebFinger, DNS TXT, send:// URI) & Passkey (WebAuthn PRF) Vault helpers.
+
+export const DEFAULT_PUBLIC_RELAY_URL = 'https://send.sorane.dev';
+export const WEBFINGER_SEND_REL = 'https://sorane.dev/ns/send-endpoint';
+
+export interface ParsedSendUri {
+  keyHash: string;
+  did?: string;
+  relays: string[];
+  displayName?: string;
+}
+
+export interface ParsedDnsTxtRecord {
+  keyHash: string;
+  did?: string;
+  relays: string[];
+}
+
+export interface WebFingerLink {
+  rel: string;
+  type?: string;
+  href?: string;
+}
+
+export interface WebFingerResponse {
+  subject: string;
+  aliases?: string[];
+  links?: WebFingerLink[];
+}
+
+export interface WrappedVaultEnvelope {
+  schema: 'sorane.send.wrapped-vault.v1';
+  kdf: 'webauthn-prf-hkdf-sha256' | 'pbkdf2-sha256';
+  credentialId?: string;
+  rpId?: string;
+  salt: string;
+  iv: string;
+  ciphertext: string;
+  updatedAt: number;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+}
+
+function base64UrlToBytes(b64u: string): Uint8Array {
+  const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
+  const b64 = (b64u + pad).replaceAll('-', '+').replaceAll('_', '/');
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function toArrayBuffer(view: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  return copy.buffer;
+}
+
+export function isValidKeyHashHex(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+export function formatSendUri(input: ParsedSendUri): string {
+  if (!isValidKeyHashHex(input.keyHash)) {
+    throw new Error('keyHash must be 64 lowercase hex chars');
+  }
+  const params = new URLSearchParams();
+  if (input.did) params.set('did', input.did);
+  for (const r of input.relays) {
+    if (r) params.append('relay', r);
+  }
+  if (input.displayName) params.set('name', input.displayName);
+  const qs = params.toString();
+  return qs ? `send://v1/${input.keyHash}?${qs}` : `send://v1/${input.keyHash}`;
+}
+
+export function parseSendUri(uri: string): ParsedSendUri {
+  const trimmed = uri.trim();
+  if (!trimmed.startsWith('send://v1/')) {
+    throw new Error('expected send://v1/<key_hash>');
+  }
+  const rest = trimmed.slice('send://v1/'.length);
+  const qIdx = rest.indexOf('?');
+  const keyHash = (qIdx >= 0 ? rest.slice(0, qIdx) : rest).replace(/\/+$/, '');
+  if (!isValidKeyHashHex(keyHash)) {
+    throw new Error('invalid key_hash in send:// URI');
+  }
+  const relays: string[] = [];
+  let did: string | undefined;
+  let displayName: string | undefined;
+
+  if (qIdx >= 0) {
+    const params = new URLSearchParams(rest.slice(qIdx + 1));
+    const d = params.get('did');
+    if (d) {
+      if (!d.startsWith('did:jwk:')) throw new Error('invalid did:jwk in send:// URI');
+      did = d;
+    }
+    for (const r of params.getAll('relay')) {
+      if (r) relays.push(r);
+    }
+    const n = params.get('name');
+    if (n) displayName = n;
+  }
+  return { keyHash, did, relays, displayName };
+}
+
+export function parseDnsTxtDescriptor(txt: string): ParsedDnsTxtRecord {
+  let versionOk = false;
+  let keyHash = '';
+  let did: string | undefined;
+  const relays: string[] = [];
+
+  for (const rawPart of txt.split(';')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k === 'v' && v === 'sorane-send1') versionOk = true;
+    else if (k === 'kh') keyHash = v;
+    else if (k === 'did') {
+      if (!v.startsWith('did:jwk:')) throw new Error('invalid did:jwk in DNS TXT');
+      did = v;
+    } else if (k === 'r') {
+      for (const r of v.split(',').map((s) => s.trim()).filter(Boolean)) {
+        relays.push(r);
+      }
+    }
+  }
+  if (!versionOk) throw new Error('missing v=sorane-send1');
+  if (!isValidKeyHashHex(keyHash)) throw new Error('missing or invalid kh in DNS TXT');
+  return { keyHash, did, relays };
+}
+
+export async function resolveWebFingerAcct(
+  acct: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ subject: string; endpointUrl: string; descriptor: Record<string, unknown> }> {
+  const normalized = acct.trim().replace(/^acct:/, '');
+  const at = normalized.indexOf('@');
+  if (at <= 0 || at === normalized.length - 1 || normalized.includes('/')) {
+    throw new Error('invalid acct:user@domain');
+  }
+  const domain = normalized.slice(at + 1);
+  const wfUrl = `https://${domain}/.well-known/webfinger?resource=${encodeURIComponent(`acct:${normalized}`)}`;
+  const res = await fetchFn(wfUrl, { headers: { accept: 'application/jrd+json, application/json' } });
+  if (!res.ok) {
+    throw new Error(`webfinger fetch failed: ${res.status}`);
+  }
+  const wf = (await res.json()) as WebFingerResponse;
+  const link = wf.links?.find((l) => l.rel === WEBFINGER_SEND_REL && l.href);
+  if (!link?.href) {
+    throw new Error('missing sorane send-endpoint link in webfinger');
+  }
+  const descRes = await fetchFn(link.href, { headers: { accept: 'application/json' } });
+  if (!descRes.ok) {
+    throw new Error(`descriptor fetch failed: ${descRes.status}`);
+  }
+  const descriptor = (await descRes.json()) as Record<string, unknown>;
+  return { subject: wf.subject, endpointUrl: link.href, descriptor };
+}
+
+async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(prfSecret),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(salt),
+      info: toArrayBuffer(new TextEncoder().encode('sorane.send.vault.wrap.v1')),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function deriveAesKeyFromPassphrase(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(new TextEncoder().encode(passphrase)),
+    'PBKDF2',
+    false,
+    ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(salt),
+      iterations: 310_000,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+export async function wrapVaultWithPrfSecret(
+  prfSecret: Uint8Array,
+  plaintextJson: string,
+  meta?: { credentialId?: string; rpId?: string },
+): Promise<WrappedVaultEnvelope> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveAesKeyFromPrf(prfSecret, salt);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv) },
+    key,
+    toArrayBuffer(new TextEncoder().encode(plaintextJson)),
+  );
+  return {
+    schema: 'sorane.send.wrapped-vault.v1',
+    kdf: 'webauthn-prf-hkdf-sha256',
+    credentialId: meta?.credentialId,
+    rpId: meta?.rpId,
+    salt: bytesToBase64Url(salt),
+    iv: bytesToBase64Url(iv),
+    ciphertext: bytesToBase64Url(new Uint8Array(ct)),
+    updatedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+export async function unwrapVaultWithPrfSecret(
+  prfSecret: Uint8Array,
+  envelope: WrappedVaultEnvelope,
+): Promise<string> {
+  if (envelope.kdf !== 'webauthn-prf-hkdf-sha256') {
+    throw new Error(`unexpected kdf: ${envelope.kdf}`);
+  }
+  const key = await deriveAesKeyFromPrf(prfSecret, base64UrlToBytes(envelope.salt));
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(base64UrlToBytes(envelope.iv)) },
+    key,
+    toArrayBuffer(base64UrlToBytes(envelope.ciphertext)),
+  );
+  return new TextDecoder().decode(pt);
+}
+
+export async function wrapVaultWithPassphrase(
+  passphrase: string,
+  plaintextJson: string,
+): Promise<WrappedVaultEnvelope> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveAesKeyFromPassphrase(passphrase, salt);
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv) },
+    key,
+    toArrayBuffer(new TextEncoder().encode(plaintextJson)),
+  );
+  return {
+    schema: 'sorane.send.wrapped-vault.v1',
+    kdf: 'pbkdf2-sha256',
+    salt: bytesToBase64Url(salt),
+    iv: bytesToBase64Url(iv),
+    ciphertext: bytesToBase64Url(new Uint8Array(ct)),
+    updatedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+export async function unwrapVaultWithPassphrase(
+  passphrase: string,
+  envelope: WrappedVaultEnvelope,
+): Promise<string> {
+  if (envelope.kdf !== 'pbkdf2-sha256') {
+    throw new Error(`unexpected kdf: ${envelope.kdf}`);
+  }
+  const key = await deriveAesKeyFromPassphrase(passphrase, base64UrlToBytes(envelope.salt));
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(base64UrlToBytes(envelope.iv)) },
+    key,
+    toArrayBuffer(base64UrlToBytes(envelope.ciphertext)),
+  );
+  return new TextDecoder().decode(pt);
+}
+
+const FIXED_PRF_EVAL_INPUT = new TextEncoder().encode('sorane.send.vault.prf.v1');
+
+export function isWebAuthnSupported(): boolean {
+  return (
+    typeof globalThis !== 'undefined' &&
+    typeof globalThis.navigator !== 'undefined' &&
+    typeof globalThis.navigator.credentials !== 'undefined' &&
+    typeof globalThis.PublicKeyCredential !== 'undefined'
+  );
+}
+
+export async function createPasskeyWithPrf(displayName: string): Promise<{
+  credentialId: string;
+  prfSupported: boolean;
+  prfSecret?: Uint8Array;
+}> {
+  if (!isWebAuthnSupported()) {
+    throw new Error('WebAuthn is not available in this browser');
+  }
+  const userId = crypto.getRandomValues(new Uint8Array(16));
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const cred = (await navigator.credentials.create({
+    publicKey: {
+      challenge,
+      rp: { name: 'Sorane Send' },
+      user: {
+        id: userId,
+        name: displayName || 'sorane-send-user',
+        displayName: displayName || 'Sorane Send User',
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -257 },
+      ],
+      authenticatorSelection: {
+        residentKey: 'required',
+        userVerification: 'required',
+      },
+      extensions: {
+        prf: { eval: { first: FIXED_PRF_EVAL_INPUT } },
+      } as AuthenticationExtensionsClientInputs,
+    },
+  })) as PublicKeyCredential | null;
+
+  if (!cred) throw new Error('Passkey creation cancelled');
+  const ext = cred.getClientExtensionResults() as {
+    prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
+  };
+  const first = ext.prf?.results?.first;
+  return {
+    credentialId: bytesToBase64Url(new Uint8Array(cred.rawId)),
+    prfSupported: Boolean(ext.prf?.enabled || first),
+    prfSecret: first ? new Uint8Array(first) : undefined,
+  };
+}
+
+export async function evaluatePasskeyPrf(credentialId?: string): Promise<{
+  credentialId: string;
+  prfSecret: Uint8Array;
+}> {
+  if (!isWebAuthnSupported()) {
+    throw new Error('WebAuthn is not available in this browser');
+  }
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const allowCredentials: PublicKeyCredentialDescriptor[] | undefined = credentialId
+    ? [{ type: 'public-key', id: toArrayBuffer(base64UrlToBytes(credentialId)) }]
+    : undefined;
+
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge,
+      userVerification: 'required',
+      allowCredentials,
+      extensions: {
+        prf: { eval: { first: FIXED_PRF_EVAL_INPUT } },
+      } as AuthenticationExtensionsClientInputs,
+    },
+  })) as PublicKeyCredential | null;
+
+  if (!assertion) throw new Error('Passkey authentication cancelled');
+  const ext = assertion.getClientExtensionResults() as {
+    prf?: { results?: { first?: ArrayBuffer } };
+  };
+  const first = ext.prf?.results?.first;
+  if (!first) {
+    throw new Error('Authenticator did not return WebAuthn PRF output');
+  }
+  return {
+    credentialId: bytesToBase64Url(new Uint8Array(assertion.rawId)),
+    prfSecret: new Uint8Array(first),
+  };
+}

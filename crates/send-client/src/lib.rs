@@ -8,15 +8,16 @@ use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, C
 use send_crypto::cose::{
     CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
     open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
-    verify_key_succession, verify_matrix_binding, verify_well_known_descriptor,
+    verify_contact_card, verify_key_succession, verify_matrix_binding,
+    verify_well_known_descriptor,
 };
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
     AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryBody, DeliveryPayload,
     DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash, KeySuccessionCert,
-    ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint, TrustLevel,
-    WellKnownSendDescriptor,
+    ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint, SendUri, SignedContactCard,
+    TrustLevel, WebFingerResponse, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -723,12 +724,123 @@ impl SendClient {
         Ok(binding)
     }
 
-    /// Resolves `web:<domain>` or `matrix:@user:server` and enforces local TOFU pinning.
+    /// Resolves `acct:user@domain` via RFC 7033 WebFinger (`/.well-known/webfinger`),
+    /// validates both the WebFinger URL and target `href` against SSRF, and verifies
+    /// the returned `WellKnownSendDescriptor`.
+    pub async fn resolve_webfinger(
+        &self,
+        acct: &str,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let normalized = acct.trim().strip_prefix("acct:").unwrap_or(acct.trim());
+        let (_user, domain) = normalized
+            .split_once('@')
+            .filter(|(u, d)| !u.is_empty() && !d.is_empty() && !d.contains('/'))
+            .ok_or_else(|| ClientError::Malformed("invalid acct:user@domain".into()))?;
+        let wf_url = format!("https://{domain}/.well-known/webfinger?resource=acct:{normalized}");
+        validate_notification_url(&wf_url)
+            .map_err(|e| ClientError::Malformed(format!("unsafe webfinger url: {e}")))?;
+        self.fetch_webfinger_from_url(&wf_url, true).await
+    }
+
+    /// Fetches a WebFinger document from `webfinger_url` and resolves the `send-endpoint` link.
+    pub async fn fetch_webfinger_from_url(
+        &self,
+        webfinger_url: &str,
+        enforce_ssrf: bool,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let resp = self.http.get(webfinger_url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let wf: WebFingerResponse = resp.json().await?;
+        let href = wf
+            .links
+            .into_iter()
+            .find(|l| l.rel == "https://sorane.dev/ns/send-endpoint")
+            .and_then(|l| l.href)
+            .ok_or_else(|| {
+                ClientError::Malformed("missing sorane send-endpoint link in webfinger".into())
+            })?;
+        if enforce_ssrf {
+            validate_notification_url(&href).map_err(|e| {
+                ClientError::Malformed(format!("unsafe webfinger endpoint href: {e}"))
+            })?;
+        }
+        self.fetch_and_verify_well_known_url(&href).await
+    }
+
+    /// Verifies a `SignedContactCard` (COSE_Sign1 proof + `key_hash == sha256(did)`)
+    /// and pins it into the local `TofuVault`.
+    pub fn import_contact_card(
+        &self,
+        vault: &mut TofuVault,
+        alias: &str,
+        card: &SignedContactCard,
+    ) -> Result<TofuEntry, ClientError> {
+        verify_contact_card(card)?;
+        Ok(vault
+            .pin_or_verify(alias, card.did.clone(), card.key_hash, card.relays.clone())?
+            .clone())
+    }
+
+    /// Parses a `send://v1/<key_hash>?did=...&relay=...` URI, verifies `did` against `key_hash`,
+    /// and pins it into the local `TofuVault`.
+    pub fn resolve_send_uri(
+        &self,
+        vault: &mut TofuVault,
+        uri_str: &str,
+    ) -> Result<TofuEntry, ClientError> {
+        let parsed = SendUri::parse(uri_str)?;
+        let did = parsed.did.ok_or_else(|| {
+            ClientError::Malformed("send:// URI must include did parameter for TOFU pinning".into())
+        })?;
+        if key_hash_from_did(&did)? != parsed.key_hash {
+            return Err(ClientError::Crypto(CoseError::InvalidSignature));
+        }
+        let relays: Vec<RelayEndpoint> = if parsed.relays.is_empty() {
+            vec![RelayEndpoint {
+                priority: 1,
+                url: "https://send.sorane.dev".to_string(),
+                provider: "cloudflare".to_string(),
+            }]
+        } else {
+            parsed
+                .relays
+                .into_iter()
+                .enumerate()
+                .map(|(idx, url)| RelayEndpoint {
+                    priority: (idx + 1) as u32,
+                    url,
+                    provider: "custom".to_string(),
+                })
+                .collect()
+        };
+        let alias = format!("send:{}", parsed.key_hash);
+        Ok(vault
+            .pin_or_verify(&alias, did, parsed.key_hash, relays)?
+            .clone())
+    }
+
+    /// Resolves `web:<domain>`, `acct:<user@domain>`, `matrix:@user:server`, `send://v1/...`,
+    /// or relay aliases and enforces local TOFU pinning.
     pub async fn resolve_with_tofu(
         &self,
         vault: &mut TofuVault,
         alias: &str,
     ) -> Result<TofuEntry, ClientError> {
+        if alias.starts_with("send://v1/") {
+            return self.resolve_send_uri(vault, alias);
+        }
+        if alias.starts_with("acct:") {
+            let desc = self.resolve_webfinger(alias).await?;
+            return Ok(vault
+                .pin_or_verify(alias, desc.did, desc.key_hash, desc.relays)?
+                .clone());
+        }
         if let Some(domain) = alias.strip_prefix("web:") {
             let desc = self.resolve_well_known(domain).await?;
             return Ok(vault
@@ -1214,5 +1326,101 @@ mod tests {
             .unwrap();
         assert_eq!(updated.did, bob_new.signing.did);
         let _ = alice;
+    }
+
+    #[tokio::test]
+    async fn webfinger_contact_card_and_send_uri_tofu_work() {
+        use axum::{Router, routing::get};
+        use send_crypto::cose::{sign_contact_card, sign_well_known_descriptor};
+        use send_types::WebFingerLink;
+
+        let bob = IdentityBundle::generate().unwrap();
+        let bob_kh = bob.key_hash().unwrap();
+        let relays = vec![RelayEndpoint {
+            priority: 1,
+            url: "https://send.sorane.dev".into(),
+            provider: "cloudflare".into(),
+        }];
+
+        let desc = sign_well_known_descriptor(
+            WellKnownSendDescriptor {
+                schema: String::new(),
+                did: bob.signing.did.clone(),
+                key_hash: bob_kh,
+                relays: relays.clone(),
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wf_resp = WebFingerResponse {
+            subject: "acct:bob@example.org".into(),
+            aliases: vec![],
+            links: vec![WebFingerLink {
+                rel: "https://sorane.dev/ns/send-endpoint".into(),
+                media_type: Some("application/json".into()),
+                href: Some(format!("http://{addr}/well-known/sorane-send.json")),
+            }],
+        };
+
+        let app = Router::new()
+            .route(
+                "/.well-known/webfinger",
+                get({
+                    let wf = wf_resp.clone();
+                    move || async move { axum::Json(wf) }
+                }),
+            )
+            .route(
+                "/well-known/sorane-send.json",
+                get(move || async move { axum::Json(desc) }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = SendClient::new("https://send.sorane.dev");
+        let mut vault = TofuVault::new();
+
+        // 1. WebFinger resolution (loopback test mode)
+        let resolved_desc = client
+            .fetch_webfinger_from_url(&format!("http://{addr}/.well-known/webfinger"), false)
+            .await
+            .unwrap();
+        assert_eq!(resolved_desc.key_hash, bob_kh);
+
+        // 2. SignedContactCard import + TOFU pin
+        let card = sign_contact_card(
+            SignedContactCard {
+                schema: String::new(),
+                did: bob.signing.did.clone(),
+                key_hash: bob_kh,
+                display_name: Some("Bob".into()),
+                relays: relays.clone(),
+                encryption_keys: vec![],
+                issued_at: 1_800_000_000,
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+        let entry = client
+            .import_contact_card(&mut vault, "acct:bob@example.org", &card)
+            .unwrap();
+        assert_eq!(entry.key_hash, bob_kh);
+
+        // 3. send://v1/ URI resolution + TOFU pin
+        let uri = SendUri {
+            key_hash: bob_kh,
+            did: Some(bob.signing.did.clone()),
+            relays: vec!["https://send.sorane.dev".into()],
+            display_name: Some("Bob".into()),
+        }
+        .format();
+        let uri_entry = client.resolve_with_tofu(&mut vault, &uri).await.unwrap();
+        assert_eq!(uri_entry.key_hash, bob_kh);
     }
 }

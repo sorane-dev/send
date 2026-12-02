@@ -22,7 +22,7 @@ use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
 use rand_core::{OsRng, RngCore};
 use send_types::{
     DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert,
-    MatrixEndpointBinding, PublicJwk, WellKnownSendDescriptor,
+    MatrixEndpointBinding, PublicJwk, SignedContactCard, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1077,6 +1077,49 @@ pub fn verify_matrix_binding(binding: &MatrixEndpointBinding) -> Result<(), Cose
     unsigned.proof = None;
     let expected = serde_json::to_vec(&unsigned).map_err(|e| CoseError::Manifest(e.to_string()))?;
     let pub_jwk = binding.did.decode_public_jwk()?;
+    let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    if verified.payload != expected {
+        return Err(CoseError::InvalidSignature);
+    }
+    Ok(())
+}
+
+pub fn sign_contact_card(
+    mut card: SignedContactCard,
+    signer: &Es256SigningKeyPair,
+) -> Result<SignedContactCard, CoseError> {
+    card.schema = "sorane.delivery.contact.v1".into();
+    card.did = signer.did.clone();
+    card.key_hash = key_hash_from_did(&signer.did)?;
+    card.proof = None;
+    let payload = serde_json::to_vec(&card).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let sig = sign_cose_sign1(
+        &payload,
+        signer,
+        &format!("{}#root", signer.did),
+        &[],
+        vec![],
+    )?;
+    card.proof = Some(Base64UrlUnpadded::encode_string(&sig));
+    Ok(card)
+}
+
+pub fn verify_contact_card(card: &SignedContactCard) -> Result<(), CoseError> {
+    if card.schema != "sorane.delivery.contact.v1" {
+        return Err(CoseError::Manifest("invalid contact card schema".into()));
+    }
+    if key_hash_from_did(&card.did)? != card.key_hash {
+        return Err(CoseError::InvalidSignature);
+    }
+    let proof_b64 = card
+        .proof
+        .as_deref()
+        .ok_or_else(|| CoseError::Manifest("missing contact card proof".into()))?;
+    let cose = Base64UrlUnpadded::decode_vec(proof_b64).map_err(|_| CoseError::InvalidSignature)?;
+    let mut unsigned = card.clone();
+    unsigned.proof = None;
+    let expected = serde_json::to_vec(&unsigned).map_err(|e| CoseError::Manifest(e.to_string()))?;
+    let pub_jwk = card.did.decode_public_jwk()?;
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
     if verified.payload != expected {
         return Err(CoseError::InvalidSignature);

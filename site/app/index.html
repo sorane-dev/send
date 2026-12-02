@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Sorane Send Web 簡易クライアント（Passkey PRF 鍵保護・TOFU 連絡先・E2EE 送受信）">
+  <title>Sorane Send Web クライアント</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-row">
+      <a class="brand" href="../"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
+      <span class="badge">PWA / E2EE</span>
+    </div>
+    <div id="identity-pill" class="identity-pill">未初期化</div>
+  </header>
+
+  <main class="container">
+    <nav class="tabs" role="tablist" aria-label="機能切り替え">
+      <button type="button" class="tab active" data-tab="vault" role="tab" aria-selected="true">鍵・Passkey</button>
+      <button type="button" class="tab" data-tab="contacts" role="tab" aria-selected="false">連絡先 (TOFU)</button>
+      <button type="button" class="tab" data-tab="compose" role="tab" aria-selected="false">送信</button>
+      <button type="button" class="tab" data-tab="inbox" role="tab" aria-selected="false">受信箱</button>
+    </nav>
+
+    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- 1. 鍵・Passkey Vault -->
+    <section id="tab-vault" class="panel active" role="tabpanel">
+      <h2>自分の鍵と Passkey Vault</h2>
+      <p class="hint">
+        コンテナ不要でブラウザ単体（WebCrypto）で動作します。<strong>Passkey (WebAuthn PRF)</strong>
+        を使うと、iCloud キーチェーン / Google パスワードマネージャー経由で PC とスマホで同じ鍵を安全に共有・復号できます（非対応環境ではパスフレーズ保護に自動フォールバック）。
+      </p>
+
+      <div class="card">
+        <div class="field-row">
+          <label for="display-name">表示名</label>
+          <input id="display-name" type="text" placeholder="例: 田中 太郎" value="Sorane User">
+        </div>
+        <div class="field-row">
+          <label for="relay-url">既定リレー URL</label>
+          <input id="relay-url" type="url" value="https://send.sorane.dev" placeholder="https://send.sorane.dev">
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-gen-identity" class="btn primary">新しい鍵 (did:jwk) を生成</button>
+          <button type="button" id="btn-publish-manifest" class="btn">リレーへ Manifest 公開</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>クロスデバイス保護（Passkey PRF / パスフレーズ）</h3>
+        <p id="webauthn-status" class="hint"></p>
+        <div class="btn-row">
+          <button type="button" id="btn-passkey-create" class="btn primary">Passkey (PRF) を登録して鍵を保護</button>
+          <button type="button" id="btn-passkey-unlock" class="btn">Passkey で Vault を復号</button>
+        </div>
+        <hr class="sep">
+        <div class="field-row">
+          <label for="vault-passphrase">フォールバック パスフレーズ（PBKDF2-SHA256）</label>
+          <input id="vault-passphrase" type="password" placeholder="Passkey 非対応端末・手動バックアップ用">
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-export-vault" class="btn">暗号化 Vault JSON を保存</button>
+          <label class="btn file-btn">
+            暗号化 Vault JSON を読込
+            <input id="input-import-vault" type="file" accept="application/json" hidden>
+          </label>
+        </div>
+      </div>
+
+      <div class="card" id="my-identity-card">
+        <h3>自分の公開情報（相手に共有）</h3>
+        <div class="field-row">
+          <label for="my-keyhash">KeyHash (正規 ID)</label>
+          <input id="my-keyhash" type="text" readonly>
+        </div>
+        <div class="field-row">
+          <label for="my-send-uri">send:// URI</label>
+          <div class="copy-row">
+            <input id="my-send-uri" type="text" readonly>
+            <button type="button" id="btn-copy-uri" class="btn">コピー</button>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="my-contact-json">署名付き連絡先カード / EndpointManifest JSON</label>
+          <textarea id="my-contact-json" rows="5" readonly></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 連絡先 (TOFU Vault) -->
+    <section id="tab-contacts" class="panel" role="tabpanel">
+      <h2>連絡先と TOFU ピン留め</h2>
+      <p class="hint">
+        <code>send://v1/...</code>、<code>acct:user@domain</code>（WebFinger）、<code>web:domain</code>、
+        <code>matrix:@user:server</code>、または相手の EndpointManifest JSON を取り込み、<code>KeyHash</code> をローカルにピン留めします。
+      </p>
+      <div class="card">
+        <div class="field-row">
+          <label for="contact-query">識別子・URI・JSON</label>
+          <textarea id="contact-query" rows="3" placeholder="send://v1/... または acct:alice@example.org / web:example.org"></textarea>
+        </div>
+        <div class="field-row">
+          <label for="contact-label">表示ラベル（任意）</label>
+          <input id="contact-label" type="text" placeholder="例: Alice">
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-resolve-contact" class="btn primary">解決して TOFU ピン留め</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>ピン留め済み連絡先</h3>
+        <ul id="contact-list" class="item-list"></ul>
+      </div>
+    </section>
+
+    <!-- 3. 送信 -->
+    <section id="tab-compose" class="panel" role="tabpanel">
+      <h2>E2EE メッセージ送信</h2>
+      <div class="card">
+        <div class="field-row">
+          <label for="send-recipient">宛先（TOFU 済み連絡先）</label>
+          <select id="send-recipient"></select>
+        </div>
+        <div class="field-row">
+          <label for="send-subject">件名</label>
+          <input id="send-subject" type="text" placeholder="件名">
+        </div>
+        <div class="field-row">
+          <label for="send-body">本文（COSE_Encrypt0 + 署名付きで送信）</label>
+          <textarea id="send-body" rows="6" placeholder="暗号化して送信するメッセージ..."></textarea>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-send-envelope" class="btn primary">暗号化してリレーへ送信</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 受信箱 -->
+    <section id="tab-inbox" class="panel" role="tabpanel">
+      <h2>受信箱（Pull &amp; 復号）</h2>
+      <div class="btn-row">
+        <button type="button" id="btn-refresh-inbox" class="btn primary">リレーから新着を取得・復号</button>
+      </div>
+      <ul id="inbox-list" class="item-list"></ul>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -171,3 +171,18 @@ flowchart LR
 2. **ローカル TOFU ピン留め (`TofuVault`)**: 初回解決後は `alias -> (did, key_hash, relays)` をローカルに固定する。2回目以降にドメインや Matrix アカウントが乗っ取られて異なる `KeyHash` が返された場合は `TofuKeyMismatch` として即拒否する。
 3. **正当な鍵交代とドメイン独立継続**: 正当な鍵交代は旧鍵・新鍵の二重署名を持つ `KeySuccessionCert` のみで許可し、配送自体はマニフェスト上の独立リレー群で継続する（`crates/send-client/src/lib.rs`, `crates/send-crypto/src/cose.rs`）。
 
+---
+
+## 9. `send` 単体での発見性（Findability）と Passkey PRF クロスデバイス鍵管理
+
+### 9.1 コンテナ不要の 3 つの発見経路
+1. **WebFinger (`acct:user@domain`)**: `https://<domain>/.well-known/webfinger?resource=acct:<user>@<domain>` から `rel = "https://sorane.dev/ns/send-endpoint"` のリンクを辿り、SSRF ガード付きで `WellKnownSendDescriptor` を検証する。
+2. **DNS TXT (`_sorane-send.<domain>`)**: `v=sorane-send1; kh=<key_hash>; did=<did:jwk>; r=<relay1>,<relay2>` 形式の TXT レコードで、Web サーバーなしにリレーヒント付きで公開できる（`DnsTxtSendRecord` / `parseDnsTxtDescriptor`）。
+3. **直接交換 (`send://v1/<key_hash>` URI & `SignedContactCard`)**: ドメインを持たない個人同士が対面 QR やチャットで安全に鍵交換できるよう、COSE_Sign1 署名付きの `SignedContactCard`（`sorane.delivery.contact.v1`）と `send://v1/` URI を提供する。
+
+### 9.2 Web 簡易クライアント（PWA）と Passkey (WebAuthn PRF) による Web・スマホ鍵共有
+- **Passkey を直接の E2EE 鍵にしない理由**: WebAuthn Passkey の署名鍵自体は ECDH 復号や任意 COSE ペイロード署名に使えない。
+- **WebAuthn PRF + HKDF-SHA256 ラッピング方式**: 同期型 Passkey（iCloud キーチェーン / Google パスワードマネージャー）の `prf` 拡張から固定ソルト（`sorane.send.vault.prf.v1`）で 32 バイトの決定的シークレットを取得し、HKDF-SHA256 で導出した AES-256-GCM 鍵で `did:jwk` 秘密鍵一式と `TofuVault` を暗号化（`sorane.send.wrapped-vault.v1`）する。
+- **Web とスマホの同一鍵利用条件**: Web PWA（`site/app/` → `/app/`）とネイティブスマホアプリが **同一 RP ID（ドメイン）** を共有し、iOS Associated Domains（`webcredentials:<domain>`）および Android Digital Asset Links（`/.well-known/assetlinks.json`）を設定することで、同じ同期済み Passkey から同一 `did:jwk` / `KeyHash` を復元できる。PRF 非対応環境向けには PBKDF2-SHA256（310,000 回）パスフレーズ保護をフォールバックとして備える。
+
+
