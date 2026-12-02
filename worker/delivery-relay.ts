@@ -198,7 +198,8 @@ export interface DeliveryBlobStore {
 
 const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_BATCH_ITEMS = 50;
-const MAX_ENVELOPE_CHARS = 128 * 1024;
+export const MAX_COSE_BINARY_BYTES = 512 * 1024;
+const MAX_ENVELOPE_CHARS = 700 * 1024;
 const MAX_BLOB_BYTES = 25 * 1024 * 1024;
 export const MAX_PRESIGN_BLOB_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB single PUT limit for S3/R2
 // Per uploading key. Keys are free to mint, so this bounds one sender, not the store; the in-memory store has its own ceiling.
@@ -209,7 +210,8 @@ export const DEFAULT_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'access-control-allow-headers': 'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig',
+  'access-control-allow-headers':
+    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket',
   'cache-control': 'no-store',
 };
 
@@ -413,7 +415,7 @@ function getAuthSessionMap(store: DeliveryRelayStore): Map<string, { did: string
   return map;
 }
 
-async function verifyChallengeCredentials(
+export async function verifyChallengeCredentials(
   did: string,
   nonce: string,
   sigB64: string,
@@ -463,12 +465,17 @@ async function verifyKeyChallenge(
   nowMs: number,
 ): Promise<{ ok: true; did: string; bucket: string } | { ok: false; response: Response }> {
   const authHeader = request.headers.get('authorization') ?? '';
-  if (authHeader.startsWith('Bearer sdd_sess_')) {
-    const token = authHeader.slice(7).trim();
+  const queryToken = new URL(request.url).searchParams.get('access_token') ?? '';
+  const bearerToken = authHeader.startsWith('Bearer sdd_sess_')
+    ? authHeader.slice(7).trim()
+    : queryToken.startsWith('sdd_sess_')
+      ? queryToken.trim()
+      : '';
+  if (bearerToken) {
     const sessions = getAuthSessionMap(store);
-    const sess = sessions.get(token);
+    const sess = sessions.get(bearerToken);
     if (!sess || sess.expiresAt <= nowMs) {
-      if (sess) sessions.delete(token);
+      if (sess) sessions.delete(bearerToken);
       return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
     }
     return { ok: true, did: sess.did, bucket: sess.bucket };
@@ -725,6 +732,10 @@ export interface DeliveryRelayOptions {
   streamHub?: NotificationStreamHub;
   vapid?: VapidConfig;
   relaySigningKey?: RelaySigningKeyPair;
+  /** Optional Durable Object WebSocket Hibernation upgrade handler for /inbox/stream. */
+  onWebSocketUpgrade?: (request: Request, auth: { did: string; bucket: string } | null) => Promise<Response | null>;
+  /** Optional ephemeral binary COSE forwarder (e.g. DO WebSocket broadcast) for WebRTC signaling. */
+  onEphemeralCose?: (recipientBucket: string, coseBytes: Uint8Array) => Promise<number>;
   oidcJwks?: OidcJwks;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -764,6 +775,8 @@ export function deliveryRelayOptionsFromEnv(
     | 'threadStore'
     | 'notificationStore'
     | 'receiptStore'
+    | 'onWebSocketUpgrade'
+    | 'onEphemeralCose'
     | 's3Presign'
     | 'trustedIssuerJwks'
     | 'trustedIssuers'
@@ -787,6 +800,8 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
     ...(extra.receiptStore ? { receiptStore: extra.receiptStore } : {}),
+    ...(extra.onWebSocketUpgrade ? { onWebSocketUpgrade: extra.onWebSocketUpgrade } : {}),
+    ...(extra.onEphemeralCose ? { onEphemeralCose: extra.onEphemeralCose } : {}),
     ...(s3Presign ? { s3Presign } : {}),
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
@@ -1964,6 +1979,12 @@ export async function dispatchDeliveryRelay(
   const streamHub = options.streamHub ?? defaultStreamHub;
   const relayBaseUrl = `${url.origin}/api/delivery/v1`;
 
+  const encodeBase64Url = (bytes: Uint8Array): string => {
+    let bin = '';
+    for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  };
+
   if (url.pathname === '/api/delivery/v1/submit' && request.method === 'POST') {
     let senderBucket: string | undefined;
     if (request.headers.get('x-delivery-did') || request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')) {
@@ -1972,35 +1993,58 @@ export async function dispatchDeliveryRelay(
       senderBucket = senderAuth.bucket;
     }
 
-    const body = await readJsonObject(request, 2 * 1024 * 1024).catch((err) => {
-      if (err instanceof BodyTooLargeError) return 'too_large' as const;
-      throw err;
-    });
-    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
-    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
-
-    const recipientBucket = typeof body.recipient_bucket === 'string' ? body.recipient_bucket.toLowerCase() : '';
-    if (!HEX_SHA256_RE.test(recipientBucket)) {
-      return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
-    }
-    if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > MAX_BATCH_ITEMS) {
-      return jsonResponse({ error: 'invalid_items' }, 400);
-    }
-
+    const contentType = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    let recipientBucket = '';
     const validItems: DeliveryEnvelopeInput[] = [];
-    for (const raw of body.items) {
-      if (!raw || typeof raw !== 'object') return jsonResponse({ error: 'invalid_item' }, 400);
-      const item = raw as Record<string, unknown>;
-      const envelopeId = typeof item.envelope_id === 'string' ? item.envelope_id.toLowerCase() : '';
-      const envelope = typeof item.envelope === 'string' ? item.envelope : '';
-      if (
-        !HEX_SHA256_RE.test(envelopeId)
-        || (!envelope.startsWith('sdd1:') && !envelope.startsWith('spot1:'))
-        || envelope.length > MAX_ENVELOPE_CHARS
-      ) {
-        return jsonResponse({ error: 'invalid_envelope' }, 400);
+
+    if (contentType === 'application/cose') {
+      recipientBucket = (
+        request.headers.get('x-delivery-recipient-bucket') ??
+        url.searchParams.get('recipient_bucket') ??
+        ''
+      ).trim().toLowerCase();
+      if (!HEX_SHA256_RE.test(recipientBucket)) {
+        return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
       }
-      validItems.push({ envelope_id: envelopeId, envelope });
+      const rawBuf = await readBody(request, MAX_COSE_BINARY_BYTES).catch((err) => {
+        if (err instanceof BodyTooLargeError) return 'too_large' as const;
+        throw err;
+      });
+      if (rawBuf === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+      if (rawBuf.byteLength === 0) return jsonResponse({ error: 'invalid_envelope' }, 400);
+      const bytes = new Uint8Array(rawBuf);
+      const envelopeId = await sha256HexBytes(bytes);
+      validItems.push({ envelope_id: envelopeId, envelope: `sdd1:${encodeBase64Url(bytes)}` });
+    } else {
+      const body = await readJsonObject(request, 2 * 1024 * 1024).catch((err) => {
+        if (err instanceof BodyTooLargeError) return 'too_large' as const;
+        throw err;
+      });
+      if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+      if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+      recipientBucket = typeof body.recipient_bucket === 'string' ? body.recipient_bucket.toLowerCase() : '';
+      if (!HEX_SHA256_RE.test(recipientBucket)) {
+        return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
+      }
+      if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > MAX_BATCH_ITEMS) {
+        return jsonResponse({ error: 'invalid_items' }, 400);
+      }
+
+      for (const raw of body.items) {
+        if (!raw || typeof raw !== 'object') return jsonResponse({ error: 'invalid_item' }, 400);
+        const item = raw as Record<string, unknown>;
+        const envelopeId = typeof item.envelope_id === 'string' ? item.envelope_id.toLowerCase() : '';
+        const envelope = typeof item.envelope === 'string' ? item.envelope : '';
+        if (
+          !HEX_SHA256_RE.test(envelopeId)
+          || (!envelope.startsWith('sdd1:') && !envelope.startsWith('spot1:'))
+          || envelope.length > MAX_ENVELOPE_CHARS
+        ) {
+          return jsonResponse({ error: 'invalid_envelope' }, 400);
+        }
+        validItems.push({ envelope_id: envelopeId, envelope });
+      }
     }
 
     const result = await store.putEnvelopes(recipientBucket, validItems, nowMs);
@@ -2074,14 +2118,34 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/inbox/stream' && request.method === 'GET') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
-    if (!auth.ok) return auth.response;
+    const isWebSocket = (request.headers.get('upgrade') ?? '').toLowerCase() === 'websocket';
+    const hasAuthAttempt =
+      Boolean(request.headers.get('authorization')) ||
+      Boolean(url.searchParams.get('access_token')) ||
+      Boolean(request.headers.get('x-delivery-did'));
+
+    let authResult: { did: string; bucket: string } | null = null;
+    if (hasAuthAttempt || !isWebSocket) {
+      const auth = await verifyKeyChallenge(request, store, nowMs);
+      if (!auth.ok) return auth.response;
+      authResult = { did: auth.did, bucket: auth.bucket };
+    }
+
+    if (isWebSocket && options.onWebSocketUpgrade) {
+      const wsResponse = await options.onWebSocketUpgrade(request, authResult);
+      if (wsResponse) return wsResponse;
+    }
+
+    if (!authResult) {
+      return jsonResponse({ error: 'missing_challenge_headers' }, 401);
+    }
+    const authed = authResult;
     let unsubscribe: (() => void) | null = null;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         const enc = new TextEncoder();
-        controller.enqueue(enc.encode(`: connected ${auth.bucket}\n\n`));
-        unsubscribe = streamHub.subscribe(auth.bucket, (chunk) => {
+        controller.enqueue(enc.encode(`: connected ${authed.bucket}\n\n`));
+        unsubscribe = streamHub.subscribe(authed.bucket, (chunk) => {
           controller.enqueue(chunk);
         });
       },
@@ -2098,6 +2162,31 @@ export async function dispatchDeliveryRelay(
         ...CORS_HEADERS,
       },
     });
+  }
+
+  if (url.pathname === '/api/delivery/v1/inbox/ephemeral' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    const recipientBucket = (
+      request.headers.get('x-delivery-recipient-bucket') ??
+      url.searchParams.get('recipient_bucket') ??
+      ''
+    ).trim().toLowerCase();
+    if (!HEX_SHA256_RE.test(recipientBucket)) {
+      return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
+    }
+    const rawBuf = await readBody(request, MAX_COSE_BINARY_BYTES).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (rawBuf === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (rawBuf.byteLength === 0) return jsonResponse({ error: 'invalid_envelope' }, 400);
+    const bytes = new Uint8Array(rawBuf);
+    let delivered = streamHub.publishEphemeralCose(recipientBucket, bytes);
+    if (options.onEphemeralCose) {
+      delivered += await options.onEphemeralCose(recipientBucket, bytes);
+    }
+    return jsonResponse({ ok: true, recipient_bucket: recipientBucket, delivered }, 200);
   }
 
   if (url.pathname === '/api/delivery/v1/inbox/ack' && request.method === 'POST') {

@@ -6,10 +6,12 @@ import { base64UrlEncode } from './cose-envelope.js';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
+  encryptBlobBytes,
   encryptBlobChunks,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
+  sealDeliveryEnvelope,
   signCoseSign1,
   type DeliveryBlobRef,
   type DeliveryPrivateJwk,
@@ -62,11 +64,15 @@ function normalizeRelayBase(url: string): string {
   return url.replace(/\/+$/g, '');
 }
 
+export const COSE_ONE_SHOT_LIMIT_BYTES = 512 * 1024;
+export const MULTIPART_BLOB_THRESHOLD_BYTES = 10 * 1024 * 1024;
+
 export async function deliverEnvelopeToRelays(
   manifest: EndpointManifest,
   sealed: SealedDeliveryEnvelope,
   options: {
     mode?: 'fallback' | 'fanout';
+    binary?: boolean;
     fetchImpl?: FetchLike;
     dropAuth?: DropAuthOptions;
     auth?: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
@@ -89,14 +95,28 @@ export async function deliverEnvelopeToRelays(
         ? await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, fetchImpl)
         : {};
       const endpoint = `${base}/submit`;
-      const res = await fetchImpl(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...authHeaders },
-        body: JSON.stringify({
-          recipient_bucket: bucket,
-          items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
-        }),
-      });
+      const res = options.binary
+        ? await fetchImpl(endpoint, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/cose',
+              'x-delivery-recipient-bucket': bucket,
+              ...authHeaders,
+            },
+            body: (() => {
+              const copy = new Uint8Array(sealed.bytes.byteLength);
+              copy.set(sealed.bytes);
+              return copy.buffer;
+            })(),
+          })
+        : await fetchImpl(endpoint, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...authHeaders },
+            body: JSON.stringify({
+              recipient_bucket: bucket,
+              items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
+            }),
+          });
       if (!res.ok) {
         return { url: relay.url, provider: relay.provider, ok: false, status: res.status };
       }
@@ -149,6 +169,122 @@ export async function deliverEnvelopeToRelays(
     succeeded,
     failed,
   };
+}
+
+export async function sealAndDeliverDocumentAuto(
+  params: {
+    senderPrivateJwk: DeliverySigningPrivateJwk;
+    senderPublicJwk: DeliverySigningPublicJwk;
+    recipientManifest: EndpointManifest;
+    docId: string;
+    filename: string;
+    mimeType: string;
+    bytes: Uint8Array;
+    kind?: string;
+    oneShotLimitBytes?: number;
+    multipartThresholdBytes?: number;
+    chunkSize?: number;
+  },
+  options: {
+    mode?: 'fallback' | 'fanout';
+    binary?: boolean;
+    fetchImpl?: FetchLike;
+    dropAuth?: DropAuthOptions;
+  } = {},
+): Promise<{
+  tier: 'inline' | 'presign_single' | 'multipart';
+  result: MultiRelaySubmitResult;
+  blobRef?: DeliveryBlobRef;
+}> {
+  const oneShotLimit = params.oneShotLimitBytes ?? COSE_ONE_SHOT_LIMIT_BYTES;
+  const multipartThreshold = params.multipartThresholdBytes ?? MULTIPART_BLOB_THRESHOLD_BYTES;
+  const binary = options.binary ?? true;
+  const auth = { rootPrivateJwk: params.senderPrivateJwk, rootPublicJwk: params.senderPublicJwk };
+  const recipientBucket = await keyHashFromDid(params.recipientManifest.subject_did);
+
+  if (params.bytes.byteLength <= oneShotLimit) {
+    const sealed = await sealDeliveryEnvelope({
+      senderPrivateJwk: params.senderPrivateJwk,
+      senderPublicJwk: params.senderPublicJwk,
+      recipientManifest: params.recipientManifest,
+      docId: params.docId,
+      contentType: params.mimeType,
+      payload: {
+        kind: params.kind ?? 'document',
+        filename: params.filename,
+        body_bytes: base64UrlEncode(params.bytes),
+      },
+    });
+    if (sealed.bytes.byteLength <= oneShotLimit) {
+      const result = await deliverEnvelopeToRelays(params.recipientManifest, sealed, {
+        ...options,
+        binary,
+        auth,
+      });
+      return { tier: 'inline', result };
+    }
+  }
+
+  const httpRelays = [...params.recipientManifest.relays]
+    .filter((r) => !isAdHocDropProvider(r.provider))
+    .sort((a, b) => a.priority - b.priority);
+  if (httpRelays.length === 0) {
+    throw new Error('No HTTP relay available for blob offload');
+  }
+
+  let blobRef: DeliveryBlobRef;
+  let tier: 'presign_single' | 'multipart';
+
+  if (params.bytes.byteLength < multipartThreshold) {
+    tier = 'presign_single';
+    const { encryptedBytes, ref } = await encryptBlobBytes(params.bytes, {
+      filename: params.filename,
+      mimeType: params.mimeType,
+    });
+    await uploadEncryptedBlobViaPresign(httpRelays[0], ref.blob_id, encryptedBytes, {
+      fetchImpl: options.fetchImpl,
+      auth,
+      recipientBuckets: [recipientBucket],
+    });
+    blobRef = ref;
+  } else {
+    tier = 'multipart';
+    blobRef = await uploadEncryptedBlobChunksViaMultipart(
+      httpRelays[0],
+      [params.bytes],
+      {
+        docId: params.docId,
+        filename: params.filename,
+        mimeType: params.mimeType,
+        totalPlainBytesEstimate: params.bytes.byteLength,
+        chunkSize: params.chunkSize,
+      },
+      {
+        fetchImpl: options.fetchImpl,
+        auth,
+        recipientBuckets: [recipientBucket],
+      },
+    );
+  }
+
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: params.senderPrivateJwk,
+    senderPublicJwk: params.senderPublicJwk,
+    recipientManifest: params.recipientManifest,
+    docId: params.docId,
+    contentType: 'application/json',
+    payload: {
+      kind: params.kind ?? 'document',
+      filename: params.filename,
+      blob_ref: blobRef,
+    },
+  });
+  const result = await deliverEnvelopeToRelays(params.recipientManifest, sealed, {
+    ...options,
+    binary,
+    auth,
+  });
+  return { tier, result, blobRef };
 }
 
 export interface ProcessedEnvelopeRecord {

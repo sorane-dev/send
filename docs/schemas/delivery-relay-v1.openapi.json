@@ -418,6 +418,18 @@
         }
       }
     },
+    "/inbox/ephemeral": {
+      "post": {
+        "summary": "Relay ephemeral raw binary COSE frame (up to 512 KiB, e.g. WebRTC answer/ice) without persistence",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Ephemeral COSE frame forwarded to active listeners" },
+          "400": { "description": "invalid_recipient_bucket | invalid_envelope" },
+          "401": { "description": "unauthorized" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
     "/inbox/ack": {
       "post": {
         "summary": "Acknowledge/delete envelopes, optionally attach recipient receipt VCs, and issue relay delivery receipt VCs",

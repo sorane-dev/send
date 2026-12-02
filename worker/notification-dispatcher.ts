@@ -114,6 +114,23 @@ export class NotificationStreamHub {
     }
     return delivered;
   }
+
+  publishEphemeralCose(recipientBucket: string, coseBytes: Uint8Array): number {
+    const set = this.listeners.get(recipientBucket);
+    if (!set || set.size === 0) return 0;
+    const ssePayload = `event: dev.sorane.delivery.ephemeral.cose\ndata: ${base64UrlEncode(coseBytes)}\n\n`;
+    const bytes = new TextEncoder().encode(ssePayload);
+    let delivered = 0;
+    for (const cb of set) {
+      try {
+        cb(bytes);
+        delivered++;
+      } catch {
+        // Listener closed
+      }
+    }
+    return delivered;
+  }
 }
 
 export async function dispatchZeroKnowledgeNotifications(

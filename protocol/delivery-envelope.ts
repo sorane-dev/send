@@ -143,6 +143,7 @@ export interface DeliveryEnvelopeContext {
   docId: string;
   contentType: string;
   docSha256?: string;
+  callId?: string;
 }
 
 export interface SealedDeliveryEnvelope {
@@ -464,14 +465,18 @@ export function assertRecipientMatches(extractedDid: string | null, targetDid: s
 }
 
 function buildDeliveryExternalAad(ctx: DeliveryEnvelopeContext): Uint8Array {
-  return encodeCbor([
+  const fields: Array<string> = [
     'sorane.delivery.v2',
     ctx.senderDid,
     ctx.recipientDid,
     ctx.docId,
     ctx.contentType,
     ctx.docSha256 ?? '',
-  ]);
+  ];
+  if (ctx.callId !== undefined) {
+    fields.push(ctx.callId);
+  }
+  return encodeCbor(fields);
 }
 
 async function deriveKekFromSharedSecret(
@@ -630,6 +635,7 @@ export async function sealDeliveryEnvelope(input: {
   contentType: string;
   payload: unknown;
   docSha256?: string;
+  callId?: string;
   now?: number;
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
@@ -645,6 +651,7 @@ export async function sealDeliveryEnvelope(input: {
     docId: input.docId,
     contentType: input.contentType,
     docSha256: input.docSha256,
+    callId: input.callId,
   };
   const externalAad = buildDeliveryExternalAad(ctx);
 
@@ -753,7 +760,7 @@ export async function sealDeliveryEnvelope(input: {
 }
 
 export async function openDeliveryEnvelope<T = unknown>(
-  envelopeStr: string,
+  envelopeInput: string | Uint8Array,
   input: {
     recipientPrivateJwk: DeliveryPrivateJwk | DeliveryPrivateJwk[];
     recipientDid: string;
@@ -761,12 +768,18 @@ export async function openDeliveryEnvelope<T = unknown>(
     senderManifest?: EndpointManifest;
     now?: number;
     docSha256?: string;
+    callId?: string;
   },
 ): Promise<OpenedDeliveryEnvelope<T>> {
-  if (!envelopeStr.startsWith(SDD_PREFIX)) {
-    throw new Error('Invalid delivery envelope prefix');
+  let coseBytes: Uint8Array;
+  if (envelopeInput instanceof Uint8Array) {
+    coseBytes = envelopeInput;
+  } else {
+    if (!envelopeInput.startsWith(SDD_PREFIX)) {
+      throw new Error('Invalid delivery envelope prefix');
+    }
+    coseBytes = base64UrlDecode(envelopeInput.slice(SDD_PREFIX.length));
   }
-  const coseBytes = base64UrlDecode(envelopeStr.slice(SDD_PREFIX.length));
   const envelopeId = await sha256Hex(coseBytes);
   const decoded = decodeCborExact(coseBytes);
   if (decoded.tag !== COSE_ENCRYPT_TAG || !Array.isArray(decoded.value) || decoded.value.length !== 4) {
@@ -872,6 +885,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     docId,
     contentType,
     docSha256: input.docSha256,
+    callId: input.callId,
   });
   const encAad = encodeCbor(['Encrypt', encProtectedBytes, externalAad]);
   const cekKey = await crypto.subtle.importKey(
@@ -921,6 +935,11 @@ export async function openDeliveryEnvelope<T = unknown>(
     throw new Error('Inner COSE_Sign1 sender metadata mismatch');
   }
 
+  const parsedPayload = JSON.parse(new TextDecoder().decode(verified.payload)) as Record<string, unknown>;
+  if (typeof parsedPayload?.expires_at === 'number' && parsedPayload.expires_at < nowSec) {
+    throw new Error(`Delivery payload expired at ${parsedPayload.expires_at} (now=${nowSec})`);
+  }
+
   return {
     envelopeId,
     senderDid,
@@ -928,7 +947,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     docId,
     contentType,
     issuedAt,
-    payload: JSON.parse(new TextDecoder().decode(verified.payload)) as T,
+    payload: parsedPayload as T,
   };
 }
 

@@ -98,6 +98,7 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
     '/submit',
     '/inbox',
     '/inbox/stream',
+    '/inbox/ephemeral',
     '/inbox/ack',
     '/receipts/{envelope_id}',
     '/notifications/subscriptions',

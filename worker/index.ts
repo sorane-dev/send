@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { DurableObject } from 'cloudflare:workers';
 import {
+  MAX_COSE_BINARY_BYTES,
   dispatchDeliveryRelay,
   deliveryRelayOptionsFromEnv,
+  verifyChallengeCredentials,
   type AccountBindingRecord,
   type AliasBindingRecord,
   type DeliveryBlobStore,
@@ -22,7 +24,7 @@ import type {
 } from './delivery-threads';
 import type { EndpointManifest } from '../protocol/delivery-verify';
 
-export class DeliveryRelay extends DurableObject {
+export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
 
   private ensureSchema(): void {
@@ -536,6 +538,83 @@ export class DeliveryRelay extends DurableObject {
     if (rows.length === 0) return null;
     return JSON.parse(String(rows[0].record_json)) as DeliveryReceiptRecord;
   }
+
+  override async fetch(request: Request): Promise<Response> {
+    if ((request.headers.get('upgrade') ?? '').toLowerCase() !== 'websocket') {
+      return new Response('Expected WebSocket', { status: 426 });
+    }
+    const rawAuth = request.headers.get('x-ws-auth');
+    const auth = rawAuth ? (JSON.parse(rawAuth) as { did: string; bucket: string }) : null;
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(
+      auth ? { authenticated: true, did: auth.did, bucket: auth.bucket } : { authenticated: false },
+    );
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const att = (ws.deserializeAttachment() as { authenticated?: boolean; did?: string; bucket?: string } | null) ?? {};
+    if (!att.authenticated) {
+      if (typeof message !== 'string') {
+        ws.close(4001, 'expected_auth_frame');
+        return;
+      }
+      try {
+        const parsed = JSON.parse(message) as { type?: string; did?: string; nonce?: string; sig?: string };
+        if (parsed.type !== 'auth' || !parsed.did || !parsed.nonce || !parsed.sig) {
+          ws.close(4001, 'invalid_auth_frame');
+          return;
+        }
+        const check = await verifyChallengeCredentials(
+          parsed.did,
+          parsed.nonce,
+          parsed.sig,
+          createDurableDeliveryStore(this.env.DELIVERY_RELAY),
+          Date.now(),
+        );
+        if (!check.ok) {
+          ws.close(4001, 'unauthorized');
+          return;
+        }
+        ws.serializeAttachment({ authenticated: true, did: check.did, bucket: check.bucket });
+        ws.send(JSON.stringify({ type: 'auth_ok', bucket: check.bucket }));
+      } catch {
+        ws.close(4001, 'unauthorized');
+      }
+      return;
+    }
+
+    if (!(message instanceof ArrayBuffer)) return;
+    if (message.byteLength <= 32 || message.byteLength > 32 + MAX_COSE_BINARY_BYTES) {
+      return;
+    }
+    const view = new Uint8Array(message);
+    const recipientBucket = Array.from(view.subarray(0, 32), (b) => b.toString(16).padStart(2, '0')).join('');
+    const coseBuf = message.slice(32);
+    await this.forwardEphemeralCose(recipientBucket, coseBuf);
+  }
+
+  override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    ws.close(code, reason);
+  }
+
+  async forwardEphemeralCose(recipientBucket: string, coseBytes: ArrayBuffer): Promise<number> {
+    let sent = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as { authenticated?: boolean; bucket?: string } | null;
+      if (att?.authenticated && att.bucket === recipientBucket) {
+        try {
+          ws.send(coseBytes);
+          sent++;
+        } catch {
+          // Socket closed
+        }
+      }
+    }
+    return sent;
+  }
 }
 
 export function createDurableDeliveryStore(namespace: DurableObjectNamespace<DeliveryRelay>): DeliveryRelayStore {
@@ -817,6 +896,7 @@ export default {
       return Response.json({ error: 'not_found' }, { status: 404, headers: { 'cache-control': 'no-store' } });
     }
 
+    const wsHubStub = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName('ws-hub'));
     const response = await dispatchDeliveryRelay(
       request,
       createDurableDeliveryStore(env.DELIVERY_RELAY),
@@ -825,6 +905,16 @@ export default {
         threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
         notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
+        onWebSocketUpgrade: (req, auth) => {
+          const headers = new Headers(req.headers);
+          if (auth) headers.set('x-ws-auth', JSON.stringify(auth));
+          return wsHubStub.fetch(new Request(req.url, { headers }));
+        },
+        onEphemeralCose: (recipientBucket, coseBytes) => {
+          const buf = new ArrayBuffer(coseBytes.byteLength);
+          new Uint8Array(buf).set(coseBytes);
+          return wsHubStub.forwardEphemeralCose(recipientBucket, buf);
+        },
       }),
     );
     return response ?? Response.json({ error: 'not_found' }, { status: 404 });
