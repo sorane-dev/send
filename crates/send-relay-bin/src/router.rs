@@ -208,6 +208,51 @@ struct PresignUploadReq {
     recipients: Vec<KeyHash>,
 }
 
+async fn enforce_oid4vp_push_policy(
+    state: &AppState,
+    recipient_bucket: &KeyHash,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let Ok(Some(manifest)) = state.store.get_manifest(recipient_bucket).await else {
+        return Ok(());
+    };
+    let Some(policy) = manifest.submission_policy else {
+        return Ok(());
+    };
+    if !policy.require_oid4vp {
+        return Ok(());
+    }
+    let Some(kb_jwt) = headers
+        .get("x-delivery-oid4vp-kb-jwt")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_required"));
+    };
+    let Some(nonce) = headers
+        .get("x-delivery-oid4vp-nonce")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_required"));
+    };
+    let Some(did_str) = headers
+        .get("x-delivery-did")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_required"));
+    };
+    let Ok(holder_did) = did_str.parse::<DidJwk>() else {
+        return Err(err_json(StatusCode::BAD_REQUEST, "invalid_did"));
+    };
+    if let Err(code) = verify_oid4vp_kb_jwt(kb_jwt, &holder_did, &state.relay_public_url, nonce) {
+        return Err(err_json(StatusCode::UNAUTHORIZED, code));
+    }
+    match state.store.record_oid4vp_nonce(nonce).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_nonce_replayed")),
+        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+    }
+}
+
 async fn post_presign_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -217,6 +262,11 @@ async fn post_presign_upload(
         Ok(v) => v,
         Err(r) => return r,
     };
+    for rec in &req.recipients {
+        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec, &headers).await {
+            return resp;
+        }
+    }
     let Some(s3) = &state.s3_presign else {
         return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
     };
@@ -382,6 +432,10 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
         }
         (req.recipient_bucket, parsed)
     };
+
+    if let Err(resp) = enforce_oid4vp_push_policy(&state, &recipient_bucket, &headers).await {
+        return resp;
+    }
 
     let ms = now_ms();
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
@@ -572,6 +626,8 @@ async fn post_inbox_ack(
 struct StreamQuery {
     #[serde(default)]
     access_token: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 async fn get_inbox_stream(
@@ -581,9 +637,17 @@ async fn get_inbox_stream(
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let ws = ws.ok();
+    let is_ws = ws.is_some()
+        || headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case("websocket"));
+    if is_ws && (q.access_token.is_some() || q.token.is_some()) {
+        return err_json(StatusCode::BAD_REQUEST, "ws_query_token_forbidden");
+    }
     let has_auth_attempt = headers.contains_key(header::AUTHORIZATION)
         || headers.contains_key("x-delivery-did")
-        || q.access_token.is_some();
+        || (!is_ws && q.access_token.is_some());
 
     let pre_auth = if has_auth_attempt || ws.is_none() {
         match authenticate_headers(&state, &headers, q.access_token.as_deref()).await {
@@ -773,7 +837,7 @@ async fn post_subscription(
             }
         }))
         .into_response(),
-        Ok(false) => err_json(StatusCode::INSUFFICIENT_STORAGE, "subscription_limit_exceeded"),
+        Ok(false) => err_json(StatusCode::TOO_MANY_REQUESTS, "subscription_limit_exceeded"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
 }
@@ -1271,6 +1335,7 @@ mod tests {
                     url: "https://relay.example.jp/api/delivery/v1".into(),
                     provider: "govcloud".into(),
                 }],
+                submission_policy: None,
                 proof: None,
             },
             &recipient,
@@ -1754,5 +1819,218 @@ mod tests {
         .await;
         assert_eq!(st_clar, StatusCode::OK);
         assert_eq!(clar_json["thread"]["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn phase4_ws_token_rejection_sub_cap_and_oid4vp_push_gate() {
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+            blind_read_token: None,
+        };
+        let app = build_router(state);
+
+        // 1. WebSocket upgrade with ?access_token=... -> 400 ws_query_token_forbidden
+        let (st_ws, ws_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/inbox/stream?access_token=sdd_sess_leak")
+                .header("upgrade", "websocket")
+                .header("connection", "upgrade")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ws, StatusCode::BAD_REQUEST);
+        assert_eq!(ws_json["error"], "ws_query_token_forbidden");
+
+        // 2. Notification subscription cap = 8 -> 9th returns 429
+        let user = Es256SigningKeyPair::generate().unwrap();
+        for i in 0..8 {
+            let hdrs = auth_headers(&app, &user).await;
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/notifications/subscriptions")
+                .header("content-type", "application/json");
+            for (k, v) in &hdrs {
+                req = req.header(*k, v);
+            }
+            let (st, _) = call_json(
+                &app,
+                req.body(Body::from(
+                    serde_json::json!({
+                        "subscription_id": format!("sub_{i}"),
+                        "channel": "webhook",
+                        "endpoint": format!("https://hooks.example.jp/h/{i}")
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let hdrs9 = auth_headers(&app, &user).await;
+        let mut req9 = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/notifications/subscriptions")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs9 {
+            req9 = req9.header(*k, v);
+        }
+        let (st9, json9) = call_json(
+            &app,
+            req9.body(Body::from(
+                serde_json::json!({
+                    "subscription_id": "sub_overflow",
+                    "channel": "webhook",
+                    "endpoint": "https://hooks.example.jp/h/overflow"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st9, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json9["error"], "subscription_limit_exceeded");
+
+        // 3. OID4VP Push policy gate on POST /submit + replay protection
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+        let rec_xwing = EncryptionPrivateKey::generate_xwing("#enc-1");
+        let rec_bucket = key_hash_from_did(&recipient.did).unwrap();
+        let now_sec = now_ms() / 1000;
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: recipient.did.clone(),
+                seq: 1,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: rec_xwing.id().into(),
+                    alg: rec_xwing.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: rec_xwing.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "govcloud".into(),
+                }],
+                submission_policy: Some(send_types::SubmissionPolicy {
+                    min_trust_level: Some(TrustLevel::VcAttested),
+                    require_oid4vp: true,
+                    accepted_vc_types: vec!["jp.go.digital.IdentityCredential".into()],
+                }),
+                proof: None,
+            },
+            &recipient,
+        )
+        .unwrap();
+        let (st_m, _) = call_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/manifests/{rec_bucket}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&manifest).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m, StatusCode::OK);
+
+        let sender = Es256SigningKeyPair::generate().unwrap();
+        let (_eid, cose_bytes) = seal_delivery_envelope(
+            &sender,
+            &manifest,
+            "doc-oid4vp",
+            "text/plain",
+            &DeliveryPayload {
+                kind: "text".into(),
+                filename: None,
+                text: Some("gated".into()),
+                body_bytes: None,
+                blob_ref: None,
+                call_id: None,
+                expires_at: None,
+            },
+            None,
+            None,
+            now_sec,
+        )
+        .unwrap();
+
+        // Missing OID4VP headers -> 401
+        let (st_no_vp, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/submit")
+                .header("content-type", "application/cose")
+                .header("x-delivery-recipient-bucket", rec_bucket.to_string())
+                .body(Body::from(cose_bytes.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_no_vp, StatusCode::UNAUTHORIZED);
+
+        // Valid KB-JWT -> 200
+        let hdr_b64 = Base64UrlUnpadded::encode_string(br#"{"alg":"ES256","typ":"kb+jwt"}"#);
+        let pay_b64 = Base64UrlUnpadded::encode_string(
+            serde_json::json!({
+                "aud": "https://relay.example.jp/api/delivery/v1",
+                "nonce": "push-nonce-1",
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let sig = sender
+            .sign(format!("{hdr_b64}.{pay_b64}").as_bytes())
+            .unwrap();
+        let kb_jwt = format!("{hdr_b64}.{pay_b64}.{}", Base64UrlUnpadded::encode_string(&sig));
+
+        let sender_hdrs1 = auth_headers(&app, &sender).await;
+        let mut req_ok = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/submit")
+            .header("content-type", "application/cose")
+            .header("x-delivery-recipient-bucket", rec_bucket.to_string())
+            .header("x-delivery-oid4vp-nonce", "push-nonce-1")
+            .header("x-delivery-oid4vp-kb-jwt", kb_jwt.clone());
+        for (k, v) in &sender_hdrs1 {
+            req_ok = req_ok.header(*k, v);
+        }
+        let (st_ok, _) = call_json(&app, req_ok.body(Body::from(cose_bytes.clone())).unwrap()).await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        // Replay of same nonce -> 401 oid4vp_nonce_replayed
+        let sender_hdrs2 = auth_headers(&app, &sender).await;
+        let mut req_replay = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/submit")
+            .header("content-type", "application/cose")
+            .header("x-delivery-recipient-bucket", rec_bucket.to_string())
+            .header("x-delivery-oid4vp-nonce", "push-nonce-1")
+            .header("x-delivery-oid4vp-kb-jwt", kb_jwt);
+        for (k, v) in &sender_hdrs2 {
+            req_replay = req_replay.header(*k, v);
+        }
+        let (st_replay, replay_json) =
+            call_json(&app, req_replay.body(Body::from(cose_bytes)).unwrap()).await;
+        assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
+        assert_eq!(replay_json["error"], "oid4vp_nonce_replayed");
     }
 }

@@ -866,6 +866,7 @@ mod tests {
                 url: "https://relay.example.jp/api/delivery/v1".into(),
                 provider: "govcloud".into(),
             }],
+            submission_policy: None,
             proof: None,
         };
         let manifest = sign_manifest(unsigned_manifest, &recipient).unwrap();

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 send-types = { path = "../send-types" }
 send-crypto = { path = "../send-crypto" }
+send-relay-core = { path = "../send-relay-core" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -18,5 +19,4 @@ hex = { workspace = true }
 
 [dev-dependencies]
 send-relay-bin = { path = "../send-relay-bin" }
-send-relay-core = { path = "../send-relay-core" }
 axum = { workspace = true }

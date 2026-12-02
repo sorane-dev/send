@@ -282,6 +282,17 @@ pub struct RelayEndpoint {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SubmissionPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_trust_level: Option<TrustLevel>,
+    #[serde(default)]
+    pub require_oid4vp: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_vc_types: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointManifest {
     pub schema: String,
     pub subject_did: DidJwk,
@@ -293,7 +304,16 @@ pub struct EndpointManifest {
     pub signing_keys: Vec<ManifestSigningKey>,
     pub relays: Vec<RelayEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_policy: Option<SubmissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobHostingMode {
+    RelayHosted,
+    SenderHosted,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -310,6 +330,10 @@ pub struct BlobRef {
     pub chunk_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting_mode: Option<BlobHostingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_url: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

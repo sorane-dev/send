@@ -4,14 +4,19 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use send_crypto::chunked::{
+    BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor,
+};
 use send_crypto::cose::{
     key_hash_from_did, open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1,
     sign_manifest, CoseError, EncryptionPrivateKey, Es256SigningKeyPair,
 };
 use send_crypto::receipt::issue_receipt_credential;
+use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
-    DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
-    ManifestEncryptionKey, RelayEndpoint,
+    AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryPayload, DeliveryReceiptCredential,
+    DeliveryThreadMessageKind, DeliveryThreadRecord, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
+    ManifestEncryptionKey, RelayEndpoint, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -23,6 +28,8 @@ use thiserror::Error;
 pub enum ClientError {
     #[error("crypto error: {0}")]
     Crypto(#[from] CoseError),
+    #[error("chunk crypto error: {0}")]
+    ChunkCrypto(#[from] ChunkCryptoError),
     #[error("type error: {0}")]
     Type(#[from] send_types::TypeError),
     #[error("http error: {0}")]
@@ -35,6 +42,16 @@ pub enum ClientError {
     RelayStatus { status: u16, body: String },
     #[error("malformed relay response: {0}")]
     Malformed(String),
+    #[error("blob quarantined: sender trust level below policy")]
+    Quarantined,
+    #[error("unsafe blob url rejected: {0}")]
+    UnsafeUrl(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PullPolicy {
+    pub quarantine_unknown_senders: bool,
+    pub min_trust_level: TrustLevel,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,6 +199,7 @@ impl SendClient {
                     url: self.relay_base.clone(),
                     provider: "sorane-rust".into(),
                 }],
+                submission_policy: None,
                 proof: None,
             },
             &id.signing,
@@ -358,6 +376,229 @@ impl SendClient {
         }
         Ok(resp.json().await?)
     }
+
+    pub async fn bind_alias(
+        &self,
+        id: &IdentityBundle,
+        alias: &str,
+        display_name: Option<&str>,
+    ) -> Result<AliasBindingRecord, ClientError> {
+        let headers = self.auth_headers(&id.signing).await?;
+        let url = format!("{}/aliases/bind", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&serde_json::json!({
+                "alias": alias,
+                "display_name": display_name,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn resolve_alias(
+        &self,
+        alias: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<AliasBindingRecord, ClientError> {
+        let url = format!("{}/aliases/resolve?alias={alias}", self.relay_base);
+        let mut req = self.http.get(&url);
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn create_thread(
+        &self,
+        id: &IdentityBundle,
+        procedure: &str,
+        participants: &[KeyHash],
+    ) -> Result<DeliveryThreadRecord, ClientError> {
+        let headers = self.auth_headers(&id.signing).await?;
+        let url = format!("{}/threads", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&serde_json::json!({
+                "procedure": procedure,
+                "participants": participants,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn post_thread_message(
+        &self,
+        id: &IdentityBundle,
+        thread_id: &str,
+        kind: DeliveryThreadMessageKind,
+        envelope: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        let headers = self.auth_headers(&id.signing).await?;
+        let url = format!("{}/threads/message", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&serde_json::json!({
+                "thread_id": thread_id,
+                "kind": kind,
+                "envelope": envelope,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Sender-hosted Pull & Relay-hosted blob download with quarantine non-interference and SSRF guards.
+    pub async fn download_blob_from_ref(
+        &self,
+        recipient: &IdentityBundle,
+        blob_ref: &BlobRef,
+        doc_id: &str,
+        policy: Option<&PullPolicy>,
+        sender_trust: TrustLevel,
+    ) -> Result<Vec<u8>, ClientError> {
+        // Quarantine non-interference: block before any URL inspection or network call.
+        if let Some(p) = policy {
+            if p.quarantine_unknown_senders && sender_trust < p.min_trust_level {
+                return Err(ClientError::Quarantined);
+            }
+        }
+
+        let download_url = match blob_ref.hosting_mode.unwrap_or(BlobHostingMode::RelayHosted) {
+            BlobHostingMode::SenderHosted => {
+                let raw = blob_ref
+                    .blob_url
+                    .as_deref()
+                    .ok_or_else(|| ClientError::Malformed("sender_hosted ref missing blob_url".into()))?;
+                validate_notification_url(raw)
+                    .map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+                raw.to_string()
+            }
+            BlobHostingMode::RelayHosted => {
+                let headers = self.auth_headers(&recipient.signing).await?;
+                let presign_url = format!(
+                    "{}/blobs/{}/presign-download",
+                    self.relay_base, blob_ref.blob_id
+                );
+                let resp = self.http.get(&presign_url).headers(headers).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(ClientError::RelayStatus {
+                        status: status.as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let json: serde_json::Value = resp.json().await?;
+                json["download_url"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing download_url".into()))?
+                    .to_string()
+            }
+        };
+
+        let resp = self.http.get(&download_url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let enc_bytes = resp.bytes().await?;
+        let mut dec = ChunkDecryptor::from_ref(blob_ref, doc_id)?;
+        let plain = if blob_ref.chunk_count == Some(1) {
+            dec.decrypt_chunk(&enc_bytes)?
+        } else {
+            return Err(ClientError::Malformed(
+                "multi-chunk single-blob download requires chunk framing".into(),
+            ));
+        };
+        dec.finish()?;
+        Ok(plain)
+    }
+}
+
+/// 2-pass constant-memory chunked encryption helper:
+/// Pass 1 computes the deterministic `BlobRef` (`blob_id`, `plain_sha256`, `chunk_count`),
+/// Pass 2 streams encrypted chunks using the exact same `raw_key` and `nonce_prefix`.
+pub fn encrypt_blob_2pass(
+    chunks: &[&[u8]],
+    doc_id: &str,
+    filename: &str,
+    mime_type: &str,
+    chunk_size: u64,
+) -> Result<(BlobRef, Vec<Vec<u8>>), ClientError> {
+    let mut raw_key = [0u8; 32];
+    OsRng.fill_bytes(&mut raw_key);
+    let mut nonce_prefix = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce_prefix);
+
+    // Pass 1: metadata & hashes
+    let mut pass1 = ChunkEncryptor::with_key_and_nonce(
+        doc_id,
+        chunk_size,
+        BlobSymmetricKey::from_raw(raw_key),
+        nonce_prefix,
+    );
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let _ = pass1.encrypt_chunk(chunk, is_last)?;
+    }
+    let blob_ref = pass1.finish(filename.to_string(), mime_type.to_string());
+
+    // Pass 2: stream chunks for upload
+    let mut pass2 = ChunkEncryptor::with_key_and_nonce(
+        doc_id,
+        chunk_size,
+        BlobSymmetricKey::from_raw(raw_key),
+        nonce_prefix,
+    );
+    let mut out_chunks = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        out_chunks.push(pass2.encrypt_chunk(chunk, is_last)?);
+    }
+    let pass2_ref = pass2.finish(filename.to_string(), mime_type.to_string());
+    assert_eq!(blob_ref.blob_id, pass2_ref.blob_id);
+    assert_eq!(blob_ref.plain_sha256, pass2_ref.plain_sha256);
+
+    Ok((blob_ref, out_chunks))
 }
 
 #[cfg(test)]
@@ -416,5 +657,82 @@ mod tests {
 
         let inbox_after = client.fetch_inbox(&bob).await.unwrap();
         assert!(inbox_after.is_empty());
+
+        // Profile A & B via SendClient
+        let bound = client
+            .bind_alias(&alice, "local:alice-cli", Some("Alice CLI"))
+            .await
+            .unwrap();
+        assert_eq!(bound.alias_key, "local:alice-cli");
+        let resolved = client.resolve_alias("local:alice-cli", None).await.unwrap();
+        assert_eq!(resolved.did, alice.signing.did);
+
+        let thr = client
+            .create_thread(&alice, "jp.nta.tax.v1", &[bob_bucket])
+            .await
+            .unwrap();
+        let msg_res = client
+            .post_thread_message(&bob, &thr.thread_id, DeliveryThreadMessageKind::Acceptance, "sdd1:ok")
+            .await
+            .unwrap();
+        assert_eq!(msg_res["thread"]["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn pull_quarantine_ssrf_and_2pass_streaming() {
+        let client = SendClient::new("https://relay.example.jp/api/delivery/v1");
+        let recipient = IdentityBundle::generate().unwrap();
+
+        let (mut blob_ref, chunks) = encrypt_blob_2pass(
+            &[b"chunk-one-", b"chunk-two"],
+            "doc-2pass",
+            "report.bin",
+            "application/octet-stream",
+            10,
+        )
+        .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(blob_ref.size, 19);
+
+        // Verify decryption of 2-pass chunks
+        let mut dec = ChunkDecryptor::from_ref(&blob_ref, "doc-2pass").unwrap();
+        let mut restored = Vec::new();
+        for c in &chunks {
+            restored.extend_from_slice(&dec.decrypt_chunk(c).unwrap());
+        }
+        dec.finish().unwrap();
+        assert_eq!(restored, b"chunk-one-chunk-two");
+
+        // Quarantine non-interference: unverified sender blocked before URL check
+        blob_ref.hosting_mode = Some(BlobHostingMode::SenderHosted);
+        blob_ref.blob_url = Some("https://169.254.169.254/latest/meta-data/".into());
+        let policy = PullPolicy {
+            quarantine_unknown_senders: true,
+            min_trust_level: TrustLevel::IdpVerified,
+        };
+        let err_q = client
+            .download_blob_from_ref(
+                &recipient,
+                &blob_ref,
+                "doc-2pass",
+                Some(&policy),
+                TrustLevel::SelfAsserted,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_q, ClientError::Quarantined));
+
+        // Verified sender still blocked by SSRF guard on private/metadata IP
+        let err_ssrf = client
+            .download_blob_from_ref(
+                &recipient,
+                &blob_ref,
+                "doc-2pass",
+                Some(&policy),
+                TrustLevel::VcAttested,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_ssrf, ClientError::UnsafeUrl(_)));
     }
 }

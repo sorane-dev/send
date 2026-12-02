@@ -16,7 +16,7 @@ pub const MAX_BLOB_BYTES_PER_KEY: u64 = 200 * 1024 * 1024;
 pub const MAX_PRESIGN_BLOB_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_DELIVERY_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-pub const MAX_SUBS_PER_BUCKET: usize = 16;
+pub const MAX_SUBS_PER_BUCKET: usize = 8;
 pub const MAX_THREAD_PARTICIPANTS: usize = 16;
 
 #[derive(Debug, Error)]
@@ -199,6 +199,7 @@ pub trait RelayStore: Send + Sync {
         &self,
         participant: &KeyHash,
     ) -> Result<Vec<DeliveryThreadRecord>, StoreError>;
+    async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError>;
 }
 
 #[derive(Default)]
@@ -215,6 +216,7 @@ struct MemState {
     threads: HashMap<String, DeliveryThreadRecord>,
     thread_messages: HashMap<String, Vec<DeliveryThreadMessage>>,
     thread_index: HashMap<KeyHash, HashSet<String>>,
+    oid4vp_nonces: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -585,5 +587,10 @@ impl RelayStore for MemoryRelayStore {
             .collect();
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
+    }
+
+    async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
+        let mut s = self.state.lock().unwrap();
+        Ok(s.oid4vp_nonces.insert(nonce.to_string()))
     }
 }

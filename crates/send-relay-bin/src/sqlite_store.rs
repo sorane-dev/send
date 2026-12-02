@@ -90,6 +90,9 @@ impl SqliteRelayStore {
                 thread_id TEXT NOT NULL,
                 PRIMARY KEY (participant, thread_id)
             );
+            CREATE TABLE IF NOT EXISTS oid4vp_nonces (
+                nonce TEXT PRIMARY KEY
+            );
             ",
         )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -727,5 +730,16 @@ impl RelayStore for SqliteRelayStore {
             out.push(rec);
         }
         Ok(out)
+    }
+
+    async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO oid4vp_nonces (nonce) VALUES (?1)",
+                params![nonce],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(changed > 0)
     }
 }

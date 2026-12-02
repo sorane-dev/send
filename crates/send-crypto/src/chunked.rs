@@ -42,6 +42,10 @@ impl BlobSymmetricKey {
         Self(k)
     }
 
+    pub fn from_raw(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     pub fn from_base64url(s: &str) -> Result<Self, ChunkCryptoError> {
         let bytes = Base64UrlUnpadded::decode_vec(s).map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
         let arr: [u8; 32] = bytes.try_into().map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
@@ -86,6 +90,15 @@ impl ChunkEncryptor {
         let key = BlobSymmetricKey::generate();
         let mut nonce_prefix = [0u8; 8];
         OsRng.fill_bytes(&mut nonce_prefix);
+        Self::with_key_and_nonce(doc_id, chunk_size, key, nonce_prefix)
+    }
+
+    pub fn with_key_and_nonce(
+        doc_id: impl Into<String>,
+        chunk_size: u64,
+        key: BlobSymmetricKey,
+        nonce_prefix: [u8; 8],
+    ) -> Self {
         let cipher = Aes256Gcm::new_from_slice(&key.0).expect("32-byte AES-256 key");
         Self {
             cipher,
@@ -127,6 +140,8 @@ impl ChunkEncryptor {
             size: self.total_plain_bytes,
             chunk_size: Some(self.chunk_size),
             chunk_count: Some(self.chunk_index as u64),
+            hosting_mode: None,
+            blob_url: None,
         }
     }
 }
