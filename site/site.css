@@ -81,6 +81,11 @@ nav a:hover, nav a[aria-current] { text-decoration: underline; }
 .operation ul { margin: .35rem 0; padding-inline-start: 1.3rem; }
 details { margin-top: .55rem; }
 summary { cursor: pointer; font-weight: 650; font-size: .95rem; }
+.doc table { width: 100%; border-collapse: collapse; margin: 1rem 0 1.4rem; background: var(--white); border: 1px solid var(--line); font-size: .93rem; }
+.doc th, .doc td { padding: .65rem .8rem; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.doc th { background: #edf0fa; font-weight: 700; }
+.callout { padding: 1rem 1.2rem; margin: 1rem 0; border-left: 4px solid var(--purple); background: #edf0fa; border-radius: .45rem; }
+.callout p:last-child { margin-bottom: 0; }
 .site-foot { border-top: 1px solid var(--line); background: var(--white); }
 .site-foot small { color: var(--muted); font-size: .85rem; }
 @media (max-width: 49rem) {
@@ -92,4 +97,5 @@ summary { cursor: pointer; font-weight: 650; font-size: .95rem; }
   .header-inner, .footer-inner { align-items: flex-start; flex-direction: column; gap: .55rem; }
   nav { gap: .25rem .95rem; }
   .columns { grid-template-columns: 1fr; }
+  .doc table { display: block; overflow-x: auto; }
 }

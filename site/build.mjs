@@ -28,6 +28,7 @@ function page(title, description, content, current = '') {
     <a class="brand" href="/"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
     <nav aria-label="メインメニュー">
       ${nav('/developers/', '開発者ガイド')}
+      ${nav('/developers/phase4/', 'Phase 4 統合ガイド')}
       ${nav('/developers/reference/', 'API リファレンス')}
       <a href="${repository}">GitHub</a>
     </nav>
@@ -37,6 +38,7 @@ function page(title, description, content, current = '') {
     <small>Sorane Send</small>
     <nav aria-label="関連資料">
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery.md">プロトコル設計</a>
+      <a href="${repository}/blob/main/docs/formal/delivery/README.md">Lean 4 形式検証</a>
       <a href="${repository}#origin-and-license">ライセンス</a>
     </nav>
   </div></footer>
@@ -45,36 +47,37 @@ function page(title, description, content, current = '') {
 `;
 }
 
-const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は暗号化した文書と添付を届ける分散型の配信基盤です。', `
+const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は暗号化した文書・大容量データ・リアルタイム通知・WebRTC シグナリングを届ける分散型の配信基盤です。', `
   <main id="main">
     <section class="hero"><div class="shell hero-inner">
       <div>
         <h1>暗号化した文書を、<br>宛先へ。</h1>
-        <p class="intro">Sorane Send は、文書と添付を届ける分散型の配信基盤です。送信側で暗号化し、受信側で復号します。開発中のアプリからは、手元で起動したリレーに接続できます。</p>
+        <p class="intro">Sorane Send は、COSE Sign-then-Encrypt（PQC X-Wing）による文書・大容量データ・WebSocket リアルタイム通知・WebRTC シグナリング・OID4VP 認可を統合した分散型配信基盤です。</p>
         <div class="actions">
           <a class="button" href="/developers/">開発者ガイド</a>
+          <a class="button secondary" href="/developers/phase4/">Phase 4 統合ガイド</a>
           <a class="button secondary" href="${repository}">GitHub</a>
         </div>
       </div>
       <figure class="flow">
-        <figcaption>文書が届くまで</figcaption>
+        <figcaption>文書・データが届くまで</figcaption>
         <ol>
-          <li><strong>送信側</strong><span>宛先の公開鍵で暗号化</span></li>
-          <li class="relay"><strong>Send リレー</strong><span>暗号化された文書を保管・配送</span></li>
-          <li><strong>受信側</strong><span>手元の鍵で復号し、受領を通知</span></li>
+          <li><strong>送信側</strong><span>宛先の鍵で COSE 暗号化（512 KiB 超は S3 直接 PUT）</span></li>
+          <li class="relay"><strong>Send リレー</strong><span>ゼロ知識で封筒・着信通知・証跡 VC を処理</span></li>
+          <li><strong>受信側</strong><span>手元の鍵で復号し、受領証明 VC を返却</span></li>
         </ol>
       </figure>
     </div></section>
     <section class="section"><div class="shell">
-      <h2>アプリに文書配送を組み込む</h2>
+      <h2>アプリに分散配信を組み込む</h2>
       <div class="columns">
-        <article><h3>署名付きの宛先情報</h3><p>宛先が発行した Manifest を検証し、公開鍵と配送先のリレーを取得します。</p></article>
-        <article><h3>複数のリレーを指定</h3><p>クライアントは複数の配信先に送信したり、接続できないリレーを迂回したりできます。</p></article>
-        <article><h3>受領後もやり取りを継続</h3><p>添付と受領確認に加え、差し戻しなどの返信をスレッドにまとめられます。</p></article>
+        <article><h3>Core + Optional Profiles</h3><p>最小構成の COSE 配送・S3 Presign から始め、Directory・WebSocket/WebRTC・eDelivery VC・OID4VP を必要な層だけ組み込めます。</p></article>
+        <article><h3>512 KiB ワンショット &amp; GB 級 S3</h3><p>512 KiB 以下は生バイナリ COSE で 1 発送信、大容量は Worker 非経由の S3 Presign / 2 パス定数メモリ Multipart で安全に配送します。</p></article>
+        <article><h3>Push / Pull 両対応 &amp; OID4VP</h3><p>決まった窓口への Push と、送信者 S3 から本人確認（OID4VP）後に渡す Pull 配布の両方を同一プロトコルで扱えます。</p></article>
       </div>
     </div></section>
     <section class="section endpoint"><div class="shell">
-      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a></p></div>
+      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a> · <a href="/developers/phase4/">他プロジェクト向け Phase 4 統合ガイド</a></p></div>
       <p><a href="/developers/reference/">API リファレンス</a></p>
     </div></section>
   </main>`, '/');
@@ -83,7 +86,7 @@ const guide = page('開発者ガイド | Sorane Send', '合成データで Soran
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>開発者ガイド</h1>
-      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。サンプルは送受信の鍵を実行ごとに生成します。</p>
+      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。他プロジェクトからの本格的な組み込み（Web・モバイル・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP）は <a href="/developers/phase4/">Phase 4 統合ガイド</a> を参照してください。</p>
     </header>
     <div class="doc">
       <section>
@@ -108,17 +111,176 @@ npm start</code></pre>
       </section>
       <section>
         <h2>アプリから接続する</h2>
-        <p>ローカルリレーのベース URL は <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
-        <p>Inbox の取得や受領確認では鍵の所有証明が必要です。チャレンジは一度だけ使用できます。再試行では新しいチャレンジを取り、同じ文書の再送時は封筒 ID を維持します。</p>
-        <p><a href="/developers/reference/">API リファレンスへ</a></p>
+        <p>本番リレーのベース URL は <code>https://send.sorane.dev${base}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
+        <p>Inbox・Blob 取得や受領確認では鍵の所有証明（<code>GET /challenge</code> → <code>COSE_Sign1</code> 署名、大容量 PQC 署名は <code>POST /auth/session</code> で短命 Bearer トークン交換）が必要です。</p>
+        <p><a href="/developers/phase4/">Phase 4 統合ガイド（他プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a></p>
       </section>
       <section>
         <h2>リレーを運用する</h2>
-        <p>Cloudflare Worker、SQLite コンテナ、Firebase アダプタを提供しています。</p>
+        <p>Cloudflare Workers（DO SQLite + R2）、SQLite コンテナ（ガバメントクラウド対応）、Firebase（Firestore）の 3 アダプタが同一契約で動作します。</p>
         <p><a href="${repository}#local-development">起動方法と永続化の設定</a></p>
       </section>
     </div>
   </main>`, '/developers/');
+
+const phase4Guide = page('Phase 4 統合ガイド | Sorane Send', '他プロジェクトが Sorane Send の Core・大容量 S3（Push/Pull）・WebSocket/WebRTC・eDelivery VC・OID4VCI/OID4VP を実装するための完全ガイド。', `
+  <main id="main" class="shell">
+    <header class="doc-head">
+      <h1>Phase 4 統合ガイド（他プロジェクト向け実装仕様）</h1>
+      <p>Web / モバイル / 業務システム / ウォレットなど他プロジェクトが Sorane Send をクライアント・ゲートウェイとして実装するためのプロトコル契約、サイズ階層、リアルタイム・通話シグナリング、OID4VCI/OID4VP 認可フロー、セキュリティ不変条件を網羅しています。</p>
+      <p><a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="/developers/spec/delivery-relay-v1.openapi.json">Relay OpenAPI 3.1</a> · <a href="${repository}/blob/main/docs/formal/delivery/README.md">Lean 4 形式検証スイート</a></p>
+    </header>
+    <div class="doc">
+      <section>
+        <h2>1. Core と Optional Profiles（段階導入の指針）</h2>
+        <p>外部プロジェクトはまず <strong>Core</strong> のみ実装して相互運用でき、要件に応じて Profile A〜D を独立に追加できます。</p>
+        <table>
+          <thead><tr><th>層</th><th>対象機能</th><th>主なエンドポイント / ペイロード</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Core（必須）</strong></td><td>鍵ベース DID（<code>did:jwk</code>）・署名付き Manifest・COSE Sign-then-Encrypt（PQC X-Wing / 512 KiB ワンショット）・Inbox・S3 Presign/Multipart Blob（Push / Pull）</td><td><code>/challenge</code>, <code>/auth/session</code>, <code>/manifests/*</code>, <code>/submit</code>, <code>/inbox</code>, <code>/inbox/ack</code>, <code>/blobs/*</code></td></tr>
+            <tr><td><strong>Profile A: Directory</strong></td><td>公開・テナント限定 Blind エイリアス解決・OIDC/VC バインディング・TOFU Vault</td><td><code>/aliases/bind</code>, <code>/aliases/resolve</code>（旧 <code>/accounts/*</code> は非推奨）</td></tr>
+            <tr><td><strong>Profile B: Realtime &amp; Signaling</strong></td><td>DO WebSocket Hibernation 生バイナリ COSE・SSE フォールバック・Web Push / CloudEvents Webhook・WebRTC シグナリング</td><td><code>/inbox/stream</code>, <code>/inbox/ephemeral</code>, <code>/notifications/subscriptions</code>, <code>webrtc.*</code></td></tr>
+            <tr><td><strong>Profile C: eDelivery &amp; Workflow</strong></td><td>3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API</td><td><code>/receipts/:envelope_id</code>, <code>/threads*</code></td></tr>
+            <tr><td><strong>Profile D: Identity Authz</strong></td><td>OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull データアクセス・Push 窓口書込認可）</td><td><code>oid4vci.*</code>, <code>oid4vp.*</code>, <code>submission_policy.require_oid4vp</code>, <code>x-delivery-oid4vp</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>2. 3 段階ペイロード配信と Push / Pull 両対応（Core）</h2>
+        <p>封筒とバイナリはサイズと用途に応じて 3 段階で自動切替します（<code>deliverPayloadAdaptive</code> / <code>uploadEncryptedBlobChunksViaMultipart</code> / <code>downloadBlobFromRef</code>）。</p>
+        <table>
+          <thead><tr><th>圧縮後サイズ</th><th>推奨経路</th><th>暗号・フォーマット仕様</th></tr></thead>
+          <tbody>
+            <tr><td><code>&lt;= 512 KiB</code></td><td><strong>COSE ワンショット</strong>（<code>POST /submit</code> または WS バイナリフレーム）</td><td>HTTP バイナリ送信は <code>Content-Type: application/cose</code> + <code>x-delivery-recipient-bucket</code>（Base64URL 膨張ゼロ）。JSON <code>sdd1:</code> 送信時はリレーが <code>SHA-256(cose_bytes) === envelope_id</code> を強制検証（不一致は <code>400 envelope_hash_mismatch</code>）。QR/Dead Drop 縮退時は <code>&lt;= 64 KiB</code>。</td></tr>
+            <tr><td><code>&gt; 512 KiB</code> かつ <code>&lt; 10 MiB</code></td><td><strong>単発 S3 Presigned PUT</strong>（<code>POST /blobs/presign-upload</code>）</td><td>12-byte <code>blob_iv</code> による単一 <code>AES-256-GCM</code>。Worker を経由せず S3/R2 へ直接 PUT し、封筒には <code>BlobRef</code> のみ格納。</td></tr>
+            <tr><td><code>&gt;= 10 MiB</code></td><td><strong>2 パス定数メモリ Multipart + チャンク AEAD</strong>（<code>/blobs/multipart/*</code>）</td><td>固定チャンク（5 MiB〜16 MiB）ごとに IV = <code>blob_iv_prefix(8B) || chunk_index(4B BE)</code>、AAD = <code>CBOR(["sorane.blob.chunk.v1", doc_id, chunk_index, is_last])</code> で暗号化。<code>Blob</code> / <code>File</code> またはストリームファクトリを渡すと Pass 1 で <code>blob_id</code> 算出、Pass 2 で最大 <code>concurrency</code>（既定 3）並列 PUT → <code>part_number</code> 昇順ソートして <code>complete</code>。</td></tr>
+          </tbody>
+        </table>
+
+        <h3>受信者ホスト型（Push）と送信者ホスト型（Pull / <code>blob_url</code>）</h3>
+        <ul>
+          <li><strong>受信者ホスト型（Push / 窓口受付）</strong>: 受信者 Manifest のリレーに対し <code>POST /blobs/presign-upload</code>（<code>recipients</code> に受信者バケット配列を明示）で直接 PUT。受信側は <code>GET /blobs/:id/presign-download</code>（または鍵署名付きフォールバック <code>GET /blobs/:id</code>）で取得し、<code>POST /inbox/ack</code> 時に参照カウント 0 で自動削除。</li>
+          <li><strong>送信者ホスト型（Pull / データセット配布）</strong>: 送信者が自前 S3 等に暗号化 Blob を置き、<code>BlobRef</code> に <code>hosting_mode: "sender_hosted"</code> と短命 HTTPS <code>blob_url</code> を入れて COSE 封筒で伝達。受信クライアントは <code>downloadBlobFromRef</code> を使用し、未確認送信者からの自動フェッチを遮断（<code>BlobQuarantinedError</code>）・<code>https:</code> かつ非プライベート IP 検証・<code>SHA-256 === blob_id</code> 照合を行う。送信者側の削除は受信者から返る <code>RecipientReceiptCredential</code> 確認後＋ S3 ライフサイクル TTL で実施。</li>
+        </ul>
+        <pre><code>import {
+  deliverPayloadAdaptive,
+  downloadBlobFromRef,
+  uploadEncryptedBlobChunksViaMultipart,
+} from '@sorane-dev/send/protocol/delivery-client.js';
+
+// 1) ブラウザ File / Blob を 2 パス定数メモリ・3 並列で Multipart アップロード
+const blobRef = await uploadEncryptedBlobChunksViaMultipart(
+  relay,
+  fileBlob, // Blob / File または () =&gt; AsyncIterable&lt;Uint8Array&gt;
+  { docId: 'dataset-2026', filename: fileBlob.name, mimeType: fileBlob.type, totalPlainBytesEstimate: fileBlob.size },
+  { auth: senderAuth, recipientBuckets: [recipientBucket], concurrency: 3 },
+);
+
+// 2) 受信側：Push / Pull を透過的に取得（未確認送信者の blob_url はネットワーク未アクセスで検疫拒否）
+const encryptedBytes = await downloadBlobFromRef(relays, opened.payload.blob_ref, {
+  auth: recipientAuth,
+  policy: { quarantine_unknown_senders: true, min_trust_level: 'idp_verified' },
+  senderTrustLevel: resolvedSender.trust_level,
+});</code></pre>
+      </section>
+
+      <section>
+        <h2>3. リアルタイム着信・WebSocket（DO Hibernation）・WebRTC シグナリング（Profile B）</h2>
+        <h3>WebSocket 接続とバイナリフレーム規約（<code>GET /api/delivery/v1/inbox/stream</code>）</h3>
+        <ol class="steps">
+          <li><code>Upgrade: websocket</code> で接続します。<strong>URL クエリへのトークン付与（<code>?access_token=</code> / <code>?token=</code>）は厳格禁止</strong>（<code>400 ws_query_token_forbidden</code>）。</li>
+          <li>ブラウザ等カスタムヘッダを送れないクライアントは、接続直後の初回テキストフレームでチャレンジ署名を送信します：
+            <pre><code>{"type":"auth","did":"did:jwk:...","nonce":"&lt;GET /challenge&gt;","sig":"&lt;base64url COSE_Sign1&gt;"}</code></pre>
+          </li>
+          <li>リレーから <code>{"type":"auth_ok","bucket":"&lt;64hex&gt;"}</code> を受領後、バイナリフレーム <code>[32-byte recipient_bucket || raw COSE_Encrypt bytes (&lt;= 512 KiB)]</code> を送受信します。</li>
+          <li>WebSocket 非対応ノード（Firebase Functions 等）では自動的に SSE（<code>text/event-stream</code>）または HTTP <code>POST /api/delivery/v1/inbox/ephemeral</code> へフォールバックします。</li>
+        </ol>
+
+        <h3>WebRTC 通話・P2P シグナリング（<code>webrtc.*</code>）</h3>
+        <ul>
+          <li><strong>端緒（<code>webrtc.offer</code>）</strong>: 相手がアプリを閉じていても確実に鳴動させるため、<code>POST /submit</code>＋ Web Push（VAPID）で配送。SDP 内の DTLS フィンガープリントごと COSE 署名＆External AAD（<code>call_id</code> 含む）で保護するため、リレーによる通話 MITM は不可能。</li>
+          <li><strong>後続交換（<code>webrtc.answer</code> / <code>webrtc.ice</code> / <code>webrtc.bye</code>）</strong>: 30 日保存の Inbox へ溜めず、WebSocket バイナリフレームまたは <code>POST /inbox/ephemeral</code> で非永続中継。<code>DeliveryPayload.expires_at</code>（例: 発行から 60 秒）で古いシグナリング・リプレイを破棄。</li>
+          <li><strong>IP 秘匿モード</strong>: ペアワイズ DID 等で通信元 IP を隠したい場合は、クライアント側で <code>RTCPeerConnection({ iceTransportPolicy: 'relay', iceServers: [...] })</code> を選択。</li>
+        </ul>
+
+        <h3>Web Push / CloudEvents Webhook 通知購読</h3>
+        <ul>
+          <li><code>POST /api/delivery/v1/notifications/subscriptions</code> に <code>channel: "web_push" | "webhook"</code> を登録。</li>
+          <li><strong>SSRF・増幅 DoS 防御</strong>: <code>endpoint</code> は <code>https://</code> のみ許可（<code>localhost</code>・プライベート/ループバック/クラウドメタデータ IP・資格情報付き URL は <code>400 ssrf_endpoint_rejected</code>）、<strong>1 バケットあたり最大 8 件</strong>（超過は <code>429 subscription_limit_exceeded</code>）。</li>
+          <li>メール通知が必要な場合はリレー本体に SMTP を置かず、CloudEvents Webhook を購読する外部ゲートウェイとして実装します。</li>
+        </ul>
+      </section>
+
+      <section>
+        <h2>4. eDelivery 3 層証跡 VC と業務スレッド（Profile C）</h2>
+        <ol class="steps">
+          <li><strong>送信受付証明 VC（<code>SubmissionReceiptCredential</code>）</strong>: <code>POST /submit</code> が <code>SHA-256(cose_bytes) === envelope_id</code> を検証・受理した時点でリレーが署名発行。</li>
+          <li><strong>引渡証明 VC（<code>RelayDeliveryReceiptCredential</code>）</strong>: 受信者が <code>POST /inbox/ack</code> を実行した時点でリレーが署名発行。</li>
+          <li><strong>受領証明 VC（<code>RecipientReceiptCredential</code>）</strong>: 受信者が平文復号・<code>doc_sha256</code> 検証後に署名し、<code>POST /inbox/ack</code> の <code>recipient_receipt</code> として添付。送信者・受信者は <code>GET /receipts/:envelope_id</code> で 3 層一式を取得・検証可能。</li>
+        </ol>
+        <p>双方向スレッド（<code>/threads*</code>）は審査ステータス遷移（<code>submitted → needs_clarification → escalated → resubmitted → accepted</code>）が必要な行政・業務手続き専用です。通常の短文チャットは Inbox / WebSocket（<code>DeliveryPayload.kind: "chat.message"</code>）を利用してください。</p>
+      </section>
+
+      <section>
+        <h2>5. OID4VCI / OID4VP 本人確認＆認可フロー（Profile D — Phase 4 中核）</h2>
+        <p>デジタル認証アプリ・g-Biz ID・属性 VC 等と組み合わせ、<strong>本人確認済みの相手だけにデータアクセスや S3 書き込みを認可</strong>します。</p>
+
+        <h3>5.1 OID4VCI（VC 交付）</h3>
+        <p>標準 OID4VCI エンドポイント、または COSE 封筒（<code>DeliveryPayload.kind: "oid4vci.offer" | "oid4vci.credential"</code>）経由で、ユーザーの <code>did:jwk</code>（<code>cnf.jwk</code> バインド）に紐づく SD-JWT VC / mDOC を交付します。</p>
+
+        <h3>5.2 Pull 型データアクセス認可（送信者ホスト S3 のオンデマンド共有）</h3>
+        <ol class="steps">
+          <li>要求者がデータセットを要求し、送信者が <code>oid4vp.request</code>（<code>verifierDid</code>, 使い捨て <code>nonce</code>, <code>expiresAtSec</code>, <code>acceptedVcTypes</code>）を COSE / WebSocket で送信。</li>
+          <li>要求者はウォレットから <code>vp_token</code>（<code>kb+jwt</code> に <code>nonce</code>・<code>aud == verifierDid</code>・<code>cnf.jwk == requesterDid</code> を含む）を <code>oid4vp.response</code> として返送。</li>
+          <li>送信側は <code>verifyOid4vpPullResponse</code> で署名・<code>nonce</code> 未使用性・<code>aud</code> 一致（Cross-Verifier Replay 防止）・<code>cnf</code> 鍵バインド・有効期限・VC 種別を検証し、適格者のみに <code>BlobRef</code>（短命 <code>blob_url</code> + <code>blob_key</code>）を COSE 封筒で返却。</li>
+        </ol>
+
+        <h3>5.3 Push 型窓口アップロード認可（受信者 S3 への書込制限）</h3>
+        <ol class="steps">
+          <li>窓口側が <code>EndpointManifest.submission_policy</code> に <code>{ require_oid4vp: true, min_trust_level: "vc_attested", accepted_vc_types: ["..."] }</code> を設定して署名・登録。</li>
+          <li>送信側は <code>POST /blobs/presign-upload</code>（<code>recipients</code> に窓口バケット指定）および <code>POST /submit</code> へ <code>x-delivery-oid4vp</code> ヘッダを添付（JSON 化した SD-JWT + <code>kb+jwt</code> 提示。<code>nonce</code> は <code>GET /challenge</code> で取得）。</li>
+          <li>リレーは未提示を <code>403 oid4vp_required</code>、検証失敗・リプレイ・<code>aud</code> 不一致を <code>401 oid4vp_verification_failed</code> で拒否し、検証成功時のみ Presigned PUT URL 発行・封筒受理を実行。</li>
+        </ol>
+        <pre><code>import { verifyOid4vpPullResponse } from '@sorane-dev/send/protocol/delivery-client.js';
+
+// Pull 型認可チェック（Lean 定理 oid4vp_no_replay / oid4vp_no_cross_verifier_replay / oid4vp_requires_key_binding に準拠）
+const check = verifyOid4vpPullResponse(
+  {
+    verifierDid: providerDid,
+    nonce: issuedNonce,
+    expiresAtSec: Math.floor(Date.now() / 1000) + 120,
+    acceptedVcTypes: ['jp.go.digital.IdentityCredential'],
+  },
+  {
+    requesterDid: callerDid,
+    cnfDid: verifiedVp.cnfDid,
+    audDid: verifiedVp.aud,
+    nonce: verifiedVp.nonce,
+    vcType: verifiedVp.vct,
+    sigValid: verifiedVp.signatureValid,
+  },
+  { seenNonces },
+);
+if (!check.ok) throw new Error('OID4VP authorization failed: ' + check.reason);</code></pre>
+      </section>
+
+      <section>
+        <h2>6. 実装・運用セキュリティチェックリスト（Lean 4 検証済み不変条件）</h2>
+        <div class="callout">
+          <p><strong>すべてのクライアント・リレー実装は以下の 6 項目を必須不変条件として満たす必要があります。</strong></p>
+        </div>
+        <ol class="steps">
+          <li><strong>HNDL 耐性の維持</strong>: 宛先 Manifest に <code>X-Wing</code> 鍵がある場合は <code>X-Wing</code> にのみ CEK をラップし、古典 <code>P-256</code> 鍵と混在させない。</li>
+          <li><strong>TOFU &amp; 単調増加 <code>seq</code></strong>: 再解決時はピン留め済み <code>did</code> の無断変更・<code>manifest.seq</code> 巻き戻し・同一 <code>seq</code> での別署名を拒否（ルート鍵移行は双方向署名付き <code>KeySuccessionCert</code> のみ許可）。</li>
+          <li><strong>封筒ハッシュ一致検証</strong>: リレーは <code>POST /submit</code> 受理・<code>SubmissionReceiptCredential</code> 署名前に必ず <code>SHA-256(cose_bytes) === envelope_id</code> を検証する。</li>
+          <li><strong>Blob 読取認可と SSRF 防御</strong>: フォールバック <code>GET /blobs/:id</code> も <code>presign-download</code> と同じ <code>owner</code> / <code>recipients</code> 鍵認可を強制。通知 URL および Pull <code>blob_url</code> は <code>https://</code> 限定・プライベート/ループバック/メタデータ IP 拒否・未確認送信者検疫を強制。</li>
+          <li><strong>WebSocket 認証境界</strong>: クエリ文字列トークンは拒否し、初回フレーム認証のみ許可。内部転送ヘッダ（<code>x-ws-auth</code> 等）はエッジ入口で必ず削除してから設定。</li>
+          <li><strong>OID4VP 検証</strong>: <code>nonce</code> の使い捨て消費に加え、必ず <code>aud == verifier_did</code> と <code>cnf.jwk == requester_did</code> および <code>expires_at</code> を検証。</li>
+        </ol>
+      </section>
+    </div>
+  </main>`, '/developers/phase4/');
 
 const operations = Object.entries(openapi.paths).flatMap(([path, methods]) =>
   Object.entries(methods).map(([method, operation]) => ({
@@ -133,8 +295,9 @@ const entries = operations.map(({ method, path, operation, id }) => {
   const responses = Object.entries(operation.responses).map(([status, response]) =>
     `<li><code>${escape(status)}</code> <span lang="en">${escape(response.description)}</span></li>`).join('');
   const auth = operation.security?.flatMap(Object.keys).join(' / ');
+  const deprecatedBadge = operation.deprecated ? ' <small>(非推奨・互換用)</small>' : '';
   return `<article class="operation" id="${id}">
-    <h2><span class="method">${method}</span><code>${escape(path)}</code></h2>
+    <h2><span class="method">${method}</span><code>${escape(path)}</code>${deprecatedBadge}</h2>
     <p lang="en">${escape(operation.summary)}</p>
     ${auth ? `<p>認証 <code>${escape(auth)}</code></p>` : ''}
     <details><summary>レスポンス</summary><ul>${responses}</ul></details>
@@ -145,9 +308,9 @@ const reference = page('API リファレンス | Sorane Send', 'Sorane Send の 
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>API リファレンス</h1>
-      <p>ローカルリレーのベース URL <code>${localBase}</code></p>
-      <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a></p>
-      <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。リクエストの上限を超えた場合は <code>413</code>、Blob の保存枠を超えた場合は <code>507</code> が返ります。Blob は１件 25 MiB までです。</p>
+      <p>本番ベース URL <code>https://send.sorane.dev${base}</code> · ローカルリレー <code>${localBase}</code></p>
+      <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a> · <a href="/developers/phase4/">Phase 4 統合ガイド</a></p>
+      <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。COSE ワンショット上限は生バイナリ <code>512 KiB</code>（JSON <code>sdd1:</code> 文字列 <code>700 KiB</code>）、S3 Presigned PUT は最大 <code>5 GiB</code>（<code>10 MiB</code> 以上は Multipart + チャンク AEAD 推奨）、フォールバック <code>PUT /blobs/:id</code> は <code>25 MiB</code> までです。超過時は <code>413</code>、保存枠超過時は <code>507</code>、通知購読数上限（8 件）超過時は <code>429</code> が返ります。</p>
     </header>
     <div class="doc ref-grid">
       <nav class="ref-nav" aria-label="エンドポイント一覧"><ul>${listing}</ul></nav>
@@ -171,6 +334,7 @@ await Promise.all([
   ...Object.entries({
     'index.html': home,
     'developers/index.html': guide,
+    'developers/phase4/index.html': phase4Guide,
     'developers/reference/index.html': reference,
     '404.html': notFound,
     '_headers': '/*\n' +
