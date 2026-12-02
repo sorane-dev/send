@@ -6,10 +6,16 @@
 import type {
   AccountBindingRecord,
   AliasBindingRecord,
+  DeliveryBlobMeta,
+  DeliveryBlobStore,
   DeliveryEnvelopeInput,
+  DeliveryNotificationStore,
+  DeliveryReceiptRecord,
+  DeliveryReceiptStore,
   DeliveryRelayStore,
   DeliveryStoredEnvelope,
 } from '../../worker/delivery-relay.js';
+import type { NotificationSubscriptionRecord } from '../../worker/notification-dispatcher.js';
 import type {
   DeliveryThreadMessage,
   DeliveryThreadMessageKind,
@@ -310,6 +316,216 @@ export function createFirestoreDeliveryThreadStore(
       return q.docs
         .map((doc) => docToThread(doc.data()))
         .sort((a, b) => b.updated_at - a.updated_at);
+    },
+  };
+}
+
+export function createFirestoreNotificationStore(
+  db: FirestoreLike,
+  prefix = 'sdd_',
+): DeliveryNotificationStore {
+  const subsCol = (bucket: string) => db.collection(`${prefix}notif_subs_${bucket}`);
+
+  return {
+    async putSubscription(record) {
+      await subsCol(record.recipient_bucket).doc(record.subscription_id).set({
+        subscription_id: record.subscription_id,
+        recipient_bucket: record.recipient_bucket,
+        record_json: JSON.stringify(record),
+        created_at: record.created_at,
+      });
+    },
+
+    async deleteSubscription(recipientBucket, subscriptionId) {
+      const ref = subsCol(recipientBucket).doc(subscriptionId);
+      const snap = await ref.get();
+      if (!snap.exists) return false;
+      await ref.delete();
+      return true;
+    },
+
+    async listSubscriptions(recipientBucket) {
+      const q = await subsCol(recipientBucket)
+        .where('recipient_bucket', '==', recipientBucket)
+        .get();
+      return q.docs
+        .map((doc) => {
+          const raw = doc.data()?.record_json;
+          return typeof raw === 'string' ? (JSON.parse(raw) as NotificationSubscriptionRecord) : null;
+        })
+        .filter((r): r is NotificationSubscriptionRecord => r !== null)
+        .sort((a, b) => a.created_at - b.created_at);
+    },
+  };
+}
+
+export function createFirestoreReceiptStore(
+  db: FirestoreLike,
+  prefix = 'sdd_',
+): DeliveryReceiptStore {
+  const receiptsCol = () => db.collection(`${prefix}receipts`);
+
+  return {
+    async upsertReceipt(envelopeId, patch) {
+      const ref = receiptsCol().doc(envelopeId);
+      const snap = await ref.get();
+      const existingRaw = snap.exists ? snap.data()?.record_json : undefined;
+      const existing =
+        typeof existingRaw === 'string' ? (JSON.parse(existingRaw) as DeliveryReceiptRecord) : null;
+      const merged: DeliveryReceiptRecord = {
+        envelope_id: envelopeId,
+        recipient_bucket: patch.recipient_bucket ?? existing?.recipient_bucket ?? '',
+        ...(patch.sender_bucket ?? existing?.sender_bucket
+          ? { sender_bucket: patch.sender_bucket ?? existing?.sender_bucket }
+          : {}),
+        ...(patch.submission_receipt ?? existing?.submission_receipt
+          ? { submission_receipt: patch.submission_receipt ?? existing?.submission_receipt }
+          : {}),
+        ...(patch.delivery_receipt ?? existing?.delivery_receipt
+          ? { delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt }
+          : {}),
+        ...(patch.recipient_receipt ?? existing?.recipient_receipt
+          ? { recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt }
+          : {}),
+        updated_at: patch.updated_at ?? Date.now(),
+      };
+      await ref.set({
+        envelope_id: envelopeId,
+        record_json: JSON.stringify(merged),
+        updated_at: merged.updated_at,
+      });
+      return merged;
+    },
+
+    async getReceipts(envelopeId) {
+      const snap = await receiptsCol().doc(envelopeId).get();
+      if (!snap.exists) return null;
+      const raw = snap.data()?.record_json;
+      return typeof raw === 'string' ? (JSON.parse(raw) as DeliveryReceiptRecord) : null;
+    },
+  };
+}
+
+/**
+ * Firestore-backed Blob metadata store for S3/GCS Presigned URL data plane
+ * (with optional in-memory byte cache for small fallback PUT/GET).
+ */
+export function createFirestoreBlobStore(
+  db: FirestoreLike,
+  prefix = 'sdd_',
+): DeliveryBlobStore {
+  const blobsCol = () => db.collection(`${prefix}blobs_meta`);
+  const fallbackBytes = new Map<string, Uint8Array>();
+
+  const readMeta = async (blobId: string): Promise<DeliveryBlobMeta | null> => {
+    const snap = await blobsCol().doc(blobId).get();
+    if (!snap.exists) return null;
+    const d = snap.data();
+    if (!d || typeof d.owner !== 'string') return null;
+    return {
+      owner: d.owner,
+      sizeBytes: Number(d.size ?? 0),
+      recipients: Array.isArray(d.recipients) ? d.recipients.map(String) : [],
+      ...(typeof d.expires_at === 'number' ? { expiresAt: d.expires_at } : {}),
+    };
+  };
+
+  const ownerBytesUsed = async (ownerBucket: string): Promise<number> => {
+    const q = await blobsCol().where('owner', '==', ownerBucket).get();
+    let total = 0;
+    for (const doc of q.docs) {
+      total += Number(doc.data()?.size ?? 0);
+    }
+    return total;
+  };
+
+  return {
+    async reserveBlob(blobId, ownerBucket, sizeBytes, limits) {
+      const existing = await readMeta(blobId);
+      if (existing) {
+        return existing.owner === ownerBucket ? 'duplicate' : 'conflict';
+      }
+      if (limits?.maxOwnerBytes !== undefined) {
+        const used = await ownerBytesUsed(ownerBucket);
+        if (used + sizeBytes > limits.maxOwnerBytes) return 'quota';
+      }
+      await blobsCol().doc(blobId).set({
+        owner: ownerBucket,
+        size: sizeBytes,
+        recipients: limits?.recipients ? [...new Set(limits.recipients)] : [],
+        ...(limits?.expiresAt !== undefined ? { expires_at: limits.expiresAt } : {}),
+      });
+      return 'stored';
+    },
+
+    async put(blobId, bytes, ownerBucket, limits) {
+      const existing = await readMeta(blobId);
+      if (existing) {
+        if (existing.owner !== ownerBucket) return 'conflict';
+        fallbackBytes.set(blobId, new Uint8Array(bytes));
+        return 'duplicate';
+      }
+      if (limits?.maxOwnerBytes !== undefined) {
+        const used = await ownerBytesUsed(ownerBucket);
+        if (used + bytes.byteLength > limits.maxOwnerBytes) return 'quota';
+      }
+      await blobsCol().doc(blobId).set({
+        owner: ownerBucket,
+        size: bytes.byteLength,
+        recipients: limits?.recipients ? [...new Set(limits.recipients)] : [],
+        ...(limits?.expiresAt !== undefined ? { expires_at: limits.expiresAt } : {}),
+      });
+      fallbackBytes.set(blobId, new Uint8Array(bytes));
+      return 'stored';
+    },
+
+    async get(blobId) {
+      const bytes = fallbackBytes.get(blobId);
+      return bytes ? new Uint8Array(bytes) : null;
+    },
+
+    async getBlobMeta(blobId) {
+      return readMeta(blobId);
+    },
+
+    async ownerOf(blobId) {
+      const meta = await readMeta(blobId);
+      return meta ? meta.owner : null;
+    },
+
+    async canDelete(blobId, callerBucket) {
+      const meta = await readMeta(blobId);
+      if (!meta) return false;
+      return meta.owner === callerBucket || meta.recipients.includes(callerBucket);
+    },
+
+    async ackRecipient(blobId, callerBucket) {
+      const meta = await readMeta(blobId);
+      if (!meta) return 'not_found';
+      if (meta.owner === callerBucket && meta.recipients.length === 0) {
+        await blobsCol().doc(blobId).delete();
+        fallbackBytes.delete(blobId);
+        return 'deleted';
+      }
+      if (!meta.recipients.includes(callerBucket)) {
+        return meta.owner === callerBucket ? 'retained' : 'forbidden';
+      }
+      const remaining = meta.recipients.filter((r) => r !== callerBucket);
+      if (remaining.length === 0) {
+        await blobsCol().doc(blobId).delete();
+        fallbackBytes.delete(blobId);
+        return 'deleted';
+      }
+      await blobsCol().doc(blobId).set({ recipients: remaining }, { merge: true });
+      return 'retained';
+    },
+
+    async delete(blobId) {
+      const existing = await readMeta(blobId);
+      if (!existing) return false;
+      await blobsCol().doc(blobId).delete();
+      fallbackBytes.delete(blobId);
+      return true;
     },
   };
 }

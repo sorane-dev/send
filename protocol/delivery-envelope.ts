@@ -1121,14 +1121,27 @@ export interface EncryptedBlobChunk {
 
 export async function* encryptBlobChunks(
   plainStream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
-  meta: { docId: string; filename: string; mimeType: string; chunkSize?: number },
+  meta: {
+    docId: string;
+    filename: string;
+    mimeType: string;
+    chunkSize?: number;
+    rawKey?: Uint8Array;
+    noncePrefix?: Uint8Array;
+  },
 ): AsyncGenerator<EncryptedBlobChunk, DeliveryBlobRef> {
   const chunkSize = meta.chunkSize ?? DEFAULT_BLOB_CHUNK_SIZE;
   if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
     throw new Error(`Invalid chunkSize: ${chunkSize}`);
   }
-  const rawKey = crypto.getRandomValues(new Uint8Array(32));
-  const noncePrefix = crypto.getRandomValues(new Uint8Array(8));
+  const rawKey = meta.rawKey ?? crypto.getRandomValues(new Uint8Array(32));
+  const noncePrefix = meta.noncePrefix ?? crypto.getRandomValues(new Uint8Array(8));
+  if (rawKey.byteLength !== 32) {
+    throw new Error(`Expected 32-byte rawKey, got ${rawKey.byteLength}`);
+  }
+  if (noncePrefix.byteLength !== 8) {
+    throw new Error(`Expected 8-byte noncePrefix, got ${noncePrefix.byteLength}`);
+  }
   const key = await crypto.subtle.importKey(
     'raw',
     toArrayBuffer(rawKey),

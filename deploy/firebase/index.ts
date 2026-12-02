@@ -6,8 +6,11 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { onRequest } from 'firebase-functions/v2/https';
 import { deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
 import {
+  createFirestoreBlobStore,
   createFirestoreDeliveryRelayStore,
   createFirestoreDeliveryThreadStore,
+  createFirestoreNotificationStore,
+  createFirestoreReceiptStore,
   type FirestoreLike,
 } from './firestore-delivery-store.js';
 
@@ -15,6 +18,9 @@ initializeApp();
 const db = getFirestore() as unknown as FirestoreLike;
 const store = createFirestoreDeliveryRelayStore(db);
 const threadStore = createFirestoreDeliveryThreadStore(db);
+const blobStore = createFirestoreBlobStore(db);
+const notificationStore = createFirestoreNotificationStore(db);
+const receiptStore = createFirestoreReceiptStore(db);
 
 export const deliveryRelay = onRequest({ cors: false, region: 'asia-northeast1' }, async (req, res) => {
   const protocol = req.headers['x-forwarded-proto'] || 'https';
@@ -38,8 +44,12 @@ export const deliveryRelay = onRequest({ cors: false, region: 'asia-northeast1' 
   });
 
   const webRes = await dispatchDeliveryRelay(webReq, store, {
-    ...deliveryRelayOptionsFromEnv(process.env),
-    threadStore,
+    ...deliveryRelayOptionsFromEnv(process.env, {
+      blobStore,
+      threadStore,
+      notificationStore,
+      receiptStore,
+    }),
   });
   if (!webRes) {
     res.status(404).json({ error: 'not_found' });

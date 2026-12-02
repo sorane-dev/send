@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   createSignedManifest,
   decryptBlobBytes,
+  decryptBlobChunks,
   encryptBlobBytes,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
@@ -14,9 +15,15 @@ import {
   BlobQuarantinedError,
   buildChallengeHeaders,
   downloadBlobFromRef,
+  uploadEncryptedBlobChunksViaMultipart,
   validateSafeHttpsUrl,
   verifyOid4vpPullResponse,
 } from '../protocol/delivery-client.js';
+import {
+  createFirestoreBlobStore,
+  createFirestoreNotificationStore,
+  createFirestoreReceiptStore,
+} from '../deploy/firebase/firestore-delivery-store.js';
 import {
   MAX_SUBSCRIPTIONS_PER_BUCKET,
   createMemoryBlobStore,
@@ -349,4 +356,206 @@ test('OID4VP Push policy gates presign-upload & submit, and Pull verifier blocks
     ok: false,
     reason: 'nonce_replayed',
   });
+});
+
+test('GET /inbox/stream rejects query-string tokens on WebSocket upgrade (ws_query_token_forbidden)', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const base = 'https://relay.example.jp/api/delivery/v1';
+
+  const wsWithAccessToken = await dispatchDeliveryRelay(
+    new Request(`${base}/inbox/stream?access_token=sdd_sess_leaked`, {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    }),
+    store,
+  );
+  assert.equal(wsWithAccessToken?.status, 400);
+  assert.equal((await wsWithAccessToken?.json()).error, 'ws_query_token_forbidden');
+
+  const wsWithToken = await dispatchDeliveryRelay(
+    new Request(`${base}/inbox/stream?token=secret`, {
+      method: 'GET',
+      headers: { upgrade: 'websocket' },
+    }),
+    store,
+  );
+  assert.equal(wsWithToken?.status, 400);
+  assert.equal((await wsWithToken?.json()).error, 'ws_query_token_forbidden');
+});
+
+test('Firebase Firestore NotificationStore, ReceiptStore, and BlobStore support full relay parity', async () => {
+  const collections = new Map();
+  const makeQuery = (colMap, filters = []) => ({
+    where(field, op, value) {
+      return makeQuery(colMap, [...filters, { field, op, value }]);
+    },
+    orderBy() {
+      return makeQuery(colMap, filters);
+    },
+    async get() {
+      const docs = [];
+      for (const data of colMap.values()) {
+        const match = filters.every(({ field, op, value }) => {
+          if (op === '==') return data[field] === value;
+          if (op === '>=') return Number(data[field]) >= Number(value);
+          if (op === 'array-contains') return Array.isArray(data[field]) && data[field].includes(value);
+          return false;
+        });
+        if (match) docs.push({ data: () => ({ ...data }) });
+      }
+      return { docs };
+    },
+  });
+  const fakeDb = {
+    collection(name) {
+      if (!collections.has(name)) collections.set(name, new Map());
+      const colMap = collections.get(name);
+      return {
+        doc(id) {
+          return {
+            async get() {
+              const val = colMap.get(id);
+              return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
+            },
+            async set(data, opts) {
+              const prev = opts?.merge ? (colMap.get(id) ?? {}) : {};
+              colMap.set(id, { ...prev, ...data });
+            },
+            async delete() {
+              colMap.delete(id);
+            },
+          };
+        },
+        where(field, op, value) {
+          return makeQuery(colMap, [{ field, op, value }]);
+        },
+      };
+    },
+  };
+
+  const notifStore = createFirestoreNotificationStore(fakeDb);
+  const receiptStore = createFirestoreReceiptStore(fakeDb);
+  const blobStore = createFirestoreBlobStore(fakeDb);
+
+  const alice = 'a'.repeat(64);
+  const bob = 'b'.repeat(64);
+  const carol = 'c'.repeat(64);
+  const blobId = 'd'.repeat(64);
+  const envId = 'e'.repeat(64);
+
+  // Notifications
+  await notifStore.putSubscription({
+    subscription_id: 'sub_fb_1',
+    recipient_bucket: bob,
+    channel: 'webhook',
+    endpoint: 'https://hooks.example.jp/fb',
+    created_at: 1000,
+  });
+  assert.equal((await notifStore.listSubscriptions(bob)).length, 1);
+  assert.equal(await notifStore.deleteSubscription(bob, 'sub_fb_1'), true);
+  assert.equal((await notifStore.listSubscriptions(bob)).length, 0);
+
+  // Receipts
+  await receiptStore.upsertReceipt(envId, { recipient_bucket: bob, sender_bucket: alice, updated_at: 100 });
+  assert.equal((await receiptStore.getReceipts(envId))?.recipient_bucket, bob);
+
+  // Blob metadata reservation + CC reference-counted ACK
+  assert.equal(
+    await blobStore.reserveBlob(blobId, alice, 4096, { maxOwnerBytes: 8192, recipients: [bob, carol] }),
+    'stored',
+  );
+  assert.equal(await blobStore.reserveBlob(blobId, bob, 4096), 'conflict');
+  assert.equal(await blobStore.reserveBlob('1'.repeat(64), alice, 5000, { maxOwnerBytes: 8192 }), 'quota');
+  assert.deepEqual((await blobStore.getBlobMeta(blobId))?.recipients, [bob, carol]);
+  assert.equal(await blobStore.ackRecipient(blobId, bob), 'retained');
+  assert.equal(await blobStore.ackRecipient(blobId, carol), 'deleted');
+  assert.equal(await blobStore.getBlobMeta(blobId), null);
+});
+
+test('uploadEncryptedBlobChunksViaMultipart streams in 2 constant-memory passes with bounded parallel PUTs', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const blobStore = createMemoryBlobStore();
+  const base = 'https://relay.example.jp/api/delivery/v1';
+  const relay = { priority: 1, url: base, provider: 'cloudflare' };
+  const s3Parts = new Map();
+  let assembledObject = null;
+
+  const sender = await generateSigningKeyPair();
+  const recipient = await generateSigningKeyPair();
+  const recipientBucket = await keyHashFromDid(recipient.did);
+
+  const fetchImpl = async (input, init = {}) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    const u = new URL(req.url);
+    if (u.origin === 'https://s3.example.jp') {
+      if (req.method === 'POST' && u.searchParams.has('uploads')) {
+        return new Response('<InitiateMultipartUploadResult><UploadId>up-2pass</UploadId></InitiateMultipartUploadResult>', {
+          status: 200,
+        });
+      }
+      if (req.method === 'PUT' && u.searchParams.has('partNumber')) {
+        const pn = Number(u.searchParams.get('partNumber'));
+        const buf = new Uint8Array(await req.arrayBuffer());
+        // Simulate out-of-order network completion
+        await new Promise((r) => setTimeout(r, (5 - pn) * 2));
+        s3Parts.set(pn, buf);
+        return new Response('', { status: 200, headers: { etag: `"etag-${pn}"` } });
+      }
+      if (req.method === 'POST' && u.searchParams.has('uploadId')) {
+        const xml = await req.text();
+        const partNums = [...xml.matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map((m) => Number(m[1]));
+        // Must be strictly ascending after client sort
+        assert.deepEqual(partNums, [...partNums].sort((a, b) => a - b));
+        const ordered = partNums.map((n) => s3Parts.get(n));
+        const total = ordered.reduce((acc, p) => acc + p.byteLength, 0);
+        const combined = new Uint8Array(total);
+        let off = 0;
+        for (const p of ordered) {
+          combined.set(p, off);
+          off += p.byteLength;
+        }
+        assembledObject = combined;
+        return new Response('<CompleteMultipartUploadResult/>', { status: 200 });
+      }
+    }
+    return dispatchDeliveryRelay(req, store, {
+      blobStore,
+      s3Presign: {
+        endpoint: 'https://s3.example.jp',
+        bucket: 'send-relay-blobs',
+        region: 'auto',
+        accessKeyId: 'AKIA_TEST',
+        secretAccessKey: 'SECRET_TEST',
+      },
+      fetchImpl,
+    });
+  };
+
+  // 100 KiB synthetic payload split into 24 KiB chunks (5 parts) via Blob (2-pass constant-memory)
+  const plainBytes = new Uint8Array(100 * 1024);
+  for (let i = 0; i < plainBytes.length; i++) plainBytes[i] = (i * 31) & 0xff;
+  const plainBlob = new Blob([plainBytes]);
+
+  const ref = await uploadEncryptedBlobChunksViaMultipart(
+    relay,
+    plainBlob,
+    {
+      docId: 'doc-2pass-blob',
+      filename: 'large.bin',
+      mimeType: 'application/octet-stream',
+      totalPlainBytesEstimate: plainBytes.byteLength,
+      chunkSize: 24 * 1024,
+    },
+    {
+      fetchImpl,
+      auth: { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
+      recipientBuckets: [recipientBucket],
+      concurrency: 3,
+    },
+  );
+
+  assert.equal(ref.chunk_count, 5);
+  assert.ok(assembledObject);
+  const restored = await decryptBlobBytes(assembledObject, ref, 'doc-2pass-blob');
+  assert.deepEqual(restored, plainBytes);
 });

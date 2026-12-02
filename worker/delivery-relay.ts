@@ -2326,9 +2326,12 @@ export async function dispatchDeliveryRelay(
 
   if (url.pathname === '/api/delivery/v1/inbox/stream' && request.method === 'GET') {
     const isWebSocket = (request.headers.get('upgrade') ?? '').toLowerCase() === 'websocket';
+    if (isWebSocket && (url.searchParams.has('access_token') || url.searchParams.has('token'))) {
+      return jsonResponse({ error: 'ws_query_token_forbidden' }, 400);
+    }
     const hasAuthAttempt =
       Boolean(request.headers.get('authorization')) ||
-      Boolean(url.searchParams.get('access_token')) ||
+      (!isWebSocket && Boolean(url.searchParams.get('access_token'))) ||
       Boolean(request.headers.get('x-delivery-did'));
 
     let authResult: { did: string; bucket: string } | null = null;

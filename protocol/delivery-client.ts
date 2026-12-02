@@ -1198,37 +1198,89 @@ export function verifyOid4vpPullResponse(
   return { ok: true };
 }
 
+function blobToChunkStream(blob: Blob, chunkSize: number): AsyncIterable<Uint8Array> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      if (blob.size === 0) {
+        yield new Uint8Array(0);
+        return;
+      }
+      for (let offset = 0; offset < blob.size; offset += chunkSize) {
+        const slice = blob.slice(offset, Math.min(offset + chunkSize, blob.size));
+        yield new Uint8Array(await slice.arrayBuffer());
+      }
+    },
+  };
+}
+
+export type MultipartPlainSource =
+  | AsyncIterable<Uint8Array>
+  | Iterable<Uint8Array>
+  | (() => AsyncIterable<Uint8Array> | Iterable<Uint8Array>)
+  | Blob;
+
 export async function uploadEncryptedBlobChunksViaMultipart(
   relay: RelayEndpoint,
-  plainStream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  plainSource: MultipartPlainSource,
   meta: { docId: string; filename: string; mimeType: string; totalPlainBytesEstimate: number; chunkSize?: number },
   options: {
     fetchImpl?: FetchLike;
     auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
     recipientBuckets?: string[];
+    concurrency?: number;
   },
 ): Promise<DeliveryBlobRef> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const base = normalizeRelayBase(relay.url);
   const recipientBuckets = (options.recipientBuckets ?? []).filter((b) => /^[a-f0-9]{64}$/.test(b));
+  const concurrency = Math.max(1, Math.min(8, Math.floor(options.concurrency ?? 3)));
+  const effectiveChunkSize = meta.chunkSize ?? 5 * 1024 * 1024;
 
-  // Pre-compute deterministic placeholder key or stream chunks after encrypting?
-  // Note: S3 multipart requires blob_id up front. When streaming unknown size or avoiding double-pass,
-  // callers can use a random 32-byte hex upload_key as blob_id or pass a deterministic hash.
-  // Here we generate encrypted chunks in a single pass using a temporary stream or 2-pass over File.slice().
-  const chunks: EncryptedBlobChunk[] = [];
-  const gen = encryptBlobChunks(plainStream, meta);
-  let ref: DeliveryBlobRef;
-  while (true) {
-    const step = await gen.next();
-    if (step.done) {
-      ref = step.value;
-      break;
+  const isBlobSource = (s: MultipartPlainSource): s is Blob =>
+    typeof Blob !== 'undefined' && s instanceof Blob;
+  const isReplayable = typeof plainSource === 'function' || isBlobSource(plainSource);
+  const openStream = (): AsyncIterable<Uint8Array> | Iterable<Uint8Array> => {
+    if (typeof plainSource === 'function') return plainSource();
+    if (isBlobSource(plainSource)) {
+      return blobToChunkStream(plainSource, effectiveChunkSize);
     }
-    chunks.push(step.value);
+    return plainSource;
+  };
+
+  let ref: DeliveryBlobRef;
+  let totalCipherBytes = 0;
+  let bufferedChunks: EncryptedBlobChunk[] | null = null;
+  let rawKey: Uint8Array | undefined;
+  let noncePrefix: Uint8Array | undefined;
+
+  if (isReplayable) {
+    // True constant-memory Pass 1: derive deterministic blob_id & totalCipherBytes without retaining chunks.
+    rawKey = crypto.getRandomValues(new Uint8Array(32));
+    noncePrefix = crypto.getRandomValues(new Uint8Array(8));
+    const pass1 = encryptBlobChunks(openStream(), { ...meta, rawKey, noncePrefix });
+    while (true) {
+      const step = await pass1.next();
+      if (step.done) {
+        ref = step.value;
+        break;
+      }
+      totalCipherBytes += step.value.encryptedChunk.byteLength;
+    }
+  } else {
+    // Single-use iterable fallback: buffer encrypted chunks once to know blob_id up front.
+    bufferedChunks = [];
+    const gen = encryptBlobChunks(openStream(), meta);
+    while (true) {
+      const step = await gen.next();
+      if (step.done) {
+        ref = step.value;
+        break;
+      }
+      totalCipherBytes += step.value.encryptedChunk.byteLength;
+      bufferedChunks.push(step.value);
+    }
   }
 
-  const totalCipherBytes = chunks.reduce((acc, c) => acc + c.encryptedChunk.byteLength, 0);
   const initChallenge = await buildChallengeHeaders(
     options.auth.rootPrivateJwk,
     options.auth.rootPublicJwk,
@@ -1249,47 +1301,81 @@ export async function uploadEncryptedBlobChunksViaMultipart(
   }
   const { upload_id: uploadId } = (await initRes.json()) as { upload_id: string };
 
+  const uploadOneChunk = async (chunk: EncryptedBlobChunk): Promise<{ part_number: number; etag: string }> => {
+    const partNumber = chunk.chunkIndex + 1;
+    const partChallenge = await buildChallengeHeaders(
+      options.auth.rootPrivateJwk,
+      options.auth.rootPublicJwk,
+      base,
+      fetchImpl,
+    );
+    const partRes = await fetchImpl(`${base}/blobs/multipart/presign-part`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...partChallenge },
+      body: JSON.stringify({
+        blob_id: ref.blob_id,
+        upload_id: uploadId,
+        part_number: partNumber,
+        part_size_bytes: chunk.encryptedChunk.byteLength,
+        sha256_base64: chunk.sha256Base64,
+      }),
+    });
+    if (!partRes.ok) {
+      throw new Error(`Presign part ${partNumber} failed: ${partRes.status}`);
+    }
+    const { upload_url, required_headers } = (await partRes.json()) as {
+      upload_url: string;
+      required_headers?: Record<string, string>;
+    };
+    const copy = new Uint8Array(chunk.encryptedChunk.byteLength);
+    copy.set(chunk.encryptedChunk);
+    const s3Put = await fetchImpl(upload_url, {
+      method: 'PUT',
+      headers: { ...(required_headers ?? {}) },
+      body: copy.buffer,
+    });
+    if (!s3Put.ok) {
+      throw new Error(`S3 part ${partNumber} PUT failed: ${s3Put.status}`);
+    }
+    const etag = s3Put.headers.get('etag') ?? `"part-${partNumber}"`;
+    return { part_number: partNumber, etag };
+  };
+
   const completedParts: Array<{ part_number: number; etag: string }> = [];
   try {
-    for (const chunk of chunks) {
-      const partNumber = chunk.chunkIndex + 1;
-      const partChallenge = await buildChallengeHeaders(
-        options.auth.rootPrivateJwk,
-        options.auth.rootPublicJwk,
-        base,
-        fetchImpl,
-      );
-      const partRes = await fetchImpl(`${base}/blobs/multipart/presign-part`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...partChallenge },
-        body: JSON.stringify({
-          blob_id: ref.blob_id,
-          upload_id: uploadId,
-          part_number: partNumber,
-          part_size_bytes: chunk.encryptedChunk.byteLength,
-          sha256_base64: chunk.sha256Base64,
-        }),
-      });
-      if (!partRes.ok) {
-        throw new Error(`Presign part ${partNumber} failed: ${partRes.status}`);
+    const chunkSource: AsyncIterable<EncryptedBlobChunk> = bufferedChunks
+      ? {
+          async *[Symbol.asyncIterator]() {
+            for (const c of bufferedChunks!) yield c;
+          },
+        }
+      : encryptBlobChunks(openStream(), { ...meta, rawKey, noncePrefix });
+
+    // Upload with bounded concurrency so at most `concurrency` encrypted chunks exist in memory simultaneously.
+    const inFlight = new Set<Promise<void>>();
+    let firstError: unknown = null;
+
+    for await (const chunk of chunkSource) {
+      if (firstError) break;
+      const p = uploadOneChunk(chunk)
+        .then((part) => {
+          completedParts.push(part);
+        })
+        .catch((err) => {
+          if (!firstError) firstError = err;
+        })
+        .finally(() => {
+          inFlight.delete(p);
+        });
+      inFlight.add(p);
+      if (inFlight.size >= concurrency) {
+        await Promise.race(inFlight);
       }
-      const { upload_url, required_headers } = (await partRes.json()) as {
-        upload_url: string;
-        required_headers?: Record<string, string>;
-      };
-      const copy = new Uint8Array(chunk.encryptedChunk.byteLength);
-      copy.set(chunk.encryptedChunk);
-      const s3Put = await fetchImpl(upload_url, {
-        method: 'PUT',
-        headers: { ...(required_headers ?? {}) },
-        body: copy.buffer,
-      });
-      if (!s3Put.ok) {
-        throw new Error(`S3 part ${partNumber} PUT failed: ${s3Put.status}`);
-      }
-      const etag = s3Put.headers.get('etag') ?? `"part-${partNumber}"`;
-      completedParts.push({ part_number: partNumber, etag });
     }
+    await Promise.all(inFlight);
+    if (firstError) throw firstError;
+
+    completedParts.sort((a, b) => a.part_number - b.part_number);
 
     const completeChallenge = await buildChallengeHeaders(
       options.auth.rootPrivateJwk,
