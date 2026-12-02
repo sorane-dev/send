@@ -1,8 +1,9 @@
 # Send
 
 Send is the Sorane distributed document delivery relay and client protocol.
-The public relay and developer guides are available at
-[send.sorane.dev](https://send.sorane.dev). It implements `/api/delivery/v1` for signed endpoint manifests, recipient
+The product overview and developer guides are available at
+[send.sorane.dev](https://send.sorane.dev). The relay implements `/api/delivery/v1`
+for signed endpoint manifests, recipient
 discovery, encrypted envelopes and blobs, and delivery threads. The client
 seals and opens encrypted documents.
 
@@ -35,7 +36,9 @@ data require a separate cutover.
 
 Build the product and developer pages with `npm run build:site`. The build
 renders the API reference from the checked-in OpenAPI and publishes both
-schema files alongside it. To deploy to the configured Cloudflare account,
+schema files alongside it. The published OpenAPI points to the local relay.
+The site deployment leaves the relay disabled. The local Worker command
+enables it for development. To deploy to the configured Cloudflare account,
 build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
 available.
 

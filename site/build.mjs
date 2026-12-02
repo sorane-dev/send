@@ -7,7 +7,7 @@ const repository = 'https://github.com/sorane-dev/send';
 const schemas = 'docs/schemas/';
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
-const publicBase = 'https://send.sorane.dev' + base;
+const localBase = 'http://localhost:8080' + base;
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
@@ -50,7 +50,7 @@ const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'So
     <section class="hero"><div class="shell hero-inner">
       <div>
         <h1>暗号化した文書を、<br>宛先へ。</h1>
-        <p class="intro">Sorane Send は、文書と添付を届ける分散型の配信基盤です。送信側で暗号化し、受信側で復号します。アプリから公開リレーに接続でき、自分のリレーも運用できます。</p>
+        <p class="intro">Sorane Send は、文書と添付を届ける分散型の配信基盤です。送信側で暗号化し、受信側で復号します。開発中のアプリからは、手元で起動したリレーに接続できます。</p>
         <div class="actions">
           <a class="button" href="/developers/">開発者ガイド</a>
           <a class="button secondary" href="${repository}">GitHub</a>
@@ -74,8 +74,8 @@ const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'So
       </div>
     </div></section>
     <section class="section endpoint"><div class="shell">
-      <div><h2>公開リレー</h2><p><a href="/developers/reference/">API の契約と認証を確認する</a></p></div>
-      <code>${publicBase}</code>
+      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a></p></div>
+      <p><a href="/developers/reference/">API リファレンス</a></p>
     </div></section>
   </main>`, '/');
 
@@ -107,9 +107,8 @@ npm start</code></pre>
         <p><a href="${repository}/blob/main/examples/quickstart.mjs">サンプルコードを読む</a></p>
       </section>
       <section>
-        <h2>公開リレーに接続する</h2>
-        <p>公開リレーのベース URL は <code>${publicBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
-        <p>HTTP クライアントから接続する場合は、<code>User-Agent</code> にアプリ名とバージョンを設定してください。Cloudflare がライブラリ既定の値を拒否することがあります。</p>
+        <h2>アプリから接続する</h2>
+        <p>ローカルリレーのベース URL は <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
         <p>Inbox の取得や受領確認では鍵の所有証明が必要です。チャレンジは一度だけ使用できます。再試行では新しいチャレンジを取り、同じ文書の再送時は封筒 ID を維持します。</p>
         <p><a href="/developers/reference/">API リファレンスへ</a></p>
       </section>
@@ -146,7 +145,7 @@ const reference = page('API リファレンス | Sorane Send', 'Sorane Send の 
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>API リファレンス</h1>
-      <p>ベース URL <code>${publicBase}</code></p>
+      <p>ローカルリレーのベース URL <code>${localBase}</code></p>
       <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a></p>
       <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。リクエストの上限を超えた場合は <code>413</code>、Blob の保存枠を超えた場合は <code>507</code> が返ります。Blob は１件 25 MiB までです。</p>
     </header>
@@ -179,6 +178,9 @@ await Promise.all([
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n",
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   output('assets/site.css', (target) => copyFile(new URL('site/site.css', root), target)),
-  ...['delivery-relay-v1.openapi.json', 'delivery-protocol-v2.schema.json'].map((file) =>
-    output('developers/spec/' + file, (target) => copyFile(new URL(schemas + file, root), target))),
+  output('developers/spec/delivery-relay-v1.openapi.json', (target) => writeFile(target, JSON.stringify({
+    ...openapi, servers: [{ url: localBase, description: 'Local SQLite relay' }],
+  }, null, 2) + '\n')),
+  output('developers/spec/delivery-protocol-v2.schema.json', (target) =>
+    copyFile(new URL(schemas + 'delivery-protocol-v2.schema.json', root), target)),
 ]);

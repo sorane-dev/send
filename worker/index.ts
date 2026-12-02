@@ -637,12 +637,20 @@ export function createDurableDeliveryThreadStore(
   };
 }
 
+interface DeliveryWorkerEnv extends CloudflareEnv {
+  DELIVERY_RELAY_ENABLED?: string;
+}
+
 export default {
-  async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
+  async fetch(request: Request, env: DeliveryWorkerEnv): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
       const headers = { 'cache-control': 'no-store', 'content-type': 'application/json' };
       return new Response(request.method === 'HEAD' ? null : JSON.stringify({ status: 'ok' }), { headers });
+    }
+
+    if (env.DELIVERY_RELAY_ENABLED !== 'true') {
+      return Response.json({ error: 'not_found' }, { status: 404, headers: { 'cache-control': 'no-store' } });
     }
 
     const response = await dispatchDeliveryRelay(
@@ -655,4 +663,4 @@ export default {
     );
     return response ?? Response.json({ error: 'not_found' }, { status: 404 });
   },
-} satisfies ExportedHandler<CloudflareEnv>;
+} satisfies ExportedHandler<DeliveryWorkerEnv>;

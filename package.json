@@ -14,7 +14,7 @@
     "check:worker": "wrangler types worker-configuration.d.ts --env-interface CloudflareEnv && tsc -p worker/tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node deploy/container/server.mjs",
-    "dev:worker": "npm run build:site && wrangler dev --local",
+    "dev:worker": "npm run build:site && wrangler dev --local --var DELIVERY_RELAY_ENABLED:true",
     "build:site": "node site/build.mjs"
   },
   "dependencies": {
