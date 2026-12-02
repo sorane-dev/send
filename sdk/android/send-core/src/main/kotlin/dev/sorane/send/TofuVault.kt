@@ -20,6 +20,8 @@ class TofuVault(
 ) {
     fun get(alias: String): TofuEntry? = entries[alias]
 
+    fun allEntries(): List<TofuEntry> = entries.values.toList()
+
     fun pinOrVerify(
         alias: String,
         did: String,

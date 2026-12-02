@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 rootProject.name = "sorane-send-android-sdk"
 include(":send-core")
 include(":send-android")
+include(":app")
