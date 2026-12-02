@@ -10,3 +10,4 @@
 /firebase-debug*.log
 /dist/
 /target/
+/bom-out/

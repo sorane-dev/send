@@ -1,0 +1,1818 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:79a16e1c-31ce-5ea8-bd30-b97686755498",
+  "version": 1,
+  "metadata": {
+    "lifecycles": [
+      {
+        "phase": "build"
+      }
+    ],
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "bom-ref": "tool:sorane-send-bom-generator",
+          "group": "@sorane-dev",
+          "name": "send-bom-generator",
+          "version": "1.0.0",
+          "description": "Deterministic CycloneDX 1.6 SBOM/CBOM generator for Sorane Send"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "bom-ref": "pkg:github/sorane-dev/send@0.1.0",
+      "group": "@sorane-dev",
+      "name": "send",
+      "version": "0.1.0",
+      "description": "Distributed document delivery relay and client protocol",
+      "purl": "pkg:github/sorane-dev/send@0.1.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/sorane-dev/send"
+        },
+        {
+          "type": "website",
+          "url": "https://send.sorane.dev"
+        }
+      ],
+      "properties": [
+        {
+          "name": "send:bom-kind",
+          "value": "cbom"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:aes-256-gcm",
+      "name": "AES-256-GCM",
+      "description": "256-bit AES in Galois/Counter Mode AEAD (COSE alg 3, 96-bit IV, 128-bit authentication tag). Used for COSE content encryption, KEK wrapping, single & chunked blob encryption, and local vault wrapping.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.1.46",
+        "algorithmProperties": {
+          "primitive": "ae",
+          "parameterSetIdentifier": "256",
+          "mode": "gcm",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "encrypt",
+            "decrypt",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/cose-envelope.ts",
+            "symbol": "AES-GCM"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_A256GCM"
+          },
+          {
+            "location": "protocol/findability.ts",
+            "symbol": "wrapVaultWithPrfSecret"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "Aes256Gcm"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs",
+            "symbol": "ChunkEncryptor"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "3"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-symmetric"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ecdh-es-p256",
+      "name": "ECDH-ES-P256 (ECDH-ES+HKDF-256)",
+      "description": "NIST P-256 Ephemeral-Static ECDH key agreement (COSE alg -29). Legacy/fallback KEM used only when recipient manifest lacks an X-Wing key; never co-wrapped with X-Wing to preserve HNDL security.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.10045.3.1.7",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "P-256",
+          "curve": "secp256r1",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/cose-envelope.ts",
+            "symbol": "ALG_ECDH_ES_HKDF_256"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "ENCRYPTION_ALG_ECDH_P256"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "COSE_ALG_ECDH_ES_HKDF_256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-29"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "classical-fallback-only"
+        },
+        {
+          "name": "send:hndl-resistant",
+          "value": "false"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ecdsa-p256-sha256",
+      "name": "ECDSA-P256-SHA256 (ES256)",
+      "description": "NIST P-256 ECDSA with SHA-256 (COSE alg -7 / JWS ES256). Default signing algorithm for COSE_Sign1 envelopes, manifests, KeySuccessionCert, W3C VC receipts, VAPID JWT, and SD-JWT key binding.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.10045.4.3.2",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "P-256",
+          "curve": "secp256r1",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_ES256"
+          },
+          {
+            "location": "protocol/delivery-receipt.ts",
+            "symbol": "signCoseSign1WithP256"
+          },
+          {
+            "location": "worker/delivery-relay.ts",
+            "symbol": "ECDSA"
+          },
+          {
+            "location": "worker/notification-dispatcher.ts",
+            "symbol": "buildVapidAuthorization"
+          },
+          {
+            "location": "worker/vc-verifier.ts",
+            "symbol": "ES256"
+          },
+          {
+            "location": "worker/oidc-provider.ts",
+            "symbol": "ES256"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "Es256SigningKeyPair"
+          },
+          {
+            "location": "crates/send-crypto/src/receipt.rs",
+            "symbol": "issue_receipt_credential"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-7"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "classical-migration-candidate"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:fn-dsa-512",
+      "name": "FN-DSA-512 (Falcon-512)",
+      "description": "NIST FIPS 206 (draft) FFT over NTRU-Lattice Digital Signature Algorithm (COSE alg -65539). Optional compact PQC signing algorithm supported in TypeScript protocol.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "512",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 1
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_FN_DSA_512"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_FN_DSA_512"
+          },
+          {
+            "location": "protocol/vendor/fn-dsa.mjs",
+            "symbol": "falcon512"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65539"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-206-draft"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "typescript-only"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:hkdf-sha256",
+      "name": "HKDF-SHA256",
+      "description": "RFC 5869 HKDF with SHA-256. Used for COSE KEK derivation (info: \"sorane.delivery.kek.v2\") and WebAuthn Passkey PRF vault key derivation (info: \"sorane.send.vault.wrap.v1\").",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/cose-envelope.ts",
+            "symbol": "HKDF"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "HKDF"
+          },
+          {
+            "location": "protocol/findability.ts",
+            "symbol": "deriveAesKeyFromPrf"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "derive_kek"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-5869"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-kdf"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:hmac-sha256",
+      "name": "HMAC-SHA256",
+      "description": "RFC 2104 HMAC with SHA-256. Used for AWS SigV4 request/URL signing, CloudEvents webhook HMAC signatures, and tenant-peppered blind person alias derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.2.9",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "tag",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/alias-resolver.ts",
+            "symbol": "derivePersonBlindAlias"
+          },
+          {
+            "location": "worker/s3-presign.ts",
+            "symbol": "hmacSha256"
+          },
+          {
+            "location": "worker/notification-dispatcher.ts",
+            "symbol": "signWebhookHmac"
+          },
+          {
+            "location": "crates/send-crypto/src/sigv4.rs",
+            "symbol": "HmacSha256"
+          },
+          {
+            "location": "crates/send-relay-bin/src/router.rs",
+            "symbol": "Hmac::<Sha256>"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-2104"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-mac"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ml-kem-768",
+      "name": "ML-KEM-768",
+      "description": "NIST FIPS 203 Module-Lattice Key Encapsulation Mechanism (parameter set 768), used as the post-quantum component of X-Wing.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.4.2",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "parameterSetIdentifier": "768",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/xwing.mjs",
+            "symbol": "ml_kem768_x25519"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "MlKem768"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "FIPS-203"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-kem"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:os-csprng",
+      "name": "OS-CSPRNG (WebCrypto getRandomValues / Rust OsRng)",
+      "description": "Platform cryptographic random number generator used for key generation, 256-bit CEK/blob keys, 96-bit GCM nonces, 64-bit chunk nonce prefixes, salts, and auth challenges.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "drbg",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "generate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/cose-envelope.ts",
+            "symbol": "crypto.getRandomValues"
+          },
+          {
+            "location": "protocol/delivery-client.ts",
+            "symbol": "crypto.getRandomValues"
+          },
+          {
+            "location": "protocol/findability.ts",
+            "symbol": "crypto.getRandomValues"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "OsRng"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs",
+            "symbol": "OsRng"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:pbkdf2-hmac-sha256",
+      "name": "PBKDF2-HMAC-SHA256",
+      "description": "RFC 8018 PBKDF2 with HMAC-SHA256 (310,000 iterations, 128-bit random salt). Fallback passphrase KDF for PWA local vault wrapping when WebAuthn PRF is unavailable.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.1.5.12",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "310000",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/findability.ts",
+            "symbol": "deriveAesKeyFromPassphrase"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-8018"
+        },
+        {
+          "name": "send:iterations",
+          "value": "310000"
+        },
+        {
+          "name": "send:usage-scope",
+          "value": "webauthn-prf-fallback-only"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "typescript-only"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:rsassa-pkcs1v15-sha256",
+      "name": "RSASSA-PKCS1-v1_5-SHA256 (RS256)",
+      "description": "RSA PKCS#1 v1.5 with SHA-256 signature verification (verify-only) for external OIDC Identity Providers and Verifiable Credential issuers.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.1.1.11",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "padding": "pkcs1v15",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "verify"
+          ],
+          "classicalSecurityLevel": 112,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "worker/oidc-provider.ts",
+            "symbol": "RSASSA-PKCS1-v1_5"
+          },
+          {
+            "location": "worker/vc-verifier.ts",
+            "symbol": "RSASSA-PKCS1-v1_5"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:usage-scope",
+          "value": "external-issuer-verify-only"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "classical-external-compat"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "typescript-only"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:sha-1-websocket-rfc6455",
+      "name": "SHA-1 (RFC 6455 WebSocket Handshake Only)",
+      "description": "Non-security SHA-1 hash mandated solely by RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.3.14.3.2.26",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "160",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 61,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "Cargo.lock",
+            "symbol": "tungstenite -> sha1"
+          },
+          {
+            "location": "package-lock.json",
+            "symbol": "ws"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:usage-scope",
+          "value": "transitive-rfc6455-non-security"
+        },
+        {
+          "name": "send:first-party-prohibited",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:sha-256",
+      "name": "SHA-256",
+      "description": "NIST FIPS 180-4 SHA-256 hash function. Used for did:jwk key_hash, envelope_id content addressing, blob_id / plain_sha256 integrity, SD-JWT disclosure & sd_hash, AWS SigV4 payload hashing, and rate-limit IP hashing.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.1",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 2
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/cose-envelope.ts",
+            "symbol": "sha256Hex"
+          },
+          {
+            "location": "protocol/delivery-client.ts",
+            "symbol": "SHA-256"
+          },
+          {
+            "location": "worker/s3-presign.ts",
+            "symbol": "sha256Hex"
+          },
+          {
+            "location": "worker/vc-verifier.ts",
+            "symbol": "sd_hash"
+          },
+          {
+            "location": "worker/index.ts",
+            "symbol": "SHA-256"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "key_hash_from_did"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs",
+            "symbol": "Sha256"
+          },
+          {
+            "location": "crates/send-crypto/src/sigv4.rs",
+            "symbol": "Sha256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "FIPS-180-4"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:sha3-256",
+      "name": "SHA3-256",
+      "description": "NIST FIPS 202 Keccak SHA3-256 hash function used as the X-Wing KEM combiner with domain label \"\\./^\\\\\".",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.8",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 2
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/xwing.mjs",
+            "symbol": "ml_kem768_x25519"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "Sha3_256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "FIPS-202"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:slh-dsa-sha2-128f",
+      "name": "SLH-DSA-SHA2-128f",
+      "description": "NIST FIPS 205 Stateless Hash-Based Digital Signature Algorithm (COSE alg -65538). Optional PQC signing algorithm supported in TypeScript protocol.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.21",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "SHA2-128f",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 1
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_SLH_DSA_SHA2_128F"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_SLH_DSA_SHA2_128F"
+          },
+          {
+            "location": "protocol/vendor/slh-dsa.mjs",
+            "symbol": "slh_dsa_sha2_128f"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65538"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-205"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "typescript-only"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:x-wing",
+      "name": "X-Wing (ML-KEM-768 + X25519 + SHA3-256)",
+      "description": "Post-quantum hybrid Key Encapsulation Mechanism combining ML-KEM-768 and X25519 via SHA3-256 combiner (COSE alg -65537). Exclusive recipient wrapping enforces Harvest-Now-Decrypt-Later (HNDL) protection.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "combiner",
+          "parameterSetIdentifier": "ML-KEM-768+X25519",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "ENCRYPTION_ALG_XWING"
+          },
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "COSE_ALG_XWING"
+          },
+          {
+            "location": "protocol/vendor/xwing.mjs",
+            "symbol": "ml_kem768_x25519"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "xwing_combine"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65537"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "hybrid-kem"
+        },
+        {
+          "name": "send:hndl-resistant",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:x25519",
+      "name": "X25519",
+      "description": "RFC 7748 Curve25519 Diffie-Hellman key agreement, used exclusively as the classical component within X-Wing hybrid KEM.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.3.101.110",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "curve": "Curve25519",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/xwing.mjs",
+            "symbol": "ml_kem768_x25519"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "X25519StaticSecret"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-7748"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "classical-hybrid-component"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:material:cek-and-blob-key",
+      "name": "Ephemeral Content Encryption Key (CEK) & Blob Symmetric Key",
+      "description": "Freshly generated 256-bit random AES-256-GCM symmetric key per COSE envelope and per encrypted blob, wrapped to recipients via X-Wing/ECDH KEK and zeroized after use in Rust.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "secret-key",
+          "state": "active",
+          "algorithmRef": "crypto:alg:aes-256-gcm",
+          "size": 256,
+          "format": "raw"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-client.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs",
+            "symbol": "BlobSymmetricKey"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:material:hmac-and-s3-secrets",
+      "name": "S3 SigV4 / Webhook / Alias Pepper Shared Secrets",
+      "description": "Deployment-configured secrets for AWS SigV4 presigning, CloudEvents webhook HMAC-SHA256, and tenant blind alias pepper. Protected via Rust ZeroizeOnDrop.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "secret-key",
+          "state": "active",
+          "algorithmRef": "crypto:alg:hmac-sha256",
+          "format": "raw"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-crypto/src/sigv4.rs",
+            "symbol": "S3PresignConfig"
+          },
+          {
+            "location": "worker/s3-presign.ts"
+          },
+          {
+            "location": "worker/notification-dispatcher.ts"
+          },
+          {
+            "location": "protocol/alias-resolver.ts"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:material:recipient-encryption-key",
+      "name": "Recipient Encryption Private Key (X-Wing / P-256)",
+      "description": "Per-device/recipient decapsulation private key (X-Wing ML-KEM-768+X25519 preferred, P-256 fallback). Zeroized on drop in Rust.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "state": "active",
+          "algorithmRef": "crypto:alg:x-wing",
+          "format": "JWK",
+          "securedBy": {
+            "mechanism": "Software-Wrapped-Vault + Rust ZeroizeOnDrop",
+            "algorithmRef": "crypto:alg:aes-256-gcm"
+          }
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "EncryptionPrivateKey"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:material:relay-receipt-issuer-key",
+      "name": "Relay Receipt Issuer Signing Key (ES256)",
+      "description": "Relay-managed ES256 private key persisted in Cloudflare Durable Object / SQLite storage for issuing SubmissionReceiptCredential and RelayDeliveryReceiptCredential.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "state": "active",
+          "algorithmRef": "crypto:alg:ecdsa-p256-sha256",
+          "size": 256,
+          "format": "JWK"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "worker/delivery-relay.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/receipt.rs"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:material:root-signing-key",
+      "name": "Root Identity Signing Private Key (did:jwk)",
+      "description": "User/organization long-term identity private key (ES256 P-256 default, optional SLH-DSA-SHA2-128f or FN-DSA-512), rotatable via KeySuccessionCert and encrypted at rest by WebAuthn PRF/PBKDF2 vault.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "state": "active",
+          "algorithmRef": "crypto:alg:ecdsa-p256-sha256",
+          "size": 256,
+          "format": "JWK",
+          "securedBy": {
+            "mechanism": "Software-Wrapped-Vault (WebAuthn PRF HKDF-SHA256 / PBKDF2-SHA256 + AES-256-GCM)",
+            "algorithmRef": "crypto:alg:aes-256-gcm"
+          }
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts"
+          },
+          {
+            "location": "protocol/findability.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "Es256SigningKeyPair"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:aws-sigv4",
+      "name": "AWS Signature Version 4 (AWS4-HMAC-SHA256)",
+      "description": "Zero-dependency S3/R2/MinIO/GCS/OCI presigned URL and authenticated request signer.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "4",
+          "cryptoRefArray": [
+            "crypto:alg:hmac-sha256",
+            "crypto:alg:sha-256"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "worker/s3-presign.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/sigv4.rs"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:chunked-streaming-aead-v1",
+      "name": "Send Chunked Streaming AEAD Blob Protocol v1",
+      "description": "Constant-memory chunked AES-256-GCM encryption with deterministic (nonce_prefix || chunk_index) IVs, per-chunk AAD binding (doc_id, chunk_index, is_last), and dual SHA-256 ciphertext/plaintext verification.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "1.0",
+          "cryptoRefArray": [
+            "crypto:alg:aes-256-gcm",
+            "crypto:alg:sha-256",
+            "crypto:alg:os-csprng"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-client.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:cose-sign-then-encrypt-v2",
+      "name": "Sorane Send COSE Sign-then-Encrypt v2 (RFC 9052)",
+      "description": "End-to-end authenticated encryption combining COSE_Sign1 (tag 18) inside COSE_Encrypt (tag 96) with X-Wing exclusive HNDL-safe CEK wrapping or P-256 classical fallback.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "2.0",
+          "cryptoRefArray": [
+            "crypto:alg:x-wing",
+            "crypto:alg:ml-kem-768",
+            "crypto:alg:x25519",
+            "crypto:alg:sha3-256",
+            "crypto:alg:ecdh-es-p256",
+            "crypto:alg:ecdsa-p256-sha256",
+            "crypto:alg:slh-dsa-sha2-128f",
+            "crypto:alg:fn-dsa-512",
+            "crypto:alg:hkdf-sha256",
+            "crypto:alg:aes-256-gcm",
+            "crypto:alg:sha-256",
+            "crypto:alg:os-csprng"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts"
+          },
+          {
+            "location": "protocol/delivery-verify.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs"
+          },
+          {
+            "location": "docs/design/distributed-document-delivery.md"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:oid4vp-sd-jwt-oidc",
+      "name": "OID4VP / SD-JWT VC & OIDC ID Token Verification",
+      "description": "Verification of external OIDC ID tokens and OID4VP SD-JWT / JWT-VC presentations with kb+jwt holder binding, replay/audience/nonce validation, and disclosure SHA-256 digests.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "1.0",
+          "cryptoRefArray": [
+            "crypto:alg:ecdsa-p256-sha256",
+            "crypto:alg:rsassa-pkcs1v15-sha256",
+            "crypto:alg:sha-256"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "worker/vc-verifier.ts"
+          },
+          {
+            "location": "worker/oidc-provider.ts"
+          },
+          {
+            "location": "crates/send-relay-core/src/directory.rs"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:tls-1.3",
+      "name": "TLS 1.3 Transport Security (rustls / Web Fetch)",
+      "description": "Transport-layer encryption for relay HTTP/WebSocket endpoints, outbound webhooks, S3 presigned transfers, and WebFinger/Well-Known discovery (rustls in Rust client/relay, platform TLS in Workers/Node/Browser).",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "tls",
+          "version": "1.3"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-client/Cargo.toml",
+            "symbol": "rustls-tls"
+          },
+          {
+            "location": "crates/send-relay-bin/Cargo.toml",
+            "symbol": "rustls-tls"
+          },
+          {
+            "location": "crates/send-relay-core/src/ssrf.rs",
+            "symbol": "validate_notification_url"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:w3c-vc-cose-receipt-v2",
+      "name": "W3C Verifiable Credentials v2.0 (CoseSign1Proof2024)",
+      "description": "Three-tier eDelivery receipt credentials (SubmissionReceipt, RelayDeliveryReceipt, RecipientReceipt) signed with COSE_Sign1 over canonical JSON.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "2.0",
+          "cryptoRefArray": [
+            "crypto:alg:ecdsa-p256-sha256",
+            "crypto:alg:sha-256"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-receipt.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/receipt.rs"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:webauthn-prf-vault-v1",
+      "name": "WebAuthn Passkey PRF / Passphrase Vault Wrapping v1",
+      "description": "Client-side local key vault encryption using WebAuthn PRF secret + HKDF-SHA256 (preferred) or PBKDF2-HMAC-SHA256 (310,000 iterations fallback) with AES-256-GCM.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "1.0",
+          "cryptoRefArray": [
+            "crypto:alg:hkdf-sha256",
+            "crypto:alg:pbkdf2-hmac-sha256",
+            "crypto:alg:aes-256-gcm",
+            "crypto:alg:os-csprng"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/findability.ts",
+            "symbol": "WrappedVaultEnvelope"
+          }
+        ]
+      }
+    },
+    {
+      "type": "library",
+      "bom-ref": "module:ts-protocol",
+      "group": "@sorane-dev",
+      "name": "send-protocol-ts",
+      "version": "0.1.0",
+      "description": "TypeScript/WebCrypto Delivery v2 client protocol (COSE Sign-then-Encrypt, X-Wing/P-256 KEM, SLH-DSA/FN-DSA/ES256, chunked AEAD, Passkey PRF vault, alias normalization)",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts"
+          },
+          {
+            "location": "protocol/delivery-verify.ts"
+          },
+          {
+            "location": "protocol/cose-envelope.ts"
+          },
+          {
+            "location": "protocol/delivery-receipt.ts"
+          },
+          {
+            "location": "protocol/alias-resolver.ts"
+          },
+          {
+            "location": "protocol/findability.ts"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:runtime",
+          "value": "typescript-webcrypto"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "module:ts-worker",
+      "group": "@sorane-dev",
+      "name": "send-relay-worker-ts",
+      "version": "0.1.0",
+      "description": "Cloudflare Workers / Node.js relay (receipt issuance, AWS SigV4 presign, OID4VP/SD-JWT & OIDC JWT verification, VAPID/HMAC webhook notifications)",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "worker/delivery-relay.ts"
+          },
+          {
+            "location": "worker/s3-presign.ts"
+          },
+          {
+            "location": "worker/vc-verifier.ts"
+          },
+          {
+            "location": "worker/oidc-provider.ts"
+          },
+          {
+            "location": "worker/notification-dispatcher.ts"
+          },
+          {
+            "location": "worker/index.ts"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:runtime",
+          "value": "typescript-webcrypto"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "pkg:cargo/send-client@0.1.0",
+      "name": "send-client",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/send-client@0.1.0",
+      "description": "Rust eDelivery CLI & client library with rustls TLS 1.3 transport",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-client/src/lib.rs"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "send:runtime",
+          "value": "rust"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/send-crypto@0.1.0",
+      "name": "send-crypto",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/send-crypto@0.1.0",
+      "description": "Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4)",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-crypto/src/cose.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/chunked.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/receipt.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/sigv4.rs"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "send:runtime",
+          "value": "rust"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "pkg:cargo/send-relay-bin@0.1.0",
+      "name": "send-relay-bin",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/send-relay-bin@0.1.0",
+      "description": "Rust Axum relay server (COSE verification, HMAC-SHA256 webhooks, S3 SigV4, WebSocket/SSE)",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-relay-bin/src/router.rs"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "send:runtime",
+          "value": "rust"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "vendor:noble-fn-dsa",
+      "group": "noble",
+      "name": "noble-post-quantum-fn-dsa-bundle",
+      "version": "vendored-sha256-1727931bd707",
+      "description": "Vendored ESM bundle of @noble/post-quantum FN-DSA-512 / Falcon-512 (FIPS 206 draft) with @noble/curves and @noble/ciphers",
+      "author": "Paul Miller (paulmillr.com)",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1727931bd707f566fec188e0c94973a53b50fd8f2fc05e6254d8ef64bc2ab08c"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/paulmillr/noble-post-quantum"
+        },
+        {
+          "type": "license",
+          "url": "https://github.com/sorane-dev/send/blob/main/protocol/vendor/noble-post-quantum-LICENSE.txt"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/fn-dsa.mjs"
+          },
+          {
+            "location": "protocol/vendor/fn-dsa.d.mts"
+          },
+          {
+            "location": "protocol/vendor/noble-post-quantum-LICENSE.txt"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "vendored-js"
+        },
+        {
+          "name": "send:upstream-packages",
+          "value": "@noble/post-quantum, @noble/curves, @noble/ciphers"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "vendor:noble-slh-dsa",
+      "group": "noble",
+      "name": "noble-post-quantum-slh-dsa-bundle",
+      "version": "vendored-sha256-4c6cc20d4b70",
+      "description": "Vendored ESM bundle of @noble/post-quantum SLH-DSA-SHA2-128f (FIPS 205)",
+      "author": "Paul Miller (paulmillr.com)",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4c6cc20d4b70db52a2807b10f73d50c3259a2644d3ba3908e2fb3835dc7a3a72"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/paulmillr/noble-post-quantum"
+        },
+        {
+          "type": "license",
+          "url": "https://github.com/sorane-dev/send/blob/main/protocol/vendor/noble-post-quantum-LICENSE.txt"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/slh-dsa.mjs"
+          },
+          {
+            "location": "protocol/vendor/slh-dsa.d.mts"
+          },
+          {
+            "location": "protocol/vendor/noble-post-quantum-LICENSE.txt"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "vendored-js"
+        },
+        {
+          "name": "send:upstream-packages",
+          "value": "@noble/post-quantum"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "vendor:noble-xwing",
+      "group": "noble",
+      "name": "noble-post-quantum-xwing-bundle",
+      "version": "vendored-sha256-cc819e5b2f59",
+      "description": "Vendored ESM bundle of @noble/post-quantum (ML-KEM-768 + X-Wing hybrid) and @noble/curves (X25519)",
+      "author": "Paul Miller (paulmillr.com)",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cc819e5b2f5915b1c857a366aa612bbe1eeae852bdda6b15a4239f46e8f9b75c"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/paulmillr/noble-post-quantum"
+        },
+        {
+          "type": "license",
+          "url": "https://github.com/sorane-dev/send/blob/main/protocol/vendor/noble-post-quantum-LICENSE.txt"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/xwing.mjs"
+          },
+          {
+            "location": "protocol/vendor/xwing.d.mts"
+          },
+          {
+            "location": "protocol/vendor/noble-post-quantum-LICENSE.txt"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "vendored-js"
+        },
+        {
+          "name": "send:upstream-packages",
+          "value": "@noble/post-quantum, @noble/curves"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "crypto:alg:ecdsa-p256-sha256",
+      "dependsOn": [
+        "crypto:alg:sha-256"
+      ]
+    },
+    {
+      "ref": "crypto:alg:hkdf-sha256",
+      "dependsOn": [
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:sha-256"
+      ]
+    },
+    {
+      "ref": "crypto:alg:hmac-sha256",
+      "dependsOn": [
+        "crypto:alg:sha-256"
+      ]
+    },
+    {
+      "ref": "crypto:alg:pbkdf2-hmac-sha256",
+      "dependsOn": [
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:sha-256"
+      ]
+    },
+    {
+      "ref": "crypto:alg:rsassa-pkcs1v15-sha256",
+      "dependsOn": [
+        "crypto:alg:sha-256"
+      ]
+    },
+    {
+      "ref": "crypto:alg:x-wing",
+      "dependsOn": [
+        "crypto:alg:ml-kem-768",
+        "crypto:alg:sha3-256",
+        "crypto:alg:x25519"
+      ]
+    },
+    {
+      "ref": "module:ts-protocol",
+      "dependsOn": [
+        "crypto:alg:aes-256-gcm",
+        "crypto:alg:ecdh-es-p256",
+        "crypto:alg:ecdsa-p256-sha256",
+        "crypto:alg:fn-dsa-512",
+        "crypto:alg:hkdf-sha256",
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:os-csprng",
+        "crypto:alg:pbkdf2-hmac-sha256",
+        "crypto:alg:sha-256",
+        "crypto:alg:slh-dsa-sha2-128f",
+        "crypto:alg:x-wing",
+        "crypto:material:cek-and-blob-key",
+        "crypto:material:recipient-encryption-key",
+        "crypto:material:root-signing-key",
+        "vendor:noble-fn-dsa",
+        "vendor:noble-slh-dsa",
+        "vendor:noble-xwing"
+      ],
+      "provides": [
+        "crypto:proto:chunked-streaming-aead-v1",
+        "crypto:proto:cose-sign-then-encrypt-v2",
+        "crypto:proto:w3c-vc-cose-receipt-v2",
+        "crypto:proto:webauthn-prf-vault-v1"
+      ]
+    },
+    {
+      "ref": "module:ts-worker",
+      "dependsOn": [
+        "crypto:alg:ecdsa-p256-sha256",
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:os-csprng",
+        "crypto:alg:rsassa-pkcs1v15-sha256",
+        "crypto:alg:sha-1-websocket-rfc6455",
+        "crypto:alg:sha-256",
+        "crypto:material:hmac-and-s3-secrets",
+        "crypto:material:relay-receipt-issuer-key",
+        "module:ts-protocol"
+      ],
+      "provides": [
+        "crypto:proto:aws-sigv4",
+        "crypto:proto:oid4vp-sd-jwt-oidc",
+        "crypto:proto:tls-1.3"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/send-client@0.1.0",
+      "dependsOn": [
+        "crypto:proto:chunked-streaming-aead-v1",
+        "crypto:proto:cose-sign-then-encrypt-v2",
+        "crypto:proto:tls-1.3",
+        "pkg:cargo/send-crypto@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/send-crypto@0.1.0",
+      "dependsOn": [
+        "crypto:alg:aes-256-gcm",
+        "crypto:alg:ecdh-es-p256",
+        "crypto:alg:ecdsa-p256-sha256",
+        "crypto:alg:hkdf-sha256",
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:ml-kem-768",
+        "crypto:alg:os-csprng",
+        "crypto:alg:sha-256",
+        "crypto:alg:sha3-256",
+        "crypto:alg:x-wing",
+        "crypto:alg:x25519",
+        "crypto:material:cek-and-blob-key",
+        "crypto:material:hmac-and-s3-secrets",
+        "crypto:material:recipient-encryption-key",
+        "crypto:material:root-signing-key"
+      ],
+      "provides": [
+        "crypto:proto:aws-sigv4",
+        "crypto:proto:chunked-streaming-aead-v1",
+        "crypto:proto:cose-sign-then-encrypt-v2",
+        "crypto:proto:w3c-vc-cose-receipt-v2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/send-relay-bin@0.1.0",
+      "dependsOn": [
+        "crypto:alg:hmac-sha256",
+        "crypto:alg:sha-1-websocket-rfc6455",
+        "crypto:alg:sha-256",
+        "crypto:material:hmac-and-s3-secrets",
+        "crypto:material:relay-receipt-issuer-key",
+        "crypto:proto:tls-1.3",
+        "pkg:cargo/send-crypto@0.1.0"
+      ]
+    },
+    {
+      "ref": "pkg:github/sorane-dev/send@0.1.0",
+      "dependsOn": [
+        "crypto:proto:aws-sigv4",
+        "crypto:proto:chunked-streaming-aead-v1",
+        "crypto:proto:cose-sign-then-encrypt-v2",
+        "crypto:proto:oid4vp-sd-jwt-oidc",
+        "crypto:proto:tls-1.3",
+        "crypto:proto:w3c-vc-cose-receipt-v2",
+        "crypto:proto:webauthn-prf-vault-v1",
+        "module:ts-protocol",
+        "module:ts-worker",
+        "pkg:cargo/send-client@0.1.0",
+        "pkg:cargo/send-crypto@0.1.0",
+        "pkg:cargo/send-relay-bin@0.1.0"
+      ]
+    },
+    {
+      "ref": "vendor:noble-fn-dsa",
+      "provides": [
+        "crypto:alg:fn-dsa-512"
+      ]
+    },
+    {
+      "ref": "vendor:noble-slh-dsa",
+      "provides": [
+        "crypto:alg:slh-dsa-sha2-128f"
+      ]
+    },
+    {
+      "ref": "vendor:noble-xwing",
+      "provides": [
+        "crypto:alg:ml-kem-768",
+        "crypto:alg:sha3-256",
+        "crypto:alg:x-wing",
+        "crypto:alg:x25519"
+      ]
+    }
+  ]
+}

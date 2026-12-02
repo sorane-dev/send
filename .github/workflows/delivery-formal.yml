@@ -18,11 +18,17 @@ on:
       - 'docs/design/did-name-resolution.md'
       - '.github/workflows/delivery-formal.yml'
 
+permissions: {}
+
 jobs:
   lean-verify:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install elan & Lean 4
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh

@@ -1,0 +1,65 @@
+name: Supply Chain (SBOM / CBOM / Scorecard)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sbom-cbom:
+    name: Generate & verify CycloneDX 1.6 SBOM/CBOM
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify SBOM, CBOM, and SLSA pinning hygiene
+        run: npm run bom:check
+      - name: Generate deterministic CycloneDX 1.6 SBOM/CBOM artifacts
+        run: |
+          COMMIT_TS="$(git show -s --format=%cI HEAD)"
+          node scripts/generate-bom.mjs --out-dir bom-out --timestamp "${COMMIT_TS}"
+      - name: Upload CycloneDX 1.6 BOM artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cyclonedx-bom
+          path: |
+            bom-out/sbom.cdx.json
+            bom-out/cbom.cdx.json
+            bom-out/bom.cdx.json
+          retention-days: 30
+
+  scorecard:
+    name: OpenSSF Scorecard
+    if: github.event_name != 'pull_request'
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run OpenSSF Scorecard analysis
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          publish_results: true
+      - name: Upload Scorecard SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@38112626f97ac1fd7acf3df7ebca51f4677c1b38 # codeql-bundle-v2.27.6
+        with:
+          sarif_file: results.sarif

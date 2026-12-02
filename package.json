@@ -15,7 +15,10 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node deploy/container/server.mjs",
     "dev:worker": "npm run build:site && wrangler dev --local --var DELIVERY_RELAY_ENABLED:true",
-    "build:site": "node site/build.mjs"
+    "build:site": "node site/build.mjs",
+    "bom:generate": "node scripts/generate-bom.mjs --out-dir bom-out",
+    "bom:update-cbom": "node scripts/generate-bom.mjs --out-dir bom-out --write-cbom",
+    "bom:check": "node scripts/generate-bom.mjs --check"
   },
   "dependencies": {
     "firebase-admin": "14.5.1",

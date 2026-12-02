@@ -1,0 +1,209 @@
+name: SLSA Build L3 Release & Attestations
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build-release:
+    name: build-release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify tests, build, and BOM compliance
+        run: |
+          npm ci --ignore-scripts
+          npm run bom:check
+          npm test
+          npm run build:site
+
+      - name: Build locked Rust release binaries
+        run: |
+          cargo test --workspace --locked
+          cargo build --release --locked -p send-relay-bin -p send-client
+
+      - name: Package deterministic release archives & CycloneDX 1.6 BOMs
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          COMMIT_TS="$(git show -s --format=%cI HEAD)"
+          export SOURCE_DATE_EPOCH
+          mkdir -p release-dist
+
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -czf release-dist/send-relay-linux-x86_64.tar.gz -C target/release send-relay-bin
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -czf release-dist/send-client-linux-x86_64.tar.gz -C target/release send-client
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -czf release-dist/send-protocol-site.tar.gz protocol worker dist package.json package-lock.json LICENSE-MIT LICENSE-APACHE
+
+          node scripts/generate-bom.mjs --out-dir release-dist --timestamp "${COMMIT_TS}"
+
+          (
+            cd release-dist
+            sha256sum \
+              send-relay-linux-x86_64.tar.gz \
+              send-client-linux-x86_64.tar.gz \
+              send-protocol-site.tar.gz \
+              sbom.cdx.json \
+              cbom.cdx.json \
+              bom.cdx.json > SHA256SUMS.txt
+          )
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Attest SLSA Build Provenance (GitHub Artifact Attestations)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-dist/send-relay-linux-x86_64.tar.gz
+            release-dist/send-client-linux-x86_64.tar.gz
+            release-dist/send-protocol-site.tar.gz
+
+      - name: Attest CycloneDX 1.6 SBOM+CBOM (GitHub Artifact Attestations)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-dist/send-relay-linux-x86_64.tar.gz
+            release-dist/send-client-linux-x86_64.tar.gz
+            release-dist/send-protocol-site.tar.gz
+          sbom-path: release-dist/bom.cdx.json
+
+      - name: Upload release artifacts for isolated SLSA L3 observer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-dist/
+          retention-days: 14
+
+  build-containers:
+    name: Build & attest OCI containers (${{ matrix.target }})
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: rust
+            dockerfile: deploy/rust/Dockerfile
+            image_suffix: send-relay-rust
+          - target: node
+            dockerfile: deploy/container/Dockerfile
+            image_suffix: send-relay-node
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Generate CycloneDX 1.6 BOM for container attestation
+        run: |
+          COMMIT_TS="$(git show -s --format=%cI HEAD)"
+          node scripts/generate-bom.mjs --out-dir bom-out --timestamp "${COMMIT_TS}"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract OCI metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_suffix }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+      - name: Build and push container image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+      - name: Attest container SLSA provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_suffix }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Attest container CycloneDX 1.6 SBOM+CBOM
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.image_suffix }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: bom-out/bom.cdx.json
+          push-to-registry: true
+
+  # Isolated SLSA Build Level 3 Observer (signs outside build job's trust boundary)
+  slsa-l3-provenance:
+    needs: [build-release]
+    permissions:
+      id-token: write
+      actions: read
+      contents: read
+    uses: slsa-framework/actions/.github/workflows/attest_actions.yml@319b4deaa17afa912337a6f797b78fbe611eaf0a # v0.2.3
+    with:
+      watch-jobs: build-release
+      collect-artifacts: true
+      expand-artifacts: true
+      artifacts-filter: release-artifacts
+      build-from-source: false
+      version: v0.1.2
+      verify: true
+      artifact-name: slsa-l3-attestations
+
+  publish-release:
+    name: Publish GitHub Release with BOMs & SLSA L3 provenance
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-release, build-containers, slsa-l3-provenance]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-artifacts
+          path: publish/
+      - name: Download isolated SLSA L3 provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: slsa-l3-attestations
+          path: publish/
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          generate_release_notes: true
+          files: publish/*

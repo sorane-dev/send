@@ -107,9 +107,16 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo audit
+cargo deny check
 cargo llvm-cov --workspace --summary-only --fail-under-lines 75
 cargo build --release -p send-relay-bin -p send-client
 ```
+
+## Supply Chain Security (SBOM / CBOM / SLSA L3)
+
+- **SBOM & CBOM (CycloneDX 1.6)**: Generate deterministic SBOM (`sbom.cdx.json`), CBOM (`cbom.cdx.json`), and unified BOM (`bom.cdx.json`) across npm, Cargo, vendored PQC bundles, and digest-pinned container images with `npm run bom:generate`; validate schema, drift against [docs/security/cbom.cdx.json](docs/security/cbom.cdx.json), weak-crypto absence, and workflow/Dockerfile pinning with `npm run bom:check`.
+- **SLSA Build Level 3 & Attestations**: Tagged releases (`v*.*.*`) run [`.github/workflows/release.yml`](.github/workflows/release.yml) with GitHub Artifact Attestations (`actions/attest-build-provenance`, `actions/attest`) and an isolated `slsa-framework/actions` SLSA L3 observer workflow.
+- **Policies & Verification Guide**: See [SECURITY.md](SECURITY.md), [SLSA / SBOM / CBOM guide](docs/security/slsa-sbom-cbom.md), and [deny.toml](deny.toml).
 
 ## Origin and license
 
