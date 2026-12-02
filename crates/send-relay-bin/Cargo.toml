@@ -14,9 +14,9 @@ hmac.workspace = true
 rand_core.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite.workspace = true
-send-crypto = { path = "../send-crypto" }
-send-relay-core = { path = "../send-relay-core" }
-send-types = { path = "../send-types" }
+send-crypto = { version = "0.1.0", path = "../send-crypto" }
+send-relay-core = { version = "0.1.0", path = "../send-relay-core" }
+send-types = { version = "0.1.0", path = "../send-types" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

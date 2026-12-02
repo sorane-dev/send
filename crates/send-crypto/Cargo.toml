@@ -15,7 +15,7 @@ hmac.workspace = true
 ml-kem.workspace = true
 p256.workspace = true
 rand_core.workspace = true
-send-types = { path = "../send-types" }
+send-types = { version = "0.1.0", path = "../send-types" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
