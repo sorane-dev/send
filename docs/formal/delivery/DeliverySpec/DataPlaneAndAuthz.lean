@@ -168,4 +168,73 @@ theorem webrtc_cross_call_rejected (sig : WebRtcSignal) (rec : Did)
   have hbeq : (sig.callId == cid) = false := beq_false_of_ne hne
   simp [hbeq]
 
+/- 5. Relay Admission Security Invariants (§6.2–§6.4). -/
+
+/-- 5a. POST /submit MUST verify `SHA-256(cose_bytes) == envelope_id` before accepting or issuing receipts. -/
+def acceptSubmitAndIssueReceipt (claimedId actualDigest : EnvelopeId) : Bool :=
+  claimedId == actualDigest
+
+theorem submit_envelope_hash_mismatch_rejected (claimed actual : EnvelopeId)
+    (hne : claimed ≠ actual) :
+    acceptSubmitAndIssueReceipt claimed actual = false := by
+  unfold acceptSubmitAndIssueReceipt
+  exact beq_false_of_ne hne
+
+/-- 5b. Notification subscription SSRF & amplification DoS cap (§6.2). -/
+structure NotificationEndpoint where
+  isHttps : Bool
+  isPrivateOrLoopback : Bool
+  deriving DecidableEq, Repr
+
+def MAX_SUBSCRIPTIONS_PER_BUCKET : Nat := 8
+
+def acceptNotificationSubscription (ep : NotificationEndpoint) (existingCount : Nat) : Bool :=
+  ep.isHttps && !ep.isPrivateOrLoopback && existingCount < MAX_SUBSCRIPTIONS_PER_BUCKET
+
+theorem notification_ssrf_blocked (ep : NotificationEndpoint) (n : Nat)
+    (hbad : ep.isHttps = false ∨ ep.isPrivateOrLoopback = true) :
+    acceptNotificationSubscription ep n = false := by
+  unfold acceptNotificationSubscription
+  rcases hbad with h1 | h2
+  · simp [h1]
+  · simp [h2]
+
+theorem notification_cap_enforced (ep : NotificationEndpoint) (n : Nat)
+    (hfull : MAX_SUBSCRIPTIONS_PER_BUCKET ≤ n) :
+    acceptNotificationSubscription ep n = false := by
+  unfold acceptNotificationSubscription
+  simp [Nat.not_lt.mpr hfull]
+
+/-- 5c. Fallback GET /blobs/:id requires owner or authorized recipient (§6.4). -/
+def authorizeBlobRead (owner : KeyHash) (recipients : List KeyHash)
+    (caller : Option KeyHash) : Bool :=
+  match caller with
+  | none => false
+  | some c => c == owner || c ∈ recipients
+
+theorem fallback_blob_get_requires_authz (owner : KeyHash) (recipients : List KeyHash)
+    (caller : Option KeyHash)
+    (hunauth : caller = none ∨ ∃ c, caller = some c ∧ c ≠ owner ∧ c ∉ recipients) :
+    authorizeBlobRead owner recipients caller = false := by
+  rcases hunauth with rfl | ⟨c, rfl, hne, hnotmem⟩
+  · rfl
+  · unfold authorizeBlobRead
+    have hbeq : (c == owner) = false := beq_false_of_ne hne
+    simp [hbeq, hnotmem]
+
+/-- 5d. WebSocket auth forbids URL query tokens and requires initial-frame proof (§6.2). -/
+inductive WsAuthSource where
+  | queryParam
+  | initialFrame
+  deriving DecidableEq, Repr
+
+def acceptWsAuth (src : WsAuthSource) (proofValid : Bool) : Bool :=
+  match src with
+  | .queryParam => false
+  | .initialFrame => proofValid
+
+theorem ws_query_token_forbidden (proofValid : Bool) :
+    acceptWsAuth .queryParam proofValid = false := by
+  rfl
+
 end DeliverySpec.DataPlaneAndAuthz

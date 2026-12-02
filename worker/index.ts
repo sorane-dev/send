@@ -907,6 +907,7 @@ export default {
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
         onWebSocketUpgrade: (req, auth) => {
           const headers = new Headers(req.headers);
+          headers.delete('x-ws-auth');
           if (auth) headers.set('x-ws-auth', JSON.stringify(auth));
           return wsHubStub.fetch(new Request(req.url, { headers }));
         },

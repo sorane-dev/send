@@ -193,7 +193,7 @@
         "blob_id": { "$ref": "#/$defs/KeyHash" },
         "blob_url": {
           "type": "string",
-          "description": "Optional direct download URL or sender-hosted presigned GET URL for pull-based dataset distribution."
+          "description": "Optional HTTPS direct download URL or sender-hosted presigned GET URL for pull-based dataset distribution (private/loopback IPs forbidden)."
         },
         "hosting_mode": {
           "type": "string",
@@ -201,10 +201,16 @@
         },
         "plain_sha256": { "$ref": "#/$defs/KeyHash" },
         "blob_key": { "type": "string", "minLength": 1 },
-        "blob_iv": { "type": "string", "minLength": 1 },
+        "blob_iv": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Base64url 12-byte GCM IV (single-shot blob) or 8-byte IV prefix (chunked AEAD when chunk_size is present)."
+        },
         "filename": { "type": "string", "minLength": 1 },
         "mime_type": { "type": "string", "minLength": 1 },
-        "size": { "type": "integer", "minimum": 1 }
+        "size": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": "integer", "minimum": 1 },
+        "chunk_count": { "type": "integer", "minimum": 1 }
       }
     },
     "DeliveryPayload": {
@@ -331,20 +337,8 @@
       }
     },
     "DeliveryBlobRef": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["blob_id", "plain_sha256", "blob_key", "blob_iv", "filename", "mime_type", "size"],
-      "properties": {
-        "blob_id": { "$ref": "#/$defs/KeyHash" },
-        "plain_sha256": { "$ref": "#/$defs/KeyHash" },
-        "blob_key": { "type": "string", "minLength": 1 },
-        "blob_iv": { "type": "string", "minLength": 1 },
-        "filename": { "type": "string", "minLength": 1 },
-        "mime_type": { "type": "string", "minLength": 1 },
-        "size": { "type": "integer", "minimum": 0 },
-        "chunk_size": { "type": "integer", "minimum": 1 },
-        "chunk_count": { "type": "integer", "minimum": 1 }
-      }
+      "$ref": "#/$defs/BlobRef",
+      "description": "Alias for BlobRef retained for backward compatibility."
     },
     "DeliveryReceiptCredential": {
       "type": "object",

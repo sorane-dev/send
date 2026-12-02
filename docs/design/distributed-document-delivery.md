@@ -1,6 +1,6 @@
 # Distributed Document Delivery（汎用分散文書配信基盤）設計書
 
-> **ステータス**: 実装中（Phase 1–3・R2 Blob・PQC・双方向スレッド・BCP マルチリレー実装済み、Durable Object スレッド永続化を含む / 更新 2026-12-01）
+> **ステータス**: 改定済み（Core・512 KiB 生バイナリ COSE・S3 Presign/Multipart・チャンク AEAD・DO WebSocket Hibernation・WebRTC シグナリング・通知・eDelivery 証跡 VC 実装済み／Pull 型 `blob_url`・OID4VP 窓口強制・残余ハードニングは仕様確定・順次反映 / 更新 2026-12-02）
 > **関連ドキュメント**: [DID 名前解決＆表記揺らぎ正規化設計書](did-name-resolution.md) / [Spot Relay プロトコル設計（PoC）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/spot-relay-protocol.md) / [フォーム入力支援 × Vault × VC 統合設計書](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/vault-form-vc-architecture.md) / [Phase 4 設計書（Web・モバイル・レシピ）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/phase4-web-mobile-vc.md)
 > **機械可読仕様・形式検証**: [Protocol JSON Schema](../schemas/delivery-protocol-v2.schema.json) / [Relay OpenAPI 3.1](../schemas/delivery-relay-v1.openapi.json) / [Lean 4 形式検証スイート](../formal/delivery/README.md)
 
@@ -25,6 +25,17 @@ Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`
 4. **COSE による完全 E2EE**: すべてのメッセージ・文書に対し、送信者認証付きの End-to-End Encryption（Sign-then-Encrypt）を適用する。
 5. **取り違えの原理的防止と鍵ベース DID**: 文書内フィールドから宛先を指定して暗号学的にバインドし、特定ドメインやサーバーに依存しない **鍵ベース識別子（`did:jwk` / `did:key`）** を中核に据える。
 6. **大規模災害・リージョン断絶耐性（Survivable Delivery）**: 識別子（鍵）と置き場所（リレー）を分離し、初期 Public Node を **Cloudflare・Firebase 等の複数クラウド** に分散配置することで、単一クラウドや特定リージョンが停止しても任意の生きている置き場所経由で通信を継続できる基盤とする。
+
+### 1.3 仕様の階層分離（Core と Optional Profiles）
+単一リレー実装の肥大化を防ぎ、外部・ガバメントクラウドでの最小準拠実装を容易にするため、仕様を **Core（必須）** と **4 つの独立した Optional Profile（任意拡張）** に分離する。
+
+| 層 | スコープ | 主な API / 仕様 | 実装状態 |
+| :--- | :--- | :--- | :--- |
+| **Core（最小準拠リレー）** | 鍵ベース DID・署名付き Manifest・COSE Sign-then-Encrypt（ワンショット `<= 512 KiB`）・Inbox・S3 Presign/Multipart Blob（Push / Pull） | `/challenge`, `/auth/session`, `/manifests/*`, `/submit`, `/inbox`, `/inbox/ack`, `/blobs/*` | 実装済み（Pull 型 `blob_url` クライアント・`/submit` ハッシュ再検証・フォールバック GET 認可は順次反映） |
+| **Profile A: Directory** | 公開フェデレーション・テナント限定 Blind 解決・OIDC/VC バインディング・TOFU Vault | `/aliases/bind`, `/aliases/resolve`（旧 `/accounts/*` は互換・非推奨） | 実装済み |
+| **Profile B: Realtime & Signaling** | WebSocket（DO Hibernation）生バイナリ COSE・SSE フォールバック・Web Push / Webhook・WebRTC エフェメラルシグナリング | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` | 実装済み（通知 SSRF 遮断・購読数上限は順次反映） |
+| **Profile C: eDelivery & Workflow** | 3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API | `/receipts/:id`, `/threads*` | 実装済み |
+| **Profile D: Identity Authz** | OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull アクセス・Push 窓口書込認可） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp` | 仕様確定（`vc-verifier` 基盤あり・窓口強制は順次反映） |
 
 ---
 
@@ -135,15 +146,7 @@ flowchart TB
 - **外側（配送エンベロープ・Inbox）**: [`createPairwiseIdentityStore`](../../protocol/delivery-client.ts) により相手ごとに発行する非相関の **`did:jwk`（ペアワイズ鍵）** を用いる。回収時は [`collectPairwiseInboxes`](../../protocol/delivery-client.ts) で単一 HTTP リクエストに複数バケットをまとめず（相関防止）、アクティブな相手のみを制限付き並行度で独立ポーリングする。
 - **内側（暗号化ペイロード）**: デジタル認証サービスから取得した **本人確認済み VC（SD-JWT / mDOC）** を COSE 暗号文の内部に格納し、復号した受信者だけが送信者の実名・属性を検証できるようにする。
 
-### 3.6 組織共有 Inbox（複数職員・交代制・開封監査ログ）
-自治体・企業（`corp:jp:*`）の窓口では単一職員の端末に依存できないため、以下の仕組みで複数職員・交代制に対応する。
-- **当番マルチキャスト（`COSE_Encrypt.recipients[]`）**: 組織の `EndpointManifest.encryption_keys[]` に `role: "primary" | "duty_officer" | "escrow"`・`holder_label` 付きで複数職員または KMS の公開鍵を並置し、送信側は `status !== "retiring"` の全アクティブ鍵へ CEK をラップする。
-- **交代・離任時の縮退（`status: "retiring"`）**: 交代した旧当番鍵は Manifest 上で `status: "retiring"` に変更する。[`sealDeliveryEnvelope`](../../protocol/delivery-envelope.ts) は新規暗号化時に `retiring` 鍵を除外するため、旧鍵では新規封筒を復号できず、過去の滞留封筒のみ猶予期間（`decrypt_only_until`）内に復号できる。
-- **署名付き開封監査ログ（`OrgOpenAuditEntry`）**: 職員が組織封筒を復号した際は [`createOrgOpenAuditEntry`](../../protocol/delivery-envelope.ts)（`sorane.delivery.audit.v1`）で「誰が・どの `kid` で・いつ開封したか」の `COSE_Sign1` 証跡を生成し、ゼロ知識リレーに内容を漏らさず組織内監査を実現する。
-
----
-
-### 3.5 分散ディレクトリーサービス（Directory Service）設計
+### 3.5 分散ディレクトリーサービス（Directory Service / Profile A）設計
 
 本基盤のディレクトリーサービスは中央集権的な単一ディレクトリを持たず、**公開フェデレーション層・テナント限定ブラインド層・ローカル TOFU キャッシュ／ミラー層**の 3 層で構成される（詳細および表記揺らぎ正規化は [DID 名前解決設計書](did-name-resolution.md) を参照）。
 
@@ -157,6 +160,12 @@ flowchart TB
 1. **他 DID による上書き禁止**: `vc_attested` および `self_asserted` の登録において、既に別の `did:jwk` に紐づいている `alias_key` への上書きは `409 alias_already_bound` で拒否する（同一 DID による更新のみ許可）。
 2. **所有者限定の紐づけ解除**: `DELETE /api/delivery/v1/aliases/bind` はルート鍵のチャレンジ署名に加え `existing.did === auth.did` を検証し、他者による解除を `403 alias_owner_mismatch` で拒否する。
 3. **リプレイ防止**: `vc_attested` の SD-JWT Key Binding（`kb+jwt`）はリレーが `GET /challenge` で発行した使い捨て `nonce` を `consumeChallenge` で消費し、提示の再利用を防ぐ。
+
+### 3.6 組織共有 Inbox（複数職員・交代制・開封監査ログ）
+自治体・企業（`corp:jp:*`）の窓口では単一職員の端末に依存できないため、以下の仕組みで複数職員・交代制に対応する。
+- **当番マルチキャスト（`COSE_Encrypt.recipients[]`）**: 組織の `EndpointManifest.encryption_keys[]` に `role: "primary" | "duty_officer" | "escrow"`・`holder_label` 付きで複数職員または KMS の公開鍵を並置し、送信側は `status !== "retiring"` の全アクティブ鍵へ CEK をラップする。
+- **交代・離任時の縮退（`status: "retiring"`）**: 交代した旧当番鍵は Manifest 上で `status: "retiring"` に変更する。[`sealDeliveryEnvelope`](../../protocol/delivery-envelope.ts) は新規暗号化時に `retiring` 鍵を除外するため、旧鍵では新規封筒を復号できず、過去の滞留封筒のみ猶予期間（`decrypt_only_until`）内に復号できる。
+- **署名付き開封監査ログ（`OrgOpenAuditEntry`）**: 職員が組織封筒を復号した際は [`createOrgOpenAuditEntry`](../../protocol/delivery-envelope.ts)（`sorane.delivery.audit.v1`）で「誰が・どの `kid` で・いつ開封したか」の `COSE_Sign1` 証跡を生成し、ゼロ知識リレーに内容を漏らさず組織内監査を実現する。
 
 ---
 
@@ -212,22 +221,22 @@ flowchart TB
 Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms）、Firebase Firestore の 1 MiB/ドキュメント上限、`GET /inbox` の一括回収性能、およびガバメントクラウドの API Gateway ペイロード制限を同時に満たしつつ、**短文・小容量のワンショット配信とギガバイト級のファイル E2EE 配信を両立** するため、圧縮後サイズに応じて 3 段階で切り替える。
 
 - **COSE ワンショット／インラインモード（平文圧縮後 `<= 512 KiB`）**:
-  - `DeliveryPayload` 内に文書本体（`body_bytes`）やチャット・WebRTC シグナリングを直接埋め込み、単発の COSE 封筒（WebSocket バイナリフレームまたは HTTP `POST /submit`）で完結させる。
+  - `DeliveryPayload` 内に文書本体（`body_bytes`）やチャット・WebRTC シグナリング・OID4VCI/OID4VP を直接埋め込み、単発の COSE 封筒（WebSocket バイナリフレームまたは HTTP `POST /submit`）で完結させる。
   - マルチクラウド互換（Firestore の `1 MiB` ドキュメント上限）と `GET /inbox` バッチ性能を保つため、**ワンショット COSE 封筒の上限は圧縮後 `512 KiB`（0.5 MiB）** とする（なお `sdd1:` テキスト経路は `<= 256 KiB`、QR コード・Ad-hoc Dead Drop 縮退時は `<= 64 KiB` を推奨上限とする）。
 - **単発 Blob ハイブリッドモード（`> 512 KiB` かつ `< 10 MiB`）**:
-  - S3 互換 `POST /api/delivery/v1/blobs/presign-upload` で取得した単発 Presigned PUT URL へ暗号化済みバイナリを直接アップロードし、`DeliveryPayload` には `BlobRef` のみを載せる（Multipart の `initiate`/`complete` 往復を省略）。
-- **Multipart + チャンク AEAD モード（`>= 10 MiB`、XLSX / DOCX / PDF / 動画・アーカイブ等）**:
-  1. **チャンク AEAD 暗号化（定数メモリ処理）**: クライアントがランダムな `blob_key`（256-bit）と `nonce_prefix`（64-bit）を生成し、ファイルを固定チャンク（S3 Multipart 最小パートサイズに合わせた **5 MiB〜16 MiB** 推奨、`10 MiB` 以上で 2 パート以上）単位で `File.slice()` / `ReadableStream` により順次 `AES-256-GCM` 暗号化する。
-     - 各チャンクの IV は `nonce_prefix (8 bytes) || chunk_index (4 bytes BE)` とし、IV 重複を原理的に防ぐ。
+  - S3 互換 `POST /api/delivery/v1/blobs/presign-upload` で取得した単発 Presigned PUT URL へ暗号化済みバイナリ（12-byte `blob_iv` の単一 `AES-256-GCM`）を直接アップロードし、`DeliveryPayload` には `BlobRef` のみを載せる（一般的な PDF / XLSX / DOCX の大半を Multipart の `initiate`/`complete` 往復なしで完結）。
+- **Multipart + チャンク AEAD モード（`>= 10 MiB`、大容量 PDF / 動画 / データセット等）**:
+  1. **チャンク AEAD 暗号化（定数メモリ処理）**: クライアントがランダムな `blob_key`（256-bit）と 8-byte の IV プレフィックス（`BlobRef.blob_iv` に格納）を生成し、ファイルを固定チャンク（S3 Multipart 最小パートサイズに合わせた **5 MiB〜16 MiB** 推奨、`10 MiB` 以上で 2 パート以上）単位で `File.slice()` / `ReadableStream` により順次 `AES-256-GCM` 暗号化する。
+     - 各チャンクの IV は `blob_iv_prefix (8 bytes) || chunk_index (4 bytes BE)` とし、IV 重複を原理的に防ぐ。
      - 各チャンクの GCM AAD に **`CBOR([ "sorane.blob.chunk.v1", doc_id, chunk_index, is_last_chunk ])`** をバインドし、ストレージ側や中間者によるチャンクの並べ替え・重複・末尾切り詰め（Truncation）を暗号学的に検出する。
   2. **S3 互換 Multipart Upload による直接転送（Worker 非経由）**:
-     - クライアントはリレーの `POST /api/delivery/v1/blobs/multipart/initiate` → `presign-part` → `complete` へ鍵所有権証明付きで要求する。
+     - クライアントはリレーの `POST /api/delivery/v1/blobs/multipart/initiate` → `presign-part` → `complete` へ鍵所有権証明付きで要求する（各パートは `part_number = chunk_index + 1` を付与して並列・順不同に PUT 可能。`complete` 時に S3 側で論理順序へ結合）。
      - リレーはクォータ予約と排他的 `blob_id` 登録を行った上で、R2 / S3 / MinIO 互換エンドポイントに対する **AWS SigV4 Presigned PUT URL**（`content-length` と `x-amz-checksum-sha256` を署名に含め、短命 TTL 5〜15 分）を返却する。
      - クライアントは暗号化済みバイナリを **R2 / S3 へ直接 PUT** する（Worker のメモリ・CPU を一切経由しない）。ストレージ側が `x-amz-checksum-sha256` を検証し、ハッシュ不一致を自動拒否する。
   3. **封筒送信と認可付きダウンロード**:
-     - `DeliveryPayload` には文書本体の代わりに **参照情報（`blob_id`, `chunk_size`, `nonce_prefix`, `plain_sha256`, `blob_key`, `filename`, `mime_type`, `size`）** を格納し、COSE Sign-then-Encrypt でリレーへ送信する。
+     - `DeliveryPayload` には文書本体の代わりに統一型 **`BlobRef`**（`blob_id`, `plain_sha256`, `blob_key`, `blob_iv`, `filename`, `mime_type`, `size`, 任意で `chunk_size`, `chunk_count`, `hosting_mode`, `blob_url`）を格納し、COSE Sign-then-Encrypt でリレーへ送信する。
      - 受信者は `GET /api/delivery/v1/blobs/:blob_id/presign-download` に鍵所有権証明を提示し、リレーが `owner` または `recipients` に含まれることを確認した上で発行した **短命 Presigned GET URL** から S3/R2 より直接ダウンロード・ストリーミング復号する（バケット自体は完全非公開を維持）。
-     - 既存の `PUT` / `GET /api/delivery/v1/blobs/:blob_id` は小容量（`<= 25 MiB`）・ローカル開発・S3 互換エンドポイントを持たない環境向けのフォールバックとして位置づける。
+     - 既存の `PUT` / `GET` / `DELETE /api/delivery/v1/blobs/:blob_id` は小容量（`<= 25 MiB`）・ローカル開発・S3 互換エンドポイントを持たない環境向けのフォールバックとして位置づけ、**`GET` を含めすべて鍵所有権証明（`owner` または `recipients`）を必須**とする。
 
 ### 5.4 暗号アジリティーと耐量子計算機暗号（PQC）移行方針
 1. **アルゴリズム・レジストリと明示的 `alg`**:
@@ -252,45 +261,46 @@ Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms�
 
 既存の [`spot-relay.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-relay.ts) の設計を踏襲し、Cloudflare / Firebase / ガバメントクラウドいずれのノードでも同一契約で動作するステートレスな API を提供する。
 
-| エンドポイント | 認証 | 用途 |
-| :--- | :--- | :--- |
-| `POST /api/delivery/v1/auth/session` | JSON ボディでの `COSE_Sign1` チャレンジ署名 | `SLH-DSA` 等の大容量 PQC 署名を HTTP ボディで検証し、短命（5 分）の `Bearer sdd_sess_...` トークンを発行 |
-| `PUT /api/delivery/v1/manifests/:key_hash` | Manifest 本体の `COSE_Sign1` 署名検証 | 署名付き **Endpoint Manifest**（暗号化鍵・運用サブ鍵・優先リレー・受信ポリシー）を登録・更新（`seq` 単調増加で巻き戻し防止） |
-| `GET /api/delivery/v1/manifests/:key_hash` | 公開 | キャッシュ・ミラー用の最新 Endpoint Manifest を取得 |
-| `POST /api/delivery/v1/accounts/bind` | IdP OAuth (GitHub / g-Biz ID 等) | 認証済みアカウントとルート鍵（`did:jwk`）の紐づけ証明を登録（`did:web` エイリアス解決用） |
-| `POST /api/delivery/v1/blobs/presign-upload`<br>`POST /api/delivery/v1/blobs/multipart/*` | **鍵所有権証明** | S3 互換 Presigned PUT / Multipart Upload URL を発行（クォータ予約＋`content-length`・`x-amz-checksum-sha256` 制約付き、Worker 非経由） |
-| `GET /api/delivery/v1/blobs/:blob_id/presign-download` | **鍵所有権証明**（`owner` または `recipients` 限定） | S3 互換の短命 Presigned GET URL を発行（認可済み受信者のみ直接 DL 可） |
-| `PUT` / `GET` / `DELETE /api/delivery/v1/blobs/:blob_id` | 送信者署名検証（削除は所有者・認可済み受信者） | 小容量（`<= 25 MiB`）・ローカル開発向けフォールバック Blob API |
-| `POST /api/delivery/v1/submit` | 送信者署名チャレンジ（オープン受付時は不要） | 暗号化済み COSE 封筒（`envelope_id`, `recipient_bucket`, `envelope`）の冪等登録。成功時に **送信受付証明 VC** を返却 |
-| `GET /api/delivery/v1/inbox` | **鍵所有権証明**（ヘッダ署名または `Bearer sdd_sess_...`） | 自分宛ての未読封筒一覧を取得（サーバーは中身を読めない・IdP 停止時も鍵のみで回収可能） |
-| `POST /api/delivery/v1/inbox/ack` | 同上 | 復号・保存完了した封筒の既読マーク・削除（および紐づく Blob 参照カウント削除）。**引渡証明 VC** を発行（任意の受信者受領 VC も中継可） |
-| `POST` / `DELETE /api/delivery/v1/notifications/subscriptions` | **鍵所有権証明**（`recipient_bucket` 本人限定） | Web Push（VAPID） / Webhook（CloudEvents 1.0）の着信通知先を登録・解除 |
-| `GET /api/delivery/v1/inbox/stream` | 同上 | WebSocket（DO Hibernation）または SSE によるリアルタイム着信通知ストリーム |
-| `GET /api/delivery/v1/receipts/:envelope_id` | **鍵所有権証明**（送信者または受信者限定） | `envelope_id` に紐づく送信受付・引渡・受領証明 VC 一式を取得 |
-| `POST` / `GET /api/delivery/v1/threads*` | 同上 | ゼロ知識双方向配送スレッドの作成・メッセージ送受信・一覧取得 |
+| 層 | エンドポイント | 認証 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **Core** | `GET /api/delivery/v1/challenge`<br>`POST /api/delivery/v1/auth/session` | 公開 / ボディ署名検証 | 使い捨て `nonce` 発行、および大容量 PQC 署名（`SLH-DSA` 等）の短命（5 分）`Bearer sdd_sess_...` トークン交換 |
+| **Core** | `PUT` / `GET /api/delivery/v1/manifests/:key_hash`<br>`POST /api/delivery/v1/manifests/:key_hash/succeed` | Manifest 署名検証 / 公開 / 双方向継承署名 | 署名付き **Endpoint Manifest** の登録・取得・ルート鍵継承（`seq` 単調増加で巻き戻し防止） |
+| **Core** | `POST /api/delivery/v1/blobs/presign-upload`<br>`POST /api/delivery/v1/blobs/multipart/*` | **鍵所有権証明**（窓口ポリシー時は OID4VP 必須） | S3 互換 Presigned PUT / Multipart Upload URL を発行（クォータ予約＋`content-length`・`x-amz-checksum-sha256` 制約付き、Worker 非経由） |
+| **Core** | `GET /api/delivery/v1/blobs/:blob_id/presign-download` | **鍵所有権証明**（`owner` または `recipients` 限定） | S3 互換の短命 Presigned GET URL を発行（認可済み受信者のみ直接 DL 可） |
+| **Core** | `PUT` / `GET` / `DELETE /api/delivery/v1/blobs/:blob_id` | **鍵所有権証明**（`owner` または `recipients` 限定） | 小容量（`<= 25 MiB`）・ローカル開発向けフォールバック Blob API |
+| **Core** | `POST /api/delivery/v1/submit` | 送信者署名チャレンジ（オープン受付時は不要・ポリシー強制可） | 暗号化済み COSE 封筒の冪等登録。リレーは **`SHA-256(cose_bytes) === envelope_id`** を検証後に受理し、Profile C 有効時は **送信受付証明 VC** を返却 |
+| **Core** | `GET /api/delivery/v1/inbox` | **鍵所有権証明**（ヘッダ署名または `Bearer sdd_sess_...`） | 自分宛ての未読封筒一覧を取得（サーバーは中身を読めない・IdP 停止時も鍵のみで回収可能） |
+| **Core** | `POST /api/delivery/v1/inbox/ack` | 同上 | 復号・保存完了した封筒の既読マーク・削除（および紐づく Blob 参照カウント削除）。Profile C 有効時は **引渡証明 VC** を発行 |
+| **Profile A** | `POST` / `DELETE /api/delivery/v1/aliases/bind`<br>`GET /api/delivery/v1/aliases/resolve` | IdP / OIDC / VC / 鍵所有権証明 | 公開・Blind エイリアス登録・解除・解決（旧 `/accounts/*` は互換用の非推奨エイリアス） |
+| **Profile B** | `POST` / `GET` / `DELETE /api/delivery/v1/notifications/subscriptions` | **鍵所有権証明**（`recipient_bucket` 本人限定） | Web Push（VAPID） / Webhook（CloudEvents 1.0）の着信通知先を登録・解除（HTTPS 限定・SSRF 遮断・最大 8 件/バケット） |
+| **Profile B** | `GET /api/delivery/v1/inbox/stream`<br>`POST /api/delivery/v1/inbox/ephemeral` | 鍵所有権証明（WS は初回フレーム認証必須・クエリ渡し禁止） | WebSocket（DO Hibernation・生バイナリ COSE / エフェメラル WebRTC）または SSE フォールバック、および非永続 COSE 中継 |
+| **Profile C** | `GET /api/delivery/v1/receipts/:envelope_id` | **鍵所有権証明**（送信者または受信者限定） | `envelope_id` に紐づく送信受付・引渡・受領証明 VC 一式を取得 |
+| **Profile C** | `POST` / `GET /api/delivery/v1/threads*` | 同上 | 審査ステータス遷移（`submitted → accepted`）が必要な行政・業務手続き専用のゼロ知識双方向スレッド（一般チャットは Inbox / WS を使用） |
 
 ### 6.1 受信認可の独立性（IdP が落ちていても受信できる）と PQC セッション交換
 Inbox の読み取り認可を「IdP セッションのみ」に依存させると、災害時に GitHub や OIDC プロバイダが停止した際に自分の Inbox を回収できなくなる。
 そのため、受信認可の第一手段は **「自身のルート鍵（`did:jwk`）によるチャレンジ・レスポンス署名」** とし、IdP（GitHub 等）が停止していても手元の鍵さえあれば生存中の任意の Public Node（Cloudflare / Firebase 等）から未読文書を回収できるようにする。
 また、`SLH-DSA-SHA2-128f` 等の PQC 署名は HTTP ヘッダー上限（8〜16 KB）を超えるため、クライアント（[`buildChallengeHeaders`](../../protocol/delivery-client.ts)）は署名が 6,000 文字を超える場合に自動的に `POST /api/delivery/v1/auth/session` へボディ署名を送って短命 `Bearer sdd_sess_...` トークンへ交換する。
 
-### 6.2 受信者が確実に気づけるゼロ知識着信通知モデル
-リレーは封筒の中身（送信者・件名・ファイル名）を復号できないため、通知は **「新着トリガーのみを標準プロトコルで配送し、受信側クライアントが回収・復号して人間向け通知を表示する」** 2 段階構成とする。
+### 6.2 受信者が確実に気づけるゼロ知識着信通知モデル（Profile B）
+リレーは封筒の中身（送信者・件名・ファイル名）を復号できないため、通知は **「新着トリガーのみを標準プロトコルで配送し、受信側クライアントが回収・復号して人間向け通知を表示する」** 2 段階構成とする。メール通知が必要な場合はリレー本体に SMTP 機能を持たせず、外部の CloudEvents Webhook コンシューマとして疎結合に実装する。
 
 1. **Web Push（RFC 8030 / RFC 8291 VAPID）— ブラウザ / PWA / モバイル向け**
    - 受信者は `POST /notifications/subscriptions`（鍵所有権証明必須）で `PushSubscription`（`endpoint`, `p256dh`, `auth`）を自身の `recipient_bucket` に登録する。
    - `/submit` 受理時、リレーは `{"type":"inbox_update","envelope_id":"...","received_at":...}` の最小ペイロードのみを Push 送信する（平文メタデータを含めない）。
    - Service Worker が Push を受信して `GET /inbox` を実行・ローカル復号し、OS 通知（「〇〇株式会社から『請求書.pdf』が届きました」）を表示する。
-2. **Webhook（CloudEvents v1.0）— 組織システム / 常駐エージェント向け**
-   - 業務サーバー等は Webhook URL と共有シークレット（HMAC-SHA256 署名検証用）を登録し、`sorane.delivery.envelope.submitted` / `sorane.delivery.receipt.issued` イベントを即時受信する。
+2. **Webhook（CloudEvents v1.0）— 組織システム / 常駐エージェント / 外部メールゲートウェイ向け**
+   - 業務サーバー等は Webhook URL と共有シークレット（HMAC-SHA256 署名検証用）を登録し、`dev.sorane.delivery.inbox.updated` / `dev.sorane.delivery.receipt.issued` イベントを即時受信する。
+   - **SSRF・増幅 DoS 防止不変条件**: 登録する `endpoint` は **`https://` スキーム限定かつプライベート IP・ループバック（`127.0.0.0/8`, `::1`）・リンクローカル／クラウドメタデータ（`169.254.0.0/16`, `fe80::/10`）を拒否** し、**1 バケットあたりの購読数上限を 8 件** に制限する。
 3. **WebSocket / SSE（`GET /inbox/stream`）— アプリ開覧中の即時反映・バイナリ COSE 配信**
    - Cloudflare Durable Object の WebSocket Hibernation（非対応ノードではコンテナ等の SSE へ自動フォールバック）により、低コストでポーリングなしのリアルタイム着信と双方向シグナリングを実現する。
-   - WebSocket 接続では Base64URL 膨張のない **生バイナリ COSE フレーム（`<= 512 KiB`）** をそのまま送受信でき、ブラウザのカスタムヘッダ制限に対しては事前取得した `Bearer sdd_sess_...` または接続直後の初回バイナリフレームでの `COSE_Sign1` チャレンジで認証する。
-4. **メール通知アダプタ（任意・オプトイン）**
-   - Push 未登録かつアプリ未起動の受信者向けに、リレーまたはゲートウェイが「新着文書があります（リレー URL）」の通知メールのみを送るフォールバック経路を許容する。
+   - WebSocket 接続では Base64URL 膨張のない **生バイナリ COSE フレーム（`<= 512 KiB`）** をそのまま送受信できる。
+   - **認証トークン露出防止**: URL クエリ文字列（`?token=...`）での認証トークン送信はアクセスログ・プロキシ履歴への漏洩を防ぐため**禁止**とし、ブラウザ WebSocket では接続直後の初回フレームで `COSE_Sign1` チャレンジまたは事前取得した短命 `sdd_sess_...` トークンを提示する。
 
-### 6.3 eDelivery 基盤としての証跡（Verifiable Credentials）モデル
-OASIS AS4 / eIDAS ERDS（電子配達記録郵便）に相当する「送った・引き渡した・受け取った」の非否認（Non-repudiation）を実現するため、標準 VC 形式（**SD-JWT VC** または **COSE-VC `COSE_Sign1`**）で以下の 3 層の証跡を発行・流通させる。
+### 6.3 eDelivery 基盤としての証跡（Verifiable Credentials）モデル（Profile C）
+OASIS AS4 / eIDAS ERDS（電子配達記録郵便）に相当する「送った・引き渡した・受け取った」の非否認（Non-repudiation）を実現するため、W3C VC Data Model v2（`CoseSign1Proof2024` または SD-JWT VC）で以下の 3 層の証跡を発行・流通させる。
+
+- **受付時の完全性検証不変条件**: リレーは `POST /submit` で受理・`SubmissionReceiptCredential` を署名発行する前に、必ず **`SHA-256(cose_bytes) === envelope_id`** を検証し、不一致時は `400 envelope_hash_mismatch` で拒否する（攻撃者による `envelope_id` 先取り・Receipt 汚染を防止）。
 
 ```mermaid
 sequenceDiagram
@@ -299,6 +309,7 @@ sequenceDiagram
     participant Rec as 受信者 (Recipient)
 
     S->>R: POST /submit (COSE 封筒: 内側に sender 署名 + doc_sha256)
+    Note right of R: SHA-256(cose_bytes) === envelope_id を検証
     R-->>S: 1. 送信受付証明 VC (Relay 署名: envelope_id, bucket, submitted_at)
     R->>Rec: 着信通知 (Web Push / Webhook / WebSocket)
     Rec->>R: GET /inbox & S3 Presigned GET で直接 DL → 復号・検証
@@ -309,7 +320,7 @@ sequenceDiagram
 
 | 証跡 VC | 発行者 | 発行タイミング | 主なクレーム（ゼロ知識との両立） | 用途・証拠能力 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. 送信受付証明 VC**<br>(`SubmissionReceiptCredential`) | リレー<br>(`relay_did`) | `POST /submit` 受理時 | `envelope_id`, `recipient_bucket`, `submitted_at`, `relay_url`, `sender_commitment` | 送信者が手元の `cose_bytes`（内側に `sender_did` 署名と `doc_sha256` を含む）と組み合わせることで、第三者に「この時刻にこの文書を預けた」ことを証明 |
+| **1. 送信受付証明 VC**<br>(`SubmissionReceiptCredential`) | リレー<br>(`relay_did`) | `POST /submit` 検証・受理時 | `envelope_id`, `recipient_bucket`, `submitted_at`, `relay_url`, `sender_commitment` | 送信者が手元の `cose_bytes`（内側に `sender_did` 署名と `doc_sha256` を含む）と組み合わせることで、第三者に「この時刻にこの文書を預けた」ことを証明 |
 | **2. 引渡証明 VC**<br>(`RelayDeliveryReceiptCredential`) | リレー<br>(`relay_did`) | `POST /inbox/ack` 時 | `envelope_id`, `recipient_bucket`, `acked_at`, `relay_url` | 受信者の鍵所有者がリレーから封筒を回収・ACK した事実の証明（受信者が受領証を返さない場合の否認防止） |
 | **3. 受領証明 VC**<br>(`RecipientReceiptCredential`) | 受信者<br>(`recipient_did`) | 復号・`doc_sha256` 検証完了後 | `envelope_id`, `doc_sha256`, `sender_did`, `recipient_did`, `verified_at` | 受信者自身が「改ざんなく平文を復号・受領した」ことを署名した最強の End-to-End 証跡。`/inbox/ack` 時の添付または返信用封筒として送信者へ返却 |
 
@@ -318,19 +329,19 @@ sequenceDiagram
 ### 6.4 アクセス制御と E2EE の安全境界（S3 互換構成）
 Worker をデータプレーンから外しても、以下の不変条件によりアクセス制御と E2EE は損なわれない。
 
-1. **E2EE の完全維持**: `blob_key` と `nonce_prefix` は COSE 暗号文（`DeliveryPayload`）の内側にのみ格納されるため、S3/R2 事業者・リレー Worker ともに暗号文と `blob_id` しか見えず、復号不能（Zero-Knowledge）。チャンク単位の AAD バインディングにより、ストレージ側による改ざん・順序入替・切り詰めも不可能。
+1. **E2EE の完全維持**: `blob_key` と `blob_iv` は COSE 暗号文（`DeliveryPayload`）の内側にのみ格納されるため、S3/R2 事業者・リレー Worker ともに暗号文と `blob_id` しか見えず、復号不能（Zero-Knowledge）。チャンク単位の AAD バインディングにより、ストレージ側による改ざん・順序入替・切り詰めも不可能。
 2. **S3/R2 バケットの完全非公開化と Presigned URL の厳格なスコープ制限**:
    - オブジェクトストレージ自体は **Public Access Block 有効** とする。
-   - **アップロード（Presigned PUT）**: 鍵所有権証明・クォータ予約後に、単一の `blob_id`・宣言サイズ（`content-length`）・`x-amz-checksum-sha256`・短命 TTL を AWS SigV4 署名に固定して発行する。別人の既存 `blob_id` 上書きはリレー側の排他予約（`409 blob_owned_by_another_key`）で阻止する。
-   - **ダウンロード（Presigned GET）**: `GET /blobs/:blob_id/presign-download` で鍵所有権証明を検証し、要求者が `owner` または `recipients` に含まれる場合のみ短命 Presigned GET URL を発行する（無関係な第三者による帯域消費・総当たり取得を防止）。
+   - **アップロード（Presigned PUT）**: 鍵所有権証明・クォータ予約後に、単一の `blob_id`・宣言サイズ（`content-length`）・`x-amz-checksum-sha256`・短命 TTL を AWS SigV4 署名に固定して発行する。別人の既存 `blob_id` 上書きはリレー側の排他予約（`409 blob_owned_by_another_key`）で阻止する。なお、無料鍵生成による Sybil ストレージ枯渇を防ぐため、公開窓口ではリレー全体上限・レート制限に加え、`submission_policy`（`min_trust_level` / `pow_difficulty` / `require_oid4vp`）を適用する。
+   - **ダウンロード（Presigned GET & フォールバック GET）**: `GET /blobs/:blob_id/presign-download` およびフォールバック `GET /blobs/:blob_id` の双方で鍵所有権証明を検証し、要求者が `owner` または `recipients` に含まれる場合のみダウンロードを許可する（無関係な第三者による帯域消費・総当たり取得を防止）。
    - **削除（GC）**: クライアントには S3 の削除権限を直接渡さず、リレーが `POST /inbox/ack` 時に参照カウント（`ackRecipient`）を減算し、全受信者が ACK した時点でバックエンドから `DeleteObject` を実行する。
 3. **2 つの S3 配置モデル（受信者ホスト型 Push ＋ 送信者ホスト型 Pull）の両立**:
    - **受信者ホスト型（Push / 窓口受付）**: 受信者の `EndpointManifest.relays[]` が指す S3/R2 へ送信者が `presign-upload` 経由で直接 PUT する（申請・提出など、決まった窓口へ送りつける用途）。
-   - **送信者ホスト型（Pull / データセット配布・オンデマンド共有）**: 送信者が自前の S3/R2 や送信者側リレーに暗号化 Blob を配置し、`BlobRef.blob_url`（短命 Presigned GET URL または送信者リレーのダウンロードエンドポイント）を COSE 封筒で伝える。
+   - **送信者ホスト型（Pull / データセット配布・オンデマンド共有）**: 送信者が自前の S3/R2 や送信者側リレーに暗号化 Blob を配置し、`BlobRef.blob_url`（短命 Presigned GET URL または送信者リレーのダウンロードエンドポイント、`hosting_mode: "sender_hosted"`）を COSE 封筒で伝える。
      - **IP 露出・検疫・SSRF ガード**: `submission_policy.quarantine_unknown_senders` 等に基づき、未確認送信者からの `blob_url` 自動フェッチは禁止し、本人確認またはユーザー承認後にのみ取得する。また、`blob_url` は `https:` スキームかつプライベート IP / ループバック除外を必須とする。
      - **GC 責任**: 送信者側 S3 は受信者が直接削除できないため、受信者が `POST /inbox/ack` で返す **受領証明 VC（`RecipientReceiptCredential`）** を受け取った送信者が自身の S3 から削除（＋ S3 ライフサイクル TTL で失効）する。
 
-### 6.5 WebRTC 通話・P2P シグナリング仕様（COSE ワンショット＋WebSocket）
+### 6.5 WebRTC 通話・P2P シグナリング仕様（Profile B）
 `DeliveryPayload.kind` に通話シグナリング種別（`webrtc.offer` / `webrtc.answer` / `webrtc.ice` / `webrtc.bye` 等）を格納し、**COSE Sign-then-Encrypt で完全 E2EE 保護された WebRTC シグナリング** として運用できる。
 
 1. **DTLS-SRTP 中間者攻撃の原理的防止**:
@@ -341,7 +352,7 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
 3. **IP 秘匿モード（ペアワイズ DID との整合）**:
    - P2P 接続確立時は相手に通信元 IP が露出するため、ペアワイズ匿名性や高秘匿性を優先する通話ではクライアント側で `iceTransportPolicy: 'relay'`（TURN 経由強制）を選択可能とする。
 
-### 6.6 OID4VCI / OID4VP 連携と本人確認済みユーザーへの認可フロー
+### 6.6 OID4VCI / OID4VP 連携と本人確認済みユーザーへの認可フロー（Profile D）
 `send`（COSE + WebSocket + S3）をトランスポート層として **OID4VCI**（OpenID for Verifiable Credential Issuance）および **OID4VP**（OpenID for Verifiable Presentation）を上に載せ、本人確認済みの相手だけにデータアクセスやアップロードを認可する。
 
 1. **OID4VCI（VC 発行・資格付与の統合）**:
@@ -392,9 +403,9 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
 2. **3 層鍵階層とルート鍵移行（スキーマ定義済み・クライアント統合予定）**:
    - `EndpointManifest`（[`delivery-protocol-v2.schema.json`](../schemas/delivery-protocol-v2.schema.json)）に `signing_keys[]`（端末別運用署名サブ鍵）、`encryption_keys[].status` / `decrypt_only_until`（復号猶予期間）、および双方向署名付き `successor`（`KeySuccessionCert`）を定義済み。運用サブ鍵を失効しても `subject_did` と `recipient_bucket` が維持される。
 3. **クライアント側検疫と `submission_policy`（スキーマ定義済み・UI 統合予定）**:
-   - `EndpointManifest.submission_policy`（`min_trust_level`, `pow_difficulty`, `quarantine_unknown_senders`）により、未確認送信者からの `blob_ref` 自動取得保留・隔離フォルダ振り分けを行う。
-4. **端末喪失時のルート鍵リカバリ・Anti-Entropy・送達証跡（次期拡張）**:
-   - パスキー PRF による鍵バックアップ／紙 QR 分散、復旧後のスレッド差分書き戻し、および `inbox/ack` 後の受領証明（Receipt）・透明性ログ／TSA 連携を整備する。
+   - `EndpointManifest.submission_policy`（`min_trust_level`, `pow_difficulty`, `quarantine_unknown_senders`, `require_oid4vp`, `accepted_vc_types`）により、未確認送信者からの `blob_ref` 自動取得保留・隔離フォルダ振り分けおよび窓口書込制限を行う。
+4. **端末喪失時のルート鍵リカバリ・Anti-Entropy・長期タイムスタンプ（次期拡張）**:
+   - パスキー PRF による鍵バックアップ／紙 QR 分散、復旧後のスレッド差分書き戻し、および §6.3 の送達証跡 VC に対する RFC 3161 TSA・透明性ログ連携を整備する。
 
 ---
 
@@ -425,7 +436,7 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
 
 ### 9.1 Cloudflare Worker / コンテナ / Firebase 環境設定
 - **Cloudflare Durable Object SQLite**: [`wrangler.jsonc`](../../wrangler.jsonc) に `DELIVERY_RELAY`（`DeliveryRelay`）をバインドし、[`worker/index.ts`](../../worker/index.ts) から `/api/delivery/v1/*` を SQLite 永続化で処理する。
-- **大容量 Blob 永続化（R2 オプション）**: 128 KiB 超の暗号化添付（`blob_ref`）を永続化する場合は Cloudflare R2 バケットを `DELIVERY_BLOBS` にバインドする。
+- **大容量 Blob 永続化（R2 / S3 互換）**: ワンショット上限（生バイナリ `512 KiB`、`sdd1:` JSON 文字列上限 `700 KiB`）超の暗号化添付（`BlobRef`）を永続化する場合は Cloudflare R2 バケット（`DELIVERY_BLOBS`）または S3 互換 Presign 設定をバインドする。
 - **環境変数 / シークレット**（[`deliveryRelayOptionsFromEnv`](../../worker/delivery-relay.ts) 経由で Cloudflare・コンテナ・Firebase が共通読込）:
   - `VC_TRUSTED_ISSUER_JWKS`: `vc_attested` 登録時に検証する信頼済み Issuer（JPKI ブリッジ・商業登記 VC 等）の JWKS JSON マップ。未設定時はフェイルクローズ（`401`）。
   - `DELIVERY_TENANT_AUTH_TOKENS`: `person:blind:*` 解決用の `{ "<tenant_id>": "<bearer_token>" }` JSON マップ。
@@ -437,7 +448,7 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
 2. **Blob ID パスインジェクション防止（#317）**: `blob_id` は Relay URL 組み立て前に必ず 64 桁の小文字 SHA-256 hex（`/^[a-f0-9]{64}$/`）であることを検証する。
 3. **ダウンロード Blob URL の遅延解放（#319）**: ブラウザ側での復号ファイル保存時は `URL.revokeObjectURL` を即時実行せず、ダウンロード開始後に遅延解放する。
    - **テナント PoP JWT の再利用禁止**: `person:blind:*` 解決に使う did:web / https テナント JWT は `iat`・`exp`・`jti` 必須。寿命（`exp - iat`）は 5 分以内（Relay のチャレンジ TTL と同じ）、`iat` の未来ずれは 60 秒まで。使用済み `jti` は失効まで Isolate 内キャッシュで拒否する（別 Isolate への 5 分以内の再送は検出できない）。
-   - **Blob の所有者と容量上限・CC 保護・GC サイクル**: `PUT /blobs/{id}` は他の書き込みと同じ鍵チャレンジ署名が必須で、アップロードした鍵（バケット）を所有者として記録する（R2 は customMetadata と `owners/<bucket>/<id>` マーカー、コンテナはサイドカー `<id>.owner`）。`DELETE` は所有者の署名のみ（他鍵は 403）。1 鍵あたりの保存量は 200 MiB まで（`507 blob_quota_exceeded`）、Isolate 内メモリストアは全体 256 MiB、コンテナは全体 `BLOB_MAX_TOTAL_BYTES`（既定 10 GiB）まで（`507 blob_store_full`）。所有権は排他的作成で決まる（R2 は `If-None-Match: *`、コンテナはサイドカーの `wx`）ため、同じ id への同時 PUT でも最初の 1 鍵だけが所有者になり、既存 id への他鍵の PUT は `409 blob_owned_by_another_key`、所有者自身の再 PUT は容量を増やさない `200`。複数受信者（CC）へ同一 `blob_id` を共有した場合、`POST /inbox/ack` は `ackRecipient` により当該受信者を `recipients` から外し、全受信者が ACK した時点または 30 日 TTL（`DEFAULT_DELIVERY_TTL_MS`）の GC サイクル（`pruneExpired`）で削除する。
+   - **Blob の所有者と容量上限・CC 保護・GC サイクル**: `PUT /blobs/{id}` は他の書き込みと同じ鍵チャレンジ署名が必須で、アップロードした鍵（バケット）を所有者として記録する（R2 は customMetadata と `owners/<bucket>/<id>` マーカー、コンテナはサイドカー `<id>.owner`）。`DELETE` およびフォールバック `GET` は所有者または認可済み受信者の署名のみ（他鍵は 403）。1 鍵あたりの保存量は 200 MiB まで（`507 blob_quota_exceeded`）、Isolate 内メモリストアは全体 256 MiB、コンテナは全体 `BLOB_MAX_TOTAL_BYTES`（既定 10 GiB）まで（`507 blob_store_full`）。所有権は排他的作成で決まる（R2 は `If-None-Match: *`、コンテナはサイドカーの `wx`）ため、同じ id への同時 PUT でも最初の 1 鍵だけが所有者になり、既存 id への他鍵の PUT は `409 blob_owned_by_another_key`、所有者自身の再 PUT は容量を増やさない `200`。複数受信者（CC）へ同一 `blob_id` を共有した場合、`POST /inbox/ack` は `ackRecipient` により当該受信者を `recipients` から外し、全受信者が ACK した時点または 30 日 TTL（`DEFAULT_DELIVERY_TTL_MS`）の GC サイクル（`pruneExpired`）で削除する。
    - **Atomicity（原子的保証）と Eventual Consistency（結果整合）の境界**: 単一の Durable Object / SQLite トランザクション内では `putManifest` の `seq` 単調性・`consumeChallenge` の使い捨て消費・`putBlob` 容量予約・`ThreadStore` 参加者上限（`<= 16`）が厳密に原子的に成立する。一方、R2 バケット全体容量・複数 Isolate 間の `jti` リプレイキャッシュ・複数リレー間の非同期配送/スレッド統合は結果整合（Eventual Consistency）として扱う。
 4. **自動検証スイート**:
    - `npm run check:worker && npm test`（単体・API・SQLite/Firestore ストア・OpenAPI 契約テスト）
@@ -455,4 +466,5 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
   - `DeliverySpec.Trace`: TOFU Vault の無断 DID 変更・`seq` ロールバック・equivocation 拒否、および `seal -> fanout -> partial_outage -> collect -> open -> ack` の End-to-End 配送トレースにおける生残性・機密性・ACK 削除、Tombstone によるゾンビ封筒抑止、Drop `createOnly` 非上書き、サブ鍵失効時のバケット不変性を証明。
   - `DeliverySpec.Concurrency`: `putBlob` と `pruneBlob`・`addThreadParticipant`・`pinVault` の任意インターリーブ（Small-step 遷移）において Blob 容量上限・スレッド参加者上限（`<= 16`）・TOFU DID 不変性が保たれることを証明。
   - `DeliverySpec.Adversary`: ネットワーク上の Dolev-Yao 能動的攻撃者（傍受・リプレイ・外側再ラップ・侵害鍵偽造）に対し、非侵害送信者のなりすまし不可能（`dolev_yao_no_impersonation`）および意図しない受信者への誤配送不可能（`dolev_yao_no_misdelivery`）を証明。
-  - `DeliverySpec.Refinement`: スレッド状態の単調 Lattice 収束（`statusJoin_assoc`）、運用サブ鍵の失効/期限切れ拒否と `KeySuccessionCert` 双方向署名強制、PoP JWT 時刻窓/リプレイ境界、および CC 共有 Blob の未読受信者保護（`cc_unread_recipient_blob_preserved`）を証明（`lake build` で `sorry` なし検証済み）。
+  - `DeliverySpec.Refinement`: スレッド状態の単調 Lattice 収束（`statusJoin_assoc`）、運用サブ鍵の失効/期限切れ拒否と `KeySuccessionCert` 双方向署名強制、PoP JWT 時刻窓/リプレイ境界、および CC 共有 Blob の未読受信者保護（`cc_unread_recipient_blob_preserved`）を証明。
+  - `DeliverySpec.DataPlaneAndAuthz`: チャンク AEAD の並べ替え・末尾切り詰め拒否、Pull 型 `blob_url` の未確認送信者検疫、OID4VP リプレイ／Cross-Verifier 転用／鍵バインド不一致拒否、WebRTC 期限切れ・異 `call_id` 拒否、さらに `POST /submit` の `envelope_id` ハッシュ一致検証・通知エンドポイント SSRF 防止・フォールバック `GET /blobs/:id` 認可・WebSocket クエリトークン禁止を証明（`lake build` で `sorry` なし検証済み）。

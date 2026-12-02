@@ -175,7 +175,8 @@
     },
     "/accounts/bind": {
       "post": {
-        "summary": "Bind GitHub/GitLab account via OAuth token and mirror to directory aliases",
+        "deprecated": true,
+        "summary": "Legacy compatibility alias for /aliases/bind (GitHub/GitLab OAuth binding)",
         "responses": {
           "200": { "description": "Account bound" },
           "400": { "description": "invalid_json | invalid_bind_request | invalid_manifest" },
@@ -187,7 +188,8 @@
     },
     "/accounts/bind-oidc": {
       "post": {
-        "summary": "Bind OIDC identity (Google / g-Biz ID / Digital Auth) and mirror to directory aliases",
+        "deprecated": true,
+        "summary": "Legacy compatibility alias for /aliases/bind (OIDC identity binding)",
         "responses": {
           "200": { "description": "OIDC account bound" },
           "400": { "description": "invalid_json | invalid_oidc_bind_request | invalid_manifest | oidc_provider_not_configured" },
@@ -199,7 +201,8 @@
     },
     "/accounts": {
       "get": {
-        "summary": "Lookup account binding and manifest by subject",
+        "deprecated": true,
+        "summary": "Legacy compatibility alias for /aliases/resolve",
         "parameters": [
           { "name": "subject", "in": "query", "required": true, "schema": { "type": "string" } }
         ],
@@ -361,12 +364,15 @@
         }
       },
       "get": {
-        "summary": "Download encrypted blob bytes",
+        "summary": "Download encrypted blob bytes (fallback; owner or authorized recipient key-challenge required)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Encrypted octet-stream" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
           "404": { "description": "blob_not_found" }
         }
       },
@@ -386,10 +392,10 @@
     },
     "/submit": {
       "post": {
-        "summary": "Idempotently submit up to 50 encrypted COSE envelopes (sdd1: JSON or application/cose binary up to 512 KiB compressed one-shot) to recipient_bucket",
+        "summary": "Idempotently submit up to 50 encrypted COSE envelopes (sdd1: JSON or application/cose binary up to 512 KiB compressed one-shot); relay MUST verify SHA-256(cose_bytes) === envelope_id",
         "responses": {
           "200": { "description": "Envelopes accepted or deduplicated" },
-          "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope" },
+          "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope | envelope_hash_mismatch" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -409,7 +415,7 @@
     },
     "/inbox/stream": {
       "get": {
-        "summary": "Real-time WebSocket (raw binary COSE frames, ephemeral WebRTC signaling) or SSE fallback stream for zero-knowledge inbox and receipt notifications",
+        "summary": "Real-time WebSocket (raw binary COSE frames, ephemeral WebRTC signaling; initial-frame auth only, query tokens forbidden) or SSE fallback stream",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
           "101": { "description": "WebSocket upgrade for bidirectional raw binary COSE frames and ephemeral signaling" },
@@ -467,13 +473,14 @@
         }
       },
       "post": {
-        "summary": "Register Web Push, CloudEvents Webhook, or Email gateway notification subscription",
+        "summary": "Register Web Push or CloudEvents Webhook notification subscription (HTTPS only, private/link-local IPs blocked, max 8 per bucket)",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
           "200": { "description": "Subscription registered" },
-          "400": { "description": "invalid_json | invalid_notification_channel | invalid_notification_endpoint" },
+          "400": { "description": "invalid_json | invalid_notification_channel | invalid_notification_endpoint | ssrf_endpoint_rejected" },
           "401": { "description": "unauthorized" },
-          "413": { "description": "payload_too_large" }
+          "413": { "description": "payload_too_large" },
+          "429": { "description": "subscription_limit_exceeded" }
         }
       },
       "delete": {
