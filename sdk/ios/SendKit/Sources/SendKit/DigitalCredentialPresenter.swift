@@ -18,7 +18,8 @@ public final class IosDigitalCredentialPresenter: DigitalCredentialPresenting, @
     public init() {}
 
     public func presentCredential(request: Oid4vpRequestPayload) async throws -> Oid4vpResponsePayload {
-        // Validate request JSON structure even before OS presentation.
+        // Validate policy & request JSON structure even before OS presentation.
+        try Oid4vpDcApiBridge.validateRequestPolicy(request)
         _ = try Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(request)
         throw SendClientError.unsupportedPlatform(
             "Native iOS Digital Credential presentation requires IdentityDocumentServices (iOS 18+ with Apple Wallet entitlement)."

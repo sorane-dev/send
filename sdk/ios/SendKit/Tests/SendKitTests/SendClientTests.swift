@@ -153,10 +153,16 @@ final class SendClientTests: XCTestCase {
         )
 
         let jweKey = try Oid4vpDcApiBridge.createEphemeralJweKey()
+        let minimalDcql = try Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId: "mdl",
+            docType: "org.iso.18013.5.1.mDL",
+            claims: [DcqlClaimDto(namespace: "org.iso.18013.5.1", claimName: "family_name")]
+        )
         let oidReq = Oid4vpRequestPayload(
+            protocolName: "openid4vp-v1-unsigned",
             nonce: "nonce-vp-1",
             clientId: "https://verifier.example.com",
-            dcqlQueryJson: "{\"credentials\":[{\"id\":\"mdl\",\"format\":\"mso_mdoc\"}]}",
+            dcqlQueryJson: minimalDcql,
             ephemeralPublicJwkJson: jweKey.publicJwkJson
         )
         let dcApiJson = try Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(oidReq)
@@ -179,6 +185,54 @@ final class SendClientTests: XCTestCase {
         }
 
         try await client.ackEnvelope(recipient: bob, envelopeId: inbox[0].envelopeId)
+    }
+
+    func testStrictMyNumberPolicyAndX5ChainGuard() throws {
+        let minimal = [DcqlClaimDto(namespace: "org.iso.18013.5.1.jp", claimName: "family_name")]
+        let minimalDcql = try Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId: "id1",
+            docType: "org.iso.18013.5.1.jp.MyNumberCard",
+            claims: minimal
+        )
+        XCTAssertTrue(minimalDcql.contains("family_name"))
+
+        let withMyNumber = minimal + [DcqlClaimDto(namespace: "org.iso.18013.5.1.jp", claimName: "individual_number")]
+        XCTAssertThrowsError(
+            try Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+                queryId: "id1",
+                docType: "org.iso.18013.5.1.jp.MyNumberCard",
+                claims: withMyNumber,
+                statutoryBasis: nil
+            )
+        )
+
+        let basis = StatutoryBasisDto(
+            lawName: "番号法",
+            provision: "第9条",
+            purpose: "税務手続",
+            authorizedVerifierId: "jp:gov:nta"
+        )
+        let strictDcql = try Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId: "id1",
+            docType: "org.iso.18013.5.1.jp.MyNumberCard",
+            claims: withMyNumber,
+            statutoryBasis: basis
+        )
+
+        // Unsigned request with individual_number must be rejected on Holder side too
+        let unsignedReq = Oid4vpRequestPayload(
+            protocolName: "openid4vp-v1-unsigned",
+            nonce: "n1",
+            clientId: "https://verifier.example.com",
+            dcqlQueryJson: strictDcql,
+            statutoryBasis: basis
+        )
+        XCTAssertThrowsError(try Oid4vpDcApiBridge.validateRequestPolicy(unsignedReq))
+
+        // Empty x5chain must be rejected
+        XCTAssertThrowsError(
+            try X5ChainVerifier.verifyAndExtractLeafP256Jwk(certChainDer: [], trustedIacaRoots: [])
+        )
     }
 
     func testChunkedEncryptAndDecryptRoundtrip() throws {

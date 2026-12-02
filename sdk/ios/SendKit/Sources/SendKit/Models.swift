@@ -84,6 +84,7 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
         case dcqlQuery = "dcql_query"
         case signedRequestJwt = "signed_request_jwt"
         case ephemeralPublicJwk = "ephemeral_public_jwk"
+        case statutoryBasis = "statutory_basis"
         case credential
     }
 
@@ -103,7 +104,7 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
             let ref = try container.decode(BlobRef.self, forKey: .blobRef)
             self = .blob(ref)
         case "oid4vp.request":
-            let proto = try container.decodeIfPresent(String.self, forKey: .protocolName) ?? "openid4vp-v1-unsigned"
+            let proto = try container.decodeIfPresent(String.self, forKey: .protocolName) ?? "openid4vp-v1-signed"
             let nonce = try container.decode(String.self, forKey: .nonce)
             let clientId = try container.decode(String.self, forKey: .clientId)
             let dcql = try container.decode(AnyCodableValue.self, forKey: .dcqlQuery)
@@ -111,6 +112,7 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
             let jwt = try container.decodeIfPresent(String.self, forKey: .signedRequestJwt)
             let jwk = try container.decodeIfPresent(AnyCodableValue.self, forKey: .ephemeralPublicJwk)
             let jwkJson = try jwk?.toJsonString()
+            let basis = try container.decodeIfPresent(StatutoryBasisDto.self, forKey: .statutoryBasis)
             self = .oid4vpRequest(
                 Oid4vpRequestPayload(
                     protocolName: proto,
@@ -118,7 +120,8 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
                     clientId: clientId,
                     dcqlQueryJson: dcqlJson,
                     signedRequestJwt: jwt,
-                    ephemeralPublicJwkJson: jwkJson
+                    ephemeralPublicJwkJson: jwkJson,
+                    statutoryBasis: basis
                 )
             )
         case "oid4vp.response":
@@ -159,6 +162,7 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
             if let jwkJson = req.ephemeralPublicJwkJson {
                 try container.encode(try AnyCodableValue.fromJsonString(jwkJson), forKey: .ephemeralPublicJwk)
             }
+            try container.encodeIfPresent(req.statutoryBasis, forKey: .statutoryBasis)
         case let .oid4vpResponse(resp):
             try container.encode("oid4vp.response", forKey: .type)
             try container.encode(resp.protocolName, forKey: .protocolName)

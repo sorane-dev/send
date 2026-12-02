@@ -1,5 +1,57 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
+#if canImport(Security)
+import Security
+#endif
+
+public struct StatutoryBasisDto: Codable, Equatable, Sendable {
+    public let lawName: String
+    public let provision: String
+    public let purpose: String
+    public let authorizedVerifierId: String
+
+    enum CodingKeys: String, CodingKey {
+        case lawName = "law_name"
+        case provision
+        case purpose
+        case authorizedVerifierId = "authorized_verifier_id"
+    }
+
+    public init(lawName: String, provision: String, purpose: String, authorizedVerifierId: String) {
+        self.lawName = lawName
+        self.provision = provision
+        self.purpose = purpose
+        self.authorizedVerifierId = authorizedVerifierId
+    }
+
+    func toFfi() -> StatutoryBasisRecord {
+        StatutoryBasisRecord(
+            lawName: lawName,
+            provision: provision,
+            purpose: purpose,
+            authorizedVerifierId: authorizedVerifierId
+        )
+    }
+}
+
+public struct DcqlClaimDto: Codable, Equatable, Sendable {
+    public let namespace: String
+    public let claimName: String
+
+    enum CodingKeys: String, CodingKey {
+        case namespace
+        case claimName = "claim_name"
+    }
+
+    public init(namespace: String, claimName: String) {
+        self.namespace = namespace
+        self.claimName = claimName
+    }
+
+    func toFfi() -> DcqlClaimRecord {
+        DcqlClaimRecord(namespace: namespace, claimName: claimName)
+    }
+}
 
 public struct Oid4vpRequestPayload: Codable, Equatable, Sendable {
     public let protocolName: String
@@ -8,6 +60,7 @@ public struct Oid4vpRequestPayload: Codable, Equatable, Sendable {
     public let dcqlQueryJson: String
     public let signedRequestJwt: String?
     public let ephemeralPublicJwkJson: String?
+    public let statutoryBasis: StatutoryBasisDto?
 
     enum CodingKeys: String, CodingKey {
         case protocolName = "protocol"
@@ -16,15 +69,17 @@ public struct Oid4vpRequestPayload: Codable, Equatable, Sendable {
         case dcqlQueryJson = "dcql_query_json"
         case signedRequestJwt = "signed_request_jwt"
         case ephemeralPublicJwkJson = "ephemeral_public_jwk_json"
+        case statutoryBasis = "statutory_basis"
     }
 
     public init(
-        protocolName: String = "openid4vp-v1-unsigned",
+        protocolName: String = "openid4vp-v1-signed",
         nonce: String,
         clientId: String,
         dcqlQueryJson: String,
         signedRequestJwt: String? = nil,
-        ephemeralPublicJwkJson: String? = nil
+        ephemeralPublicJwkJson: String? = nil,
+        statutoryBasis: StatutoryBasisDto? = nil
     ) {
         self.protocolName = protocolName
         self.nonce = nonce
@@ -32,6 +87,7 @@ public struct Oid4vpRequestPayload: Codable, Equatable, Sendable {
         self.dcqlQueryJson = dcqlQueryJson
         self.signedRequestJwt = signedRequestJwt
         self.ephemeralPublicJwkJson = ephemeralPublicJwkJson
+        self.statutoryBasis = statutoryBasis
     }
 }
 
@@ -51,7 +107,7 @@ public struct Oid4vpResponsePayload: Codable, Equatable, Sendable {
 }
 
 /// Helpers for connecting Sorane Send E2E (`oid4vp.request` / `oid4vp.response`)
-/// with Digital Credentials API requests and native ISO 18013-5 mdoc verification.
+/// with Digital Credentials API requests and Verifier-side native `mdoc` + `x5chain` PKIX verification.
 public enum Oid4vpDcApiBridge {
     public static func createEphemeralJweKey(kid: String = "send-oid4vp-1") throws -> EphemeralJweKeyPair {
         do {
@@ -61,7 +117,76 @@ public enum Oid4vpDcApiBridge {
         }
     }
 
+    /// Builds a strict DCQL query enumerating only required claims (data minimization).
+    /// Individual Number (My Number) claims are rejected unless `statutoryBasis` is provided.
+    public static func buildMinimalDcqlQuery(
+        queryId: String,
+        docType: String,
+        claims: [DcqlClaimDto],
+        statutoryBasis: StatutoryBasisDto? = nil
+    ) throws -> String {
+        do {
+            return try buildStrictDcqlQuery(
+                queryId: queryId,
+                docType: docType,
+                claims: claims.map { $0.toFfi() },
+                statutoryBasis: statutoryBasis?.toFfi()
+            )
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
+    /// Validates an incoming `Oid4vpRequestPayload` policy before invoking OS Credential Manager.
+    /// Rejects unsigned requests or missing `StatutoryBasisDto` if Individual Number is requested.
+    @discardableResult
+    public static func validateRequestPolicy(_ req: Oid4vpRequestPayload) throws -> [DcqlClaimDto] {
+        let isSigned = req.protocolName == "openid4vp-v1-signed"
+            && !(req.signedRequestJwt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        do {
+            let parsed = try validateOid4vpDcqlPolicy(
+                dcqlJson: req.dcqlQueryJson,
+                isSignedRequest: isSigned,
+                statutoryBasis: req.statutoryBasis?.toFfi()
+            )
+            return parsed.map { DcqlClaimDto(namespace: $0.namespace, claimName: $0.claimName) }
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
+    /// Creates a one-time Verifier session binding `expectedHolderDid`, `expectedOrigin`,
+    /// `allowedClaims`, and a cryptographic `bound_nonce`.
+    public static func createVerifierSessionJson(
+        sessionId: String,
+        verifierDid: String,
+        expectedHolderDid: String,
+        expectedOrigin: String,
+        clientId: String,
+        saltHex: String,
+        allowedClaims: [DcqlClaimDto],
+        statutoryBasis: StatutoryBasisDto? = nil,
+        expiresAtSec: UInt64
+    ) throws -> String {
+        do {
+            return try createOid4vpVerifierSessionJson(
+                sessionId: sessionId,
+                verifierDid: verifierDid,
+                expectedHolderDid: expectedHolderDid,
+                expectedOrigin: expectedOrigin,
+                clientId: clientId,
+                saltHex: saltHex,
+                allowedClaims: allowedClaims.map { $0.toFfi() },
+                statutoryBasis: statutoryBasis?.toFfi(),
+                expiresAt: expiresAtSec
+            )
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
     public static func buildGetDigitalCredentialRequestJson(_ req: Oid4vpRequestPayload) throws -> String {
+        try validateRequestPolicy(req)
         let dataObj: [String: Any]
         if let jwt = req.signedRequestJwt {
             dataObj = ["request": jwt]
@@ -117,18 +242,12 @@ public enum Oid4vpDcApiBridge {
         return (proto, data)
     }
 
-    public static func verifyMdocFromDigitalCredential(
+    public static func extractDeviceResponseCbor(
         credentialJson: String,
         jweKeyJson: String?,
-        clientId: String,
-        nonce: String,
-        origin: String,
-        issuerPublicJwkJson: String,
         queryId: String = "mdl"
-    ) throws -> [VerifiedMdocInfo] {
+    ) throws -> Data {
         let (_, data) = try parseCredentialJson(credentialJson)
-        let deviceResponseCbor: Data
-
         if let jwe = data["response"] as? String, let jweKeyJson {
             let decrypted: Data
             do {
@@ -144,26 +263,93 @@ public enum Oid4vpDcApiBridge {
                 if let arr = vpToken[queryId] as? [String], let first = arr.first,
                    let decoded = decodeBase64Url(first)
                 {
-                    deviceResponseCbor = decoded
+                    return decoded
                 } else if let str = vpToken[queryId] as? String,
                           let decoded = decodeBase64Url(str)
                 {
-                    deviceResponseCbor = decoded
+                    return decoded
                 } else {
                     throw SendClientError.malformedResponse("Decrypted JWE missing vp_token entry for '\(queryId)'")
                 }
             } else {
-                deviceResponseCbor = decrypted
+                return decrypted
             }
         } else if let vpToken = data["vp_token"] as? [String: Any],
                   let arr = vpToken[queryId] as? [String],
                   let first = arr.first,
                   let decoded = decodeBase64Url(first)
         {
-            deviceResponseCbor = decoded
+            return decoded
         } else {
             throw SendClientError.malformedResponse("Missing vp_token entry for query '\(queryId)'")
         }
+    }
+
+    #if canImport(Security)
+    /// Full Verifier-side verification:
+    /// 1. Decrypts JWE (if encrypted) into `DeviceResponse` CBOR.
+    /// 2. Extracts `x5chain` and validates PKIX chain against `trustedIacaRoots`.
+    /// 3. Consumes one-time `sessionJson` verifying `actualSenderDid == expectedHolderDid`,
+    ///    `expectedOrigin`, `bound_nonce`, `DeviceAuth`, `validityInfo`, and `allowedClaims`.
+    public static func verifySessionResponseWithIacaRoots(
+        sessionJson: String,
+        actualSenderDid: String,
+        credentialJson: String,
+        jweKeyJson: String?,
+        trustedIacaRoots: [SecCertificate],
+        queryId: String = "mdl",
+        nowEpochSec: UInt64 = UInt64(Date().timeIntervalSince1970),
+        nowRfc3339: String = ISO8601DateFormatter().string(from: Date())
+    ) throws -> VerifiedSessionResult {
+        let cbor = try extractDeviceResponseCbor(
+            credentialJson: credentialJson,
+            jweKeyJson: jweKeyJson,
+            queryId: queryId
+        )
+        let chains: [[Data]]
+        do {
+            chains = try extractX5chainDer(deviceResponseCbor: cbor)
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+        guard let firstChain = chains.first else {
+            throw SendClientError.malformedResponse("No mdoc document present in DeviceResponse")
+        }
+        let verifiedLeafJwk = try X5ChainVerifier.verifyAndExtractLeafP256Jwk(
+            certChainDer: firstChain,
+            trustedIacaRoots: trustedIacaRoots
+        )
+        do {
+            return try verifyOid4vpVerifierSessionResponse(
+                sessionJson: sessionJson,
+                actualSenderDid: actualSenderDid,
+                deviceResponseCbor: cbor,
+                issuerPublicJwkJson: verifiedLeafJwk,
+                nowSec: nowEpochSec,
+                nowRfc3339: nowRfc3339
+            )
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+    #endif
+
+    public static func verifyMdocFromDigitalCredential(
+        credentialJson: String,
+        jweKeyJson: String?,
+        clientId: String,
+        nonce: String,
+        origin: String,
+        issuerPublicJwkJson: String,
+        queryId: String = "mdl",
+        nowRfc3339: String? = nil,
+        allowedClaims: [DcqlClaimDto]? = nil
+    ) throws -> [VerifiedMdocInfo] {
+        let deviceResponseCbor = try extractDeviceResponseCbor(
+            credentialJson: credentialJson,
+            jweKeyJson: jweKeyJson,
+            queryId: queryId
+        )
 
         do {
             let transcript = try buildOid4vpMdocTranscript(
@@ -172,10 +358,12 @@ public enum Oid4vpDcApiBridge {
                 jwkThumbprint: nil,
                 origin: origin
             )
-            return try verifyMdocDeviceResponse(
+            return try verifyMdocDeviceResponseStrict(
                 deviceResponseCbor: deviceResponseCbor,
                 sessionTranscriptCbor: transcript,
-                issuerPublicJwkJson: issuerPublicJwkJson
+                issuerPublicJwkJson: issuerPublicJwkJson,
+                nowRfc3339: nowRfc3339,
+                allowedClaims: allowedClaims?.map { $0.toFfi() }
             )
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)

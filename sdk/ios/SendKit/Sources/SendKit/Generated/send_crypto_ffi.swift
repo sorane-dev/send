@@ -858,6 +858,72 @@ public func FfiConverterTypeCoseSign1Tbs_lower(_ value: CoseSign1Tbs) -> RustBuf
 }
 
 
+public struct DcqlClaimRecord {
+    public var namespace: String
+    public var claimName: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(namespace: String, claimName: String) {
+        self.namespace = namespace
+        self.claimName = claimName
+    }
+}
+
+
+
+extension DcqlClaimRecord: Equatable, Hashable {
+    public static func ==(lhs: DcqlClaimRecord, rhs: DcqlClaimRecord) -> Bool {
+        if lhs.namespace != rhs.namespace {
+            return false
+        }
+        if lhs.claimName != rhs.claimName {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(namespace)
+        hasher.combine(claimName)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDcqlClaimRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DcqlClaimRecord {
+        return
+            try DcqlClaimRecord(
+                namespace: FfiConverterString.read(from: &buf), 
+                claimName: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DcqlClaimRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.namespace, into: &buf)
+        FfiConverterString.write(value.claimName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDcqlClaimRecord_lift(_ buf: RustBuffer) throws -> DcqlClaimRecord {
+    return try FfiConverterTypeDcqlClaimRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDcqlClaimRecord_lower(_ value: DcqlClaimRecord) -> RustBuffer {
+    return FfiConverterTypeDcqlClaimRecord.lower(value)
+}
+
+
 public struct EphemeralJweKeyPair {
     public var keyJson: String
     public var publicJwkJson: String
@@ -1154,6 +1220,88 @@ public func FfiConverterTypeSealedEnvelope_lower(_ value: SealedEnvelope) -> Rus
 }
 
 
+public struct StatutoryBasisRecord {
+    public var lawName: String
+    public var provision: String
+    public var purpose: String
+    public var authorizedVerifierId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(lawName: String, provision: String, purpose: String, authorizedVerifierId: String) {
+        self.lawName = lawName
+        self.provision = provision
+        self.purpose = purpose
+        self.authorizedVerifierId = authorizedVerifierId
+    }
+}
+
+
+
+extension StatutoryBasisRecord: Equatable, Hashable {
+    public static func ==(lhs: StatutoryBasisRecord, rhs: StatutoryBasisRecord) -> Bool {
+        if lhs.lawName != rhs.lawName {
+            return false
+        }
+        if lhs.provision != rhs.provision {
+            return false
+        }
+        if lhs.purpose != rhs.purpose {
+            return false
+        }
+        if lhs.authorizedVerifierId != rhs.authorizedVerifierId {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(lawName)
+        hasher.combine(provision)
+        hasher.combine(purpose)
+        hasher.combine(authorizedVerifierId)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStatutoryBasisRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StatutoryBasisRecord {
+        return
+            try StatutoryBasisRecord(
+                lawName: FfiConverterString.read(from: &buf), 
+                provision: FfiConverterString.read(from: &buf), 
+                purpose: FfiConverterString.read(from: &buf), 
+                authorizedVerifierId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: StatutoryBasisRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.lawName, into: &buf)
+        FfiConverterString.write(value.provision, into: &buf)
+        FfiConverterString.write(value.purpose, into: &buf)
+        FfiConverterString.write(value.authorizedVerifierId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStatutoryBasisRecord_lift(_ buf: RustBuffer) throws -> StatutoryBasisRecord {
+    return try FfiConverterTypeStatutoryBasisRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStatutoryBasisRecord_lower(_ value: StatutoryBasisRecord) -> RustBuffer {
+    return FfiConverterTypeStatutoryBasisRecord.lower(value)
+}
+
+
 public struct VerifiedMdocInfo {
     public var docType: String
     public var claimsJson: String
@@ -1241,6 +1389,72 @@ public func FfiConverterTypeVerifiedMdocInfo_lift(_ buf: RustBuffer) throws -> V
 #endif
 public func FfiConverterTypeVerifiedMdocInfo_lower(_ value: VerifiedMdocInfo) -> RustBuffer {
     return FfiConverterTypeVerifiedMdocInfo.lower(value)
+}
+
+
+public struct VerifiedSessionResult {
+    public var updatedSessionJson: String
+    public var documents: [VerifiedMdocInfo]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(updatedSessionJson: String, documents: [VerifiedMdocInfo]) {
+        self.updatedSessionJson = updatedSessionJson
+        self.documents = documents
+    }
+}
+
+
+
+extension VerifiedSessionResult: Equatable, Hashable {
+    public static func ==(lhs: VerifiedSessionResult, rhs: VerifiedSessionResult) -> Bool {
+        if lhs.updatedSessionJson != rhs.updatedSessionJson {
+            return false
+        }
+        if lhs.documents != rhs.documents {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(updatedSessionJson)
+        hasher.combine(documents)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVerifiedSessionResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VerifiedSessionResult {
+        return
+            try VerifiedSessionResult(
+                updatedSessionJson: FfiConverterString.read(from: &buf), 
+                documents: FfiConverterSequenceTypeVerifiedMdocInfo.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: VerifiedSessionResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.updatedSessionJson, into: &buf)
+        FfiConverterSequenceTypeVerifiedMdocInfo.write(value.documents, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedSessionResult_lift(_ buf: RustBuffer) throws -> VerifiedSessionResult {
+    return try FfiConverterTypeVerifiedSessionResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedSessionResult_lower(_ value: VerifiedSessionResult) -> RustBuffer {
+    return FfiConverterTypeVerifiedSessionResult.lower(value)
 }
 
 
@@ -1345,6 +1559,54 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeStatutoryBasisRecord: FfiConverterRustBuffer {
+    typealias SwiftType = StatutoryBasisRecord?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeStatutoryBasisRecord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeStatutoryBasisRecord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionSequenceTypeDcqlClaimRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [DcqlClaimRecord]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeDcqlClaimRecord.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeDcqlClaimRecord.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
     typealias SwiftType = [Data]
 
@@ -1370,6 +1632,31 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeDcqlClaimRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [DcqlClaimRecord]
+
+    public static func write(_ value: [DcqlClaimRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeDcqlClaimRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [DcqlClaimRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [DcqlClaimRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeDcqlClaimRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuffer {
     typealias SwiftType = [VerifiedMdocInfo]
 
@@ -1387,6 +1674,31 @@ fileprivate struct FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeVerifiedMdocInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceSequenceData: FfiConverterRustBuffer {
+    typealias SwiftType = [[Data]]
+
+    public static func write(_ value: [[Data]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterSequenceData.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [[Data]] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [[Data]]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterSequenceData.read(from: &buf))
         }
         return seq
     }
@@ -1424,11 +1736,43 @@ public func buildOid4vpMdocTranscript(clientId: String, nonce: String, jwkThumbp
     )
 })
 }
+public func buildStrictDcqlQuery(queryId: String, docType: String, claims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(
+        FfiConverterString.lower(queryId),
+        FfiConverterString.lower(docType),
+        FfiConverterSequenceTypeDcqlClaimRecord.lower(claims),
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),$0
+    )
+})
+}
+public func createOid4vpVerifierSessionJson(sessionId: String, verifierDid: String, expectedHolderDid: String, expectedOrigin: String, clientId: String, saltHex: String, allowedClaims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?, expiresAt: UInt64)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_create_oid4vp_verifier_session_json(
+        FfiConverterString.lower(sessionId),
+        FfiConverterString.lower(verifierDid),
+        FfiConverterString.lower(expectedHolderDid),
+        FfiConverterString.lower(expectedOrigin),
+        FfiConverterString.lower(clientId),
+        FfiConverterString.lower(saltHex),
+        FfiConverterSequenceTypeDcqlClaimRecord.lower(allowedClaims),
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),
+        FfiConverterUInt64.lower(expiresAt),$0
+    )
+})
+}
 public func decryptOid4vpJwe(keyJson: String, jweCompact: String)throws  -> Data {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(
         FfiConverterString.lower(keyJson),
         FfiConverterString.lower(jweCompact),$0
+    )
+})
+}
+public func extractX5chainDer(deviceResponseCbor: Data)throws  -> [[Data]] {
+    return try  FfiConverterSequenceSequenceData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_extract_x5chain_der(
+        FfiConverterData.lower(deviceResponseCbor),$0
     )
 })
 }
@@ -1515,6 +1859,15 @@ public func signChallenge(identityJson: String, nonce: String, bucket: String)th
     )
 })
 }
+public func validateOid4vpDcqlPolicy(dcqlJson: String, isSignedRequest: Bool, statutoryBasis: StatutoryBasisRecord?)throws  -> [DcqlClaimRecord] {
+    return try  FfiConverterSequenceTypeDcqlClaimRecord.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(
+        FfiConverterString.lower(dcqlJson),
+        FfiConverterBool.lower(isSignedRequest),
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),$0
+    )
+})
+}
 public func verifyContactCardJson(cardJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_verify_contact_card_json(
         FfiConverterString.lower(cardJson),$0
@@ -1555,6 +1908,29 @@ public func verifyMdocDeviceResponse(deviceResponseCbor: Data, sessionTranscript
     )
 })
 }
+public func verifyMdocDeviceResponseStrict(deviceResponseCbor: Data, sessionTranscriptCbor: Data, issuerPublicJwkJson: String, nowRfc3339: String?, allowedClaims: [DcqlClaimRecord]?)throws  -> [VerifiedMdocInfo] {
+    return try  FfiConverterSequenceTypeVerifiedMdocInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(
+        FfiConverterData.lower(deviceResponseCbor),
+        FfiConverterData.lower(sessionTranscriptCbor),
+        FfiConverterString.lower(issuerPublicJwkJson),
+        FfiConverterOptionString.lower(nowRfc3339),
+        FfiConverterOptionSequenceTypeDcqlClaimRecord.lower(allowedClaims),$0
+    )
+})
+}
+public func verifyOid4vpVerifierSessionResponse(sessionJson: String, actualSenderDid: String, deviceResponseCbor: Data, issuerPublicJwkJson: String, nowSec: UInt64, nowRfc3339: String?)throws  -> VerifiedSessionResult {
+    return try  FfiConverterTypeVerifiedSessionResult.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(
+        FfiConverterString.lower(sessionJson),
+        FfiConverterString.lower(actualSenderDid),
+        FfiConverterData.lower(deviceResponseCbor),
+        FfiConverterString.lower(issuerPublicJwkJson),
+        FfiConverterUInt64.lower(nowSec),
+        FfiConverterOptionString.lower(nowRfc3339),$0
+    )
+})
+}
 public func verifyWellKnownDescriptorJson(descJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(
         FfiConverterString.lower(descJson),$0
@@ -1586,7 +1962,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 6220) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query() != 26559) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 6206) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe() != 22821) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der() != 13653) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_generate_ephemeral_jwe_key() != 62453) {
@@ -1616,6 +2001,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 3750) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 17605) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1632,6 +2020,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response() != 50999) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() != 51301) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 1284) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 3602) {
