@@ -6,6 +6,7 @@
 .dev.vars*
 /protocol/*.js
 /worker/*.js
+/mcp/*.js
 /deploy/firebase/*.js
 /firebase-debug*.log
 /dist/

@@ -18,7 +18,9 @@
     "build:site": "node site/build.mjs",
     "bom:generate": "node scripts/generate-bom.mjs --out-dir bom-out",
     "bom:update-cbom": "node scripts/generate-bom.mjs --out-dir bom-out --write-cbom",
-    "bom:check": "node scripts/generate-bom.mjs --check"
+    "bom:check": "node scripts/generate-bom.mjs --check",
+    "send:cli": "node mcp/cli.js",
+    "send:mcp": "node mcp/server.js"
   },
   "dependencies": {
     "firebase-admin": "14.5.1",

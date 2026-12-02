@@ -1,0 +1,306 @@
+/-
+  Distributed Document Delivery v2 — Profile E: AI Agent Delegation & Audit (Lean 4)
+  Matches:
+    - docs/design/agent-delegation-and-mcp.md
+    - docs/schemas/delivery-protocol-v2.schema.json
+  Verifies:
+    1. Scoped Delegation & No Privilege Escalation (Manifest ∩ Delegation VC).
+    2. Re-delegation Chain Attenuation (monotonic scope/TTL/depth reduction).
+    3. Immediate Revocation via EndpointManifest.seq update.
+    4. Actor Non-Impersonation (AI agent subkey can never authenticate as principal root).
+    5. Human-in-the-Loop (HITL) Countersignature Enforcement.
+    6. Root-Only Relay Operations Reject Delegated Sessions.
+    7. Tamper-Evident Audit Log Hash Chain.
+-/
+import DeliverySpec.Basic
+
+namespace DeliverySpec.Delegation
+
+/-- Actor category for signing keys and envelope verification. -/
+inductive ActorType where
+  | principal
+  | aiAgent
+  | serviceBot
+  deriving DecidableEq, Repr
+
+/-- Scoped relay & client actions delegable to an AI agent. -/
+inductive DelegationScope where
+  | inboxRead
+  | inboxAck
+  | blobDownload
+  | blobUpload
+  | envelopeDraft
+  | envelopeSend
+  | threadRead
+  | threadPostSubmission
+  | threadPostValidationReport
+  | threadPostClarificationRequest
+  | threadPostHandoff
+  | threadPostAcceptance
+  | notificationRead
+  deriving DecidableEq, Repr
+
+/-- Root-only administrative relay operations that can NEVER be delegated. -/
+inductive RootOnlyOp where
+  | putManifest
+  | succeedRootKey
+  | bindAlias
+  | deleteAlias
+  | mutateNotificationSub
+  deriving DecidableEq, Repr
+
+/-- Relay session authentication kind. -/
+inductive SessionAuth where
+  | rootKey (principalDid : Did)
+  | delegatedAgent (principalDid : Did) (actorDid : Did) (signingKeyId : String)
+      (effectiveScopes : List DelegationScope)
+  deriving DecidableEq, Repr
+
+/-- Manifest signing subkey entry with optional delegation metadata. -/
+structure ManifestAgentSubkey where
+  id : String
+  actorType : ActorType
+  actorDid : Did
+  scopes : List DelegationScope
+  expiresAt : Timestamp
+  deriving DecidableEq, Repr
+
+/-- Model of AgentDelegationCredential (W3C VC v2 + CoseSign1Proof2024). -/
+structure DelegationVc where
+  issuer : Did
+  principalDid : Did
+  actorDid : Did
+  signingKeyId : String
+  actorType : ActorType
+  scopes : List DelegationScope
+  validFrom : Timestamp
+  validUntil : Timestamp
+  maxDepth : Nat
+  sigValid : Bool
+  requireHumanFor : List DelegationScope
+  deriving DecidableEq, Repr
+
+/-- Effective scopes = Manifest.scopes ∩ DelegationVC.scopes. -/
+def effectiveScopes (manifestScopes vcScopes : List DelegationScope) : List DelegationScope :=
+  vcScopes.filter (fun s => manifestScopes.contains s)
+
+def verifyDelegationSession (subkeys : List ManifestAgentSubkey) (vc : DelegationVc)
+    (now : Timestamp) : Option SessionAuth :=
+  if !vc.sigValid || vc.issuer != vc.principalDid || now < vc.validFrom || vc.validUntil ≤ now then
+    none
+  else
+    match subkeys.find? (fun sk =>
+      sk.id == vc.signingKeyId &&
+      sk.actorDid == vc.actorDid &&
+      now < sk.expiresAt) with
+    | none => none
+    | some sk =>
+      some (.delegatedAgent vc.principalDid vc.actorDid vc.signingKeyId (effectiveScopes sk.scopes vc.scopes))
+
+def authorizeDelegatedScope (auth : SessionAuth) (required : DelegationScope) : Bool :=
+  match auth with
+  | .rootKey _ => true
+  | .delegatedAgent _ _ _ scopes => scopes.contains required
+
+/-- Theorem 1: A delegated session cannot escalate beyond Manifest ∩ Delegation VC scopes. -/
+theorem delegation_no_privilege_escalation (manifestScopes vcScopes : List DelegationScope)
+    (principalDid actorDid : Did) (kid : String) (req : DelegationScope)
+    (hmissing : manifestScopes.contains req = false ∨ vcScopes.contains req = false) :
+    authorizeDelegatedScope
+      (.delegatedAgent principalDid actorDid kid (effectiveScopes manifestScopes vcScopes)) req = false := by
+  simp only [authorizeDelegatedScope, effectiveScopes]
+  cases hres : (vcScopes.filter (fun s => manifestScopes.contains s)).contains req with
+  | false => rfl
+  | true =>
+    have hmem : req ∈ vcScopes.filter (fun s => manifestScopes.contains s) :=
+      List.contains_iff_mem.mp hres
+    rw [List.mem_filter] at hmem
+    rcases hmissing with hm | hv
+    · rw [hm] at hmem
+      exact False.elim (Bool.false_ne_true hmem.2)
+    · have hcv : vcScopes.contains req = true := List.contains_iff_mem.mpr hmem.1
+      rw [hv] at hcv
+      exact False.elim (Bool.false_ne_true hcv)
+
+/-- 2. Re-delegation Attenuation Check. -/
+def isAttenuatedChild (parent child : DelegationVc) : Bool :=
+  child.sigValid &&
+  child.issuer == parent.actorDid &&
+  child.principalDid == parent.principalDid &&
+  parent.maxDepth > 0 &&
+  child.maxDepth < parent.maxDepth &&
+  parent.validFrom ≤ child.validFrom &&
+  child.validUntil ≤ parent.validUntil &&
+  child.scopes.all (fun s => parent.scopes.contains s)
+
+/-- Theorem 2: Valid re-delegation strictly reduces depth and never exceeds parent scopes or TTL. -/
+theorem chain_attenuation_monotonic (parent child : DelegationVc)
+    (hvalid : isAttenuatedChild parent child = true) :
+    child.maxDepth < parent.maxDepth ∧
+    child.validUntil ≤ parent.validUntil ∧
+    (∀ s, s ∈ child.scopes → parent.scopes.contains s = true) := by
+  unfold isAttenuatedChild at hvalid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvalid
+  refine ⟨hvalid.1.1.1.2, hvalid.1.2, ?_⟩
+  intro s hs
+  have hall := List.all_eq_true.mp hvalid.2
+  exact hall s hs
+
+/-- Theorem 3: Removing an agent signing key via Manifest.seq update immediately revokes sessions. -/
+theorem delegation_revoked_by_manifest_seq (subkeys : List ManifestAgentSubkey)
+    (vc : DelegationVc) (now : Timestamp)
+    (hrevoked : ∀ sk ∈ subkeys, sk.id ≠ vc.signingKeyId) :
+    verifyDelegationSession subkeys vc now = none := by
+  unfold verifyDelegationSession
+  split
+  · rfl
+  · have hfind : subkeys.find? (fun sk =>
+        sk.id == vc.signingKeyId && sk.actorDid == vc.actorDid && now < sk.expiresAt) = none := by
+      rw [List.find?_eq_none]
+      intro sk hmem
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, not_and]
+      intro hpair _
+      exact absurd hpair.1 (hrevoked sk hmem)
+    rw [hfind]
+
+/-- 4. Envelope Actor Verification (Principal vs Delegated AI Agent). -/
+inductive VerifiedActor where
+  | principal (did : Did)
+  | delegatedAgent (principalDid : Did) (actorDid : Did) (humanApproved : Bool)
+  | rejected
+  deriving DecidableEq, Repr
+
+structure ApprovalAttestation where
+  approvedByDid : Did
+  recipientDid : Did
+  docSha256 : KeyHash
+  delegationDigest : KeyHash
+  sigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyEnvelopeActor (principalDid : Did) (kid : String)
+    (subkey : Option ManifestAgentSubkey) (vc : Option DelegationVc)
+    (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
+    (action : DelegationScope) (recipientRequiresCountersign : Bool)
+    (approval : Option ApprovalAttestation) (now : Timestamp) : VerifiedActor :=
+  if kid == s!"{principalDid}#root" then
+    .principal principalDid
+  else
+    match subkey, vc with
+    | some sk, some d =>
+      if sk.id != kid || sk.actorDid != d.actorDid || !d.sigValid ||
+         d.issuer != principalDid || d.principalDid != principalDid ||
+         now < d.validFrom || d.validUntil ≤ now || sk.expiresAt ≤ now then
+        .rejected
+      else if sk.actorType == .principal then
+        .principal principalDid
+      else
+        let needsApproval := recipientRequiresCountersign || d.requireHumanFor.contains action
+        let approvalOk := match approval with
+          | some a =>
+            a.sigValid &&
+            a.approvedByDid == principalDid &&
+            a.recipientDid == recipientDid &&
+            a.docSha256 == docSha256 &&
+            a.delegationDigest == delegationDigest
+          | none => false
+        if needsApproval && !approvalOk then
+          .rejected
+        else
+          .delegatedAgent principalDid sk.actorDid approvalOk
+    | _, _ => .rejected
+
+/-- Theorem 4: An envelope signed with an AI agent subkey can never verify as principal root. -/
+theorem agent_cannot_impersonate_principal (principalDid : Did) (kid : String)
+    (sk : ManifestAgentSubkey) (vc : Option DelegationVc)
+    (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
+    (action : DelegationScope) (reqCs : Bool) (approval : Option ApprovalAttestation)
+    (now : Timestamp)
+    (hnotRoot : kid ≠ s!"{principalDid}#root")
+    (hagent : sk.actorType = .aiAgent) :
+    verifyEnvelopeActor principalDid kid (some sk) vc recipientDid docSha256 delegationDigest
+      action reqCs approval now ≠ .principal principalDid := by
+  unfold verifyEnvelopeActor
+  have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
+  simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
+  cases vc with
+  | none => intro h; cases h
+  | some d =>
+    simp only [hagent]
+    split
+    · intro h; cases h
+    · split
+      · contradiction
+      · split <;> (split <;> (intro h; cases h))
+
+/-- Theorem 5: HITL countersignature requirement blocks agent submission when approval is missing or invalid. -/
+theorem hitl_countersign_required_enforced (principalDid : Did) (kid : String)
+    (sk : ManifestAgentSubkey) (d : DelegationVc)
+    (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
+    (action : DelegationScope) (reqCs : Bool) (now : Timestamp)
+    (hnotRoot : kid ≠ s!"{principalDid}#root")
+    (hagent : sk.actorType = .aiAgent)
+    (hreq : reqCs = true ∨ d.requireHumanFor.contains action = true) :
+    verifyEnvelopeActor principalDid kid (some sk) (some d) recipientDid docSha256 delegationDigest
+      action reqCs none now = .rejected := by
+  unfold verifyEnvelopeActor
+  have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
+  simp only [hbeq, Bool.false_eq_true, ↓reduceIte, hagent]
+  split
+  · rfl
+  · split
+    · contradiction
+    · rcases hreq with hr | hd
+      · simp [hr]
+      · simp [List.contains_iff_mem.mp hd]
+
+/-- 6. Root-Only Administrative Operations Guard. -/
+def authorizeRootOnlyOp (auth : SessionAuth) (_op : RootOnlyOp) : Bool :=
+  match auth with
+  | .rootKey _ => true
+  | .delegatedAgent _ _ _ _ => false
+
+/-- Theorem 6: Root-only relay operations always reject delegated agent sessions regardless of scopes. -/
+theorem root_only_ops_reject_delegation (principalDid actorDid : Did) (kid : String)
+    (scopes : List DelegationScope) (op : RootOnlyOp) :
+    authorizeRootOnlyOp (.delegatedAgent principalDid actorDid kid scopes) op = false := by
+  rfl
+
+/-- 7. Tamper-Evident Audit Log Hash Chain (§4.5). -/
+structure AuditChainNode where
+  seq : Nat
+  prevHash : KeyHash
+  entryHash : KeyHash
+  sigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyAuditChainAux (nodes : List AuditChainNode) (expectedSeq : Nat)
+    (expectedPrevHash : KeyHash) : Bool :=
+  match nodes with
+  | [] => true
+  | n :: rest =>
+    if n.sigValid && n.seq == expectedSeq && n.prevHash == expectedPrevHash then
+      verifyAuditChainAux rest (expectedSeq + 1) n.entryHash
+    else
+      false
+
+def verifyAuditChain (nodes : List AuditChainNode) (genesisHash : KeyHash) : Bool :=
+  verifyAuditChainAux nodes 1 genesisHash
+
+/-- Theorem 7: Tampering with an entry's hash breaks verification of the subsequent chain link. -/
+theorem audit_chain_tamper_evident (n1 n1Tampered n2 : AuditChainNode) (rest : List AuditChainNode)
+    (genesisHash : KeyHash)
+    (hlinked : n2.prevHash = n1.entryHash)
+    (htampered : n1Tampered.entryHash ≠ n1.entryHash) :
+    verifyAuditChain (n1Tampered :: n2 :: rest) genesisHash = false := by
+  unfold verifyAuditChain verifyAuditChainAux
+  split
+  · unfold verifyAuditChainAux
+    have hneq : n2.prevHash ≠ n1Tampered.entryHash := by
+      rw [hlinked]
+      exact Ne.symm htampered
+    have hbeq : (n2.prevHash == n1Tampered.entryHash) = false := beq_false_of_ne hneq
+    simp [hbeq]
+  · rfl
+
+end DeliverySpec.Delegation

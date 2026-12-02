@@ -40,6 +40,8 @@ export interface SubmissionReceiptSubject {
   submitted_at: number;
   relay_url: string;
   sender_bucket?: string;
+  actor_key_hash?: string;
+  delegation_digest?: string;
 }
 
 export interface RelayDeliveryReceiptSubject {
@@ -48,6 +50,8 @@ export interface RelayDeliveryReceiptSubject {
   recipient_bucket: string;
   acked_at: number;
   relay_url: string;
+  acked_by_actor_key_hash?: string;
+  delegation_digest?: string;
 }
 
 export interface RecipientReceiptSubject {
@@ -57,6 +61,11 @@ export interface RecipientReceiptSubject {
   sender_did: string;
   recipient_did: string;
   verified_at: number;
+  acted_on_behalf_of?: string;
+  actor_did?: string;
+  actor_type?: 'principal' | 'ai_agent' | 'service_bot';
+  delegation_digest?: string;
+  receipt_level?: 'principal_confirmed' | 'agent_intake';
 }
 
 export interface DeliveryReceiptCredential<TSubject extends object = Record<string, unknown>> {
@@ -297,9 +306,44 @@ export async function issueRecipientReceiptCredential(params: {
       sender_did: params.senderDid,
       recipient_did: recipientDid,
       verified_at: verifiedAtMs,
+      receipt_level: 'principal_confirmed',
     },
     issuerPrivateJwk: params.recipientPrivateJwk,
     issuerPublicJwk: params.recipientPublicJwk,
+    issuedAtMs: verifiedAtMs,
+  });
+}
+
+export async function issueAgentRecipientReceiptCredential(params: {
+  envelopeId: string;
+  docSha256: string;
+  senderDid: string;
+  principalDid: string;
+  delegationDigest: string;
+  actorType?: 'ai_agent' | 'service_bot';
+  agentPrivateJwk: ReceiptSigningPrivateJwk;
+  agentPublicJwk: P256PublicJwk | DeliveryPublicJwk;
+  verifiedAtMs?: number;
+}): Promise<DeliveryReceiptCredential<RecipientReceiptSubject>> {
+  const verifiedAtMs = params.verifiedAtMs ?? Date.now();
+  const actorDid = didJwkFromPublicJwk(params.agentPublicJwk);
+  return issueDeliveryReceiptCredential({
+    receiptType: 'RecipientReceiptCredential',
+    subject: {
+      id: params.principalDid,
+      envelope_id: params.envelopeId,
+      doc_sha256: params.docSha256,
+      sender_did: params.senderDid,
+      recipient_did: params.principalDid,
+      verified_at: verifiedAtMs,
+      acted_on_behalf_of: params.principalDid,
+      actor_did: actorDid,
+      actor_type: params.actorType ?? 'ai_agent',
+      delegation_digest: params.delegationDigest,
+      receipt_level: 'agent_intake',
+    },
+    issuerPrivateJwk: params.agentPrivateJwk,
+    issuerPublicJwk: params.agentPublicJwk,
     issuedAtMs: verifiedAtMs,
   });
 }

@@ -8,6 +8,7 @@ on:
       - 'docs/schemas/delivery-*.json'
       - 'docs/design/distributed-document-delivery.md'
       - 'docs/design/did-name-resolution.md'
+      - 'docs/design/agent-delegation-and-mcp.md'
       - '.github/workflows/delivery-formal.yml'
   pull_request:
     branches: [main]
@@ -16,6 +17,7 @@ on:
       - 'docs/schemas/delivery-*.json'
       - 'docs/design/distributed-document-delivery.md'
       - 'docs/design/did-name-resolution.md'
+      - 'docs/design/agent-delegation-and-mcp.md'
       - '.github/workflows/delivery-formal.yml'
 
 permissions: {}

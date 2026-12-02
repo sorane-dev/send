@@ -36,6 +36,10 @@ import type {
   RelayDeliveryReceiptSubject,
   SubmissionReceiptSubject,
 } from './delivery-receipt.js';
+import type {
+  AgentDelegationCredential,
+  DelegationScope,
+} from './agent-delegation.js';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -417,6 +421,77 @@ export async function exchangeAuthSession(
     token: sessJson.token,
     did,
     recipientBucket: bucket,
+    expiresInMs: sessJson.expires_in_ms,
+    headers: { authorization: `Bearer ${sessJson.token}` },
+  };
+}
+
+export async function exchangeDelegatedAuthSession(params: {
+  principalDid: string;
+  agentPrivateJwk: DeliverySigningPrivateJwk;
+  agentPublicJwk: DeliverySigningPublicJwk;
+  signingKeyId: string;
+  delegationVc: AgentDelegationCredential;
+  relayBaseUrl: string;
+  fetchImpl?: FetchLike;
+}): Promise<{
+  token: string;
+  did: string;
+  recipientBucket: string;
+  actorDid: string;
+  actorBucket: string;
+  signingKeyId: string;
+  delegationDigest: string;
+  scopes: DelegationScope[];
+  expiresInMs: number;
+  headers: Record<string, string>;
+}> {
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const principalBucket = await keyHashFromDid(params.principalDid);
+  const actorDid = didJwkFromPublicJwk(params.agentPublicJwk);
+  const actorBucket = await keyHashFromDid(actorDid);
+  const base = normalizeRelayBase(params.relayBaseUrl);
+  const chRes = await fetchImpl(`${base}/challenge?recipient_bucket=${principalBucket}`);
+  if (!chRes.ok) {
+    throw new Error(`Challenge request failed: ${chRes.status}`);
+  }
+  const chJson = (await chRes.json()) as { nonce: string };
+  const payload = new TextEncoder().encode(`${chJson.nonce}:${principalBucket}:${actorBucket}`);
+  const sigBytes = await signCoseSign1(payload, params.agentPrivateJwk, {
+    kid: `${params.principalDid}${params.signingKeyId}`,
+  });
+  const sig = base64UrlEncode(sigBytes);
+  const sessRes = await fetchImpl(`${base}/auth/session`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      did: params.principalDid,
+      actor_did: actorDid,
+      signing_key_id: params.signingKeyId,
+      nonce: chJson.nonce,
+      sig,
+      delegation_vc: params.delegationVc,
+    }),
+  });
+  if (!sessRes.ok) {
+    const errText = await sessRes.text().catch(() => '');
+    throw new Error(`Delegated auth session exchange failed: ${sessRes.status} ${errText}`);
+  }
+  const sessJson = (await sessRes.json()) as {
+    token: string;
+    delegation_digest: string;
+    scopes: DelegationScope[];
+    expires_in_ms: number;
+  };
+  return {
+    token: sessJson.token,
+    did: params.principalDid,
+    recipientBucket: principalBucket,
+    actorDid,
+    actorBucket,
+    signingKeyId: params.signingKeyId,
+    delegationDigest: sessJson.delegation_digest,
+    scopes: sessJson.scopes,
     expiresInMs: sessJson.expires_in_ms,
     headers: { authorization: `Bearer ${sessJson.token}` },
   };

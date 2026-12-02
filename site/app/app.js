@@ -26,6 +26,13 @@ import {
   wrapVaultWithPassphrase,
   wrapVaultWithPrfSecret,
 } from './protocol/findability.js';
+import {
+  approveAgentRequest,
+  grantAgentDelegationInManifest,
+  listDelegatedAgents,
+  parseApprovalRequestPayload,
+  revokeAgentDelegationInManifest,
+} from './protocol/agent-workflow.js';
 
 const STORAGE_STATE = 'sorane_send_signal_v1';
 const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
@@ -33,7 +40,8 @@ const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
 const state = {
   identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest }
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest }
-  messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', text, ts }]
+  messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', text, ts, actorBadge? }]
+  pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
 };
 
@@ -52,6 +60,7 @@ function saveState() {
     identity: state.identity,
     contacts: state.contacts,
     messages: state.messages,
+    pendingApprovals: state.pendingApprovals,
   }));
 }
 
@@ -63,6 +72,7 @@ function loadState() {
     state.identity = parsed.identity || null;
     state.contacts = parsed.contacts || {};
     state.messages = parsed.messages || {};
+    state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   } catch {
     state.identity = null;
   }
@@ -131,6 +141,7 @@ function renderShell() {
 
   renderChatList();
   renderActiveChat();
+  renderAgentManagement();
 }
 
 function renderChatList() {
@@ -200,6 +211,12 @@ function renderActiveChat() {
   for (const m of msgs) {
     const bubble = document.createElement('div');
     bubble.className = `msg ${m.dir}`;
+    if (m.actorBadge) {
+      const tag = document.createElement('div');
+      tag.className = 'actor-tag';
+      tag.textContent = m.actorBadge;
+      bubble.appendChild(tag);
+    }
     const body = document.createElement('div');
     body.textContent = m.text;
     const time = document.createElement('div');
@@ -368,12 +385,21 @@ async function syncInbox() {
   );
 
   let added = 0;
+  let approvalAdded = 0;
   for (const item of collected.items) {
     try {
       const opened = await openDeliveryEnvelope(item.envelope, {
         recipientPrivateJwk: state.identity.encryption.privateJwk,
         recipientDid: state.identity.did,
       });
+      const approvalReq = parseApprovalRequestPayload(opened.payload, opened.senderDid);
+      if (approvalReq) {
+        if (!state.pendingApprovals.some((p) => p.request_id === approvalReq.request_id)) {
+          state.pendingApprovals.push(approvalReq);
+          approvalAdded++;
+        }
+        continue;
+      }
       const senderKh = await keyHashFromDid(opened.senderDid);
       if (!state.contacts[senderKh]) {
         pinContact({
@@ -388,11 +414,19 @@ async function syncInbox() {
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
         const text = opened.payload?.body ?? JSON.stringify(opened.payload);
+        let actorBadge = '';
+        if (opened.verifiedActor?.kind === 'delegated_agent') {
+          const lbl = opened.verifiedActor.agentLabel || 'AI Agent';
+          actorBadge = opened.verifiedActor.humanApproved
+            ? `🤖 AI 代理 (${lbl}) · ✅ 人間承認済み`
+            : `🤖 AI 代理 (${lbl})`;
+        }
         list.push({
           id: item.envelope_id,
           dir: 'in',
           text: String(text),
           ts: (item.received_at || Math.floor(Date.now() / 1000)) * 1000,
+          ...(actorBadge ? { actorBadge } : {}),
         });
         added++;
       }
@@ -403,7 +437,281 @@ async function syncInbox() {
   saveState();
   renderChatList();
   renderActiveChat();
-  toast(added > 0 ? `${added} 件のメッセージを受信しました` : '新着はありません');
+  renderAgentManagement();
+  if (approvalAdded > 0) {
+    toast(`承認依頼 ${approvalAdded} 件・メッセージ ${added} 件を受信しました`);
+  } else {
+    toast(added > 0 ? `${added} 件のメッセージを受信しました` : '新着はありません');
+  }
+}
+
+async function verifyPrincipalPresenceIfPasskeyProtected() {
+  const raw = localStorage.getItem(STORAGE_VAULT);
+  if (!raw || !isWebAuthnSupported()) return 'local_key';
+  try {
+    const envelope = JSON.parse(raw);
+    if (envelope?.kdf === 'webauthn-prf-hkdf-sha256') {
+      const res = await evaluatePasskeyPrf(envelope.credentialId);
+      await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
+      return 'passkey_prf';
+    }
+  } catch (err) {
+    throw new Error(`Passkey 本人確認に失敗しました: ${err?.message || err}`);
+  }
+  return 'local_key';
+}
+
+function renderAgentManagement() {
+  const badge = $('approval-badge');
+  if (badge) {
+    const count = state.pendingApprovals.length;
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  }
+
+  const approvalList = $('approval-list');
+  if (approvalList) {
+    approvalList.innerHTML = '';
+    if (state.pendingApprovals.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = '保留中の承認依頼はありません。';
+      approvalList.appendChild(empty);
+    } else {
+      for (const req of state.pendingApprovals) {
+        const card = document.createElement('div');
+        card.className = 'approval-card';
+
+        const head = document.createElement('div');
+        head.className = 'agent-card-head';
+        const title = document.createElement('strong');
+        title.textContent = req.agent_label ? `🤖 ${req.agent_label}` : '🤖 代理送信の承認依頼';
+        const reqId = document.createElement('span');
+        reqId.className = 'scope-chip';
+        reqId.textContent = req.request_id;
+        head.append(title, reqId);
+
+        card.appendChild(head);
+        if (req.summary) {
+          const sum = document.createElement('div');
+          sum.textContent = req.summary;
+          card.appendChild(sum);
+        }
+
+        const metaLines = [
+          `recipient: ${req.recipient_label ? `${req.recipient_label} (${req.recipient_did.slice(0, 28)}...)` : `${req.recipient_did.slice(0, 40)}...`}`,
+          `doc_sha256: ${req.doc_sha256}`,
+          `delegation: ${req.delegation_digest}`,
+        ];
+        for (const line of metaLines) {
+          const p = document.createElement('div');
+          p.className = 'kv-meta';
+          p.textContent = line;
+          card.appendChild(p);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'btn-row';
+        actions.style.marginTop = '0.5rem';
+        const btnApprove = document.createElement('button');
+        btnApprove.type = 'button';
+        btnApprove.className = 'btn primary small-btn';
+        btnApprove.textContent = '承認して副署';
+        btnApprove.addEventListener('click', () => {
+          handleApproveRequest(req.request_id).catch((e) => toast(e.message, 'err'));
+        });
+        const btnReject = document.createElement('button');
+        btnReject.type = 'button';
+        btnReject.className = 'btn danger small-btn';
+        btnReject.textContent = '却下';
+        btnReject.addEventListener('click', () => handleRejectRequest(req.request_id));
+        actions.append(btnApprove, btnReject);
+        card.appendChild(actions);
+        approvalList.appendChild(card);
+      }
+    }
+  }
+
+  const agentList = $('delegated-agent-list');
+  if (agentList) {
+    agentList.innerHTML = '';
+    const agents = listDelegatedAgents(state.identity?.manifest);
+    if (agents.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted small';
+      empty.textContent = '登録済みの AI エージェントはありません。';
+      agentList.appendChild(empty);
+    } else {
+      for (const ag of agents) {
+        const card = document.createElement('div');
+        card.className = 'agent-card';
+
+        const head = document.createElement('div');
+        head.className = 'agent-card-head';
+        const title = document.createElement('strong');
+        title.textContent = `${ag.agentLabel} (${ag.id})${ag.expired ? ' [期限切れ]' : ''}`;
+        const btnRevoke = document.createElement('button');
+        btnRevoke.type = 'button';
+        btnRevoke.className = 'btn danger small-btn';
+        btnRevoke.textContent = '失効 (seq++)';
+        btnRevoke.addEventListener('click', () => {
+          handleRevokeAgent(ag.id).catch((e) => toast(e.message, 'err'));
+        });
+        head.append(title, btnRevoke);
+
+        const didEl = document.createElement('div');
+        didEl.className = 'kv-meta';
+        didEl.textContent = ag.actorDid ? `DID: ${ag.actorDid.slice(0, 44)}...` : 'DID: (未設定)';
+
+        const chips = document.createElement('div');
+        chips.className = 'scope-chips';
+        for (const sc of ag.scopes) {
+          const span = document.createElement('span');
+          span.className = 'scope-chip';
+          span.textContent = sc;
+          chips.appendChild(span);
+        }
+
+        card.append(head, didEl, chips);
+        agentList.appendChild(card);
+      }
+    }
+  }
+}
+
+async function handleGrantAgent(e) {
+  e.preventDefault();
+  if (!state.identity) return;
+  const agentDid = $('grant-agent-did').value.trim();
+  const agentLabel = $('grant-agent-label').value.trim();
+  const ttlHours = Number($('grant-ttl-hours').value.trim() || '24');
+  const scopeInputs = $('grant-scopes').querySelectorAll('input[type="checkbox"]:checked');
+  const scopes = Array.from(scopeInputs).map((el) => el.value);
+  const requireHitl = $('grant-require-hitl').checked;
+  const allowedRaw = $('grant-allowed-recipients').value.trim();
+  const allowedRecipients = allowedRaw ? allowedRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+
+  await verifyPrincipalPresenceIfPasskeyProtected();
+
+  const granted = await grantAgentDelegationInManifest({
+    identity: state.identity,
+    agentDid,
+    agentLabel,
+    scopes,
+    ttlHours,
+    requireHumanCountersignFor: requireHitl && scopes.includes('envelope:send') ? ['envelope:send'] : [],
+    allowedRecipients,
+  });
+
+  state.identity.manifest = granted.manifest;
+  saveState();
+  renderAgentManagement();
+
+  $('delegation-digest-out').textContent = granted.delegationDigest;
+  $('delegation-vc-output').value = JSON.stringify(granted.delegationVc, null, 2);
+  $('delegation-result-wrap').classList.remove('hidden');
+
+  try {
+    await publishManifest(state.identity);
+    toast(`委任 VC を発行し Manifest (seq=${granted.manifest.seq}) を公開しました`);
+  } catch {
+    toast(`委任 VC を発行しました（Manifest seq=${granted.manifest.seq} はローカル保存済み）`);
+  }
+}
+
+async function handleRevokeAgent(signingKeyId) {
+  if (!state.identity) return;
+  await verifyPrincipalPresenceIfPasskeyProtected();
+  const revoked = await revokeAgentDelegationInManifest({
+    identity: state.identity,
+    signingKeyIdOrActorDid: signingKeyId,
+  });
+  state.identity.manifest = revoked.manifest;
+  saveState();
+  renderAgentManagement();
+  try {
+    await publishManifest(state.identity);
+    toast(`${signingKeyId} を失効し Manifest (seq=${revoked.manifest.seq}) を公開しました`);
+  } catch {
+    toast(`${signingKeyId} をローカル Manifest (seq=${revoked.manifest.seq}) から削除しました`);
+  }
+}
+
+function handleImportApprovalJson() {
+  const rawText = $('input-approval-json').value.trim();
+  if (!rawText) throw new Error('承認依頼 JSON を入力してください');
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error('JSON の構文が正しくありません');
+  }
+  const req = parseApprovalRequestPayload(parsed);
+  if (!req) {
+    throw new Error('必須フィールド (recipient_did, doc_sha256, delegation_digest) が不足または不正です');
+  }
+  if (!state.pendingApprovals.some((p) => p.request_id === req.request_id)) {
+    state.pendingApprovals.push(req);
+    saveState();
+  }
+  $('input-approval-json').value = '';
+  renderAgentManagement();
+  toast(`承認依頼 ${req.request_id} をキューに追加しました`);
+}
+
+async function handleApproveRequest(requestId) {
+  if (!state.identity) return;
+  const req = state.pendingApprovals.find((p) => p.request_id === requestId);
+  if (!req) return;
+
+  const authMode = await verifyPrincipalPresenceIfPasskeyProtected();
+  const { attestation, responsePayload } = await approveAgentRequest({
+    identity: state.identity,
+    request: req,
+  });
+
+  state.pendingApprovals = state.pendingApprovals.filter((p) => p.request_id !== requestId);
+  saveState();
+  renderAgentManagement();
+
+  $('approval-output').value = JSON.stringify(attestation, null, 2);
+  $('approval-result-wrap').classList.remove('hidden');
+
+  let sentToAgent = false;
+  if (req.reply_to_did) {
+    try {
+      const agentKh = await keyHashFromDid(req.reply_to_did);
+      const relays = [{ priority: 1, url: state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL, provider: 'cloudflare' }];
+      const agentManifest = await fetchManifest(relays, agentKh);
+      if (agentManifest) {
+        const sealed = await sealDeliveryEnvelope({
+          senderPrivateJwk: state.identity.signing.privateJwk,
+          senderPublicJwk: state.identity.signing.publicJwk,
+          senderDid: state.identity.did,
+          recipientManifest: agentManifest,
+          docId: crypto.randomUUID(),
+          contentType: 'application/json',
+          payload: responsePayload,
+        });
+        const delivery = await deliverEnvelopeToRelays(agentManifest, sealed, { mode: 'fallback' });
+        sentToAgent = delivery.succeeded.length > 0;
+      }
+    } catch {
+      sentToAgent = false;
+    }
+  }
+
+  const via = authMode === 'passkey_prf' ? 'Passkey 本人確認済み' : 'ルート鍵署名済み';
+  toast(sentToAgent
+    ? `承認完了 (${via})・エージェントへ E2EE 返送しました`
+    : `承認完了 (${via})・下の ApprovalAttestation JSON をコピーできます`);
+}
+
+function handleRejectRequest(requestId) {
+  state.pendingApprovals = state.pendingApprovals.filter((p) => p.request_id !== requestId);
+  saveState();
+  renderAgentManagement();
+  toast(`承認依頼 ${requestId} を却下しました`);
 }
 
 async function protectWithPasskey() {
@@ -412,6 +720,7 @@ async function protectWithPasskey() {
     identity: state.identity,
     contacts: state.contacts,
     messages: state.messages,
+    pendingApprovals: state.pendingApprovals,
   });
   const created = await createPasskeyWithPrf(state.identity.displayName);
   if (!created.prfSupported || !created.prfSecret) {
@@ -437,6 +746,7 @@ async function restoreWithPasskey() {
   state.identity = parsed.identity;
   state.contacts = parsed.contacts || {};
   state.messages = parsed.messages || {};
+  state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   saveState();
   renderShell();
   $('modal-settings').close();
@@ -451,6 +761,7 @@ async function exportBackup() {
     identity: state.identity,
     contacts: state.contacts,
     messages: state.messages,
+    pendingApprovals: state.pendingApprovals,
   });
   const envelope = await wrapVaultWithPassphrase(pass, payload);
   const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
@@ -477,6 +788,7 @@ async function importBackupFile(file) {
   state.identity = parsed.identity;
   state.contacts = parsed.contacts || {};
   state.messages = parsed.messages || {};
+  state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   saveState();
   renderShell();
   $('modal-settings').close();
@@ -505,6 +817,10 @@ function init() {
     renderActiveChat();
   });
 
+  $('btn-open-agents').addEventListener('click', () => {
+    renderAgentManagement();
+    $('modal-agents').showModal();
+  });
   $('btn-open-new-chat').addEventListener('click', () => $('modal-new-chat').showModal());
   $('btn-open-settings').addEventListener('click', () => $('modal-settings').showModal());
   $('me-avatar').addEventListener('click', () => $('modal-settings').showModal());
@@ -515,6 +831,23 @@ function init() {
   $('form-new-chat').addEventListener('submit', (e) => resolveNewChat(e).catch((err) => toast(err.message, 'err')));
   $('composer-form').addEventListener('submit', (e) => sendMessage(e).catch((err) => toast(err.message, 'err')));
   $('btn-sync-inbox').addEventListener('click', () => syncInbox().catch((err) => toast(err.message, 'err')));
+
+  $('form-grant-agent').addEventListener('submit', (e) => handleGrantAgent(e).catch((err) => toast(err.message, 'err')));
+  $('btn-import-approval').addEventListener('click', () => {
+    try {
+      handleImportApprovalJson();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+  $('btn-copy-delegation-vc').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('delegation-vc-output').value);
+    toast('委任 VC JSON をコピーしました');
+  });
+  $('btn-copy-approval').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('approval-output').value);
+    toast('承認証明 JSON をコピーしました');
+  });
 
   $('btn-copy-uri').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('settings-send-uri').value);

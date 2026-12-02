@@ -42,6 +42,7 @@
         <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
         <span class="pane-title">チャット</span>
         <div class="icon-actions">
+          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AI エージェント委任・承認" aria-label="AI エージェント">🤖<span id="approval-badge" class="badge hidden">0</span></button>
           <button type="button" id="btn-open-new-chat" class="icon-btn" title="新しいチャット" aria-label="新しいチャット">＋</button>
           <button type="button" id="btn-open-settings" class="icon-btn" title="設定・共有" aria-label="設定">⚙</button>
         </div>
@@ -154,6 +155,88 @@
         </div>
         <button type="button" id="btn-republish-manifest" class="btn">Manifest を再公開</button>
       </details>
+    </div>
+  </dialog>
+
+  <!-- Modal: AI Agent Delegation & HITL Approval (Profile E) -->
+  <dialog id="modal-agents" class="modal modal-wide">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2>🤖 AI エージェント委任・人間承認 (Profile E)</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-agents" aria-label="閉じる">✕</button>
+      </header>
+
+      <div class="setting-block">
+        <h3>人間承認キュー（Passkey / ルート鍵 副署）</h3>
+        <p class="muted small">AI エージェントからの送信承認依頼（<code>agent.approval.request</code>）を検証し、<code>ApprovalAttestation</code> に副署します。</p>
+        <div id="approval-list" class="approval-list"></div>
+        <details class="dev-details">
+          <summary>オフライン / CLI の承認依頼 JSON を手動読込</summary>
+          <textarea id="input-approval-json" class="code-area" placeholder='{"kind":"agent.approval.request","recipient_did":"did:jwk:...","doc_sha256":"...","delegation_digest":"..."}'></textarea>
+          <div class="btn-row" style="margin-top:0.45rem;">
+            <button type="button" id="btn-import-approval" class="btn small-btn">承認キューに追加</button>
+          </div>
+        </details>
+        <div id="approval-result-wrap" class="hidden" style="margin-top:0.65rem;">
+          <label for="approval-output" class="muted small">署名済み <code>ApprovalAttestation</code> JSON</label>
+          <textarea id="approval-output" class="code-area" readonly></textarea>
+          <div class="btn-row" style="margin-top:0.4rem;">
+            <button type="button" id="btn-copy-approval" class="btn primary small-btn">承認証明をコピー</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-block">
+        <h3>委任済み AI エージェント一覧</h3>
+        <p class="muted small">Manifest に登録中の代理鍵。失効すると <code>seq++</code> で即時無効化されます。</p>
+        <div id="delegated-agent-list" class="agent-list"></div>
+      </div>
+
+      <div class="setting-block">
+        <h3>新しい AI エージェントに代理権限を付与</h3>
+        <form id="form-grant-agent">
+          <div class="field">
+            <label for="grant-agent-did">エージェント DID (<code>did:jwk:...</code>)</label>
+            <input id="grant-agent-did" type="text" placeholder="did:jwk:eyJrdHkiOiJFQyIs..." required>
+          </div>
+          <div class="field">
+            <label for="grant-agent-label">エージェント識別ラベル</label>
+            <input id="grant-agent-label" type="text" placeholder="例: invoice-triage-bot" required>
+          </div>
+          <div class="field">
+            <label>許可スコープ（最小権限）</label>
+            <div class="scope-grid" id="grant-scopes">
+              <label><input type="checkbox" value="inbox:read" checked> <code>inbox:read</code></label>
+              <label><input type="checkbox" value="envelope:draft" checked> <code>envelope:draft</code></label>
+              <label><input type="checkbox" value="inbox:ack"> <code>inbox:ack</code></label>
+              <label><input type="checkbox" value="blob:download"> <code>blob:download</code></label>
+              <label><input type="checkbox" value="blob:upload"> <code>blob:upload</code></label>
+              <label><input type="checkbox" value="envelope:send"> <code>envelope:send</code></label>
+              <label><input type="checkbox" value="thread:read"> <code>thread:read</code></label>
+            </div>
+          </div>
+          <label class="check-row">
+            <input id="grant-require-hitl" type="checkbox" checked>
+            送信 (<code>envelope:send</code>) 時に人間承認 (<code>ApprovalAttestation</code>) を必須化
+          </label>
+          <div class="field">
+            <label for="grant-ttl-hours">有効期限 (時間)</label>
+            <input id="grant-ttl-hours" type="text" value="24" inputmode="numeric">
+          </div>
+          <div class="field">
+            <label for="grant-allowed-recipients">宛先制限（任意・カンマ区切り）</label>
+            <input id="grant-allowed-recipients" type="text" placeholder="例: corp:jp:*, did:jwk:...">
+          </div>
+          <button type="submit" class="btn primary full">委任 VC を発行＆Manifest に登録</button>
+        </form>
+        <div id="delegation-result-wrap" class="hidden" style="margin-top:0.75rem;">
+          <p class="kv-meta">delegation_digest: <span id="delegation-digest-out"></span></p>
+          <textarea id="delegation-vc-output" class="code-area" readonly></textarea>
+          <div class="btn-row" style="margin-top:0.4rem;">
+            <button type="button" id="btn-copy-delegation-vc" class="btn primary small-btn">委任 VC JSON をコピー</button>
+          </div>
+        </div>
+      </div>
     </div>
   </dialog>
 

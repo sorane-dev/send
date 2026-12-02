@@ -60,6 +60,11 @@ import {
   type SubmissionPolicy,
   type XWingPublicJwk,
 } from './delivery-verify.js';
+import {
+  verifyDelegatedActorForEnvelope,
+  type DelegationScope,
+  type VerifiedActor,
+} from './agent-delegation.js';
 import { ml_kem768_x25519 } from './vendor/xwing.mjs';
 
 export {
@@ -83,15 +88,18 @@ export {
   verifySignedManifest,
 };
 export type {
+  DelegationScope,
   DeliveryPublicJwk,
   EndpointManifest,
   FnDsaPublicJwk,
   KeySuccessionCert,
   ManifestEncryptionKey,
+  ManifestSigningKey,
   P256PublicJwk,
   RelayEndpoint,
   SlhDsaPublicJwk,
   SubmissionPolicy,
+  VerifiedActor,
   XWingPublicJwk,
 };
 
@@ -160,6 +168,7 @@ export interface OpenedDeliveryEnvelope<T = unknown> {
   contentType: string;
   issuedAt: number;
   payload: T;
+  verifiedActor?: VerifiedActor;
 }
 
 const SDD_PREFIX = 'sdd1:';
@@ -411,6 +420,10 @@ export async function createSignedManifest(input: {
           signing_keys: input.signingKeys.map((sk) => ({
             id: sk.id,
             alg: sk.alg,
+            ...(sk.actor_type !== undefined ? { actor_type: sk.actor_type } : {}),
+            ...(sk.actor_did !== undefined ? { actor_did: sk.actor_did } : {}),
+            ...(sk.agent_label !== undefined ? { agent_label: sk.agent_label } : {}),
+            ...(sk.scopes !== undefined ? { scopes: sk.scopes } : {}),
             ...(sk.expires_at !== undefined ? { expires_at: sk.expires_at } : {}),
             publicKeyJwk: canonicalPublicSigningJwk(sk.publicKeyJwk as Record<string, unknown>),
           })),
@@ -764,9 +777,13 @@ export async function openDeliveryEnvelope<T = unknown>(
   input: {
     recipientPrivateJwk: DeliveryPrivateJwk | DeliveryPrivateJwk[];
     recipientDid: string;
+    recipientAliases?: string[];
+    recipientSubmissionPolicy?: SubmissionPolicy;
+    requiredAgentAction?: DelegationScope;
     expectedSenderDid?: string;
     senderManifest?: EndpointManifest;
     now?: number;
+    nowMs?: number;
     docSha256?: string;
     callId?: string;
   },
@@ -904,9 +921,11 @@ export async function openDeliveryEnvelope<T = unknown>(
   );
   const sign1Bytes = await decompressPayload(decryptedCompressed);
 
-  const nowSec = input.now ?? Math.floor(Date.now() / 1000);
+  const effectiveNowMs = input.nowMs ?? (input.now !== undefined ? input.now * 1000 : Date.now());
+  const nowSec = input.now ?? Math.floor(effectiveNowMs / 1000);
   const sign1Kid = extractCoseSign1Kid(sign1Bytes);
   let senderPublicJwk: DeliveryPublicJwk | Record<string, unknown>;
+  let matchedSubkey: ManifestSigningKey | undefined;
   if (!sign1Kid || sign1Kid === `${senderDid}#root`) {
     senderPublicJwk = publicJwkFromDidJwk(senderDid);
   } else {
@@ -927,6 +946,7 @@ export async function openDeliveryEnvelope<T = unknown>(
       throw new Error(`Expired sender signing subkey: ${sign1Kid}`);
     }
     senderPublicJwk = subkey.publicKeyJwk;
+    matchedSubkey = subkey;
   }
   const verified = await verifyCoseSign1(sign1Bytes, senderPublicJwk, externalAad);
   const innerSenderDid = verified.unprotected.get('sender_did');
@@ -940,6 +960,35 @@ export async function openDeliveryEnvelope<T = unknown>(
     throw new Error(`Delivery payload expired at ${parsedPayload.expires_at} (now=${nowSec})`);
   }
 
+  let verifiedActor: VerifiedActor;
+  if (matchedSubkey && input.senderManifest) {
+    const blobRefObj = parsedPayload?.blob_ref as { plain_sha256?: unknown } | undefined;
+    const effectiveDocSha256 =
+      input.docSha256
+      ?? (typeof parsedPayload?.doc_sha256 === 'string' ? parsedPayload.doc_sha256 : undefined)
+      ?? (typeof blobRefObj?.plain_sha256 === 'string' ? blobRefObj.plain_sha256 : undefined);
+    verifiedActor = await verifyDelegatedActorForEnvelope({
+      senderDid,
+      recipientDid,
+      recipientAliases: input.recipientAliases,
+      sign1Kid: sign1Kid ?? matchedSubkey.id,
+      subkey: matchedSubkey,
+      payload: parsedPayload,
+      docSha256: effectiveDocSha256,
+      senderManifest: input.senderManifest,
+      recipientSubmissionPolicy: input.recipientSubmissionPolicy,
+      requiredAction: input.requiredAgentAction,
+      nowSec,
+      nowMs: effectiveNowMs,
+    });
+  } else {
+    verifiedActor = {
+      kind: 'principal',
+      principalDid: senderDid,
+      signingKeyId: sign1Kid ?? `${senderDid}#root`,
+    };
+  }
+
   return {
     envelopeId,
     senderDid,
@@ -948,6 +997,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     contentType,
     issuedAt,
     payload: parsedPayload as T,
+    verifiedActor,
   };
 }
 

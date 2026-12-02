@@ -353,6 +353,105 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.65); }
 
 .mobile-only { display: none; }
 
+/* AI Agent Delegation & HITL Approval */
+dialog.modal.modal-wide { max-width: 560px; }
+dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
+.badge-host { position: relative; }
+.badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 1.05rem;
+  height: 1.05rem;
+  padding: 0 0.25rem;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+}
+.agent-list, .approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-top: 0.5rem;
+}
+.agent-card, .approval-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+  padding: 0.7rem 0.85rem;
+  font-size: 0.85rem;
+}
+.agent-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+.scope-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+}
+.scope-chip {
+  font-size: 0.72rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.scope-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.35rem 0.6rem;
+  margin-bottom: 0.75rem;
+  font-size: 0.84rem;
+}
+.scope-grid label, .check-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+.check-row { font-size: 0.84rem; margin-bottom: 0.75rem; }
+.code-area {
+  width: 100%;
+  min-height: 92px;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  resize: vertical;
+}
+.btn.danger {
+  background: transparent;
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.btn.small-btn { padding: 0.35rem 0.7rem; font-size: 0.8rem; }
+.kv-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+  color: var(--muted);
+  word-break: break-all;
+  margin: 0.2rem 0;
+}
+.actor-tag {
+  font-size: 0.72rem;
+  color: var(--ok);
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+}
+
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; }
   .shell.chat-open .sidebar { display: none; }

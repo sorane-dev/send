@@ -13,8 +13,10 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use send_crypto::cose::{
-    Es256SigningKeyPair, key_hash_from_did, verify_key_succession, verify_signed_manifest,
+    Es256SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_key_succession,
+    verify_signed_manifest,
 };
+use send_crypto::delegation::{compute_effective_scopes, verify_delegation_credential};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_crypto::sigv4::{S3PresignConfig, presign_s3_url};
 use send_relay_core::directory::{is_blind_alias, is_reserved_alias_prefix, normalize_alias_key};
@@ -27,13 +29,15 @@ use send_relay_core::store::{
 use send_relay_core::stream::{StreamEvent, StreamHub};
 use send_relay_core::verify_challenge_credentials;
 use send_types::{
-    AliasAttestation, AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, Digest32,
-    EndpointManifest, EnvelopeId, KeyHash, KeySuccessionCert, TrustLevel,
+    AgentDelegationCredential, AliasAttestation, AliasBindingRecord, BlobId, DelegationScope,
+    DeliveryReceiptCredential, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeyHash,
+    KeySuccessionCert, TrustLevel,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
@@ -48,6 +52,90 @@ pub struct AppState {
     pub relay_public_url: String,
     pub blind_read_token: Option<String>,
     pub notification_hosts: HashSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DelegatedSessionRecord {
+    did: DidJwk,
+    bucket: KeyHash,
+    actor_did: DidJwk,
+    actor_bucket: KeyHash,
+    signing_key_id: String,
+    delegation_digest: Digest32,
+    scopes: HashSet<DelegationScope>,
+    expires_at_ms: u64,
+}
+
+#[derive(Default)]
+struct DelegatedSessionStore {
+    sessions: Mutex<HashMap<String, DelegatedSessionRecord>>,
+}
+
+impl DelegatedSessionStore {
+    fn insert(&self, token: String, rec: DelegatedSessionRecord, now_ms: u64) {
+        let mut guard = self.sessions.lock().unwrap();
+        if guard.len() >= 10_000 {
+            guard.retain(|_, v| v.expires_at_ms > now_ms);
+        }
+        guard.insert(token, rec);
+    }
+
+    fn get(&self, token: &str, now_ms: u64) -> Option<DelegatedSessionRecord> {
+        let mut guard = self.sessions.lock().unwrap();
+        match guard.get(token) {
+            Some(rec) if rec.expires_at_ms > now_ms => Some(rec.clone()),
+            Some(_) => {
+                guard.remove(token);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn remove(&self, token: &str) {
+        self.sessions.lock().unwrap().remove(token);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DelegatedAuthInfo {
+    actor_did: DidJwk,
+    actor_bucket: KeyHash,
+    delegation_digest: Digest32,
+    scopes: HashSet<DelegationScope>,
+}
+
+#[derive(Clone, Debug)]
+struct AuthContext {
+    did: DidJwk,
+    bucket: KeyHash,
+    delegated: Option<DelegatedAuthInfo>,
+}
+
+impl AuthContext {
+    fn require_root(&self) -> Result<(), Response> {
+        if self.delegated.is_some() {
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "delegation_forbidden_for_root_operation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_scope(&self, allowed: &[DelegationScope]) -> Result<(), Response> {
+        let Some(ref info) = self.delegated else {
+            return Ok(());
+        };
+        if allowed.iter().any(|s| info.scopes.contains(s)) {
+            Ok(())
+        } else {
+            Err(err_json(
+                StatusCode::FORBIDDEN,
+                "insufficient_delegation_scope",
+            ))
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -89,9 +177,10 @@ fn err_json(status: StatusCode, code: &str) -> Response {
 
 async fn authenticate_headers(
     state: &AppState,
+    delegated_sessions: &DelegatedSessionStore,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> Result<(DidJwk, KeyHash), Response> {
+) -> Result<AuthContext, Response> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -100,8 +189,43 @@ async fn authenticate_headers(
     if let Some(token) = bearer
         && token.starts_with("sdd_sess_")
     {
-        match state.store.get_session(token, now_ms()).await {
-            Ok(Some(auth)) => return Ok(auth),
+        let ms = now_ms();
+        if let Some(sess) = delegated_sessions.get(token, ms) {
+            let now_sec = ms / 1000;
+            let manifest = match state.store.get_manifest(&sess.bucket).await {
+                Ok(m) => m,
+                Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+            };
+            let active = manifest.as_ref().and_then(|m| {
+                m.signing_keys.iter().find(|sk| {
+                    sk.id == sess.signing_key_id
+                        && sk.actor_did.as_ref().is_none_or(|ad| ad == &sess.actor_did)
+                        && sk.expires_at.is_none_or(|exp| exp > now_sec)
+                })
+            });
+            if active.is_none() {
+                delegated_sessions.remove(token);
+                return Err(err_json(StatusCode::UNAUTHORIZED, "delegation_revoked"));
+            }
+            return Ok(AuthContext {
+                did: sess.did,
+                bucket: sess.bucket,
+                delegated: Some(DelegatedAuthInfo {
+                    actor_did: sess.actor_did,
+                    actor_bucket: sess.actor_bucket,
+                    delegation_digest: sess.delegation_digest,
+                    scopes: sess.scopes,
+                }),
+            });
+        }
+        match state.store.get_session(token, ms).await {
+            Ok(Some((did, bucket))) => {
+                return Ok(AuthContext {
+                    did,
+                    bucket,
+                    delegated: None,
+                });
+            }
             Ok(None) => {
                 return Err(err_json(
                     StatusCode::UNAUTHORIZED,
@@ -129,9 +253,15 @@ async fn authenticate_headers(
             "missing_challenge_headers",
         ));
     }
-    verify_challenge_credentials(state.store.as_ref(), did, nonce, sig, now_ms())
-        .await
-        .map_err(|code| err_json(StatusCode::UNAUTHORIZED, code))
+    let (did, bucket) =
+        verify_challenge_credentials(state.store.as_ref(), did, nonce, sig, now_ms())
+            .await
+            .map_err(|code| err_json(StatusCode::UNAUTHORIZED, code))?;
+    Ok(AuthContext {
+        did,
+        bucket,
+        delegated: None,
+    })
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -211,10 +341,142 @@ struct SessionReq {
     did: String,
     nonce: String,
     sig: String,
+    #[serde(default)]
+    actor_did: Option<String>,
+    #[serde(default)]
+    signing_key_id: Option<String>,
+    #[serde(default)]
+    delegation_vc: Option<AgentDelegationCredential>,
 }
 
-async fn post_auth_session(State(state): State<AppState>, Json(req): Json<SessionReq>) -> Response {
+async fn post_auth_session(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Json(req): Json<SessionReq>,
+) -> Response {
     let ms = now_ms();
+    let now_sec = ms / 1000;
+
+    if req.actor_did.is_some() || req.signing_key_id.is_some() || req.delegation_vc.is_some() {
+        let (Some(actor_did_str), Some(signing_key_id), Some(delegation_vc)) =
+            (req.actor_did, req.signing_key_id, req.delegation_vc)
+        else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_session_request");
+        };
+        let Ok(principal_did) = DidJwk::from_str(&req.did) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_did");
+        };
+        let Ok(actor_did) = DidJwk::from_str(&actor_did_str) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_did");
+        };
+        let Ok(principal_bucket) = key_hash_from_did(&principal_did) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_did");
+        };
+        let Ok(actor_bucket) = key_hash_from_did(&actor_did) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_did");
+        };
+        let Ok(actor_pub) = actor_did.decode_public_jwk() else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_did");
+        };
+
+        let Ok(Some(manifest)) = state.store.get_manifest(&principal_bucket).await else {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        };
+        let Some(subkey) = manifest
+            .signing_keys
+            .iter()
+            .find(|sk| sk.id == signing_key_id)
+        else {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        };
+        if subkey.expires_at.is_some_and(|exp| exp <= now_sec) {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        }
+        if subkey.actor_did.as_ref().is_some_and(|ad| ad != &actor_did) {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_delegation");
+        }
+        let Ok(subkey_did) = DidJwk::from_public_jwk(&subkey.public_key_jwk) else {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_delegation");
+        };
+        if subkey_did != actor_did {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_delegation");
+        }
+
+        let Ok(vc_check) = verify_delegation_credential(
+            &delegation_vc,
+            ms,
+            Some(&principal_did),
+            Some(&actor_did),
+            Some(&signing_key_id),
+        ) else {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_delegation");
+        };
+        if delegation_vc
+            .credential_subject
+            .min_manifest_seq
+            .is_some_and(|min_seq| manifest.seq < min_seq)
+        {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        }
+
+        let Ok(sig_bytes) = Base64UrlUnpadded::decode_vec(&req.sig) else {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_challenge_signature");
+        };
+        let Ok(verified_sig) = verify_cose_sign1(&sig_bytes, &actor_pub, &[]) else {
+            return err_json(StatusCode::UNAUTHORIZED, "invalid_challenge_signature");
+        };
+        let expected_challenge = format!("{}:{principal_bucket}:{actor_bucket}", req.nonce);
+        if verified_sig.payload != expected_challenge.as_bytes() {
+            return err_json(StatusCode::UNAUTHORIZED, "challenge_payload_mismatch");
+        }
+
+        match state
+            .store
+            .consume_challenge(&req.nonce, &principal_bucket, ms)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "invalid_or_expired_nonce"),
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
+
+        let effective_scopes = compute_effective_scopes(subkey.scopes.as_deref(), &vc_check.scopes);
+        if effective_scopes.is_empty() {
+            return err_json(StatusCode::FORBIDDEN, "insufficient_delegation_scope");
+        }
+
+        let ttl_ms = CHALLENGE_TTL_MS.min(vc_check.valid_until_ms.saturating_sub(ms).max(1_000));
+        let token = format!("sdd_sess_{}", random_hex(32));
+        delegated_sessions.insert(
+            token.clone(),
+            DelegatedSessionRecord {
+                did: principal_did.clone(),
+                bucket: principal_bucket,
+                actor_did: actor_did.clone(),
+                actor_bucket,
+                signing_key_id: signing_key_id.clone(),
+                delegation_digest: vc_check.digest,
+                scopes: effective_scopes.iter().copied().collect(),
+                expires_at_ms: ms + ttl_ms,
+            },
+            ms,
+        );
+        return Json(serde_json::json!({
+            "ok": true,
+            "token": token,
+            "did": principal_did,
+            "recipient_bucket": principal_bucket,
+            "delegated": true,
+            "actor_did": actor_did,
+            "actor_bucket": actor_bucket,
+            "signing_key_id": signing_key_id,
+            "delegation_digest": vc_check.digest,
+            "scopes": effective_scopes,
+            "expires_in_ms": ttl_ms,
+        }))
+        .into_response();
+    }
+
     let (did, bucket) = match verify_challenge_credentials(
         state.store.as_ref(),
         &req.did,
@@ -358,13 +620,18 @@ async fn enforce_oid4vp_push_policy(
 
 async fn post_presign_upload(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<PresignUploadReq>,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     for rec in &req.recipients {
         if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
             return resp;
@@ -427,13 +694,18 @@ async fn post_presign_upload(
 
 async fn get_presign_download(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobDownload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     let Some(s3) = &state.s3_presign else {
         return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
     };
@@ -489,13 +761,18 @@ struct MultipartCompleteReq {
 
 async fn post_multipart_init(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<MultipartInitReq>,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     for rec in &req.recipients {
         if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
             return resp;
@@ -554,13 +831,18 @@ async fn post_multipart_init(
 
 async fn post_multipart_part_url(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<MultipartPartReq>,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     let Some(s3) = &state.s3_presign else {
         return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
     };
@@ -602,13 +884,18 @@ async fn post_multipart_part_url(
 
 async fn post_multipart_complete(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<MultipartCompleteReq>,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     let Some(s3) = &state.s3_presign else {
         return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
     };
@@ -648,14 +935,19 @@ async fn post_multipart_complete(
 
 async fn put_fallback_blob(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     if body.is_empty() || body.len() > MAX_FALLBACK_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_blob_size");
     }
@@ -716,13 +1008,18 @@ async fn put_fallback_blob(
 
 async fn get_fallback_blob(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobDownload]) {
+        return r;
+    }
+    let caller = auth.bucket;
     let meta = match state.store.get_blob_meta(&blob_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
@@ -832,18 +1129,25 @@ struct SubmitJsonReq {
 async fn post_submit(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<RateLimiter>>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let sender_bucket =
+    let sender_auth =
         if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
-            match authenticate_headers(&state, &headers, None).await {
-                Ok((_, b)) => Some(b),
+            match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+                Ok(auth) => {
+                    if let Err(r) = auth.require_scope(&[DelegationScope::EnvelopeSend]) {
+                        return r;
+                    }
+                    Some(auth)
+                }
                 Err(r) => return r,
             }
         } else {
             None
         };
+    let sender_bucket = sender_auth.as_ref().map(|a| a.bucket);
 
     let ctype = headers
         .get(header::CONTENT_TYPE)
@@ -942,15 +1246,25 @@ async fn post_submit(
             }
             continue;
         }
+        let mut subject = serde_json::json!({
+            "id": sender_bucket.unwrap_or(recipient_bucket),
+            "envelope_id": eid,
+            "recipient_bucket": recipient_bucket,
+            "submitted_at": ms,
+            "relay_url": state.relay_public_url,
+        });
+        if let Some(d) = sender_auth.as_ref().and_then(|a| a.delegated.as_ref())
+            && let Some(map) = subject.as_object_mut()
+        {
+            map.insert("actor_key_hash".into(), serde_json::json!(d.actor_bucket));
+            map.insert(
+                "delegation_digest".into(),
+                serde_json::json!(d.delegation_digest),
+            );
+        }
         let Ok(vc) = issue_receipt_credential(
             "SubmissionReceiptCredential",
-            serde_json::json!({
-                "id": sender_bucket.unwrap_or(recipient_bucket),
-                "envelope_id": eid,
-                "recipient_bucket": recipient_bucket,
-                "submitted_at": ms,
-                "relay_url": state.relay_public_url,
-            }),
+            subject,
             &state.relay_key,
             &now_iso(ms),
             None,
@@ -1007,13 +1321,18 @@ struct InboxQuery {
 
 async fn get_inbox(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<InboxQuery>,
 ) -> Response {
-    let (did, bucket) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::InboxRead]) {
+        return r;
+    }
+    let (did, bucket) = (auth.did, auth.bucket);
     let cursor = match q.cursor.as_deref() {
         Some(raw) => {
             let parsed = raw.split_once(':').and_then(|(time, id)| {
@@ -1071,16 +1390,36 @@ struct AckReq {
 
 async fn post_inbox_ack(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<AckReq>,
 ) -> Response {
-    let (caller_did, caller_bucket) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::InboxAck]) {
+        return r;
+    }
+    let (caller_did, caller_bucket) = (auth.did.clone(), auth.bucket);
     for (eid, vc) in &req.recipient_receipts {
+        let issuer_ok = if let Some(ref d) = auth.delegated {
+            vc.issuer == d.actor_did
+                && vc
+                    .credential_subject
+                    .get("acted_on_behalf_of")
+                    .and_then(|v| v.as_str())
+                    == Some(caller_did.as_str())
+                && vc
+                    .credential_subject
+                    .get("delegation_digest")
+                    .and_then(|v| v.as_str())
+                    == Some(d.delegation_digest.to_hex().as_str())
+        } else {
+            vc.issuer == caller_did
+        };
         if verify_receipt_credential(vc).is_err()
-            || vc.issuer != caller_did
+            || !issuer_ok
             || vc
                 .credential_subject
                 .get("envelope_id")
@@ -1114,15 +1453,28 @@ async fn post_inbox_ack(
     let mut delivery_receipts = Vec::new();
     if removed > 0 {
         for eid in &removed_ids {
+            let mut subject = serde_json::json!({
+                "id": caller_bucket,
+                "envelope_id": eid,
+                "recipient_bucket": caller_bucket,
+                "acked_at": ms,
+                "relay_url": state.relay_public_url,
+            });
+            if let Some(ref d) = auth.delegated
+                && let Some(map) = subject.as_object_mut()
+            {
+                map.insert(
+                    "acked_by_actor_key_hash".into(),
+                    serde_json::json!(d.actor_bucket),
+                );
+                map.insert(
+                    "delegation_digest".into(),
+                    serde_json::json!(d.delegation_digest),
+                );
+            }
             let Ok(vc) = issue_receipt_credential(
                 "RelayDeliveryReceiptCredential",
-                serde_json::json!({
-                    "id": caller_bucket,
-                    "envelope_id": eid,
-                    "recipient_bucket": caller_bucket,
-                    "acked_at": ms,
-                    "relay_url": state.relay_public_url,
-                }),
+                subject,
                 &state.relay_key,
                 &now_iso(ms),
                 None,
@@ -1170,6 +1522,7 @@ struct StreamQuery {
 
 async fn get_inbox_stream(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
@@ -1188,8 +1541,20 @@ async fn get_inbox_stream(
         || (!is_ws && q.access_token.is_some());
 
     let pre_auth = if has_auth_attempt || ws.is_none() {
-        match authenticate_headers(&state, &headers, q.access_token.as_deref()).await {
-            Ok(v) => Some(v),
+        match authenticate_headers(
+            &state,
+            &delegated_sessions,
+            &headers,
+            q.access_token.as_deref(),
+        )
+        .await
+        {
+            Ok(auth) => {
+                if let Err(r) = auth.require_scope(&[DelegationScope::InboxRead]) {
+                    return r;
+                }
+                Some((auth.did, auth.bucket))
+            }
             Err(r) => return r,
         }
     } else {
@@ -1326,10 +1691,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk,
 
 async fn post_ephemeral(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(r) = authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::EnvelopeSend]) {
         return r;
     }
     let Some(bucket_hdr) = headers
@@ -1369,13 +1739,18 @@ struct CreateSubReq {
 
 async fn post_subscription(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<CreateSubReq>,
 ) -> Response {
-    let (_, bucket) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let bucket = auth.bucket;
     if notification_endpoint(&req.endpoint, &state.notification_hosts).is_none() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_notification_endpoint");
     }
@@ -1409,11 +1784,19 @@ async fn post_subscription(
     }
 }
 
-async fn list_subscriptions(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (_, bucket) = match authenticate_headers(&state, &headers, None).await {
+async fn list_subscriptions(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::NotificationRead]) {
+        return r;
+    }
+    let bucket = auth.bucket;
     let Ok(subs) = state.store.list_subscriptions(&bucket).await else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
@@ -1440,13 +1823,18 @@ struct DeleteSubReq {
 
 async fn delete_subscription(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<DeleteSubReq>,
 ) -> Response {
-    let (_, bucket) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let bucket = auth.bucket;
     match state
         .store
         .delete_subscription(&bucket, &req.subscription_id)
@@ -1460,13 +1848,18 @@ async fn delete_subscription(
 
 async fn get_receipt(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Path(envelope_id): Path<EnvelopeId>,
     headers: HeaderMap,
 ) -> Response {
-    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = auth.require_scope(&[DelegationScope::InboxRead]) {
+        return r;
+    }
+    let caller = auth.bucket;
     let rec = match state.store.get_receipt(&envelope_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return err_json(StatusCode::NOT_FOUND, "receipt_not_found"),
@@ -1519,13 +1912,18 @@ struct AliasQuery {
 
 async fn post_bind_alias(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Json(req): Json<BindAliasRequest>,
 ) -> Response {
-    let (auth_did, auth_bucket) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let (auth_did, auth_bucket) = (auth.did, auth.bucket);
     let Some(alias_key) = normalize_alias_key(&req.alias) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
     };
@@ -1568,13 +1966,18 @@ async fn post_bind_alias(
 
 async fn delete_bind_alias(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<AliasQuery>,
 ) -> Response {
-    let (auth_did, _) = match authenticate_headers(&state, &headers, None).await {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let auth_did = auth.did;
     let Some(alias_key) = normalize_alias_key(&q.alias) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
     };
@@ -1594,6 +1997,7 @@ async fn delete_bind_alias(
 
 async fn get_resolve_alias(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<AliasQuery>,
 ) -> Response {
@@ -1609,7 +2013,11 @@ async fn get_resolve_alias(
             (Some(expected), Some(actual)) => expected == actual,
             _ => false,
         };
-        if !token_ok && authenticate_headers(&state, &headers, None).await.is_err() {
+        if !token_ok
+            && authenticate_headers(&state, &delegated_sessions, &headers, None)
+                .await
+                .is_err()
+        {
             return err_json(StatusCode::UNAUTHORIZED, "blind_alias_requires_tenant_auth");
         }
     }
@@ -1627,6 +2035,7 @@ async fn get_resolve_alias(
 
 pub fn build_router(state: AppState) -> Router {
     let limiter = Arc::new(RateLimiter::new(120, 60_000));
+    let delegated_sessions = Arc::new(DelegatedSessionStore::default());
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/delivery/v1/challenge", get(get_challenge))
@@ -1681,6 +2090,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
         .layer(Extension(limiter))
+        .layer(Extension(delegated_sessions))
         .with_state(state)
 }
 
@@ -2373,6 +2783,7 @@ mod tests {
                     min_trust_level: Some(TrustLevel::VcAttested),
                     require_oid4vp: true,
                     accepted_vc_types: vec!["jp.go.digital.IdentityCredential".into()],
+                    ..Default::default()
                 }),
                 proof: None,
             },
@@ -2668,5 +3079,489 @@ mod tests {
         // 3. Webhook HMAC-SHA256 helper sanity check
         let sig = sign_webhook_hmac_hex("whsec_test", b"{\"hello\":1}");
         assert_eq!(sig.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn profile_e_agent_delegation_scopes_revocation_and_receipts() {
+        use send_crypto::delegation::{compute_delegation_digest, issue_delegation_credential};
+        use send_types::{ActorType, DelegationConstraints, DelegationScope, ManifestSigningKey};
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+            blind_read_token: None,
+            notification_hosts: ["hooks.example.jp".to_string()].into_iter().collect(),
+        };
+        let app = build_router(state);
+
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let principal_xwing = EncryptionPrivateKey::generate_xwing("#enc-1");
+        let principal_bucket = key_hash_from_did(&principal.did).unwrap();
+
+        let agent = Es256SigningKeyPair::generate().unwrap();
+        let agent_key_hash = key_hash_from_did(&agent.did).unwrap();
+
+        let sender = Es256SigningKeyPair::generate().unwrap();
+        let now_sec = now_ms() / 1000;
+
+        // 1. Principal publishes Manifest (seq=1) registering agent with inbox.read + inbox.ack + send.submit
+        let manifest_v1 = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: principal.did.clone(),
+                seq: 1,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: principal_xwing.id().into(),
+                    alg: principal_xwing.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: principal_xwing.public_jwk().clone(),
+                }],
+                signing_keys: vec![ManifestSigningKey {
+                    id: "#agent-triage".into(),
+                    alg: "ES256".into(),
+                    public_key_jwk: agent.public_jwk.clone(),
+                    expires_at: Some(now_sec + 3600),
+                    actor_type: Some(ActorType::AiAgent),
+                    actor_did: Some(agent.did.clone()),
+                    agent_label: Some("triage-bot".into()),
+                    scopes: Some(vec![
+                        DelegationScope::InboxRead,
+                        DelegationScope::InboxAck,
+                        DelegationScope::EnvelopeSend,
+                    ]),
+                }],
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "govcloud".into(),
+                }],
+                submission_policy: None,
+                proof: None,
+            },
+            &principal,
+        )
+        .unwrap();
+
+        let (st_put1, _) = call_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/manifests/{principal_bucket}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&manifest_v1).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_put1, StatusCode::OK);
+
+        // 2. Principal issues read-only Delegation VC (inbox:read only — narrower than Manifest)
+        let ro_vc = issue_delegation_credential(
+            &principal,
+            send_types::AgentDelegationSubject {
+                id: agent.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-triage".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "triage-ro".into(),
+                scopes: vec![DelegationScope::InboxRead],
+                constraints: Some(DelegationConstraints::default()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms(),
+            now_ms() + 3_600_000,
+        )
+        .unwrap();
+
+        async fn exchange_delegated(
+            app: &Router,
+            agent_kp: &Es256SigningKeyPair,
+            principal_did: &DidJwk,
+            principal_bucket: KeyHash,
+            vc: &send_types::AgentDelegationCredential,
+            req_scopes: Option<&[DelegationScope]>,
+        ) -> (StatusCode, serde_json::Value) {
+            let (st_ch, ch) = call_json(
+                app,
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/delivery/v1/challenge?recipient_bucket={principal_bucket}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_ch, StatusCode::OK);
+            let nonce = ch["nonce"].as_str().unwrap().to_string();
+            let actor_bucket = key_hash_from_did(&agent_kp.did).unwrap();
+            let sig_payload = format!("{nonce}:{principal_bucket}:{actor_bucket}");
+            let sig = sign_cose_sign1(
+                sig_payload.as_bytes(),
+                agent_kp,
+                &format!("{}#agent", agent_kp.did),
+                &[],
+                vec![],
+            )
+            .unwrap();
+            let mut body = serde_json::json!({
+                "did": principal_did,
+                "actor_did": agent_kp.did,
+                "signing_key_id": vc.credential_subject.signing_key_id,
+                "nonce": nonce,
+                "sig": Base64UrlUnpadded::encode_string(&sig),
+                "delegation_vc": vc,
+            });
+            if let Some(s) = req_scopes {
+                body["requested_scopes"] = serde_json::to_value(s).unwrap();
+            }
+            call_json(
+                app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/delivery/v1/auth/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+        }
+
+        let (st_ro, ro_json) =
+            exchange_delegated(&app, &agent, &principal.did, principal_bucket, &ro_vc, None).await;
+        assert_eq!(st_ro, StatusCode::OK);
+        let ro_token = ro_json["token"].as_str().unwrap().to_string();
+        assert_eq!(ro_json["delegated"], true);
+        assert_eq!(ro_json["scopes"], serde_json::json!(["inbox:read"]));
+
+        // 3. Sender submits an envelope to Principal
+        let (env_id, cose_bytes) = seal_delivery_envelope(
+            &sender,
+            &manifest_v1,
+            "doc-agent-1",
+            "application/json",
+            &DeliveryPayload {
+                kind: "document".into(),
+                filename: Some("invoice.json".into()),
+                body: DeliveryBody::Text {
+                    text: "hello agent".into(),
+                },
+                expires_at: None,
+            },
+            None,
+            now_sec,
+        )
+        .unwrap();
+        let sender_hdrs = auth_headers(&app, &sender).await;
+        let mut sub_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/submit")
+            .header("content-type", "application/cose")
+            .header("x-delivery-recipient-bucket", principal_bucket.0.to_hex());
+        for (k, v) in &sender_hdrs {
+            sub_req = sub_req.header(*k, v);
+        }
+        let (st_sub, _) = call_json(&app, sub_req.body(Body::from(cose_bytes)).unwrap()).await;
+        assert_eq!(st_sub, StatusCode::OK);
+
+        // 4. Read-only agent token can GET /inbox (200)
+        let (st_in, in_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/inbox")
+                .header("authorization", format!("Bearer {ro_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_in, StatusCode::OK);
+        assert_eq!(in_json["items"].as_array().unwrap().len(), 1);
+
+        // 5. Read-only agent token is blocked on POST /inbox/ack (403 insufficient_delegation_scope)
+        let (st_ack_ro, ack_ro_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/inbox/ack")
+                .header("authorization", format!("Bearer {ro_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "envelope_ids": [env_id] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ack_ro, StatusCode::FORBIDDEN);
+        assert_eq!(ack_ro_json["error"], "insufficient_delegation_scope");
+
+        // 6. Delegated token is blocked on root-only ops (403 delegation_forbidden_for_root_operation)
+        let (st_alias, alias_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/aliases/bind")
+                .header("authorization", format!("Bearer {ro_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "alias": "local:agent-hack" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_alias, StatusCode::FORBIDDEN);
+        assert_eq!(
+            alias_json["error"],
+            "delegation_forbidden_for_root_operation"
+        );
+
+        let (st_sub_notif, notif_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/notifications/subscriptions")
+                .header("authorization", format!("Bearer {ro_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "channel": "webhook",
+                        "endpoint": "https://hooks.example.jp/notify"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sub_notif, StatusCode::FORBIDDEN);
+        assert_eq!(
+            notif_json["error"],
+            "delegation_forbidden_for_root_operation"
+        );
+
+        // 7. Full-scope VC (inbox:read + inbox:ack + envelope:send) ACKs with delegated RecipientReceiptCredential
+        let full_vc = issue_delegation_credential(
+            &principal,
+            send_types::AgentDelegationSubject {
+                id: agent.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-triage".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "triage-bot".into(),
+                scopes: vec![
+                    DelegationScope::InboxRead,
+                    DelegationScope::InboxAck,
+                    DelegationScope::EnvelopeSend,
+                ],
+                constraints: Some(DelegationConstraints::default()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms(),
+            now_ms() + 3_600_000,
+        )
+        .unwrap();
+        let full_digest = compute_delegation_digest(&full_vc).unwrap().to_hex();
+        let (st_full, full_json) = exchange_delegated(
+            &app,
+            &agent,
+            &principal.did,
+            principal_bucket,
+            &full_vc,
+            None,
+        )
+        .await;
+        assert_eq!(st_full, StatusCode::OK);
+        let full_token = full_json["token"].as_str().unwrap().to_string();
+
+        let agent_rec_vc = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "id": principal.did,
+                "envelope_id": env_id,
+                "recipient_did": principal.did,
+                "acted_on_behalf_of": principal.did,
+                "actor_did": agent.did,
+                "actor_type": "ai_agent",
+                "delegation_digest": full_digest,
+                "receipt_level": "agent_accepted",
+            }),
+            &agent,
+            &now_iso(now_ms()),
+            None,
+        )
+        .unwrap();
+
+        let (st_ack, ack_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/inbox/ack")
+                .header("authorization", format!("Bearer {full_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "envelope_ids": [env_id],
+                        "recipient_receipts": { env_id.0.to_hex(): agent_rec_vc },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ack, StatusCode::OK);
+        assert_eq!(ack_json["removed"], 1);
+
+        // Verify stored 3-layer receipts include actor_key_hash / acked_by_actor_key_hash / delegation_digest
+        let (st_rcpt, rcpt_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/delivery/v1/receipts/{}", env_id.0))
+                .header("authorization", format!("Bearer {full_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rcpt, StatusCode::OK);
+        assert_eq!(
+            rcpt_json["delivery_receipt"]["credentialSubject"]["acked_by_actor_key_hash"],
+            agent_key_hash.0.to_hex()
+        );
+        assert_eq!(
+            rcpt_json["delivery_receipt"]["credentialSubject"]["delegation_digest"],
+            full_digest
+        );
+        assert_eq!(
+            rcpt_json["recipient_receipt"]["credentialSubject"]["actor_did"],
+            agent.did.as_str()
+        );
+        assert_eq!(
+            rcpt_json["recipient_receipt"]["credentialSubject"]["receipt_level"],
+            "agent_accepted"
+        );
+
+        // 8. Delegated POST /submit records actor_key_hash & delegation_digest on SubmissionReceiptCredential
+        let (env_id2, cose_bytes2) = seal_delivery_envelope(
+            &agent,
+            &manifest_v1,
+            "doc-agent-out",
+            "application/json",
+            &DeliveryPayload {
+                kind: "document".into(),
+                filename: None,
+                body: DeliveryBody::Text {
+                    text: "delegated submit".into(),
+                },
+                expires_at: None,
+            },
+            None,
+            now_sec,
+        )
+        .unwrap();
+        let (st_sub2, sub2_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/submit")
+                .header("authorization", format!("Bearer {full_token}"))
+                .header("content-type", "application/cose")
+                .header("x-delivery-recipient-bucket", principal_bucket.0.to_hex())
+                .body(Body::from(cose_bytes2))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sub2, StatusCode::OK);
+        assert_eq!(sub2_json["accepted"][0], env_id2.0.to_hex());
+        assert_eq!(
+            sub2_json["submission_receipt"]["credentialSubject"]["actor_key_hash"],
+            agent_key_hash.0.to_hex()
+        );
+        assert_eq!(
+            sub2_json["submission_receipt"]["credentialSubject"]["delegation_digest"],
+            full_digest
+        );
+
+        // 9. Live revocation via Manifest seq=2 (removing agent subkey) immediately invalidates active token
+        let manifest_v2 = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: principal.did.clone(),
+                seq: 2,
+                updated_at: now_sec + 1,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: principal_xwing.id().into(),
+                    alg: principal_xwing.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: principal_xwing.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "govcloud".into(),
+                }],
+                submission_policy: None,
+                proof: None,
+            },
+            &principal,
+        )
+        .unwrap();
+        let (st_put2, _) = call_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/manifests/{principal_bucket}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&manifest_v2).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_put2, StatusCode::OK);
+
+        // Existing token is immediately rejected with 401 delegation_revoked
+        let (st_revoked, rev_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/inbox")
+                .header("authorization", format!("Bearer {full_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_revoked, StatusCode::UNAUTHORIZED);
+        assert_eq!(rev_json["error"], "delegation_revoked");
+
+        // Re-exchanging session with revoked agent key is also rejected
+        let (st_reex, reex_json) = exchange_delegated(
+            &app,
+            &agent,
+            &principal.did,
+            principal_bucket,
+            &full_vc,
+            None,
+        )
+        .await;
+        assert_eq!(st_reex, StatusCode::UNAUTHORIZED);
+        assert_eq!(reex_json["error"], "delegation_revoked");
     }
 }

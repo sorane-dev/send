@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$0")/../../../.." && pwd)"
 SDK_DIR="$ROOT_DIR/sdk/ios/SendKit"
 GEN_DIR="$SDK_DIR/Sources/SendKit/Generated"
 BUILD_DIR="$ROOT_DIR/target/ios-xcframework"

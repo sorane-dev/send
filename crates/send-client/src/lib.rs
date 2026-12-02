@@ -11,13 +11,14 @@ use send_crypto::cose::{
     verify_contact_card, verify_key_succession, verify_matrix_binding,
     verify_well_known_descriptor,
 };
+use send_crypto::delegation::format_rfc3339_utc_ms;
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
-    AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryBody, DeliveryPayload,
-    DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash, KeySuccessionCert,
-    ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint, SendUri, SignedContactCard,
-    TrustLevel, WebFingerResponse, WellKnownSendDescriptor,
+    AgentDelegationCredential, AliasBindingRecord, BlobHostingMode, BlobRef, DelegationScope,
+    DeliveryBody, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
+    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint,
+    SendUri, SignedContactCard, TrustLevel, WebFingerResponse, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -194,6 +195,20 @@ pub struct InboxItem {
     pub received_at: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DelegatedSessionInfo {
+    pub token: String,
+    pub did: DidJwk,
+    pub recipient_bucket: KeyHash,
+    pub delegated: bool,
+    pub actor_did: DidJwk,
+    pub actor_bucket: KeyHash,
+    pub signing_key_id: String,
+    pub delegation_digest: String,
+    pub scopes: Vec<DelegationScope>,
+    pub expires_in_ms: u64,
+}
+
 pub struct SendClient {
     http: reqwest::Client,
     relay_base: String,
@@ -204,6 +219,13 @@ fn now_sec() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn random_hex(bytes_len: usize) -> String {
@@ -858,6 +880,200 @@ impl SendClient {
             .pin_or_verify(alias, rec.did, rec.key_hash, vec![])?
             .clone())
     }
+
+    /// Publishes a caller-constructed, already signed `EndpointManifest` (e.g. containing
+    /// delegated AI agent `signing_keys` or `encryption_keys`).
+    pub async fn publish_signed_manifest(
+        &self,
+        manifest: &EndpointManifest,
+    ) -> Result<(), ClientError> {
+        let bucket = key_hash_from_did(&manifest.subject_did)?;
+        let url = format!("{}/manifests/{bucket}", self.relay_base);
+        let resp = self.http.put(&url).json(manifest).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Exchanges an `AgentDelegationCredential` + agent challenge signature for a short-lived
+    /// scoped Bearer session on `POST /auth/session` (Profile E).
+    pub async fn exchange_delegated_session(
+        &self,
+        agent: &Es256SigningKeyPair,
+        principal_did: &DidJwk,
+        delegation_vc: &AgentDelegationCredential,
+        requested_scopes: Option<&[DelegationScope]>,
+    ) -> Result<DelegatedSessionInfo, ClientError> {
+        let bucket = key_hash_from_did(principal_did)?;
+        let actor_bucket = key_hash_from_did(&agent.did)?;
+        let ch_url = format!("{}/challenge?recipient_bucket={bucket}", self.relay_base);
+        let ch_resp = self.http.get(&ch_url).send().await?;
+        if !ch_resp.status().is_success() {
+            return Err(ClientError::RelayStatus {
+                status: ch_resp.status().as_u16(),
+                body: ch_resp.text().await.unwrap_or_default(),
+            });
+        }
+        let ch_json: serde_json::Value = ch_resp.json().await?;
+        let nonce = ch_json["nonce"]
+            .as_str()
+            .ok_or_else(|| ClientError::Malformed("missing challenge nonce".into()))?;
+        let payload = format!("{nonce}:{bucket}:{actor_bucket}");
+        let sig = sign_cose_sign1(
+            payload.as_bytes(),
+            agent,
+            &format!("{}#agent", agent.did),
+            &[],
+            vec![],
+        )?;
+        let mut req_body = serde_json::json!({
+            "did": principal_did,
+            "actor_did": agent.did,
+            "signing_key_id": delegation_vc.credential_subject.signing_key_id,
+            "nonce": nonce,
+            "sig": Base64UrlUnpadded::encode_string(&sig),
+            "delegation_vc": delegation_vc,
+        });
+        if let Some(scopes) = requested_scopes {
+            req_body["requested_scopes"] = serde_json::to_value(scopes)?;
+        }
+        let session_url = format!("{}/auth/session", self.relay_base);
+        let resp = self.http.post(&session_url).json(&req_body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Fetches and decrypts Principal's inbox using a scoped delegated Bearer token and
+    /// an authorized decryption key (`role: "agent_delegate"` or shared decryption key).
+    pub async fn fetch_inbox_with_token(
+        &self,
+        access_token: &str,
+        decryption_key: &EncryptionPrivateKey,
+        principal_did: &DidJwk,
+    ) -> Result<Vec<InboxItem>, ClientError> {
+        let url = format!("{}/inbox", self.relay_base);
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let now = now_sec();
+        let mut out = Vec::new();
+        loop {
+            let mut request = self.http.get(&url).bearer_auth(access_token);
+            if let Some(value) = &cursor {
+                request = request.query(&[("cursor", value)]);
+            }
+            let resp = request.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(ClientError::RelayStatus {
+                    status: status.as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
+            let body: serde_json::Value = resp.json().await?;
+            let items = body["items"]
+                .as_array()
+                .ok_or_else(|| ClientError::Malformed("missing inbox items array".into()))?;
+            for it in items {
+                let eid_str = it["envelope_id"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing envelope_id".into()))?;
+                let envelope_id: EnvelopeId = eid_str.parse()?;
+                let env_str = it["envelope"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing envelope".into()))?;
+                let b64 = env_str.strip_prefix("sdd1:").ok_or_else(|| {
+                    ClientError::Malformed("expected sdd1: envelope prefix".into())
+                })?;
+                let cose_bytes = Base64UrlUnpadded::decode_vec(b64)
+                    .map_err(|_| ClientError::Malformed("invalid envelope base64url".into()))?;
+                let opened = open_delivery_envelope(
+                    &cose_bytes,
+                    &[decryption_key],
+                    principal_did,
+                    None,
+                    now,
+                )?;
+                out.push(InboxItem {
+                    envelope_id,
+                    sender_did: opened.sender_did,
+                    doc_id: opened.doc_id,
+                    content_type: opened.content_type,
+                    payload: opened.payload,
+                    received_at: it["received_at"].as_u64().unwrap_or(0),
+                });
+            }
+            let Some(next) = body["next_cursor"].as_str() else {
+                break;
+            };
+            if next.len() > 81 || seen.len() >= 128 || !seen.insert(next.to_owned()) {
+                return Err(ClientError::Malformed(
+                    "invalid or excessive inbox pagination".into(),
+                ));
+            }
+            cursor = Some(next.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// ACKs an envelope on behalf of Principal using a delegated Bearer token and an
+    /// agent-signed `RecipientReceiptCredential` (`receipt_level: "agent_accepted"`).
+    pub async fn ack_envelope_as_agent(
+        &self,
+        access_token: &str,
+        agent: &Es256SigningKeyPair,
+        principal_did: &DidJwk,
+        delegation_digest: &str,
+        envelope_id: &EnvelopeId,
+    ) -> Result<serde_json::Value, ClientError> {
+        let vc = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "id": principal_did,
+                "envelope_id": envelope_id.0.to_hex(),
+                "recipient_did": principal_did,
+                "acted_on_behalf_of": principal_did,
+                "actor_did": agent.did,
+                "actor_type": "ai_agent",
+                "delegation_digest": delegation_digest,
+                "receipt_level": "agent_accepted",
+            }),
+            agent,
+            &format_rfc3339_utc_ms(now_ms()),
+            None,
+        )?;
+        let mut recipient_receipts = HashMap::new();
+        recipient_receipts.insert(*envelope_id, vc);
+        let url = format!("{}/inbox/ack", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({
+                "envelope_ids": [envelope_id],
+                "recipient_receipts": recipient_receipts,
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
 }
 
 /// 2-pass constant-memory chunked encryption helper:
@@ -1422,5 +1638,160 @@ mod tests {
         .format();
         let uri_entry = client.resolve_with_tofu(&mut vault, &uri).await.unwrap();
         assert_eq!(uri_entry.key_hash, bob_kh);
+    }
+
+    #[tokio::test]
+    async fn profile_e_delegated_client_session_inbox_ack_and_revocation() {
+        use send_crypto::delegation::issue_delegation_credential;
+        use send_types::{
+            ActorType, DelegationConstraints, EncryptionKeyRole, EncryptionKeyStatus,
+            ManifestSigningKey,
+        };
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_base = format!("http://{addr}/api/delivery/v1");
+
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: relay_base.clone(),
+            blind_read_token: None,
+            notification_hosts: Default::default(),
+        };
+        tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let client = SendClient::new(&relay_base);
+        let principal = IdentityBundle::generate().unwrap();
+        let mut agent = IdentityBundle::generate().unwrap();
+        agent.encryption = EncryptionPrivateKey::generate_xwing("#enc-agent-1");
+        let sender = IdentityBundle::generate().unwrap();
+
+        let now = now_sec();
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: principal.signing.did.clone(),
+                seq: 1,
+                updated_at: now,
+                expires_at: now + 3600,
+                encryption_keys: vec![
+                    ManifestEncryptionKey {
+                        id: principal.encryption.id().into(),
+                        alg: principal.encryption.alg_name().into(),
+                        status: None,
+                        decrypt_only_until: None,
+                        holder_label: Some("principal-root".into()),
+                        role: Some(EncryptionKeyRole::Primary),
+                        public_key_jwk: principal.encryption.public_jwk().clone(),
+                    },
+                    ManifestEncryptionKey {
+                        id: agent.encryption.id().into(),
+                        alg: agent.encryption.alg_name().into(),
+                        status: Some(EncryptionKeyStatus::Active),
+                        decrypt_only_until: None,
+                        holder_label: Some("triage-agent".into()),
+                        role: Some(EncryptionKeyRole::AgentDelegate),
+                        public_key_jwk: agent.encryption.public_jwk().clone(),
+                    },
+                ],
+                signing_keys: vec![ManifestSigningKey {
+                    id: "#agent-triage".into(),
+                    alg: "ES256".into(),
+                    public_key_jwk: agent.signing.public_jwk.clone(),
+                    expires_at: Some(now + 3600),
+                    actor_type: Some(ActorType::AiAgent),
+                    actor_did: Some(agent.signing.did.clone()),
+                    agent_label: Some("triage-agent".into()),
+                    scopes: Some(vec![DelegationScope::InboxRead, DelegationScope::InboxAck]),
+                }],
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: relay_base.clone(),
+                    provider: "sorane-rust".into(),
+                }],
+                submission_policy: None,
+                proof: None,
+            },
+            &principal.signing,
+        )
+        .unwrap();
+        client.publish_signed_manifest(&manifest).await.unwrap();
+        client.publish_manifest(&sender, 1).await.unwrap();
+
+        let vc = issue_delegation_credential(
+            &principal.signing,
+            send_types::AgentDelegationSubject {
+                id: agent.signing.did.clone(),
+                principal_did: principal.signing.did.clone(),
+                signing_key_id: "#agent-triage".into(),
+                encryption_key_id: Some("#enc-agent-1".into()),
+                actor_type: ActorType::AiAgent,
+                agent_label: "triage-agent".into(),
+                scopes: vec![DelegationScope::InboxRead, DelegationScope::InboxAck],
+                constraints: Some(DelegationConstraints::default()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms(),
+            now_ms() + 3_600_000,
+        )
+        .unwrap();
+
+        // Sender delivers to Principal (sealed to Principal + agent_delegate X-Wing keys)
+        let sent = client
+            .send_text(
+                &sender,
+                &principal.key_hash().unwrap(),
+                "for delegated agent",
+            )
+            .await
+            .unwrap();
+
+        // Agent exchanges delegated session, fetches & decrypts using its own agent_delegate key, and ACKs
+        let session = client
+            .exchange_delegated_session(&agent.signing, &principal.signing.did, &vc, None)
+            .await
+            .unwrap();
+        assert!(session.delegated);
+        assert_eq!(session.scopes.len(), 2);
+
+        let items = client
+            .fetch_inbox_with_token(&session.token, &agent.encryption, &principal.signing.did)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].envelope_id, sent.envelope_id);
+
+        let ack = client
+            .ack_envelope_as_agent(
+                &session.token,
+                &agent.signing,
+                &principal.signing.did,
+                &session.delegation_digest,
+                &sent.envelope_id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["removed"], 1);
+
+        // Principal revokes agent via seq=2 -> subsequent fetch fails with 401
+        client.publish_manifest(&principal, 2).await.unwrap();
+        let revoked_err = client
+            .fetch_inbox_with_token(&session.token, &agent.encryption, &principal.signing.did)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            revoked_err,
+            ClientError::RelayStatus { status: 401, .. }
+        ));
     }
 }

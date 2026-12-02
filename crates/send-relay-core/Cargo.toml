@@ -9,8 +9,8 @@ async-trait.workspace = true
 base64ct.workspace = true
 hex.workspace = true
 rand_core.workspace = true
-send-crypto = { path = "../send-crypto" }
-send-types = { path = "../send-types" }
+send-crypto = { version = "0.1.0", path = "../send-crypto" }
+send-types = { version = "0.1.0", path = "../send-types" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

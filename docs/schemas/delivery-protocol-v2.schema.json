@@ -73,6 +73,157 @@
         "kid": { "type": "string" }
       }
     },
+    "ActorType": {
+      "type": "string",
+      "enum": ["principal", "ai_agent", "service_bot"]
+    },
+    "DelegationScope": {
+      "type": "string",
+      "enum": [
+        "inbox:read",
+        "inbox:ack",
+        "blob:download",
+        "blob:upload",
+        "envelope:draft",
+        "envelope:send",
+        "thread:read",
+        "thread:post:submission",
+        "thread:post:validation_report",
+        "thread:post:clarification_request",
+        "thread:post:handoff",
+        "thread:post:acceptance",
+        "notification:read"
+      ]
+    },
+    "DelegationConstraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_recipients": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "allowed_payload_kinds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "max_envelope_bytes": { "type": "integer", "minimum": 1 },
+        "max_blob_bytes": { "type": "integer", "minimum": 1 },
+        "require_human_countersign_for": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DelegationScope" }
+        },
+        "max_delegation_depth": { "type": "integer", "minimum": 0, "maximum": 4 }
+      }
+    },
+    "AgentDelegationSubject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "principal_did", "signing_key_id", "actor_type", "agent_label", "scopes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/DidJwk" },
+        "principal_did": { "$ref": "#/$defs/DidJwk" },
+        "signing_key_id": { "type": "string", "minLength": 1 },
+        "encryption_key_id": { "type": "string", "minLength": 1 },
+        "actor_type": { "$ref": "#/$defs/ActorType" },
+        "agent_label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/DelegationScope" }
+        },
+        "constraints": { "$ref": "#/$defs/DelegationConstraints" },
+        "min_manifest_seq": { "type": "integer", "minimum": 1 },
+        "parent_delegation": { "$ref": "#/$defs/AgentDelegationCredential" }
+      }
+    },
+    "AgentDelegationCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["@context", "type", "issuer", "validFrom", "validUntil", "credentialSubject", "proof"],
+      "properties": {
+        "@context": {
+          "type": "array",
+          "contains": { "const": "https://www.w3.org/ns/credentials/v2" }
+        },
+        "type": {
+          "type": "array",
+          "prefixItems": [
+            { "const": "VerifiableCredential" },
+            { "const": "AgentDelegationCredential" }
+          ],
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "id": { "type": "string", "minLength": 1 },
+        "issuer": { "$ref": "#/$defs/DidJwk" },
+        "validFrom": { "type": "string", "minLength": 1 },
+        "validUntil": { "type": "string", "minLength": 1 },
+        "credentialSubject": { "$ref": "#/$defs/AgentDelegationSubject" },
+        "proof": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "verificationMethod", "created", "proofValue"],
+          "properties": {
+            "type": { "const": "CoseSign1Proof2024" },
+            "verificationMethod": { "type": "string", "minLength": 1 },
+            "created": { "type": "string", "minLength": 1 },
+            "proofValue": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "ApprovalAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "approved_by_did",
+        "recipient_did",
+        "doc_sha256",
+        "delegation_digest",
+        "approved_at",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.approval.v1" },
+        "approved_by_did": { "$ref": "#/$defs/DidJwk" },
+        "recipient_did": { "$ref": "#/$defs/DidJwk" },
+        "doc_sha256": { "$ref": "#/$defs/KeyHash" },
+        "delegation_digest": { "$ref": "#/$defs/KeyHash" },
+        "approved_at": { "type": "integer", "minimum": 0 },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ActorClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actor_type",
+        "actor_did",
+        "on_behalf_of",
+        "signing_key_id",
+        "delegation_digest"
+      ],
+      "properties": {
+        "actor_type": { "$ref": "#/$defs/ActorType" },
+        "actor_did": { "$ref": "#/$defs/DidJwk" },
+        "on_behalf_of": { "$ref": "#/$defs/DidJwk" },
+        "signing_key_id": { "type": "string", "minLength": 1 },
+        "delegation_digest": { "$ref": "#/$defs/KeyHash" },
+        "delegation_vc": { "$ref": "#/$defs/AgentDelegationCredential" },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "client": { "type": "string", "minLength": 1 },
+            "skill": { "type": "string", "minLength": 1 },
+            "task_id": { "type": "string", "minLength": 1 }
+          }
+        },
+        "human_approval": { "$ref": "#/$defs/ApprovalAttestation" }
+      }
+    },
     "ManifestEncryptionKey": {
       "type": "object",
       "additionalProperties": false,
@@ -83,7 +234,7 @@
         "status": { "enum": ["active", "retiring"] },
         "decrypt_only_until": { "type": "integer", "minimum": 0 },
         "holder_label": { "type": "string", "minLength": 1 },
-        "role": { "enum": ["primary", "duty_officer", "escrow"] },
+        "role": { "enum": ["primary", "duty_officer", "escrow", "agent_delegate"] },
         "publicKeyJwk": { "type": "object" }
       }
     },
@@ -111,6 +262,45 @@
         "proof": { "type": "string", "minLength": 1 }
       }
     },
+    "OrgOpenAuditAction": {
+      "type": "string",
+      "enum": ["open", "download_blob", "draft", "send", "ack", "thread_post", "policy_denied"]
+    },
+    "OrgOpenAuditEntryV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "seq",
+        "prev_entry_hash",
+        "action",
+        "recipient_did",
+        "opened_by_did",
+        "opened_by_kid",
+        "on_behalf_of_did",
+        "actor_type",
+        "opened_at",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.audit.v2" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "prev_entry_hash": { "$ref": "#/$defs/KeyHash" },
+        "action": { "$ref": "#/$defs/OrgOpenAuditAction" },
+        "envelope_id": { "$ref": "#/$defs/KeyHash" },
+        "doc_id": { "type": "string", "minLength": 1 },
+        "recipient_did": { "$ref": "#/$defs/DidJwk" },
+        "opened_by_did": { "$ref": "#/$defs/DidJwk" },
+        "opened_by_kid": { "type": "string", "minLength": 1 },
+        "on_behalf_of_did": { "$ref": "#/$defs/DidJwk" },
+        "actor_type": { "$ref": "#/$defs/ActorType" },
+        "delegation_digest": { "$ref": "#/$defs/KeyHash" },
+        "task_id": { "type": "string", "minLength": 1 },
+        "detail": { "type": "string" },
+        "opened_at": { "type": "integer", "minimum": 0 },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
     "ManifestSigningKey": {
       "type": "object",
       "additionalProperties": false,
@@ -118,6 +308,13 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "alg": { "$ref": "#/$defs/SigningAlg" },
+        "actor_type": { "$ref": "#/$defs/ActorType" },
+        "actor_did": { "$ref": "#/$defs/DidJwk" },
+        "agent_label": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "scopes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DelegationScope" }
+        },
         "expires_at": { "type": "integer", "minimum": 0 },
         "publicKeyJwk": { "type": "object" }
       }
@@ -145,6 +342,18 @@
         "accepted_vc_types": {
           "type": "array",
           "description": "If nonempty, the TypeScript push verifier requires the verified SD-JWT vct to match an entry.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "allow_delegated_agents": {
+          "type": "boolean",
+          "description": "Whether submissions signed by delegated AI agent subkeys are accepted."
+        },
+        "require_human_countersign_for_agents": {
+          "type": "boolean",
+          "description": "If true, delegated AI agent submissions must include a valid ApprovalAttestation signed by the principal root key."
+        },
+        "blocked_agent_payload_kinds": {
+          "type": "array",
           "items": { "type": "string", "minLength": 1 }
         }
       }
@@ -216,18 +425,19 @@
     },
     "DeliveryPayload": {
       "type": "object",
-      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, WebRTC signaling, or OID4VCI/OID4VP) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
+      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, WebRTC signaling, OID4VCI/OID4VP, or agent A2A messages) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
       "required": ["kind"],
       "properties": {
         "kind": {
           "type": "string",
           "minLength": 1,
-          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye, oid4vci.offer, oid4vci.credential, oid4vp.request, oid4vp.response)."
+          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye, oid4vci.offer, oid4vci.credential, oid4vp.request, oid4vp.response, agent.task.request, agent.task.progress, agent.task.response, agent.approval.request, agent.approval.response)."
         },
         "filename": { "type": "string" },
         "text": { "type": "string" },
         "body_bytes": { "type": "string" },
         "blob_ref": { "$ref": "#/$defs/BlobRef" },
+        "act": { "$ref": "#/$defs/ActorClaim" },
         "call_id": {
           "type": "string",
           "minLength": 1,
