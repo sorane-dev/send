@@ -141,9 +141,10 @@
         "min_trust_level": { "$ref": "#/$defs/TrustLevel" },
         "pow_difficulty": { "type": "integer", "minimum": 0, "maximum": 32 },
         "quarantine_unknown_senders": { "type": "boolean" },
-        "require_oid4vp": { "type": "boolean" },
+        "require_oid4vp": { "type": "boolean", "description": "Require a verified presentation for recipient uploads and envelope submission. Relays without an issuer-backed verifier reject protected requests." },
         "accepted_vc_types": {
           "type": "array",
+          "description": "If nonempty, the TypeScript push verifier requires the verified SD-JWT vct to match an entry.",
           "items": { "type": "string", "minLength": 1 }
         }
       }

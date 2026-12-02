@@ -5,6 +5,7 @@ import {
   createSignedManifest,
   decryptBlobBytes,
   decryptBlobChunks,
+  didJwkFromPublicJwk,
   encryptBlobBytes,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
@@ -14,6 +15,7 @@ import {
 import {
   BlobQuarantinedError,
   buildChallengeHeaders,
+  collectInboxFromRelays,
   downloadBlobFromRef,
   uploadEncryptedBlobChunksViaMultipart,
   validateSafeHttpsUrl,
@@ -153,6 +155,25 @@ test('POST /notifications/subscriptions blocks SSRF targets and enforces 8-per-b
   assert.equal((await overflowRes.json()).error, 'subscription_limit_exceeded');
 });
 
+test('inbox pagination returns same-timestamp envelopes once across page boundaries', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const signer = await generateSigningKeyPair();
+  const bucket = await keyHashFromDid(didJwkFromPublicJwk(signer.publicJwk));
+  const base = 'https://pagination.example/api/delivery/v1';
+  const fetchImpl = (input, init) => dispatchDeliveryRelay(new Request(input, init), store);
+  const expected = Array.from({ length: 13 }, (_, index) => index.toString(16).padStart(64, '0'));
+  await store.putEnvelopes(bucket, expected.toReversed().map((envelope_id) => ({
+    envelope_id, envelope: 'sdd1:test',
+  })), Date.now());
+
+  const { items, errors } = await collectInboxFromRelays(
+    [{ provider: 'cloudflare', priority: 1, url: base }],
+    signer.privateJwk, signer.publicJwk, { fetchImpl },
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(items.map((item) => item.envelope_id).sort(), expected);
+});
+
 test('Sender-hosted Pull downloadBlobFromRef enforces quarantine non-interference and SSRF guards', async () => {
   const recipient = await generateSigningKeyPair();
   const plain = new TextEncoder().encode('Pull dataset payload from sender S3');
@@ -283,6 +304,19 @@ test('OID4VP Push policy gates presign-upload & submit, and Pull verifier blocks
   });
   assert.equal(submitNoVp.status, 403);
   assert.equal((await submitNoVp.json()).error, 'oid4vp_required');
+
+  const multipartNoVp = await callRelay(`${base}/blobs/multipart/initiate`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...await buildChallengeHeaders(sender.privateJwk, sender.publicJwk, base, callRelay),
+    },
+    body: JSON.stringify({
+      blob_id: '1'.repeat(64), total_size_bytes: 10, recipients: [recipientBucket],
+    }),
+  });
+  assert.equal(multipartNoVp.status, 403);
+  assert.equal((await multipartNoVp.json()).error, 'oid4vp_required');
 
   // 2) POST /submit with bad proof -> 401
   const submitBadVp = await callRelay(`${base}/submit`, {

@@ -16,8 +16,9 @@ use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-use p256::{EncodedPoint, PublicKey as P256PublicKey, SecretKey as P256SecretKey};
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
 use rand_core::{OsRng, RngCore};
 use send_types::{DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, PublicJwk};
 use serde::{Deserialize, Serialize};
@@ -79,10 +80,10 @@ pub struct Es256SigningKeyPair {
 
 impl Es256SigningKeyPair {
     pub fn generate() -> Result<Self, CoseError> {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let secret_bytes: [u8; 32] = sk.to_bytes().into();
         let vk = VerifyingKey::from(&sk);
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let x =
             Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
         let y =
@@ -102,8 +103,7 @@ impl Es256SigningKeyPair {
     }
 
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError> {
-        let sk = SigningKey::from_bytes((&self.secret_bytes).into())
-            .map_err(|_| CoseError::CryptoFailed)?;
+        let sk = SigningKey::from_slice(&self.secret_bytes).map_err(|_| CoseError::CryptoFailed)?;
         let sig: Signature = sk.sign(msg);
         Ok(sig.to_bytes().to_vec())
     }
@@ -127,8 +127,8 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
     uncompressed[0] = 0x04;
     uncompressed[1..33].copy_from_slice(&xb);
     uncompressed[33..65].copy_from_slice(&yb);
-    let point = EncodedPoint::from_bytes(uncompressed).map_err(|_| CoseError::InvalidSignature)?;
-    let vk = VerifyingKey::from_encoded_point(&point).map_err(|_| CoseError::InvalidSignature)?;
+    let point = Sec1Point::from_bytes(uncompressed).map_err(|_| CoseError::InvalidSignature)?;
+    let vk = VerifyingKey::from_sec1_point(&point).map_err(|_| CoseError::InvalidSignature)?;
     let sig = Signature::from_slice(sig_bytes).map_err(|_| CoseError::InvalidSignature)?;
     vk.verify(msg, &sig)
         .map_err(|_| CoseError::InvalidSignature)
@@ -158,7 +158,7 @@ impl EncryptionPrivateKey {
     pub fn generate_xwing(id: impl Into<String>) -> Self {
         let id = id.into();
         let (dk, ek) = MlKem768::generate(&mut OsRng);
-        let sk_x = X25519StaticSecret::random_from_rng(OsRng);
+        let sk_x = X25519StaticSecret::random();
         let pk_x = X25519PublicKey::from(&sk_x);
         let ek_bytes = ek.as_bytes();
         let mut pub_combined = Vec::with_capacity(XWING_EK_MLKEM_LEN + 32);
@@ -180,9 +180,9 @@ impl EncryptionPrivateKey {
 
     pub fn generate_p256(id: impl Into<String>) -> Result<Self, CoseError> {
         let id = id.into();
-        let sk = P256SecretKey::random(&mut OsRng);
+        let sk = P256SecretKey::generate();
         let pk = sk.public_key();
-        let point = pk.to_encoded_point(false);
+        let point = pk.to_sec1_point(false);
         let x =
             Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
         let y =
@@ -253,7 +253,7 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Vec<u8>, [u8; 32]), Cose
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
             let pk_x = X25519PublicKey::from(pk_x_bytes);
-            let eph_x = X25519StaticSecret::random_from_rng(OsRng);
+            let eph_x = X25519StaticSecret::random();
             let ct_x = X25519PublicKey::from(&eph_x);
             let ss_x = eph_x.diffie_hellman(&pk_x);
 
@@ -278,19 +278,18 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Vec<u8>, [u8; 32]), Cose
             uncompressed[0] = 0x04;
             uncompressed[1..33].copy_from_slice(&xb);
             uncompressed[33..65].copy_from_slice(&yb);
-            let point =
-                EncodedPoint::from_bytes(uncompressed).map_err(|_| CoseError::CryptoFailed)?;
-            let recip_pk = P256PublicKey::from_encoded_point(&point)
+            let point = Sec1Point::from_bytes(uncompressed).map_err(|_| CoseError::CryptoFailed)?;
+            let recip_pk = P256PublicKey::from_sec1_point(&point)
                 .into_option()
                 .ok_or(CoseError::CryptoFailed)?;
-            let eph = EphemeralSecret::random(&mut OsRng);
+            let eph = EphemeralSecret::generate();
             let eph_pk = P256PublicKey::from(&eph);
             let shared = eph.diffie_hellman(&recip_pk);
             let mut ss = [0u8; 32];
             ss.copy_from_slice(shared.raw_secret_bytes().as_slice());
             Ok((
                 COSE_ALG_ECDH_ES_HKDF_256,
-                eph_pk.to_encoded_point(false).as_bytes().to_vec(),
+                eph_pk.to_sec1_point(false).as_bytes().to_vec(),
                 ss,
             ))
         }
@@ -343,12 +342,12 @@ fn decapsulate_with_key(
             ))
         }
         (EncryptionPrivateKey::EcdhP256 { secret_bytes, .. }, COSE_ALG_ECDH_ES_HKDF_256) => {
-            let point = EncodedPoint::from_bytes(ct).map_err(|_| CoseError::CryptoFailed)?;
-            let eph_pk = P256PublicKey::from_encoded_point(&point)
+            let point = Sec1Point::from_bytes(ct).map_err(|_| CoseError::CryptoFailed)?;
+            let eph_pk = P256PublicKey::from_sec1_point(&point)
                 .into_option()
                 .ok_or(CoseError::CryptoFailed)?;
-            let sk = P256SecretKey::from_bytes(secret_bytes.into())
-                .map_err(|_| CoseError::CryptoFailed)?;
+            let sk =
+                P256SecretKey::from_slice(secret_bytes).map_err(|_| CoseError::CryptoFailed)?;
             let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), eph_pk.as_affine());
             let mut ss = [0u8; 32];
             ss.copy_from_slice(shared.raw_secret_bytes().as_slice());
@@ -834,12 +833,25 @@ pub fn open_delivery_envelope(
         })?;
     cek.zeroize();
 
-    let mut decoder = DeflateDecoder::new(compressed.as_slice());
+    const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_DECOMPRESSION_RATIO: usize = 200;
+    let limit = MAX_DECOMPRESSED_BYTES.min(
+        compressed
+            .len()
+            .saturating_mul(MAX_DECOMPRESSION_RATIO)
+            .max(1024 * 1024),
+    );
+    let mut decoder = DeflateDecoder::new(compressed.as_slice()).take((limit + 1) as u64);
     let mut sign1_bytes = Vec::new();
     decoder
         .read_to_end(&mut sign1_bytes)
         .map_err(|e| CoseError::Compression(e.to_string()))?;
 
+    if sign1_bytes.len() > limit {
+        return Err(CoseError::Compression(
+            "decompressed envelope exceeds size limit".into(),
+        ));
+    }
     let sender_pub = sender_did.decode_public_jwk()?;
     let verified = verify_cose_sign1(&sign1_bytes, &sender_pub, &external_aad)?;
     let payload: DeliveryPayload = serde_json::from_slice(&verified.payload)

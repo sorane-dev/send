@@ -2,7 +2,12 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   MAX_COSE_BINARY_BYTES,
+  DEFAULT_DELIVERY_TTL_MS,
+  DELIVERY_INBOX_PAGE_SIZE,
+  type DeliveryInboxCursor,
   dispatchDeliveryRelay,
+  generateRelaySigningKey,
+  type RelaySigningKeyPair,
   deliveryRelayOptionsFromEnv,
   verifyChallengeCredentials,
   type AccountBindingRecord,
@@ -26,6 +31,23 @@ import type { EndpointManifest } from '../protocol/delivery-verify';
 
 export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
+  private signingKey?: Promise<RelaySigningKeyPair>;
+
+  getReceiptSigningKey(): Promise<RelaySigningKeyPair> {
+    return this.signingKey ??= this.loadReceiptSigningKey().catch((error) => {
+      this.signingKey = undefined;
+      throw error;
+    });
+  }
+
+  private async loadReceiptSigningKey(): Promise<RelaySigningKeyPair> {
+    const existing = await this.ctx.storage.get<RelaySigningKeyPair>('receipt-signing-key');
+    if (existing) return existing;
+    const generated = await generateRelaySigningKey();
+    await this.ctx.storage.put('receipt-signing-key', generated);
+    return generated;
+  }
+
 
   private ensureSchema(): void {
     if (this.initialized) return;
@@ -48,13 +70,21 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
         recipient_bucket TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_delivery_challenges_expires ON delivery_challenges(expires_at);
       CREATE TABLE IF NOT EXISTS delivery_envelopes (
         envelope_id TEXT PRIMARY KEY,
         recipient_bucket TEXT NOT NULL,
         envelope TEXT NOT NULL,
         received_at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_delivery_inbox_cursor
+        ON delivery_envelopes(recipient_bucket, received_at, envelope_id);
       CREATE INDEX IF NOT EXISTS idx_delivery_envelopes_received_at ON delivery_envelopes(received_at);
+      CREATE TABLE IF NOT EXISTS delivery_rate_limits (
+        client TEXT PRIMARY KEY,
+        window INTEGER NOT NULL,
+        requests INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS delivery_threads (
         thread_id TEXT PRIMARY KEY,
         procedure TEXT NOT NULL,
@@ -174,8 +204,52 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return true;
   }
 
+  private async scheduleExpiry(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || at < current) {
+      await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1_000));
+    }
+  }
+
+  override async alarm(): Promise<void> {
+    this.ensureSchema();
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    sql.exec('DELETE FROM delivery_challenges WHERE expires_at <= ?1', now);
+    sql.exec('DELETE FROM delivery_envelopes WHERE received_at <= ?1', now - DEFAULT_DELIVERY_TTL_MS);
+    const next = sql.exec<{ at: number | null }>(`
+      SELECT MIN(at) AS at FROM (
+        SELECT MIN(expires_at) AS at FROM delivery_challenges
+        UNION ALL
+        SELECT MIN(received_at) + ?1 AS at FROM delivery_envelopes
+      )`, DEFAULT_DELIVERY_TTL_MS).one().at;
+    if (next !== null) await this.scheduleExpiry(next);
+  }
+
+  admitDeliveryWrite(client: string, window: number): boolean {
+    this.ensureSchema();
+    const sql = this.ctx.storage.sql;
+    const take = (key: string, limit: number) => sql.exec(`
+      INSERT INTO delivery_rate_limits (client, window, requests) VALUES (?1, ?2, 1)
+      ON CONFLICT(client) DO UPDATE SET window = excluded.window,
+        requests = CASE WHEN window < excluded.window THEN 1 ELSE requests + 1 END
+      WHERE window < excluded.window OR (window = excluded.window AND requests < ?3)
+      RETURNING requests`, key, window, limit).toArray().length > 0;
+    return this.ctx.storage.transactionSync(() => {
+      const shard = sql.exec<{ window: number; requests: number }>(
+        "SELECT window, requests FROM delivery_rate_limits WHERE client = '*'",
+      ).toArray()[0];
+      if (shard && (shard.window > window || (shard.window === window && shard.requests >= 300))) return false;
+      if (shard?.window !== window) {
+        sql.exec("DELETE FROM delivery_rate_limits WHERE client <> '*' AND window < ?1", window);
+      }
+      return take(client, 60) && take('*', 300);
+    });
+  }
+
   async putDeliveryChallenge(nonce: string, recipientBucket: string, expiresAt: number): Promise<void> {
     this.ensureSchema();
+    await this.scheduleExpiry(expiresAt);
     this.ctx.storage.sql.exec(
       `INSERT INTO delivery_challenges (nonce, recipient_bucket, expires_at) VALUES (?1, ?2, ?3)
        ON CONFLICT(nonce) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, expires_at = excluded.expires_at`,
@@ -199,37 +273,43 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     recipientBucket: string,
     items: DeliveryEnvelopeInput[],
     now: number,
-  ): Promise<{ accepted: string[]; duplicates: string[] }> {
+  ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }> {
     this.ensureSchema();
-    const accepted: string[] = [];
-    const duplicates: string[] = [];
-    for (const item of items) {
-      const existing = this.ctx.storage.sql
-        .exec('SELECT 1 FROM delivery_envelopes WHERE envelope_id = ?1 LIMIT 1', item.envelope_id)
-        .toArray();
-      if (existing.length > 0) {
-        duplicates.push(item.envelope_id);
-        continue;
-      }
-      this.ctx.storage.sql.exec(
-        'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?1, ?2, ?3, ?4)',
-        item.envelope_id,
+    await this.scheduleExpiry(now + DEFAULT_DELIVERY_TTL_MS);
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      sql.exec('DELETE FROM delivery_envelopes WHERE received_at <= ?1', now - DEFAULT_DELIVERY_TTL_MS);
+      const count = sql.exec<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM (SELECT 1 FROM delivery_envelopes WHERE recipient_bucket = ?1 LIMIT 256)',
         recipientBucket,
-        item.envelope,
-        now,
-      );
-      accepted.push(item.envelope_id);
-    }
-    return { accepted, duplicates };
+      ).one().count;
+      const pending = new Map<string, DeliveryEnvelopeInput>();
+      const duplicates: string[] = [];
+      for (const item of items) {
+        const stored = sql.exec('SELECT 1 FROM delivery_envelopes WHERE envelope_id = ?1', item.envelope_id)
+          .toArray().length > 0;
+        if (stored || pending.has(item.envelope_id)) duplicates.push(item.envelope_id);
+        else pending.set(item.envelope_id, item);
+      }
+      if (count + pending.size > 256) return { accepted: [], duplicates, quotaExceeded: true };
+      for (const item of pending.values()) {
+        sql.exec(
+          'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?1, ?2, ?3, ?4)',
+          item.envelope_id, recipientBucket, item.envelope, now,
+        );
+      }
+      return { accepted: Array.from(pending.keys()), duplicates };
+    });
   }
 
-  async listDeliveryInbox(recipientBucket: string, since: number): Promise<DeliveryStoredEnvelope[]> {
+  async listDeliveryInbox(recipientBucket: string, since: number, cursor?: DeliveryInboxCursor): Promise<DeliveryStoredEnvelope[]> {
     this.ensureSchema();
     const rows = this.ctx.storage.sql
       .exec(
-        'SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at >= ?2 ORDER BY received_at ASC',
-        recipientBucket,
-        since,
+        `SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes
+         WHERE recipient_bucket = ?1 AND received_at >= ?2 AND (received_at, envelope_id) > (?3, ?4)
+         ORDER BY received_at ASC, envelope_id ASC LIMIT ?5`,
+        recipientBucket, since, cursor?.receivedAt ?? -1, cursor?.envelopeId ?? '', DELIVERY_INBOX_PAGE_SIZE + 1,
       )
       .toArray();
     return rows.map((row) => ({
@@ -240,9 +320,9 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }));
   }
 
-  async ackDeliveryEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<number> {
+  async ackDeliveryEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<string[]> {
     this.ensureSchema();
-    let removed = 0;
+    const removed: string[] = [];
     for (const id of envelopeIds) {
       const existing = this.ctx.storage.sql
         .exec(
@@ -257,7 +337,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
           id,
           recipientBucket,
         );
-        removed++;
+        removed.push(id);
       }
     }
     return removed;
@@ -510,7 +590,9 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     patch: Partial<Omit<DeliveryReceiptRecord, 'envelope_id'>> & { recipient_bucket: string; updated_at: number },
   ): Promise<DeliveryReceiptRecord> {
     this.ensureSchema();
-    const existing = await this.getDeliveryReceipt(envelopeId);
+    const existing = this.getDeliveryReceipt(envelopeId);
+    if (existing && (existing.recipient_bucket !== patch.recipient_bucket
+      || (patch.submission_receipt && existing.submission_receipt))) return existing;
     const merged: DeliveryReceiptRecord = {
       envelope_id: envelopeId,
       recipient_bucket: patch.recipient_bucket,
@@ -530,7 +612,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return merged;
   }
 
-  async getDeliveryReceipt(envelopeId: string): Promise<DeliveryReceiptRecord | null> {
+  getDeliveryReceipt(envelopeId: string): DeliveryReceiptRecord | null {
     this.ensureSchema();
     const rows = this.ctx.storage.sql
       .exec('SELECT record_json FROM delivery_receipts WHERE envelope_id = ?1 LIMIT 1', envelopeId)
@@ -652,8 +734,8 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
     putEnvelopes(recipientBucket, items, now) {
       return bucketStub(recipientBucket).putDeliveryEnvelopes(recipientBucket, items, now);
     },
-    listInbox(recipientBucket, since) {
-      return bucketStub(recipientBucket).listDeliveryInbox(recipientBucket, since);
+    listInbox(recipientBucket, since, cursor) {
+      return bucketStub(recipientBucket).listDeliveryInbox(recipientBucket, since, cursor);
     },
     ackEnvelopes(recipientBucket, envelopeIds) {
       return bucketStub(recipientBucket).ackDeliveryEnvelopes(recipientBucket, envelopeIds);
@@ -896,6 +978,21 @@ export default {
       return Response.json({ error: 'not_found' }, { status: 404, headers: { 'cache-control': 'no-store' } });
     }
 
+    if ((pathname === '/api/delivery/v1/challenge' && request.method === 'GET')
+      || (pathname === '/api/delivery/v1/submit' && request.method === 'POST')) {
+      const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ip));
+      const bytes = new Uint8Array(digest);
+      const client = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+      const limiter = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName(`write-limit:${bytes[0] % 16}`));
+      if (!await limiter.admitDeliveryWrite(client, Math.floor(Date.now() / 60_000))) {
+        return Response.json({ error: 'rate_limit_exceeded' }, {
+          status: 429,
+          headers: { 'retry-after': '60', 'access-control-allow-origin': '*', 'cache-control': 'no-store' },
+        });
+      }
+    }
+
     const wsHubStub = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName('ws-hub'));
     const response = await dispatchDeliveryRelay(
       request,
@@ -905,6 +1002,9 @@ export default {
         threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
         notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
+        getRelaySigningKey: () => env.DELIVERY_RELAY
+          .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
+          .getReceiptSigningKey(),
         onWebSocketUpgrade: (req, auth) => {
           const headers = new Headers(req.headers);
           headers.delete('x-ws-auth');

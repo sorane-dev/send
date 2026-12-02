@@ -8,7 +8,7 @@ import { mkdirSync } from 'node:fs';
 import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+import { DELIVERY_INBOX_PAGE_SIZE, deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
 
 /**
  * @param {string} dbPath
@@ -76,7 +76,9 @@ export function createSqliteDeliveryRelayStore(dbPath) {
     'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?, ?, ?, ?)',
   );
   const stmtListInbox = db.prepare(
-    'SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes WHERE recipient_bucket = ? AND received_at >= ? ORDER BY received_at ASC',
+    `SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes
+     WHERE recipient_bucket = ? AND received_at >= ? AND (received_at, envelope_id) > (?, ?)
+     ORDER BY received_at ASC, envelope_id ASC LIMIT ?`,
   );
   const stmtAckEnvelope = db.prepare(
     'DELETE FROM delivery_envelopes WHERE envelope_id = ? AND recipient_bucket = ?',
@@ -139,8 +141,8 @@ export function createSqliteDeliveryRelayStore(dbPath) {
       }
       return { accepted, duplicates };
     },
-    async listInbox(recipientBucket, since) {
-      return stmtListInbox.all(recipientBucket, since).map((row) => ({
+    async listInbox(recipientBucket, since, cursor) {
+      return stmtListInbox.all(recipientBucket, since, cursor?.receivedAt ?? -1, cursor?.envelopeId ?? '', DELIVERY_INBOX_PAGE_SIZE + 1).map((row) => ({
         envelope_id: String(row.envelope_id),
         recipient_bucket: String(row.recipient_bucket),
         envelope: String(row.envelope),
@@ -148,10 +150,10 @@ export function createSqliteDeliveryRelayStore(dbPath) {
       }));
     },
     async ackEnvelopes(recipientBucket, envelopeIds) {
-      let removed = 0;
+      const removed = [];
       for (const id of envelopeIds) {
         const res = stmtAckEnvelope.run(id, recipientBucket);
-        removed += Number(res.changes ?? 0);
+        if (res.changes) removed.push(id);
       }
       return removed;
     },
@@ -580,19 +582,31 @@ export function createSqliteReceiptStore(dbPath) {
   `);
   return {
     async upsertReceipt(envelopeId, patch) {
-      const row = stmtGet.get(envelopeId);
-      const existing = row ? JSON.parse(String(row.record_json)) : null;
-      const merged = {
-        envelope_id: envelopeId,
-        recipient_bucket: patch.recipient_bucket,
-        sender_bucket: patch.sender_bucket ?? existing?.sender_bucket,
-        submission_receipt: patch.submission_receipt ?? existing?.submission_receipt,
-        delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt,
-        recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
-        updated_at: patch.updated_at,
-      };
-      stmtUpsert.run(envelopeId, merged.recipient_bucket, JSON.stringify(merged));
-      return merged;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = stmtGet.get(envelopeId);
+        const existing = row ? JSON.parse(String(row.record_json)) : null;
+        if (existing && (existing.recipient_bucket !== patch.recipient_bucket
+          || (patch.submission_receipt && existing.submission_receipt))) {
+          db.exec('COMMIT');
+          return existing;
+        }
+        const merged = {
+          envelope_id: envelopeId,
+          recipient_bucket: patch.recipient_bucket,
+          sender_bucket: patch.sender_bucket ?? existing?.sender_bucket,
+          submission_receipt: patch.submission_receipt ?? existing?.submission_receipt,
+          delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt,
+          recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
+          updated_at: patch.updated_at,
+        };
+        stmtUpsert.run(envelopeId, merged.recipient_bucket, JSON.stringify(merged));
+        db.exec('COMMIT');
+        return merged;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     async getReceipts(envelopeId) {
       const row = stmtGet.get(envelopeId);

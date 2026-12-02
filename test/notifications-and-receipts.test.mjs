@@ -56,7 +56,8 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
 
-    if (url.origin === 'https://webhook.recipient.local') {
+    if (url.origin === 'https://webhook.recipient.example') {
+      assert.equal(req.redirect, 'error');
       const text = await req.text();
       receivedWebhooks.push({
         url: req.url,
@@ -67,7 +68,7 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
       });
       return new Response('', { status: 202 });
     }
-    if (url.origin === 'https://push.browser.local') {
+    if (url.origin === 'https://push.browser.example') {
       receivedPushes.push({
         url: req.url,
         auth: req.headers.get('authorization'),
@@ -111,7 +112,7 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
     relay,
     {
       channel: 'webhook',
-      endpoint: 'https://webhook.recipient.local/hook',
+      endpoint: 'https://webhook.recipient.example/hook',
       webhook_secret: 'whsec_test_123',
     },
     { rootPrivateJwk: recipient.privateJwk, rootPublicJwk: recipient.publicJwk },
@@ -121,7 +122,7 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
     relay,
     {
       channel: 'web_push',
-      endpoint: 'https://push.browser.local/sub/123',
+      endpoint: 'https://push.browser.example/sub/123',
       p256dh: 'dummy-p256dh',
       auth: 'dummy-auth',
     },
@@ -134,7 +135,7 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
     relay,
     {
       channel: 'webhook',
-      endpoint: 'https://webhook.recipient.local/sender-receipts',
+      endpoint: 'https://webhook.recipient.example/sender-receipts',
       webhook_secret: 'whsec_sender_456',
     },
     { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
@@ -232,12 +233,16 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
   });
   assert.equal(badAckRes.status, 400);
 
-  // Valid ACK issues RelayDeliveryReceiptCredential and stores RecipientReceiptCredential
+  const unrelatedEnvelopeId = 'a'.repeat(64);
+  const unrelatedBucket = await keyHashFromDid(didJwkFromPublicJwk(stranger.publicJwk));
+  await receiptStore.upsertReceipt(unrelatedEnvelopeId, { recipient_bucket: unrelatedBucket, updated_at: Date.now() });
+
+  // A mixed ACK issues a receipt only for an envelope actually removed from this inbox.
   const ackRes = await ackInboxEnvelopes(
     [relay],
     recipient.privateJwk,
     recipient.publicJwk,
-    [sealed.envelopeId],
+    [sealed.envelopeId, unrelatedEnvelopeId],
     {
       fetchImpl,
       recipientReceipts: { [sealed.envelopeId]: recVc },
@@ -245,13 +250,20 @@ test('eDelivery receipt VCs (submission, relay delivery, recipient) and zero-kno
   );
   assert.equal(ackRes.removed, 1);
   assert.equal(ackRes.deliveryReceipts.length, 1);
+  assert.equal(ackRes.deliveryReceipts[0].credentialSubject.envelope_id, sealed.envelopeId);
+  const unrelated = await receiptStore.getReceipts(unrelatedEnvelopeId);
+  assert.equal(unrelated.recipient_bucket, unrelatedBucket);
+  assert.equal(unrelated.delivery_receipt, undefined);
+  assert.equal((await verifyDeliveryReceiptCredential(
+    ackRes.deliveryReceipts[0], didJwkFromPublicJwk(stranger.publicJwk),
+  )).reason, 'untrusted_issuer');
   const delivVerify = await verifyDeliveryReceiptCredential(ackRes.deliveryReceipts[0]);
   assert.equal(delivVerify.valid, true);
   assert.equal(delivVerify.receiptType, 'RelayDeliveryReceiptCredential');
 
   // Sender receives receipt notification webhook
   assert.equal(receivedWebhooks.length, 2);
-  assert.equal(receivedWebhooks[1].url, 'https://webhook.recipient.local/sender-receipts');
+  assert.equal(receivedWebhooks[1].url, 'https://webhook.recipient.example/sender-receipts');
   assert.equal(receivedWebhooks[1].body.type, 'dev.sorane.delivery.receipt.issued');
 
   // 5. Sender and recipient can fetch full 3-VC receipt chain; stranger gets 403

@@ -1,6 +1,6 @@
 # Distributed Document Delivery（汎用分散文書配信基盤）設計書
 
-> **ステータス**: 実装済み（Core・512 KiB 生バイナリ COSE・S3 Presign/Multipart・チャンク AEAD・Push/Pull 両対応・DO WebSocket Hibernation・WebRTC シグナリング・通知 SSRF 防御・eDelivery 証跡 VC・OID4VP 認可ゲート実装済み / 更新 2026-12-02）
+> **ステータス**：Core と各 Profile の契約を定義。TypeScript Worker と Rust リレーの実装差分は §6 を参照（更新 2026-12-02）。
 > **関連ドキュメント**: [DID 名前解決＆表記揺らぎ正規化設計書](did-name-resolution.md) / [Spot Relay プロトコル設計（PoC）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/spot-relay-protocol.md) / [フォーム入力支援 × Vault × VC 統合設計書](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/vault-form-vc-architecture.md) / [Phase 4 設計書（Web・モバイル・レシピ）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/phase4-web-mobile-vc.md)
 > **機械可読仕様・形式検証**: [Protocol JSON Schema](../schemas/delivery-protocol-v2.schema.json) / [Relay OpenAPI 3.1](../schemas/delivery-relay-v1.openapi.json) / [Lean 4 形式検証スイート](../formal/delivery/README.md)
 
@@ -35,7 +35,7 @@ Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`
 | **Profile A: Directory** | 公開フェデレーション・テナント限定 Blind 解決・OIDC/VC バインディング・TOFU Vault | `/aliases/bind`, `/aliases/resolve`（旧 `/accounts/*` は互換・非推奨） | 実装済み |
 | **Profile B: Realtime & Signaling** | WebSocket（DO Hibernation）生バイナリ COSE・SSE フォールバック・Web Push / Webhook・WebRTC エフェメラルシグナリング | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` | 実装済み（通知 SSRF 遮断・8 件上限・`x-ws-auth` 偽装防止含む） |
 | **Profile C: eDelivery & Workflow** | 3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API | `/receipts/:id`, `/threads*` | 実装済み |
-| **Profile D: Identity Authz** | OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull アクセス・Push 窓口書込認可） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp` | 実装済み（Push 窓口ゲート・Pull `verifyOid4vpPullResponse` 検証含む） |
+| **Profile D: Identity Authz** | OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull アクセス・Push 窓口書込認可） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp` | TypeScript は Push の提示を検証。Pull の認可判断と OID4VCI の発行は外部実装。Rust の保護付き Push は拒否 |
 
 ---
 
@@ -259,7 +259,7 @@ Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms�
 
 ## 6. ポータブル Relay API 仕様（`/api/delivery/v1`）
 
-既存の [`spot-relay.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-relay.ts) の設計を踏襲し、Cloudflare / Firebase / ガバメントクラウドいずれのノードでも同一契約で動作するステートレスな API を提供する。
+既存の [`spot-relay.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-relay.ts) の設計を踏襲し、HTTP API の共通契約を定義する。アンビエントな認証状態はノード間で共有しない。S3 署名 URL や本人確認の利用可否はリレー実装と運用設定に依存する。以下のエンドポイントは TypeScript 実装を基準とする。
 
 | 層 | エンドポイント | 認証 | 用途 |
 | :--- | :--- | :--- | :--- |
@@ -269,11 +269,12 @@ Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms�
 | **Core** | `GET /api/delivery/v1/blobs/:blob_id/presign-download` | **鍵所有権証明**（`owner` または `recipients` 限定） | S3 互換の短命 Presigned GET URL を発行（認可済み受信者のみ直接 DL 可） |
 | **Core** | `PUT` / `GET` / `DELETE /api/delivery/v1/blobs/:blob_id` | **鍵所有権証明**（`owner` または `recipients` 限定） | 小容量（`<= 25 MiB`）・ローカル開発向けフォールバック Blob API |
 | **Core** | `POST /api/delivery/v1/submit` | 送信者署名チャレンジ（オープン受付時は不要・ポリシー強制可） | 暗号化済み COSE 封筒の冪等登録。リレーは **`SHA-256(cose_bytes) === envelope_id`** を検証後に受理し、Profile C 有効時は **送信受付証明 VC** を返却 |
-| **Core** | `GET /api/delivery/v1/inbox` | **鍵所有権証明**（ヘッダ署名または `Bearer sdd_sess_...`） | 自分宛ての未読封筒一覧を取得（サーバーは中身を読めない・IdP 停止時も鍵のみで回収可能） |
-| **Core** | `POST /api/delivery/v1/inbox/ack` | 同上 | 復号・保存完了した封筒の既読マーク・削除（および紐づく Blob 参照カウント削除）。Profile C 有効時は **引渡証明 VC** を発行 |
+| **Core** | `GET /api/delivery/v1/inbox` | **鍵所有権証明**（ヘッダ署名または `Bearer sdd_sess_...`） | 自分宛ての未読封筒をカーソルで取得（IdP 停止時も鍵のみで回収可能） |
+| **Core** | `POST /api/delivery/v1/inbox/ack` | 同上 | 復号・保存完了した封筒の既読マーク・削除（および紐づく Blob 参照カウント削除）。Profile C 有効時は **実際に削除された各封筒** の引渡証明 VC を発行 |
 | **Profile A** | `POST` / `DELETE /api/delivery/v1/aliases/bind`<br>`GET /api/delivery/v1/aliases/resolve` | IdP / OIDC / VC / 鍵所有権証明 | 公開・Blind エイリアス登録・解除・解決（旧 `/accounts/*` は互換用の非推奨エイリアス） |
-| **Profile B** | `POST` / `GET` / `DELETE /api/delivery/v1/notifications/subscriptions` | **鍵所有権証明**（`recipient_bucket` 本人限定） | Web Push（VAPID） / Webhook（CloudEvents 1.0）の着信通知先を登録・解除（HTTPS 限定・SSRF 遮断・最大 8 件/バケット） |
+| **Profile B** | `POST` / `GET` / `DELETE /api/delivery/v1/notifications/subscriptions` | **鍵所有権証明**（`recipient_bucket` 本人限定） | Web Push（VAPID） / Webhook（CloudEvents 1.0）の着信通知先を登録・解除（許可済み HTTPS ホスト限定・最大 8 件/バケット） |
 | **Profile B** | `GET /api/delivery/v1/inbox/stream`<br>`POST /api/delivery/v1/inbox/ephemeral` | 鍵所有権証明（WS は初回フレーム認証必須・クエリ渡し禁止） | WebSocket（DO Hibernation・生バイナリ COSE / エフェメラル WebRTC）または SSE フォールバック、および非永続 COSE 中継 |
+| **Profile C** | `GET /api/delivery/v1/receipt-issuer` | 公開 | TypeScript リレーが現在使う受領証の発行者 DID を返す |
 | **Profile C** | `GET /api/delivery/v1/receipts/:envelope_id` | **鍵所有権証明**（送信者または受信者限定） | `envelope_id` に紐づく送信受付・引渡・受領証明 VC 一式を取得 |
 | **Profile C** | `POST` / `GET /api/delivery/v1/threads*` | 同上 | 審査ステータス遷移（`submitted → accepted`）が必要な行政・業務手続き専用のゼロ知識双方向スレッド（一般チャットは Inbox / WS を使用） |
 
@@ -282,16 +283,22 @@ Inbox の読み取り認可を「IdP セッションのみ」に依存させる�
 そのため、受信認可の第一手段は **「自身のルート鍵（`did:jwk`）によるチャレンジ・レスポンス署名」** とし、IdP（GitHub 等）が停止していても手元の鍵さえあれば生存中の任意の Public Node（Cloudflare / Firebase 等）から未読文書を回収できるようにする。
 また、`SLH-DSA-SHA2-128f` 等の PQC 署名は HTTP ヘッダー上限（8〜16 KB）を超えるため、クライアント（[`buildChallengeHeaders`](../../protocol/delivery-client.ts)）は署名が 6,000 文字を超える場合に自動的に `POST /api/delivery/v1/auth/session` へボディ署名を送って短命 `Bearer sdd_sess_...` トークンへ交換する。
 
+#### 受信箱のページングと Worker の受付制限
+
+`GET /inbox` は `received_at`、`envelope_id` の昇順で最大 8 件を返す。`since` は時刻の下限で、後続ページでは同じ `since` と直前の `next_cursor` を `cursor` に渡す。次のカーソルがなくなるまで各ページを認証して取得する。ACK のバッチ上限は TypeScript で 50 件。
+
+Cloudflare Worker はチャレンジ発行と封筒投入に共通の受付予算を適用する。1 分あたり送信元 IP につき 60 件、16 分割した各受付領域につき 300 件で、超過時は `429 rate_limit_exceeded`（`Retry-After: 60`）を返す。受信箱に未読封筒が 256 件を超える追加は `429 inbox_quota_exceeded` で拒否する。チャレンジは 5 分、未読封筒は 30 日で期限切れとなり、アラームを持つ Durable Object が期限切れ行を削除する。既存の保存領域には次回書き込み時にアラームが設定される。
+
 ### 6.2 受信者が確実に気づけるゼロ知識着信通知モデル（Profile B）
 リレーは封筒の中身（送信者・件名・ファイル名）を復号できないため、通知は **「新着トリガーのみを標準プロトコルで配送し、受信側クライアントが回収・復号して人間向け通知を表示する」** 2 段階構成とする。メール通知が必要な場合はリレー本体に SMTP 機能を持たせず、外部の CloudEvents Webhook コンシューマとして疎結合に実装する。
 
 1. **Web Push（RFC 8030 / RFC 8291 VAPID）— ブラウザ / PWA / モバイル向け**
    - 受信者は `POST /notifications/subscriptions`（鍵所有権証明必須）で `PushSubscription`（`endpoint`, `p256dh`, `auth`）を自身の `recipient_bucket` に登録する。
-   - `/submit` 受理時、リレーは `{"type":"inbox_update","envelope_id":"...","received_at":...}` の最小ペイロードのみを Push 送信する（平文メタデータを含めない）。
+   - `/submit` 受理時、TypeScript リレーは本文を持たない Web Push を送信する。
    - Service Worker が Push を受信して `GET /inbox` を実行・ローカル復号し、OS 通知（「〇〇株式会社から『請求書.pdf』が届きました」）を表示する。
 2. **Webhook（CloudEvents v1.0）— 組織システム / 常駐エージェント / 外部メールゲートウェイ向け**
    - 業務サーバー等は Webhook URL と共有シークレット（HMAC-SHA256 署名検証用）を登録し、`dev.sorane.delivery.inbox.updated` / `dev.sorane.delivery.receipt.issued` イベントを即時受信する。
-   - **SSRF・増幅 DoS 防止不変条件**: 登録する `endpoint` は **`https://` スキーム限定かつプライベート IP・ループバック（`127.0.0.0/8`, `::1`）・リンクローカル／クラウドメタデータ（`169.254.0.0/16`, `fe80::/10`）を拒否** し、**1 バケットあたりの購読数上限を 8 件** に制限する。
+   - `web_push`、`webhook`、`email_gateway` の全チャネルで、運用者が `DELIVERY_NOTIFICATION_HOSTS` に指定した完全一致のホスト名と HTTPS の既定ポートを使用する。登録時と送信時に検査する。資格情報付き URL、ローカル・プライベート・リンクローカル宛先を拒否する。リダイレクトは追従せず、外部送信は 5 秒で打ち切る。購読上限は 1 バケットにつき 8 件。未設定時は外部通知を送らない。Rust リレーは Webhook の新着送信に対応する。
 3. **WebSocket / SSE（`GET /inbox/stream`）— アプリ開覧中の即時反映・バイナリ COSE 配信**
    - Cloudflare Durable Object の WebSocket Hibernation（非対応ノードではコンテナ等の SSE へ自動フォールバック）により、低コストでポーリングなしのリアルタイム着信と双方向シグナリングを実現する。
    - WebSocket 接続では Base64URL 膨張のない **生バイナリ COSE フレーム（`<= 512 KiB`）** をそのまま送受信できる。
@@ -301,6 +308,9 @@ Inbox の読み取り認可を「IdP セッションのみ」に依存させる�
 OASIS AS4 / eIDAS ERDS（電子配達記録郵便）に相当する「送った・引き渡した・受け取った」の非否認（Non-repudiation）を実現するため、W3C VC Data Model v2（`CoseSign1Proof2024` または SD-JWT VC）で以下の 3 層の証跡を発行・流通させる。
 
 - **受付時の完全性検証不変条件**: リレーは `POST /submit` で受理・`SubmissionReceiptCredential` を署名発行する前に、必ず **`SHA-256(cose_bytes) === envelope_id`** を検証し、不一致時は `400 envelope_hash_mismatch` で拒否する（攻撃者による `envelope_id` 先取り・Receipt 汚染を防止）。
+
+- **受領の範囲**：引渡証明の対象は、認証済みの受信箱から今回の ACK で実際に削除された ID のみ。既存の受領証レコードでは受領者の変更を拒否し、受付証明に記載された受領者と保存された受領者が食い違うレコードは取得を拒否する。
+- **発行者の確認**：Cloudflare Worker は署名鍵を専用の Durable Object に保存する。利用者は信頼する配備設定から発行者 DID をピン留めし、`verifyDeliveryReceiptCredential(vc, expectedIssuerDid)` で署名と発行者を検証する。`GET /receipt-issuer` は現在の DID の確認に使える。以前に発行した証明の DID は切り替わらない。
 
 ```mermaid
 sequenceDiagram
@@ -363,7 +373,12 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
      2. 要求者はウォレットから本人確認 VC（デジタル認証アプリ・g-Biz ID・属性 VC 等）の `vp_token`（`kb+jwt` で `nonce`・`aud == verifier_did`・`cnf.jwk == requester_did` を証明）を `oid4vp.response` として返送する。
      3. 送信者（または認可ゲートウェイ）が VP の `nonce` 未使用性・`aud` 一致・`expires_at` 期限内を検証し、適格者に対してのみ `BlobRef.blob_url`（短命 Presigned GET URL）と復号鍵 `blob_key` を COSE 封筒で返却する（別検証者への VP 使い回し／Cross-Verifier Replay を防止）。
    - **窓口アップロード認可（Push 型：受信者 S3 への書込制限）**:
-     - `EndpointManifest.submission_policy`（`min_trust_level: "vc_attested"` / `require_oid4vp: true`）が設定された窓口では、`POST /blobs/presign-upload` および `POST /submit` の入口で OID4VP 検証（または事前検証済み `Bearer sdd_sess_...` セッション）を必須とし、本人確認済みユーザーにのみ S3 Presigned PUT URL を発行する。
+     - TypeScript リレーでは `require_oid4vp: true` の宛先への `POST /submit`、`POST /blobs/presign-upload`、`POST /blobs/multipart/initiate`、フォールバックの `PUT /blobs/:blob_id` に `x-delivery-oid4vp` が必要。Blob の宛先は `recipients` または `x-delivery-recipients` で指定する。
+     - 標準の検証経路は信頼済み発行者の SD-JWT、保持者鍵、オーディエンス、リレー発行の使い捨て nonce を検証し、`accepted_vc_types` が空でなければ検証済みの `vct` を照合する。鍵所有権を示すセッショントークンと VP は別に提示する。nonce は操作ごとに取得する。multipart の後続操作は認可済みの予約と所有者に従う。
+     - 未提示は `403 oid4vp_required`、提示の検証失敗は `401 oid4vp_verification_failed`。Rust リレーには発行者付き VC 検証経路がないため、OID4VP 必須の要求を `403 oid4vp_verifier_unavailable` で拒否する。予約済み・検証済みエイリアスも登録・解決を制限する。
+
+`verifyOid4vpPullResponse` は外部の検証器が発行者と署名を暗号学的に確認した結果を受け取り、nonce、オーディエンス、鍵、有効期限、種別を照合する補助関数である。OID4VCI の発行と Pull の提示の暗号検証は発行者・認可ゲートウェイが担う。
+
 
 ---
 
@@ -404,6 +419,7 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
    - `EndpointManifest`（[`delivery-protocol-v2.schema.json`](../schemas/delivery-protocol-v2.schema.json)）に `signing_keys[]`（端末別運用署名サブ鍵）、`encryption_keys[].status` / `decrypt_only_until`（復号猶予期間）、および双方向署名付き `successor`（`KeySuccessionCert`）を定義済み。運用サブ鍵を失効しても `subject_did` と `recipient_bucket` が維持される。
 3. **クライアント側検疫と `submission_policy`（スキーマ定義済み・UI 統合予定）**:
    - `EndpointManifest.submission_policy`（`min_trust_level`, `pow_difficulty`, `quarantine_unknown_senders`, `require_oid4vp`, `accepted_vc_types`）により、未確認送信者からの `blob_ref` 自動取得保留・隔離フォルダ振り分けおよび窓口書込制限を行う。
+   - Rust クライアントは署名検証の前に必要な DEFLATE 展開の出力を `min(64 MiB, max(1 MiB, 圧縮バイト数 × 200))` に制限する。
 4. **端末喪失時のルート鍵リカバリ・Anti-Entropy・長期タイムスタンプ（次期拡張）**:
    - パスキー PRF による鍵バックアップ／紙 QR 分散、復旧後のスレッド差分書き戻し、および §6.3 の送達証跡 VC に対する RFC 3161 TSA・透明性ログ連携を整備する。
 

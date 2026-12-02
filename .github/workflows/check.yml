@@ -22,6 +22,7 @@ jobs:
       - run: docker build -f deploy/container/Dockerfile .
 
   rust:
+    name: Rust relay checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +32,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-llvm-cov
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo llvm-cov --workspace --summary-only --fail-under-lines 75
-      - run: cargo build --release -p send-relay-bin -p send-client
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo llvm-cov --workspace --locked --summary-only --fail-under-lines 75
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit
+      - run: docker build -f deploy/rust/Dockerfile .

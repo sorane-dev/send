@@ -48,7 +48,7 @@ impl SqliteRelayStore {
                 cose_bytes BLOB NOT NULL,
                 received_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_envelopes_bucket_time ON envelopes(recipient_bucket, received_at);
+            CREATE INDEX IF NOT EXISTS idx_envelopes_bucket_cursor ON envelopes(recipient_bucket, received_at, envelope_id);
             CREATE TABLE IF NOT EXISTS blob_meta (
                 blob_id TEXT PRIMARY KEY,
                 owner TEXT NOT NULL,
@@ -280,21 +280,36 @@ impl RelayStore for SqliteRelayStore {
         &self,
         recipient_bucket: &KeyHash,
         since_ms: u64,
+        cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT envelope_id, cose_bytes, received_at FROM envelopes WHERE recipient_bucket = ?1 AND received_at >= ?2 ORDER BY received_at ASC",
+                "SELECT envelope_id, cose_bytes, received_at FROM envelopes
+                 WHERE recipient_bucket = ?1 AND received_at >= ?2 AND (received_at, envelope_id) > (?3, ?4)
+                 ORDER BY received_at ASC, envelope_id ASC LIMIT ?5",
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let (after_time, after_id) = cursor.map_or((-1, String::new()), |(time, id)| {
+            (time as i64, id.0.to_hex())
+        });
         let rows = stmt
-            .query_map(params![recipient_bucket.0.to_hex(), since_ms as i64], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
+            .query_map(
+                params![
+                    recipient_bucket.0.to_hex(),
+                    since_ms as i64,
+                    after_time,
+                    after_id,
+                    (send_relay_core::store::INBOX_PAGE_SIZE + 1) as i64
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -319,10 +334,10 @@ impl RelayStore for SqliteRelayStore {
         &self,
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
-    ) -> Result<usize, StoreError> {
+    ) -> Result<Vec<EnvelopeId>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let bucket_hex = recipient_bucket.0.to_hex();
-        let mut removed = 0;
+        let mut removed = Vec::new();
         for id in ids {
             let changed = conn
                 .execute(
@@ -330,7 +345,9 @@ impl RelayStore for SqliteRelayStore {
                     params![id.0.to_hex(), bucket_hex],
                 )
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            removed += changed;
+            if changed > 0 {
+                removed.push(*id);
+            }
         }
         Ok(removed)
     }
@@ -569,6 +586,19 @@ impl RelayStore for SqliteRelayStore {
         let existing: Option<DeliveryReceiptRecord> = existing_json
             .map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
             .transpose()?;
+        if existing.as_ref().is_some_and(|record| {
+            record.recipient_bucket != recipient_bucket
+                || (record.submission_receipt.is_some() && submission_receipt.is_some())
+                || record.submission_receipt.as_ref().is_some_and(|receipt| {
+                    receipt
+                        .credential_subject
+                        .get("recipient_bucket")
+                        .and_then(|value| value.as_str())
+                        != Some(recipient_bucket.0.to_hex().as_str())
+                })
+        }) {
+            return Err(StoreError::ReceiptConflict);
+        }
         let rec = DeliveryReceiptRecord {
             envelope_id: *envelope_id,
             recipient_bucket,

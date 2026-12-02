@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.85-slim AS builder
+FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p send-relay-bin
+RUN cargo build --locked --release -p send-relay-bin
 
 FROM debian:bookworm-slim
 RUN useradd --system --create-home --home-dir /data send && \

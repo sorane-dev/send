@@ -86,7 +86,27 @@
               }
             }
           },
-          "400": { "description": "invalid_recipient_bucket" }
+          "400": { "description": "invalid_recipient_bucket" },
+          "429": { "description": "rate_limit_exceeded" }
+        }
+      }
+    },
+    "/receipt-issuer": {
+      "get": {
+        "summary": "Return the current relay receipt issuer DID",
+        "responses": {
+          "200": {
+            "description": "Current issuer identity. Verify against a trusted deployment configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["issuer"],
+                  "properties": { "issuer": { "type": "string" } }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -260,10 +280,12 @@
       "post": {
         "summary": "Issue S3-compatible Presigned PUT URL for direct client-to-storage encrypted blob upload (worker-bypassing)",
         "security": [{ "DeliveryKeyChallenge": [] }],
+        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Presigned PUT URL and required signed headers" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes | invalid_sha256_base64" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | oid4vp_verification_failed" },
+          "403": { "description": "oid4vp_required" },
           "409": { "description": "blob_owned_by_another_key" },
           "413": { "description": "payload_too_large" },
           "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
@@ -275,10 +297,12 @@
       "post": {
         "summary": "Initiate S3-compatible multipart upload with quota reservation",
         "security": [{ "DeliveryKeyChallenge": [] }],
+        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Multipart upload_id issued" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | oid4vp_verification_failed" },
+          "403": { "description": "oid4vp_required" },
           "409": { "description": "blob_owned_by_another_key" },
           "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
           "502": { "description": "s3_multipart_initiate_failed | s3_multipart_missing_upload_id" },
@@ -353,11 +377,13 @@
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
           { "name": "x-delivery-recipients", "in": "header", "required": false, "schema": { "type": "string" } }
         ],
+        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Duplicate blob owned by same key" },
           "201": { "description": "Blob stored" },
           "400": { "description": "empty_blob | blob_hash_mismatch" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | oid4vp_verification_failed" },
+          "403": { "description": "oid4vp_required" },
           "409": { "description": "blob_owned_by_another_key" },
           "413": { "description": "payload_too_large" },
           "507": { "description": "blob_quota_exceeded | blob_store_full" }
@@ -393,10 +419,14 @@
     "/submit": {
       "post": {
         "summary": "Idempotently submit up to 50 encrypted COSE envelopes (sdd1: JSON or application/cose binary up to 512 KiB compressed one-shot); relay MUST verify SHA-256(cose_bytes) === envelope_id",
+        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Envelopes accepted or deduplicated" },
           "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope | envelope_hash_mismatch" },
-          "413": { "description": "payload_too_large" }
+          "401": { "description": "oid4vp_verification_failed" },
+          "403": { "description": "oid4vp_required" },
+          "413": { "description": "payload_too_large" },
+          "429": { "description": "rate_limit_exceeded | inbox_quota_exceeded" }
         }
       }
     },
@@ -405,10 +435,33 @@
         "summary": "Retrieve encrypted envelopes for authenticated recipient key",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "parameters": [
-          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Recipient inbox items" },
+          "200": {
+            "description": "Up to eight items ordered by received_at and envelope_id. Retain since and pass next_cursor as cursor when present.",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["recipient_did", "recipient_bucket", "items"],
+              "properties": {
+                "recipient_did": { "type": "string" },
+                "recipient_bucket": { "type": "string" },
+                "items": { "type": "array", "maxItems": 8, "items": {
+                  "type": "object",
+                  "required": ["envelope_id", "recipient_bucket", "envelope", "received_at"],
+                  "properties": {
+                    "envelope_id": { "type": "string" },
+                    "recipient_bucket": { "type": "string" },
+                    "envelope": { "type": "string" },
+                    "received_at": { "type": "integer", "minimum": 0 }
+                  }
+                } },
+                "next_cursor": { "type": ["string", "null"] }
+              }
+            } } }
+          },
+          "400": { "description": "invalid_cursor" },
           "401": { "description": "unauthorized" }
         }
       }
@@ -438,10 +491,10 @@
     },
     "/inbox/ack": {
       "post": {
-        "summary": "Acknowledge/delete envelopes, optionally attach recipient receipt VCs, and issue relay delivery receipt VCs",
+        "summary": "Acknowledge envelopes in the authenticated inbox and optionally attach recipient receipt VCs",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
-          "200": { "description": "Envelopes acknowledged and delivery receipts issued" },
+          "200": { "description": "The relay issues delivery receipts only for envelope IDs removed by this acknowledgment." },
           "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt" },
           "401": { "description": "unauthorized" },
           "413": { "description": "payload_too_large" }
@@ -473,7 +526,8 @@
         }
       },
       "post": {
-        "summary": "Register Web Push or CloudEvents Webhook notification subscription (HTTPS only, private/link-local IPs blocked, max 8 per bucket)",
+        "summary": "Register Web Push, CloudEvents Webhook, or email gateway notification",
+        "description": "The host must be on the deployment allowlist and use the default HTTPS port. The relay revalidates before sending and rejects redirects. Each recipient bucket can register up to eight subscriptions.",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
           "200": { "description": "Subscription registered" },

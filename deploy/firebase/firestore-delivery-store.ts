@@ -3,6 +3,7 @@
 // Uses a minimal FirestoreLike interface so it works with firebase-admin/firestore
 // and can also be unit-tested without external network calls.
 
+import { DELIVERY_INBOX_PAGE_SIZE } from '../../worker/delivery-relay.js';
 import type {
   AccountBindingRecord,
   AliasBindingRecord,
@@ -43,6 +44,8 @@ export interface FirestoreQuerySnapshotLike {
 export interface FirestoreQueryLike {
   where(field: string, op: '>=' | '==' | 'array-contains', value: unknown): FirestoreQueryLike;
   orderBy(field: string, direction?: 'asc' | 'desc'): FirestoreQueryLike;
+  startAfter?(...values: unknown[]): FirestoreQueryLike;
+  limit?(size: number): FirestoreQueryLike;
   get(): Promise<FirestoreQuerySnapshotLike>;
 }
 
@@ -51,7 +54,14 @@ export interface FirestoreCollectionLike {
   where(field: string, op: '>=' | '==' | 'array-contains', value: unknown): FirestoreQueryLike;
 }
 
+export interface FirestoreTransactionLike {
+  get(ref: FirestoreDocRefLike): Promise<FirestoreDocSnapshotLike>;
+  set(ref: FirestoreDocRefLike, data: Record<string, unknown>): unknown;
+  delete(ref: FirestoreDocRefLike): unknown;
+}
+
 export interface FirestoreLike {
+  runTransaction?<T>(update: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
   collection(name: string): FirestoreCollectionLike;
 }
 
@@ -161,12 +171,16 @@ export function createFirestoreDeliveryRelayStore(
       return { accepted, duplicates };
     },
 
-    async listInbox(recipientBucket, since) {
-      const q = await envelopesCol(recipientBucket)
-        .where('received_at', '>=', since)
-        .orderBy('received_at', 'asc')
-        .get();
-      return q.docs.map((doc) => {
+    async listInbox(recipientBucket, since, cursor) {
+      let query = envelopesCol(recipientBucket).where('received_at', '>=', since).orderBy('received_at', 'asc');
+      const paged = Boolean(query.limit && query.startAfter);
+      if (paged) {
+        query = query.orderBy('__name__', 'asc');
+        if (cursor) query = query.startAfter!(cursor.receivedAt, cursor.envelopeId);
+        query = query.limit!(DELIVERY_INBOX_PAGE_SIZE + 1);
+      }
+      const snapshot = await query.get();
+      return snapshot.docs.map((doc) => {
         const d = doc.data();
         return {
           envelope_id: String(d.envelope_id),
@@ -174,21 +188,28 @@ export function createFirestoreDeliveryRelayStore(
           envelope: String(d.envelope),
           received_at: Number(d.received_at),
         } satisfies DeliveryStoredEnvelope;
-      });
+      }).filter(({ received_at, envelope_id }) => !cursor || received_at > cursor.receivedAt
+        || (received_at === cursor.receivedAt && envelope_id > cursor.envelopeId))
+        .sort((a, b) => a.received_at - b.received_at || a.envelope_id.localeCompare(b.envelope_id))
+        .slice(0, DELIVERY_INBOX_PAGE_SIZE + 1);
     },
 
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const col = envelopesCol(recipientBucket);
-      let removed = 0;
-      for (const id of envelopeIds) {
-        const ref = col.doc(id);
-        const snap = await ref.get();
-        if (snap.exists) {
-          await ref.delete();
-          removed++;
+      const entries = [...new Set(envelopeIds)].map((id) => ({ id, ref: col.doc(id) }));
+      const remove = async (tx?: FirestoreTransactionLike) => {
+        const existing = await Promise.all(entries.map(({ ref }) => tx ? tx.get(ref) : ref.get()));
+        const removed: string[] = [];
+        for (let i = 0; i < entries.length; i++) {
+          if (!existing[i].exists) continue;
+          const { id, ref } = entries[i];
+          if (tx) tx.delete(ref);
+          else await ref.delete();
+          removed.push(id);
         }
-      }
-      return removed;
+        return removed;
+      };
+      return db.runTransaction ? db.runTransaction((tx) => remove(tx)) : remove();
     },
   };
 }
@@ -368,33 +389,40 @@ export function createFirestoreReceiptStore(
   return {
     async upsertReceipt(envelopeId, patch) {
       const ref = receiptsCol().doc(envelopeId);
-      const snap = await ref.get();
-      const existingRaw = snap.exists ? snap.data()?.record_json : undefined;
-      const existing =
-        typeof existingRaw === 'string' ? (JSON.parse(existingRaw) as DeliveryReceiptRecord) : null;
-      const merged: DeliveryReceiptRecord = {
-        envelope_id: envelopeId,
-        recipient_bucket: patch.recipient_bucket ?? existing?.recipient_bucket ?? '',
-        ...(patch.sender_bucket ?? existing?.sender_bucket
-          ? { sender_bucket: patch.sender_bucket ?? existing?.sender_bucket }
-          : {}),
-        ...(patch.submission_receipt ?? existing?.submission_receipt
-          ? { submission_receipt: patch.submission_receipt ?? existing?.submission_receipt }
-          : {}),
-        ...(patch.delivery_receipt ?? existing?.delivery_receipt
-          ? { delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt }
-          : {}),
-        ...(patch.recipient_receipt ?? existing?.recipient_receipt
-          ? { recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt }
-          : {}),
-        updated_at: patch.updated_at ?? Date.now(),
+      const update = async (tx?: FirestoreTransactionLike) => {
+        const snap = await (tx ? tx.get(ref) : ref.get());
+        const existingRaw = snap.exists ? snap.data()?.record_json : undefined;
+        const existing =
+          typeof existingRaw === 'string' ? (JSON.parse(existingRaw) as DeliveryReceiptRecord) : null;
+        if (existing && (existing.recipient_bucket !== patch.recipient_bucket
+          || (patch.submission_receipt && existing.submission_receipt))) return existing;
+        const merged: DeliveryReceiptRecord = {
+          envelope_id: envelopeId,
+          recipient_bucket: patch.recipient_bucket ?? existing?.recipient_bucket ?? '',
+          ...(patch.sender_bucket ?? existing?.sender_bucket
+            ? { sender_bucket: patch.sender_bucket ?? existing?.sender_bucket }
+            : {}),
+          ...(patch.submission_receipt ?? existing?.submission_receipt
+            ? { submission_receipt: patch.submission_receipt ?? existing?.submission_receipt }
+            : {}),
+          ...(patch.delivery_receipt ?? existing?.delivery_receipt
+            ? { delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt }
+            : {}),
+          ...(patch.recipient_receipt ?? existing?.recipient_receipt
+            ? { recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt }
+            : {}),
+          updated_at: patch.updated_at ?? Date.now(),
+        };
+        const data = {
+          envelope_id: envelopeId,
+          record_json: JSON.stringify(merged),
+          updated_at: merged.updated_at,
+        };
+        if (tx) tx.set(ref, data);
+        else await ref.set(data);
+        return merged;
       };
-      await ref.set({
-        envelope_id: envelopeId,
-        record_json: JSON.stringify(merged),
-        updated_at: merged.updated_at,
-      });
-      return merged;
+      return db.runTransaction ? db.runTransaction((tx) => update(tx)) : update();
     },
 
     async getReceipts(envelopeId) {
