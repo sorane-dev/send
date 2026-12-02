@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import Foundation
+
+public struct TofuEntry: Codable, Equatable, Sendable {
+    public let alias: String
+    public var did: String
+    public var keyHash: String
+    public var relays: [RelayEndpoint]
+
+    enum CodingKeys: String, CodingKey {
+        case alias
+        case did
+        case keyHash = "key_hash"
+        case relays
+    }
+
+    public init(alias: String, did: String, keyHash: String, relays: [RelayEndpoint]) {
+        self.alias = alias
+        self.did = did
+        self.keyHash = keyHash
+        self.relays = relays
+    }
+}
+
+/// Local Trust-On-First-Use (TOFU) store pinning discovery aliases to cryptographic `KeyHash`es.
+public actor TofuVault {
+    private var entries: [String: TofuEntry] = [:]
+
+    public init(entries: [String: TofuEntry] = [:]) {
+        self.entries = entries
+    }
+
+    public func get(alias: String) -> TofuEntry? {
+        entries[alias]
+    }
+
+    @discardableResult
+    public func pinOrVerify(
+        alias: String,
+        did: String,
+        keyHash: String,
+        relays: [RelayEndpoint]
+    ) throws -> TofuEntry {
+        if let existing = entries[alias] {
+            if existing.did != did || existing.keyHash != keyHash {
+                throw SendClientError.tofuKeyMismatch(
+                    alias: alias,
+                    expected: existing.keyHash,
+                    actual: keyHash
+                )
+            }
+            var updated = existing
+            if !relays.isEmpty {
+                updated.relays = relays
+                entries[alias] = updated
+            }
+            return updated
+        }
+        let entry = TofuEntry(alias: alias, did: did, keyHash: keyHash, relays: relays)
+        entries[alias] = entry
+        return entry
+    }
+
+    @discardableResult
+    public func applyKeySuccession(alias: String, certJson: String) throws -> TofuEntry {
+        do {
+            try verifyKeySuccession(certJson: certJson)
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+        guard let data = certJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let oldDid = obj["old_did"] as? String,
+              let newDid = obj["new_did"] as? String
+        else {
+            throw SendClientError.malformedResponse("Invalid KeySuccessionCert JSON")
+        }
+        guard var existing = entries[alias] else {
+            throw SendClientError.malformedResponse("No TOFU entry for \(alias)")
+        }
+        if existing.did != oldDid {
+            throw SendClientError.tofuKeyMismatch(
+                alias: alias,
+                expected: existing.did,
+                actual: oldDid
+            )
+        }
+        let newHash = try keyHashFromDid(did: newDid)
+        existing.did = newDid
+        existing.keyHash = newHash
+        entries[alias] = existing
+        return existing
+    }
+
+    public func exportJson() throws -> Data {
+        try JSONEncoder().encode(entries)
+    }
+
+    public static func importJson(_ data: Data) throws -> TofuVault {
+        let decoded = try JSONDecoder().decode([String: TofuEntry].self, from: data)
+        return TofuVault(entries: decoded)
+    }
+}

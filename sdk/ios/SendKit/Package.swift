@@ -1,0 +1,32 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "SendKit",
+    platforms: [
+        .iOS(.v16),
+        .macOS(.v13),
+    ],
+    products: [
+        .library(
+            name: "SendKit",
+            targets: ["SendKit"]
+        ),
+    ],
+    targets: [
+        .binaryTarget(
+            name: "SendFfiFFI",
+            path: "SendFfi.xcframework"
+        ),
+        .target(
+            name: "SendKit",
+            dependencies: ["SendFfiFFI"],
+            path: "Sources/SendKit"
+        ),
+        .testTarget(
+            name: "SendKitTests",
+            dependencies: ["SendKit"],
+            path: "Tests/SendKitTests"
+        ),
+    ]
+)

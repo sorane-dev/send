@@ -11,3 +11,4 @@
 /dist/
 /target/
 /bom-out/
+/sdk/ios/SendKit/SendFfi.xcframework/
