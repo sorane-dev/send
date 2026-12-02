@@ -90,3 +90,59 @@ test('Passkey PRF and Passphrase vault wrap/unwrap roundtrip', async () => {
   const unwrappedPass = await unwrapVaultWithPassphrase('correct horse battery staple', wrappedPass);
   assert.equal(unwrappedPass, secretPayload);
 });
+
+test('PWA account creation, manifest signing, seal, and open flow', async () => {
+  const {
+    createSignedManifest,
+    didJwkFromPublicJwk,
+    generateEncryptionKeyPair,
+    generateSigningKeyPair,
+    keyHashFromDid,
+    openDeliveryEnvelope,
+    sealDeliveryEnvelope,
+  } = await import('../protocol/delivery-envelope.js');
+
+  const aliceSign = await generateSigningKeyPair();
+  const aliceEnc = await generateEncryptionKeyPair();
+  const aliceDid = didJwkFromPublicJwk(aliceSign.publicJwk);
+
+  const bobSign = await generateSigningKeyPair();
+  const bobEnc = await generateEncryptionKeyPair();
+  const bobDid = didJwkFromPublicJwk(bobSign.publicJwk);
+  const bobKh = await keyHashFromDid(bobDid);
+
+  const bobManifest = await createSignedManifest({
+    rootPrivateJwk: bobSign.privateJwk,
+    rootPublicJwk: bobSign.publicJwk,
+    encryptionKeys: [
+      { id: bobEnc.id, alg: bobEnc.alg, publicKeyJwk: bobEnc.publicJwk },
+    ],
+    relays: [{ priority: 1, url: 'https://send.sorane.dev', provider: 'cloudflare' }],
+    seq: 1,
+  });
+
+  const uri = formatSendUri({
+    keyHash: bobKh,
+    did: bobDid,
+    relays: ['https://send.sorane.dev'],
+    displayName: 'Bob',
+  });
+  assert.equal(parseSendUri(uri).keyHash, bobKh);
+
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: aliceSign.privateJwk,
+    senderPublicJwk: aliceSign.publicJwk,
+    senderDid: aliceDid,
+    recipientManifest: bobManifest,
+    docId: crypto.randomUUID(),
+    contentType: 'application/json',
+    payload: { body: 'こんにちは' },
+  });
+
+  const opened = await openDeliveryEnvelope(sealed.envelope, {
+    recipientPrivateJwk: bobEnc.privateJwk,
+    recipientDid: bobDid,
+  });
+  assert.equal(opened.senderDid, aliceDid);
+  assert.equal(opened.payload.body, 'こんにちは');
+});

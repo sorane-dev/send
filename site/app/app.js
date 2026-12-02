@@ -225,9 +225,15 @@ async function startNewAccount() {
   const did = didJwkFromPublicJwk(signing.publicJwk);
   const keyHash = await keyHashFromDid(did);
   const manifest = await createSignedManifest({
-    signingPrivateJwk: signing.privateJwk,
-    signingPublicJwk: signing.publicJwk,
-    encryptionPublicJwk: encryption.publicJwk,
+    rootPrivateJwk: signing.privateJwk,
+    rootPublicJwk: signing.publicJwk,
+    encryptionKeys: [
+      {
+        id: encryption.id,
+        alg: encryption.alg,
+        publicKeyJwk: encryption.publicJwk,
+      },
+    ],
     relays: [{ priority: 1, url: relayUrl, provider: 'cloudflare' }],
     seq: 1,
   });
