@@ -14,7 +14,8 @@
     "check:worker": "wrangler types worker-configuration.d.ts --env-interface CloudflareEnv && tsc -p worker/tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node deploy/container/server.mjs",
-    "dev:worker": "wrangler dev --local"
+    "dev:worker": "npm run build:site && wrangler dev --local",
+    "build:site": "node site/build.mjs"
   },
   "dependencies": {
     "firebase-admin": "14.5.1",

@@ -16,6 +16,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - run: npm run build:site
       - run: npm run check:worker
       - run: npx wrangler deploy --dry-run --outdir /tmp/send-worker
       - run: docker build -f deploy/container/Dockerfile .

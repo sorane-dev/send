@@ -1,7 +1,8 @@
 # Send
 
 Send is the Sorane distributed document delivery relay and client protocol.
-It implements `/api/delivery/v1` for signed endpoint manifests, recipient
+The public relay and developer guides are available at
+[send.sorane.dev](https://send.sorane.dev). It implements `/api/delivery/v1` for signed endpoint manifests, recipient
 discovery, encrypted envelopes and blobs, and delivery threads. The client
 seals and opens encrypted documents.
 
@@ -24,12 +25,19 @@ npm start
 
 The container listens at `http://localhost:8080` by default. Set `DB_PATH` and
 `BLOB_DIR` for persistent storage. Build its image from the repository root
-with `docker build -f deploy/container/Dockerfile .`.
+with `docker build -f deploy/container/Dockerfile .`. In a separate shell, run
+`node examples/quickstart.mjs` to deliver and acknowledge a synthetic document.
 
 Run the Cloudflare adapter with `npm run dev:worker` for local SQLite Durable
 Object and R2 emulation. This repository's Wrangler configuration describes
 a separate Worker and bucket. The legacy Docs and Spot hosts and their stored
 data require a separate cutover.
+
+Build the product and developer pages with `npm run build:site`. The build
+renders the API reference from the checked-in OpenAPI and publishes both
+schema files alongside it. To deploy to the configured Cloudflare account,
+build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
+available.
 
 The Firebase adapter in [deploy/firebase](deploy/firebase) provides the relay
 and thread stores backed by Firestore. Firebase configuration is in

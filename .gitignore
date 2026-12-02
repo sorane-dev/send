@@ -8,3 +8,4 @@
 /worker/*.js
 /deploy/firebase/*.js
 /firebase-debug*.log
+/dist/

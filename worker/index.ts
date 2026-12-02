@@ -639,6 +639,12 @@ export function createDurableDeliveryThreadStore(
 
 export default {
   async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const headers = { 'cache-control': 'no-store', 'content-type': 'application/json' };
+      return new Response(request.method === 'HEAD' ? null : JSON.stringify({ status: 'ok' }), { headers });
+    }
+
     const response = await dispatchDeliveryRelay(
       request,
       createDurableDeliveryStore(env.DELIVERY_RELAY),
