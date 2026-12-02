@@ -15,12 +15,12 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(
-            name: "SendFfiFFI",
-            path: "SendFfi.xcframework"
+            name: "SendCryptoFfiFFI",
+            path: "SendCryptoFfi.xcframework"
         ),
         .target(
             name: "SendKit",
-            dependencies: ["SendFfiFFI"],
+            dependencies: ["SendCryptoFfiFFI"],
             path: "Sources/SendKit"
         ),
         .testTarget(

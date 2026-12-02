@@ -38,8 +38,19 @@ final class SendClientTests: XCTestCase {
         XCTAssertTrue(alice.did.hasPrefix("did:jwk:"))
         XCTAssertEqual(alice.keyHash.count, 64)
 
-        let restored = try SendIdentity.restore(bundleJson: alice.bundleJson)
+        let restored = try SendIdentity.restore(identityJson: alice.identityJson)
         XCTAssertEqual(restored, alice)
+    }
+
+    func testSsrfGuardRejectsUnsafeUrls() throws {
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("http://example.com/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://user:pass@example.com/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://example.com:8443/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://localhost/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://127.0.0.1/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://10.0.0.1/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://192.168.1.1/a"))
+        XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://169.254.169.254/latest"))
     }
 
     func testTofuVaultPinAndMismatchDetection() async throws {
@@ -72,7 +83,7 @@ final class SendClientTests: XCTestCase {
         }
     }
 
-    func testSendAndFetchInboxFlowWithMockRelay() async throws {
+    func testSendTextInlineOid4vpAndFetchInboxFlowWithMockRelay() async throws {
         let alice = try SendIdentity.generate()
         let bob = try SendIdentity.generate()
         let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession())
@@ -91,8 +102,7 @@ final class SendClientTests: XCTestCase {
 
             if method == "PUT", path.hasPrefix("/manifests/") {
                 let bucket = String(path.dropFirst("/manifests/".count))
-                let body = req.httpBody ?? Data()
-                storedManifests[bucket] = body
+                storedManifests[bucket] = req.httpBody ?? Data()
                 return ok(Data("{}".utf8))
             }
             if method == "GET", path.hasPrefix("/manifests/") {
@@ -100,9 +110,8 @@ final class SendClientTests: XCTestCase {
                 return ok(storedManifests[bucket] ?? Data())
             }
             if method == "POST", path == "/submit" {
-                let body = req.httpBody ?? Data()
-                let eid = String(repeating: "a", count: 64)
-                storedEnvelopes.append((eid, body))
+                let eid = String(format: "%064x", storedEnvelopes.count + 1)
+                storedEnvelopes.append((eid, req.httpBody ?? Data()))
                 return ok(Data("{\"envelope_id\":\"\(eid)\"}".utf8))
             }
             if method == "GET", path == "/challenge" {
@@ -131,24 +140,54 @@ final class SendClientTests: XCTestCase {
         }
 
         _ = try await client.publishManifest(identity: bob, seq: 1)
-        let sendRes = try await client.sendText(sender: alice, recipientKeyHash: bob.keyHash, text: "Hello iOS!")
-        XCTAssertEqual(sendRes.envelopeId.count, 64)
+
+        let textRes = try await client.sendText(sender: alice, recipientKeyHash: bob.keyHash, text: "Hello iOS!")
+        XCTAssertEqual(textRes.envelopeId.count, 64)
+
+        _ = try await client.sendInline(
+            sender: alice,
+            recipientKeyHash: bob.keyHash,
+            bytes: Data("inline-doc".utf8),
+            filename: "note.txt",
+            mimeType: "text/plain"
+        )
+
+        let jweKey = try Oid4vpDcApiBridge.createEphemeralJweKey()
+        let oidReq = Oid4vpRequestPayload(
+            nonce: "nonce-vp-1",
+            clientId: "https://verifier.example.com",
+            dcqlQueryJson: "{\"credentials\":[{\"id\":\"mdl\",\"format\":\"mso_mdoc\"}]}",
+            ephemeralPublicJwkJson: jweKey.publicJwkJson
+        )
+        let dcApiJson = try Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(oidReq)
+        XCTAssertTrue(dcApiJson.contains("nonce-vp-1"))
+        _ = try await client.sendOid4vpRequest(sender: alice, recipientKeyHash: bob.keyHash, request: oidReq)
 
         let inbox = try await client.fetchInbox(recipient: bob)
-        XCTAssertEqual(inbox.count, 1)
-        XCTAssertEqual(inbox[0].senderDid, alice.did)
+        XCTAssertEqual(inbox.count, 3)
         XCTAssertEqual(inbox[0].payload.body, .text("Hello iOS!"))
+        if case let .inline(dataB64, _, mimeType) = inbox[1].payload.body {
+            XCTAssertEqual(mimeType, "text/plain")
+            XCTAssertFalse(dataB64.isEmpty)
+        } else {
+            XCTFail("Expected inline payload")
+        }
+        if case let .oid4vpRequest(decodedReq) = inbox[2].payload.body {
+            XCTAssertEqual(decodedReq.nonce, "nonce-vp-1")
+        } else {
+            XCTFail("Expected oid4vp.request payload")
+        }
 
         try await client.ackEnvelope(recipient: bob, envelopeId: inbox[0].envelopeId)
     }
 
     func testChunkedEncryptAndDecryptRoundtrip() throws {
-        let encryptor = FfiChunkEncryptor(docId: "doc_ios_1", chunkSize: 16)
+        let encryptor = ChunkEncryptorSession(docId: "doc_ios_1", chunkSize: 16)
         let c0 = try encryptor.encryptChunk(plainChunk: Data("Hello ".utf8), isLast: false)
         let c1 = try encryptor.encryptChunk(plainChunk: Data("SendKit!".utf8), isLast: true)
         let blobRefJson = try encryptor.finish(filename: "msg.txt", mimeType: "text/plain")
 
-        let decryptor = try FfiChunkDecryptor.fromRef(blobRefJson: blobRefJson, docId: "doc_ios_1")
+        let decryptor = try ChunkDecryptorSession.fromBlobRefJson(blobRefJson: blobRefJson, docId: "doc_ios_1")
         let p0 = try decryptor.decryptChunk(encChunk: c0)
         let p1 = try decryptor.decryptChunk(encChunk: c1)
         try decryptor.finish()

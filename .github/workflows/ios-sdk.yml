@@ -18,14 +18,16 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build SendFfi.xcframework and generate Swift bindings
+      - name: Build SendCryptoFfi.xcframework and generate Swift bindings
         run: ./sdk/ios/SendKit/scripts/build-xcframework.sh
       - name: Run Swift package tests
         run: swift test --package-path sdk/ios/SendKit
-      - name: Upload SendFfi.xcframework artifact
+      - name: Build SwiftUI SendApp
+        run: swift build --package-path sdk/ios/SendApp
+      - name: Upload SendCryptoFfi.xcframework artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
-          name: SendFfi.xcframework
-          path: sdk/ios/SendKit/SendFfi.xcframework
+          name: SendCryptoFfi.xcframework
+          path: sdk/ios/SendKit/SendCryptoFfi.xcframework
           retention-days: 14

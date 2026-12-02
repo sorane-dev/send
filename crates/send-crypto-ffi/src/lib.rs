@@ -3,11 +3,13 @@
 //! for Kotlin/Android and Swift/iOS SDKs.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
+use ciborium::Value;
+use send_crypto::cbor::encode_cbor;
 use send_crypto::chunked::{ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
-    EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did, open_delivery_envelope,
-    seal_delivery_envelope, sign_cose_sign1, sign_manifest, verify_contact_card,
-    verify_key_succession, verify_matrix_binding, verify_signed_manifest,
+    COSE_SIGN1_TAG, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
+    open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
+    verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
 use send_crypto::mdoc::{
@@ -131,6 +133,58 @@ pub fn sign_challenge(
         vec![],
     )?;
     Ok(Base64UrlUnpadded::encode_string(&sig))
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoseSign1Tbs {
+    pub protected_bytes: Vec<u8>,
+    pub sig_structure: Vec<u8>,
+}
+
+/// Builds the COSE protected header and `Sig_structure` so hardware keys
+/// (iOS Secure Enclave / Android Keystore) can sign externally.
+#[uniffi::export]
+pub fn prepare_cose_sign1_tbs(
+    alg: i64,
+    kid: &str,
+    external_aad: Vec<u8>,
+    payload: Vec<u8>,
+) -> Result<CoseSign1Tbs, CryptoFfiError> {
+    let protected_bytes = encode_cbor(&Value::Map(vec![
+        (Value::Integer(1.into()), Value::Integer(alg.into())),
+        (Value::Integer(4.into()), Value::Text(kid.to_string())),
+    ]))
+    .map_err(send_crypto::cose::CoseError::from)?;
+    let sig_structure = encode_cbor(&Value::Array(vec![
+        Value::Text("Signature1".into()),
+        Value::Bytes(protected_bytes.clone()),
+        Value::Bytes(external_aad),
+        Value::Bytes(payload),
+    ]))
+    .map_err(send_crypto::cose::CoseError::from)?;
+    Ok(CoseSign1Tbs {
+        protected_bytes,
+        sig_structure,
+    })
+}
+
+/// Assembles a `COSE_Sign1` (Tag 18) from `prepare_cose_sign1_tbs` output and a raw signature.
+#[uniffi::export]
+pub fn assemble_cose_sign1(
+    protected_bytes: Vec<u8>,
+    payload: Vec<u8>,
+    raw_signature: Vec<u8>,
+) -> Result<Vec<u8>, CryptoFfiError> {
+    let tagged = Value::Tag(
+        COSE_SIGN1_TAG,
+        Box::new(Value::Array(vec![
+            Value::Bytes(protected_bytes),
+            Value::Map(vec![]),
+            Value::Bytes(payload),
+            Value::Bytes(raw_signature),
+        ])),
+    );
+    Ok(encode_cbor(&tagged).map_err(send_crypto::cose::CoseError::from)?)
 }
 
 #[uniffi::export]
@@ -482,5 +536,26 @@ mod tests {
         let pt = dec.decrypt_chunk(ct).unwrap();
         dec.finish().unwrap();
         assert_eq!(pt, b"secret payload");
+    }
+
+    #[test]
+    fn ffi_tbs_assemble_roundtrip() {
+        use send_crypto::cose::{COSE_ALG_ES256, verify_cose_sign1};
+
+        let alice_json = generate_identity_json().unwrap();
+        let bundle: IdentityBundleJson = serde_json::from_str(&alice_json).unwrap();
+        let payload = b"hardware-key-payload".to_vec();
+        let tbs = prepare_cose_sign1_tbs(
+            COSE_ALG_ES256,
+            &format!("{}#root", bundle.signing.did),
+            b"aad".to_vec(),
+            payload.clone(),
+        )
+        .unwrap();
+        let raw_sig = bundle.signing.sign(&tbs.sig_structure).unwrap();
+        let cose_bytes =
+            assemble_cose_sign1(tbs.protected_bytes, payload.clone(), raw_sig).unwrap();
+        let verified = verify_cose_sign1(&cose_bytes, &bundle.signing.public_jwk, b"aad").unwrap();
+        assert_eq!(verified.payload, payload);
     }
 }

@@ -8,6 +8,7 @@ public enum SendClientError: Error, LocalizedError, Equatable {
     case tofuKeyMismatch(alias: String, expected: String, actual: String)
     case ffiError(String)
     case encodingError(String)
+    case unsupportedPlatform(String)
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +24,8 @@ public enum SendClientError: Error, LocalizedError, Equatable {
             return "Crypto FFI error: \(msg)"
         case let .encodingError(msg):
             return "Encoding error: \(msg)"
+        case let .unsupportedPlatform(msg):
+            return "Unsupported on this OS version: \(msg)"
         }
     }
 }
@@ -62,22 +65,73 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
 
 public enum DeliveryBody: Codable, Equatable, Sendable {
     case text(String)
-    case json(Data)
+    case inline(dataB64: String, sha256: String, mimeType: String?)
+    case blob(BlobRef)
+    case oid4vpRequest(Oid4vpRequestPayload)
+    case oid4vpResponse(Oid4vpResponsePayload)
+    case json(String)
 
     enum CodingKeys: String, CodingKey {
         case type
         case text
+        case dataB64 = "data_b64"
+        case sha256
+        case mimeType = "mime_type"
+        case blobRef = "blob_ref"
+        case protocolName = "protocol"
+        case nonce
+        case clientId = "client_id"
+        case dcqlQuery = "dcql_query"
+        case signedRequestJwt = "signed_request_jwt"
+        case ephemeralPublicJwk = "ephemeral_public_jwk"
+        case credential
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(String.self, forKey: .type)
-        if type == "text" {
+        switch type {
+        case "text":
             let text = try container.decode(String.self, forKey: .text)
             self = .text(text)
-        } else {
-            let raw = try JSONEncoder().encode([String: String]())
-            self = .json(raw)
+        case "inline":
+            let b64 = try container.decode(String.self, forKey: .dataB64)
+            let sha = try container.decode(String.self, forKey: .sha256)
+            let mime = try container.decodeIfPresent(String.self, forKey: .mimeType)
+            self = .inline(dataB64: b64, sha256: sha, mimeType: mime)
+        case "blob":
+            let ref = try container.decode(BlobRef.self, forKey: .blobRef)
+            self = .blob(ref)
+        case "oid4vp.request":
+            let proto = try container.decodeIfPresent(String.self, forKey: .protocolName) ?? "openid4vp-v1-unsigned"
+            let nonce = try container.decode(String.self, forKey: .nonce)
+            let clientId = try container.decode(String.self, forKey: .clientId)
+            let dcql = try container.decode(AnyCodableValue.self, forKey: .dcqlQuery)
+            let dcqlJson = try dcql.toJsonString()
+            let jwt = try container.decodeIfPresent(String.self, forKey: .signedRequestJwt)
+            let jwk = try container.decodeIfPresent(AnyCodableValue.self, forKey: .ephemeralPublicJwk)
+            let jwkJson = try jwk?.toJsonString()
+            self = .oid4vpRequest(
+                Oid4vpRequestPayload(
+                    protocolName: proto,
+                    nonce: nonce,
+                    clientId: clientId,
+                    dcqlQueryJson: dcqlJson,
+                    signedRequestJwt: jwt,
+                    ephemeralPublicJwkJson: jwkJson
+                )
+            )
+        case "oid4vp.response":
+            let proto = try container.decode(String.self, forKey: .protocolName)
+            let cred = try container.decode(AnyCodableValue.self, forKey: .credential)
+            self = .oid4vpResponse(
+                Oid4vpResponsePayload(
+                    protocolName: proto,
+                    credentialJson: try cred.toJsonString()
+                )
+            )
+        default:
+            self = .json(type)
         }
     }
 
@@ -87,8 +141,30 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
         case let .text(text):
             try container.encode("text", forKey: .type)
             try container.encode(text, forKey: .text)
-        case .json:
-            try container.encode("json", forKey: .type)
+        case let .inline(dataB64, sha256, mimeType):
+            try container.encode("inline", forKey: .type)
+            try container.encode(dataB64, forKey: .dataB64)
+            try container.encode(sha256, forKey: .sha256)
+            try container.encodeIfPresent(mimeType, forKey: .mimeType)
+        case let .blob(ref):
+            try container.encode("blob", forKey: .type)
+            try container.encode(ref, forKey: .blobRef)
+        case let .oid4vpRequest(req):
+            try container.encode("oid4vp.request", forKey: .type)
+            try container.encode(req.protocolName, forKey: .protocolName)
+            try container.encode(req.nonce, forKey: .nonce)
+            try container.encode(req.clientId, forKey: .clientId)
+            try container.encode(try AnyCodableValue.fromJsonString(req.dcqlQueryJson), forKey: .dcqlQuery)
+            try container.encodeIfPresent(req.signedRequestJwt, forKey: .signedRequestJwt)
+            if let jwkJson = req.ephemeralPublicJwkJson {
+                try container.encode(try AnyCodableValue.fromJsonString(jwkJson), forKey: .ephemeralPublicJwk)
+            }
+        case let .oid4vpResponse(resp):
+            try container.encode("oid4vp.response", forKey: .type)
+            try container.encode(resp.protocolName, forKey: .protocolName)
+            try container.encode(try AnyCodableValue.fromJsonString(resp.credentialJson), forKey: .credential)
+        case let .json(type):
+            try container.encode(type, forKey: .type)
         }
     }
 }
@@ -119,6 +195,32 @@ public struct BlobRef: Codable, Equatable, Sendable {
         case hostingMode = "hosting_mode"
         case blobUrl = "blob_url"
     }
+
+    public init(
+        blobId: String,
+        plainSha256: String,
+        blobKey: String,
+        blobIv: String,
+        filename: String,
+        mimeType: String,
+        size: UInt64,
+        chunkSize: UInt64? = nil,
+        chunkCount: UInt64? = nil,
+        hostingMode: String? = nil,
+        blobUrl: String? = nil
+    ) {
+        self.blobId = blobId
+        self.plainSha256 = plainSha256
+        self.blobKey = blobKey
+        self.blobIv = blobIv
+        self.filename = filename
+        self.mimeType = mimeType
+        self.size = size
+        self.chunkSize = chunkSize
+        self.chunkCount = chunkCount
+        self.hostingMode = hostingMode
+        self.blobUrl = blobUrl
+    }
 }
 
 public struct AliasBindingRecord: Codable, Equatable, Sendable {
@@ -135,6 +237,24 @@ public struct AliasBindingRecord: Codable, Equatable, Sendable {
     }
 }
 
+public struct WellKnownSendDescriptor: Codable, Equatable, Sendable {
+    public let schema: String
+    public let domain: String
+    public let did: String
+    public let keyHash: String
+    public let relays: [RelayEndpoint]
+    public let updatedAt: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case domain
+        case did
+        case keyHash = "key_hash"
+        case relays
+        case updatedAt = "updated_at"
+    }
+}
+
 public struct SendResult: Equatable, Sendable {
     public let envelopeId: String
     public let submissionReceiptJson: String?
@@ -147,4 +267,60 @@ public struct InboxItem: Equatable, Sendable {
     public let contentType: String
     public let payload: DeliveryPayload
     public let receivedAt: UInt64
+}
+
+/// Lightweight JSON-value wrapper for embedding arbitrary JSON objects in Codable structs.
+public enum AnyCodableValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([AnyCodableValue])
+    case object([String: AnyCodableValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let n = try? container.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let a = try? container.decode([AnyCodableValue].self) {
+            self = .array(a)
+        } else if let o = try? container.decode([String: AnyCodableValue].self) {
+            self = .object(o)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid JSON value")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case let .bool(b): try container.encode(b)
+        case let .number(n): try container.encode(n)
+        case let .string(s): try container.encode(s)
+        case let .array(a): try container.encode(a)
+        case let .object(o): try container.encode(o)
+        }
+    }
+
+    public func toJsonString() throws -> String {
+        let data = try JSONEncoder().encode(self)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw SendClientError.encodingError("Failed to encode JSON value")
+        }
+        return str
+    }
+
+    public static func fromJsonString(_ json: String) throws -> AnyCodableValue {
+        guard let data = json.data(using: .utf8) else {
+            throw SendClientError.encodingError("Invalid UTF-8 JSON string")
+        }
+        return try JSONDecoder().decode(AnyCodableValue.self, from: data)
+    }
 }

@@ -34,6 +34,10 @@ public actor TofuVault {
         entries[alias]
     }
 
+    public func allEntries() -> [TofuEntry] {
+        Array(entries.values)
+    }
+
     @discardableResult
     public func pinOrVerify(
         alias: String,
@@ -64,7 +68,7 @@ public actor TofuVault {
     @discardableResult
     public func applyKeySuccession(alias: String, certJson: String) throws -> TofuEntry {
         do {
-            try verifyKeySuccession(certJson: certJson)
+            try verifyKeySuccessionJson(certJson: certJson)
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
         }
@@ -85,7 +89,7 @@ public actor TofuVault {
                 actual: oldDid
             )
         }
-        let newHash = try keyHashFromDid(did: newDid)
+        let newHash = try keyHashFromDidStr(did: newDid)
         existing.did = newDid
         existing.keyHash = newHash
         entries[alias] = existing

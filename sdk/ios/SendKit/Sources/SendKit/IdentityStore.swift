@@ -7,29 +7,28 @@ import Security
 public struct SendIdentity: Sendable, Equatable {
     public let did: String
     public let keyHash: String
-    public let signingPublicJwkJson: String
-    public let encryptionPublicJwkJson: String
-    public let bundleJson: String
+    public let identityJson: String
 
-    init(ffi: FfiIdentity) {
-        self.did = ffi.did
-        self.keyHash = ffi.keyHash
-        self.signingPublicJwkJson = ffi.signingPublicJwkJson
-        self.encryptionPublicJwkJson = ffi.encryptionPublicJwkJson
-        self.bundleJson = ffi.bundleJson
+    init(did: String, keyHash: String, identityJson: String) {
+        self.did = did
+        self.keyHash = keyHash
+        self.identityJson = identityJson
     }
 
     public static func generate() throws -> SendIdentity {
         do {
-            return SendIdentity(ffi: try generateIdentity())
+            let json = try generateIdentityJson()
+            let info = try inspectIdentity(identityJson: json)
+            return SendIdentity(did: info.did, keyHash: info.keyHash, identityJson: json)
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
         }
     }
 
-    public static func restore(bundleJson: String) throws -> SendIdentity {
+    public static func restore(identityJson: String) throws -> SendIdentity {
         do {
-            return SendIdentity(ffi: try identityFromJson(bundleJson: bundleJson))
+            let info = try inspectIdentity(identityJson: identityJson)
+            return SendIdentity(did: info.did, keyHash: info.keyHash, identityJson: identityJson)
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
         }
@@ -48,7 +47,6 @@ public actor InMemoryIdentityStore: IdentityStore {
     public init() {}
 
     public nonisolated func save(_ identity: SendIdentity, account: String) throws {
-        // Synchronous wrapper for protocol conformance in tests
         let sem = DispatchSemaphore(value: 0)
         Task {
             await self.set(identity, account: account)
@@ -99,8 +97,8 @@ public final class KeychainIdentityStore: IdentityStore, @unchecked Sendable {
     }
 
     public func save(_ identity: SendIdentity, account: String = "default") throws {
-        guard let data = identity.bundleJson.data(using: .utf8) else {
-            throw SendClientError.encodingError("Failed to encode bundleJson as UTF-8")
+        guard let data = identity.identityJson.data(using: .utf8) else {
+            throw SendClientError.encodingError("Failed to encode identityJson as UTF-8")
         }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -136,7 +134,7 @@ public final class KeychainIdentityStore: IdentityStore, @unchecked Sendable {
         else {
             throw SendClientError.encodingError("Keychain load failed with OSStatus \(status)")
         }
-        return try SendIdentity.restore(bundleJson: json)
+        return try SendIdentity.restore(identityJson: json)
     }
 
     public func delete(account: String = "default") throws {

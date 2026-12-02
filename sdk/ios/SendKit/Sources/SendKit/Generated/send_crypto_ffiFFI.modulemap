@@ -1,0 +1,4 @@
+module send_crypto_ffiFFI {
+    header "send_crypto_ffiFFI.h"
+    export *
+}

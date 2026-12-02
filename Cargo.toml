@@ -6,7 +6,6 @@ members = [
   "crates/send-relay-core",
   "crates/send-relay-bin",
   "crates/send-client",
-  "crates/send-ffi",
   "crates/send-crypto-ffi",
 ]
 
