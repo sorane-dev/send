@@ -327,7 +327,7 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
 3. **2 つの S3 配置モデル（受信者ホスト型 Push ＋ 送信者ホスト型 Pull）の両立**:
    - **受信者ホスト型（Push / 窓口受付）**: 受信者の `EndpointManifest.relays[]` が指す S3/R2 へ送信者が `presign-upload` 経由で直接 PUT する（申請・提出など、決まった窓口へ送りつける用途）。
    - **送信者ホスト型（Pull / データセット配布・オンデマンド共有）**: 送信者が自前の S3/R2 や送信者側リレーに暗号化 Blob を配置し、`BlobRef.blob_url`（短命 Presigned GET URL または送信者リレーのダウンロードエンドポイント）を COSE 封筒で伝える。
-     - **IP 露出・検疫ガード**: `submission_policy.quarantine_unknown_senders` 等に基づき、未確認送信者からの `blob_url` 自動フェッチは禁止し、本人確認またはユーザー承認後にのみ取得する。
+     - **IP 露出・検疫・SSRF ガード**: `submission_policy.quarantine_unknown_senders` 等に基づき、未確認送信者からの `blob_url` 自動フェッチは禁止し、本人確認またはユーザー承認後にのみ取得する。また、`blob_url` は `https:` スキームかつプライベート IP / ループバック除外を必須とする。
      - **GC 責任**: 送信者側 S3 は受信者が直接削除できないため、受信者が `POST /inbox/ack` で返す **受領証明 VC（`RecipientReceiptCredential`）** を受け取った送信者が自身の S3 から削除（＋ S3 ライフサイクル TTL で失効）する。
 
 ### 6.5 WebRTC 通話・P2P シグナリング仕様（COSE ワンショット＋WebSocket）
@@ -348,9 +348,9 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
    - 発行者（自治体・法人・データセット提供元等）は、標準 OID4VCI エンドポイントまたは COSE 封筒（`DeliveryPayload.kind`: `oid4vci.offer` / `oid4vci.credential`）を通じて、ユーザーの `did:jwk`（`cnf.jwk` バインド）に紐づいた **SD-JWT VC / mDOC** を交付する。
 2. **OID4VP による 2 つの認可フロー**:
    - **データアクセス認可（Pull 型：送信者ホスト S3 へのアクセス権付与）**:
-     1. 要求者がデータセットを要求、または送信者が `oid4vp.request`（`presentation_definition` / DCQL ＋使い捨て `nonce`）を COSE 封筒 / WebSocket で送信する。
-     2. 要求者はウォレットから本人確認 VC（デジタル認証アプリ・g-Biz ID・属性 VC 等）の `vp_token`（`kb+jwt` で `nonce` と `did:jwk` を証明）を `oid4vp.response` として返送する。
-     3. 送信者（または認可ゲートウェイ）が VP を検証し、適格者に対してのみ `BlobRef.blob_url`（短命 Presigned GET URL）と復号鍵 `blob_key` を COSE 封筒で返却する。
+     1. 要求者がデータセットを要求、または送信者が `oid4vp.request`（`presentation_definition` / DCQL ＋使い捨て `nonce`＋`expires_at`）を COSE 封筒 / WebSocket で送信する。
+     2. 要求者はウォレットから本人確認 VC（デジタル認証アプリ・g-Biz ID・属性 VC 等）の `vp_token`（`kb+jwt` で `nonce`・`aud == verifier_did`・`cnf.jwk == requester_did` を証明）を `oid4vp.response` として返送する。
+     3. 送信者（または認可ゲートウェイ）が VP の `nonce` 未使用性・`aud` 一致・`expires_at` 期限内を検証し、適格者に対してのみ `BlobRef.blob_url`（短命 Presigned GET URL）と復号鍵 `blob_key` を COSE 封筒で返却する（別検証者への VP 使い回し／Cross-Verifier Replay を防止）。
    - **窓口アップロード認可（Push 型：受信者 S3 への書込制限）**:
      - `EndpointManifest.submission_policy`（`min_trust_level: "vc_attested"` / `require_oid4vp: true`）が設定された窓口では、`POST /blobs/presign-upload` および `POST /submit` の入口で OID4VP 検証（または事前検証済み `Bearer sdd_sess_...` セッション）を必須とし、本人確認済みユーザーにのみ S3 Presigned PUT URL を発行する。
 

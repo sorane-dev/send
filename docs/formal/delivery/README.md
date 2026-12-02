@@ -14,6 +14,7 @@
 | [Concurrency.lean](DeliverySpec/Concurrency.lean) | 並行インターリーブ（TOCTOU）検証 | `concurrent_blob_quota_invariant`, `concurrent_thread_cap_invariant`, `concurrent_tofu_did_invariant` |
 | [Adversary.lean](DeliverySpec/Adversary.lean) | Dolev-Yao 能動的攻撃者モデル（なりすまし・取り違え防止） | `dolev_yao_no_impersonation`, `dolev_yao_no_misdelivery` |
 | [Refinement.lean](DeliverySpec/Refinement.lean) | スレッド Lattice 収束・サブ鍵/継承・PoP JWT 境界・CC Blob 保護 | `statusJoin_assoc`, `expired_subkey_rejected`, `revoked_subkey_rejected`, `succession_requires_both_signatures`, `pop_jwt_no_replay`, `pop_jwt_bounded_lifetime`, `cc_unread_recipient_blob_preserved` |
+| [DataPlaneAndAuthz.lean](DeliverySpec/DataPlaneAndAuthz.lean) | チャンク AEAD・Pull 検疫・OID4VP 認可・WebRTC シグナリング | `empty_stream_rejected`, `chunk_reorder_rejected`, `truncated_stream_rejected`, `quarantine_blocks_unverified_autofetch`, `oid4vp_no_replay`, `oid4vp_no_cross_verifier_replay`, `oid4vp_requires_key_binding`, `webrtc_expired_signal_rejected`, `webrtc_cross_call_rejected` |
 
 ## 検証コマンド
 
