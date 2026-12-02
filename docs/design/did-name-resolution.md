@@ -188,4 +188,17 @@ flowchart LR
 - **WebAuthn PRF + HKDF-SHA256 ラッピング方式**: 同期型 Passkey（iCloud キーチェーン / Google パスワードマネージャー）の `prf` 拡張から固定ソルト（`sorane.send.vault.prf.v1`）で 32 バイトの決定的シークレットを取得し、HKDF-SHA256 で導出した AES-256-GCM 鍵で `did:jwk` 秘密鍵一式と `TofuVault` を暗号化（`sorane.send.wrapped-vault.v1`）する。
 - **Web とスマホの同一鍵利用条件**: Web PWA（`site/app/` → `/app/`）とネイティブスマホアプリが **同一 RP ID（ドメイン）** を共有し、iOS Associated Domains（`webcredentials:<domain>`）および Android Digital Asset Links（`/.well-known/assetlinks.json`）を設定することで、同じ同期済み Passkey から同一 `did:jwk` / `KeyHash` を復元できる。PRF 非対応環境向けには PBKDF2-SHA256（310,000 回）パスフレーズ保護をフォールバックとして備える。
 
+### 9.3 設計判断（ADR）: なぜ「PRF 直接導出」ではなく「PRF ラッピング」を採用したか
+Passkey（またはハードウェア Authenticator）の `prf` 出力から `did:jwk` や X-Wing 鍵を直接決定的に導出するステートレス方式ではなく、**「ランダム生成した鍵ペア群を PRF 由来の鍵でラップ（暗号化）する」方式**を採用した理由は以下の 4 点にある。
+
+1. **ハードウェア Authenticator の冗長化（単一障害点の回避）**:
+   - YubiKey 等の非同期ハードウェア鍵が返す `hmac-secret` / `prf` は各デバイス固有の内部シークレットに依存するため、**2 本目のスペア物理鍵から同一の `did:jwk` を再導出できない**。1 本の紛失・故障で全データが永久に復号不能になるリスクを避けるため、ラッピング方式により同一 Vault を複数の Passkey（メイン＋スペア物理鍵／パスフレーズ）で並列保護できる設計とした。
+2. **鍵ローテーション（`KeySuccessionCert`）および PQC 鍵との両立**:
+   - 同一 Passkey の PRF 出力は不変だが、ラッピング方式であれば外側の Passkey を変更することなく、内側の `did:jwk` や耐量子暗号鍵（X-Wing）を `KeySuccessionCert` に従って安全にローテーション・更新できる。
+3. **`TofuVault`（ピン留め済み連絡先）の一括保護**:
+   - 鍵ペアだけをステートレスに再導出できても、ピン留めした相手の `KeyHash`（`TofuVault`）が失われると新端末で TOFU がリセットされ MITM リスクが高まる。Vault ごとラップしてローミングすることで、連絡先信頼状態もそのまま安全に引き継げる。
+4. **低敷居・エファメラル利用との親和性と段階的強化**:
+   - 初回はブラウザ上で即座にランダム鍵を生成してエファメラル（使い捨て・匿名）に利用開始でき、継続利用・複数端末共有が必要になった段階でのみ Passkey PRF 保護や暗号化バックアップを追加できる（高セキュリティ運用では、Passkey 保護有効時に平文鍵を `localStorage` に残さずメモリ保持・都度アンロックとする構成へ段階的に強化可能）。
+
+
 
