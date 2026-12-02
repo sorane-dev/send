@@ -140,7 +140,12 @@
       "properties": {
         "min_trust_level": { "$ref": "#/$defs/TrustLevel" },
         "pow_difficulty": { "type": "integer", "minimum": 0, "maximum": 32 },
-        "quarantine_unknown_senders": { "type": "boolean" }
+        "quarantine_unknown_senders": { "type": "boolean" },
+        "require_oid4vp": { "type": "boolean" },
+        "accepted_vc_types": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
       }
     },
     "EndpointManifest": {
@@ -186,7 +191,14 @@
       "required": ["blob_id", "plain_sha256", "blob_key", "blob_iv", "filename", "mime_type", "size"],
       "properties": {
         "blob_id": { "$ref": "#/$defs/KeyHash" },
-        "blob_url": { "type": "string" },
+        "blob_url": {
+          "type": "string",
+          "description": "Optional direct download URL or sender-hosted presigned GET URL for pull-based dataset distribution."
+        },
+        "hosting_mode": {
+          "type": "string",
+          "enum": ["recipient_relay", "sender_hosted"]
+        },
         "plain_sha256": { "$ref": "#/$defs/KeyHash" },
         "blob_key": { "type": "string", "minLength": 1 },
         "blob_iv": { "type": "string", "minLength": 1 },
@@ -197,13 +209,13 @@
     },
     "DeliveryPayload": {
       "type": "object",
-      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, or WebRTC signaling) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
+      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, WebRTC signaling, or OID4VCI/OID4VP) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
       "required": ["kind"],
       "properties": {
         "kind": {
           "type": "string",
           "minLength": 1,
-          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye)."
+          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye, oid4vci.offer, oid4vci.credential, oid4vp.request, oid4vp.response)."
         },
         "filename": { "type": "string" },
         "text": { "type": "string" },

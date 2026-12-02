@@ -324,6 +324,11 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
    - **アップロード（Presigned PUT）**: 鍵所有権証明・クォータ予約後に、単一の `blob_id`・宣言サイズ（`content-length`）・`x-amz-checksum-sha256`・短命 TTL を AWS SigV4 署名に固定して発行する。別人の既存 `blob_id` 上書きはリレー側の排他予約（`409 blob_owned_by_another_key`）で阻止する。
    - **ダウンロード（Presigned GET）**: `GET /blobs/:blob_id/presign-download` で鍵所有権証明を検証し、要求者が `owner` または `recipients` に含まれる場合のみ短命 Presigned GET URL を発行する（無関係な第三者による帯域消費・総当たり取得を防止）。
    - **削除（GC）**: クライアントには S3 の削除権限を直接渡さず、リレーが `POST /inbox/ack` 時に参照カウント（`ackRecipient`）を減算し、全受信者が ACK した時点でバックエンドから `DeleteObject` を実行する。
+3. **2 つの S3 配置モデル（受信者ホスト型 Push ＋ 送信者ホスト型 Pull）の両立**:
+   - **受信者ホスト型（Push / 窓口受付）**: 受信者の `EndpointManifest.relays[]` が指す S3/R2 へ送信者が `presign-upload` 経由で直接 PUT する（申請・提出など、決まった窓口へ送りつける用途）。
+   - **送信者ホスト型（Pull / データセット配布・オンデマンド共有）**: 送信者が自前の S3/R2 や送信者側リレーに暗号化 Blob を配置し、`BlobRef.blob_url`（短命 Presigned GET URL または送信者リレーのダウンロードエンドポイント）を COSE 封筒で伝える。
+     - **IP 露出・検疫ガード**: `submission_policy.quarantine_unknown_senders` 等に基づき、未確認送信者からの `blob_url` 自動フェッチは禁止し、本人確認またはユーザー承認後にのみ取得する。
+     - **GC 責任**: 送信者側 S3 は受信者が直接削除できないため、受信者が `POST /inbox/ack` で返す **受領証明 VC（`RecipientReceiptCredential`）** を受け取った送信者が自身の S3 から削除（＋ S3 ライフサイクル TTL で失効）する。
 
 ### 6.5 WebRTC 通話・P2P シグナリング仕様（COSE ワンショット＋WebSocket）
 `DeliveryPayload.kind` に通話シグナリング種別（`webrtc.offer` / `webrtc.answer` / `webrtc.ice` / `webrtc.bye` 等）を格納し、**COSE Sign-then-Encrypt で完全 E2EE 保護された WebRTC シグナリング** として運用できる。
@@ -335,6 +340,19 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
    - **後続交換（`webrtc.answer` / `webrtc.ice` / `webrtc.bye`）**: 陳腐化が早い一時メッセージは 30 日保存の Inbox / Thread へ溜めず、**WebSocket（DO Hibernation）上のエフェメラル（非永続）な生バイナリ COSE フレーム** で低遅延交換する（`expires_at` による短 TTL で古い着信・ICE リプレイを破棄）。
 3. **IP 秘匿モード（ペアワイズ DID との整合）**:
    - P2P 接続確立時は相手に通信元 IP が露出するため、ペアワイズ匿名性や高秘匿性を優先する通話ではクライアント側で `iceTransportPolicy: 'relay'`（TURN 経由強制）を選択可能とする。
+
+### 6.6 OID4VCI / OID4VP 連携と本人確認済みユーザーへの認可フロー
+`send`（COSE + WebSocket + S3）をトランスポート層として **OID4VCI**（OpenID for Verifiable Credential Issuance）および **OID4VP**（OpenID for Verifiable Presentation）を上に載せ、本人確認済みの相手だけにデータアクセスやアップロードを認可する。
+
+1. **OID4VCI（VC 発行・資格付与の統合）**:
+   - 発行者（自治体・法人・データセット提供元等）は、標準 OID4VCI エンドポイントまたは COSE 封筒（`DeliveryPayload.kind`: `oid4vci.offer` / `oid4vci.credential`）を通じて、ユーザーの `did:jwk`（`cnf.jwk` バインド）に紐づいた **SD-JWT VC / mDOC** を交付する。
+2. **OID4VP による 2 つの認可フロー**:
+   - **データアクセス認可（Pull 型：送信者ホスト S3 へのアクセス権付与）**:
+     1. 要求者がデータセットを要求、または送信者が `oid4vp.request`（`presentation_definition` / DCQL ＋使い捨て `nonce`）を COSE 封筒 / WebSocket で送信する。
+     2. 要求者はウォレットから本人確認 VC（デジタル認証アプリ・g-Biz ID・属性 VC 等）の `vp_token`（`kb+jwt` で `nonce` と `did:jwk` を証明）を `oid4vp.response` として返送する。
+     3. 送信者（または認可ゲートウェイ）が VP を検証し、適格者に対してのみ `BlobRef.blob_url`（短命 Presigned GET URL）と復号鍵 `blob_key` を COSE 封筒で返却する。
+   - **窓口アップロード認可（Push 型：受信者 S3 への書込制限）**:
+     - `EndpointManifest.submission_policy`（`min_trust_level: "vc_attested"` / `require_oid4vp: true`）が設定された窓口では、`POST /blobs/presign-upload` および `POST /submit` の入口で OID4VP 検証（または事前検証済み `Bearer sdd_sess_...` セッション）を必須とし、本人確認済みユーザーにのみ S3 Presigned PUT URL を発行する。
 
 ---
 
