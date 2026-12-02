@@ -182,8 +182,10 @@ flowchart TB
 
 ## 5. COSE E2EE プロトコル仕様（v2）
 
-### 5.1 後方互換性
-既存の避難所フォーム向け `spot1:`（`COSE_Encrypt0` / 匿名提出）は維持しつつ、汎用文書配信向けに **`sdd1:`（バイナリ時は `application/cose`）** を導入する。
+### 5.1 後方互換性とバイナリ表現
+既存の避難所フォーム向け `spot1:`（`COSE_Encrypt0` / 匿名提出）は維持しつつ、汎用文書配信向けに **`sdd1:`（テキスト表現）** および **生バイナリ COSE（`application/cose` / WebSocket バイナリフレーム）** を併用する。
+- QR コード・GitHub/GitLab Dead Drop・JSON バッチ等のテキスト経路では `sdd1:<base64url>` を用いる。
+- HTTP バイナリ経路（`Content-Type: application/cose`）および WebSocket（DO Hibernation）のバイナリフレームでは Base64URL 膨張（+33%）を省いた生の `COSE_Encrypt` バイト列を直接扱う。
 
 ### 5.2 Sign-then-Encrypt 構造
 送信者のなりすまし防止と受信者限定の秘匿性を両立するため、**内側で署名（`COSE_Sign1`）し、外側を暗号化（`COSE_Encrypt` / `COSE_Encrypt0`）する**。
@@ -206,16 +208,20 @@ flowchart TB
   └── payload:     DeliveryPayload (CBOR or JSON)
 ```
 
-### 5.3 大容量文書（S3 互換ハイブリッド暗号化配信・Worker 非経由）
-Cloudflare Workers 無料枠のメモリ（128 MB）・リクエストサイズ制限（100 MB）・CPU 時間制限（10 ms）、およびガバメントクラウドの API Gateway ペイロード制限（通常 6〜10 MB）を回避し、**ギガバイト級のファイルでも安定して E2EE 配信** するため、ペイロードサイズに応じて 2 モードを切り替える。
+### 5.3 ペイロードサイズ階層と大容量文書（S3 互換ハイブリッド暗号化配信・Worker 非経由）
+Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms）、Firebase Firestore の 1 MiB/ドキュメント上限、`GET /inbox` の一括回収性能、およびガバメントクラウドの API Gateway ペイロード制限を同時に満たしつつ、**短文・小容量のワンショット配信とギガバイト級のファイル E2EE 配信を両立** するため、圧縮後サイズに応じて 3 段階で切り替える。
 
-- **インラインモード（平文圧縮後 `<= 64 KiB`）**: `DeliveryPayload` 内に文書本体（`body_bytes`）を直接埋め込む。QR コードや単発 HTTP POST で完結する。
-- **Blob ハイブリッドモード（`> 64 KiB`、XLSX / DOCX / PDF / 動画・アーカイブ等）**:
-  1. **チャンク AEAD 暗号化（定数メモリ処理）**: クライアントがランダムな `blob_key`（256-bit）と `nonce_prefix`（64-bit）を生成し、ファイルを固定チャンク（S3 Multipart 最小パートサイズに合わせた **5 MiB〜16 MiB** 推奨）単位で `File.slice()` / `ReadableStream` により順次 `AES-256-GCM` 暗号化する。
+- **COSE ワンショット／インラインモード（平文圧縮後 `<= 512 KiB`）**:
+  - `DeliveryPayload` 内に文書本体（`body_bytes`）やチャット・WebRTC シグナリングを直接埋め込み、単発の COSE 封筒（WebSocket バイナリフレームまたは HTTP `POST /submit`）で完結させる。
+  - マルチクラウド互換（Firestore の `1 MiB` ドキュメント上限）と `GET /inbox` バッチ性能を保つため、**ワンショット COSE 封筒の上限は圧縮後 `512 KiB`（0.5 MiB）** とする（なお `sdd1:` テキスト経路は `<= 256 KiB`、QR コード・Ad-hoc Dead Drop 縮退時は `<= 64 KiB` を推奨上限とする）。
+- **単発 Blob ハイブリッドモード（`> 512 KiB` かつ `< 10 MiB`）**:
+  - S3 互換 `POST /api/delivery/v1/blobs/presign-upload` で取得した単発 Presigned PUT URL へ暗号化済みバイナリを直接アップロードし、`DeliveryPayload` には `BlobRef` のみを載せる（Multipart の `initiate`/`complete` 往復を省略）。
+- **Multipart + チャンク AEAD モード（`>= 10 MiB`、XLSX / DOCX / PDF / 動画・アーカイブ等）**:
+  1. **チャンク AEAD 暗号化（定数メモリ処理）**: クライアントがランダムな `blob_key`（256-bit）と `nonce_prefix`（64-bit）を生成し、ファイルを固定チャンク（S3 Multipart 最小パートサイズに合わせた **5 MiB〜16 MiB** 推奨、`10 MiB` 以上で 2 パート以上）単位で `File.slice()` / `ReadableStream` により順次 `AES-256-GCM` 暗号化する。
      - 各チャンクの IV は `nonce_prefix (8 bytes) || chunk_index (4 bytes BE)` とし、IV 重複を原理的に防ぐ。
      - 各チャンクの GCM AAD に **`CBOR([ "sorane.blob.chunk.v1", doc_id, chunk_index, is_last_chunk ])`** をバインドし、ストレージ側や中間者によるチャンクの並べ替え・重複・末尾切り詰め（Truncation）を暗号学的に検出する。
-  2. **S3 互換 Presigned URL / Multipart Upload による直接転送（Worker 非経由）**:
-     - クライアントはリレーの `POST /api/delivery/v1/blobs/presign-upload`（または 100 MiB 超は `POST /api/delivery/v1/blobs/multipart/initiate` → `presign-part` → `complete`）へ鍵所有権証明付きで要求する。
+  2. **S3 互換 Multipart Upload による直接転送（Worker 非経由）**:
+     - クライアントはリレーの `POST /api/delivery/v1/blobs/multipart/initiate` → `presign-part` → `complete` へ鍵所有権証明付きで要求する。
      - リレーはクォータ予約と排他的 `blob_id` 登録を行った上で、R2 / S3 / MinIO 互換エンドポイントに対する **AWS SigV4 Presigned PUT URL**（`content-length` と `x-amz-checksum-sha256` を署名に含め、短命 TTL 5〜15 分）を返却する。
      - クライアントは暗号化済みバイナリを **R2 / S3 へ直接 PUT** する（Worker のメモリ・CPU を一切経由しない）。ストレージ側が `x-amz-checksum-sha256` を検証し、ハッシュ不一致を自動拒否する。
   3. **封筒送信と認可付きダウンロード**:
@@ -277,8 +283,9 @@ Inbox の読み取り認可を「IdP セッションのみ」に依存させる�
    - Service Worker が Push を受信して `GET /inbox` を実行・ローカル復号し、OS 通知（「〇〇株式会社から『請求書.pdf』が届きました」）を表示する。
 2. **Webhook（CloudEvents v1.0）— 組織システム / 常駐エージェント向け**
    - 業務サーバー等は Webhook URL と共有シークレット（HMAC-SHA256 署名検証用）を登録し、`sorane.delivery.envelope.submitted` / `sorane.delivery.receipt.issued` イベントを即時受信する。
-3. **WebSocket / SSE（`GET /inbox/stream`）— アプリ開覧中の即時反映**
-   - Cloudflare Durable Object の WebSocket Hibernation（またはコンテナの SSE）により、低コストでポーリングなしのリアルタイム着信を実現する。
+3. **WebSocket / SSE（`GET /inbox/stream`）— アプリ開覧中の即時反映・バイナリ COSE 配信**
+   - Cloudflare Durable Object の WebSocket Hibernation（非対応ノードではコンテナ等の SSE へ自動フォールバック）により、低コストでポーリングなしのリアルタイム着信と双方向シグナリングを実現する。
+   - WebSocket 接続では Base64URL 膨張のない **生バイナリ COSE フレーム（`<= 512 KiB`）** をそのまま送受信でき、ブラウザのカスタムヘッダ制限に対しては事前取得した `Bearer sdd_sess_...` または接続直後の初回バイナリフレームでの `COSE_Sign1` チャレンジで認証する。
 4. **メール通知アダプタ（任意・オプトイン）**
    - Push 未登録かつアプリ未起動の受信者向けに、リレーまたはゲートウェイが「新着文書があります（リレー URL）」の通知メールのみを送るフォールバック経路を許容する。
 
@@ -317,6 +324,17 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
    - **アップロード（Presigned PUT）**: 鍵所有権証明・クォータ予約後に、単一の `blob_id`・宣言サイズ（`content-length`）・`x-amz-checksum-sha256`・短命 TTL を AWS SigV4 署名に固定して発行する。別人の既存 `blob_id` 上書きはリレー側の排他予約（`409 blob_owned_by_another_key`）で阻止する。
    - **ダウンロード（Presigned GET）**: `GET /blobs/:blob_id/presign-download` で鍵所有権証明を検証し、要求者が `owner` または `recipients` に含まれる場合のみ短命 Presigned GET URL を発行する（無関係な第三者による帯域消費・総当たり取得を防止）。
    - **削除（GC）**: クライアントには S3 の削除権限を直接渡さず、リレーが `POST /inbox/ack` 時に参照カウント（`ackRecipient`）を減算し、全受信者が ACK した時点でバックエンドから `DeleteObject` を実行する。
+
+### 6.5 WebRTC 通話・P2P シグナリング仕様（COSE ワンショット＋WebSocket）
+`DeliveryPayload.kind` に通話シグナリング種別（`webrtc.offer` / `webrtc.answer` / `webrtc.ice` / `webrtc.bye` 等）を格納し、**COSE Sign-then-Encrypt で完全 E2EE 保護された WebRTC シグナリング** として運用できる。
+
+1. **DTLS-SRTP 中間者攻撃の原理的防止**:
+   - SDP 内の鍵指紋（`a=fingerprint`）ごと内側の `COSE_Sign1` で署名し、External AAD に `sender_did`・`recipient_did`・`call_id` をバインドするため、ゼロ知識リレーが DTLS フィンガープリントを差し替えて盗聴（MITM）することは不可能。
+2. **「端緒（Offer）」と「後続（Answer / Trickle ICE）」の 2 段階配送**:
+   - **着信の端緒（`webrtc.offer`）**: 相手がアプリを閉じていても確実に呼び出せるよう `POST /submit`＋ Web Push（`inbox_update` トリガー）で配送する。
+   - **後続交換（`webrtc.answer` / `webrtc.ice` / `webrtc.bye`）**: 陳腐化が早い一時メッセージは 30 日保存の Inbox / Thread へ溜めず、**WebSocket（DO Hibernation）上のエフェメラル（非永続）な生バイナリ COSE フレーム** で低遅延交換する（`expires_at` による短 TTL で古い着信・ICE リプレイを破棄）。
+3. **IP 秘匿モード（ペアワイズ DID との整合）**:
+   - P2P 接続確立時は相手に通信元 IP が露出するため、ペアワイズ匿名性や高秘匿性を優先する通話ではクライアント側で `iceTransportPolicy: 'relay'`（TURN 経由強制）を選択可能とする。
 
 ---
 

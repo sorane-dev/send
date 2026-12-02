@@ -386,7 +386,7 @@
     },
     "/submit": {
       "post": {
-        "summary": "Idempotently submit up to 50 encrypted COSE envelopes to recipient_bucket",
+        "summary": "Idempotently submit up to 50 encrypted COSE envelopes (sdd1: JSON or application/cose binary up to 512 KiB compressed one-shot) to recipient_bucket",
         "responses": {
           "200": { "description": "Envelopes accepted or deduplicated" },
           "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope" },
@@ -409,10 +409,11 @@
     },
     "/inbox/stream": {
       "get": {
-        "summary": "Real-time Server-Sent Events stream for zero-knowledge inbox and receipt notifications",
+        "summary": "Real-time WebSocket (raw binary COSE frames, ephemeral WebRTC signaling) or SSE fallback stream for zero-knowledge inbox and receipt notifications",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
-          "200": { "description": "text/event-stream notification stream" },
+          "101": { "description": "WebSocket upgrade for bidirectional raw binary COSE frames and ephemeral signaling" },
+          "200": { "description": "text/event-stream notification stream (SSE fallback)" },
           "401": { "description": "unauthorized" }
         }
       }

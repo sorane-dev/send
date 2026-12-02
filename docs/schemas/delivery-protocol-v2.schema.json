@@ -197,13 +197,28 @@
     },
     "DeliveryPayload": {
       "type": "object",
+      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, or WebRTC signaling) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye)."
+        },
         "filename": { "type": "string" },
         "text": { "type": "string" },
         "body_bytes": { "type": "string" },
-        "blob_ref": { "$ref": "#/$defs/BlobRef" }
+        "blob_ref": { "$ref": "#/$defs/BlobRef" },
+        "call_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Call session identifier for WebRTC signaling payloads."
+        },
+        "expires_at": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional Unix timestamp (seconds) after which ephemeral signaling payloads must be discarded."
+        }
       }
     },
     "AliasKey": {
