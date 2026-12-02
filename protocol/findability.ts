@@ -339,14 +339,30 @@ export async function createPasskeyWithPrf(displayName: string): Promise<{
   })) as PublicKeyCredential | null;
 
   if (!cred) throw new Error('Passkey creation cancelled');
+  const credentialId = bytesToBase64Url(new Uint8Array(cred.rawId));
   const ext = cred.getClientExtensionResults() as {
     prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } };
   };
   const first = ext.prf?.results?.first;
+  if (first) {
+    return {
+      credentialId,
+      prfSupported: true,
+      prfSecret: new Uint8Array(first),
+    };
+  }
+  if (ext.prf?.enabled) {
+    const evalRes = await evaluatePasskeyPrf(credentialId);
+    return {
+      credentialId: evalRes.credentialId,
+      prfSupported: true,
+      prfSecret: evalRes.prfSecret,
+    };
+  }
   return {
-    credentialId: bytesToBase64Url(new Uint8Array(cred.rawId)),
-    prfSupported: Boolean(ext.prf?.enabled || first),
-    prfSecret: first ? new Uint8Array(first) : undefined,
+    credentialId,
+    prfSupported: false,
+    prfSecret: undefined,
   };
 }
 

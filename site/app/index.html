@@ -2,153 +2,160 @@
 <html lang="ja">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0f172a">
-  <meta name="description" content="Sorane Send Web 簡易クライアント（Passkey PRF 鍵保護・TOFU 連絡先・E2EE 送受信）">
-  <title>Sorane Send Web クライアント</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1b1c1f">
+  <meta name="description" content="Sorane Send — Signal 風シンプル E2EE メッセージング PWA">
+  <title>Sorane Send</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./app.css">
 </head>
 <body>
-  <header class="app-header">
-    <div class="brand-row">
-      <a class="brand" href="../"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
-      <span class="badge">PWA / E2EE</span>
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- 1. Onboarding Screen (shown only before identity is created) -->
+  <section id="onboarding" class="onboarding hidden">
+    <div class="onboard-card">
+      <div class="onboard-logo" aria-hidden="true">S</div>
+      <h1>Sorane Send</h1>
+      <p class="muted">サーバーに依存しない E2EE メッセージング</p>
+      <div class="field">
+        <label for="onboard-name">あなたの表示名</label>
+        <input id="onboard-name" type="text" placeholder="例: 田中 太郎" value="Sorane User" autocomplete="name">
+      </div>
+      <button type="button" id="btn-start" class="btn primary full">はじめる</button>
+      <div class="onboard-links">
+        <button type="button" id="btn-onboard-passkey" class="link-btn">Passkey で既存アカウントを復元</button>
+        <label class="link-btn">
+          バックアップファイルから復元
+          <input id="input-onboard-import" type="file" accept="application/json" hidden>
+        </label>
+      </div>
     </div>
-    <div id="identity-pill" class="identity-pill">未初期化</div>
-  </header>
+  </section>
 
-  <main class="container">
-    <nav class="tabs" role="tablist" aria-label="機能切り替え">
-      <button type="button" class="tab active" data-tab="vault" role="tab" aria-selected="true">鍵・Passkey</button>
-      <button type="button" class="tab" data-tab="contacts" role="tab" aria-selected="false">連絡先 (TOFU)</button>
-      <button type="button" class="tab" data-tab="compose" role="tab" aria-selected="false">送信</button>
-      <button type="button" class="tab" data-tab="inbox" role="tab" aria-selected="false">受信箱</button>
-    </nav>
-
-    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
-
-    <!-- 1. 鍵・Passkey Vault -->
-    <section id="tab-vault" class="panel active" role="tabpanel">
-      <h2>自分の鍵と Passkey Vault</h2>
-      <p class="hint">
-        コンテナ不要でブラウザ単体（WebCrypto）で動作します。<strong>Passkey (WebAuthn PRF)</strong>
-        を使うと、iCloud キーチェーン / Google パスワードマネージャー経由で PC とスマホで同じ鍵を安全に共有・復号できます（非対応環境ではパスフレーズ保護に自動フォールバック）。
-      </p>
-
-      <div class="card">
-        <div class="field-row">
-          <label for="display-name">表示名</label>
-          <input id="display-name" type="text" placeholder="例: 田中 太郎" value="Sorane User">
+  <!-- 2. Main Signal-like 2-Pane Chat Shell -->
+  <div id="app-shell" class="shell hidden">
+    <!-- Left Pane: Chat List -->
+    <aside id="sidebar" class="sidebar">
+      <header class="pane-header">
+        <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
+        <span class="pane-title">チャット</span>
+        <div class="icon-actions">
+          <button type="button" id="btn-open-new-chat" class="icon-btn" title="新しいチャット" aria-label="新しいチャット">＋</button>
+          <button type="button" id="btn-open-settings" class="icon-btn" title="設定・共有" aria-label="設定">⚙</button>
         </div>
-        <div class="field-row">
-          <label for="relay-url">既定リレー URL</label>
-          <input id="relay-url" type="url" value="https://send.sorane.dev" placeholder="https://send.sorane.dev">
-        </div>
-        <div class="btn-row">
-          <button type="button" id="btn-gen-identity" class="btn primary">新しい鍵 (did:jwk) を生成</button>
-          <button type="button" id="btn-publish-manifest" class="btn">リレーへ Manifest 公開</button>
+      </header>
+      <div class="search-wrap">
+        <input id="chat-search" type="search" placeholder="検索...">
+      </div>
+      <ul id="chat-list" class="chat-list" aria-label="チャット一覧"></ul>
+    </aside>
+
+    <!-- Right Pane: Active Conversation -->
+    <main id="chat-pane" class="chat-pane">
+      <div id="empty-chat" class="empty-chat">
+        <div class="empty-icon" aria-hidden="true">🔒</div>
+        <p>左の一覧から相手を選ぶか、<strong>＋</strong> から新しい相手を追加してください。</p>
+        <p class="muted small">すべてのメッセージは端末内で COSE 暗号化されます。</p>
+      </div>
+
+      <div id="active-chat" class="active-chat hidden">
+        <header class="pane-header chat-header">
+          <button type="button" id="btn-back-list" class="icon-btn mobile-only" aria-label="一覧へ戻る">←</button>
+          <div class="chat-peer-info">
+            <strong id="peer-name">相手</strong>
+            <span id="peer-trust" class="trust-pill">🔒 TOFU 保護済み</span>
+          </div>
+          <button type="button" id="btn-sync-inbox" class="icon-btn" title="新着を受信" aria-label="新着を受信">↻</button>
+        </header>
+
+        <div id="messages" class="messages" aria-live="polite"></div>
+
+        <form id="composer-form" class="composer">
+          <input id="composer-input" type="text" placeholder="メッセージを入力..." autocomplete="off">
+          <button type="submit" id="btn-send" class="send-btn" aria-label="送信">➤</button>
+        </form>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: New Chat -->
+  <dialog id="modal-new-chat" class="modal">
+    <form method="dialog" class="modal-card" id="form-new-chat">
+      <header class="modal-head">
+        <h2>新しいチャット</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="閉じる">✕</button>
+      </header>
+      <p class="muted small">相手の共有リンク（<code>send://...</code>）、<code>acct:user@domain</code>、または <code>web:domain</code> を入力してください。</p>
+      <div class="field">
+        <label for="new-peer-query">相手の ID / リンク</label>
+        <input id="new-peer-query" type="text" placeholder="send://v1/... または acct:alice@example.org" required>
+      </div>
+      <div class="field">
+        <label for="new-peer-label">表示名（任意）</label>
+        <input id="new-peer-label" type="text" placeholder="例: Alice">
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn primary full">チャットを開始</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Settings & Passkey Sync -->
+  <dialog id="modal-settings" class="modal">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2>設定と鍵の保護</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-settings" aria-label="閉じる">✕</button>
+      </header>
+
+      <div class="setting-block">
+        <h3>自分の共有リンク</h3>
+        <p class="muted small">このリンクを相手に送ると、すぐチャットを始められます。</p>
+        <div class="copy-row">
+          <input id="settings-send-uri" type="text" readonly>
+          <button type="button" id="btn-copy-uri" class="btn primary">コピー</button>
         </div>
       </div>
 
-      <div class="card">
-        <h3>クロスデバイス保護（Passkey PRF / パスフレーズ）</h3>
-        <p id="webauthn-status" class="hint"></p>
+      <div class="setting-block">
+        <h3>Passkey で他端末と鍵を同期</h3>
+        <p id="passkey-hint" class="muted small"></p>
         <div class="btn-row">
-          <button type="button" id="btn-passkey-create" class="btn primary">Passkey (PRF) を登録して鍵を保護</button>
-          <button type="button" id="btn-passkey-unlock" class="btn">Passkey で Vault を復号</button>
+          <button type="button" id="btn-passkey-protect" class="btn primary">Passkey で保護</button>
+          <button type="button" id="btn-passkey-restore" class="btn">Passkey から復元</button>
         </div>
-        <hr class="sep">
-        <div class="field-row">
-          <label for="vault-passphrase">フォールバック パスフレーズ（PBKDF2-SHA256）</label>
-          <input id="vault-passphrase" type="password" placeholder="Passkey 非対応端末・手動バックアップ用">
+      </div>
+
+      <div class="setting-block">
+        <h3>バックアップファイル（Passkey 非対応端末向け）</h3>
+        <div class="field">
+          <input id="settings-passphrase" type="password" placeholder="バックアップ用パスフレーズ">
         </div>
         <div class="btn-row">
-          <button type="button" id="btn-export-vault" class="btn">暗号化 Vault JSON を保存</button>
-          <label class="btn file-btn">
-            暗号化 Vault JSON を読込
-            <input id="input-import-vault" type="file" accept="application/json" hidden>
+          <button type="button" id="btn-export-backup" class="btn">バックアップ保存</button>
+          <label class="btn">
+            バックアップ読込
+            <input id="input-import-backup" type="file" accept="application/json" hidden>
           </label>
         </div>
       </div>
 
-      <div class="card" id="my-identity-card">
-        <h3>自分の公開情報（相手に共有）</h3>
-        <div class="field-row">
-          <label for="my-keyhash">KeyHash (正規 ID)</label>
-          <input id="my-keyhash" type="text" readonly>
+      <details class="dev-details">
+        <summary>詳細・開発者情報</summary>
+        <div class="field">
+          <label for="settings-relay-url">リレー URL</label>
+          <input id="settings-relay-url" type="url" value="https://send.sorane.dev">
         </div>
-        <div class="field-row">
-          <label for="my-send-uri">send:// URI</label>
-          <div class="copy-row">
-            <input id="my-send-uri" type="text" readonly>
-            <button type="button" id="btn-copy-uri" class="btn">コピー</button>
-          </div>
+        <div class="field">
+          <label for="settings-keyhash">KeyHash (正規 ID)</label>
+          <input id="settings-keyhash" type="text" readonly>
         </div>
-        <div class="field-row">
-          <label for="my-contact-json">署名付き連絡先カード / EndpointManifest JSON</label>
-          <textarea id="my-contact-json" rows="5" readonly></textarea>
-        </div>
-      </div>
-    </section>
-
-    <!-- 2. 連絡先 (TOFU Vault) -->
-    <section id="tab-contacts" class="panel" role="tabpanel">
-      <h2>連絡先と TOFU ピン留め</h2>
-      <p class="hint">
-        <code>send://v1/...</code>、<code>acct:user@domain</code>（WebFinger）、<code>web:domain</code>、
-        <code>matrix:@user:server</code>、または相手の EndpointManifest JSON を取り込み、<code>KeyHash</code> をローカルにピン留めします。
-      </p>
-      <div class="card">
-        <div class="field-row">
-          <label for="contact-query">識別子・URI・JSON</label>
-          <textarea id="contact-query" rows="3" placeholder="send://v1/... または acct:alice@example.org / web:example.org"></textarea>
-        </div>
-        <div class="field-row">
-          <label for="contact-label">表示ラベル（任意）</label>
-          <input id="contact-label" type="text" placeholder="例: Alice">
-        </div>
-        <div class="btn-row">
-          <button type="button" id="btn-resolve-contact" class="btn primary">解決して TOFU ピン留め</button>
-        </div>
-      </div>
-      <div class="card">
-        <h3>ピン留め済み連絡先</h3>
-        <ul id="contact-list" class="item-list"></ul>
-      </div>
-    </section>
-
-    <!-- 3. 送信 -->
-    <section id="tab-compose" class="panel" role="tabpanel">
-      <h2>E2EE メッセージ送信</h2>
-      <div class="card">
-        <div class="field-row">
-          <label for="send-recipient">宛先（TOFU 済み連絡先）</label>
-          <select id="send-recipient"></select>
-        </div>
-        <div class="field-row">
-          <label for="send-subject">件名</label>
-          <input id="send-subject" type="text" placeholder="件名">
-        </div>
-        <div class="field-row">
-          <label for="send-body">本文（COSE_Encrypt0 + 署名付きで送信）</label>
-          <textarea id="send-body" rows="6" placeholder="暗号化して送信するメッセージ..."></textarea>
-        </div>
-        <div class="btn-row">
-          <button type="button" id="btn-send-envelope" class="btn primary">暗号化してリレーへ送信</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- 4. 受信箱 -->
-    <section id="tab-inbox" class="panel" role="tabpanel">
-      <h2>受信箱（Pull &amp; 復号）</h2>
-      <div class="btn-row">
-        <button type="button" id="btn-refresh-inbox" class="btn primary">リレーから新着を取得・復号</button>
-      </div>
-      <ul id="inbox-list" class="item-list"></ul>
-    </section>
-  </main>
+        <button type="button" id="btn-republish-manifest" class="btn">Manifest を再公開</button>
+      </details>
+    </div>
+  </dialog>
 
   <script type="module" src="./app.js"></script>
 </body>
