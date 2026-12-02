@@ -742,8 +742,9 @@ mod tests {
             expires_at: 9999,
             encryption_keys: vec![],
             signing_keys: vec![],
-            relays: vec![],
+            successor: None,
             submission_policy: None,
+            relays: vec![],
             proof: None,
         };
         assert!(store.put_manifest(&b1, &m1).await.unwrap());
