@@ -213,6 +213,7 @@ export async function issueDeliveryReceiptCredential<TSubject extends object>(pa
 
 export async function verifyDeliveryReceiptCredential(
   vc: DeliveryReceiptCredential<object>,
+  expectedIssuerDid?: string,
 ): Promise<{
   valid: boolean;
   issuerDid: string;
@@ -238,6 +239,9 @@ export async function verifyDeliveryReceiptCredential(
   }
   if (typeof vc.issuer !== 'string' || !vc.issuer.startsWith('did:jwk:')) {
     return { valid: false, issuerDid: '', receiptType, reason: 'invalid_issuer_did' };
+  }
+  if (expectedIssuerDid !== undefined && vc.issuer !== expectedIssuerDid) {
+    return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'untrusted_issuer' };
   }
   if (!vc.proof || vc.proof.type !== 'CoseSign1Proof2024' || typeof vc.proof.proofValue !== 'string') {
     return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'missing_proof' };

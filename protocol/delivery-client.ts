@@ -492,16 +492,26 @@ export async function collectInboxFromRelays(
         receivedItems = await collectFromDropRelay(relay, recipientBucket, options.dropAuth, fetchImpl);
       } else {
         const base = normalizeRelayBase(relay.url);
-        const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
-        const res = await fetchImpl(`${base}/inbox?since=${since}`, { headers });
-        if (!res.ok) {
-          errors.push({ url: relay.url, error: `HTTP ${res.status}` });
-          continue;
-        }
-        const data = (await res.json()) as {
-          items: Array<{ envelope_id: string; envelope: string; received_at: number }>;
-        };
-        receivedItems = data.items;
+        const pages: typeof receivedItems = [];
+        const seen = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
+          const query = new URLSearchParams({ since: String(since) });
+          if (cursor) query.set('cursor', cursor);
+          const res = await fetchImpl(`${base}/inbox?${query}`, { headers });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json() as { items: typeof receivedItems; next_cursor?: string };
+          pages.push(...data.items);
+          cursor = data.next_cursor;
+          if (cursor) {
+            if (!/^\d{1,16}:[a-f0-9]{64}$/.test(cursor) || seen.has(cursor) || seen.size >= 128) {
+              throw new Error('Invalid or excessive relay inbox pagination');
+            }
+            seen.add(cursor);
+          }
+        } while (cursor);
+        receivedItems = pages;
       }
 
       const zombieIds: string[] = [];
@@ -538,22 +548,23 @@ export async function collectInboxFromRelays(
             }
           }
         } else {
-          try {
-            const base = normalizeRelayBase(relay.url);
-            const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
-            const ackRes = await fetchImpl(`${base}/inbox/ack`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', ...headers },
-              body: JSON.stringify({ envelope_ids: zombieIds }),
-            });
-            if (ackRes.ok) {
-              for (const zid of zombieIds) {
-                processedStore.markAcked(zid, relay.url);
+          const base = normalizeRelayBase(relay.url);
+          for (let i = 0; i < zombieIds.length; i += 50) {
+            const batch = zombieIds.slice(i, i + 50);
+            try {
+              const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
+              const ackRes = await fetchImpl(`${base}/inbox/ack`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', ...headers },
+                body: JSON.stringify({ envelope_ids: batch }),
+              });
+              if (ackRes.ok) {
+                for (const id of batch) processedStore.markAcked(id, relay.url);
+                reackedCount += batch.length;
               }
-              reackedCount += zombieIds.length;
+            } catch {
+              // Ignore transient opportunistic re-ack failures.
             }
-          } catch {
-            // Ignore transient opportunistic re-ack failures
           }
         }
       }

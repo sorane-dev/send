@@ -5,6 +5,7 @@
 // - Email gateway trigger (zero-knowledge wake-up only)
 // - Real-time SSE stream hub (Web Standard ReadableStream)
 
+import { isAllowedNotificationEndpoint } from './https-endpoint.js';
 import type { FetchLike } from './git-provider.js';
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -140,6 +141,7 @@ export async function dispatchZeroKnowledgeNotifications(
     fetchImpl?: FetchLike;
     vapid?: VapidConfig;
     streamHub?: NotificationStreamHub;
+    allowedHosts?: ReadonlySet<string>;
   } = {},
 ): Promise<{ attempted: number; delivered: number }> {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -169,7 +171,9 @@ export async function dispatchZeroKnowledgeNotifications(
 
   await Promise.all(
     subscriptions.map(async (sub) => {
+      if (!isAllowedNotificationEndpoint(sub.endpoint, options.allowedHosts)) return;
       attempted++;
+      const request = { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000) } as const;
       try {
         if (sub.channel === 'webhook' || sub.channel === 'email_gateway') {
           const body = JSON.stringify(cloudEvent);
@@ -179,8 +183,9 @@ export async function dispatchZeroKnowledgeNotifications(
           if (sub.webhook_secret) {
             headers['x-sorane-signature-256'] = await signWebhookHmac(sub.webhook_secret, body);
           }
-          const res = await fetchImpl(sub.endpoint, { method: 'POST', headers, body });
+          const res = await fetchImpl(sub.endpoint, { ...request, headers, body });
           if (res.ok) delivered++;
+          await res.body?.cancel();
           return;
         }
         if (sub.channel === 'web_push') {
@@ -192,8 +197,9 @@ export async function dispatchZeroKnowledgeNotifications(
             headers['authorization'] = await createVapidAuthHeader(sub.endpoint, options.vapid, event.timestamp_ms);
           }
           // Zero-knowledge trigger: no plaintext metadata sent in push payload.
-          const res = await fetchImpl(sub.endpoint, { method: 'POST', headers });
+          const res = await fetchImpl(sub.endpoint, { ...request, headers });
           if (res.ok) delivered++;
+          await res.body?.cancel();
         }
       } catch {
         // Best-effort delivery; client polling / stream remains authoritative.

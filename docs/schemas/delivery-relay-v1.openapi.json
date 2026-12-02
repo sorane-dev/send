@@ -86,7 +86,27 @@
               }
             }
           },
-          "400": { "description": "invalid_recipient_bucket" }
+          "400": { "description": "invalid_recipient_bucket" },
+          "429": { "description": "rate_limit_exceeded" }
+        }
+      }
+    },
+    "/receipt-issuer": {
+      "get": {
+        "summary": "Return the current relay receipt issuer DID",
+        "responses": {
+          "200": {
+            "description": "Current issuer identity. Verify against a trusted deployment configuration.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["issuer"],
+                  "properties": { "issuer": { "type": "string" } }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -396,7 +416,8 @@
         "responses": {
           "200": { "description": "Envelopes accepted or deduplicated" },
           "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope | envelope_hash_mismatch" },
-          "413": { "description": "payload_too_large" }
+          "413": { "description": "payload_too_large" },
+          "429": { "description": "rate_limit_exceeded | inbox_quota_exceeded" }
         }
       }
     },
@@ -405,10 +426,12 @@
         "summary": "Retrieve encrypted envelopes for authenticated recipient key",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "parameters": [
-          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
+          { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
         ],
         "responses": {
-          "200": { "description": "Recipient inbox items" },
+          "200": { "description": "Recipient inbox page. Pass next_cursor as cursor to fetch the next page." },
+          "400": { "description": "invalid_cursor" },
           "401": { "description": "unauthorized" }
         }
       }

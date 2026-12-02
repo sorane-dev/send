@@ -288,52 +288,68 @@ impl SendClient {
         &self,
         recipient: &IdentityBundle,
     ) -> Result<Vec<InboxItem>, ClientError> {
-        let bucket = recipient.key_hash()?;
-        let headers = self.auth_headers(&recipient.signing).await?;
-        let url = format!("{}/inbox?recipient_bucket={bucket}", self.relay_base);
-        let resp = self.http.get(&url).headers(headers).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ClientError::RelayStatus {
-                status: status.as_u16(),
-                body: resp.text().await.unwrap_or_default(),
-            });
-        }
-        let body: serde_json::Value = resp.json().await?;
-        let items = body["items"]
-            .as_array()
-            .ok_or_else(|| ClientError::Malformed("missing inbox items array".into()))?;
+        let url = format!("{}/inbox", self.relay_base);
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
         let now = now_sec();
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            let eid_str = it["envelope_id"]
-                .as_str()
-                .ok_or_else(|| ClientError::Malformed("missing envelope_id".into()))?;
-            let envelope_id: EnvelopeId = eid_str.parse()?;
-            let env_str = it["envelope"]
-                .as_str()
-                .ok_or_else(|| ClientError::Malformed("missing envelope".into()))?;
-            let b64 = env_str
-                .strip_prefix("sdd1:")
-                .ok_or_else(|| ClientError::Malformed("expected sdd1: envelope prefix".into()))?;
-            let cose_bytes = Base64UrlUnpadded::decode_vec(b64)
-                .map_err(|_| ClientError::Malformed("invalid envelope base64url".into()))?;
-            let opened = open_delivery_envelope(
-                &cose_bytes,
-                &[&recipient.encryption],
-                &recipient.signing.did,
-                None,
-                None,
-                now,
-            )?;
-            out.push(InboxItem {
-                envelope_id,
-                sender_did: opened.sender_did,
-                doc_id: opened.doc_id,
-                content_type: opened.content_type,
-                payload: opened.payload,
-                received_at: it["received_at"].as_u64().unwrap_or(0),
-            });
+        let mut out = Vec::new();
+        loop {
+            let headers = self.auth_headers(&recipient.signing).await?;
+            let mut request = self.http.get(&url).headers(headers);
+            if let Some(value) = &cursor {
+                request = request.query(&[("cursor", value)]);
+            }
+            let resp = request.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(ClientError::RelayStatus {
+                    status: status.as_u16(),
+                    body: resp.text().await.unwrap_or_default(),
+                });
+            }
+            let body: serde_json::Value = resp.json().await?;
+            let items = body["items"]
+                .as_array()
+                .ok_or_else(|| ClientError::Malformed("missing inbox items array".into()))?;
+            for it in items {
+                let eid_str = it["envelope_id"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing envelope_id".into()))?;
+                let envelope_id: EnvelopeId = eid_str.parse()?;
+                let env_str = it["envelope"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing envelope".into()))?;
+                let b64 = env_str.strip_prefix("sdd1:").ok_or_else(|| {
+                    ClientError::Malformed("expected sdd1: envelope prefix".into())
+                })?;
+                let cose_bytes = Base64UrlUnpadded::decode_vec(b64)
+                    .map_err(|_| ClientError::Malformed("invalid envelope base64url".into()))?;
+                let opened = open_delivery_envelope(
+                    &cose_bytes,
+                    &[&recipient.encryption],
+                    &recipient.signing.did,
+                    None,
+                    None,
+                    now,
+                )?;
+                out.push(InboxItem {
+                    envelope_id,
+                    sender_did: opened.sender_did,
+                    doc_id: opened.doc_id,
+                    content_type: opened.content_type,
+                    payload: opened.payload,
+                    received_at: it["received_at"].as_u64().unwrap_or(0),
+                });
+            }
+            let Some(next) = body["next_cursor"].as_str() else {
+                break;
+            };
+            if next.len() > 81 || seen.len() >= 128 || !seen.insert(next.to_owned()) {
+                return Err(ClientError::Malformed(
+                    "invalid or excessive inbox pagination".into(),
+                ));
+            }
+            cursor = Some(next.to_owned());
         }
         Ok(out)
     }
@@ -630,6 +646,7 @@ mod tests {
             max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
             relay_public_url: relay_base.clone(),
             blind_read_token: None,
+            notification_hosts: Default::default(),
         };
         let app = build_router(state);
         tokio::spawn(async move {

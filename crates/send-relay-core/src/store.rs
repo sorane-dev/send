@@ -17,11 +17,14 @@ pub const MAX_PRESIGN_BLOB_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_DELIVERY_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_SUBS_PER_BUCKET: usize = 8;
+pub const INBOX_PAGE_SIZE: usize = 8;
 pub const MAX_THREAD_PARTICIPANTS: usize = 16;
 pub const MAX_FALLBACK_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("receipt ownership conflict")]
+    ReceiptConflict,
     #[error("internal storage error: {0}")]
     Internal(String),
 }
@@ -175,12 +178,13 @@ pub trait RelayStore: Send + Sync {
         &self,
         recipient_bucket: &KeyHash,
         since_ms: u64,
+        cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError>;
     async fn ack_envelopes(
         &self,
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
-    ) -> Result<usize, StoreError>;
+    ) -> Result<Vec<EnvelopeId>, StoreError>;
 
     async fn reserve_blob(
         &self,
@@ -397,15 +401,23 @@ impl RelayStore for MemoryRelayStore {
         &self,
         recipient_bucket: &KeyHash,
         since_ms: u64,
+        cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError> {
         let st = self.state.lock().unwrap();
         let mut out: Vec<_> = st
             .envelopes
             .values()
-            .filter(|e| &e.recipient_bucket == recipient_bucket && e.received_at >= since_ms)
+            .filter(|e| {
+                &e.recipient_bucket == recipient_bucket
+                    && e.received_at >= since_ms
+                    && cursor.is_none_or(|(time, id)| {
+                        (e.received_at, e.envelope_id.0.as_bytes()) > (time, id.0.as_bytes())
+                    })
+            })
             .cloned()
             .collect();
-        out.sort_by_key(|e| e.received_at);
+        out.sort_by_key(|e| (e.received_at, *e.envelope_id.0.as_bytes()));
+        out.truncate(INBOX_PAGE_SIZE + 1);
         Ok(out)
     }
 
@@ -413,9 +425,9 @@ impl RelayStore for MemoryRelayStore {
         &self,
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
-    ) -> Result<usize, StoreError> {
+    ) -> Result<Vec<EnvelopeId>, StoreError> {
         let mut st = self.state.lock().unwrap();
-        let mut removed = 0;
+        let mut removed = Vec::new();
         for id in ids {
             if st
                 .envelopes
@@ -423,7 +435,7 @@ impl RelayStore for MemoryRelayStore {
                 .is_some_and(|e| &e.recipient_bucket == recipient_bucket)
             {
                 st.envelopes.remove(id);
-                removed += 1;
+                removed.push(*id);
             }
         }
         Ok(removed)
@@ -593,6 +605,19 @@ impl RelayStore for MemoryRelayStore {
     ) -> Result<DeliveryReceiptRecord, StoreError> {
         let mut st = self.state.lock().unwrap();
         let existing = st.receipts.get(envelope_id).cloned();
+        if existing.as_ref().is_some_and(|record| {
+            record.recipient_bucket != recipient_bucket
+                || (record.submission_receipt.is_some() && submission_receipt.is_some())
+                || record.submission_receipt.as_ref().is_some_and(|receipt| {
+                    receipt
+                        .credential_subject
+                        .get("recipient_bucket")
+                        .and_then(|value| value.as_str())
+                        != Some(recipient_bucket.0.to_hex().as_str())
+                })
+        }) {
+            return Err(StoreError::ReceiptConflict);
+        }
         let rec = DeliveryReceiptRecord {
             envelope_id: *envelope_id,
             recipient_bucket,
@@ -813,8 +838,8 @@ mod tests {
             .unwrap();
         assert!(acc2.is_empty());
         assert_eq!(dup2, vec![eid]);
-        assert_eq!(store.list_inbox(&b1, 0).await.unwrap().len(), 1);
-        assert_eq!(store.ack_envelopes(&b1, &[eid]).await.unwrap(), 1);
+        assert_eq!(store.list_inbox(&b1, 0, None).await.unwrap().len(), 1);
+        assert_eq!(store.ack_envelopes(&b1, &[eid]).await.unwrap(), vec![eid]);
 
         // Blobs & fallback bytes
         let bid = BlobId(Digest32::from_bytes([4u8; 32]));

@@ -47,6 +47,21 @@ and thread stores backed by Firestore. Firebase configuration is in
 before deploying. This adapter uses the relay's in-memory blob store unless
 a persistent blob adapter is supplied.
 
+## Relay security settings
+
+The Worker persists its receipt-signing key in a Durable Object. Configure
+clients to trust the relay issuer DID from an authenticated deployment
+configuration, and pass it as the expected issuer when verifying a receipt.
+The deployment's current DID is available at
+`GET /api/delivery/v1/receipt-issuer`. Older receipts retain the issuer DID
+they were signed with.
+
+Outbound notifications require an explicit list of trusted HTTPS hostnames in
+`DELIVERY_NOTIFICATION_HOSTS` (comma-separated, default HTTPS port, no
+wildcards). Previously registered endpoints outside the list are skipped.
+The Rust relay rejects reserved and verified aliases, and deliveries that
+require OID4VP, until it has an issuer-backed credential verifier.
+
 ## Protocol
 
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)

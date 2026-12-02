@@ -5,6 +5,7 @@ import {
   createSignedManifest,
   decryptBlobBytes,
   decryptBlobChunks,
+  didJwkFromPublicJwk,
   encryptBlobBytes,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
@@ -14,6 +15,7 @@ import {
 import {
   BlobQuarantinedError,
   buildChallengeHeaders,
+  collectInboxFromRelays,
   downloadBlobFromRef,
   uploadEncryptedBlobChunksViaMultipart,
   validateSafeHttpsUrl,
@@ -151,6 +153,25 @@ test('POST /notifications/subscriptions blocks SSRF targets and enforces 8-per-b
   });
   assert.equal(overflowRes.status, 429);
   assert.equal((await overflowRes.json()).error, 'subscription_limit_exceeded');
+});
+
+test('inbox pagination returns same-timestamp envelopes once across page boundaries', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const signer = await generateSigningKeyPair();
+  const bucket = await keyHashFromDid(didJwkFromPublicJwk(signer.publicJwk));
+  const base = 'https://pagination.example/api/delivery/v1';
+  const fetchImpl = (input, init) => dispatchDeliveryRelay(new Request(input, init), store);
+  const expected = Array.from({ length: 13 }, (_, index) => index.toString(16).padStart(64, '0'));
+  await store.putEnvelopes(bucket, expected.toReversed().map((envelope_id) => ({
+    envelope_id, envelope: 'sdd1:test',
+  })), Date.now());
+
+  const { items, errors } = await collectInboxFromRelays(
+    [{ provider: 'cloudflare', priority: 1, url: base }],
+    signer.privateJwk, signer.publicJwk, { fetchImpl },
+  );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(items.map((item) => item.envelope_id).sort(), expected);
 });
 
 test('Sender-hosted Pull downloadBlobFromRef enforces quarantine non-interference and SSRF guards', async () => {

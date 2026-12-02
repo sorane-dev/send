@@ -23,7 +23,7 @@ pub enum StreamEvent {
 
 #[derive(Clone, Default)]
 pub struct StreamHub {
-    listeners: Arc<Mutex<HashMap<KeyHash, Vec<mpsc::UnboundedSender<StreamEvent>>>>>,
+    listeners: Arc<Mutex<HashMap<KeyHash, Vec<mpsc::Sender<StreamEvent>>>>>,
 }
 
 impl StreamHub {
@@ -31,11 +31,19 @@ impl StreamHub {
         Self::default()
     }
 
-    pub fn subscribe(&self, bucket: KeyHash) -> mpsc::UnboundedReceiver<StreamEvent> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn subscribe(&self, bucket: KeyHash) -> Option<mpsc::Receiver<StreamEvent>> {
+        let (tx, rx) = mpsc::channel(16);
         let mut guard = self.listeners.lock().unwrap();
-        guard.entry(bucket).or_default().push(tx);
-        rx
+        guard.retain(|_, listeners| {
+            listeners.retain(|tx| !tx.is_closed());
+            !listeners.is_empty()
+        });
+        let listeners = guard.entry(bucket).or_default();
+        if listeners.len() >= 8 {
+            return None;
+        }
+        listeners.push(tx);
+        Some(rx)
     }
 
     pub fn publish(&self, bucket: &KeyHash, event: StreamEvent) -> usize {
@@ -45,7 +53,7 @@ impl StreamHub {
         };
         let mut delivered = 0;
         list.retain(|tx| {
-            if tx.send(event.clone()).is_ok() {
+            if tx.try_send(event.clone()).is_ok() {
                 delivered += 1;
                 true
             } else {
@@ -73,8 +81,8 @@ mod tests {
             0
         );
 
-        let mut rx1 = hub.subscribe(bucket);
-        let rx2 = hub.subscribe(bucket);
+        let mut rx1 = hub.subscribe(bucket).unwrap();
+        let rx2 = hub.subscribe(bucket).unwrap();
         drop(rx2);
 
         let delivered = hub.publish(&bucket, StreamEvent::EphemeralCose(vec![9, 8, 7]));

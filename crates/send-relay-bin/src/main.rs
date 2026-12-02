@@ -51,6 +51,13 @@ async fn main() {
         max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
         relay_public_url,
         blind_read_token: std::env::var("BLIND_READ_TOKEN").ok(),
+        notification_hosts: std::env::var("DELIVERY_NOTIFICATION_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect(),
     };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

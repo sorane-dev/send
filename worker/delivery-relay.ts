@@ -38,6 +38,8 @@ import {
   verifyTenantBearerJwt,
   type TrustedIssuerJwksMap,
 } from './vc-verifier.js';
+import { isAllowedNotificationEndpoint } from './https-endpoint.js';
+export { isSafeHttpsEndpointUrl } from './https-endpoint.js';
 import { BodyTooLargeError, readBody, readJsonObject } from './request-body.js';
 import {
   createMemoryDeliveryThreadStore,
@@ -132,6 +134,9 @@ export interface AliasBindingRecord {
   updated_at: number;
 }
 
+export interface DeliveryInboxCursor { receivedAt: number; envelopeId: string }
+export const DELIVERY_INBOX_PAGE_SIZE = 8;
+
 export interface DeliveryRelayStore {
   putManifest(keyHash: string, manifest: EndpointManifest): Promise<'stored' | 'stale_seq'>;
   getManifest(keyHash: string): Promise<EndpointManifest | null>;
@@ -146,9 +151,9 @@ export interface DeliveryRelayStore {
     recipientBucket: string,
     items: DeliveryEnvelopeInput[],
     now: number,
-  ): Promise<{ accepted: string[]; duplicates: string[] }>;
-  listInbox(recipientBucket: string, since: number): Promise<DeliveryStoredEnvelope[]>;
-  ackEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<number>;
+  ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }>;
+  listInbox(recipientBucket: string, since: number, cursor?: DeliveryInboxCursor): Promise<DeliveryStoredEnvelope[]>;
+  ackEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<string[]>;
   pruneExpiredEnvelopes?(recipientBucket: string, cutoffMs: number): Promise<number>;
 }
 
@@ -215,51 +220,6 @@ const CORS_HEADERS: Record<string, string> = {
     'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-oid4vp',
   'cache-control': 'no-store',
 };
-
-function isPrivateOrLoopbackIpv4(octets: number[]): boolean {
-  const [a, b] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-export function isSafeHttpsEndpointUrl(rawUrl: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'https:') return false;
-  if (parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.localhost')) return false;
-  const parts = host.split('.');
-  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
-    if (isPrivateOrLoopbackIpv4(parts.map(Number))) return false;
-  }
-  if (host.startsWith('[') && host.endsWith(']')) {
-    const v6 = host.slice(1, -1).toLowerCase();
-    if (
-      v6 === '::' ||
-      v6 === '::1' ||
-      v6.startsWith('fc') ||
-      v6.startsWith('fd') ||
-      v6.startsWith('fe8') ||
-      v6.startsWith('fe9') ||
-      v6.startsWith('fea') ||
-      v6.startsWith('feb') ||
-      v6.startsWith('::ffff:')
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -411,19 +371,22 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
       }
       return { accepted, duplicates };
     },
-    async listInbox(recipientBucket, since) {
+    async listInbox(recipientBucket, since, cursor) {
       const bucket = inboxes.get(recipientBucket);
       if (!bucket) return [];
       return Array.from(bucket.values())
-        .filter((item) => item.received_at >= since)
-        .sort((a, b) => a.received_at - b.received_at);
+        .filter(({ received_at, envelope_id }) => received_at >= since
+          && (!cursor || received_at > cursor.receivedAt
+            || (received_at === cursor.receivedAt && envelope_id > cursor.envelopeId)))
+        .sort((a, b) => a.received_at - b.received_at || a.envelope_id.localeCompare(b.envelope_id))
+        .slice(0, DELIVERY_INBOX_PAGE_SIZE + 1);
     },
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const bucket = inboxes.get(recipientBucket);
-      if (!bucket) return 0;
-      let removed = 0;
+      if (!bucket) return [];
+      const removed: string[] = [];
       for (const id of envelopeIds) {
-        if (bucket.delete(id)) removed++;
+        if (bucket.delete(id)) removed.push(id);
       }
       return removed;
     },
@@ -702,6 +665,8 @@ export function createMemoryReceiptStore(): DeliveryReceiptStore {
   return {
     async upsertReceipt(envelopeId, patch) {
       const existing = receipts.get(envelopeId);
+      if (existing && (existing.recipient_bucket !== patch.recipient_bucket
+        || (patch.submission_receipt && existing.submission_receipt))) return existing;
       const merged: DeliveryReceiptRecord = {
         envelope_id: envelopeId,
         recipient_bucket: patch.recipient_bucket,
@@ -733,31 +698,22 @@ const defaultReceiptStore = createMemoryReceiptStore();
 const defaultStreamHub = new NotificationStreamHub();
 let cachedEphemeralRelayKey: Promise<RelaySigningKeyPair> | null = null;
 
-async function resolveRelaySigningKey(explicit?: RelaySigningKeyPair): Promise<RelaySigningKeyPair> {
-  if (explicit) return explicit;
-  if (!cachedEphemeralRelayKey) {
-    cachedEphemeralRelayKey = (async () => {
-      const pair = (await crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign', 'verify'],
-      )) as CryptoKeyPair;
-      const pubRaw = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
-      const publicJwk: P256PublicJwk = {
-        kty: 'EC',
-        crv: 'P-256',
-        x: String(pubRaw.x),
-        y: String(pubRaw.y),
-      };
-      const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as ReceiptSigningPrivateJwk;
-      return {
-        did: didJwkFromPublicJwk(publicJwk),
-        publicJwk,
-        privateJwk,
-      };
-    })();
-  }
-  return cachedEphemeralRelayKey;
+export async function generateRelaySigningKey(): Promise<RelaySigningKeyPair> {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  ) as CryptoKeyPair;
+  const { x, y } = await crypto.subtle.exportKey('jwk', pair.publicKey) as JsonWebKey;
+  const publicJwk: P256PublicJwk = { kty: 'EC', crv: 'P-256', x: String(x), y: String(y) };
+  const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey) as ReceiptSigningPrivateJwk;
+  return { did: didJwkFromPublicJwk(publicJwk), publicJwk, privateJwk };
+}
+
+async function resolveRelaySigningKey(options: DeliveryRelayOptions): Promise<RelaySigningKeyPair> {
+  if (options.relaySigningKey) return options.relaySigningKey;
+  if (options.getRelaySigningKey) return options.getRelaySigningKey();
+  return cachedEphemeralRelayKey ??= generateRelaySigningKey();
 }
 
 export interface DeliveryRelayOptions {
@@ -778,6 +734,8 @@ export interface DeliveryRelayOptions {
   streamHub?: NotificationStreamHub;
   vapid?: VapidConfig;
   relaySigningKey?: RelaySigningKeyPair;
+  getRelaySigningKey?: () => Promise<RelaySigningKeyPair>;
+  notificationHosts?: ReadonlySet<string>;
   /** Optional Durable Object WebSocket Hibernation upgrade handler for /inbox/stream. */
   onWebSocketUpgrade?: (request: Request, auth: { did: string; bucket: string } | null) => Promise<Response | null>;
   /** Optional ephemeral binary COSE forwarder (e.g. DO WebSocket broadcast) for WebRTC signaling. */
@@ -830,6 +788,7 @@ export function deliveryRelayOptionsFromEnv(
     | 'threadStore'
     | 'notificationStore'
     | 'receiptStore'
+    | 'getRelaySigningKey'
     | 'onWebSocketUpgrade'
     | 'onEphemeralCose'
     | 's3Presign'
@@ -855,6 +814,12 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
     ...(extra.receiptStore ? { receiptStore: extra.receiptStore } : {}),
+    ...(extra.getRelaySigningKey ? { getRelaySigningKey: extra.getRelaySigningKey } : {}),
+    notificationHosts: new Set(
+      typeof env.DELIVERY_NOTIFICATION_HOSTS === 'string'
+        ? env.DELIVERY_NOTIFICATION_HOSTS.split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
+        : [],
+    ),
     ...(extra.onWebSocketUpgrade ? { onWebSocketUpgrade: extra.onWebSocketUpgrade } : {}),
     ...(extra.onEphemeralCose ? { onEphemeralCose: extra.onEphemeralCose } : {}),
     ...(s3Presign ? { s3Presign } : {}),
@@ -1352,6 +1317,11 @@ export async function dispatchDeliveryRelay(
       }
       return jsonResponse({ ok: true, deleted }, 200);
     }
+  }
+
+  if (url.pathname === '/api/delivery/v1/receipt-issuer' && request.method === 'GET') {
+    const { did } = await resolveRelaySigningKey(options);
+    return jsonResponse({ issuer: did });
   }
 
   if (url.pathname === '/api/delivery/v1/challenge' && request.method === 'GET') {
@@ -2254,14 +2224,21 @@ export async function dispatchDeliveryRelay(
       }
     }
 
+    const relayKey = await resolveRelaySigningKey(options);
     const result = await store.putEnvelopes(recipientBucket, validItems, nowMs);
-
-    const relayKey = await resolveRelaySigningKey(options.relaySigningKey);
+    if (result.quotaExceeded) return jsonResponse({ error: 'inbox_quota_exceeded' }, 429);
     const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
     for (const item of validItems) {
       const existingRec = await receiptStore.getReceipts(item.envelope_id);
-      if (existingRec?.submission_receipt) {
-        submissionReceipts.push(existingRec.submission_receipt);
+      if (existingRec) {
+        if (
+          existingRec.recipient_bucket === recipientBucket
+          && senderBucket !== undefined
+          && existingRec.sender_bucket === senderBucket
+          && existingRec.submission_receipt?.credentialSubject.recipient_bucket === recipientBucket
+        ) {
+          submissionReceipts.push(existingRec.submission_receipt);
+        }
         continue;
       }
       const vc = await issueDeliveryReceiptCredential<SubmissionReceiptSubject>({
@@ -2278,13 +2255,13 @@ export async function dispatchDeliveryRelay(
         issuerPublicJwk: relayKey.publicJwk,
         issuedAtMs: nowMs,
       });
-      await receiptStore.upsertReceipt(item.envelope_id, {
+      const saved = await receiptStore.upsertReceipt(item.envelope_id, {
         recipient_bucket: recipientBucket,
         ...(senderBucket ? { sender_bucket: senderBucket } : {}),
         submission_receipt: vc,
         updated_at: nowMs,
       });
-      submissionReceipts.push(vc);
+      if (saved.submission_receipt?.proof.proofValue === vc.proof.proofValue) submissionReceipts.push(vc);
     }
 
     if (result.accepted.length > 0) {
@@ -2298,7 +2275,7 @@ export async function dispatchDeliveryRelay(
           timestamp_ms: nowMs,
           relay_url: relayBaseUrl,
         },
-        { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub },
+        { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub, allowedHosts: options.notificationHosts },
       );
     }
 
@@ -2319,9 +2296,22 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
     await store.pruneExpiredEnvelopes?.(auth.bucket, nowMs - DEFAULT_DELIVERY_TTL_MS);
     const sinceParam = Number(url.searchParams.get('since') ?? '0');
-    const since = Number.isFinite(sinceParam) && sinceParam >= 0 ? sinceParam : 0;
-    const items = await store.listInbox(auth.bucket, since);
-    return jsonResponse({ recipient_did: auth.did, recipient_bucket: auth.bucket, items }, 200);
+    const since = Number.isSafeInteger(sinceParam) && sinceParam >= 0 ? sinceParam : 0;
+    const rawCursor = url.searchParams.get('cursor');
+    const parts = rawCursor?.match(/^(\d{1,16}):([a-f0-9]{64})$/);
+    if (rawCursor !== null && (!parts || !Number.isSafeInteger(Number(parts[1])))) {
+      return jsonResponse({ error: 'invalid_cursor' }, 400);
+    }
+    const cursor = parts ? { receivedAt: Number(parts[1]), envelopeId: parts[2] } : undefined;
+    const rows = await store.listInbox(auth.bucket, since, cursor);
+    const items = rows.slice(0, DELIVERY_INBOX_PAGE_SIZE);
+    const last = items.at(-1);
+    return jsonResponse({
+      recipient_did: auth.did,
+      recipient_bucket: auth.bucket,
+      items,
+      ...(last && rows.length > items.length ? { next_cursor: `${last.received_at}:${last.envelope_id}` } : {}),
+    }, 200);
   }
 
   if (url.pathname === '/api/delivery/v1/inbox/stream' && request.method === 'GET') {
@@ -2439,7 +2429,10 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const removed = await store.ackEnvelopes(auth.bucket, ids);
+    if (!ids.length) return jsonResponse({ ok: true, removed: 0, blobs_deleted: 0, delivery_receipts: [] });
+    const relayKey = await resolveRelaySigningKey(options);
+    const removedIds = await store.ackEnvelopes(auth.bucket, ids);
+    const removed = removedIds.length;
     let blobsDeleted = 0;
     if (removed > 0 && Array.isArray(body.blob_ids)) {
       const blobIds = body.blob_ids
@@ -2466,11 +2459,15 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const relayKey = await resolveRelaySigningKey(options.relaySigningKey);
     const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
     const senderNotifyMap = new Map<string, string[]>();
     if (removed > 0) {
-      for (const eid of ids) {
+      for (const eid of removedIds) {
+        const record = await receiptStore.getReceipts(eid);
+        if (record && (
+          record.recipient_bucket !== auth.bucket
+          || (record.submission_receipt && record.submission_receipt.credentialSubject.recipient_bucket !== auth.bucket)
+        )) continue;
         const deliveryVc = await issueDeliveryReceiptCredential<RelayDeliveryReceiptSubject>({
           receiptType: 'RelayDeliveryReceiptCredential',
           subject: {
@@ -2492,6 +2489,7 @@ export async function dispatchDeliveryRelay(
             : {}),
           updated_at: nowMs,
         });
+        if (saved.recipient_bucket !== auth.bucket || saved.delivery_receipt?.proof.proofValue !== deliveryVc.proof.proofValue) continue;
         deliveryReceipts.push(deliveryVc);
         if (saved.sender_bucket) {
           const list = senderNotifyMap.get(saved.sender_bucket) ?? [];
@@ -2511,7 +2509,7 @@ export async function dispatchDeliveryRelay(
             relay_url: relayBaseUrl,
             receipt_type: 'RelayDeliveryReceiptCredential',
           },
-          { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub },
+          { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub, allowedHosts: options.notificationHosts },
         );
       }
     }
@@ -2534,7 +2532,10 @@ export async function dispatchDeliveryRelay(
     const envelopeId = receiptMatch[1];
     const rec = await receiptStore.getReceipts(envelopeId);
     if (!rec) return jsonResponse({ error: 'receipt_not_found' }, 404);
-    if (rec.recipient_bucket !== auth.bucket && rec.sender_bucket !== auth.bucket) {
+    if (
+      (rec.submission_receipt && rec.submission_receipt.credentialSubject.recipient_bucket !== rec.recipient_bucket)
+      || (rec.recipient_bucket !== auth.bucket && rec.sender_bucket !== auth.bucket)
+    ) {
       return jsonResponse({ error: 'forbidden' }, 403);
     }
     return jsonResponse({ ok: true, ...rec }, 200);
@@ -2569,7 +2570,7 @@ export async function dispatchDeliveryRelay(
       if (!endpoint) {
         return jsonResponse({ error: 'invalid_notification_endpoint' }, 400);
       }
-      if (channel !== 'email_gateway' && !isSafeHttpsEndpointUrl(endpoint)) {
+      if (!isAllowedNotificationEndpoint(endpoint, options.notificationHosts)) {
         return jsonResponse({ error: 'ssrf_endpoint_rejected' }, 400);
       }
       const subId =
