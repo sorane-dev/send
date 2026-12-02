@@ -7,8 +7,12 @@ import {
   type AliasBindingRecord,
   type DeliveryBlobStore,
   type DeliveryEnvelopeInput,
+  type DeliveryNotificationStore,
+  type DeliveryReceiptRecord,
+  type DeliveryReceiptStore,
   type DeliveryRelayStore,
   type DeliveryStoredEnvelope,
+  type NotificationSubscriptionRecord,
 } from './delivery-relay';
 import type {
   DeliveryThreadMessage,
@@ -77,6 +81,18 @@ export class DeliveryRelay extends DurableObject {
       );
       CREATE INDEX IF NOT EXISTS idx_delivery_thread_index_updated_at
         ON delivery_thread_index(updated_at DESC);
+      CREATE TABLE IF NOT EXISTS delivery_notifications (
+        subscription_id TEXT PRIMARY KEY,
+        recipient_bucket TEXT NOT NULL,
+        record_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_notifications_bucket
+        ON delivery_notifications(recipient_bucket);
+      CREATE TABLE IF NOT EXISTS delivery_receipts (
+        envelope_id TEXT PRIMARY KEY,
+        recipient_bucket TEXT NOT NULL,
+        record_json TEXT NOT NULL
+      );
     `);
     this.initialized = true;
   }
@@ -449,6 +465,77 @@ export class DeliveryRelay extends DurableObject {
       updated_at: Number(row.updated_at),
     }));
   }
+
+  async putNotificationSubscription(record: NotificationSubscriptionRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_notifications (subscription_id, recipient_bucket, record_json) VALUES (?1, ?2, ?3)
+       ON CONFLICT(subscription_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json`,
+      record.subscription_id,
+      record.recipient_bucket,
+      JSON.stringify(record),
+    );
+  }
+
+  async listNotificationSubscriptions(recipientBucket: string): Promise<NotificationSubscriptionRecord[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT record_json FROM delivery_notifications WHERE recipient_bucket = ?1', recipientBucket)
+      .toArray();
+    return rows.map((row) => JSON.parse(String(row.record_json)) as NotificationSubscriptionRecord);
+  }
+
+  async deleteNotificationSubscription(recipientBucket: string, subscriptionId: string): Promise<boolean> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT 1 FROM delivery_notifications WHERE subscription_id = ?1 AND recipient_bucket = ?2 LIMIT 1',
+        subscriptionId,
+        recipientBucket,
+      )
+      .toArray();
+    if (rows.length === 0) return false;
+    this.ctx.storage.sql.exec(
+      'DELETE FROM delivery_notifications WHERE subscription_id = ?1 AND recipient_bucket = ?2',
+      subscriptionId,
+      recipientBucket,
+    );
+    return true;
+  }
+
+  async upsertDeliveryReceipt(
+    envelopeId: string,
+    patch: Partial<Omit<DeliveryReceiptRecord, 'envelope_id'>> & { recipient_bucket: string; updated_at: number },
+  ): Promise<DeliveryReceiptRecord> {
+    this.ensureSchema();
+    const existing = await this.getDeliveryReceipt(envelopeId);
+    const merged: DeliveryReceiptRecord = {
+      envelope_id: envelopeId,
+      recipient_bucket: patch.recipient_bucket,
+      sender_bucket: patch.sender_bucket ?? existing?.sender_bucket,
+      submission_receipt: patch.submission_receipt ?? existing?.submission_receipt,
+      delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt,
+      recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
+      updated_at: patch.updated_at,
+    };
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_receipts (envelope_id, recipient_bucket, record_json) VALUES (?1, ?2, ?3)
+       ON CONFLICT(envelope_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json`,
+      envelopeId,
+      merged.recipient_bucket,
+      JSON.stringify(merged),
+    );
+    return merged;
+  }
+
+  async getDeliveryReceipt(envelopeId: string): Promise<DeliveryReceiptRecord | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT record_json FROM delivery_receipts WHERE envelope_id = ?1 LIMIT 1', envelopeId)
+      .toArray();
+    if (rows.length === 0) return null;
+    return JSON.parse(String(rows[0].record_json)) as DeliveryReceiptRecord;
+  }
 }
 
 export function createDurableDeliveryStore(namespace: DurableObjectNamespace<DeliveryRelay>): DeliveryRelayStore {
@@ -506,6 +593,8 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
 // upload, and R2 has no cheap counter; bound total storage with R2 bucket lifecycle rules / billing alerts instead.
 export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
   const marker = (owner: string, blobId: string) => `owners/${owner}/${blobId}`;
+  const reservationKey = (blobId: string) => `reservations/${blobId}`;
+  const s3BlobKey = (blobId: string) => `blobs/${blobId}`;
   const usage = async (owner: string) => {
     let sum = 0;
     let cursor: string | undefined;
@@ -516,7 +605,14 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
     } while (cursor);
     return sum;
   };
-  const ownerOf = async (blobId: string) => (await bucket.head(blobId))?.customMetadata?.owner ?? null;
+  const headMeta = async (blobId: string) => {
+    const direct = await bucket.head(blobId);
+    if (direct) return { head: direct, isReservation: false };
+    const reserved = await bucket.head(reservationKey(blobId));
+    if (reserved) return { head: reserved, isReservation: true };
+    return null;
+  };
+  const ownerOf = async (blobId: string) => (await headMeta(blobId))?.head.customMetadata?.owner ?? null;
   return {
     async put(blobId, bytes, owner, limits) {
       const current = await ownerOf(blobId);
@@ -530,6 +626,7 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       const created = await bucket.put(blobId, bytes, {
         customMetadata: {
           owner,
+          size: String(bytes.byteLength),
           ...(recipientsCsv ? { recipients: recipientsCsv } : {}),
         },
         onlyIf: new Headers({ 'If-None-Match': '*' }),
@@ -541,6 +638,44 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       await bucket.delete(marker(owner, blobId));
       return 'conflict';
     },
+    async reserveBlob(blobId, owner, sizeBytes, limits) {
+      const current = await ownerOf(blobId);
+      if (current !== null) return current === owner ? 'duplicate' : 'conflict';
+      await bucket.put(marker(owner, blobId), new Uint8Array(0), { customMetadata: { size: String(sizeBytes) } });
+      if (await usage(owner) > limits.maxOwnerBytes) {
+        await bucket.delete(marker(owner, blobId));
+        return 'quota';
+      }
+      const recipientsCsv = (limits.recipients ?? []).join(',');
+      const created = await bucket.put(reservationKey(blobId), new Uint8Array(0), {
+        customMetadata: {
+          owner,
+          size: String(sizeBytes),
+          ...(recipientsCsv ? { recipients: recipientsCsv } : {}),
+          ...(typeof limits.expiresAt === 'number' ? { expiresAt: String(limits.expiresAt) } : {}),
+        },
+        onlyIf: new Headers({ 'If-None-Match': '*' }),
+      });
+      if (created) return 'stored';
+      const winner = await ownerOf(blobId);
+      if (winner === owner) return 'duplicate';
+      await bucket.delete(marker(owner, blobId));
+      return 'conflict';
+    },
+    async getBlobMeta(blobId) {
+      const found = await headMeta(blobId);
+      const meta = found?.head.customMetadata;
+      if (!meta?.owner) return null;
+      const recipients = (meta.recipients ?? '').split(',').filter(Boolean);
+      const sizeBytes = Number(meta.size ?? found?.head.size ?? 0) || 0;
+      const expiresAt = meta.expiresAt ? Number(meta.expiresAt) : undefined;
+      return {
+        owner: meta.owner,
+        recipients,
+        sizeBytes,
+        ...(typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { expiresAt } : {}),
+      };
+    },
     async get(blobId) {
       const obj = await bucket.get(blobId);
       if (!obj) return null;
@@ -548,15 +683,16 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
     },
     ownerOf,
     async canDelete(blobId, callerBucket) {
-      const head = await bucket.head(blobId);
-      if (!head) return false;
-      if (head.customMetadata?.owner === callerBucket) return true;
-      const recipients = (head.customMetadata?.recipients ?? '').split(',').filter(Boolean);
+      const found = await headMeta(blobId);
+      if (!found) return false;
+      if (found.head.customMetadata?.owner === callerBucket) return true;
+      const recipients = (found.head.customMetadata?.recipients ?? '').split(',').filter(Boolean);
       return recipients.includes(callerBucket);
     },
     async ackRecipient(blobId, callerBucket) {
-      const head = await bucket.head(blobId);
-      if (!head) return 'not_found';
+      const found = await headMeta(blobId);
+      if (!found) return 'not_found';
+      const { head } = found;
       const owner = head.customMetadata?.owner;
       const ackPrefix = `acks/${blobId}/`;
       const deleteWithMarkers = async () => {
@@ -567,7 +703,7 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
           for (const obj of page.objects) ackKeys.push(obj.key);
           cursor = page.truncated ? page.cursor : undefined;
         } while (cursor);
-        const keys = owner ? [blobId, marker(owner, blobId), ...ackKeys] : [blobId, ...ackKeys];
+        const keys = [blobId, reservationKey(blobId), s3BlobKey(blobId), ...(owner ? [marker(owner, blobId)] : []), ...ackKeys];
         await bucket.delete(keys);
       };
       if (owner === callerBucket) {
@@ -595,10 +731,11 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       return 'retained';
     },
     async delete(blobId) {
-      const head = await bucket.head(blobId);
-      const owner = head?.customMetadata?.owner;
-      await bucket.delete(owner ? [blobId, marker(owner, blobId)] : [blobId]);
-      return Boolean(head);
+      const found = await headMeta(blobId);
+      const owner = found?.head.customMetadata?.owner;
+      const keys = [blobId, reservationKey(blobId), s3BlobKey(blobId), ...(owner ? [marker(owner, blobId)] : [])];
+      await bucket.delete(keys);
+      return Boolean(found);
     },
   };
 }
@@ -637,6 +774,37 @@ export function createDurableDeliveryThreadStore(
   };
 }
 
+export function createDurableNotificationStore(
+  namespace: DurableObjectNamespace<DeliveryRelay>,
+): DeliveryNotificationStore {
+  const bucketStub = (bucket: string) => namespace.get(namespace.idFromName(`delivery:${bucket}`));
+  return {
+    putSubscription(record) {
+      return bucketStub(record.recipient_bucket).putNotificationSubscription(record);
+    },
+    listSubscriptions(recipientBucket) {
+      return bucketStub(recipientBucket).listNotificationSubscriptions(recipientBucket);
+    },
+    deleteSubscription(recipientBucket, subscriptionId) {
+      return bucketStub(recipientBucket).deleteNotificationSubscription(recipientBucket, subscriptionId);
+    },
+  };
+}
+
+export function createDurableReceiptStore(
+  namespace: DurableObjectNamespace<DeliveryRelay>,
+): DeliveryReceiptStore {
+  const receiptStub = (envelopeId: string) => namespace.get(namespace.idFromName(`receipt:${envelopeId}`));
+  return {
+    upsertReceipt(envelopeId, patch) {
+      return receiptStub(envelopeId).upsertDeliveryReceipt(envelopeId, patch);
+    },
+    getReceipts(envelopeId) {
+      return receiptStub(envelopeId).getDeliveryReceipt(envelopeId);
+    },
+  };
+}
+
 export default {
   async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
     const { pathname } = new URL(request.url);
@@ -655,6 +823,8 @@ export default {
       deliveryRelayOptionsFromEnv({ ...env }, {
         blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
         threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
+        notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
+        receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
       }),
     );
     return response ?? Response.json({ error: 'not_found' }, { status: 404 });

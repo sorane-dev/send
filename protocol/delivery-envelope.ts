@@ -936,10 +936,281 @@ export interface DeliveryBlobRef {
   blob_id: string;
   plain_sha256: string;
   blob_key: string;
+  /** 96-bit IV (base64url) for single-shot blob encryption, or 64-bit nonce_prefix (base64url) when chunked. */
   blob_iv: string;
   filename: string;
   mime_type: string;
   size: number;
+  /** Present when encrypted as fixed-size AEAD chunks (e.g. for S3 Multipart / large files). */
+  chunk_size?: number;
+  chunk_count?: number;
+}
+
+export const DEFAULT_BLOB_CHUNK_SIZE = 5 * 1024 * 1024; // 5 MiB (matches S3 Multipart minimum part size)
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export class IncrementalSha256 {
+  private h = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  private buffer = new Uint8Array(64);
+  private bufferLen = 0;
+  private totalBytes = 0;
+  private w = new Uint32Array(64);
+
+  update(chunk: Uint8Array): this {
+    this.totalBytes += chunk.byteLength;
+    let offset = 0;
+    if (this.bufferLen > 0) {
+      const take = Math.min(64 - this.bufferLen, chunk.byteLength);
+      this.buffer.set(chunk.subarray(0, take), this.bufferLen);
+      this.bufferLen += take;
+      offset += take;
+      if (this.bufferLen === 64) {
+        this.compress(this.buffer, 0);
+        this.bufferLen = 0;
+      }
+    }
+    while (offset + 64 <= chunk.byteLength) {
+      this.compress(chunk, offset);
+      offset += 64;
+    }
+    if (offset < chunk.byteLength) {
+      this.buffer.set(chunk.subarray(offset), 0);
+      this.bufferLen = chunk.byteLength - offset;
+    }
+    return this;
+  }
+
+  digestBytes(): Uint8Array {
+    const bitLen = BigInt(this.totalBytes) * 8n;
+    const padLen = ((56 - ((this.bufferLen + 1) % 64)) + 64) % 64;
+    const finalBuf = new Uint8Array(this.bufferLen + 1 + padLen + 8);
+    finalBuf.set(this.buffer.subarray(0, this.bufferLen), 0);
+    finalBuf[this.bufferLen] = 0x80;
+    const dv = new DataView(finalBuf.buffer);
+    dv.setBigUint64(finalBuf.byteLength - 8, bitLen, false);
+    for (let i = 0; i < finalBuf.byteLength; i += 64) {
+      this.compress(finalBuf, i);
+    }
+    const out = new Uint8Array(32);
+    const outView = new DataView(out.buffer);
+    for (let i = 0; i < 8; i++) outView.setUint32(i * 4, this.h[i], false);
+    return out;
+  }
+
+  digestHex(): string {
+    return Array.from(this.digestBytes(), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  private compress(block: Uint8Array, offset: number): void {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      const j = offset + i * 4;
+      w[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = this.h;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    this.h[0] = (this.h[0] + a) >>> 0;
+    this.h[1] = (this.h[1] + b) >>> 0;
+    this.h[2] = (this.h[2] + c) >>> 0;
+    this.h[3] = (this.h[3] + d) >>> 0;
+    this.h[4] = (this.h[4] + e) >>> 0;
+    this.h[5] = (this.h[5] + f) >>> 0;
+    this.h[6] = (this.h[6] + g) >>> 0;
+    this.h[7] = (this.h[7] + h) >>> 0;
+  }
+}
+
+export function deriveChunkIv(noncePrefix: Uint8Array, chunkIndex: number): Uint8Array {
+  if (noncePrefix.byteLength !== 8) {
+    throw new Error(`Expected 8-byte noncePrefix, got ${noncePrefix.byteLength}`);
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
+  }
+  const iv = new Uint8Array(12);
+  iv.set(noncePrefix, 0);
+  new DataView(iv.buffer).setUint32(8, chunkIndex, false);
+  return iv;
+}
+
+export function buildChunkAad(docId: string, chunkIndex: number, isLastChunk: boolean): Uint8Array {
+  return encodeCbor(['sorane.blob.chunk.v1', docId, chunkIndex, isLastChunk ? 1 : 0]);
+}
+
+async function* rechunkStream(
+  source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  chunkSize: number,
+): AsyncGenerator<{ chunk: Uint8Array; isLast: boolean }> {
+  let pending = new Uint8Array(0);
+  for await (const piece of source) {
+    if (piece.byteLength === 0) continue;
+    const combined = new Uint8Array(pending.byteLength + piece.byteLength);
+    combined.set(pending, 0);
+    combined.set(piece, pending.byteLength);
+    pending = combined;
+    while (pending.byteLength > chunkSize) {
+      yield { chunk: pending.subarray(0, chunkSize), isLast: false };
+      pending = pending.subarray(chunkSize);
+    }
+  }
+  yield { chunk: pending, isLast: true };
+}
+
+export interface EncryptedBlobChunk {
+  chunkIndex: number;
+  isLast: boolean;
+  encryptedChunk: Uint8Array;
+  sha256Base64: string;
+  sha256Hex: string;
+}
+
+export async function* encryptBlobChunks(
+  plainStream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  meta: { docId: string; filename: string; mimeType: string; chunkSize?: number },
+): AsyncGenerator<EncryptedBlobChunk, DeliveryBlobRef> {
+  const chunkSize = meta.chunkSize ?? DEFAULT_BLOB_CHUNK_SIZE;
+  if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error(`Invalid chunkSize: ${chunkSize}`);
+  }
+  const rawKey = crypto.getRandomValues(new Uint8Array(32));
+  const noncePrefix = crypto.getRandomValues(new Uint8Array(8));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(rawKey),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+
+  const plainHasher = new IncrementalSha256();
+  const cipherHasher = new IncrementalSha256();
+  let totalPlainBytes = 0;
+  let chunkIndex = 0;
+
+  for await (const { chunk, isLast } of rechunkStream(plainStream, chunkSize)) {
+    plainHasher.update(chunk);
+    totalPlainBytes += chunk.byteLength;
+    const iv = deriveChunkIv(noncePrefix, chunkIndex);
+    const aad = buildChunkAad(meta.docId, chunkIndex, isLast);
+    const encryptedChunk = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+        key,
+        toArrayBuffer(chunk),
+      ),
+    );
+    cipherHasher.update(encryptedChunk);
+    const chunkDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encryptedChunk)));
+    const sha256Base64 = btoa(String.fromCharCode(...chunkDigest));
+    const sha256HexStr = Array.from(chunkDigest, (b) => b.toString(16).padStart(2, '0')).join('');
+    yield {
+      chunkIndex,
+      isLast,
+      encryptedChunk,
+      sha256Base64,
+      sha256Hex: sha256HexStr,
+    };
+    chunkIndex += 1;
+  }
+
+  return {
+    blob_id: cipherHasher.digestHex(),
+    plain_sha256: plainHasher.digestHex(),
+    blob_key: base64UrlEncode(rawKey),
+    blob_iv: base64UrlEncode(noncePrefix),
+    filename: meta.filename,
+    mime_type: meta.mimeType,
+    size: totalPlainBytes,
+    chunk_size: chunkSize,
+    chunk_count: chunkIndex,
+  };
+}
+
+export async function* decryptBlobChunks(
+  encryptedChunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  ref: DeliveryBlobRef,
+  docId: string,
+): AsyncGenerator<Uint8Array> {
+  if (typeof ref.chunk_size !== 'number' || typeof ref.chunk_count !== 'number') {
+    throw new Error('DeliveryBlobRef is missing chunk_size / chunk_count');
+  }
+  const rawKey = base64UrlDecode(ref.blob_key);
+  const noncePrefix = base64UrlDecode(ref.blob_iv);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(rawKey),
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  );
+  const plainHasher = new IncrementalSha256();
+  const cipherHasher = new IncrementalSha256();
+  let chunkIndex = 0;
+
+  for await (const encChunk of encryptedChunks) {
+    if (chunkIndex >= ref.chunk_count) {
+      throw new Error(`Unexpected extra chunk at index ${chunkIndex} (expected ${ref.chunk_count})`);
+    }
+    const isLast = chunkIndex === ref.chunk_count - 1;
+    const iv = deriveChunkIv(noncePrefix, chunkIndex);
+    const aad = buildChunkAad(docId, chunkIndex, isLast);
+    cipherHasher.update(encChunk);
+    const plainChunk = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
+        key,
+        toArrayBuffer(encChunk),
+      ),
+    );
+    plainHasher.update(plainChunk);
+    yield plainChunk;
+    chunkIndex += 1;
+  }
+
+  if (chunkIndex !== ref.chunk_count) {
+    throw new Error(`Truncated blob stream: expected ${ref.chunk_count} chunks, got ${chunkIndex}`);
+  }
+  const actualBlobId = cipherHasher.digestHex();
+  if (actualBlobId !== ref.blob_id) {
+    throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);
+  }
+  const actualPlainSha256 = plainHasher.digestHex();
+  if (actualPlainSha256 !== ref.plain_sha256) {
+    throw new Error(`Decrypted blob SHA-256 mismatch: expected ${ref.plain_sha256}, got ${actualPlainSha256}`);
+  }
 }
 
 export async function encryptBlobBytes(
@@ -981,7 +1252,27 @@ export async function encryptBlobBytes(
 export async function decryptBlobBytes(
   encryptedBytes: Uint8Array,
   ref: DeliveryBlobRef,
+  docId?: string,
 ): Promise<Uint8Array> {
+  if (typeof ref.chunk_size === 'number' && typeof ref.chunk_count === 'number') {
+    if (!docId) {
+      throw new Error('docId is required to decrypt chunked blob');
+    }
+    const encChunkStride = ref.chunk_size + 16; // AES-GCM 16-byte tag per chunk
+    const chunks: Uint8Array[] = [];
+    for (let offset = 0; offset < encryptedBytes.byteLength; offset += encChunkStride) {
+      chunks.push(encryptedBytes.subarray(offset, Math.min(offset + encChunkStride, encryptedBytes.byteLength)));
+    }
+    if (chunks.length === 0 && ref.chunk_count === 1) {
+      chunks.push(encryptedBytes);
+    }
+    const plainChunks: Uint8Array[] = [];
+    for await (const plain of decryptBlobChunks(chunks, ref, docId)) {
+      plainChunks.push(plain);
+    }
+    return concatBytes(...plainChunks);
+  }
+
   const actualBlobId = await sha256Hex(encryptedBytes);
   if (actualBlobId !== ref.blob_id) {
     throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);

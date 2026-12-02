@@ -6,13 +6,16 @@ import { base64UrlEncode } from './cose-envelope.js';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
+  encryptBlobChunks,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
   signCoseSign1,
+  type DeliveryBlobRef,
   type DeliveryPrivateJwk,
   type DeliverySigningPrivateJwk,
   type DeliverySigningPublicJwk,
+  type EncryptedBlobChunk,
   type EndpointManifest,
   type RelayEndpoint,
   type SealedDeliveryEnvelope,
@@ -24,6 +27,12 @@ import {
   submitToDropRelay,
   type DropAuthOptions,
 } from './drop-transport.js';
+import type {
+  DeliveryReceiptCredential,
+  RecipientReceiptSubject,
+  RelayDeliveryReceiptSubject,
+  SubmissionReceiptSubject,
+} from './delivery-receipt.js';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -33,6 +42,7 @@ export interface RelayDeliveryAttempt {
   ok: boolean;
   status?: number;
   error?: string;
+  submissionReceipt?: DeliveryReceiptCredential<SubmissionReceiptSubject>;
 }
 
 export interface MultiRelaySubmitResult {
@@ -59,6 +69,7 @@ export async function deliverEnvelopeToRelays(
     mode?: 'fallback' | 'fanout';
     fetchImpl?: FetchLike;
     dropAuth?: DropAuthOptions;
+    auth?: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
   } = {},
 ): Promise<MultiRelaySubmitResult> {
   const mode = options.mode ?? 'fallback';
@@ -73,10 +84,14 @@ export async function deliverEnvelopeToRelays(
         return { url: relay.url, provider: relay.provider, ok: true, status: 200 };
       }
 
-      const endpoint = `${normalizeRelayBase(relay.url)}/submit`;
+      const base = normalizeRelayBase(relay.url);
+      const authHeaders = options.auth
+        ? await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, fetchImpl)
+        : {};
+      const endpoint = `${base}/submit`;
       const res = await fetchImpl(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', ...authHeaders },
         body: JSON.stringify({
           recipient_bucket: bucket,
           items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
@@ -85,7 +100,16 @@ export async function deliverEnvelopeToRelays(
       if (!res.ok) {
         return { url: relay.url, provider: relay.provider, ok: false, status: res.status };
       }
-      return { url: relay.url, provider: relay.provider, ok: true, status: res.status };
+      const json = (await res.json().catch(() => null)) as {
+        submission_receipt?: DeliveryReceiptCredential<SubmissionReceiptSubject>;
+      } | null;
+      return {
+        url: relay.url,
+        provider: relay.provider,
+        ok: true,
+        status: res.status,
+        ...(json?.submission_receipt ? { submissionReceipt: json.submission_receipt } : {}),
+      };
     } catch (err) {
       return {
         url: relay.url,
@@ -498,15 +522,20 @@ export async function ackInboxEnvelopes(
   envelopeIds: string[],
   options: {
     blobIds?: string[];
+    recipientReceipts?: Record<string, DeliveryReceiptCredential<RecipientReceiptSubject>>;
     fetchImpl?: FetchLike;
     dropAuth?: DropAuthOptions;
     processedStore?: ProcessedEnvelopeStore;
     nowMs?: () => number;
   } = {},
-): Promise<{ removed: number; blobsDeleted: number }> {
+): Promise<{
+  removed: number;
+  blobsDeleted: number;
+  deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>>;
+}> {
   const uniqueIds = Array.from(new Set(envelopeIds.filter((id) => /^[a-f0-9]{64}$/.test(id))));
   if (uniqueIds.length === 0) {
-    return { removed: 0, blobsDeleted: 0 };
+    return { removed: 0, blobsDeleted: 0, deliveryReceipts: [] };
   }
   const uniqueBlobs = Array.from(new Set((options.blobIds ?? []).filter((id) => /^[a-f0-9]{64}$/.test(id))));
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -514,6 +543,7 @@ export async function ackInboxEnvelopes(
   const recipientBucket = await keyHashFromDid(didJwkFromPublicJwk(rootPublicJwk));
   let removed = 0;
   let blobsDeleted = 0;
+  const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
   const pendingRelays: string[] = [];
 
   for (const relay of relays) {
@@ -544,12 +574,20 @@ export async function ackInboxEnvelopes(
         body: JSON.stringify({
           envelope_ids: uniqueIds,
           ...(uniqueBlobs.length > 0 ? { blob_ids: uniqueBlobs } : {}),
+          ...(options.recipientReceipts ? { recipient_receipts: options.recipientReceipts } : {}),
         }),
       });
       if (res.ok) {
-        const json = (await res.json()) as { removed?: number; blobs_deleted?: number };
+        const json = (await res.json()) as {
+          removed?: number;
+          blobs_deleted?: number;
+          delivery_receipts?: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>>;
+        };
         removed += Number(json.removed ?? 0);
         blobsDeleted += Number(json.blobs_deleted ?? 0);
+        if (Array.isArray(json.delivery_receipts)) {
+          deliveryReceipts.push(...json.delivery_receipts);
+        }
       } else {
         pendingRelays.push(relay.url);
       }
@@ -564,7 +602,86 @@ export async function ackInboxEnvelopes(
     }
   }
 
-  return { removed, blobsDeleted };
+  return { removed, blobsDeleted, deliveryReceipts };
+}
+
+export async function fetchDeliveryReceipts(
+  relay: RelayEndpoint,
+  envelopeId: string,
+  auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk },
+  fetchImpl: FetchLike = fetch,
+): Promise<{
+  envelope_id: string;
+  recipient_bucket: string;
+  sender_bucket?: string;
+  submission_receipt?: DeliveryReceiptCredential<SubmissionReceiptSubject>;
+  delivery_receipt?: DeliveryReceiptCredential<RelayDeliveryReceiptSubject>;
+  recipient_receipt?: DeliveryReceiptCredential<RecipientReceiptSubject>;
+}> {
+  if (!/^[a-f0-9]{64}$/.test(envelopeId)) {
+    throw new Error(`Invalid envelopeId: ${envelopeId}`);
+  }
+  const base = normalizeRelayBase(relay.url);
+  const headers = await buildChallengeHeaders(auth.rootPrivateJwk, auth.rootPublicJwk, base, fetchImpl);
+  const res = await fetchImpl(`${base}/receipts/${envelopeId}`, { method: 'GET', headers });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch receipts (${res.status})`);
+  }
+  return (await res.json()) as {
+    envelope_id: string;
+    recipient_bucket: string;
+    sender_bucket?: string;
+    submission_receipt?: DeliveryReceiptCredential<SubmissionReceiptSubject>;
+    delivery_receipt?: DeliveryReceiptCredential<RelayDeliveryReceiptSubject>;
+    recipient_receipt?: DeliveryReceiptCredential<RecipientReceiptSubject>;
+  };
+}
+
+export async function registerNotificationSubscription(
+  relay: RelayEndpoint,
+  subscription: {
+    channel: 'web_push' | 'webhook' | 'email_gateway';
+    endpoint: string;
+    p256dh?: string;
+    auth?: string;
+    webhook_secret?: string;
+    subscription_id?: string;
+  },
+  auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk },
+  fetchImpl: FetchLike = fetch,
+): Promise<{ subscription_id: string; channel: string; endpoint: string; created_at: number }> {
+  const base = normalizeRelayBase(relay.url);
+  const headers = await buildChallengeHeaders(auth.rootPrivateJwk, auth.rootPublicJwk, base, fetchImpl);
+  const res = await fetchImpl(`${base}/notifications/subscriptions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(subscription),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to register notification subscription (${res.status})`);
+  }
+  const json = (await res.json()) as {
+    subscription: { subscription_id: string; channel: string; endpoint: string; created_at: number };
+  };
+  return json.subscription;
+}
+
+export async function unregisterNotificationSubscription(
+  relay: RelayEndpoint,
+  subscriptionId: string,
+  auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk },
+  fetchImpl: FetchLike = fetch,
+): Promise<boolean> {
+  const base = normalizeRelayBase(relay.url);
+  const headers = await buildChallengeHeaders(auth.rootPrivateJwk, auth.rootPublicJwk, base, fetchImpl);
+  const res = await fetchImpl(`${base}/notifications/subscriptions`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ subscription_id: subscriptionId }),
+  });
+  if (!res.ok) return false;
+  const json = (await res.json()) as { deleted?: boolean };
+  return Boolean(json.deleted);
 }
 
 export async function deleteEncryptedBlobFromRelays(
@@ -625,6 +742,261 @@ export async function downloadEncryptedBlobFromRelays(
     }
   }
   throw new Error(`Unable to download blob ${blobId} from any relay`);
+}
+
+export async function uploadEncryptedBlobViaPresign(
+  relay: RelayEndpoint,
+  blobId: string,
+  encryptedBytes: Uint8Array,
+  options: {
+    fetchImpl?: FetchLike;
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    recipientBuckets?: string[];
+  },
+): Promise<{ blobId: string; method: 'presign' | 'direct' }> {
+  assertBlobId(blobId);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relay.url);
+  const recipientBuckets = (options.recipientBuckets ?? []).filter((b) => /^[a-f0-9]{64}$/.test(b));
+
+  const bodyCopy = new Uint8Array(encryptedBytes.byteLength);
+  bodyCopy.set(encryptedBytes);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bodyCopy.buffer));
+  const sha256Base64 = btoa(String.fromCharCode(...digest));
+
+  const challenge = await buildChallengeHeaders(
+    options.auth.rootPrivateJwk,
+    options.auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const presignRes = await fetchImpl(`${base}/blobs/presign-upload`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...challenge },
+    body: JSON.stringify({
+      blob_id: blobId,
+      size_bytes: encryptedBytes.byteLength,
+      sha256_base64: sha256Base64,
+      ...(recipientBuckets.length > 0 ? { recipients: recipientBuckets } : {}),
+    }),
+  });
+
+  if (presignRes.status === 501 || presignRes.status === 404) {
+    // Fallback to direct worker PUT for relays without S3 presign configured
+    const fallbackChallenge = await buildChallengeHeaders(
+      options.auth.rootPrivateJwk,
+      options.auth.rootPublicJwk,
+      base,
+      fetchImpl,
+    );
+    const putRes = await fetchImpl(`${base}/blobs/${blobId}`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        ...(recipientBuckets.length > 0 ? { 'x-delivery-recipients': recipientBuckets.join(',') } : {}),
+        ...fallbackChallenge,
+      },
+      body: bodyCopy.buffer,
+    });
+    if (!putRes.ok) {
+      throw new Error(`Fallback blob PUT failed: ${putRes.status}`);
+    }
+    return { blobId, method: 'direct' };
+  }
+
+  if (!presignRes.ok) {
+    throw new Error(`Presign upload failed: ${presignRes.status}`);
+  }
+  const presignJson = (await presignRes.json()) as {
+    upload_url: string;
+    required_headers?: Record<string, string>;
+  };
+  const s3Res = await fetchImpl(presignJson.upload_url, {
+    method: 'PUT',
+    headers: { ...(presignJson.required_headers ?? {}) },
+    body: bodyCopy.buffer,
+  });
+  if (!s3Res.ok) {
+    throw new Error(`S3 presigned PUT failed: ${s3Res.status}`);
+  }
+  return { blobId, method: 'presign' };
+}
+
+export async function downloadEncryptedBlobViaPresign(
+  relays: RelayEndpoint[],
+  blobId: string,
+  options: {
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+  },
+): Promise<Uint8Array> {
+  assertBlobId(blobId);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const targets = [...relays]
+    .filter((r) => !isAdHocDropProvider(r.provider))
+    .sort((a, b) => a.priority - b.priority);
+
+  for (const relay of targets) {
+    const base = normalizeRelayBase(relay.url);
+    try {
+      const challenge = await buildChallengeHeaders(
+        options.auth.rootPrivateJwk,
+        options.auth.rootPublicJwk,
+        base,
+        fetchImpl,
+      );
+      const presignRes = await fetchImpl(`${base}/blobs/${blobId}/presign-download`, {
+        method: 'GET',
+        headers: challenge,
+      });
+      if (presignRes.status === 501 || presignRes.status === 404) {
+        const directRes = await fetchImpl(`${base}/blobs/${blobId}`, { method: 'GET' });
+        if (directRes.ok) {
+          return new Uint8Array(await directRes.arrayBuffer());
+        }
+        continue;
+      }
+      if (!presignRes.ok) continue;
+      const { download_url } = (await presignRes.json()) as { download_url: string };
+      const s3Res = await fetchImpl(download_url, { method: 'GET' });
+      if (s3Res.ok) {
+        return new Uint8Array(await s3Res.arrayBuffer());
+      }
+    } catch {
+      // Try next mirror relay
+    }
+  }
+  throw new Error(`Unable to download blob ${blobId} from any relay`);
+}
+
+export async function uploadEncryptedBlobChunksViaMultipart(
+  relay: RelayEndpoint,
+  plainStream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  meta: { docId: string; filename: string; mimeType: string; totalPlainBytesEstimate: number; chunkSize?: number },
+  options: {
+    fetchImpl?: FetchLike;
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    recipientBuckets?: string[];
+  },
+): Promise<DeliveryBlobRef> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relay.url);
+  const recipientBuckets = (options.recipientBuckets ?? []).filter((b) => /^[a-f0-9]{64}$/.test(b));
+
+  // Pre-compute deterministic placeholder key or stream chunks after encrypting?
+  // Note: S3 multipart requires blob_id up front. When streaming unknown size or avoiding double-pass,
+  // callers can use a random 32-byte hex upload_key as blob_id or pass a deterministic hash.
+  // Here we generate encrypted chunks in a single pass using a temporary stream or 2-pass over File.slice().
+  const chunks: EncryptedBlobChunk[] = [];
+  const gen = encryptBlobChunks(plainStream, meta);
+  let ref: DeliveryBlobRef;
+  while (true) {
+    const step = await gen.next();
+    if (step.done) {
+      ref = step.value;
+      break;
+    }
+    chunks.push(step.value);
+  }
+
+  const totalCipherBytes = chunks.reduce((acc, c) => acc + c.encryptedChunk.byteLength, 0);
+  const initChallenge = await buildChallengeHeaders(
+    options.auth.rootPrivateJwk,
+    options.auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const initRes = await fetchImpl(`${base}/blobs/multipart/initiate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...initChallenge },
+    body: JSON.stringify({
+      blob_id: ref.blob_id,
+      total_size_bytes: totalCipherBytes,
+      ...(recipientBuckets.length > 0 ? { recipients: recipientBuckets } : {}),
+    }),
+  });
+  if (!initRes.ok) {
+    throw new Error(`Multipart initiate failed: ${initRes.status}`);
+  }
+  const { upload_id: uploadId } = (await initRes.json()) as { upload_id: string };
+
+  const completedParts: Array<{ part_number: number; etag: string }> = [];
+  try {
+    for (const chunk of chunks) {
+      const partNumber = chunk.chunkIndex + 1;
+      const partChallenge = await buildChallengeHeaders(
+        options.auth.rootPrivateJwk,
+        options.auth.rootPublicJwk,
+        base,
+        fetchImpl,
+      );
+      const partRes = await fetchImpl(`${base}/blobs/multipart/presign-part`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...partChallenge },
+        body: JSON.stringify({
+          blob_id: ref.blob_id,
+          upload_id: uploadId,
+          part_number: partNumber,
+          part_size_bytes: chunk.encryptedChunk.byteLength,
+          sha256_base64: chunk.sha256Base64,
+        }),
+      });
+      if (!partRes.ok) {
+        throw new Error(`Presign part ${partNumber} failed: ${partRes.status}`);
+      }
+      const { upload_url, required_headers } = (await partRes.json()) as {
+        upload_url: string;
+        required_headers?: Record<string, string>;
+      };
+      const copy = new Uint8Array(chunk.encryptedChunk.byteLength);
+      copy.set(chunk.encryptedChunk);
+      const s3Put = await fetchImpl(upload_url, {
+        method: 'PUT',
+        headers: { ...(required_headers ?? {}) },
+        body: copy.buffer,
+      });
+      if (!s3Put.ok) {
+        throw new Error(`S3 part ${partNumber} PUT failed: ${s3Put.status}`);
+      }
+      const etag = s3Put.headers.get('etag') ?? `"part-${partNumber}"`;
+      completedParts.push({ part_number: partNumber, etag });
+    }
+
+    const completeChallenge = await buildChallengeHeaders(
+      options.auth.rootPrivateJwk,
+      options.auth.rootPublicJwk,
+      base,
+      fetchImpl,
+    );
+    const completeRes = await fetchImpl(`${base}/blobs/multipart/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...completeChallenge },
+      body: JSON.stringify({
+        blob_id: ref.blob_id,
+        upload_id: uploadId,
+        parts: completedParts,
+      }),
+    });
+    if (!completeRes.ok) {
+      throw new Error(`Multipart complete failed: ${completeRes.status}`);
+    }
+    return ref;
+  } catch (err) {
+    const abortChallenge = await buildChallengeHeaders(
+      options.auth.rootPrivateJwk,
+      options.auth.rootPublicJwk,
+      base,
+      fetchImpl,
+    ).catch(() => null);
+    if (abortChallenge) {
+      await fetchImpl(`${base}/blobs/multipart/abort`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...abortChallenge },
+        body: JSON.stringify({ blob_id: ref.blob_id, upload_id: uploadId }),
+      }).catch(() => undefined);
+    }
+    throw err;
+  }
 }
 
 export type ThreadStatus =

@@ -253,6 +253,95 @@
         }
       }
     },
+    "/blobs/presign-upload": {
+      "post": {
+        "summary": "Issue S3-compatible Presigned PUT URL for direct client-to-storage encrypted blob upload (worker-bypassing)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Presigned PUT URL and required signed headers" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes | invalid_sha256_base64" },
+          "401": { "description": "unauthorized" },
+          "409": { "description": "blob_owned_by_another_key" },
+          "413": { "description": "payload_too_large" },
+          "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
+          "507": { "description": "blob_quota_exceeded | blob_store_full" }
+        }
+      }
+    },
+    "/blobs/multipart/initiate": {
+      "post": {
+        "summary": "Initiate S3-compatible multipart upload with quota reservation",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Multipart upload_id issued" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes" },
+          "401": { "description": "unauthorized" },
+          "409": { "description": "blob_owned_by_another_key" },
+          "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
+          "502": { "description": "s3_multipart_initiate_failed | s3_multipart_missing_upload_id" },
+          "507": { "description": "blob_quota_exceeded | blob_store_full" }
+        }
+      }
+    },
+    "/blobs/multipart/presign-part": {
+      "post": {
+        "summary": "Issue Presigned PUT URL for a single multipart upload part",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Presigned part PUT URL" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id | invalid_part_number | invalid_size_bytes | invalid_sha256_base64" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "blob_not_found" },
+          "501": { "description": "s3_presign_not_configured" }
+        }
+      }
+    },
+    "/blobs/multipart/complete": {
+      "post": {
+        "summary": "Complete S3-compatible multipart upload",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Multipart upload completed" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_multipart_complete | invalid_multipart_parts" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "blob_not_found" },
+          "501": { "description": "s3_presign_not_configured" },
+          "502": { "description": "s3_multipart_complete_failed" }
+        }
+      }
+    },
+    "/blobs/multipart/abort": {
+      "post": {
+        "summary": "Abort S3-compatible multipart upload and release quota reservation",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Multipart upload aborted" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "blob_not_found" },
+          "501": { "description": "s3_presign_not_configured" }
+        }
+      }
+    },
+    "/blobs/{blob_id}/presign-download": {
+      "get": {
+        "summary": "Issue S3-compatible Presigned GET URL for authorized owner or recipient",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Presigned GET URL" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "blob_not_found" },
+          "501": { "description": "s3_presign_not_configured" }
+        }
+      }
+    },
     "/blobs/{blob_id}": {
       "put": {
         "summary": "Upload content-addressed encrypted blob (max 25 MiB per blob, 200 MiB per owner key)",
@@ -318,15 +407,70 @@
         }
       }
     },
-    "/inbox/ack": {
-      "post": {
-        "summary": "Acknowledge/delete envelopes and optionally delete authorized associated blobs",
+    "/inbox/stream": {
+      "get": {
+        "summary": "Real-time Server-Sent Events stream for zero-knowledge inbox and receipt notifications",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
-          "200": { "description": "Envelopes acknowledged" },
-          "400": { "description": "invalid_envelope_ids" },
+          "200": { "description": "text/event-stream notification stream" },
+          "401": { "description": "unauthorized" }
+        }
+      }
+    },
+    "/inbox/ack": {
+      "post": {
+        "summary": "Acknowledge/delete envelopes, optionally attach recipient receipt VCs, and issue relay delivery receipt VCs",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Envelopes acknowledged and delivery receipts issued" },
+          "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt" },
           "401": { "description": "unauthorized" },
           "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/receipts/{envelope_id}": {
+      "get": {
+        "summary": "Retrieve eDelivery Verifiable Credentials (submission, relay delivery, and recipient receipts)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "envelope_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Receipt credentials for envelope_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "receipt_not_found" }
+        }
+      }
+    },
+    "/notifications/subscriptions": {
+      "get": {
+        "summary": "List zero-knowledge notification subscriptions for authenticated recipient",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Subscription list" },
+          "401": { "description": "unauthorized" }
+        }
+      },
+      "post": {
+        "summary": "Register Web Push, CloudEvents Webhook, or Email gateway notification subscription",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Subscription registered" },
+          "400": { "description": "invalid_json | invalid_notification_channel | invalid_notification_endpoint" },
+          "401": { "description": "unauthorized" },
+          "413": { "description": "payload_too_large" }
+        }
+      },
+      "delete": {
+        "summary": "Unregister a notification subscription",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Subscription deleted" },
+          "400": { "description": "invalid_subscription_id" },
+          "401": { "description": "unauthorized" },
+          "404": { "description": "subscription_not_found" }
         }
       }
     },

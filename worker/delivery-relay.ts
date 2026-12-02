@@ -5,6 +5,7 @@
 
 import {
   base64UrlDecodeBytes,
+  didJwkFromPublicJwk,
   keyHashFromDid,
   publicJwkFromDidJwk,
   sha256HexBytes,
@@ -13,6 +14,7 @@ import {
   verifySignedManifest,
   type EndpointManifest,
   type KeySuccessionCert,
+  type P256PublicJwk,
 } from '../protocol/delivery-verify.js';
 import {
   corporateAliasKey,
@@ -46,16 +48,44 @@ import {
   type DeliveryThreadStatus,
   type DeliveryThreadStore,
 } from './delivery-threads.js';
+import {
+  presignS3Url,
+  s3PresignConfigFromEnv,
+  signS3Request,
+  type S3PresignConfig,
+} from './s3-presign.js';
+import {
+  issueDeliveryReceiptCredential,
+  verifyDeliveryReceiptCredential,
+  type DeliveryReceiptCredential,
+  type ReceiptSigningPrivateJwk,
+  type RecipientReceiptSubject,
+  type RelayDeliveryReceiptSubject,
+  type SubmissionReceiptSubject,
+} from '../protocol/delivery-receipt.js';
+import {
+  dispatchZeroKnowledgeNotifications,
+  NotificationStreamHub,
+  type NotificationChannel,
+  type NotificationSubscriptionRecord,
+  type VapidConfig,
+} from './notification-dispatcher.js';
 
 export {
   parseTrustedIssuerJwksEnv,
   parseTrustedIssuersEnv,
   createMemoryDeliveryThreadStore,
+  s3PresignConfigFromEnv,
+  NotificationStreamHub,
   type DeliveryThreadMessage,
   type DeliveryThreadMessageKind,
   type DeliveryThreadRecord,
   type DeliveryThreadStatus,
   type DeliveryThreadStore,
+  type S3PresignConfig,
+  type NotificationChannel,
+  type NotificationSubscriptionRecord,
+  type VapidConfig,
 };
 
 export interface DeliveryEnvelopeInput {
@@ -142,9 +172,20 @@ export interface BlobPutLimits {
  */
 export type BlobPutOutcome = 'stored' | 'duplicate' | 'conflict' | 'quota' | 'full';
 
+export interface DeliveryBlobMeta {
+  owner: string;
+  recipients: string[];
+  sizeBytes: number;
+  expiresAt?: number;
+}
+
 export interface DeliveryBlobStore {
   put(blobId: string, bytes: Uint8Array, owner: string, limits: BlobPutLimits): Promise<BlobPutOutcome>;
   get(blobId: string): Promise<Uint8Array | null>;
+  /** Reserve quota and exclusive ownership for a direct S3 presigned upload without buffering bytes in the worker. */
+  reserveBlob?(blobId: string, owner: string, sizeBytes: number, limits: BlobPutLimits): Promise<BlobPutOutcome>;
+  /** Return ownership and recipient metadata for presigned download authorization. */
+  getBlobMeta?(blobId: string): Promise<DeliveryBlobMeta | null>;
   /** Bucket of the key that uploaded the blob; null if missing or uploaded before owners were recorded. */
   ownerOf(blobId: string): Promise<string | null>;
   /** True if `bucket` (uploader or uploader-authorized recipient) may delete `blobId`. */
@@ -159,6 +200,7 @@ const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 const MAX_BATCH_ITEMS = 50;
 const MAX_ENVELOPE_CHARS = 128 * 1024;
 const MAX_BLOB_BYTES = 25 * 1024 * 1024;
+export const MAX_PRESIGN_BLOB_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB single PUT limit for S3/R2
 // Per uploading key. Keys are free to mint, so this bounds one sender, not the store; the in-memory store has its own ceiling.
 export const MAX_BLOB_BYTES_PER_KEY = 200 * 1024 * 1024;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
@@ -444,45 +486,76 @@ async function verifyKeyChallenge(
 const defaultStore = createMemoryDeliveryRelayStore();
 
 export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): DeliveryBlobStore {
-  const blobs = new Map<string, { bytes: Uint8Array; owner: string; recipients: Set<string>; expiresAt?: number }>();
+  const blobs = new Map<
+    string,
+    { bytes: Uint8Array; sizeBytes: number; owner: string; recipients: Set<string>; expiresAt?: number }
+  >();
   const ownerBytes = new Map<string, number>();
   let totalBytes = 0;
   const deleteEntry = (blobId: string): boolean => {
     const entry = blobs.get(blobId);
     if (!entry) return false;
     blobs.delete(blobId);
-    totalBytes -= entry.bytes.byteLength;
-    const left = (ownerBytes.get(entry.owner) ?? 0) - entry.bytes.byteLength;
+    totalBytes -= entry.sizeBytes;
+    const left = (ownerBytes.get(entry.owner) ?? 0) - entry.sizeBytes;
     if (left > 0) ownerBytes.set(entry.owner, left);
     else ownerBytes.delete(entry.owner);
     return true;
   };
+  const reserveOrPut = (
+    blobId: string,
+    bytes: Uint8Array,
+    sizeBytes: number,
+    owner: string,
+    limits: BlobPutLimits,
+  ): BlobPutOutcome => {
+    const existing = blobs.get(blobId);
+    if (existing) {
+      if (existing.owner !== owner) return 'conflict';
+      if (limits.recipients) {
+        for (const r of limits.recipients) existing.recipients.add(r);
+      }
+      if (bytes.byteLength > 0 && existing.bytes.byteLength === 0) {
+        existing.bytes = bytes;
+      }
+      return 'duplicate';
+    }
+    const used = ownerBytes.get(owner) ?? 0;
+    if (used + sizeBytes > limits.maxOwnerBytes) return 'quota';
+    if (totalBytes + sizeBytes > maxTotalBytes) return 'full';
+    blobs.set(blobId, {
+      bytes,
+      sizeBytes,
+      owner,
+      recipients: new Set(limits.recipients ?? []),
+      expiresAt: limits.expiresAt,
+    });
+    ownerBytes.set(owner, used + sizeBytes);
+    totalBytes += sizeBytes;
+    return 'stored';
+  };
   return {
     // No await inside: the check and the write happen in one turn, so concurrent uploads cannot interleave.
     async put(blobId, bytes, owner, limits) {
-      const existing = blobs.get(blobId);
-      if (existing) {
-        if (existing.owner !== owner) return 'conflict';
-        if (limits.recipients) {
-          for (const r of limits.recipients) existing.recipients.add(r);
-        }
-        return 'duplicate';
-      }
-      const used = ownerBytes.get(owner) ?? 0;
-      if (used + bytes.byteLength > limits.maxOwnerBytes) return 'quota';
-      if (totalBytes + bytes.byteLength > maxTotalBytes) return 'full';
-      blobs.set(blobId, {
-        bytes,
-        owner,
-        recipients: new Set(limits.recipients ?? []),
-        expiresAt: limits.expiresAt,
-      });
-      ownerBytes.set(owner, used + bytes.byteLength);
-      totalBytes += bytes.byteLength;
-      return 'stored';
+      return reserveOrPut(blobId, bytes, bytes.byteLength, owner, limits);
+    },
+    async reserveBlob(blobId, owner, sizeBytes, limits) {
+      return reserveOrPut(blobId, new Uint8Array(0), sizeBytes, owner, limits);
+    },
+    async getBlobMeta(blobId) {
+      const entry = blobs.get(blobId);
+      if (!entry) return null;
+      return {
+        owner: entry.owner,
+        recipients: Array.from(entry.recipients),
+        sizeBytes: entry.sizeBytes,
+        expiresAt: entry.expiresAt,
+      };
     },
     async get(blobId) {
-      return blobs.get(blobId)?.bytes ?? null;
+      const entry = blobs.get(blobId);
+      if (!entry || entry.bytes.byteLength === 0) return null;
+      return entry.bytes;
     },
     async ownerOf(blobId) {
       return blobs.get(blobId)?.owner ?? null;
@@ -524,8 +597,115 @@ export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): Delive
   };
 }
 
+export interface DeliveryNotificationStore {
+  putSubscription(record: NotificationSubscriptionRecord): Promise<void>;
+  listSubscriptions(recipientBucket: string): Promise<NotificationSubscriptionRecord[]>;
+  deleteSubscription(recipientBucket: string, subscriptionId: string): Promise<boolean>;
+}
+
+export interface DeliveryReceiptRecord {
+  envelope_id: string;
+  recipient_bucket: string;
+  sender_bucket?: string;
+  submission_receipt?: DeliveryReceiptCredential<SubmissionReceiptSubject>;
+  delivery_receipt?: DeliveryReceiptCredential<RelayDeliveryReceiptSubject>;
+  recipient_receipt?: DeliveryReceiptCredential<RecipientReceiptSubject>;
+  updated_at: number;
+}
+
+export interface DeliveryReceiptStore {
+  upsertReceipt(
+    envelopeId: string,
+    patch: Partial<Omit<DeliveryReceiptRecord, 'envelope_id'>> & { recipient_bucket: string; updated_at: number },
+  ): Promise<DeliveryReceiptRecord>;
+  getReceipts(envelopeId: string): Promise<DeliveryReceiptRecord | null>;
+}
+
+export function createMemoryNotificationStore(): DeliveryNotificationStore {
+  const subs = new Map<string, Map<string, NotificationSubscriptionRecord>>();
+  return {
+    async putSubscription(record) {
+      let bucketMap = subs.get(record.recipient_bucket);
+      if (!bucketMap) {
+        bucketMap = new Map();
+        subs.set(record.recipient_bucket, bucketMap);
+      }
+      bucketMap.set(record.subscription_id, record);
+    },
+    async listSubscriptions(recipientBucket) {
+      const bucketMap = subs.get(recipientBucket);
+      return bucketMap ? Array.from(bucketMap.values()) : [];
+    },
+    async deleteSubscription(recipientBucket, subscriptionId) {
+      const bucketMap = subs.get(recipientBucket);
+      if (!bucketMap) return false;
+      return bucketMap.delete(subscriptionId);
+    },
+  };
+}
+
+export function createMemoryReceiptStore(): DeliveryReceiptStore {
+  const receipts = new Map<string, DeliveryReceiptRecord>();
+  return {
+    async upsertReceipt(envelopeId, patch) {
+      const existing = receipts.get(envelopeId);
+      const merged: DeliveryReceiptRecord = {
+        envelope_id: envelopeId,
+        recipient_bucket: patch.recipient_bucket,
+        sender_bucket: patch.sender_bucket ?? existing?.sender_bucket,
+        submission_receipt: patch.submission_receipt ?? existing?.submission_receipt,
+        delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt,
+        recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
+        updated_at: patch.updated_at,
+      };
+      receipts.set(envelopeId, merged);
+      return merged;
+    },
+    async getReceipts(envelopeId) {
+      return receipts.get(envelopeId) ?? null;
+    },
+  };
+}
+
+export interface RelaySigningKeyPair {
+  did: string;
+  publicJwk: P256PublicJwk;
+  privateJwk: ReceiptSigningPrivateJwk;
+}
+
 const defaultBlobStore = createMemoryBlobStore();
 const defaultThreadStore = createMemoryDeliveryThreadStore();
+const defaultNotificationStore = createMemoryNotificationStore();
+const defaultReceiptStore = createMemoryReceiptStore();
+const defaultStreamHub = new NotificationStreamHub();
+let cachedEphemeralRelayKey: Promise<RelaySigningKeyPair> | null = null;
+
+async function resolveRelaySigningKey(explicit?: RelaySigningKeyPair): Promise<RelaySigningKeyPair> {
+  if (explicit) return explicit;
+  if (!cachedEphemeralRelayKey) {
+    cachedEphemeralRelayKey = (async () => {
+      const pair = (await crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        true,
+        ['sign', 'verify'],
+      )) as CryptoKeyPair;
+      const pubRaw = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
+      const publicJwk: P256PublicJwk = {
+        kty: 'EC',
+        crv: 'P-256',
+        x: String(pubRaw.x),
+        y: String(pubRaw.y),
+      };
+      const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as ReceiptSigningPrivateJwk;
+      return {
+        did: didJwkFromPublicJwk(publicJwk),
+        publicJwk,
+        privateJwk,
+      };
+    })();
+  }
+  return cachedEphemeralRelayKey;
+}
 
 export interface DeliveryRelayOptions {
   fetchImpl?: FetchLike;
@@ -533,7 +713,18 @@ export interface DeliveryRelayOptions {
   blobStore?: DeliveryBlobStore;
   /** Per-key blob byte cap (defaults to MAX_BLOB_BYTES_PER_KEY). */
   maxBlobBytesPerKey?: number;
+  /** S3-compatible endpoint config for worker-bypassing presigned upload/download URLs. */
+  s3Presign?: S3PresignConfig;
+  /** Maximum object size allowed for presigned uploads (defaults to MAX_PRESIGN_BLOB_BYTES). */
+  maxPresignBlobBytes?: number;
+  /** Presigned URL TTL in seconds (defaults to 300). */
+  presignTtlSec?: number;
   threadStore?: DeliveryThreadStore;
+  notificationStore?: DeliveryNotificationStore;
+  receiptStore?: DeliveryReceiptStore;
+  streamHub?: NotificationStreamHub;
+  vapid?: VapidConfig;
+  relaySigningKey?: RelaySigningKeyPair;
   oidcJwks?: OidcJwks;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -567,7 +758,19 @@ export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> |
 
 export function deliveryRelayOptionsFromEnv(
   env: Record<string, unknown>,
-  extra: Pick<DeliveryRelayOptions, 'blobStore' | 'threadStore' | 'trustedIssuerJwks' | 'trustedIssuers' | 'tenantAuthTokens' | 'blindAliasReadToken' | 'oidcAudience'> = {},
+  extra: Pick<
+    DeliveryRelayOptions,
+    | 'blobStore'
+    | 'threadStore'
+    | 'notificationStore'
+    | 'receiptStore'
+    | 's3Presign'
+    | 'trustedIssuerJwks'
+    | 'trustedIssuers'
+    | 'tenantAuthTokens'
+    | 'blindAliasReadToken'
+    | 'oidcAudience'
+  > = {},
 ): DeliveryRelayOptions {
   const jwksRaw = typeof env.VC_TRUSTED_ISSUER_JWKS === 'string' ? env.VC_TRUSTED_ISSUER_JWKS : undefined;
   const issuersRaw = typeof env.TRUSTED_VC_ISSUERS === 'string' ? env.TRUSTED_VC_ISSUERS : undefined;
@@ -578,9 +781,13 @@ export function deliveryRelayOptionsFromEnv(
   const oidcAudienceRaw = typeof env.GOOGLE_OAUTH_CLIENT_ID === 'string' && env.GOOGLE_OAUTH_CLIENT_ID.trim()
     ? env.GOOGLE_OAUTH_CLIENT_ID.trim()
     : undefined;
+  const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
+    ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
+    ...(extra.receiptStore ? { receiptStore: extra.receiptStore } : {}),
+    ...(s3Presign ? { s3Presign } : {}),
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
@@ -606,6 +813,329 @@ export async function dispatchDeliveryRelay(
   const blobStore = options.blobStore ?? defaultBlobStore;
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
+
+  const deleteS3BlobIfConfigured = async (blobId: string): Promise<void> => {
+    if (!options.s3Presign) return;
+    try {
+      const signed = await signS3Request(options.s3Presign, {
+        method: 'DELETE',
+        key: `blobs/${blobId}`,
+        nowMs,
+      });
+      const fetchFn = options.fetchImpl ?? fetch;
+      await fetchFn(signed.url, { method: 'DELETE', headers: signed.headers });
+    } catch {
+      // Best-effort S3 cleanup; lifecycle rules cover transient failures.
+    }
+  };
+
+  if (url.pathname === '/api/delivery/v1/blobs/presign-upload' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) {
+      return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    }
+    const body = await readJsonObject(request, 64 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
+    if (!HEX_SHA256_RE.test(blobId)) {
+      return jsonResponse({ error: 'invalid_blob_id' }, 400);
+    }
+    const sizeBytes = typeof body.size_bytes === 'number' ? body.size_bytes : NaN;
+    const maxPresign = options.maxPresignBlobBytes ?? MAX_PRESIGN_BLOB_BYTES;
+    if (!Number.isInteger(sizeBytes) || sizeBytes <= 0) {
+      return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+    }
+    if (sizeBytes > maxPresign) {
+      return jsonResponse({ error: 'payload_too_large' }, 413);
+    }
+    const sha256Base64 = typeof body.sha256_base64 === 'string' ? body.sha256_base64.trim() : '';
+    if (sha256Base64 && !/^[A-Za-z0-9+/]{43}=$/.test(sha256Base64)) {
+      return jsonResponse({ error: 'invalid_sha256_base64' }, 400);
+    }
+
+    const recipients = Array.isArray(body.recipients)
+      ? body.recipients
+          .filter((r): r is string => typeof r === 'string')
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => HEX_SHA256_RE.test(s))
+          .slice(0, 16)
+      : [];
+
+    await blobStore.pruneExpired?.(nowMs);
+    if (!blobStore.reserveBlob) {
+      return jsonResponse({ error: 'blob_store_does_not_support_reservation' }, 501);
+    }
+    const outcome = await blobStore.reserveBlob(blobId, auth.bucket, sizeBytes, {
+      maxOwnerBytes: options.maxBlobBytesPerKey ?? MAX_BLOB_BYTES_PER_KEY,
+      ...(recipients.length > 0 ? { recipients } : {}),
+      expiresAt: nowMs + DEFAULT_DELIVERY_TTL_MS,
+    });
+    if (outcome === 'conflict') return jsonResponse({ error: 'blob_owned_by_another_key' }, 409);
+    if (outcome === 'quota') return jsonResponse({ error: 'blob_quota_exceeded' }, 507);
+    if (outcome === 'full') return jsonResponse({ error: 'blob_store_full' }, 507);
+
+    const signedHeaders: Record<string, string> = {
+      'content-length': String(sizeBytes),
+      ...(sha256Base64 ? { 'x-amz-checksum-sha256': sha256Base64 } : {}),
+    };
+    const presigned = await presignS3Url(options.s3Presign, {
+      method: 'PUT',
+      key: `blobs/${blobId}`,
+      expiresInSec: options.presignTtlSec ?? 300,
+      signedHeaders,
+      nowMs,
+    });
+    return jsonResponse(
+      {
+        ok: true,
+        blob_id: blobId,
+        status: outcome,
+        method: 'PUT',
+        upload_url: presigned.url,
+        required_headers: presigned.signedHeaders,
+        expires_at: presigned.expiresAt,
+      },
+      200,
+    );
+  }
+
+  if (url.pathname === '/api/delivery/v1/blobs/multipart/initiate' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    const body = await readJsonObject(request, 64 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
+    if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
+    const totalSize = typeof body.total_size_bytes === 'number' ? body.total_size_bytes : NaN;
+    if (!Number.isInteger(totalSize) || totalSize <= 0) return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+
+    const recipients = Array.isArray(body.recipients)
+      ? body.recipients
+          .filter((r): r is string => typeof r === 'string')
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => HEX_SHA256_RE.test(s))
+          .slice(0, 16)
+      : [];
+
+    await blobStore.pruneExpired?.(nowMs);
+    if (!blobStore.reserveBlob) {
+      return jsonResponse({ error: 'blob_store_does_not_support_reservation' }, 501);
+    }
+    const outcome = await blobStore.reserveBlob(blobId, auth.bucket, totalSize, {
+      maxOwnerBytes: options.maxBlobBytesPerKey ?? MAX_BLOB_BYTES_PER_KEY,
+      ...(recipients.length > 0 ? { recipients } : {}),
+      expiresAt: nowMs + DEFAULT_DELIVERY_TTL_MS,
+    });
+    if (outcome === 'conflict') return jsonResponse({ error: 'blob_owned_by_another_key' }, 409);
+    if (outcome === 'quota') return jsonResponse({ error: 'blob_quota_exceeded' }, 507);
+    if (outcome === 'full') return jsonResponse({ error: 'blob_store_full' }, 507);
+
+    const signed = await signS3Request(options.s3Presign, {
+      method: 'POST',
+      key: `blobs/${blobId}`,
+      queryParams: { uploads: '' },
+      nowMs,
+    });
+    const fetchFn = options.fetchImpl ?? fetch;
+    const s3Res = await fetchFn(signed.url, { method: 'POST', headers: signed.headers });
+    if (!s3Res.ok) {
+      await blobStore.delete(blobId);
+      return jsonResponse({ error: 's3_multipart_initiate_failed', status: s3Res.status }, 502);
+    }
+    const xml = await s3Res.text();
+    const match = xml.match(/<UploadId>([^<]+)<\/UploadId>/);
+    if (!match) {
+      await blobStore.delete(blobId);
+      return jsonResponse({ error: 's3_multipart_missing_upload_id' }, 502);
+    }
+    return jsonResponse({ ok: true, blob_id: blobId, upload_id: match[1], status: outcome }, 200);
+  }
+
+  if (url.pathname === '/api/delivery/v1/blobs/multipart/presign-part' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    const body = await readJsonObject(request, 16 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
+    const uploadId = typeof body.upload_id === 'string' ? body.upload_id.trim() : '';
+    const partNumber = typeof body.part_number === 'number' ? body.part_number : NaN;
+    const partSizeBytes = typeof body.part_size_bytes === 'number' ? body.part_size_bytes : NaN;
+    if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
+    if (!uploadId) return jsonResponse({ error: 'invalid_upload_id' }, 400);
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      return jsonResponse({ error: 'invalid_part_number' }, 400);
+    }
+    if (!Number.isInteger(partSizeBytes) || partSizeBytes <= 0) {
+      return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+    }
+    const sha256Base64 = typeof body.sha256_base64 === 'string' ? body.sha256_base64.trim() : '';
+    if (sha256Base64 && !/^[A-Za-z0-9+/]{43}=$/.test(sha256Base64)) {
+      return jsonResponse({ error: 'invalid_sha256_base64' }, 400);
+    }
+    const owner = await blobStore.ownerOf(blobId);
+    if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+    if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
+
+    const presigned = await presignS3Url(options.s3Presign, {
+      method: 'PUT',
+      key: `blobs/${blobId}`,
+      queryParams: { partNumber: String(partNumber), uploadId },
+      expiresInSec: options.presignTtlSec ?? 300,
+      signedHeaders: {
+        'content-length': String(partSizeBytes),
+        ...(sha256Base64 ? { 'x-amz-checksum-sha256': sha256Base64 } : {}),
+      },
+      nowMs,
+    });
+    return jsonResponse(
+      {
+        ok: true,
+        blob_id: blobId,
+        part_number: partNumber,
+        method: 'PUT',
+        upload_url: presigned.url,
+        required_headers: presigned.signedHeaders,
+        expires_at: presigned.expiresAt,
+      },
+      200,
+    );
+  }
+
+  if (url.pathname === '/api/delivery/v1/blobs/multipart/complete' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    const body = await readJsonObject(request, 512 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
+    const uploadId = typeof body.upload_id === 'string' ? body.upload_id.trim() : '';
+    const parts = Array.isArray(body.parts) ? body.parts : [];
+    if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
+    if (!uploadId || parts.length === 0) return jsonResponse({ error: 'invalid_multipart_complete' }, 400);
+
+    const owner = await blobStore.ownerOf(blobId);
+    if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+    if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
+
+    const escapeXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const partsXml = parts
+      .map((p) => {
+        const num = Number((p as { part_number?: unknown }).part_number);
+        const etag = String((p as { etag?: unknown }).etag ?? '');
+        if (!Number.isInteger(num) || num < 1 || !etag) return '';
+        return `<Part><PartNumber>${num}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`;
+      })
+      .filter(Boolean)
+      .join('');
+    if (!partsXml) return jsonResponse({ error: 'invalid_multipart_parts' }, 400);
+
+    const xmlBody = `<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
+    const signed = await signS3Request(options.s3Presign, {
+      method: 'POST',
+      key: `blobs/${blobId}`,
+      queryParams: { uploadId },
+      headers: { 'content-type': 'application/xml' },
+      body: xmlBody,
+      nowMs,
+    });
+    const fetchFn = options.fetchImpl ?? fetch;
+    const s3Res = await fetchFn(signed.url, { method: 'POST', headers: signed.headers, body: xmlBody });
+    if (!s3Res.ok) {
+      return jsonResponse({ error: 's3_multipart_complete_failed', status: s3Res.status }, 502);
+    }
+    return jsonResponse({ ok: true, blob_id: blobId }, 200);
+  }
+
+  if (url.pathname === '/api/delivery/v1/blobs/multipart/abort' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    const body = await readJsonObject(request, 16 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
+    const uploadId = typeof body.upload_id === 'string' ? body.upload_id.trim() : '';
+    if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
+    if (!uploadId) return jsonResponse({ error: 'invalid_upload_id' }, 400);
+
+    const owner = await blobStore.ownerOf(blobId);
+    if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+    if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
+
+    const signed = await signS3Request(options.s3Presign, {
+      method: 'DELETE',
+      key: `blobs/${blobId}`,
+      queryParams: { uploadId },
+      nowMs,
+    });
+    const fetchFn = options.fetchImpl ?? fetch;
+    await fetchFn(signed.url, { method: 'DELETE', headers: signed.headers }).catch(() => undefined);
+    await blobStore.delete(blobId);
+    return jsonResponse({ ok: true, blob_id: blobId, aborted: true }, 200);
+  }
+
+  const presignDownloadMatch = url.pathname.match(/^\/api\/delivery\/v1\/blobs\/([a-f0-9]{64})\/presign-download$/);
+  if (presignDownloadMatch && request.method === 'GET') {
+    const blobId = presignDownloadMatch[1];
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (!options.s3Presign) {
+      return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    }
+    const meta = blobStore.getBlobMeta ? await blobStore.getBlobMeta(blobId) : null;
+    if (!meta) {
+      const owner = await blobStore.ownerOf(blobId);
+      if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+      const allowed = blobStore.canDelete ? await blobStore.canDelete(blobId, auth.bucket) : owner === auth.bucket;
+      if (!allowed) return jsonResponse({ error: 'forbidden' }, 403);
+    } else if (meta.owner !== auth.bucket && !meta.recipients.includes(auth.bucket)) {
+      return jsonResponse({ error: 'forbidden' }, 403);
+    }
+
+    const presigned = await presignS3Url(options.s3Presign, {
+      method: 'GET',
+      key: `blobs/${blobId}`,
+      expiresInSec: options.presignTtlSec ?? 300,
+      nowMs,
+    });
+    return jsonResponse(
+      {
+        ok: true,
+        blob_id: blobId,
+        method: 'GET',
+        download_url: presigned.url,
+        expires_at: presigned.expiresAt,
+      },
+      200,
+    );
+  }
 
   const blobMatch = url.pathname.match(/^\/api\/delivery\/v1\/blobs\/([a-f0-9]{64})$/);
   if (blobMatch) {
@@ -666,6 +1196,9 @@ export async function dispatchDeliveryRelay(
         : owner === auth.bucket;
       if (!allowed) return jsonResponse({ error: 'forbidden' }, 403);
       const deleted = await blobStore.delete(blobId);
+      if (deleted) {
+        await deleteS3BlobIfConfigured(blobId);
+      }
       return jsonResponse({ ok: true, deleted }, 200);
     }
   }
@@ -1426,7 +1959,19 @@ export async function dispatchDeliveryRelay(
     }, 200);
   }
 
+  const notificationStore = options.notificationStore ?? defaultNotificationStore;
+  const receiptStore = options.receiptStore ?? defaultReceiptStore;
+  const streamHub = options.streamHub ?? defaultStreamHub;
+  const relayBaseUrl = `${url.origin}/api/delivery/v1`;
+
   if (url.pathname === '/api/delivery/v1/submit' && request.method === 'POST') {
+    let senderBucket: string | undefined;
+    if (request.headers.get('x-delivery-did') || request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')) {
+      const senderAuth = await verifyKeyChallenge(request, store, nowMs);
+      if (!senderAuth.ok) return senderAuth.response;
+      senderBucket = senderAuth.bucket;
+    }
+
     const body = await readJsonObject(request, 2 * 1024 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -1459,7 +2004,63 @@ export async function dispatchDeliveryRelay(
     }
 
     const result = await store.putEnvelopes(recipientBucket, validItems, nowMs);
-    return jsonResponse({ ok: true, recipient_bucket: recipientBucket, ...result }, 200);
+
+    const relayKey = await resolveRelaySigningKey(options.relaySigningKey);
+    const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
+    for (const item of validItems) {
+      const existingRec = await receiptStore.getReceipts(item.envelope_id);
+      if (existingRec?.submission_receipt) {
+        submissionReceipts.push(existingRec.submission_receipt);
+        continue;
+      }
+      const vc = await issueDeliveryReceiptCredential<SubmissionReceiptSubject>({
+        receiptType: 'SubmissionReceiptCredential',
+        subject: {
+          id: senderBucket ?? recipientBucket,
+          envelope_id: item.envelope_id,
+          recipient_bucket: recipientBucket,
+          submitted_at: nowMs,
+          relay_url: relayBaseUrl,
+          ...(senderBucket ? { sender_bucket: senderBucket } : {}),
+        },
+        issuerPrivateJwk: relayKey.privateJwk,
+        issuerPublicJwk: relayKey.publicJwk,
+        issuedAtMs: nowMs,
+      });
+      await receiptStore.upsertReceipt(item.envelope_id, {
+        recipient_bucket: recipientBucket,
+        ...(senderBucket ? { sender_bucket: senderBucket } : {}),
+        submission_receipt: vc,
+        updated_at: nowMs,
+      });
+      submissionReceipts.push(vc);
+    }
+
+    if (result.accepted.length > 0) {
+      const subs = await notificationStore.listSubscriptions(recipientBucket);
+      await dispatchZeroKnowledgeNotifications(
+        subs,
+        {
+          type: 'dev.sorane.delivery.inbox.updated',
+          recipient_bucket: recipientBucket,
+          envelope_ids: result.accepted,
+          timestamp_ms: nowMs,
+          relay_url: relayBaseUrl,
+        },
+        { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub },
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        recipient_bucket: recipientBucket,
+        ...result,
+        submission_receipt: submissionReceipts[0],
+        submission_receipts: submissionReceipts,
+      },
+      200,
+    );
   }
 
   if (url.pathname === '/api/delivery/v1/inbox' && request.method === 'GET') {
@@ -1472,10 +2073,37 @@ export async function dispatchDeliveryRelay(
     return jsonResponse({ recipient_did: auth.did, recipient_bucket: auth.bucket, items }, 200);
   }
 
+  if (url.pathname === '/api/delivery/v1/inbox/stream' && request.method === 'GET') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    let unsubscribe: (() => void) | null = null;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(enc.encode(`: connected ${auth.bucket}\n\n`));
+        unsubscribe = streamHub.subscribe(auth.bucket, (chunk) => {
+          controller.enqueue(chunk);
+        });
+      },
+      cancel() {
+        unsubscribe?.();
+        unsubscribe = null;
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-store',
+        ...CORS_HEADERS,
+      },
+    });
+  }
+
   if (url.pathname === '/api/delivery/v1/inbox/ack' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
-    const body = await readJsonObject(request, 64 * 1024).catch((err) => {
+    const body = await readJsonObject(request, 256 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
     });
@@ -1486,6 +2114,32 @@ export async function dispatchDeliveryRelay(
     const ids = body.envelope_ids
       .filter((id): id is string => typeof id === 'string' && HEX_SHA256_RE.test(id))
       .slice(0, MAX_BATCH_ITEMS);
+
+    // Validate optional recipient-signed end-to-end receipt VCs before mutating state
+    const validatedRecipientReceipts = new Map<string, DeliveryReceiptCredential<RecipientReceiptSubject>>();
+    const rawReceipts =
+      body.recipient_receipts && typeof body.recipient_receipts === 'object' && !Array.isArray(body.recipient_receipts)
+        ? (body.recipient_receipts as Record<string, unknown>)
+        : body.recipient_receipt && ids.length === 1
+          ? { [ids[0]]: body.recipient_receipt }
+          : null;
+    if (rawReceipts) {
+      for (const [eid, rawVc] of Object.entries(rawReceipts)) {
+        if (!HEX_SHA256_RE.test(eid)) continue;
+        const vc = rawVc as DeliveryReceiptCredential<RecipientReceiptSubject>;
+        const check = await verifyDeliveryReceiptCredential(vc);
+        if (
+          !check.valid
+          || check.receiptType !== 'RecipientReceiptCredential'
+          || vc.issuer !== auth.did
+          || vc.credentialSubject?.envelope_id !== eid
+        ) {
+          return jsonResponse({ error: 'invalid_recipient_receipt', envelope_id: eid }, 400);
+        }
+        validatedRecipientReceipts.set(eid, vc);
+      }
+    }
+
     const removed = await store.ackEnvelopes(auth.bucket, ids);
     let blobsDeleted = 0;
     if (removed > 0 && Array.isArray(body.blob_ids)) {
@@ -1495,7 +2149,10 @@ export async function dispatchDeliveryRelay(
       for (const blobId of blobIds) {
         if (blobStore.ackRecipient) {
           const outcome = await blobStore.ackRecipient(blobId, auth.bucket);
-          if (outcome === 'deleted') blobsDeleted++;
+          if (outcome === 'deleted') {
+            blobsDeleted++;
+            await deleteS3BlobIfConfigured(blobId);
+          }
           continue;
         }
         const owner = await blobStore.ownerOf(blobId);
@@ -1505,10 +2162,141 @@ export async function dispatchDeliveryRelay(
           : owner === auth.bucket;
         if (allowed && (await blobStore.delete(blobId))) {
           blobsDeleted++;
+          await deleteS3BlobIfConfigured(blobId);
         }
       }
     }
-    return jsonResponse({ ok: true, removed, blobs_deleted: blobsDeleted }, 200);
+
+    const relayKey = await resolveRelaySigningKey(options.relaySigningKey);
+    const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
+    const senderNotifyMap = new Map<string, string[]>();
+    if (removed > 0) {
+      for (const eid of ids) {
+        const deliveryVc = await issueDeliveryReceiptCredential<RelayDeliveryReceiptSubject>({
+          receiptType: 'RelayDeliveryReceiptCredential',
+          subject: {
+            id: auth.bucket,
+            envelope_id: eid,
+            recipient_bucket: auth.bucket,
+            acked_at: nowMs,
+            relay_url: relayBaseUrl,
+          },
+          issuerPrivateJwk: relayKey.privateJwk,
+          issuerPublicJwk: relayKey.publicJwk,
+          issuedAtMs: nowMs,
+        });
+        const saved = await receiptStore.upsertReceipt(eid, {
+          recipient_bucket: auth.bucket,
+          delivery_receipt: deliveryVc,
+          ...(validatedRecipientReceipts.has(eid)
+            ? { recipient_receipt: validatedRecipientReceipts.get(eid) }
+            : {}),
+          updated_at: nowMs,
+        });
+        deliveryReceipts.push(deliveryVc);
+        if (saved.sender_bucket) {
+          const list = senderNotifyMap.get(saved.sender_bucket) ?? [];
+          list.push(eid);
+          senderNotifyMap.set(saved.sender_bucket, list);
+        }
+      }
+      for (const [senderBucket, eids] of senderNotifyMap.entries()) {
+        const subs = await notificationStore.listSubscriptions(senderBucket);
+        await dispatchZeroKnowledgeNotifications(
+          subs,
+          {
+            type: 'dev.sorane.delivery.receipt.issued',
+            recipient_bucket: senderBucket,
+            envelope_ids: eids,
+            timestamp_ms: nowMs,
+            relay_url: relayBaseUrl,
+            receipt_type: 'RelayDeliveryReceiptCredential',
+          },
+          { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub },
+        );
+      }
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        removed,
+        blobs_deleted: blobsDeleted,
+        delivery_receipts: deliveryReceipts,
+      },
+      200,
+    );
+  }
+
+  const receiptMatch = url.pathname.match(/^\/api\/delivery\/v1\/receipts\/([a-f0-9]{64})$/);
+  if (receiptMatch && request.method === 'GET') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    const envelopeId = receiptMatch[1];
+    const rec = await receiptStore.getReceipts(envelopeId);
+    if (!rec) return jsonResponse({ error: 'receipt_not_found' }, 404);
+    if (rec.recipient_bucket !== auth.bucket && rec.sender_bucket !== auth.bucket) {
+      return jsonResponse({ error: 'forbidden' }, 403);
+    }
+    return jsonResponse({ ok: true, ...rec }, 200);
+  }
+
+  if (url.pathname === '/api/delivery/v1/notifications/subscriptions') {
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    if (request.method === 'GET') {
+      const subscriptions = await notificationStore.listSubscriptions(auth.bucket);
+      return jsonResponse(
+        {
+          ok: true,
+          recipient_bucket: auth.bucket,
+          subscriptions: subscriptions.map(({ webhook_secret: _secret, ...rest }) => rest),
+        },
+        200,
+      );
+    }
+    if (request.method === 'POST') {
+      const body = await readJsonObject(request, 16 * 1024).catch((err) => {
+        if (err instanceof BodyTooLargeError) return 'too_large' as const;
+        throw err;
+      });
+      if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+      if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+      const channel = body.channel;
+      if (channel !== 'web_push' && channel !== 'webhook' && channel !== 'email_gateway') {
+        return jsonResponse({ error: 'invalid_notification_channel' }, 400);
+      }
+      const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+      if (!endpoint || (channel !== 'email_gateway' && !endpoint.startsWith('https://') && !endpoint.startsWith('http://'))) {
+        return jsonResponse({ error: 'invalid_notification_endpoint' }, 400);
+      }
+      const subId =
+        typeof body.subscription_id === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(body.subscription_id)
+          ? body.subscription_id
+          : `sub_${randomNonceHex()}`;
+      const record: NotificationSubscriptionRecord = {
+        subscription_id: subId,
+        recipient_bucket: auth.bucket,
+        channel,
+        endpoint,
+        ...(typeof body.p256dh === 'string' ? { p256dh: body.p256dh } : {}),
+        ...(typeof body.auth === 'string' ? { auth: body.auth } : {}),
+        ...(typeof body.webhook_secret === 'string' && body.webhook_secret ? { webhook_secret: body.webhook_secret } : {}),
+        created_at: nowMs,
+      };
+      await notificationStore.putSubscription(record);
+      const { webhook_secret: _secret, ...safeRecord } = record;
+      return jsonResponse({ ok: true, subscription: safeRecord }, 200);
+    }
+    if (request.method === 'DELETE') {
+      const body = await readJsonObject(request, 8 * 1024).catch(() => null);
+      const subId = typeof body?.subscription_id === 'string'
+        ? body.subscription_id
+        : url.searchParams.get('subscription_id') ?? '';
+      if (!subId) return jsonResponse({ error: 'invalid_subscription_id' }, 400);
+      const deleted = await notificationStore.deleteSubscription(auth.bucket, subId);
+      return jsonResponse({ ok: true, deleted }, deleted ? 200 : 404);
+    }
   }
 
   const threadResponse = await handleDeliveryThreadRoutes(

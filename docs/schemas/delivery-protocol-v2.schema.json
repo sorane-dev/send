@@ -302,6 +302,52 @@
         "envelope": { "type": "string", "minLength": 1, "maxLength": 262144 },
         "created_at": { "type": "integer", "minimum": 0 }
       }
+    },
+    "DeliveryBlobRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["blob_id", "plain_sha256", "blob_key", "blob_iv", "filename", "mime_type", "size"],
+      "properties": {
+        "blob_id": { "$ref": "#/$defs/KeyHash" },
+        "plain_sha256": { "$ref": "#/$defs/KeyHash" },
+        "blob_key": { "type": "string", "minLength": 1 },
+        "blob_iv": { "type": "string", "minLength": 1 },
+        "filename": { "type": "string", "minLength": 1 },
+        "mime_type": { "type": "string", "minLength": 1 },
+        "size": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": "integer", "minimum": 1 },
+        "chunk_count": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "DeliveryReceiptCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["@context", "type", "issuer", "validFrom", "credentialSubject", "proof"],
+      "properties": {
+        "@context": {
+          "type": "array",
+          "contains": { "const": "https://www.w3.org/ns/credentials/v2" }
+        },
+        "type": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 2
+        },
+        "issuer": { "$ref": "#/$defs/DidJwk" },
+        "validFrom": { "type": "string", "minLength": 1 },
+        "credentialSubject": { "type": "object" },
+        "evidence": { "type": "object" },
+        "proof": {
+          "type": "object",
+          "required": ["type", "verificationMethod", "created", "proofValue"],
+          "properties": {
+            "type": { "const": "CoseSign1Proof2024" },
+            "verificationMethod": { "type": "string", "minLength": 1 },
+            "created": { "type": "string", "minLength": 1 },
+            "proofValue": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
     }
   }
 }

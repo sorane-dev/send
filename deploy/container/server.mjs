@@ -404,6 +404,40 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       await writeFile(safePath(blobId), bytes);
       return 'stored';
     },
+    async reserveBlob(blobId, owner, sizeBytes, limits) {
+      await mkdir(rootDir, { recursive: true });
+      const metaPayload = {
+        owner,
+        size: sizeBytes,
+        ...(Array.isArray(limits.recipients) && limits.recipients.length > 0 ? { recipients: limits.recipients } : {}),
+        ...(typeof limits.expiresAt === 'number' ? { expiresAt: limits.expiresAt } : {}),
+      };
+      try {
+        await writeFile(ownerPath(blobId), JSON.stringify(metaPayload), { flag: 'wx' });
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        const meta = await readOwner(blobId);
+        if (meta?.owner !== owner) return 'conflict';
+        return 'duplicate';
+      }
+      const { mine, total } = await sums(owner);
+      const over = mine > limits.maxOwnerBytes ? 'quota' : total > maxTotalBytes ? 'full' : null;
+      if (over) {
+        await unlink(ownerPath(blobId)).catch(() => {});
+        return over;
+      }
+      return 'stored';
+    },
+    async getBlobMeta(blobId) {
+      const meta = await readOwner(blobId);
+      if (!meta || typeof meta.owner !== 'string') return null;
+      return {
+        owner: meta.owner,
+        recipients: Array.isArray(meta.recipients) ? meta.recipients : [],
+        sizeBytes: Number(meta.size) || 0,
+        ...(typeof meta.expiresAt === 'number' ? { expiresAt: meta.expiresAt } : {}),
+      };
+    },
     async get(blobId) {
       try {
         const buf = await readFile(safePath(blobId));
@@ -443,13 +477,16 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       return 'retained';
     },
     async delete(blobId) {
+      const hadMeta = await readOwner(blobId) !== null;
+      let hadFile = false;
       try {
         await unlink(safePath(blobId));
-        await unlink(ownerPath(blobId)).catch(() => {});
-        return true;
+        hadFile = true;
       } catch {
-        return false;
+        // Blob bytes may live in external S3 when reserved via presign
       }
+      await unlink(ownerPath(blobId)).catch(() => {});
+      return hadFile || hadMeta;
     },
     async pruneExpired(nowMs) {
       let names = [];
@@ -483,16 +520,104 @@ async function readIncomingBody(req) {
   return new Uint8Array(Buffer.concat(chunks));
 }
 
+export function createSqliteNotificationStore(dbPath) {
+  if (dbPath !== ':memory:') {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS delivery_notifications (
+      subscription_id TEXT PRIMARY KEY,
+      recipient_bucket TEXT NOT NULL,
+      record_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_delivery_notifications_bucket
+      ON delivery_notifications(recipient_bucket);
+  `);
+  const stmtUpsert = db.prepare(`
+    INSERT INTO delivery_notifications (subscription_id, recipient_bucket, record_json) VALUES (?, ?, ?)
+    ON CONFLICT(subscription_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json
+  `);
+  const stmtList = db.prepare('SELECT record_json FROM delivery_notifications WHERE recipient_bucket = ?');
+  const stmtDelete = db.prepare('DELETE FROM delivery_notifications WHERE subscription_id = ? AND recipient_bucket = ?');
+  return {
+    async putSubscription(record) {
+      stmtUpsert.run(record.subscription_id, record.recipient_bucket, JSON.stringify(record));
+    },
+    async listSubscriptions(recipientBucket) {
+      return stmtList.all(recipientBucket).map((row) => JSON.parse(String(row.record_json)));
+    },
+    async deleteSubscription(recipientBucket, subscriptionId) {
+      const res = stmtDelete.run(subscriptionId, recipientBucket);
+      return Number(res.changes ?? 0) > 0;
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+export function createSqliteReceiptStore(dbPath) {
+  if (dbPath !== ':memory:') {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS delivery_receipts (
+      envelope_id TEXT PRIMARY KEY,
+      recipient_bucket TEXT NOT NULL,
+      record_json TEXT NOT NULL
+    );
+  `);
+  const stmtGet = db.prepare('SELECT record_json FROM delivery_receipts WHERE envelope_id = ? LIMIT 1');
+  const stmtUpsert = db.prepare(`
+    INSERT INTO delivery_receipts (envelope_id, recipient_bucket, record_json) VALUES (?, ?, ?)
+    ON CONFLICT(envelope_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json
+  `);
+  return {
+    async upsertReceipt(envelopeId, patch) {
+      const row = stmtGet.get(envelopeId);
+      const existing = row ? JSON.parse(String(row.record_json)) : null;
+      const merged = {
+        envelope_id: envelopeId,
+        recipient_bucket: patch.recipient_bucket,
+        sender_bucket: patch.sender_bucket ?? existing?.sender_bucket,
+        submission_receipt: patch.submission_receipt ?? existing?.submission_receipt,
+        delivery_receipt: patch.delivery_receipt ?? existing?.delivery_receipt,
+        recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
+        updated_at: patch.updated_at,
+      };
+      stmtUpsert.run(envelopeId, merged.recipient_bucket, JSON.stringify(merged));
+      return merged;
+    },
+    async getReceipts(envelopeId) {
+      const row = stmtGet.get(envelopeId);
+      return row ? JSON.parse(String(row.record_json)) : null;
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
 export function startContainerServer(options = {}) {
   const port = options.port ?? Number(process.env.PORT ?? 8080);
   const blobDir = options.blobDir ?? process.env.BLOB_DIR ?? '/tmp/sorane-delivery-blobs';
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? '/tmp/sorane-delivery.sqlite';
   const store = createSqliteDeliveryRelayStore(dbPath);
   const threadStore = createSqliteDeliveryThreadStore(dbPath);
+  const notificationStore = createSqliteNotificationStore(dbPath);
+  const receiptStore = createSqliteReceiptStore(dbPath);
   const blobStore = createFileBlobStore(blobDir);
   const relayOptions = {
     ...deliveryRelayOptionsFromEnv(process.env, {
       blobStore,
+      notificationStore,
+      receiptStore,
       trustedIssuerJwks: options.trustedIssuerJwks,
       tenantAuthTokens: options.tenantAuthTokens,
       blindAliasReadToken: options.blindAliasReadToken,
@@ -537,6 +662,20 @@ export function startContainerServer(options = {}) {
         outHeaders[key] = value;
       });
       res.writeHead(webRes.status, outHeaders);
+      if (webRes.body && (webRes.headers.get('content-type') ?? '').includes('text/event-stream')) {
+        res.flushHeaders?.();
+        const reader = webRes.body.getReader();
+        req.on('close', () => {
+          reader.cancel().catch(() => {});
+        });
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(Buffer.from(value));
+        }
+        res.end();
+        return;
+      }
       res.end(Buffer.from(await webRes.arrayBuffer()));
     } catch (err) {
       res.writeHead(500, { 'content-type': 'application/json' });
@@ -545,6 +684,8 @@ export function startContainerServer(options = {}) {
   });
 
   server.on('close', () => {
+    receiptStore.close();
+    notificationStore.close();
     threadStore.close();
     store.close();
   });
