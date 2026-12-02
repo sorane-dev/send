@@ -1,0 +1,22 @@
+[package]
+name = "send-crypto-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "send_crypto_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+send-types = { path = "../send-types" }
+send-crypto = { path = "../send-crypto" }
+uniffi = { version = "0.28", features = ["cli"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64ct = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,136 @@
+package dev.sorane.send
+
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import java.util.Base64
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class SendClientTest {
+    private lateinit var server: MockWebServer
+
+    @BeforeEach
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @AfterEach
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun endToEndSendAndFetchInboxWithRealCryptoFfi() = runTest {
+        val manifests = mutableMapOf<String, String>()
+        var storedEnvelopeBytes: ByteArray? = null
+        var storedEnvelopeId: String? = null
+        var ackReceived = false
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path ?: ""
+                return when {
+                    path.startsWith("/manifests/") && request.method == "PUT" -> {
+                        val bucket = path.removePrefix("/manifests/")
+                        manifests[bucket] = request.body.readUtf8()
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                    }
+                    path.startsWith("/manifests/") && request.method == "GET" -> {
+                        val bucket = path.removePrefix("/manifests/")
+                        val body = manifests[bucket]
+                            ?: return MockResponse().setResponseCode(404)
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+                    path == "/submit" && request.method == "POST" -> {
+                        val bytes = request.body.readByteArray()
+                        storedEnvelopeBytes = bytes
+                        storedEnvelopeId = "env_test_1"
+                        MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                    }
+                    path.startsWith("/challenge") && request.method == "GET" -> {
+                        MockResponse().setResponseCode(200).setBody("""{"nonce":"test-nonce-123"}""")
+                    }
+                    path == "/inbox" && request.method == "GET" -> {
+                        val b64 = Base64.getUrlEncoder().withoutPadding()
+                            .encodeToString(storedEnvelopeBytes!!)
+                        val body = """
+                            {
+                              "items": [
+                                {
+                                  "envelope_id": "$storedEnvelopeId",
+                                  "envelope": "sdd1:$b64",
+                                  "received_at": 1760000000
+                                }
+                              ]
+                            }
+                        """.trimIndent()
+                        MockResponse().setResponseCode(200).setBody(body)
+                    }
+                    path == "/inbox/ack" && request.method == "POST" -> {
+                        val ackBody = request.body.readUtf8()
+                        assertTrue(ackBody.contains("DeliveryReceiptCredential"))
+                        ackReceived = true
+                        MockResponse().setResponseCode(200).setBody("""{"acked":1}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val baseUrl = server.url("").toString().trimEnd('/')
+        val client = SendClient(baseUrl)
+
+        val alice = SendIdentity.generate()
+        val bob = SendIdentity.generate()
+
+        assertTrue(alice.did.startsWith("did:jwk:"))
+        assertEquals(alice.keyHash, SendIdentity.keyHashFromDid(alice.did))
+
+        client.publishManifest(bob, seq = 1L)
+
+        val sendRes = client.sendText(alice, bob.keyHash, "hello from android kotlin sdk")
+        assertTrue(sendRes.envelopeId.isNotEmpty())
+
+        val inbox = client.fetchInbox(bob)
+        assertEquals(1, inbox.size)
+        val item = inbox.first()
+        assertEquals(alice.did, item.senderDid)
+        val textBody = item.payload.body as DeliveryBody.Text
+        assertEquals("hello from android kotlin sdk", textBody.text)
+
+        client.ackEnvelope(bob, item.envelopeId)
+        assertTrue(ackReceived)
+    }
+
+    @Test
+    fun ssrfGuardRejectsUnsafeUrls() {
+        assertFailsWith<SendException> {
+            SsrfGuard.validateHttpsUrl("http://example.com/.well-known/sorane-send.json")
+        }
+        assertFailsWith<SendException> {
+            SsrfGuard.validateHttpsUrl("https://127.0.0.1/blob")
+        }
+        assertFailsWith<SendException> {
+            SsrfGuard.validateHttpsUrl("https://localhost/blob")
+        }
+    }
+
+    @Test
+    fun tofuVaultPinsAndDetectsMismatch() {
+        val vault = TofuVault()
+        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1")
+        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1")
+
+        assertFailsWith<SendException> {
+            vault.pinOrVerify("alice@example.com", "did:jwk:xyz", "hash2")
+        }
+    }
+}

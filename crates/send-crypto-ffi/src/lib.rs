@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! UniFFI bindings exposing `send-crypto` primitives (X-Wing, COSE, chunked AES-GCM, VC receipts)
+//! for Kotlin/Android and Swift/iOS SDKs.
+
+use base64ct::{Base64UrlUnpadded, Encoding};
+use send_crypto::chunked::{ChunkDecryptor, ChunkEncryptor};
+use send_crypto::cose::{
+    EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did, open_delivery_envelope,
+    seal_delivery_envelope, sign_cose_sign1, sign_manifest, verify_contact_card,
+    verify_key_succession, verify_matrix_binding, verify_signed_manifest,
+    verify_well_known_descriptor,
+};
+use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
+use send_types::{
+    BlobRef, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest,
+    KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint,
+    SignedContactCard, WellKnownSendDescriptor,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use thiserror::Error;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, Error, uniffi::Error)]
+pub enum CryptoFfiError {
+    #[error("crypto error: {msg}")]
+    Crypto { msg: String },
+    #[error("invalid json or input: {msg}")]
+    InvalidInput { msg: String },
+    #[error("state error: {msg}")]
+    InvalidState { msg: String },
+}
+
+impl From<send_crypto::cose::CoseError> for CryptoFfiError {
+    fn from(e: send_crypto::cose::CoseError) -> Self {
+        Self::Crypto { msg: e.to_string() }
+    }
+}
+
+impl From<send_crypto::chunked::ChunkCryptoError> for CryptoFfiError {
+    fn from(e: send_crypto::chunked::ChunkCryptoError) -> Self {
+        Self::Crypto { msg: e.to_string() }
+    }
+}
+
+impl From<send_types::TypeError> for CryptoFfiError {
+    fn from(e: send_types::TypeError) -> Self {
+        Self::InvalidInput { msg: e.to_string() }
+    }
+}
+
+impl From<serde_json::Error> for CryptoFfiError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::InvalidInput { msg: e.to_string() }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct IdentityBundleJson {
+    signing: Es256SigningKeyPair,
+    encryption: EncryptionPrivateKey,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IdentityInfo {
+    pub did: String,
+    pub key_hash: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SealedEnvelope {
+    pub envelope_id: String,
+    pub cose_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OpenedEnvelopeInfo {
+    pub envelope_id: String,
+    pub sender_did: String,
+    pub recipient_did: String,
+    pub doc_id: String,
+    pub content_type: String,
+    pub payload_json: String,
+}
+
+#[uniffi::export]
+pub fn generate_identity_json() -> Result<String, CryptoFfiError> {
+    let signing = Es256SigningKeyPair::generate()?;
+    let encryption = EncryptionPrivateKey::generate_xwing("#enc-1");
+    let bundle = IdentityBundleJson {
+        signing,
+        encryption,
+    };
+    Ok(serde_json::to_string(&bundle)?)
+}
+
+#[uniffi::export]
+pub fn inspect_identity(identity_json: &str) -> Result<IdentityInfo, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let key_hash = key_hash_from_did(&bundle.signing.did)?;
+    Ok(IdentityInfo {
+        did: bundle.signing.did.as_str().to_string(),
+        key_hash: key_hash.to_string(),
+    })
+}
+
+#[uniffi::export]
+pub fn key_hash_from_did_str(did: &str) -> Result<String, CryptoFfiError> {
+    let parsed: DidJwk = did.parse()?;
+    let hash = key_hash_from_did(&parsed)?;
+    Ok(hash.to_string())
+}
+
+#[uniffi::export]
+pub fn sign_challenge(
+    identity_json: &str,
+    nonce: &str,
+    bucket: &str,
+) -> Result<String, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let payload = format!("{nonce}:{bucket}");
+    let sig = sign_cose_sign1(
+        payload.as_bytes(),
+        &bundle.signing,
+        &format!("{}#root", bundle.signing.did),
+        &[],
+        vec![],
+    )?;
+    Ok(Base64UrlUnpadded::encode_string(&sig))
+}
+
+#[uniffi::export]
+pub fn build_and_sign_manifest(
+    identity_json: &str,
+    seq: u64,
+    relays_json: &str,
+    now_sec: u64,
+    ttl_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let relays: Vec<RelayEndpoint> = serde_json::from_str(relays_json)?;
+    let manifest = sign_manifest(
+        EndpointManifest {
+            schema: "sorane.delivery.manifest.v2".into(),
+            subject_did: bundle.signing.did.clone(),
+            seq,
+            updated_at: now_sec,
+            expires_at: now_sec.saturating_add(ttl_sec),
+            encryption_keys: vec![ManifestEncryptionKey {
+                id: bundle.encryption.id().into(),
+                alg: bundle.encryption.alg_name().into(),
+                status: None,
+                decrypt_only_until: None,
+                holder_label: None,
+                role: None,
+                public_key_jwk: bundle.encryption.public_jwk().clone(),
+            }],
+            signing_keys: vec![],
+            relays,
+            submission_policy: None,
+            proof: None,
+        },
+        &bundle.signing,
+    )?;
+    Ok(serde_json::to_string(&manifest)?)
+}
+
+#[uniffi::export]
+pub fn verify_manifest(manifest_json: &str, now_sec: u64) -> Result<(), CryptoFfiError> {
+    let manifest: EndpointManifest = serde_json::from_str(manifest_json)?;
+    verify_signed_manifest(&manifest, now_sec)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn seal_envelope(
+    sender_identity_json: &str,
+    recipient_manifest_json: &str,
+    doc_id: &str,
+    content_type: &str,
+    payload_json: &str,
+    doc_sha256: Option<String>,
+    now_sec: u64,
+) -> Result<SealedEnvelope, CryptoFfiError> {
+    let sender: IdentityBundleJson = serde_json::from_str(sender_identity_json)?;
+    let manifest: EndpointManifest = serde_json::from_str(recipient_manifest_json)?;
+    let payload: DeliveryPayload = serde_json::from_str(payload_json)?;
+    let (eid, cose_bytes) = seal_delivery_envelope(
+        &sender.signing,
+        &manifest,
+        doc_id,
+        content_type,
+        &payload,
+        doc_sha256.as_deref(),
+        now_sec,
+    )?;
+    Ok(SealedEnvelope {
+        envelope_id: eid.to_string(),
+        cose_bytes,
+    })
+}
+
+#[uniffi::export]
+pub fn open_envelope(
+    cose_bytes: Vec<u8>,
+    recipient_identity_json: &str,
+    doc_sha256: Option<String>,
+    now_sec: u64,
+) -> Result<OpenedEnvelopeInfo, CryptoFfiError> {
+    let recipient: IdentityBundleJson = serde_json::from_str(recipient_identity_json)?;
+    let opened = open_delivery_envelope(
+        &cose_bytes,
+        &[&recipient.encryption],
+        &recipient.signing.did,
+        doc_sha256.as_deref(),
+        now_sec,
+    )?;
+    Ok(OpenedEnvelopeInfo {
+        envelope_id: opened.envelope_id.to_string(),
+        sender_did: opened.sender_did.as_str().to_string(),
+        recipient_did: opened.recipient_did.as_str().to_string(),
+        doc_id: opened.doc_id,
+        content_type: opened.content_type,
+        payload_json: serde_json::to_string(&opened.payload)?,
+    })
+}
+
+#[uniffi::export]
+pub fn issue_delivery_receipt(
+    identity_json: &str,
+    receipt_type: &str,
+    subject_json: &str,
+    created_iso: &str,
+) -> Result<String, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let subject: serde_json::Value = serde_json::from_str(subject_json)?;
+    let vc = issue_receipt_credential(receipt_type, subject, &bundle.signing, created_iso, None)?;
+    Ok(serde_json::to_string(&vc)?)
+}
+
+#[uniffi::export]
+pub fn verify_delivery_receipt(vc_json: &str) -> Result<(), CryptoFfiError> {
+    let vc: DeliveryReceiptCredential = serde_json::from_str(vc_json)?;
+    verify_receipt_credential(&vc)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn verify_well_known_descriptor_json(desc_json: &str) -> Result<(), CryptoFfiError> {
+    let desc: WellKnownSendDescriptor = serde_json::from_str(desc_json)?;
+    verify_well_known_descriptor(&desc)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn verify_matrix_binding_json(binding_json: &str) -> Result<(), CryptoFfiError> {
+    let binding: MatrixEndpointBinding = serde_json::from_str(binding_json)?;
+    verify_matrix_binding(&binding)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn verify_contact_card_json(card_json: &str) -> Result<(), CryptoFfiError> {
+    let card: SignedContactCard = serde_json::from_str(card_json)?;
+    verify_contact_card(&card)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn verify_key_succession_json(cert_json: &str) -> Result<(), CryptoFfiError> {
+    let cert: KeySuccessionCert = serde_json::from_str(cert_json)?;
+    verify_key_succession(&cert)?;
+    Ok(())
+}
+
+#[derive(uniffi::Object)]
+pub struct ChunkEncryptorSession {
+    inner: Mutex<Option<ChunkEncryptor>>,
+}
+
+#[uniffi::export]
+impl ChunkEncryptorSession {
+    #[uniffi::constructor]
+    pub fn new(doc_id: String, chunk_size: u64) -> Self {
+        Self {
+            inner: Mutex::new(Some(ChunkEncryptor::new(doc_id, chunk_size))),
+        }
+    }
+
+    pub fn encrypt_chunk(
+        &self,
+        plain_chunk: Vec<u8>,
+        is_last: bool,
+    ) -> Result<Vec<u8>, CryptoFfiError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| CryptoFfiError::InvalidState {
+                msg: "encryptor mutex poisoned".into(),
+            })?;
+        let enc = guard.as_mut().ok_or_else(|| CryptoFfiError::InvalidState {
+            msg: "encryptor already finished".into(),
+        })?;
+        Ok(enc.encrypt_chunk(&plain_chunk, is_last)?)
+    }
+
+    pub fn finish(&self, filename: String, mime_type: String) -> Result<String, CryptoFfiError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| CryptoFfiError::InvalidState {
+                msg: "encryptor mutex poisoned".into(),
+            })?;
+        let enc = guard.take().ok_or_else(|| CryptoFfiError::InvalidState {
+            msg: "encryptor already finished".into(),
+        })?;
+        let blob_ref = enc.finish(filename, mime_type);
+        Ok(serde_json::to_string(&blob_ref)?)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct ChunkDecryptorSession {
+    inner: Mutex<Option<ChunkDecryptor>>,
+}
+
+#[uniffi::export]
+impl ChunkDecryptorSession {
+    #[uniffi::constructor]
+    pub fn from_blob_ref_json(blob_ref_json: &str, doc_id: String) -> Result<Self, CryptoFfiError> {
+        let blob_ref: BlobRef = serde_json::from_str(blob_ref_json)?;
+        let dec = ChunkDecryptor::from_ref(&blob_ref, doc_id)?;
+        Ok(Self {
+            inner: Mutex::new(Some(dec)),
+        })
+    }
+
+    pub fn decrypt_chunk(&self, enc_chunk: Vec<u8>) -> Result<Vec<u8>, CryptoFfiError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| CryptoFfiError::InvalidState {
+                msg: "decryptor mutex poisoned".into(),
+            })?;
+        let dec = guard.as_mut().ok_or_else(|| CryptoFfiError::InvalidState {
+            msg: "decryptor already finished".into(),
+        })?;
+        Ok(dec.decrypt_chunk(&enc_chunk)?)
+    }
+
+    pub fn finish(&self) -> Result<(), CryptoFfiError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| CryptoFfiError::InvalidState {
+                msg: "decryptor mutex poisoned".into(),
+            })?;
+        let dec = guard.take().ok_or_else(|| CryptoFfiError::InvalidState {
+            msg: "decryptor already finished".into(),
+        })?;
+        Ok(dec.finish()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_identity_manifest_seal_open_roundtrip() {
+        let alice = generate_identity_json().unwrap();
+        let bob = generate_identity_json().unwrap();
+        let bob_info = inspect_identity(&bob).unwrap();
+        assert!(bob_info.did.starts_with("did:jwk:"));
+        assert_eq!(
+            bob_info.key_hash,
+            key_hash_from_did_str(&bob_info.did).unwrap()
+        );
+
+        let now = 1_760_000_000;
+        let relays = r#"[{"priority":1,"url":"https://relay.example.com","provider":"sorane"}]"#;
+        let bob_manifest = build_and_sign_manifest(&bob, 1, relays, now, 3600).unwrap();
+        verify_manifest(&bob_manifest, now + 10).unwrap();
+
+        let payload = r#"{"kind":"text","body":{"type":"text","text":"hello from kotlin ffi"}}"#;
+        let sealed = seal_envelope(
+            &alice,
+            &bob_manifest,
+            "doc_123",
+            "text/plain; charset=utf-8",
+            payload,
+            None,
+            now + 10,
+        )
+        .unwrap();
+
+        let opened = open_envelope(sealed.cose_bytes, &bob, None, now + 20).unwrap();
+        assert_eq!(opened.envelope_id, sealed.envelope_id);
+        assert_eq!(opened.doc_id, "doc_123");
+        assert!(opened.payload_json.contains("hello from kotlin ffi"));
+    }
+
+    #[test]
+    fn ffi_chunked_roundtrip() {
+        let enc = ChunkEncryptorSession::new("doc_blob_1".into(), 1024);
+        let ct = enc.encrypt_chunk(b"secret payload".to_vec(), true).unwrap();
+        let blob_ref_json = enc.finish("test.txt".into(), "text/plain".into()).unwrap();
+
+        let dec =
+            ChunkDecryptorSession::from_blob_ref_json(&blob_ref_json, "doc_blob_1".into()).unwrap();
+        let pt = dec.decrypt_chunk(ct).unwrap();
+        dec.finish().unwrap();
+        assert_eq!(pt, b"secret payload");
+    }
+}

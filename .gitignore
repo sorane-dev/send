@@ -12,3 +12,6 @@
 /target/
 /bom-out/
 /sdk/ios/SendKit/SendFfi.xcframework/
+/sdk/android/.gradle/
+/sdk/android/**/build/
+/sdk/android/send-android/src/main/jniLibs/
