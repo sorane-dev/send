@@ -586,6 +586,7 @@ export async function verifyAliasVcAttestation(input: {
   /** The `aud` an SD-JWT key-binding JWT must name (this relay). */
   keyBindingAudience?: string | readonly string[];
   nowSec?: number;
+  acceptedVcTypes?: readonly string[];
 }): Promise<VerifiedAliasVcResult> {
   const credential = typeof input.attestation.credential === 'string' ? input.attestation.credential.trim() : '';
   if (!credential) {
@@ -622,6 +623,11 @@ export async function verifyAliasVcAttestation(input: {
     keyBindingNonce = verified.keyBindingNonce;
   } else {
     claims = await verifyJwtVcCredential(credential, input.did, staticJwks, nowSec, discovery);
+  }
+
+  if (input.acceptedVcTypes?.length &&
+    (typeof claims.vct !== 'string' || !input.acceptedVcTypes.includes(claims.vct))) {
+    throw new Error('Credential type is not accepted');
   }
 
   if (input.aliasKey.startsWith('corp:jp:')) {

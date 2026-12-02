@@ -458,6 +458,8 @@ import {
 } from '../protocol/alias-vault.js';
 
 
+import { verifyAliasVcAttestation } from '../worker/vc-verifier.js';
+
 test('Production VC verifier validates SD-JWT signatures, _sd disclosures, kb-jwt sd_hash, and holder-binding', async () => {
   const store = createMemoryDeliveryRelayStore();
   const alice = await generateSigningKeyPair();
@@ -520,6 +522,22 @@ test('Production VC verifier validates SD-JWT signatures, _sd disclosures, kb-jw
   };
   const validSdJwtWithKb = await presentWithKb(presentedWithoutKb, alice, store, options, nowSec);
   assert.ok(sdHash.length > 0);
+  const presentation = {
+    aliasKey: 'corp:jp:8000012010038',
+    did: alice.did,
+    attestation: { credential: validSdJwtWithKb, format: 'sd-jwt' },
+    trustedIssuerJwks: options.trustedIssuerJwks,
+    keyBindingAudience: 'https://relay.example',
+    nowSec,
+  };
+  await assert.rejects(
+    verifyAliasVcAttestation({ ...presentation, acceptedVcTypes: ['urn:jp:passport'] }),
+    /Credential type is not accepted/,
+  );
+  assert.ok((await verifyAliasVcAttestation({
+    ...presentation, acceptedVcTypes: ['urn:jp:corp:registry'],
+  })).keyBindingNonce);
+
 
   // 1. Valid SD-JWT + kb-jwt binds corp:jp:8000012010038 as vc_attested
   const okRes = await dispatchDeliveryRelay(

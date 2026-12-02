@@ -305,6 +305,19 @@ test('OID4VP Push policy gates presign-upload & submit, and Pull verifier blocks
   assert.equal(submitNoVp.status, 403);
   assert.equal((await submitNoVp.json()).error, 'oid4vp_required');
 
+  const multipartNoVp = await callRelay(`${base}/blobs/multipart/initiate`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...await buildChallengeHeaders(sender.privateJwk, sender.publicJwk, base, callRelay),
+    },
+    body: JSON.stringify({
+      blob_id: '1'.repeat(64), total_size_bytes: 10, recipients: [recipientBucket],
+    }),
+  });
+  assert.equal(multipartNoVp.status, 403);
+  assert.equal((await multipartNoVp.json()).error, 'oid4vp_required');
+
   // 2) POST /submit with bad proof -> 401
   const submitBadVp = await callRelay(`${base}/submit`, {
     method: 'POST',

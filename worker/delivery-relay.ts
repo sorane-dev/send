@@ -217,7 +217,7 @@ const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'access-control-allow-headers':
-    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-oid4vp',
+    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-recipients, x-delivery-oid4vp',
   'cache-control': 'no-store',
 };
 
@@ -864,6 +864,69 @@ export async function dispatchDeliveryRelay(
     }
   };
 
+  const verifyOid4vpGate = async (
+    targetBucket: string,
+    callerDid?: string,
+    callerBucket?: string,
+  ): Promise<Response | null> => {
+    const targetManifest = await store.getManifest(targetBucket);
+    if (!targetManifest?.submission_policy?.require_oid4vp) return null;
+    const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
+    if (!oid4vpHeader) {
+      return jsonResponse({ error: 'oid4vp_required' }, 403);
+    }
+    if (options.verifyOid4vp) {
+      const vpRes = await options.verifyOid4vp({
+        proofHeader: oid4vpHeader,
+        recipientBucket: targetBucket,
+        recipientManifest: targetManifest,
+        senderDid: callerDid,
+        acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
+        nowMs,
+      });
+      if (!vpRes.ok) {
+        return jsonResponse({ error: 'oid4vp_verification_failed', detail: vpRes.reason }, 401);
+      }
+      return null;
+    }
+    if (!callerDid || !callerBucket) {
+      return jsonResponse({ error: 'oid4vp_required', detail: 'sender_key_challenge_required' }, 403);
+    }
+    let parsedProof: Record<string, unknown> | null = null;
+    try {
+      const p = JSON.parse(oid4vpHeader) as unknown;
+      if (p && typeof p === 'object' && !Array.isArray(p)) parsedProof = p as Record<string, unknown>;
+    } catch {
+      parsedProof = null;
+    }
+    if (!parsedProof) {
+      return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_oid4vp_header' }, 401);
+    }
+    let vcResult;
+    try {
+      vcResult = await verifyAliasVcAttestation({
+        aliasKey: `oid4vp:${targetBucket}`,
+        did: callerDid,
+        attestation: parsedProof,
+        trustedIssuerJwks: options.trustedIssuerJwks,
+        trustedIssuers: options.trustedIssuers,
+        issuerFetch: options.issuerFetch,
+        keyBindingAudience: options.vcAudience ?? [url.origin, targetManifest.subject_did],
+        acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
+        nowSec,
+      });
+    } catch (err) {
+      return jsonResponse(
+        { error: 'oid4vp_verification_failed', detail: err instanceof Error ? err.message : String(err) },
+        401,
+      );
+    }
+    if (!vcResult.keyBindingNonce || !(await store.consumeChallenge(vcResult.keyBindingNonce, callerBucket, nowMs))) {
+      return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
+    }
+    return null;
+  };
+
   if (url.pathname === '/api/delivery/v1/blobs/presign-upload' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
@@ -902,74 +965,9 @@ export async function dispatchDeliveryRelay(
           .slice(0, 16)
       : [];
 
-    const verifyOid4vpGate = async (
-      targetBucket: string,
-      targetManifest: EndpointManifest,
-      callerDid?: string,
-      callerBucket?: string,
-    ): Promise<Response | null> => {
-      if (!targetManifest.submission_policy?.require_oid4vp) return null;
-      const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
-      if (!oid4vpHeader) {
-        return jsonResponse({ error: 'oid4vp_required' }, 403);
-      }
-      if (options.verifyOid4vp) {
-        const vpRes = await options.verifyOid4vp({
-          proofHeader: oid4vpHeader,
-          recipientBucket: targetBucket,
-          recipientManifest: targetManifest,
-          senderDid: callerDid,
-          acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
-          nowMs,
-        });
-        if (!vpRes.ok) {
-          return jsonResponse({ error: 'oid4vp_verification_failed', detail: vpRes.reason }, 401);
-        }
-        return null;
-      }
-      if (!callerDid || !callerBucket) {
-        return jsonResponse({ error: 'oid4vp_required', detail: 'sender_key_challenge_required' }, 403);
-      }
-      let parsedProof: Record<string, unknown> | null = null;
-      try {
-        const p = JSON.parse(oid4vpHeader) as unknown;
-        if (p && typeof p === 'object' && !Array.isArray(p)) parsedProof = p as Record<string, unknown>;
-      } catch {
-        parsedProof = null;
-      }
-      if (!parsedProof) {
-        return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_oid4vp_header' }, 401);
-      }
-      let vcResult;
-      try {
-        vcResult = await verifyAliasVcAttestation({
-          aliasKey: `oid4vp:${targetBucket}`,
-          did: callerDid,
-          attestation: parsedProof,
-          trustedIssuerJwks: options.trustedIssuerJwks,
-          trustedIssuers: options.trustedIssuers,
-          issuerFetch: options.issuerFetch,
-          keyBindingAudience: options.vcAudience ?? [url.origin, targetManifest.subject_did],
-          nowSec,
-        });
-      } catch (err) {
-        return jsonResponse(
-          { error: 'oid4vp_verification_failed', detail: err instanceof Error ? err.message : String(err) },
-          401,
-        );
-      }
-      if (!vcResult.keyBindingNonce || !(await store.consumeChallenge(vcResult.keyBindingNonce, callerBucket, nowMs))) {
-        return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
-      }
-      return null;
-    };
-
-    for (const targetBucket of recipients) {
-      const targetManifest = await store.getManifest(targetBucket);
-      if (targetManifest) {
-        const gateErr = await verifyOid4vpGate(targetBucket, targetManifest, auth.did, auth.bucket);
-        if (gateErr) return gateErr;
-      }
+    for (const targetBucket of new Set(recipients)) {
+      const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+      if (gateError) return gateError;
     }
 
     await blobStore.pruneExpired?.(nowMs);
@@ -1033,6 +1031,11 @@ export async function dispatchDeliveryRelay(
           .filter((s) => HEX_SHA256_RE.test(s))
           .slice(0, 16)
       : [];
+
+    for (const targetBucket of new Set(recipients)) {
+      const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+      if (gateError) return gateError;
+    }
 
     await blobStore.pruneExpired?.(nowMs);
     if (!blobStore.reserveBlob) {
@@ -1267,6 +1270,10 @@ export async function dispatchDeliveryRelay(
         .map((s) => s.trim().toLowerCase())
         .filter((s) => HEX_SHA256_RE.test(s))
         .slice(0, 16);
+      for (const targetBucket of new Set(recipients)) {
+        const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+        if (gateError) return gateError;
+      }
       const outcome = await blobStore.put(blobId, bytes, auth.bucket, {
         maxOwnerBytes: options.maxBlobBytesPerKey ?? MAX_BLOB_BYTES_PER_KEY,
         ...(recipients.length > 0 ? { recipients } : {}),
@@ -2168,61 +2175,8 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const recipientManifest = await store.getManifest(recipientBucket);
-    if (recipientManifest?.submission_policy?.require_oid4vp) {
-      const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
-      if (!oid4vpHeader) {
-        return jsonResponse({ error: 'oid4vp_required' }, 403);
-      }
-      if (options.verifyOid4vp) {
-        const vpRes = await options.verifyOid4vp({
-          proofHeader: oid4vpHeader,
-          recipientBucket,
-          recipientManifest,
-          senderDid,
-          acceptedVcTypes: recipientManifest.submission_policy.accepted_vc_types,
-          nowMs,
-        });
-        if (!vpRes.ok) {
-          return jsonResponse({ error: 'oid4vp_verification_failed', detail: vpRes.reason }, 401);
-        }
-      } else {
-        if (!senderDid || !senderBucket) {
-          return jsonResponse({ error: 'oid4vp_required', detail: 'sender_key_challenge_required' }, 403);
-        }
-        let parsedProof: Record<string, unknown> | null = null;
-        try {
-          const p = JSON.parse(oid4vpHeader) as unknown;
-          if (p && typeof p === 'object' && !Array.isArray(p)) parsedProof = p as Record<string, unknown>;
-        } catch {
-          parsedProof = null;
-        }
-        if (!parsedProof) {
-          return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_oid4vp_header' }, 401);
-        }
-        let vcResult;
-        try {
-          vcResult = await verifyAliasVcAttestation({
-            aliasKey: `oid4vp:${recipientBucket}`,
-            did: senderDid,
-            attestation: parsedProof,
-            trustedIssuerJwks: options.trustedIssuerJwks,
-            trustedIssuers: options.trustedIssuers,
-            issuerFetch: options.issuerFetch,
-            keyBindingAudience: options.vcAudience ?? [url.origin, recipientManifest.subject_did],
-            nowSec,
-          });
-        } catch (err) {
-          return jsonResponse(
-            { error: 'oid4vp_verification_failed', detail: err instanceof Error ? err.message : String(err) },
-            401,
-          );
-        }
-        if (!vcResult.keyBindingNonce || !(await store.consumeChallenge(vcResult.keyBindingNonce, senderBucket, nowMs))) {
-          return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
-        }
-      }
-    }
+    const gateError = await verifyOid4vpGate(recipientBucket, senderDid, senderBucket);
+    if (gateError) return gateError;
 
     const relayKey = await resolveRelaySigningKey(options);
     const result = await store.putEnvelopes(recipientBucket, validItems, nowMs);
