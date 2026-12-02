@@ -66,6 +66,9 @@ a 1 MiB allowance for small messages.
 
 The release uses Workers Builds on `sorane-dev/send`'s `main` branch. The Worker
 runs the Node.js 22 tests, type-check and site build before Wrangler deploys.
+For pull requests, Workers Builds generates the site and runs a Wrangler
+dry run so branch checks can validate packaging without provisioning preview
+storage.
 Set `DELIVERY_NOTIFICATION_HOSTS` as a Worker runtime variable when enabling
 notifications. Enable Rust Webhooks with the same variable on the Rust relay.
 S3 presign and issuer-backed OID4VP also require their deployment settings.
