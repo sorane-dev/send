@@ -2,5 +2,6 @@
 pub mod cbor;
 pub mod chunked;
 pub mod cose;
+pub mod mdoc;
 pub mod receipt;
 pub mod sigv4;

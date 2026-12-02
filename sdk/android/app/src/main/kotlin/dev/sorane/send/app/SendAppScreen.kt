@@ -56,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -123,12 +124,16 @@ fun SendAppScreen(viewModel: SendViewModel) {
             if (state.isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
+            val context = LocalContext.current
             when (selectedTab) {
                 0 -> InboxTab(
                     items = state.inbox,
                     ackedIds = state.ackedIds,
                     onRefresh = { viewModel.refreshInbox() },
                     onAck = { viewModel.ackEnvelope(it) },
+                    onPresentOid4vp = { senderDid, reqJson ->
+                        viewModel.presentAndRespondOid4vp(context, senderDid, reqJson)
+                    },
                 )
                 1 -> SendTab(
                     state = state,
@@ -152,6 +157,7 @@ private fun InboxTab(
     ackedIds: Set<String>,
     onRefresh: () -> Unit,
     onAck: (String) -> Unit,
+    onPresentOid4vp: (String, String) -> Unit,
 ) {
     if (items.isEmpty()) {
         Column(
@@ -208,10 +214,16 @@ private fun InboxTab(
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    val payloadBody = item.payload.body
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     ) {
+                        if (item.payload.kind == "oid4vp.request" && payloadBody is DeliveryBody.Text) {
+                            Button(onClick = { onPresentOid4vp(item.senderDid, payloadBody.text) }) {
+                                Text("Present Credential")
+                            }
+                        }
                         if (isAcked) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(

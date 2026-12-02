@@ -7,12 +7,15 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sorane.send.InboxItem
+import dev.sorane.send.Oid4vpRequestPayload
 import dev.sorane.send.SendClient
 import dev.sorane.send.SendIdentity
 import dev.sorane.send.TofuEntry
 import dev.sorane.send.TofuVault
 import dev.sorane.send.android.AndroidSendStorage
+import dev.sorane.send.android.DigitalCredentialPresenter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -150,6 +153,21 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         runAction("Receipt sent") {
             client.ackEnvelope(identity, envelopeId)
             _uiState.update { it.copy(ackedIds = it.ackedIds + envelopeId) }
+        }
+    }
+
+    fun presentAndRespondOid4vp(
+        activityContext: Context,
+        senderDid: String,
+        requestJsonText: String,
+    ) {
+        runAction("Digital Credential presented") {
+            val req = Json { ignoreUnknownKeys = true }
+                .decodeFromString<Oid4vpRequestPayload>(requestJsonText)
+            val presenter = DigitalCredentialPresenter(getApplication())
+            val response = presenter.presentCredential(activityContext, req)
+            val recipientKeyHash = SendIdentity.keyHashFromDid(senderDid)
+            client.sendOid4vpResponse(identity, recipientKeyHash, response)
         }
     }
 

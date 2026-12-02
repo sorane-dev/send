@@ -10,10 +10,13 @@ use send_crypto::cose::{
     verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
+use send_crypto::mdoc::{
+    EphemeralP256JweKey, build_oid4vp_session_transcript, verify_device_response,
+};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_types::{
     BlobRef, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest,
-    KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint,
+    KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, PublicJwk, RelayEndpoint,
     SignedContactCard, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -361,6 +364,73 @@ impl ChunkDecryptorSession {
         })?;
         Ok(dec.finish()?)
     }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct EphemeralJweKeyPair {
+    pub key_json: String,
+    pub public_jwk_json: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifiedMdocInfo {
+    pub doc_type: String,
+    pub claims_json: String,
+    pub issuer_cert_chain_der: Vec<Vec<u8>>,
+    pub valid_from: Option<String>,
+    pub valid_until: Option<String>,
+}
+
+#[uniffi::export]
+pub fn generate_ephemeral_jwe_key(kid: &str) -> Result<EphemeralJweKeyPair, CryptoFfiError> {
+    let kp = EphemeralP256JweKey::generate(kid)?;
+    Ok(EphemeralJweKeyPair {
+        public_jwk_json: serde_json::to_string(&kp.public_jwk)?,
+        key_json: serde_json::to_string(&kp)?,
+    })
+}
+
+#[uniffi::export]
+pub fn decrypt_oid4vp_jwe(key_json: &str, jwe_compact: &str) -> Result<Vec<u8>, CryptoFfiError> {
+    let kp: EphemeralP256JweKey = serde_json::from_str(key_json)?;
+    Ok(kp.decrypt_jwe_compact(jwe_compact)?)
+}
+
+#[uniffi::export]
+pub fn build_oid4vp_mdoc_transcript(
+    client_id: &str,
+    nonce: &str,
+    jwk_thumbprint: Option<String>,
+    origin: &str,
+) -> Result<Vec<u8>, CryptoFfiError> {
+    Ok(build_oid4vp_session_transcript(
+        client_id,
+        nonce,
+        jwk_thumbprint.as_deref(),
+        origin,
+    )?)
+}
+
+#[uniffi::export]
+pub fn verify_mdoc_device_response(
+    device_response_cbor: Vec<u8>,
+    session_transcript_cbor: Vec<u8>,
+    issuer_public_jwk_json: &str,
+) -> Result<Vec<VerifiedMdocInfo>, CryptoFfiError> {
+    let issuer_jwk: PublicJwk = serde_json::from_str(issuer_public_jwk_json)?;
+    let docs =
+        verify_device_response(&device_response_cbor, &session_transcript_cbor, &issuer_jwk)?;
+    docs.into_iter()
+        .map(|d| {
+            Ok(VerifiedMdocInfo {
+                doc_type: d.doc_type,
+                claims_json: serde_json::to_string(&d.claims)?,
+                issuer_cert_chain_der: d.issuer_cert_chain_der,
+                valid_from: d.valid_from,
+                valid_until: d.valid_until,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

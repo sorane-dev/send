@@ -155,6 +155,30 @@ class SendClient(
         return sendPayload(sender, recipientKeyHash, payload, contentType)
     }
 
+    suspend fun sendOid4vpRequest(
+        sender: SendIdentity,
+        recipientKeyHash: String,
+        request: Oid4vpRequestPayload,
+    ): SendResult {
+        val payload = DeliveryPayload(
+            kind = "oid4vp.request",
+            body = DeliveryBody.Text(text = json.encodeToString(request)),
+        )
+        return sendPayload(sender, recipientKeyHash, payload, "application/json; charset=utf-8")
+    }
+
+    suspend fun sendOid4vpResponse(
+        sender: SendIdentity,
+        recipientKeyHash: String,
+        response: Oid4vpResponsePayload,
+    ): SendResult {
+        val payload = DeliveryPayload(
+            kind = "oid4vp.response",
+            body = DeliveryBody.Text(text = json.encodeToString(response)),
+        )
+        return sendPayload(sender, recipientKeyHash, payload, "application/json; charset=utf-8")
+    }
+
     suspend fun sendPayload(
         sender: SendIdentity,
         recipientKeyHash: String,

@@ -133,4 +133,30 @@ class SendClientTest {
             vault.pinOrVerify("alice@example.com", "did:jwk:xyz", "hash2")
         }
     }
+
+    @Test
+    fun oid4vpDcApiBridgeBuildsRequestAndTranscript() {
+        val ephKey = Oid4vpDcApiBridge.createEphemeralJweKey("eph-1")
+        assertTrue(ephKey.publicJwkJson.contains("P-256"))
+
+        val req = Oid4vpRequestPayload(
+            protocol = "openid4vp-v1-unsigned",
+            nonce = "nonce-abc",
+            clientId = "android:apk-key-hash:demo",
+            dcqlQueryJson = """{"credentials":[{"id":"mdl","format":"mso_mdoc"}]}""",
+            ephemeralPublicJwkJson = ephKey.publicJwkJson,
+        )
+        val requestJson = Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(req)
+        assertTrue(requestJson.contains("openid4vp-v1-unsigned"))
+        assertTrue(requestJson.contains("dcql_query"))
+        assertTrue(requestJson.contains("eph-1"))
+
+        val transcript = uniffi.send_crypto_ffi.buildOid4vpMdocTranscript(
+            clientId = req.clientId,
+            nonce = req.nonce,
+            jwkThumbprint = null,
+            origin = req.clientId,
+        )
+        assertTrue(transcript.isNotEmpty())
+    }
 }
