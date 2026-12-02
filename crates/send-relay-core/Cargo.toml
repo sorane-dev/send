@@ -1,0 +1,19 @@
+[package]
+name = "send-relay-core"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64ct.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+send-crypto = { path = "../send-crypto" }
+send-types = { path = "../send-types" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "send-relay-bin"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64ct.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+rusqlite.workspace = true
+send-crypto = { path = "../send-crypto" }
+send-relay-core = { path = "../send-relay-core" }
+send-types = { path = "../send-types" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

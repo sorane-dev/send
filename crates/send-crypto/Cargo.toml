@@ -1,0 +1,25 @@
+[package]
+name = "send-crypto"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+base64ct.workspace = true
+ciborium.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+ml-kem.workspace = true
+p256.workspace = true
+rand_core.workspace = true
+send-types = { path = "../send-types" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
