@@ -10,7 +10,9 @@ axum.workspace = true
 base64ct.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+hmac.workspace = true
 rand_core.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite.workspace = true
 send-crypto = { path = "../send-crypto" }
 send-relay-core = { path = "../send-relay-core" }

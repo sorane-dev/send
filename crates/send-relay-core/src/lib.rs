@@ -23,8 +23,10 @@ pub async fn verify_challenge_credentials(
     let pub_jwk = did.decode_public_jwk().map_err(|_| "invalid_did")?;
     let bucket = key_hash_from_did(&did).map_err(|_| "invalid_did")?;
 
-    let sig_bytes = Base64UrlUnpadded::decode_vec(sig_b64).map_err(|_| "invalid_challenge_signature")?;
-    let verified = verify_cose_sign1(&sig_bytes, &pub_jwk, &[]).map_err(|_| "invalid_challenge_signature")?;
+    let sig_bytes =
+        Base64UrlUnpadded::decode_vec(sig_b64).map_err(|_| "invalid_challenge_signature")?;
+    let verified =
+        verify_cose_sign1(&sig_bytes, &pub_jwk, &[]).map_err(|_| "invalid_challenge_signature")?;
     let expected = format!("{nonce}:{bucket}");
     if verified.payload != expected.as_bytes() {
         return Err("challenge_payload_mismatch");

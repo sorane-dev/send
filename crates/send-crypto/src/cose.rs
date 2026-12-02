@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! COSE_Sign1 (Tag 18), COSE_Encrypt (Tag 96), and KEM registry (X-Wing + ECDH-ES+HKDF-256).
+#![allow(deprecated)]
 
-use crate::cbor::{decode_cbor_exact, encode_cbor, CborError};
+use crate::cbor::{CborError, decode_cbor_exact, encode_cbor};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ciborium::Value;
+use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use flate2::Compression;
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
@@ -82,8 +83,10 @@ impl Es256SigningKeyPair {
         let secret_bytes: [u8; 32] = sk.to_bytes().into();
         let vk = VerifyingKey::from(&sk);
         let point = vk.to_encoded_point(false);
-        let x = Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
-        let y = Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let x =
+            Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let y =
+            Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
         let public_jwk = PublicJwk::Ec {
             crv: "P-256".into(),
             x,
@@ -99,7 +102,8 @@ impl Es256SigningKeyPair {
     }
 
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError> {
-        let sk = SigningKey::from_bytes((&self.secret_bytes).into()).map_err(|_| CoseError::CryptoFailed)?;
+        let sk = SigningKey::from_bytes((&self.secret_bytes).into())
+            .map_err(|_| CoseError::CryptoFailed)?;
         let sig: Signature = sk.sign(msg);
         Ok(sig.to_bytes().to_vec())
     }
@@ -110,7 +114,9 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
         return Err(CoseError::UnsupportedAlg("expected EC P-256 key".into()));
     };
     if crv != "P-256" {
-        return Err(CoseError::UnsupportedAlg(format!("unsupported curve {crv}")));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "unsupported curve {crv}"
+        )));
     }
     let xb = Base64UrlUnpadded::decode_vec(x).map_err(|_| CoseError::InvalidSignature)?;
     let yb = Base64UrlUnpadded::decode_vec(y).map_err(|_| CoseError::InvalidSignature)?;
@@ -124,7 +130,8 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
     let point = EncodedPoint::from_bytes(uncompressed).map_err(|_| CoseError::InvalidSignature)?;
     let vk = VerifyingKey::from_encoded_point(&point).map_err(|_| CoseError::InvalidSignature)?;
     let sig = Signature::from_slice(sig_bytes).map_err(|_| CoseError::InvalidSignature)?;
-    vk.verify(msg, &sig).map_err(|_| CoseError::InvalidSignature)
+    vk.verify(msg, &sig)
+        .map_err(|_| CoseError::InvalidSignature)
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -176,8 +183,10 @@ impl EncryptionPrivateKey {
         let sk = P256SecretKey::random(&mut OsRng);
         let pk = sk.public_key();
         let point = pk.to_encoded_point(false);
-        let x = Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
-        let y = Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let x =
+            Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let y =
+            Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
         let public_jwk = PublicJwk::Ec {
             crv: "P-256".into(),
             x,
@@ -224,22 +233,36 @@ fn xwing_combine(ss_m: &[u8], ss_x: &[u8], ct_x: &[u8], pk_x: &[u8]) -> [u8; 32]
 fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Vec<u8>, [u8; 32]), CoseError> {
     match jwk {
         PublicJwk::Akp { alg, pub_key, .. } if alg == "X-Wing" => {
-            let raw = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
+            let raw =
+                Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
             if raw.len() != XWING_EK_MLKEM_LEN + 32 {
-                return Err(CoseError::Malformed("invalid X-Wing public key length".into()));
+                return Err(CoseError::Malformed(
+                    "invalid X-Wing public key length".into(),
+                ));
             }
-            let ek_arr: ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey> =
-                raw[..XWING_EK_MLKEM_LEN].try_into().map_err(|_| CoseError::CryptoFailed)?;
+            let ek_arr: ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey> = raw
+                [..XWING_EK_MLKEM_LEN]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
             let ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_arr);
-            let (ct_m, ss_m) = ek.encapsulate(&mut OsRng).map_err(|_| CoseError::CryptoFailed)?;
+            let (ct_m, ss_m) = ek
+                .encapsulate(&mut OsRng)
+                .map_err(|_| CoseError::CryptoFailed)?;
 
-            let pk_x_bytes: [u8; 32] = raw[XWING_EK_MLKEM_LEN..].try_into().map_err(|_| CoseError::CryptoFailed)?;
+            let pk_x_bytes: [u8; 32] = raw[XWING_EK_MLKEM_LEN..]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
             let pk_x = X25519PublicKey::from(pk_x_bytes);
             let eph_x = X25519StaticSecret::random_from_rng(OsRng);
             let ct_x = X25519PublicKey::from(&eph_x);
             let ss_x = eph_x.diffie_hellman(&pk_x);
 
-            let ss = xwing_combine(ss_m.as_slice(), ss_x.as_bytes(), ct_x.as_bytes(), &pk_x_bytes);
+            let ss = xwing_combine(
+                ss_m.as_slice(),
+                ss_x.as_bytes(),
+                ct_x.as_bytes(),
+                &pk_x_bytes,
+            );
             let mut ct = Vec::with_capacity(XWING_CT_MLKEM_LEN + 32);
             ct.extend_from_slice(ct_m.as_slice());
             ct.extend_from_slice(ct_x.as_bytes());
@@ -255,7 +278,8 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Vec<u8>, [u8; 32]), Cose
             uncompressed[0] = 0x04;
             uncompressed[1..33].copy_from_slice(&xb);
             uncompressed[33..65].copy_from_slice(&yb);
-            let point = EncodedPoint::from_bytes(uncompressed).map_err(|_| CoseError::CryptoFailed)?;
+            let point =
+                EncodedPoint::from_bytes(uncompressed).map_err(|_| CoseError::CryptoFailed)?;
             let recip_pk = P256PublicKey::from_encoded_point(&point)
                 .into_option()
                 .ok_or(CoseError::CryptoFailed)?;
@@ -270,11 +294,17 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Vec<u8>, [u8; 32]), Cose
                 ss,
             ))
         }
-        _ => Err(CoseError::UnsupportedAlg("unsupported recipient key".into())),
+        _ => Err(CoseError::UnsupportedAlg(
+            "unsupported recipient key".into(),
+        )),
     }
 }
 
-fn decapsulate_with_key(priv_key: &EncryptionPrivateKey, alg: i64, ct: &[u8]) -> Result<[u8; 32], CoseError> {
+fn decapsulate_with_key(
+    priv_key: &EncryptionPrivateKey,
+    alg: i64,
+    ct: &[u8],
+) -> Result<[u8; 32], CoseError> {
     match (priv_key, alg) {
         (
             EncryptionPrivateKey::XWing {
@@ -288,26 +318,37 @@ fn decapsulate_with_key(priv_key: &EncryptionPrivateKey, alg: i64, ct: &[u8]) ->
             if ct.len() != XWING_CT_MLKEM_LEN + 32 {
                 return Err(CoseError::CryptoFailed);
             }
-            let dk_arr: ml_kem::Encoded<<MlKem768 as KemCore>::DecapsulationKey> =
-                dk_mlkem.as_slice().try_into().map_err(|_| CoseError::CryptoFailed)?;
+            let dk_arr: ml_kem::Encoded<<MlKem768 as KemCore>::DecapsulationKey> = dk_mlkem
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
             let dk = <MlKem768 as KemCore>::DecapsulationKey::from_bytes(&dk_arr);
-            let ct_m: ml_kem::Ciphertext<MlKem768> =
-                ct[..XWING_CT_MLKEM_LEN].try_into().map_err(|_| CoseError::CryptoFailed)?;
+            let ct_m: ml_kem::Ciphertext<MlKem768> = ct[..XWING_CT_MLKEM_LEN]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
             let ss_m = dk.decapsulate(&ct_m).map_err(|_| CoseError::CryptoFailed)?;
 
-            let ct_x_bytes: [u8; 32] = ct[XWING_CT_MLKEM_LEN..].try_into().map_err(|_| CoseError::CryptoFailed)?;
+            let ct_x_bytes: [u8; 32] = ct[XWING_CT_MLKEM_LEN..]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
             let ct_x = X25519PublicKey::from(ct_x_bytes);
             let sk_x = X25519StaticSecret::from(*sk_x25519);
             let ss_x = sk_x.diffie_hellman(&ct_x);
 
-            Ok(xwing_combine(ss_m.as_slice(), ss_x.as_bytes(), &ct_x_bytes, pk_x25519))
+            Ok(xwing_combine(
+                ss_m.as_slice(),
+                ss_x.as_bytes(),
+                &ct_x_bytes,
+                pk_x25519,
+            ))
         }
         (EncryptionPrivateKey::EcdhP256 { secret_bytes, .. }, COSE_ALG_ECDH_ES_HKDF_256) => {
             let point = EncodedPoint::from_bytes(ct).map_err(|_| CoseError::CryptoFailed)?;
             let eph_pk = P256PublicKey::from_encoded_point(&point)
                 .into_option()
                 .ok_or(CoseError::CryptoFailed)?;
-            let sk = P256SecretKey::from_bytes(secret_bytes.into()).map_err(|_| CoseError::CryptoFailed)?;
+            let sk = P256SecretKey::from_bytes(secret_bytes.into())
+                .map_err(|_| CoseError::CryptoFailed)?;
             let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), eph_pk.as_affine());
             let mut ss = [0u8; 32];
             ss.copy_from_slice(shared.raw_secret_bytes().as_slice());
@@ -324,7 +365,8 @@ fn derive_kek(shared_secret: &[u8; 32], recip_protected: &[u8]) -> Result<[u8; 3
     ]))?;
     let hk = Hkdf::<Sha256>::new(None, shared_secret);
     let mut kek = [0u8; 32];
-    hk.expand(&info, &mut kek).map_err(|_| CoseError::CryptoFailed)?;
+    hk.expand(&info, &mut kek)
+        .map_err(|_| CoseError::CryptoFailed)?;
     Ok(kek)
 }
 
@@ -336,7 +378,10 @@ pub fn sign_cose_sign1(
     unprotected_entries: Vec<(Value, Value)>,
 ) -> Result<Vec<u8>, CoseError> {
     let protected_bytes = encode_cbor(&Value::Map(vec![
-        (Value::Integer(1.into()), Value::Integer(COSE_ALG_ES256.into())),
+        (
+            Value::Integer(1.into()),
+            Value::Integer(COSE_ALG_ES256.into()),
+        ),
         (Value::Integer(4.into()), Value::Text(kid.into())),
     ]))?;
     let sig_structure = encode_cbor(&Value::Array(vec![
@@ -377,7 +422,9 @@ pub fn verify_cose_sign1(
         return Err(CoseError::Malformed("expected COSE_Sign1 array".into()));
     };
     if arr.len() != 4 {
-        return Err(CoseError::Malformed("COSE_Sign1 must have 4 elements".into()));
+        return Err(CoseError::Malformed(
+            "COSE_Sign1 must have 4 elements".into(),
+        ));
     }
     let sig = match arr.pop().unwrap() {
         Value::Bytes(b) => b,
@@ -403,7 +450,7 @@ pub fn verify_cose_sign1(
         .iter()
         .find(|(k, _)| k == &Value::Integer(1.into()))
         .and_then(|(_, v)| v.as_integer())
-        .and_then(|i| i128::try_from(i).ok())
+        .map(i128::from)
         .ok_or_else(|| CoseError::Malformed("missing alg".into()))?;
     if alg != COSE_ALG_ES256 as i128 {
         return Err(CoseError::UnsupportedAlg(format!("alg {alg}")));
@@ -450,6 +497,7 @@ fn build_external_aad(
     Ok(encode_cbor(&Value::Array(fields))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn seal_delivery_envelope(
     sender: &Es256SigningKeyPair,
     recipient_manifest: &EndpointManifest,
@@ -471,7 +519,8 @@ pub fn seal_delivery_envelope(
         call_id,
     )?;
 
-    let payload_json = serde_json::to_vec(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let payload_json =
+        serde_json::to_vec(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
     let sign1_bytes = sign_cose_sign1(
         &payload_json,
         sender,
@@ -479,7 +528,10 @@ pub fn seal_delivery_envelope(
         &external_aad,
         vec![
             (Value::Text("iat".into()), Value::Integer(now_sec.into())),
-            (Value::Text("sender_did".into()), Value::Text(sender.did.as_str().into())),
+            (
+                Value::Text("sender_did".into()),
+                Value::Text(sender.did.as_str().into()),
+            ),
         ],
     )?;
 
@@ -487,7 +539,9 @@ pub fn seal_delivery_envelope(
     encoder
         .write_all(&sign1_bytes)
         .map_err(|e| CoseError::Compression(e.to_string()))?;
-    let compressed = encoder.finish().map_err(|e| CoseError::Compression(e.to_string()))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| CoseError::Compression(e.to_string()))?;
 
     let mut cek = [0u8; 32];
     OsRng.fill_bytes(&mut cek);
@@ -520,7 +574,11 @@ pub fn seal_delivery_envelope(
         .iter()
         .filter(|k| k.status != Some(send_types::EncryptionKeyStatus::Retiring))
         .collect();
-    let xwing_keys: Vec<_> = active_keys.iter().copied().filter(|k| k.alg == "X-Wing").collect();
+    let xwing_keys: Vec<_> = active_keys
+        .iter()
+        .copied()
+        .filter(|k| k.alg == "X-Wing")
+        .collect();
     let target_keys = if !xwing_keys.is_empty() {
         xwing_keys
     } else {
@@ -530,7 +588,9 @@ pub fn seal_delivery_envelope(
             .collect()
     };
     if target_keys.is_empty() {
-        return Err(CoseError::UnsupportedAlg("no supported recipient encryption keys".into()));
+        return Err(CoseError::UnsupportedAlg(
+            "no supported recipient encryption keys".into(),
+        ));
     }
 
     let mut recip_entries = Vec::with_capacity(target_keys.len());
@@ -573,13 +633,19 @@ pub fn seal_delivery_envelope(
             Value::Bytes(enc_protected),
             Value::Map(vec![
                 (Value::Integer(5.into()), Value::Bytes(enc_iv.to_vec())),
-                (Value::Text("sender_did".into()), Value::Text(sender.did.as_str().into())),
+                (
+                    Value::Text("sender_did".into()),
+                    Value::Text(sender.did.as_str().into()),
+                ),
                 (
                     Value::Text("recipient_did".into()),
                     Value::Text(recipient_manifest.subject_did.as_str().into()),
                 ),
                 (Value::Text("doc_id".into()), Value::Text(doc_id.into())),
-                (Value::Text("content_type".into()), Value::Text(content_type.into())),
+                (
+                    Value::Text("content_type".into()),
+                    Value::Text(content_type.into()),
+                ),
             ]),
             Value::Bytes(ciphertext),
             Value::Array(recip_entries),
@@ -618,7 +684,9 @@ pub fn open_delivery_envelope(
         return Err(CoseError::Malformed("expected COSE_Encrypt array".into()));
     };
     if arr.len() != 4 {
-        return Err(CoseError::Malformed("COSE_Encrypt must have 4 elements".into()));
+        return Err(CoseError::Malformed(
+            "COSE_Encrypt must have 4 elements".into(),
+        ));
     }
     let recipients = match arr.pop().unwrap() {
         Value::Array(r) => r,
@@ -663,7 +731,9 @@ pub fn open_delivery_envelope(
 
     let mut cek_opt: Option<[u8; 32]> = None;
     for rec in recipients {
-        let Value::Array(mut r_arr) = rec else { continue };
+        let Value::Array(mut r_arr) = rec else {
+            continue;
+        };
         if r_arr.len() != 3 {
             continue;
         }
@@ -679,7 +749,9 @@ pub fn open_delivery_envelope(
             Value::Bytes(b) => b,
             _ => continue,
         };
-        let Ok(Value::Map(r_pmap)) = decode_cbor_exact(&r_prot) else { continue };
+        let Ok(Value::Map(r_pmap)) = decode_cbor_exact(&r_prot) else {
+            continue;
+        };
         let Some(alg) = r_pmap
             .iter()
             .find(|(k, _)| k == &Value::Integer(1.into()))
@@ -689,41 +761,39 @@ pub fn open_delivery_envelope(
             continue;
         };
         let Some(wrap_iv) = r_unprot.iter().find_map(|(k, v)| match (k, v) {
-            (Value::Integer(i), Value::Bytes(b)) if i128::try_from(*i).ok() == Some(5) => Some(b.as_slice()),
+            (Value::Integer(i), Value::Bytes(b)) if i128::from(*i) == 5 => Some(b.as_slice()),
             _ => None,
         }) else {
             continue;
         };
         let Some(kem_ct) = r_unprot.iter().find_map(|(k, v)| match (k, v) {
-            (Value::Integer(i), Value::Bytes(b)) if i128::try_from(*i).ok() == Some(-1) => Some(b.as_slice()),
+            (Value::Integer(i), Value::Bytes(b)) if i128::from(*i) == -1 => Some(b.as_slice()),
             _ => None,
         }) else {
             continue;
         };
 
         for priv_key in recipient_keys {
-            if let Ok(mut ss) = decapsulate_with_key(priv_key, alg, kem_ct) {
-                if let Ok(mut kek) = derive_kek(&ss, &r_prot) {
-                    ss.zeroize();
-                    if let Ok(kek_cipher) = Aes256Gcm::new_from_slice(&kek) {
-                        if wrap_iv.len() == 12 {
-                            if let Ok(plain_cek) = kek_cipher.decrypt(
-                                Nonce::from_slice(wrap_iv),
-                                Payload {
-                                    msg: &wrapped_cek,
-                                    aad: &r_prot,
-                                },
-                            ) {
-                                if let Ok(arr32) = <[u8; 32]>::try_from(plain_cek) {
-                                    kek.zeroize();
-                                    cek_opt = Some(arr32);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+            if let Ok(mut ss) = decapsulate_with_key(priv_key, alg, kem_ct)
+                && let Ok(mut kek) = derive_kek(&ss, &r_prot)
+            {
+                ss.zeroize();
+                if let Ok(kek_cipher) = Aes256Gcm::new_from_slice(&kek)
+                    && wrap_iv.len() == 12
+                    && let Ok(plain_cek) = kek_cipher.decrypt(
+                        Nonce::from_slice(wrap_iv),
+                        Payload {
+                            msg: &wrapped_cek,
+                            aad: &r_prot,
+                        },
+                    )
+                    && let Ok(arr32) = <[u8; 32]>::try_from(plain_cek)
+                {
                     kek.zeroize();
+                    cek_opt = Some(arr32);
+                    break;
                 }
+                kek.zeroize();
             }
         }
         if cek_opt.is_some() {
@@ -732,7 +802,14 @@ pub fn open_delivery_envelope(
     }
 
     let mut cek = cek_opt.ok_or(CoseError::CryptoFailed)?;
-    let external_aad = build_external_aad(&sender_did, &recipient_did, &doc_id, &content_type, doc_sha256, call_id)?;
+    let external_aad = build_external_aad(
+        &sender_did,
+        &recipient_did,
+        &doc_id,
+        &content_type,
+        doc_sha256,
+        call_id,
+    )?;
     let enc_aad = encode_cbor(&Value::Array(vec![
         Value::Text("Encrypt".into()),
         Value::Bytes(enc_protected),
@@ -765,12 +842,12 @@ pub fn open_delivery_envelope(
 
     let sender_pub = sender_did.decode_public_jwk()?;
     let verified = verify_cose_sign1(&sign1_bytes, &sender_pub, &external_aad)?;
-    let payload: DeliveryPayload =
-        serde_json::from_slice(&verified.payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
-    if let Some(exp) = payload.expires_at {
-        if exp < now_sec {
-            return Err(CoseError::Expired);
-        }
+    let payload: DeliveryPayload = serde_json::from_slice(&verified.payload)
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    if let Some(exp) = payload.expires_at
+        && exp < now_sec
+    {
+        return Err(CoseError::Expired);
     }
 
     Ok(OpenedEnvelope {
@@ -789,10 +866,19 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
     serde_json::to_vec(&cloned).map_err(|e| CoseError::Manifest(e.to_string()))
 }
 
-pub fn sign_manifest(mut manifest: EndpointManifest, signer: &Es256SigningKeyPair) -> Result<EndpointManifest, CoseError> {
+pub fn sign_manifest(
+    mut manifest: EndpointManifest,
+    signer: &Es256SigningKeyPair,
+) -> Result<EndpointManifest, CoseError> {
     manifest.subject_did = signer.did.clone();
     let payload = canonical_manifest_payload(&manifest)?;
-    let sig = sign_cose_sign1(&payload, signer, &format!("{}#root", signer.did), &[], vec![])?;
+    let sig = sign_cose_sign1(
+        &payload,
+        signer,
+        &format!("{}#root", signer.did),
+        &[],
+        vec![],
+    )?;
     manifest.proof = Some(Base64UrlUnpadded::encode_string(&sig));
     Ok(manifest)
 }
@@ -906,30 +992,41 @@ mod tests {
         assert_eq!(opened.payload.kind, "webrtc.answer");
 
         // P-256 classical key MUST NOT open it (HNDL protection: X-Wing exclusive)
-        assert!(open_delivery_envelope(
-            &cose_bytes,
-            &[&rec_p256],
-            &recipient.did,
-            None,
-            Some("call-1"),
-            now + 5,
-        )
-        .is_err());
+        assert!(
+            open_delivery_envelope(
+                &cose_bytes,
+                &[&rec_p256],
+                &recipient.did,
+                None,
+                Some("call-1"),
+                now + 5,
+            )
+            .is_err()
+        );
 
         // Wrong call_id fails AAD
-        assert!(open_delivery_envelope(
-            &cose_bytes,
-            &[&rec_xwing],
-            &recipient.did,
-            None,
-            Some("call-wrong"),
-            now + 5,
-        )
-        .is_err());
+        assert!(
+            open_delivery_envelope(
+                &cose_bytes,
+                &[&rec_xwing],
+                &recipient.did,
+                None,
+                Some("call-wrong"),
+                now + 5,
+            )
+            .is_err()
+        );
 
         // Expired payload fails
         assert!(matches!(
-            open_delivery_envelope(&cose_bytes, &[&rec_xwing], &recipient.did, None, Some("call-1"), now + 60),
+            open_delivery_envelope(
+                &cose_bytes,
+                &[&rec_xwing],
+                &recipient.did,
+                None,
+                Some("call-1"),
+                now + 60
+            ),
             Err(CoseError::Expired)
         ));
     }

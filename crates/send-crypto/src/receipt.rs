@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! eDelivery Verifiable Credentials (W3C VC v2.0 + CoseSign1Proof2024).
 
-use crate::cose::{sign_cose_sign1, verify_cose_sign1, CoseError, Es256SigningKeyPair};
+use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_types::{DeliveryReceiptCredential, ReceiptProof};
 use serde_json::Value;
@@ -64,24 +64,40 @@ pub fn issue_receipt_credential(
 }
 
 pub fn verify_receipt_credential(vc: &DeliveryReceiptCredential) -> Result<(), CoseError> {
-    if !vc.context.iter().any(|c| c == "https://www.w3.org/ns/credentials/v2") {
+    if !vc
+        .context
+        .iter()
+        .any(|c| c == "https://www.w3.org/ns/credentials/v2")
+    {
         return Err(CoseError::Malformed("invalid @context".into()));
     }
-    if vc.vc_type.first().map(String::as_str) != Some("VerifiableCredential") || vc.vc_type.len() < 2 {
+    if vc.vc_type.first().map(String::as_str) != Some("VerifiableCredential")
+        || vc.vc_type.len() < 2
+    {
         return Err(CoseError::Malformed("invalid VC type".into()));
     }
     if vc.proof.proof_type != "CoseSign1Proof2024" {
         return Err(CoseError::Malformed("unsupported proof type".into()));
     }
-    if !vc.proof.verification_method.starts_with(&format!("{}#", vc.issuer)) {
+    if !vc
+        .proof
+        .verification_method
+        .starts_with(&format!("{}#", vc.issuer))
+    {
         return Err(CoseError::InvalidSignature);
     }
 
     let mut obj = serde_json::Map::new();
-    obj.insert("@context".into(), serde_json::to_value(&vc.context).unwrap());
+    obj.insert(
+        "@context".into(),
+        serde_json::to_value(&vc.context).unwrap(),
+    );
     obj.insert("type".into(), serde_json::to_value(&vc.vc_type).unwrap());
     obj.insert("issuer".into(), serde_json::to_value(&vc.issuer).unwrap());
-    obj.insert("validFrom".into(), serde_json::to_value(&vc.valid_from).unwrap());
+    obj.insert(
+        "validFrom".into(),
+        serde_json::to_value(&vc.valid_from).unwrap(),
+    );
     obj.insert("credentialSubject".into(), vc.credential_subject.clone());
     if let Some(ev) = &vc.evidence {
         obj.insert("evidence".into(), ev.clone());
@@ -89,7 +105,8 @@ pub fn verify_receipt_credential(vc: &DeliveryReceiptCredential) -> Result<(), C
     let expected_payload = serde_json::to_vec(&canonicalize_json(&Value::Object(obj)))
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
 
-    let cose = Base64UrlUnpadded::decode_vec(&vc.proof.proof_value).map_err(|_| CoseError::InvalidSignature)?;
+    let cose = Base64UrlUnpadded::decode_vec(&vc.proof.proof_value)
+        .map_err(|_| CoseError::InvalidSignature)?;
     let pub_jwk = vc.issuer.decode_public_jwk()?;
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
     if verified.payload != expected_payload {
@@ -115,7 +132,8 @@ mod tests {
         .unwrap();
         assert!(verify_receipt_credential(&vc).is_ok());
 
-        vc.credential_subject = serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 9999 });
+        vc.credential_subject =
+            serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 9999 });
         assert!(verify_receipt_credential(&vc).is_err());
     }
 }

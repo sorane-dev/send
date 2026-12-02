@@ -90,7 +90,11 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], SigV4Error> {
     Ok(mac.finalize().into_bytes().into())
 }
 
-fn derive_signing_key(secret: &str, date_stamp: &str, region: &str) -> Result<[u8; 32], SigV4Error> {
+fn derive_signing_key(
+    secret: &str,
+    date_stamp: &str,
+    region: &str,
+) -> Result<[u8; 32], SigV4Error> {
     let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes())?;
     let k_region = hmac_sha256(&k_date, region.as_bytes())?;
     let k_service = hmac_sha256(&k_region, b"s3")?;
@@ -133,7 +137,11 @@ pub fn presign_s3_url(
     } else {
         let scheme = base_origin.split("://").next().unwrap_or("https");
         let h = format!("{}.{base_host}", config.bucket);
-        (format!("{scheme}://{h}"), h, encode_s3_path(&format!("/{clean_key}")))
+        (
+            format!("{scheme}://{h}"),
+            h,
+            encode_s3_path(&format!("/{clean_key}")),
+        )
     };
 
     let mut norm_headers = BTreeMap::new();
@@ -220,8 +228,9 @@ mod tests {
         .unwrap();
         assert!(res.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
         assert!(res.url.contains("X-Amz-Date=20261202T100000Z"));
-        assert!(res
-            .url
-            .contains("X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256"));
+        assert!(
+            res.url
+                .contains("X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256")
+        );
     }
 }

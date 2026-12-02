@@ -153,7 +153,8 @@ impl DidJwk {
     }
 
     pub fn from_public_jwk(jwk: &PublicJwk) -> Result<Self, TypeError> {
-        let canonical = serde_json::to_vec(jwk).map_err(|e| TypeError::InvalidDidJwk(e.to_string()))?;
+        let canonical =
+            serde_json::to_vec(jwk).map_err(|e| TypeError::InvalidDidJwk(e.to_string()))?;
         let encoded = Base64UrlUnpadded::encode_string(&canonical);
         Ok(Self(format!("did:jwk:{encoded}")))
     }
@@ -187,7 +188,9 @@ impl FromStr for DidJwk {
                 .bytes()
                 .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
         {
-            return Err(TypeError::InvalidDidJwk("invalid base64url characters".into()));
+            return Err(TypeError::InvalidDidJwk(
+                "invalid base64url characters".into(),
+            ));
         }
         let did = Self(s.to_owned());
         did.decode_public_jwk()?;

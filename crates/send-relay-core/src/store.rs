@@ -18,6 +18,7 @@ pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_DELIVERY_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_SUBS_PER_BUCKET: usize = 8;
 pub const MAX_THREAD_PARTICIPANTS: usize = 16;
+pub const MAX_FALLBACK_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -25,6 +26,7 @@ pub enum StoreError {
     Internal(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum AliasBindOutcome {
     Bound(AliasBindingRecord),
@@ -45,6 +47,7 @@ pub enum ThreadCreateOutcome {
     TooManyParticipants,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum ThreadAppendOutcome {
     Appended {
@@ -126,14 +129,41 @@ pub struct DeliveryReceiptRecord {
 
 #[async_trait]
 pub trait RelayStore: Send + Sync {
-    async fn put_manifest(&self, key_hash: &KeyHash, manifest: &EndpointManifest) -> Result<bool, StoreError>;
-    async fn get_manifest(&self, key_hash: &KeyHash) -> Result<Option<EndpointManifest>, StoreError>;
+    async fn put_manifest(
+        &self,
+        key_hash: &KeyHash,
+        manifest: &EndpointManifest,
+    ) -> Result<bool, StoreError>;
+    async fn get_manifest(
+        &self,
+        key_hash: &KeyHash,
+    ) -> Result<Option<EndpointManifest>, StoreError>;
 
-    async fn put_challenge(&self, nonce: &str, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError>;
-    async fn consume_challenge(&self, nonce: &str, bucket: &KeyHash, now_ms: u64) -> Result<bool, StoreError>;
+    async fn put_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError>;
+    async fn consume_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        now_ms: u64,
+    ) -> Result<bool, StoreError>;
 
-    async fn put_session(&self, token: &str, did: &DidJwk, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError>;
-    async fn get_session(&self, token: &str, now_ms: u64) -> Result<Option<(DidJwk, KeyHash)>, StoreError>;
+    async fn put_session(
+        &self,
+        token: &str,
+        did: &DidJwk,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError>;
+    async fn get_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<(DidJwk, KeyHash)>, StoreError>;
 
     async fn put_envelopes(
         &self,
@@ -141,8 +171,16 @@ pub trait RelayStore: Send + Sync {
         items: Vec<(EnvelopeId, Vec<u8>)>,
         now_ms: u64,
     ) -> Result<(Vec<EnvelopeId>, Vec<EnvelopeId>), StoreError>;
-    async fn list_inbox(&self, recipient_bucket: &KeyHash, since_ms: u64) -> Result<Vec<StoredEnvelope>, StoreError>;
-    async fn ack_envelopes(&self, recipient_bucket: &KeyHash, ids: &[EnvelopeId]) -> Result<usize, StoreError>;
+    async fn list_inbox(
+        &self,
+        recipient_bucket: &KeyHash,
+        since_ms: u64,
+    ) -> Result<Vec<StoredEnvelope>, StoreError>;
+    async fn ack_envelopes(
+        &self,
+        recipient_bucket: &KeyHash,
+        ids: &[EnvelopeId],
+    ) -> Result<usize, StoreError>;
 
     async fn reserve_blob(
         &self,
@@ -154,13 +192,25 @@ pub trait RelayStore: Send + Sync {
         expires_at: Option<u64>,
     ) -> Result<BlobOutcome, StoreError>;
     async fn get_blob_meta(&self, blob_id: &BlobId) -> Result<Option<BlobMeta>, StoreError>;
-    async fn ack_blob_recipient(&self, blob_id: &BlobId, caller: &KeyHash) -> Result<BlobAckOutcome, StoreError>;
+    async fn ack_blob_recipient(
+        &self,
+        blob_id: &BlobId,
+        caller: &KeyHash,
+    ) -> Result<BlobAckOutcome, StoreError>;
     async fn delete_blob(&self, blob_id: &BlobId) -> Result<bool, StoreError>;
 
     async fn put_subscription(&self, sub: NotificationSubscription) -> Result<bool, StoreError>;
-    async fn list_subscriptions(&self, bucket: &KeyHash) -> Result<Vec<NotificationSubscription>, StoreError>;
-    async fn delete_subscription(&self, bucket: &KeyHash, subscription_id: &str) -> Result<bool, StoreError>;
+    async fn list_subscriptions(
+        &self,
+        bucket: &KeyHash,
+    ) -> Result<Vec<NotificationSubscription>, StoreError>;
+    async fn delete_subscription(
+        &self,
+        bucket: &KeyHash,
+        subscription_id: &str,
+    ) -> Result<bool, StoreError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn upsert_receipt(
         &self,
         envelope_id: &EnvelopeId,
@@ -171,7 +221,10 @@ pub trait RelayStore: Send + Sync {
         recipient_receipt: Option<DeliveryReceiptCredential>,
         updated_at: u64,
     ) -> Result<DeliveryReceiptRecord, StoreError>;
-    async fn get_receipt(&self, envelope_id: &EnvelopeId) -> Result<Option<DeliveryReceiptRecord>, StoreError>;
+    async fn get_receipt(
+        &self,
+        envelope_id: &EnvelopeId,
+    ) -> Result<Option<DeliveryReceiptRecord>, StoreError>;
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError>;
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError>;
@@ -200,6 +253,8 @@ pub trait RelayStore: Send + Sync {
         participant: &KeyHash,
     ) -> Result<Vec<DeliveryThreadRecord>, StoreError>;
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError>;
+    async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError>;
+    async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError>;
 }
 
 #[derive(Default)]
@@ -209,6 +264,7 @@ struct MemState {
     sessions: HashMap<String, (DidJwk, KeyHash, u64)>,
     envelopes: HashMap<EnvelopeId, StoredEnvelope>,
     blobs: HashMap<BlobId, (KeyHash, HashSet<KeyHash>, u64, Option<u64>)>,
+    blob_data: HashMap<BlobId, Vec<u8>>,
     owner_bytes: HashMap<KeyHash, u64>,
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
     receipts: HashMap<EnvelopeId, DeliveryReceiptRecord>,
@@ -232,27 +288,48 @@ impl MemoryRelayStore {
 
 #[async_trait]
 impl RelayStore for MemoryRelayStore {
-    async fn put_manifest(&self, key_hash: &KeyHash, manifest: &EndpointManifest) -> Result<bool, StoreError> {
+    async fn put_manifest(
+        &self,
+        key_hash: &KeyHash,
+        manifest: &EndpointManifest,
+    ) -> Result<bool, StoreError> {
         let mut st = self.state.lock().unwrap();
-        if let Some(existing) = st.manifests.get(key_hash) {
-            if manifest.seq <= existing.seq {
-                return Ok(false);
-            }
+        if let Some(existing) = st.manifests.get(key_hash)
+            && manifest.seq <= existing.seq
+        {
+            return Ok(false);
         }
         st.manifests.insert(*key_hash, manifest.clone());
         Ok(true)
     }
 
-    async fn get_manifest(&self, key_hash: &KeyHash) -> Result<Option<EndpointManifest>, StoreError> {
+    async fn get_manifest(
+        &self,
+        key_hash: &KeyHash,
+    ) -> Result<Option<EndpointManifest>, StoreError> {
         Ok(self.state.lock().unwrap().manifests.get(key_hash).cloned())
     }
 
-    async fn put_challenge(&self, nonce: &str, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError> {
-        self.state.lock().unwrap().challenges.insert(nonce.to_owned(), (*bucket, expires_at));
+    async fn put_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .challenges
+            .insert(nonce.to_owned(), (*bucket, expires_at));
         Ok(())
     }
 
-    async fn consume_challenge(&self, nonce: &str, bucket: &KeyHash, now_ms: u64) -> Result<bool, StoreError> {
+    async fn consume_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
         let mut st = self.state.lock().unwrap();
         let Some((expected_bucket, exp)) = st.challenges.remove(nonce) else {
             return Ok(false);
@@ -260,12 +337,26 @@ impl RelayStore for MemoryRelayStore {
         Ok(expected_bucket == *bucket && exp > now_ms)
     }
 
-    async fn put_session(&self, token: &str, did: &DidJwk, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError> {
-        self.state.lock().unwrap().sessions.insert(token.to_owned(), (did.clone(), *bucket, expires_at));
+    async fn put_session(
+        &self,
+        token: &str,
+        did: &DidJwk,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(token.to_owned(), (did.clone(), *bucket, expires_at));
         Ok(())
     }
 
-    async fn get_session(&self, token: &str, now_ms: u64) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
+    async fn get_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
         let mut st = self.state.lock().unwrap();
         let Some((did, bucket, exp)) = st.sessions.get(token).cloned() else {
             return Ok(None);
@@ -287,25 +378,26 @@ impl RelayStore for MemoryRelayStore {
         let mut accepted = Vec::new();
         let mut duplicates = Vec::new();
         for (id, cose_bytes) in items {
-            if st.envelopes.contains_key(&id) {
-                duplicates.push(id);
-            } else {
-                st.envelopes.insert(
-                    id,
-                    StoredEnvelope {
-                        envelope_id: id,
-                        recipient_bucket: *recipient_bucket,
-                        cose_bytes,
-                        received_at: now_ms,
-                    },
-                );
+            if let std::collections::hash_map::Entry::Vacant(e) = st.envelopes.entry(id) {
+                e.insert(StoredEnvelope {
+                    envelope_id: id,
+                    recipient_bucket: *recipient_bucket,
+                    cose_bytes,
+                    received_at: now_ms,
+                });
                 accepted.push(id);
+            } else {
+                duplicates.push(id);
             }
         }
         Ok((accepted, duplicates))
     }
 
-    async fn list_inbox(&self, recipient_bucket: &KeyHash, since_ms: u64) -> Result<Vec<StoredEnvelope>, StoreError> {
+    async fn list_inbox(
+        &self,
+        recipient_bucket: &KeyHash,
+        since_ms: u64,
+    ) -> Result<Vec<StoredEnvelope>, StoreError> {
         let st = self.state.lock().unwrap();
         let mut out: Vec<_> = st
             .envelopes
@@ -317,11 +409,19 @@ impl RelayStore for MemoryRelayStore {
         Ok(out)
     }
 
-    async fn ack_envelopes(&self, recipient_bucket: &KeyHash, ids: &[EnvelopeId]) -> Result<usize, StoreError> {
+    async fn ack_envelopes(
+        &self,
+        recipient_bucket: &KeyHash,
+        ids: &[EnvelopeId],
+    ) -> Result<usize, StoreError> {
         let mut st = self.state.lock().unwrap();
         let mut removed = 0;
         for id in ids {
-            if st.envelopes.get(id).is_some_and(|e| &e.recipient_bucket == recipient_bucket) {
+            if st
+                .envelopes
+                .get(id)
+                .is_some_and(|e| &e.recipient_bucket == recipient_bucket)
+            {
                 st.envelopes.remove(id);
                 removed += 1;
             }
@@ -355,22 +455,34 @@ impl RelayStore for MemoryRelayStore {
         st.owner_bytes.insert(*owner, used + size_bytes);
         st.blobs.insert(
             *blob_id,
-            (*owner, recipients.iter().copied().collect(), size_bytes, expires_at),
+            (
+                *owner,
+                recipients.iter().copied().collect(),
+                size_bytes,
+                expires_at,
+            ),
         );
         Ok(BlobOutcome::Stored)
     }
 
     async fn get_blob_meta(&self, blob_id: &BlobId) -> Result<Option<BlobMeta>, StoreError> {
         let st = self.state.lock().unwrap();
-        Ok(st.blobs.get(blob_id).map(|(owner, recs, size, exp)| BlobMeta {
-            owner: *owner,
-            recipients: recs.iter().copied().collect(),
-            size_bytes: *size,
-            expires_at: *exp,
-        }))
+        Ok(st
+            .blobs
+            .get(blob_id)
+            .map(|(owner, recs, size, exp)| BlobMeta {
+                owner: *owner,
+                recipients: recs.iter().copied().collect(),
+                size_bytes: *size,
+                expires_at: *exp,
+            }))
     }
 
-    async fn ack_blob_recipient(&self, blob_id: &BlobId, caller: &KeyHash) -> Result<BlobAckOutcome, StoreError> {
+    async fn ack_blob_recipient(
+        &self,
+        blob_id: &BlobId,
+        caller: &KeyHash,
+    ) -> Result<BlobAckOutcome, StoreError> {
         let mut st = self.state.lock().unwrap();
         let Some((owner, recs, size, _)) = st.blobs.get_mut(blob_id) else {
             return Ok(BlobAckOutcome::NotFound);
@@ -379,7 +491,12 @@ impl RelayStore for MemoryRelayStore {
         let size_val = *size;
         if &owner_val == caller {
             st.blobs.remove(blob_id);
-            let left = st.owner_bytes.get(&owner_val).copied().unwrap_or(0).saturating_sub(size_val);
+            let left = st
+                .owner_bytes
+                .get(&owner_val)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(size_val);
             if left > 0 {
                 st.owner_bytes.insert(owner_val, left);
             } else {
@@ -392,7 +509,12 @@ impl RelayStore for MemoryRelayStore {
         }
         if recs.is_empty() {
             st.blobs.remove(blob_id);
-            let left = st.owner_bytes.get(&owner_val).copied().unwrap_or(0).saturating_sub(size_val);
+            let left = st
+                .owner_bytes
+                .get(&owner_val)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(size_val);
             if left > 0 {
                 st.owner_bytes.insert(owner_val, left);
             } else {
@@ -408,7 +530,12 @@ impl RelayStore for MemoryRelayStore {
         let Some((owner, _, size, _)) = st.blobs.remove(blob_id) else {
             return Ok(false);
         };
-        let left = st.owner_bytes.get(&owner).copied().unwrap_or(0).saturating_sub(size);
+        let left = st
+            .owner_bytes
+            .get(&owner)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(size);
         if left > 0 {
             st.owner_bytes.insert(owner, left);
         } else {
@@ -420,14 +547,18 @@ impl RelayStore for MemoryRelayStore {
     async fn put_subscription(&self, sub: NotificationSubscription) -> Result<bool, StoreError> {
         let mut st = self.state.lock().unwrap();
         let bucket_map = st.subs.entry(sub.recipient_bucket).or_default();
-        if !bucket_map.contains_key(&sub.subscription_id) && bucket_map.len() >= MAX_SUBS_PER_BUCKET {
+        if !bucket_map.contains_key(&sub.subscription_id) && bucket_map.len() >= MAX_SUBS_PER_BUCKET
+        {
             return Ok(false);
         }
         bucket_map.insert(sub.subscription_id.clone(), sub);
         Ok(true)
     }
 
-    async fn list_subscriptions(&self, bucket: &KeyHash) -> Result<Vec<NotificationSubscription>, StoreError> {
+    async fn list_subscriptions(
+        &self,
+        bucket: &KeyHash,
+    ) -> Result<Vec<NotificationSubscription>, StoreError> {
         Ok(self
             .state
             .lock()
@@ -438,7 +569,11 @@ impl RelayStore for MemoryRelayStore {
             .unwrap_or_default())
     }
 
-    async fn delete_subscription(&self, bucket: &KeyHash, subscription_id: &str) -> Result<bool, StoreError> {
+    async fn delete_subscription(
+        &self,
+        bucket: &KeyHash,
+        subscription_id: &str,
+    ) -> Result<bool, StoreError> {
         let mut st = self.state.lock().unwrap();
         let Some(bucket_map) = st.subs.get_mut(bucket) else {
             return Ok(false);
@@ -461,28 +596,41 @@ impl RelayStore for MemoryRelayStore {
         let rec = DeliveryReceiptRecord {
             envelope_id: *envelope_id,
             recipient_bucket,
-            sender_bucket: sender_bucket.or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
-            submission_receipt: submission_receipt.or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
-            delivery_receipt: delivery_receipt.or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
-            recipient_receipt: recipient_receipt.or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
+            sender_bucket: sender_bucket
+                .or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
+            submission_receipt: submission_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
+            delivery_receipt: delivery_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
+            recipient_receipt: recipient_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
             updated_at,
         };
         st.receipts.insert(*envelope_id, rec.clone());
         Ok(rec)
     }
 
-    async fn get_receipt(&self, envelope_id: &EnvelopeId) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
-        Ok(self.state.lock().unwrap().receipts.get(envelope_id).cloned())
+    async fn get_receipt(
+        &self,
+        envelope_id: &EnvelopeId,
+    ) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .receipts
+            .get(envelope_id)
+            .cloned())
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
         let mut s = self.state.lock().unwrap();
-        if let Some(existing) = s.aliases.get(&record.alias_key) {
-            if existing.did != record.did {
-                return Ok(AliasBindOutcome::Conflict {
-                    existing_did: existing.did.clone(),
-                });
-            }
+        if let Some(existing) = s.aliases.get(&record.alias_key)
+            && existing.did != record.did
+        {
+            return Ok(AliasBindOutcome::Conflict {
+                existing_did: existing.did.clone(),
+            });
         }
         s.aliases.insert(record.alias_key.clone(), record.clone());
         Ok(AliasBindOutcome::Bound(record))
@@ -585,12 +733,164 @@ impl RelayStore for MemoryRelayStore {
             .iter()
             .filter_map(|id| s.threads.get(id).cloned())
             .collect();
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(out)
     }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         let mut s = self.state.lock().unwrap();
         Ok(s.oid4vp_nonces.insert(nonce.to_string()))
+    }
+
+    async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
+        self.state.lock().unwrap().blob_data.insert(*blob_id, data);
+        Ok(())
+    }
+
+    async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.state.lock().unwrap().blob_data.get(blob_id).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use send_types::{AliasAttestation, DeliveryThreadStatus, Digest32, PublicJwk, TrustLevel};
+
+    fn test_did() -> DidJwk {
+        DidJwk::from_public_jwk(&PublicJwk::Ec {
+            crv: "P-256".into(),
+            x: "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU".into(),
+            y: "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0".into(),
+            kid: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn memory_relay_store_covers_all_operations() {
+        let store = MemoryRelayStore::new();
+        let b1 = KeyHash(Digest32::from_bytes([1u8; 32]));
+        let b2 = KeyHash(Digest32::from_bytes([2u8; 32]));
+        let did = test_did();
+
+        // Manifest seq monotonicity
+        let m1 = EndpointManifest {
+            schema: "sorane.delivery.manifest.v2".into(),
+            subject_did: did.clone(),
+            seq: 1,
+            updated_at: 100,
+            expires_at: 9999,
+            encryption_keys: vec![],
+            signing_keys: vec![],
+            relays: vec![],
+            submission_policy: None,
+            proof: None,
+        };
+        assert!(store.put_manifest(&b1, &m1).await.unwrap());
+        assert!(!store.put_manifest(&b1, &m1).await.unwrap());
+        assert_eq!(store.get_manifest(&b1).await.unwrap().unwrap().seq, 1);
+
+        // Challenge & session
+        store.put_challenge("n1", &b1, 5000).await.unwrap();
+        assert!(store.consume_challenge("n1", &b1, 1000).await.unwrap());
+        assert!(!store.consume_challenge("n1", &b1, 1000).await.unwrap());
+        store.put_session("tok", &did, &b1, 5000).await.unwrap();
+        assert!(store.get_session("tok", 1000).await.unwrap().is_some());
+        assert!(store.get_session("tok", 6000).await.unwrap().is_none());
+
+        // Envelopes
+        let eid = EnvelopeId(Digest32::from_bytes([3u8; 32]));
+        let (acc, dup) = store
+            .put_envelopes(&b1, vec![(eid, vec![1, 2, 3])], 100)
+            .await
+            .unwrap();
+        assert_eq!(acc, vec![eid]);
+        assert!(dup.is_empty());
+        let (acc2, dup2) = store
+            .put_envelopes(&b1, vec![(eid, vec![1, 2, 3])], 100)
+            .await
+            .unwrap();
+        assert!(acc2.is_empty());
+        assert_eq!(dup2, vec![eid]);
+        assert_eq!(store.list_inbox(&b1, 0).await.unwrap().len(), 1);
+        assert_eq!(store.ack_envelopes(&b1, &[eid]).await.unwrap(), 1);
+
+        // Blobs & fallback bytes
+        let bid = BlobId(Digest32::from_bytes([4u8; 32]));
+        assert!(matches!(
+            store
+                .reserve_blob(&bid, &b1, 10, 100, &[b2], None)
+                .await
+                .unwrap(),
+            BlobOutcome::Stored
+        ));
+        store.put_blob_bytes(&bid, b"hello".to_vec()).await.unwrap();
+        assert_eq!(store.get_blob_bytes(&bid).await.unwrap().unwrap(), b"hello");
+        assert!(store.get_blob_meta(&bid).await.unwrap().is_some());
+        assert!(matches!(
+            store.ack_blob_recipient(&bid, &b2).await.unwrap(),
+            BlobAckOutcome::Deleted
+        ));
+
+        // Subscriptions
+        let sub = NotificationSubscription {
+            subscription_id: "s1".into(),
+            recipient_bucket: b1,
+            channel: NotificationChannel::Webhook,
+            endpoint: "https://example.jp/hook".into(),
+            p256dh: None,
+            auth: None,
+            webhook_secret: None,
+            created_at: 10,
+        };
+        assert!(store.put_subscription(sub).await.unwrap());
+        assert_eq!(store.list_subscriptions(&b1).await.unwrap().len(), 1);
+        assert!(store.delete_subscription(&b1, "s1").await.unwrap());
+
+        // Aliases & threads & OID4VP nonces
+        let rec = AliasBindingRecord {
+            alias_key: "local:test".into(),
+            did: did.clone(),
+            key_hash: b1,
+            trust_level: TrustLevel::SelfAsserted,
+            display_name: "Test".into(),
+            org_domain: None,
+            tenant_id: None,
+            attestation: AliasAttestation {
+                kind: "self".into(),
+                provider: None,
+                issuer: None,
+                subject: None,
+                verified_at: 1,
+            },
+            updated_at: 1,
+        };
+        assert!(matches!(
+            store.bind_alias(rec).await.unwrap(),
+            AliasBindOutcome::Bound(_)
+        ));
+        assert!(store.get_alias("local:test").await.unwrap().is_some());
+        assert!(matches!(
+            store.delete_alias("local:test", &did).await.unwrap(),
+            AliasDeleteOutcome::Deleted
+        ));
+
+        let thr = DeliveryThreadRecord {
+            thread_id: "t1".into(),
+            procedure: "proc".into(),
+            participants: vec![b1, b2],
+            status: DeliveryThreadStatus::Submitted,
+            created_at: 10,
+            updated_at: 10,
+        };
+        assert!(matches!(
+            store.create_thread(thr).await.unwrap(),
+            ThreadCreateOutcome::Created(_)
+        ));
+        assert!(store.get_thread("t1").await.unwrap().is_some());
+        assert_eq!(store.list_participant_threads(&b1).await.unwrap().len(), 1);
+        assert!(store.record_oid4vp_nonce("once").await.unwrap());
+        assert!(!store.record_oid4vp_nonce("once").await.unwrap());
     }
 }

@@ -2,7 +2,7 @@
 mod router;
 mod sqlite_store;
 
-use router::{build_router, AppState};
+use router::{AppState, build_router};
 use send_crypto::cose::Es256SigningKeyPair;
 use send_crypto::sigv4::S3PresignConfig;
 use send_relay_core::store::MAX_BLOB_BYTES_PER_KEY;
@@ -54,6 +54,10 @@ async fn main() {
     };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind TCP port");
-    axum::serve(listener, build_router(state)).await.expect("serve axum");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind TCP port");
+    axum::serve(listener, build_router(state))
+        .await
+        .expect("serve axum");
 }

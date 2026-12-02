@@ -44,7 +44,9 @@ pub fn validate_notification_url(raw: &str) -> Result<Url, SsrfError> {
         return Err(SsrfError::InsecureScheme);
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(SsrfError::InvalidUrl("embedded credentials are forbidden".into()));
+        return Err(SsrfError::InvalidUrl(
+            "embedded credentials are forbidden".into(),
+        ));
     }
     let Some(host) = url.host() else {
         return Err(SsrfError::InvalidUrl("missing host".into()));

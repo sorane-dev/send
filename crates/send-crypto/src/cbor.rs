@@ -28,7 +28,8 @@ pub fn encode_cbor(value: &Value) -> Result<Vec<u8>, CborError> {
 
 pub fn decode_cbor_exact(bytes: &[u8]) -> Result<Value, CborError> {
     let mut cursor = Cursor::new(bytes);
-    let val: Value = ciborium::from_reader(&mut cursor).map_err(|e| CborError::Decode(e.to_string()))?;
+    let val: Value =
+        ciborium::from_reader(&mut cursor).map_err(|e| CborError::Decode(e.to_string()))?;
     let consumed = cursor.position() as usize;
     if consumed != bytes.len() {
         return Err(CborError::TrailingBytes(bytes.len() - consumed));
@@ -77,10 +78,16 @@ mod tests {
 
         let mut with_trailing = valid.clone();
         with_trailing.push(0x00);
-        assert!(matches!(decode_cbor_exact(&with_trailing), Err(CborError::TrailingBytes(1))));
+        assert!(matches!(
+            decode_cbor_exact(&with_trailing),
+            Err(CborError::TrailingBytes(1))
+        ));
 
         // Map with duplicate key 1: { 1: 10, 1: 20 } -> a2 01 0a 01 14
         let dup_map = [0xa2, 0x01, 0x0a, 0x01, 0x14];
-        assert!(matches!(decode_cbor_exact(&dup_map), Err(CborError::DuplicateMapKey)));
+        assert!(matches!(
+            decode_cbor_exact(&dup_map),
+            Err(CborError::DuplicateMapKey)
+        ));
     }
 }

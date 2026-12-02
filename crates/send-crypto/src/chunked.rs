@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Constant-memory streaming chunked AES-256-GCM encryption & decryption with AAD binding.
 
-use crate::cbor::{encode_cbor, CborError};
+use crate::cbor::{CborError, encode_cbor};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -47,8 +47,11 @@ impl BlobSymmetricKey {
     }
 
     pub fn from_base64url(s: &str) -> Result<Self, ChunkCryptoError> {
-        let bytes = Base64UrlUnpadded::decode_vec(s).map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
+        let bytes =
+            Base64UrlUnpadded::decode_vec(s).map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
         Ok(Self(arr))
     }
 
@@ -64,7 +67,11 @@ pub fn derive_chunk_iv(nonce_prefix: &[u8; 8], chunk_index: u32) -> [u8; 12] {
     iv
 }
 
-pub fn build_chunk_aad(doc_id: &str, chunk_index: u32, is_last: bool) -> Result<Vec<u8>, CborError> {
+pub fn build_chunk_aad(
+    doc_id: &str,
+    chunk_index: u32,
+    is_last: bool,
+) -> Result<Vec<u8>, CborError> {
     encode_cbor(&Value::Array(vec![
         Value::Text("sorane.blob.chunk.v1".into()),
         Value::Text(doc_id.into()),
@@ -113,14 +120,24 @@ impl ChunkEncryptor {
         }
     }
 
-    pub fn encrypt_chunk(&mut self, plain_chunk: &[u8], is_last: bool) -> Result<Vec<u8>, ChunkCryptoError> {
+    pub fn encrypt_chunk(
+        &mut self,
+        plain_chunk: &[u8],
+        is_last: bool,
+    ) -> Result<Vec<u8>, ChunkCryptoError> {
         self.plain_hasher.update(plain_chunk);
         self.total_plain_bytes += plain_chunk.len() as u64;
         let iv = derive_chunk_iv(&self.nonce_prefix, self.chunk_index);
         let aad = build_chunk_aad(&self.doc_id, self.chunk_index, is_last)?;
         let ciphertext = self
             .cipher
-            .encrypt(Nonce::from_slice(&iv), Payload { msg: plain_chunk, aad: &aad })
+            .encrypt(
+                &Nonce::from(iv),
+                Payload {
+                    msg: plain_chunk,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| ChunkCryptoError::AeadFailed)?;
         self.cipher_hasher.update(&ciphertext);
         self.chunk_index += 1;
@@ -159,14 +176,19 @@ pub struct ChunkDecryptor {
 }
 
 impl ChunkDecryptor {
-    pub fn from_ref(blob_ref: &BlobRef, doc_id: impl Into<String>) -> Result<Self, ChunkCryptoError> {
+    pub fn from_ref(
+        blob_ref: &BlobRef,
+        doc_id: impl Into<String>,
+    ) -> Result<Self, ChunkCryptoError> {
         let key = BlobSymmetricKey::from_base64url(&blob_ref.blob_key)?;
         let prefix_vec = Base64UrlUnpadded::decode_vec(&blob_ref.blob_iv)
             .map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
         let nonce_prefix: [u8; 8] = prefix_vec
             .try_into()
             .map_err(|_| ChunkCryptoError::InvalidKeyMaterial)?;
-        let expected_chunks = blob_ref.chunk_count.ok_or(ChunkCryptoError::InvalidKeyMaterial)?;
+        let expected_chunks = blob_ref
+            .chunk_count
+            .ok_or(ChunkCryptoError::InvalidKeyMaterial)?;
         let cipher = Aes256Gcm::new_from_slice(&key.0).expect("32-byte AES-256 key");
         Ok(Self {
             cipher,
@@ -183,7 +205,9 @@ impl ChunkDecryptor {
 
     pub fn decrypt_chunk(&mut self, enc_chunk: &[u8]) -> Result<Vec<u8>, ChunkCryptoError> {
         if (self.chunk_index as u64) >= self.expected_chunks {
-            return Err(ChunkCryptoError::UnexpectedExtraChunk(self.chunk_index as u64));
+            return Err(ChunkCryptoError::UnexpectedExtraChunk(
+                self.chunk_index as u64,
+            ));
         }
         let is_last = (self.chunk_index as u64) == self.expected_chunks - 1;
         let iv = derive_chunk_iv(&self.nonce_prefix, self.chunk_index);
@@ -191,7 +215,13 @@ impl ChunkDecryptor {
         self.cipher_hasher.update(enc_chunk);
         let plain = self
             .cipher
-            .decrypt(Nonce::from_slice(&iv), Payload { msg: enc_chunk, aad: &aad })
+            .decrypt(
+                &Nonce::from(iv),
+                Payload {
+                    msg: enc_chunk,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| ChunkCryptoError::AeadFailed)?;
         self.plain_hasher.update(&plain);
         self.chunk_index += 1;
@@ -252,6 +282,9 @@ mod tests {
         for c in &enc_chunks[..3] {
             dec_trunc.decrypt_chunk(c).unwrap();
         }
-        assert!(matches!(dec_trunc.finish(), Err(ChunkCryptoError::Truncated { .. })));
+        assert!(matches!(
+            dec_trunc.finish(),
+            Err(ChunkCryptoError::Truncated { .. })
+        ));
     }
 }

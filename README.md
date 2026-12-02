@@ -59,6 +59,24 @@ The interoperable client modules are in [protocol](protocol). Docs-specific
 Vault, form, editor and native integration lives in
 [Sorane Docs](https://github.com/sorane-dev/docs).
 
+## Rust Runtime & CLI (`crates/`)
+
+Strict, single-binary Rust implementations live in the Cargo workspace:
+
+- `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest`, Profile A/B/D types)
+- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, SigV4 presigner
+- `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, SSRF validator, alias normalization, OID4VP KB-JWT verifier, `StreamHub`
+- `crates/send-relay-bin`: Axum + bundled SQLite relay server (`PORT=8080`, `DB_PATH`, `S3_*`, `BLIND_READ_TOKEN`), container build at `deploy/rust/Dockerfile`
+- `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `thread-*`)
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo llvm-cov --workspace --summary-only --fail-under-lines 75
+cargo build --release -p send-relay-bin -p send-client
+```
+
 ## Origin and license
 
 The initial sources were extracted from the

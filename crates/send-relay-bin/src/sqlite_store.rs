@@ -2,11 +2,11 @@
 //! SQLite-backed RelayStore implementation using bundled rusqlite.
 
 use async_trait::async_trait;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use send_relay_core::store::{
     AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta, BlobOutcome,
-    DeliveryReceiptRecord, NotificationSubscription, RelayStore, StoreError, StoredEnvelope,
-    ThreadAppendOutcome, ThreadCreateOutcome, MAX_SUBS_PER_BUCKET, MAX_THREAD_PARTICIPANTS,
+    DeliveryReceiptRecord, MAX_SUBS_PER_BUCKET, MAX_THREAD_PARTICIPANTS, NotificationSubscription,
+    RelayStore, StoreError, StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use send_types::{
     AliasBindingRecord, BlobId, DeliveryReceiptCredential, DeliveryThreadMessage,
@@ -93,16 +93,26 @@ impl SqliteRelayStore {
             CREATE TABLE IF NOT EXISTS oid4vp_nonces (
                 nonce TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS blob_data (
+                blob_id TEXT PRIMARY KEY,
+                data BLOB NOT NULL
+            );
             ",
         )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 }
 
 #[async_trait]
 impl RelayStore for SqliteRelayStore {
-    async fn put_manifest(&self, key_hash: &KeyHash, manifest: &EndpointManifest) -> Result<bool, StoreError> {
+    async fn put_manifest(
+        &self,
+        key_hash: &KeyHash,
+        manifest: &EndpointManifest,
+    ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let existing_seq: Option<u64> = conn
             .query_row(
@@ -115,7 +125,8 @@ impl RelayStore for SqliteRelayStore {
         if existing_seq.is_some_and(|s| manifest.seq <= s) {
             return Ok(false);
         }
-        let json = serde_json::to_string(manifest).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let json =
+            serde_json::to_string(manifest).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
             "INSERT INTO manifests (key_hash, seq, json) VALUES (?1, ?2, ?3)
              ON CONFLICT(key_hash) DO UPDATE SET seq = excluded.seq, json = excluded.json",
@@ -125,7 +136,10 @@ impl RelayStore for SqliteRelayStore {
         Ok(true)
     }
 
-    async fn get_manifest(&self, key_hash: &KeyHash) -> Result<Option<EndpointManifest>, StoreError> {
+    async fn get_manifest(
+        &self,
+        key_hash: &KeyHash,
+    ) -> Result<Option<EndpointManifest>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
             .query_row(
@@ -139,7 +153,12 @@ impl RelayStore for SqliteRelayStore {
             .transpose()
     }
 
-    async fn put_challenge(&self, nonce: &str, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError> {
+    async fn put_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO challenges (nonce, bucket, expires_at) VALUES (?1, ?2, ?3)
@@ -150,7 +169,12 @@ impl RelayStore for SqliteRelayStore {
         Ok(())
     }
 
-    async fn consume_challenge(&self, nonce: &str, bucket: &KeyHash, now_ms: u64) -> Result<bool, StoreError> {
+    async fn consume_challenge(
+        &self,
+        nonce: &str,
+        bucket: &KeyHash,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, i64)> = conn
             .query_row(
@@ -168,7 +192,13 @@ impl RelayStore for SqliteRelayStore {
         Ok(b == bucket.0.to_hex() && (exp as u64) > now_ms)
     }
 
-    async fn put_session(&self, token: &str, did: &DidJwk, bucket: &KeyHash, expires_at: u64) -> Result<(), StoreError> {
+    async fn put_session(
+        &self,
+        token: &str,
+        did: &DidJwk,
+        bucket: &KeyHash,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO sessions (token, did, bucket, expires_at) VALUES (?1, ?2, ?3, ?4)
@@ -179,7 +209,11 @@ impl RelayStore for SqliteRelayStore {
         Ok(())
     }
 
-    async fn get_session(&self, token: &str, now_ms: u64) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
+    async fn get_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<(DidJwk, KeyHash)>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, String, i64)> = conn
             .query_row(
@@ -197,7 +231,9 @@ impl RelayStore for SqliteRelayStore {
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(None);
         }
-        let did: DidJwk = did_str.parse().map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?;
+        let did: DidJwk = did_str
+            .parse()
+            .map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?;
         let bucket = KeyHash(
             bucket_str
                 .parse()
@@ -219,7 +255,11 @@ impl RelayStore for SqliteRelayStore {
         for (id, cose_bytes) in items {
             let id_hex = id.0.to_hex();
             let exists: Option<i64> = conn
-                .query_row("SELECT 1 FROM envelopes WHERE envelope_id = ?1", params![id_hex], |r| r.get(0))
+                .query_row(
+                    "SELECT 1 FROM envelopes WHERE envelope_id = ?1",
+                    params![id_hex],
+                    |r| r.get(0),
+                )
                 .optional()
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             if exists.is_some() {
@@ -236,7 +276,11 @@ impl RelayStore for SqliteRelayStore {
         Ok((accepted, duplicates))
     }
 
-    async fn list_inbox(&self, recipient_bucket: &KeyHash, since_ms: u64) -> Result<Vec<StoredEnvelope>, StoreError> {
+    async fn list_inbox(
+        &self,
+        recipient_bucket: &KeyHash,
+        since_ms: u64,
+    ) -> Result<Vec<StoredEnvelope>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -245,13 +289,22 @@ impl RelayStore for SqliteRelayStore {
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let rows = stmt
             .query_map(params![recipient_bucket.0.to_hex(), since_ms as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
-            let (id_hex, cose_bytes, received_at) = row.map_err(|e| StoreError::Internal(e.to_string()))?;
-            let id = EnvelopeId(id_hex.parse().map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?);
+            let (id_hex, cose_bytes, received_at) =
+                row.map_err(|e| StoreError::Internal(e.to_string()))?;
+            let id = EnvelopeId(
+                id_hex
+                    .parse()
+                    .map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?,
+            );
             out.push(StoredEnvelope {
                 envelope_id: id,
                 recipient_bucket: *recipient_bucket,
@@ -262,7 +315,11 @@ impl RelayStore for SqliteRelayStore {
         Ok(out)
     }
 
-    async fn ack_envelopes(&self, recipient_bucket: &KeyHash, ids: &[EnvelopeId]) -> Result<usize, StoreError> {
+    async fn ack_envelopes(
+        &self,
+        recipient_bucket: &KeyHash,
+        ids: &[EnvelopeId],
+    ) -> Result<usize, StoreError> {
         let conn = self.conn.lock().unwrap();
         let bucket_hex = recipient_bucket.0.to_hex();
         let mut removed = 0;
@@ -326,7 +383,8 @@ impl RelayStore for SqliteRelayStore {
         if (used as u64).saturating_add(size_bytes) > max_owner_bytes {
             return Ok(BlobOutcome::QuotaExceeded);
         }
-        let rec_json = serde_json::to_string(recipients).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rec_json =
+            serde_json::to_string(recipients).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
             "INSERT INTO blob_meta (blob_id, owner, recipients_json, size_bytes, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![blob_hex, owner_hex, rec_json, size_bytes as i64, expires_at.map(|v| v as i64)],
@@ -348,7 +406,11 @@ impl RelayStore for SqliteRelayStore {
         let Some((owner_hex, rec_json, size_bytes, expires_at)) = row else {
             return Ok(None);
         };
-        let owner = KeyHash(owner_hex.parse().map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?);
+        let owner = KeyHash(
+            owner_hex
+                .parse()
+                .map_err(|e: send_types::TypeError| StoreError::Internal(e.to_string()))?,
+        );
         let recipients: Vec<KeyHash> = serde_json::from_str(&rec_json).unwrap_or_default();
         Ok(Some(BlobMeta {
             owner,
@@ -358,7 +420,11 @@ impl RelayStore for SqliteRelayStore {
         }))
     }
 
-    async fn ack_blob_recipient(&self, blob_id: &BlobId, caller: &KeyHash) -> Result<BlobAckOutcome, StoreError> {
+    async fn ack_blob_recipient(
+        &self,
+        blob_id: &BlobId,
+        caller: &KeyHash,
+    ) -> Result<BlobAckOutcome, StoreError> {
         let conn = self.conn.lock().unwrap();
         let blob_hex = blob_id.0.to_hex();
         let row: Option<(String, String)> = conn
@@ -373,8 +439,11 @@ impl RelayStore for SqliteRelayStore {
             return Ok(BlobAckOutcome::NotFound);
         };
         if owner_hex == caller.0.to_hex() {
-            conn.execute("DELETE FROM blob_meta WHERE blob_id = ?1", params![blob_hex])
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM blob_meta WHERE blob_id = ?1",
+                params![blob_hex],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(BlobAckOutcome::Deleted);
         }
         let mut recs: Vec<KeyHash> = serde_json::from_str(&rec_json).unwrap_or_default();
@@ -384,8 +453,11 @@ impl RelayStore for SqliteRelayStore {
             return Ok(BlobAckOutcome::Forbidden);
         }
         if recs.is_empty() {
-            conn.execute("DELETE FROM blob_meta WHERE blob_id = ?1", params![blob_hex])
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM blob_meta WHERE blob_id = ?1",
+                params![blob_hex],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(BlobAckOutcome::Deleted);
         }
         conn.execute(
@@ -399,7 +471,10 @@ impl RelayStore for SqliteRelayStore {
     async fn delete_blob(&self, blob_id: &BlobId) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let changed = conn
-            .execute("DELETE FROM blob_meta WHERE blob_id = ?1", params![blob_id.0.to_hex()])
+            .execute(
+                "DELETE FROM blob_meta WHERE blob_id = ?1",
+                params![blob_id.0.to_hex()],
+            )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(changed > 0)
     }
@@ -437,7 +512,10 @@ impl RelayStore for SqliteRelayStore {
         Ok(true)
     }
 
-    async fn list_subscriptions(&self, bucket: &KeyHash) -> Result<Vec<NotificationSubscription>, StoreError> {
+    async fn list_subscriptions(
+        &self,
+        bucket: &KeyHash,
+    ) -> Result<Vec<NotificationSubscription>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare("SELECT record_json FROM notifications WHERE recipient_bucket = ?1")
@@ -453,7 +531,11 @@ impl RelayStore for SqliteRelayStore {
         Ok(out)
     }
 
-    async fn delete_subscription(&self, bucket: &KeyHash, subscription_id: &str) -> Result<bool, StoreError> {
+    async fn delete_subscription(
+        &self,
+        bucket: &KeyHash,
+        subscription_id: &str,
+    ) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let changed = conn
             .execute(
@@ -477,7 +559,11 @@ impl RelayStore for SqliteRelayStore {
         let conn = self.conn.lock().unwrap();
         let env_hex = envelope_id.0.to_hex();
         let existing_json: Option<String> = conn
-            .query_row("SELECT record_json FROM receipts WHERE envelope_id = ?1", params![env_hex], |r| r.get(0))
+            .query_row(
+                "SELECT record_json FROM receipts WHERE envelope_id = ?1",
+                params![env_hex],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let existing: Option<DeliveryReceiptRecord> = existing_json
@@ -486,10 +572,14 @@ impl RelayStore for SqliteRelayStore {
         let rec = DeliveryReceiptRecord {
             envelope_id: *envelope_id,
             recipient_bucket,
-            sender_bucket: sender_bucket.or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
-            submission_receipt: submission_receipt.or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
-            delivery_receipt: delivery_receipt.or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
-            recipient_receipt: recipient_receipt.or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
+            sender_bucket: sender_bucket
+                .or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
+            submission_receipt: submission_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
+            delivery_receipt: delivery_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
+            recipient_receipt: recipient_receipt
+                .or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
             updated_at,
         };
         let json = serde_json::to_string(&rec).map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -502,7 +592,10 @@ impl RelayStore for SqliteRelayStore {
         Ok(rec)
     }
 
-    async fn get_receipt(&self, envelope_id: &EnvelopeId) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
+    async fn get_receipt(
+        &self,
+        envelope_id: &EnvelopeId,
+    ) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
             .query_row(
@@ -526,15 +619,18 @@ impl RelayStore for SqliteRelayStore {
             )
             .optional()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if let Some(did_str) = existing_did {
-            if did_str != record.did.as_str() {
-                let parsed: DidJwk = did_str
-                    .parse()
-                    .map_err(|e| StoreError::Internal(format!("invalid stored did: {e}")))?;
-                return Ok(AliasBindOutcome::Conflict { existing_did: parsed });
-            }
+        if let Some(did_str) = existing_did
+            && did_str != record.did.as_str()
+        {
+            let parsed: DidJwk = did_str
+                .parse()
+                .map_err(|e| StoreError::Internal(format!("invalid stored did: {e}")))?;
+            return Ok(AliasBindOutcome::Conflict {
+                existing_did: parsed,
+            });
         }
-        let json = serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
             "INSERT INTO aliases (alias_key, did, record_json) VALUES (?1, ?2, ?3)
              ON CONFLICT(alias_key) DO UPDATE SET did = excluded.did, record_json = excluded.record_json",
@@ -578,8 +674,11 @@ impl RelayStore for SqliteRelayStore {
         if did_str != requester_did.as_str() {
             return Ok(AliasDeleteOutcome::Forbidden);
         }
-        conn.execute("DELETE FROM aliases WHERE alias_key = ?1", params![alias_key])
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM aliases WHERE alias_key = ?1",
+            params![alias_key],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(AliasDeleteOutcome::Deleted)
     }
 
@@ -605,7 +704,8 @@ impl RelayStore for SqliteRelayStore {
         if exists.is_some() {
             return Ok(ThreadCreateOutcome::AlreadyExists);
         }
-        let json = serde_json::to_string(&thread).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let json =
+            serde_json::to_string(&thread).map_err(|e| StoreError::Internal(e.to_string()))?;
         tx.execute(
             "INSERT INTO threads (thread_id, updated_at, record_json) VALUES (?1, ?2, ?3)",
             params![thread.thread_id, thread.updated_at as i64, json],
@@ -639,8 +739,8 @@ impl RelayStore for SqliteRelayStore {
         let Some(thread_json) = json else {
             return Ok(None);
         };
-        let thread: DeliveryThreadRecord = serde_json::from_str(&thread_json)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let thread: DeliveryThreadRecord =
+            serde_json::from_str(&thread_json).map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut stmt = conn
             .prepare(
                 "SELECT message_json FROM thread_messages WHERE thread_id = ?1 ORDER BY created_at ASC",
@@ -652,8 +752,8 @@ impl RelayStore for SqliteRelayStore {
         let mut messages = Vec::new();
         for row in rows {
             let msg_json = row.map_err(|e| StoreError::Internal(e.to_string()))?;
-            let msg: DeliveryThreadMessage = serde_json::from_str(&msg_json)
-                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let msg: DeliveryThreadMessage =
+                serde_json::from_str(&msg_json).map_err(|e| StoreError::Internal(e.to_string()))?;
             messages.push(msg);
         }
         Ok(Some((thread, messages)))
@@ -680,8 +780,8 @@ impl RelayStore for SqliteRelayStore {
         let Some(thread_json) = json else {
             return Ok(ThreadAppendOutcome::NotFound);
         };
-        let mut thread: DeliveryThreadRecord = serde_json::from_str(&thread_json)
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut thread: DeliveryThreadRecord =
+            serde_json::from_str(&thread_json).map_err(|e| StoreError::Internal(e.to_string()))?;
         if !thread.participants.contains(&message.sender_bucket) {
             return Ok(ThreadAppendOutcome::Forbidden);
         }
@@ -741,5 +841,27 @@ impl RelayStore for SqliteRelayStore {
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(changed > 0)
+    }
+
+    async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO blob_data (blob_id, data) VALUES (?1, ?2)
+             ON CONFLICT(blob_id) DO UPDATE SET data = excluded.data",
+            params![blob_id.0.to_hex(), data],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT data FROM blob_data WHERE blob_id = ?1",
+            params![blob_id.0.to_hex()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))
     }
 }

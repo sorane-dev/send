@@ -79,20 +79,25 @@ pub fn verify_oid4vp_kb_jwt(
     let payload_bytes = Base64UrlUnpadded::decode_vec(parts[1]).map_err(|_| "malformed_kb_jwt")?;
     let sig_bytes = Base64UrlUnpadded::decode_vec(parts[2]).map_err(|_| "malformed_kb_jwt")?;
 
-    let header: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|_| "malformed_kb_jwt")?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| "malformed_kb_jwt")?;
     if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
         return Err("unsupported_kb_jwt_alg");
     }
-    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_kb_jwt")?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_kb_jwt")?;
     if claims.get("aud").and_then(|v| v.as_str()) != Some(expected_aud) {
         return Err("kb_jwt_aud_mismatch");
     }
     if claims.get("nonce").and_then(|v| v.as_str()) != Some(expected_nonce) {
         return Err("kb_jwt_nonce_mismatch");
     }
-    let pub_jwk: PublicJwk = expected_holder_did.decode_public_jwk().map_err(|_| "invalid_holder_did")?;
+    let pub_jwk: PublicJwk = expected_holder_did
+        .decode_public_jwk()
+        .map_err(|_| "invalid_holder_did")?;
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    verify_es256_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes).map_err(|_| "invalid_kb_jwt_signature")?;
+    verify_es256_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes)
+        .map_err(|_| "invalid_kb_jwt_signature")?;
     Ok(())
 }
 
@@ -103,8 +108,14 @@ mod tests {
 
     #[test]
     fn alias_normalization_and_reserved_prefixes() {
-        assert_eq!(normalize_alias_key("github:MasAnork "), Some("github:masanork".into()));
-        assert_eq!(normalize_alias_key("corp:jp:1234-56789-0123"), Some("corp:jp:1234567890123".into()));
+        assert_eq!(
+            normalize_alias_key("github:MasAnork "),
+            Some("github:masanork".into())
+        );
+        assert_eq!(
+            normalize_alias_key("corp:jp:1234-56789-0123"),
+            Some("corp:jp:1234567890123".into())
+        );
         assert!(is_reserved_alias_prefix("corp:jp:1234567890123"));
         assert!(!is_reserved_alias_prefix("local:alice"));
         assert!(is_blind_alias(&format!("person:blind:{}", "a".repeat(64))));
@@ -123,8 +134,12 @@ mod tests {
         let sig = holder.sign(msg.as_bytes()).unwrap();
         let jwt = format!("{msg}.{}", Base64UrlUnpadded::encode_string(&sig));
 
-        assert!(verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://relay.example.jp", "n-123").is_ok());
+        assert!(
+            verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://relay.example.jp", "n-123").is_ok()
+        );
         assert!(verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://evil.example", "n-123").is_err());
-        assert!(verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://relay.example.jp", "wrong").is_err());
+        assert!(
+            verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://relay.example.jp", "wrong").is_err()
+        );
     }
 }

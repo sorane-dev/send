@@ -4,24 +4,26 @@
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
-use send_crypto::cose::{key_hash_from_did, verify_signed_manifest, Es256SigningKeyPair};
+use hmac::{Hmac, Mac};
+use send_crypto::cose::{Es256SigningKeyPair, key_hash_from_did, verify_signed_manifest};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
-use send_crypto::sigv4::{presign_s3_url, S3PresignConfig};
+use send_crypto::sigv4::{S3PresignConfig, presign_s3_url};
 use send_relay_core::directory::{
     is_blind_alias, is_reserved_alias_prefix, normalize_alias_key, verify_oid4vp_kb_jwt,
 };
 use send_relay_core::ssrf::validate_notification_url;
 use send_relay_core::store::{
-    AliasBindOutcome, AliasDeleteOutcome, BlobOutcome, NotificationChannel, NotificationSubscription,
-    RelayStore, ThreadAppendOutcome, ThreadCreateOutcome, CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS,
-    MAX_COSE_BINARY_BYTES, MAX_PRESIGN_BLOB_BYTES, MAX_THREAD_PARTICIPANTS,
+    AliasBindOutcome, AliasDeleteOutcome, BlobOutcome, CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS,
+    MAX_COSE_BINARY_BYTES, MAX_FALLBACK_BLOB_BYTES, MAX_PRESIGN_BLOB_BYTES,
+    MAX_THREAD_PARTICIPANTS, NotificationChannel, NotificationSubscription, RelayStore,
+    ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use send_relay_core::stream::{StreamEvent, StreamHub};
 use send_relay_core::verify_challenge_credentials;
@@ -96,20 +98,37 @@ async fn authenticate_headers(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .or(query_token);
-    if let Some(token) = bearer {
-        if token.starts_with("sdd_sess_") {
-            match state.store.get_session(token, now_ms()).await {
-                Ok(Some(auth)) => return Ok(auth),
-                Ok(None) => return Err(err_json(StatusCode::UNAUTHORIZED, "invalid_or_expired_session")),
-                Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+    if let Some(token) = bearer
+        && token.starts_with("sdd_sess_")
+    {
+        match state.store.get_session(token, now_ms()).await {
+            Ok(Some(auth)) => return Ok(auth),
+            Ok(None) => {
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_or_expired_session",
+                ));
             }
+            Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
         }
     }
-    let did = headers.get("x-delivery-did").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let nonce = headers.get("x-delivery-nonce").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let sig = headers.get("x-delivery-sig").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let did = headers
+        .get("x-delivery-did")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let nonce = headers
+        .get("x-delivery-nonce")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig = headers
+        .get("x-delivery-sig")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     if did.is_empty() || nonce.is_empty() || sig.is_empty() {
-        return Err(err_json(StatusCode::UNAUTHORIZED, "missing_challenge_headers"));
+        return Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "missing_challenge_headers",
+        ));
     }
     verify_challenge_credentials(state.store.as_ref(), did, nonce, sig, now_ms())
         .await
@@ -125,13 +144,15 @@ struct ChallengeQuery {
     recipient_bucket: KeyHash,
 }
 
-async fn get_challenge(
-    State(state): State<AppState>,
-    Query(q): Query<ChallengeQuery>,
-) -> Response {
+async fn get_challenge(State(state): State<AppState>, Query(q): Query<ChallengeQuery>) -> Response {
     let nonce = random_hex(16);
     let exp = now_ms() + CHALLENGE_TTL_MS;
-    if state.store.put_challenge(&nonce, &q.recipient_bucket, exp).await.is_err() {
+    if state
+        .store
+        .put_challenge(&nonce, &q.recipient_bucket, exp)
+        .await
+        .is_err()
+    {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
     Json(serde_json::json!({
@@ -151,12 +172,25 @@ struct SessionReq {
 
 async fn post_auth_session(State(state): State<AppState>, Json(req): Json<SessionReq>) -> Response {
     let ms = now_ms();
-    let (did, bucket) = match verify_challenge_credentials(state.store.as_ref(), &req.did, &req.nonce, &req.sig, ms).await {
+    let (did, bucket) = match verify_challenge_credentials(
+        state.store.as_ref(),
+        &req.did,
+        &req.nonce,
+        &req.sig,
+        ms,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(code) => return err_json(StatusCode::UNAUTHORIZED, code),
     };
     let token = format!("sdd_sess_{}", random_hex(32));
-    if state.store.put_session(&token, &did, &bucket, ms + CHALLENGE_TTL_MS).await.is_err() {
+    if state
+        .store
+        .put_session(&token, &did, &bucket, ms + CHALLENGE_TTL_MS)
+        .await
+        .is_err()
+    {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
     Json(serde_json::json!({
@@ -184,7 +218,10 @@ async fn put_manifest(
         return err_json(StatusCode::BAD_REQUEST, "key_hash_mismatch");
     }
     match state.store.put_manifest(&key_hash, &manifest).await {
-        Ok(true) => Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq })).into_response(),
+        Ok(true) => {
+            Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
+                .into_response()
+        }
         Ok(false) => err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
@@ -234,10 +271,7 @@ async fn enforce_oid4vp_push_policy(
     else {
         return Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_required"));
     };
-    let Some(did_str) = headers
-        .get("x-delivery-did")
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(did_str) = headers.get("x-delivery-did").and_then(|v| v.to_str().ok()) else {
         return Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_required"));
     };
     let Ok(holder_did) = did_str.parse::<DidJwk>() else {
@@ -286,8 +320,12 @@ async fn post_presign_upload(
         )
         .await
     {
-        Ok(BlobOutcome::Conflict) => return err_json(StatusCode::CONFLICT, "blob_owned_by_another_key"),
-        Ok(BlobOutcome::QuotaExceeded) => return err_json(StatusCode::INSUFFICIENT_STORAGE, "blob_quota_exceeded"),
+        Ok(BlobOutcome::Conflict) => {
+            return err_json(StatusCode::CONFLICT, "blob_owned_by_another_key");
+        }
+        Ok(BlobOutcome::QuotaExceeded) => {
+            return err_json(StatusCode::INSUFFICIENT_STORAGE, "blob_quota_exceeded");
+        }
         Ok(_) => {}
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
@@ -360,6 +398,340 @@ async fn get_presign_download(
 }
 
 #[derive(Deserialize)]
+struct MultipartInitReq {
+    blob_id: BlobId,
+    size_bytes: u64,
+    #[serde(default)]
+    recipients: Vec<KeyHash>,
+}
+
+#[derive(Deserialize)]
+struct MultipartPartReq {
+    blob_id: BlobId,
+    upload_id: String,
+    part_number: u32,
+}
+
+#[derive(Deserialize)]
+struct MultipartCompleteReq {
+    blob_id: BlobId,
+    upload_id: String,
+}
+
+async fn post_multipart_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultipartInitReq>,
+) -> Response {
+    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    for rec in &req.recipients {
+        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec, &headers).await {
+            return resp;
+        }
+    }
+    let Some(s3) = &state.s3_presign else {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
+    };
+    if req.size_bytes == 0 || req.size_bytes > MAX_PRESIGN_BLOB_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_size_bytes");
+    }
+    let ms = now_ms();
+    match state
+        .store
+        .reserve_blob(
+            &req.blob_id,
+            &caller,
+            req.size_bytes,
+            state.max_blob_bytes_per_key,
+            &req.recipients,
+            Some(ms + DEFAULT_DELIVERY_TTL_MS),
+        )
+        .await
+    {
+        Ok(BlobOutcome::Conflict) => {
+            return err_json(StatusCode::CONFLICT, "blob_owned_by_another_key");
+        }
+        Ok(BlobOutcome::QuotaExceeded) => {
+            return err_json(StatusCode::INSUFFICIENT_STORAGE, "blob_quota_exceeded");
+        }
+        Ok(_) => {}
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let mut query = BTreeMap::new();
+    query.insert("uploads".into(), String::new());
+    let Ok(signed) = presign_s3_url(
+        s3,
+        "POST",
+        &format!("blobs/{}", req.blob_id.0),
+        300,
+        &query,
+        &BTreeMap::new(),
+        ms,
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "blob_id": req.blob_id,
+        "method": "POST",
+        "init_url": signed.url,
+        "expires_at": signed.expires_at_ms,
+    }))
+    .into_response()
+}
+
+async fn post_multipart_part_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultipartPartReq>,
+) -> Response {
+    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(s3) = &state.s3_presign else {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
+    };
+    if req.part_number == 0 || req.part_number > 10_000 || req.upload_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+    }
+    let meta = match state.store.get_blob_meta(&req.blob_id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if meta.owner != caller {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let mut query = BTreeMap::new();
+    query.insert("partNumber".into(), req.part_number.to_string());
+    query.insert("uploadId".into(), req.upload_id);
+    let Ok(signed) = presign_s3_url(
+        s3,
+        "PUT",
+        &format!("blobs/{}", req.blob_id.0),
+        900,
+        &query,
+        &BTreeMap::new(),
+        now_ms(),
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "blob_id": req.blob_id,
+        "part_number": req.part_number,
+        "method": "PUT",
+        "upload_url": signed.url,
+        "expires_at": signed.expires_at_ms,
+    }))
+    .into_response()
+}
+
+async fn post_multipart_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MultipartCompleteReq>,
+) -> Response {
+    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(s3) = &state.s3_presign else {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
+    };
+    if req.upload_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+    }
+    let meta = match state.store.get_blob_meta(&req.blob_id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if meta.owner != caller {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let mut query = BTreeMap::new();
+    query.insert("uploadId".into(), req.upload_id);
+    let Ok(signed) = presign_s3_url(
+        s3,
+        "POST",
+        &format!("blobs/{}", req.blob_id.0),
+        300,
+        &query,
+        &BTreeMap::new(),
+        now_ms(),
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "blob_id": req.blob_id,
+        "method": "POST",
+        "complete_url": signed.url,
+        "expires_at": signed.expires_at_ms,
+    }))
+    .into_response()
+}
+
+async fn put_fallback_blob(
+    State(state): State<AppState>,
+    Path(blob_id): Path<BlobId>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if body.is_empty() || body.len() > MAX_FALLBACK_BLOB_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_blob_size");
+    }
+    let mut recipients = Vec::new();
+    if let Some(hdr) = headers
+        .get("x-delivery-recipients")
+        .and_then(|v| v.to_str().ok())
+    {
+        for part in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok(kh) = part.parse::<KeyHash>() else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
+            };
+            recipients.push(kh);
+        }
+    }
+    for rec in &recipients {
+        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec, &headers).await {
+            return resp;
+        }
+    }
+    let ms = now_ms();
+    match state
+        .store
+        .reserve_blob(
+            &blob_id,
+            &caller,
+            body.len() as u64,
+            state.max_blob_bytes_per_key,
+            &recipients,
+            Some(ms + DEFAULT_DELIVERY_TTL_MS),
+        )
+        .await
+    {
+        Ok(BlobOutcome::Conflict) => {
+            return err_json(StatusCode::CONFLICT, "blob_owned_by_another_key");
+        }
+        Ok(BlobOutcome::QuotaExceeded) => {
+            return err_json(StatusCode::INSUFFICIENT_STORAGE, "blob_quota_exceeded");
+        }
+        Ok(_) => {}
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    if state
+        .store
+        .put_blob_bytes(&blob_id, body.to_vec())
+        .await
+        .is_err()
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "blob_id": blob_id,
+        "size_bytes": body.len(),
+    }))
+    .into_response()
+}
+
+async fn get_fallback_blob(
+    State(state): State<AppState>,
+    Path(blob_id): Path<BlobId>,
+    headers: HeaderMap,
+) -> Response {
+    let (_, caller) = match authenticate_headers(&state, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let meta = match state.store.get_blob_meta(&blob_id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if meta.owner != caller && !meta.recipients.contains(&caller) {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match state.store.get_blob_bytes(&blob_id).await {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+fn sign_webhook_hmac_hex(secret: &str, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+async fn dispatch_webhook_notifications(
+    state: &AppState,
+    recipient_bucket: &KeyHash,
+    envelope_ids: &[EnvelopeId],
+    timestamp_ms: u64,
+) {
+    let Ok(subs) = state.store.list_subscriptions(recipient_bucket).await else {
+        return;
+    };
+    let webhooks: Vec<NotificationSubscription> = subs
+        .into_iter()
+        .filter(|s| s.channel == NotificationChannel::Webhook)
+        .collect();
+    if webhooks.is_empty() {
+        return;
+    }
+    let payload_bytes = match serde_json::to_vec(&serde_json::json!({
+        "event": "dev.sorane.delivery.inbox.updated",
+        "recipient_bucket": recipient_bucket,
+        "envelope_ids": envelope_ids,
+        "timestamp_ms": timestamp_ms,
+    })) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    for sub in webhooks {
+        if validate_notification_url(&sub.endpoint).is_err() {
+            continue;
+        }
+        let body = payload_bytes.clone();
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut req = client
+                .post(&sub.endpoint)
+                .header("content-type", "application/json");
+            if let Some(secret) = sub.webhook_secret.as_deref() {
+                let sig = sign_webhook_hmac_hex(secret, &body);
+                req = req.header("x-delivery-signature-256", format!("sha256={sig}"));
+            }
+            let _ = req.body(body).send().await;
+        });
+    }
+}
+
+#[derive(Deserialize)]
 struct SubmitJsonItem {
     envelope_id: EnvelopeId,
     envelope: String,
@@ -372,14 +744,15 @@ struct SubmitJsonReq {
 }
 
 async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    let sender_bucket = if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
-        match authenticate_headers(&state, &headers, None).await {
-            Ok((_, b)) => Some(b),
-            Err(r) => return r,
-        }
-    } else {
-        None
-    };
+    let sender_bucket =
+        if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
+            match authenticate_headers(&state, &headers, None).await {
+                Ok((_, b)) => Some(b),
+                Err(r) => return r,
+            }
+        } else {
+            None
+        };
 
     let ctype = headers
         .get(header::CONTENT_TYPE)
@@ -391,47 +764,54 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
         .trim()
         .to_ascii_lowercase();
 
-    let (recipient_bucket, items): (KeyHash, Vec<(EnvelopeId, Vec<u8>)>) = if ctype == "application/cose" {
-        let Some(bucket_hdr) = headers.get("x-delivery-recipient-bucket").and_then(|v| v.to_str().ok()) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
-        };
-        let Ok(bucket) = bucket_hdr.trim().parse::<KeyHash>() else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
-        };
-        if body.is_empty() {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
-        }
-        if body.len() > MAX_COSE_BINARY_BYTES {
-            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
-        }
-        let hash: [u8; 32] = Sha256::digest(&body).into();
-        (bucket, vec![(EnvelopeId(Digest32::from_bytes(hash)), body.to_vec())])
-    } else {
-        let Ok(req) = serde_json::from_slice::<SubmitJsonReq>(&body) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_json");
-        };
-        if req.items.is_empty() || req.items.len() > 50 {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_items");
-        }
-        let mut parsed = Vec::with_capacity(req.items.len());
-        for item in req.items {
-            let Some(b64) = item.envelope.strip_prefix("sdd1:") else {
-                return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
+    let (recipient_bucket, items): (KeyHash, Vec<(EnvelopeId, Vec<u8>)>) =
+        if ctype == "application/cose" {
+            let Some(bucket_hdr) = headers
+                .get("x-delivery-recipient-bucket")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
-            let Ok(raw) = Base64UrlUnpadded::decode_vec(b64) else {
-                return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
+            let Ok(bucket) = bucket_hdr.trim().parse::<KeyHash>() else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
-            if raw.len() > MAX_COSE_BINARY_BYTES {
+            if body.is_empty() {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
+            }
+            if body.len() > MAX_COSE_BINARY_BYTES {
                 return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
             }
-            let actual_hash: [u8; 32] = Sha256::digest(&raw).into();
-            if actual_hash != *item.envelope_id.0.as_bytes() {
-                return err_json(StatusCode::BAD_REQUEST, "envelope_hash_mismatch");
+            let hash: [u8; 32] = Sha256::digest(&body).into();
+            (
+                bucket,
+                vec![(EnvelopeId(Digest32::from_bytes(hash)), body.to_vec())],
+            )
+        } else {
+            let Ok(req) = serde_json::from_slice::<SubmitJsonReq>(&body) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_json");
+            };
+            if req.items.is_empty() || req.items.len() > 50 {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_items");
             }
-            parsed.push((item.envelope_id, raw));
-        }
-        (req.recipient_bucket, parsed)
-    };
+            let mut parsed = Vec::with_capacity(req.items.len());
+            for item in req.items {
+                let Some(b64) = item.envelope.strip_prefix("sdd1:") else {
+                    return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
+                };
+                let Ok(raw) = Base64UrlUnpadded::decode_vec(b64) else {
+                    return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
+                };
+                if raw.len() > MAX_COSE_BINARY_BYTES {
+                    return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+                }
+                let actual_hash: [u8; 32] = Sha256::digest(&raw).into();
+                if actual_hash != *item.envelope_id.0.as_bytes() {
+                    return err_json(StatusCode::BAD_REQUEST, "envelope_hash_mismatch");
+                }
+                parsed.push((item.envelope_id, raw));
+            }
+            (req.recipient_bucket, parsed)
+        };
 
     if let Err(resp) = enforce_oid4vp_push_policy(&state, &recipient_bucket, &headers).await {
         return resp;
@@ -439,17 +819,21 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
 
     let ms = now_ms();
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
-    let Ok((accepted, duplicates)) = state.store.put_envelopes(&recipient_bucket, items, ms).await else {
+    let Ok((accepted, duplicates)) = state
+        .store
+        .put_envelopes(&recipient_bucket, items, ms)
+        .await
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
     for eid in &item_ids {
-        if let Ok(Some(existing)) = state.store.get_receipt(eid).await {
-            if let Some(vc) = existing.submission_receipt {
-                submission_receipts.push(vc);
-                continue;
-            }
+        if let Ok(Some(existing)) = state.store.get_receipt(eid).await
+            && let Some(vc) = existing.submission_receipt
+        {
+            submission_receipts.push(vc);
+            continue;
         }
         let Ok(vc) = issue_receipt_credential(
             "SubmissionReceiptCredential",
@@ -468,7 +852,15 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
         };
         let _ = state
             .store
-            .upsert_receipt(eid, recipient_bucket, sender_bucket, Some(vc.clone()), None, None, ms)
+            .upsert_receipt(
+                eid,
+                recipient_bucket,
+                sender_bucket,
+                Some(vc.clone()),
+                None,
+                None,
+                ms,
+            )
             .await;
         submission_receipts.push(vc);
     }
@@ -482,6 +874,7 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
                 timestamp_ms: ms,
             },
         );
+        dispatch_webhook_notifications(&state, &recipient_bucket, &accepted, ms).await;
     }
 
     Json(serde_json::json!({
@@ -553,13 +946,21 @@ async fn post_inbox_ack(
     for (eid, vc) in &req.recipient_receipts {
         if verify_receipt_credential(vc).is_err()
             || vc.issuer != caller_did
-            || vc.credential_subject.get("envelope_id").and_then(|v| v.as_str()) != Some(&eid.0.to_hex())
+            || vc
+                .credential_subject
+                .get("envelope_id")
+                .and_then(|v| v.as_str())
+                != Some(&eid.0.to_hex())
         {
             return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_receipt");
         }
     }
 
-    let Ok(removed) = state.store.ack_envelopes(&caller_bucket, &req.envelope_ids).await else {
+    let Ok(removed) = state
+        .store
+        .ack_envelopes(&caller_bucket, &req.envelope_ids)
+        .await
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
     let mut blobs_deleted = 0usize;
@@ -597,17 +998,16 @@ async fn post_inbox_ack(
                 .store
                 .upsert_receipt(eid, caller_bucket, None, None, Some(vc.clone()), rec_vc, ms)
                 .await
+                && let Some(sb) = saved.sender_bucket
             {
-                if let Some(sb) = saved.sender_bucket {
-                    state.stream_hub.publish(
-                        &sb,
-                        StreamEvent::ReceiptIssued {
-                            recipient_bucket: sb,
-                            envelope_ids: vec![*eid],
-                            timestamp_ms: ms,
-                        },
-                    );
-                }
+                state.stream_hub.publish(
+                    &sb,
+                    StreamEvent::ReceiptIssued {
+                        recipient_bucket: sb,
+                        envelope_ids: vec![*eid],
+                        timestamp_ms: ms,
+                    },
+                );
             }
             delivery_receipts.push(vc);
         }
@@ -670,32 +1070,38 @@ async fn get_inbox_stream(
                 recipient_bucket,
                 envelope_ids,
                 timestamp_ms,
-            } => Ok(Event::default().event("dev.sorane.delivery.inbox.updated").data(
-                serde_json::json!({
-                    "recipient_bucket": recipient_bucket,
-                    "envelope_ids": envelope_ids,
-                    "timestamp_ms": timestamp_ms,
-                })
-                .to_string(),
-            )),
+            } => Ok(Event::default()
+                .event("dev.sorane.delivery.inbox.updated")
+                .data(
+                    serde_json::json!({
+                        "recipient_bucket": recipient_bucket,
+                        "envelope_ids": envelope_ids,
+                        "timestamp_ms": timestamp_ms,
+                    })
+                    .to_string(),
+                )),
             StreamEvent::ReceiptIssued {
                 recipient_bucket,
                 envelope_ids,
                 timestamp_ms,
-            } => Ok(Event::default().event("dev.sorane.delivery.receipt.issued").data(
-                serde_json::json!({
-                    "recipient_bucket": recipient_bucket,
-                    "envelope_ids": envelope_ids,
-                    "timestamp_ms": timestamp_ms,
-                })
-                .to_string(),
-            )),
+            } => Ok(Event::default()
+                .event("dev.sorane.delivery.receipt.issued")
+                .data(
+                    serde_json::json!({
+                        "recipient_bucket": recipient_bucket,
+                        "envelope_ids": envelope_ids,
+                        "timestamp_ms": timestamp_ms,
+                    })
+                    .to_string(),
+                )),
             StreamEvent::EphemeralCose(bytes) => Ok(Event::default()
                 .event("dev.sorane.delivery.ephemeral.cose")
                 .data(Base64UrlUnpadded::encode_string(&bytes))),
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk, KeyHash)>) {
@@ -712,13 +1118,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk,
         let did = auth_msg.get("did").and_then(|v| v.as_str()).unwrap_or("");
         let nonce = auth_msg.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
         let sig = auth_msg.get("sig").and_then(|v| v.as_str()).unwrap_or("");
-        let Ok((_, b)) = verify_challenge_credentials(state.store.as_ref(), did, nonce, sig, now_ms()).await else {
+        let Ok((_, b)) =
+            verify_challenge_credentials(state.store.as_ref(), did, nonce, sig, now_ms()).await
+        else {
             let _ = sender.close().await;
             return;
         };
         let _ = sender
             .send(WsMessage::Text(
-                serde_json::json!({ "type": "auth_ok", "bucket": b }).to_string().into(),
+                serde_json::json!({ "type": "auth_ok", "bucket": b })
+                    .to_string()
+                    .into(),
             ))
             .await;
         Some(b)
@@ -766,11 +1176,18 @@ async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk,
     }
 }
 
-async fn post_ephemeral(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_ephemeral(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(r) = authenticate_headers(&state, &headers, None).await {
         return r;
     }
-    let Some(bucket_hdr) = headers.get("x-delivery-recipient-bucket").and_then(|v| v.to_str().ok()) else {
+    let Some(bucket_hdr) = headers
+        .get("x-delivery-recipient-bucket")
+        .and_then(|v| v.to_str().ok())
+    else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
     };
     let Ok(target_bucket) = bucket_hdr.trim().parse::<KeyHash>() else {
@@ -814,7 +1231,9 @@ async fn post_subscription(
     if validate_notification_url(&req.endpoint).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_notification_endpoint");
     }
-    let sub_id = req.subscription_id.unwrap_or_else(|| format!("sub_{}", random_hex(12)));
+    let sub_id = req
+        .subscription_id
+        .unwrap_or_else(|| format!("sub_{}", random_hex(12)));
     let sub = NotificationSubscription {
         subscription_id: sub_id.clone(),
         recipient_bucket: bucket,
@@ -862,7 +1281,8 @@ async fn list_subscriptions(State(state): State<AppState>, headers: HeaderMap) -
             })
         })
         .collect();
-    Json(serde_json::json!({ "ok": true, "recipient_bucket": bucket, "subscriptions": safe })).into_response()
+    Json(serde_json::json!({ "ok": true, "recipient_bucket": bucket, "subscriptions": safe }))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -879,7 +1299,11 @@ async fn delete_subscription(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match state.store.delete_subscription(&bucket, &req.subscription_id).await {
+    match state
+        .store
+        .delete_subscription(&bucket, &req.subscription_id)
+        .await
+    {
         Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
         Ok(false) => err_json(StatusCode::NOT_FOUND, "subscription_not_found"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
@@ -969,7 +1393,10 @@ async fn post_bind_alias(
         trust_level = TrustLevel::VcAttested;
     }
     if is_reserved_alias_prefix(&alias_key) && trust_level == TrustLevel::SelfAsserted {
-        return err_json(StatusCode::FORBIDDEN, "reserved_alias_requires_verification");
+        return err_json(
+            StatusCode::FORBIDDEN,
+            "reserved_alias_requires_verification",
+        );
     }
     let now = now_ms();
     let attestation = req.attestation.unwrap_or_else(|| AliasAttestation {
@@ -1212,7 +1639,26 @@ pub fn build_router(state: AppState) -> Router {
             "/api/delivery/v1/manifests/{key_hash}",
             get(get_manifest).put(put_manifest),
         )
-        .route("/api/delivery/v1/blobs/presign-upload", post(post_presign_upload))
+        .route(
+            "/api/delivery/v1/blobs/presign-upload",
+            post(post_presign_upload),
+        )
+        .route(
+            "/api/delivery/v1/blobs/multipart/init",
+            post(post_multipart_init),
+        )
+        .route(
+            "/api/delivery/v1/blobs/multipart/part-url",
+            post(post_multipart_part_url),
+        )
+        .route(
+            "/api/delivery/v1/blobs/multipart/complete",
+            post(post_multipart_complete),
+        )
+        .route(
+            "/api/delivery/v1/blobs/{blob_id}",
+            put(put_fallback_blob).get(get_fallback_blob),
+        )
         .route(
             "/api/delivery/v1/blobs/{blob_id}/presign-download",
             get(get_presign_download),
@@ -1224,7 +1670,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/delivery/v1/inbox/ephemeral", post(post_ephemeral))
         .route(
             "/api/delivery/v1/notifications/subscriptions",
-            get(list_subscriptions).post(post_subscription).delete(delete_subscription),
+            get(list_subscriptions)
+                .post(post_subscription)
+                .delete(delete_subscription),
         )
         .route("/api/delivery/v1/receipts/{envelope_id}", get(get_receipt))
         .route(
@@ -1236,7 +1684,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/delivery/v1/threads",
             post(post_create_thread).get(get_thread),
         )
-        .route("/api/delivery/v1/threads/message", post(post_thread_message))
+        .route(
+            "/api/delivery/v1/threads/message",
+            post(post_thread_message),
+        )
         .route("/api/delivery/v1/threads/list", get(get_threads_list))
         .with_state(state)
 }
@@ -1249,7 +1700,8 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use send_crypto::cose::{
-        open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest, EncryptionPrivateKey,
+        EncryptionPrivateKey, open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1,
+        sign_manifest,
     };
     use send_types::{DeliveryPayload, ManifestEncryptionKey, RelayEndpoint};
     use tower::ServiceExt;
@@ -1268,7 +1720,9 @@ mod tests {
             app,
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/delivery/v1/challenge?recipient_bucket={bucket}"))
+                .uri(format!(
+                    "/api/delivery/v1/challenge?recipient_bucket={bucket}"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1276,7 +1730,14 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let nonce = ch["nonce"].as_str().unwrap();
         let payload = format!("{nonce}:{bucket}");
-        let sig = sign_cose_sign1(payload.as_bytes(), kp, &format!("{}#root", kp.did), &[], vec![]).unwrap();
+        let sig = sign_cose_sign1(
+            payload.as_bytes(),
+            kp,
+            &format!("{}#root", kp.did),
+            &[],
+            vec![],
+        )
+        .unwrap();
         vec![
             ("x-delivery-did", kp.did.as_str().to_owned()),
             ("x-delivery-nonce", nonce.to_owned()),
@@ -1421,7 +1882,8 @@ mod tests {
         for (k, v) in &sender_hdrs {
             sub_req = sub_req.header(*k, v);
         }
-        let (st_sub, sub_json) = call_json(&app, sub_req.body(Body::from(cose_bytes.clone())).unwrap()).await;
+        let (st_sub, sub_json) =
+            call_json(&app, sub_req.body(Body::from(cose_bytes.clone())).unwrap()).await;
         assert_eq!(st_sub, StatusCode::OK);
         let sub_vc: DeliveryReceiptCredential =
             serde_json::from_value(sub_json["submission_receipt"].clone()).unwrap();
@@ -1429,15 +1891,26 @@ mod tests {
 
         // 4. Recipient collects inbox, opens envelope, issues RecipientReceiptCredential, ACKs
         let rec_hdrs2 = auth_headers(&app, &recipient).await;
-        let mut inbox_req = Request::builder().method("GET").uri("/api/delivery/v1/inbox");
+        let mut inbox_req = Request::builder()
+            .method("GET")
+            .uri("/api/delivery/v1/inbox");
         for (k, v) in &rec_hdrs2 {
             inbox_req = inbox_req.header(*k, v);
         }
         let (st_in, inbox_json) = call_json(&app, inbox_req.body(Body::empty()).unwrap()).await;
         assert_eq!(st_in, StatusCode::OK);
         let env_str = inbox_json["items"][0]["envelope"].as_str().unwrap();
-        let raw_cose = Base64UrlUnpadded::decode_vec(env_str.strip_prefix("sdd1:").unwrap()).unwrap();
-        let opened = open_delivery_envelope(&raw_cose, &[&rec_xwing], &recipient.did, None, None, now_sec).unwrap();
+        let raw_cose =
+            Base64UrlUnpadded::decode_vec(env_str.strip_prefix("sdd1:").unwrap()).unwrap();
+        let opened = open_delivery_envelope(
+            &raw_cose,
+            &[&rec_xwing],
+            &recipient.did,
+            None,
+            None,
+            now_sec,
+        )
+        .unwrap();
         assert_eq!(opened.payload.text.as_deref(), Some("Hello Rust!"));
 
         let rec_vc = issue_receipt_credential(
@@ -1525,7 +1998,12 @@ mod tests {
         )
         .await;
         assert_eq!(st_up, StatusCode::OK);
-        assert!(up_json["upload_url"].as_str().unwrap().contains("X-Amz-Signature="));
+        assert!(
+            up_json["upload_url"]
+                .as_str()
+                .unwrap()
+                .contains("X-Amz-Signature=")
+        );
 
         let str_hdrs2 = auth_headers(&app, &stranger).await;
         let mut dl_str_req = Request::builder()
@@ -1628,8 +2106,13 @@ mod tests {
             .to_string()
             .as_bytes(),
         );
-        let sig = alice.sign(format!("{hdr_b64}.{pay_b64}").as_bytes()).unwrap();
-        let kb_jwt = format!("{hdr_b64}.{pay_b64}.{}", Base64UrlUnpadded::encode_string(&sig));
+        let sig = alice
+            .sign(format!("{hdr_b64}.{pay_b64}").as_bytes())
+            .unwrap();
+        let kb_jwt = format!(
+            "{hdr_b64}.{pay_b64}.{}",
+            Base64UrlUnpadded::encode_string(&sig)
+        );
 
         let hdrs = auth_headers(&app, &alice).await;
         let mut req_blind = Request::builder()
@@ -1661,7 +2144,9 @@ mod tests {
             &app,
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/delivery/v1/aliases/resolve?alias={missing_blind}"))
+                .uri(format!(
+                    "/api/delivery/v1/aliases/resolve?alias={missing_blind}"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1673,7 +2158,9 @@ mod tests {
             &app,
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/delivery/v1/aliases/resolve?alias={blind_alias}"))
+                .uri(format!(
+                    "/api/delivery/v1/aliases/resolve?alias={blind_alias}"
+                ))
                 .header("authorization", "Bearer tenant-secret-token")
                 .body(Body::empty())
                 .unwrap(),
@@ -2000,7 +2487,10 @@ mod tests {
         let sig = sender
             .sign(format!("{hdr_b64}.{pay_b64}").as_bytes())
             .unwrap();
-        let kb_jwt = format!("{hdr_b64}.{pay_b64}.{}", Base64UrlUnpadded::encode_string(&sig));
+        let kb_jwt = format!(
+            "{hdr_b64}.{pay_b64}.{}",
+            Base64UrlUnpadded::encode_string(&sig)
+        );
 
         let sender_hdrs1 = auth_headers(&app, &sender).await;
         let mut req_ok = Request::builder()
@@ -2013,7 +2503,8 @@ mod tests {
         for (k, v) in &sender_hdrs1 {
             req_ok = req_ok.header(*k, v);
         }
-        let (st_ok, _) = call_json(&app, req_ok.body(Body::from(cose_bytes.clone())).unwrap()).await;
+        let (st_ok, _) =
+            call_json(&app, req_ok.body(Body::from(cose_bytes.clone())).unwrap()).await;
         assert_eq!(st_ok, StatusCode::OK);
 
         // Replay of same nonce -> 401 oid4vp_nonce_replayed
@@ -2032,5 +2523,196 @@ mod tests {
             call_json(&app, req_replay.body(Body::from(cose_bytes)).unwrap()).await;
         assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
         assert_eq!(replay_json["error"], "oid4vp_nonce_replayed");
+    }
+
+    #[tokio::test]
+    async fn phase4_multipart_fallback_blob_and_webhook_dispatch() {
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: Some(S3PresignConfig {
+                endpoint: "https://s3.mock.local".into(),
+                region: "auto".into(),
+                bucket: "send-blobs".into(),
+                access_key_id: "AKIA_TEST".into(),
+                secret_access_key: "SECRET_TEST".into(),
+                force_path_style: true,
+            }),
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+            blind_read_token: None,
+        };
+        let app = build_router(state);
+
+        let alice = Es256SigningKeyPair::generate().unwrap();
+        let bob = Es256SigningKeyPair::generate().unwrap();
+        let charlie = Es256SigningKeyPair::generate().unwrap();
+        let bob_bucket = key_hash_from_did(&bob.did).unwrap();
+
+        // 1. Multipart init -> part-url (owner 200, non-owner 403) -> complete
+        let mp_blob_id = "1".repeat(64);
+        let hdrs_a = auth_headers(&app, &alice).await;
+        let mut req_init = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/blobs/multipart/init")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_a {
+            req_init = req_init.header(*k, v);
+        }
+        let (st_init, init_json) = call_json(
+            &app,
+            req_init
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": mp_blob_id,
+                        "size_bytes": 65536,
+                        "recipients": [bob_bucket],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_init, StatusCode::OK);
+        assert!(init_json["init_url"].as_str().unwrap().contains("uploads="));
+
+        // Non-owner Bob cannot get part-url
+        let hdrs_b = auth_headers(&app, &bob).await;
+        let mut req_part_bob = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/blobs/multipart/part-url")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_b {
+            req_part_bob = req_part_bob.header(*k, v);
+        }
+        let (st_part_bob, _) = call_json(
+            &app,
+            req_part_bob
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": mp_blob_id,
+                        "upload_id": "up_123",
+                        "part_number": 1,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_part_bob, StatusCode::FORBIDDEN);
+
+        // Owner Alice gets part-url and complete_url
+        let hdrs_a2 = auth_headers(&app, &alice).await;
+        let mut req_part = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/blobs/multipart/part-url")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_a2 {
+            req_part = req_part.header(*k, v);
+        }
+        let (st_part, part_json) = call_json(
+            &app,
+            req_part
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": mp_blob_id,
+                        "upload_id": "up_123",
+                        "part_number": 1,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_part, StatusCode::OK);
+        assert!(
+            part_json["upload_url"]
+                .as_str()
+                .unwrap()
+                .contains("partNumber=1")
+        );
+
+        let hdrs_a3 = auth_headers(&app, &alice).await;
+        let mut req_comp = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/blobs/multipart/complete")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_a3 {
+            req_comp = req_comp.header(*k, v);
+        }
+        let (st_comp, comp_json) = call_json(
+            &app,
+            req_comp
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": mp_blob_id,
+                        "upload_id": "up_123",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_comp, StatusCode::OK);
+        assert!(
+            comp_json["complete_url"]
+                .as_str()
+                .unwrap()
+                .contains("uploadId=up_123")
+        );
+
+        // 2. Fallback Blob PUT & GET ACL
+        let fb_blob_id = "2".repeat(64);
+        let hdrs_a4 = auth_headers(&app, &alice).await;
+        let mut req_put = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/delivery/v1/blobs/{fb_blob_id}"))
+            .header("x-delivery-recipients", bob_bucket.to_string());
+        for (k, v) in &hdrs_a4 {
+            req_put = req_put.header(*k, v);
+        }
+        let (st_put, _) = call_json(
+            &app,
+            req_put
+                .body(Body::from(&b"encrypted-fallback-bytes"[..]))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK);
+
+        // Recipient Bob can download
+        let hdrs_b2 = auth_headers(&app, &bob).await;
+        let mut req_get_bob = Request::builder()
+            .method("GET")
+            .uri(format!("/api/delivery/v1/blobs/{fb_blob_id}"));
+        for (k, v) in &hdrs_b2 {
+            req_get_bob = req_get_bob.header(*k, v);
+        }
+        let res_bob = app
+            .clone()
+            .oneshot(req_get_bob.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res_bob.status(), StatusCode::OK);
+        let got_bytes = res_bob.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&got_bytes[..], b"encrypted-fallback-bytes");
+
+        // Stranger Charlie is forbidden (403)
+        let hdrs_c = auth_headers(&app, &charlie).await;
+        let mut req_get_c = Request::builder()
+            .method("GET")
+            .uri(format!("/api/delivery/v1/blobs/{fb_blob_id}"));
+        for (k, v) in &hdrs_c {
+            req_get_c = req_get_c.header(*k, v);
+        }
+        let (st_c, _) = call_json(&app, req_get_c.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_c, StatusCode::FORBIDDEN);
+
+        // 3. Webhook HMAC-SHA256 helper sanity check
+        let sig = sign_webhook_hmac_hex("whsec_test", b"{\"hello\":1}");
+        assert_eq!(sig.len(), 64);
     }
 }

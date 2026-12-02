@@ -3,13 +3,11 @@
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
-use send_crypto::chunked::{
-    BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor,
-};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
-    key_hash_from_did, open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1,
-    sign_manifest, CoseError, EncryptionPrivateKey, Es256SigningKeyPair,
+    CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
+    open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
 };
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
@@ -286,7 +284,10 @@ impl SendClient {
         })
     }
 
-    pub async fn fetch_inbox(&self, recipient: &IdentityBundle) -> Result<Vec<InboxItem>, ClientError> {
+    pub async fn fetch_inbox(
+        &self,
+        recipient: &IdentityBundle,
+    ) -> Result<Vec<InboxItem>, ClientError> {
         let bucket = recipient.key_hash()?;
         let headers = self.auth_headers(&recipient.signing).await?;
         let url = format!("{}/inbox?recipient_bucket={bucket}", self.relay_base);
@@ -355,7 +356,7 @@ impl SendClient {
             None,
         )?;
         let mut recipient_receipts = HashMap::new();
-        recipient_receipts.insert(envelope_id.clone(), vc);
+        recipient_receipts.insert(*envelope_id, vc);
         let url = format!("{}/inbox/ack", self.relay_base);
         let resp = self
             .http
@@ -494,18 +495,21 @@ impl SendClient {
         sender_trust: TrustLevel,
     ) -> Result<Vec<u8>, ClientError> {
         // Quarantine non-interference: block before any URL inspection or network call.
-        if let Some(p) = policy {
-            if p.quarantine_unknown_senders && sender_trust < p.min_trust_level {
-                return Err(ClientError::Quarantined);
-            }
+        if let Some(p) = policy
+            && p.quarantine_unknown_senders
+            && sender_trust < p.min_trust_level
+        {
+            return Err(ClientError::Quarantined);
         }
 
-        let download_url = match blob_ref.hosting_mode.unwrap_or(BlobHostingMode::RelayHosted) {
+        let download_url = match blob_ref
+            .hosting_mode
+            .unwrap_or(BlobHostingMode::RelayHosted)
+        {
             BlobHostingMode::SenderHosted => {
-                let raw = blob_ref
-                    .blob_url
-                    .as_deref()
-                    .ok_or_else(|| ClientError::Malformed("sender_hosted ref missing blob_url".into()))?;
+                let raw = blob_ref.blob_url.as_deref().ok_or_else(|| {
+                    ClientError::Malformed("sender_hosted ref missing blob_url".into())
+                })?;
                 validate_notification_url(raw)
                     .map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
                 raw.to_string()
@@ -604,7 +608,7 @@ pub fn encrypt_blob_2pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use send_relay_bin::router::{build_router, AppState};
+    use send_relay_bin::router::{AppState, build_router};
     use send_relay_bin::sqlite_store::SqliteRelayStore;
     use send_relay_core::store::MAX_BLOB_BYTES_PER_KEY;
     use send_relay_core::stream::StreamHub;
@@ -650,7 +654,10 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].envelope_id, sent.envelope_id);
         assert_eq!(inbox[0].sender_did, alice.signing.did);
-        assert_eq!(inbox[0].payload.text.as_deref(), Some("hello strict rust e2e"));
+        assert_eq!(
+            inbox[0].payload.text.as_deref(),
+            Some("hello strict rust e2e")
+        );
 
         let ack = client.ack_envelope(&bob, &sent.envelope_id).await.unwrap();
         assert_eq!(ack["removed"], 1);
@@ -672,7 +679,12 @@ mod tests {
             .await
             .unwrap();
         let msg_res = client
-            .post_thread_message(&bob, &thr.thread_id, DeliveryThreadMessageKind::Acceptance, "sdd1:ok")
+            .post_thread_message(
+                &bob,
+                &thr.thread_id,
+                DeliveryThreadMessageKind::Acceptance,
+                "sdd1:ok",
+            )
             .await
             .unwrap();
         assert_eq!(msg_res["thread"]["status"], "accepted");

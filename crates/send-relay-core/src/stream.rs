@@ -58,3 +58,31 @@ impl StreamHub {
         delivered
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use send_types::Digest32;
+
+    #[test]
+    fn stream_hub_publishes_and_prunes_closed_subscribers() {
+        let hub = StreamHub::new();
+        let bucket = KeyHash(Digest32::from_bytes([1u8; 32]));
+        assert_eq!(
+            hub.publish(&bucket, StreamEvent::EphemeralCose(vec![1, 2])),
+            0
+        );
+
+        let mut rx1 = hub.subscribe(bucket);
+        let rx2 = hub.subscribe(bucket);
+        drop(rx2);
+
+        let delivered = hub.publish(&bucket, StreamEvent::EphemeralCose(vec![9, 8, 7]));
+        assert_eq!(delivered, 1);
+        let ev = rx1.try_recv().unwrap();
+        assert!(matches!(ev, StreamEvent::EphemeralCose(b) if b == vec![9, 8, 7]));
+
+        drop(rx1);
+        assert_eq!(hub.publish(&bucket, StreamEvent::EphemeralCose(vec![0])), 0);
+    }
+}
