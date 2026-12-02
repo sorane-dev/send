@@ -484,3 +484,19 @@ Worker をデータプレーンから外しても、以下の不変条件によ�
   - `DeliverySpec.Adversary`: ネットワーク上の Dolev-Yao 能動的攻撃者（傍受・リプレイ・外側再ラップ・侵害鍵偽造）に対し、非侵害送信者のなりすまし不可能（`dolev_yao_no_impersonation`）および意図しない受信者への誤配送不可能（`dolev_yao_no_misdelivery`）を証明。
   - `DeliverySpec.Refinement`: スレッド状態の単調 Lattice 収束（`statusJoin_assoc`）、運用サブ鍵の失効/期限切れ拒否と `KeySuccessionCert` 双方向署名強制、PoP JWT 時刻窓/リプレイ境界、および CC 共有 Blob の未読受信者保護（`cc_unread_recipient_blob_preserved`）を証明。
   - `DeliverySpec.DataPlaneAndAuthz`: チャンク AEAD の並べ替え・末尾切り詰め拒否、Pull 型 `blob_url` の未確認送信者検疫、OID4VP リプレイ／Cross-Verifier 転用／鍵バインド不一致拒否、WebRTC 期限切れ・異 `call_id` 拒否、さらに `POST /submit` の `envelope_id` ハッシュ一致検証・通知エンドポイント SSRF 防止・フォールバック `GET /blobs/:id` 認可・WebSocket クエリトークン禁止を証明（`lake build` で `sorry` なし検証済み）。
+
+---
+
+## 10. スタンドアロン発見性・Matrix 相互補完・Web PWA / Passkey クライアント
+
+コンテナを常駐させずに `send` 単体でも導入・発見・送受信を完結でき、かつ Matrix とも疎結合に連携できるよう、以下の二層モデルとクライアント基盤を規定する（詳細は [DID 名前解決設計書 §8–§9](did-name-resolution.md) を参照）。
+
+1. **Trust Anchor と Discovery Hint の直交分離**:
+   - 不変の正規 ID は常に `KeyHash`（`= sha256(did:jwk)`）とし、ホスト名・ドメイン・ホームサーバーに依存しない BCP を維持する。
+   - 発見ヒントとして `web:<domain>`（`WellKnownSendDescriptor`）、`acct:<user@domain>`（RFC 7033 WebFinger）、DNS TXT（`_sorane-send.<domain>`）、`matrix:@user:server`（`MatrixEndpointBinding`）、およびオフライン交換用の `send://v1/<key_hash>` URI・`SignedContactCard` を提供する。
+   - すべての記述子は `did:jwk` による `COSE_Sign1` 自己署名を必須とし、解決後はローカルの `TofuVault`（`crates/send-client` / `AliasVaultStore`）へピン留めする。正当な鍵交代は `KeySuccessionCert` のみで許可する。
+2. **サーバーレス共有リレーと静的 Web クライアント（PWA）**:
+   - 既定の公開リレー（`https://send.sorane.dev`：Cloudflare Workers + Durable Objects SQLite）と静的ホスティング完結型 PWA（[`site/app/`](../../site/app/index.html) → `/app/`）により、自前コンテナなしで鍵生成・Manifest 公開・TOFU 連絡先管理・E2EE 送受信を行える。
+3. **Passkey（WebAuthn PRF）によるクロスデバイス鍵保護**:
+   - [`protocol/findability.ts`](../../protocol/findability.ts) において、同期型 Passkey の `prf` 拡張から導出した HKDF-SHA256 鍵で `did:jwk` 秘密鍵群と TOFU 連絡先を暗号化（`WrappedVaultEnvelope`: `sorane.send.wrapped-vault.v1`）する方式（および PBKDF2-SHA256 フォールバック）を規定する。同一 RP ID と Associated Domains / Digital Asset Links を構成することで、Web PWA と将来のネイティブスマホアプリ間で同一の鍵を共有できる。
+

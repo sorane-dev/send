@@ -85,8 +85,11 @@ assumed the full inbox would be returned in one response.
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
 - [Lean specification](docs/formal/delivery/README.md)
 
-The interoperable client modules are in [protocol](protocol). Docs-specific
-Vault, form, editor and native integration lives in
+The interoperable client modules are in [protocol](protocol) (including
+standalone discovery and Passkey WebAuthn PRF vault helpers in
+[findability.ts](protocol/findability.ts)). A static Web PWA client is built
+into `dist/app/` from [site/app](site/app/index.html). Docs-specific Vault,
+form, editor and native integration lives in
 [Sorane Docs](https://github.com/sorane-dev/docs).
 
 ## Rust Runtime & CLI (`crates/`)

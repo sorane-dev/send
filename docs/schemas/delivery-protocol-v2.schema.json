@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docs.sorane.dev/schemas/delivery-protocol-v2.schema.json",
   "title": "Distributed Document Delivery v2 Protocol Data Models",
-  "description": "Machine-readable schema for EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, and cryptographic algorithm identifiers.",
+  "description": "Machine-readable schema for EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
   "$defs": {
     "DidJwk": {
       "type": "string",
@@ -369,6 +369,81 @@
             "proofValue": { "type": "string", "minLength": 1 }
           }
         }
+      }
+    },
+    "WellKnownSendDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "did", "key_hash"],
+      "properties": {
+        "schema": { "const": "sorane.delivery.wellknown.v1" },
+        "did": { "$ref": "#/$defs/DidJwk" },
+        "key_hash": { "$ref": "#/$defs/KeyHash" },
+        "relays": { "type": "array", "items": { "$ref": "#/$defs/RelayEndpoint" } },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "MatrixEndpointBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "matrix_id", "did", "key_hash"],
+      "properties": {
+        "schema": { "const": "dev.sorane.send.endpoint.v1" },
+        "matrix_id": { "type": "string", "pattern": "^@[^:]+:.+$" },
+        "did": { "$ref": "#/$defs/DidJwk" },
+        "key_hash": { "$ref": "#/$defs/KeyHash" },
+        "relays": { "type": "array", "items": { "$ref": "#/$defs/RelayEndpoint" } },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SignedContactCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "did", "key_hash", "issued_at"],
+      "properties": {
+        "schema": { "const": "sorane.delivery.contact.v1" },
+        "did": { "$ref": "#/$defs/DidJwk" },
+        "key_hash": { "$ref": "#/$defs/KeyHash" },
+        "display_name": { "type": "string" },
+        "relays": { "type": "array", "items": { "$ref": "#/$defs/RelayEndpoint" } },
+        "encryption_keys": { "type": "array", "items": { "$ref": "#/$defs/ManifestEncryptionKey" } },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "WebFingerResponse": {
+      "type": "object",
+      "required": ["subject"],
+      "properties": {
+        "subject": { "type": "string", "minLength": 1 },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["rel"],
+            "properties": {
+              "rel": { "type": "string", "minLength": 1 },
+              "type": { "type": "string" },
+              "href": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "WrappedVaultEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kdf", "salt", "iv", "ciphertext", "updatedAt"],
+      "properties": {
+        "schema": { "const": "sorane.send.wrapped-vault.v1" },
+        "kdf": { "enum": ["webauthn-prf-hkdf-sha256", "pbkdf2-sha256"] },
+        "credentialId": { "type": "string" },
+        "rpId": { "type": "string" },
+        "salt": { "type": "string", "minLength": 1 },
+        "iv": { "type": "string", "minLength": 1 },
+        "ciphertext": { "type": "string", "minLength": 1 },
+        "updatedAt": { "type": "integer", "minimum": 0 }
       }
     }
   }

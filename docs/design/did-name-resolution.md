@@ -44,6 +44,9 @@
 | **GitHub** | `github:<login>` | 小文字化・トリム済み GitHub ユーザー名（`@user` / `https://github.com/user` も自動変換） | 可（OAuth 検証済み） |
 | **GitLab** | `gitlab:<host>:<username>` | ホスト名・ユーザー名を小文字化正規化（セルフホスト含む） | 可（OAuth 検証済み） |
 | **Google** | `google:email:<email>`<br>`google:hd:<domain>` | 小文字化済みメール / Google Workspace `hd` クレーム | 可（OIDC 検証済み） |
+| **Web / WebFinger** | `web:<domain>`<br>`acct:<user@domain>` | `/.well-known/sorane-send.json`（`WellKnownSendDescriptor`）、WebFinger（`/.well-known/webfinger`）、または DNS TXT（`_sorane-send.<domain>`） | 自己署名 COSE 検証（TOFU） |
+| **Matrix** | `matrix:@<localpart>:<server>` | Matrix `.well-known/matrix/client` → `/_matrix/client/v3/profile/{mxid}/dev.sorane.send.endpoint`（`MatrixEndpointBinding`） | 自己署名 COSE 検証（TOFU） |
+| **直接 URI / カード** | `send://v1/<key_hash>`<br>`send:<key_hash>` | 署名付き連絡先カード（`SignedContactCard`）または `SendUri`（`did`・リレーヒント付き） | 自己署名 COSE 検証（TOFU） |
 | **法人（日本）** | `corp:jp:<13桁法人番号>` | 13 桁チェックデジット検証（全角数字・`−`/`ー`/`―`/`‐` 除去）、または [`tools_reconcile.rs`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/crates/ibis-doc-service/src/tools_reconcile.rs) / `FIELDMATCH` / ABR・法人番号データセットからの名寄せ | 可（g-Biz ID / VC / 検証済み OIDC 必須） |
 | **個人（基本4情報）** | `person:blind:<hmac_hex>` | 表記揺らぎ正規化済み基本 4 情報 ＋ 組織/テナント秘密 Pepper による `HMAC-SHA256` | **不可（`tenant_id` 必須・テナント認証付き限定）** |
 | **ローカル連絡先等** | `<prefix>:<value>` | 上記予約接頭辞以外の任意キー（`[a-z][a-z0-9_-]{1,31}:...`） | 任意（`self_asserted`） |
