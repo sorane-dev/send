@@ -1,0 +1,35 @@
+name: Delivery Formal & Schema Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/formal/delivery/**'
+      - 'docs/schemas/delivery-*.json'
+      - 'docs/design/distributed-document-delivery.md'
+      - 'docs/design/did-name-resolution.md'
+      - '.github/workflows/delivery-formal.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'docs/formal/delivery/**'
+      - 'docs/schemas/delivery-*.json'
+      - 'docs/design/distributed-document-delivery.md'
+      - 'docs/design/did-name-resolution.md'
+      - '.github/workflows/delivery-formal.yml'
+
+jobs:
+  lean-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Lean 4
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 formal specification
+        working-directory: docs/formal/delivery
+        run: |
+          lake build
+          ! grep -rn "sorry" DeliverySpec/ DeliverySpec.lean

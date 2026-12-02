@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Generic OpenID Connect (OIDC) Relying Party verification module for Distributed Document Delivery.
+// Supports Google Account / Google Workspace (hd claim) first, and is designed to plug in
+// g-Biz ID and Digital Authentication Service with provider configuration alone.
+
+import { base64UrlDecodeBytes } from '../protocol/delivery-verify.js';
+import type { FetchLike } from './git-provider.js';
+
+export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
+
+export interface OidcProviderPreset {
+  kind: OidcProviderKind;
+  issuer: string;
+  acceptedIssuers: string[];
+  authorizeEndpoint: string;
+  tokenEndpoint: string;
+  jwksUri: string;
+}
+
+export interface JwkKeyEntry extends Record<string, unknown> {
+  kid?: string;
+  kty: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+}
+
+export interface OidcJwks {
+  keys: JwkKeyEntry[];
+}
+
+export interface VerifiedOidcIdentity {
+  provider: OidcProviderKind;
+  issuer: string;
+  sub: string;
+  subject: string;
+  username: string;
+  displayName: string;
+  email?: string;
+  orgDomain?: string;
+}
+
+export const GOOGLE_OIDC_PRESET: OidcProviderPreset = {
+  kind: 'google',
+  issuer: 'https://accounts.google.com',
+  acceptedIssuers: ['https://accounts.google.com', 'accounts.google.com'],
+  authorizeEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+  tokenEndpoint: 'https://oauth2.googleapis.com/token',
+  jwksUri: 'https://www.googleapis.com/oauth2/v3/certs',
+};
+
+export function buildOidcAuthorizeUrl(
+  preset: Pick<OidcProviderPreset, 'authorizeEndpoint'>,
+  params: {
+    clientId: string;
+    redirectUri: string;
+    state: string;
+    nonce: string;
+    scope?: string;
+    codeChallenge?: string;
+    hostedDomain?: string;
+  },
+): string {
+  const url = new URL(preset.authorizeEndpoint);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', params.clientId);
+  url.searchParams.set('redirect_uri', params.redirectUri);
+  url.searchParams.set('scope', params.scope ?? 'openid email profile');
+  url.searchParams.set('state', params.state);
+  url.searchParams.set('nonce', params.nonce);
+  if (params.codeChallenge) {
+    url.searchParams.set('code_challenge', params.codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+  }
+  if (params.hostedDomain) {
+    url.searchParams.set('hd', params.hostedDomain);
+  }
+  return url.toString();
+}
+
+function decodeJwtPart<T>(part: string): T {
+  const bytes = base64UrlDecodeBytes(part);
+  return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+async function verifyJwtSignature(
+  signingInput: string,
+  signatureB64: string,
+  header: { alg?: string; kid?: string },
+  jwks: OidcJwks,
+): Promise<void> {
+  const alg = header.alg;
+  if (alg !== 'RS256' && alg !== 'ES256') {
+    throw new Error(`Unsupported OIDC ID Token alg: ${String(alg)}`);
+  }
+
+  const candidates = jwks.keys.filter((k) => {
+    if (header.kid && k.kid && k.kid !== header.kid) return false;
+    if (alg === 'RS256') return k.kty === 'RSA';
+    return k.kty === 'EC' && k.crv === 'P-256';
+  });
+  if (candidates.length === 0) {
+    throw new Error(`No matching JWKS key found for kid=${header.kid ?? 'none'} alg=${alg}`);
+  }
+
+  const dataBytes = toArrayBuffer(new TextEncoder().encode(signingInput));
+  const sigBytes = toArrayBuffer(base64UrlDecodeBytes(signatureB64));
+
+  for (const jwk of candidates) {
+    try {
+      const key = alg === 'RS256'
+        ? await crypto.subtle.importKey(
+          'jwk',
+          jwk,
+          { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+          false,
+          ['verify'],
+        )
+        : await crypto.subtle.importKey(
+          'jwk',
+          jwk,
+          { name: 'ECDSA', namedCurve: 'P-256' },
+          false,
+          ['verify'],
+        );
+
+      const ok = alg === 'RS256'
+        ? await crypto.subtle.verify({ name: 'RSASSA-PKCS1-v1_5' }, key, sigBytes, dataBytes)
+        : await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sigBytes, dataBytes);
+
+      if (ok) return;
+    } catch {
+      // Try next candidate key
+    }
+  }
+
+  throw new Error('OIDC ID Token signature verification failed');
+}
+
+export async function verifyOidcIdToken(
+  idToken: string,
+  options: {
+    provider: OidcProviderKind;
+    acceptedIssuers?: string[];
+    expectedAudience: string;
+    expectedNonce?: string;
+    jwks?: OidcJwks;
+    jwksUri?: string;
+    fetchImpl?: FetchLike;
+    nowSec?: number;
+  },
+): Promise<VerifiedOidcIdentity> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed JWT');
+  }
+  const [headerPart, payloadPart, sigPart] = parts;
+  const header = decodeJwtPart<{ alg?: string; kid?: string }>(headerPart);
+  const claims = decodeJwtPart<Record<string, unknown>>(payloadPart);
+
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  const acceptedIssuers = options.acceptedIssuers
+    ?? (options.provider === 'google' ? GOOGLE_OIDC_PRESET.acceptedIssuers : []);
+  const iss = typeof claims.iss === 'string' ? claims.iss : '';
+  if (acceptedIssuers.length > 0 && !acceptedIssuers.includes(iss)) {
+    throw new Error(`Invalid OIDC issuer: ${iss}`);
+  }
+
+  const aud = claims.aud;
+  const audMatches = Array.isArray(aud)
+    ? aud.includes(options.expectedAudience)
+    : aud === options.expectedAudience;
+  if (!audMatches) {
+    throw new Error('OIDC audience mismatch');
+  }
+
+  const exp = typeof claims.exp === 'number' ? claims.exp : 0;
+  if (exp <= nowSec - 60) {
+    throw new Error('OIDC ID Token has expired');
+  }
+  if (typeof claims.nbf === 'number' && claims.nbf > nowSec + 60) {
+    throw new Error('OIDC ID Token not yet valid');
+  }
+  if (options.expectedNonce && claims.nonce !== options.expectedNonce) {
+    throw new Error('OIDC nonce mismatch');
+  }
+
+  let jwks = options.jwks;
+  if (!jwks) {
+    const jwksUri = options.jwksUri
+      ?? (options.provider === 'google' ? GOOGLE_OIDC_PRESET.jwksUri : '');
+    if (!jwksUri) {
+      throw new Error('Missing JWKS or jwksUri for OIDC verification');
+    }
+    const fetchImpl = options.fetchImpl ?? fetch;
+    const res = await fetchImpl(jwksUri, { headers: { accept: 'application/json' } });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch JWKS: ${res.status}`);
+    }
+    jwks = (await res.json()) as OidcJwks;
+  }
+
+  await verifyJwtSignature(`${headerPart}.${payloadPart}`, sigPart, header, jwks);
+
+  const sub = typeof claims.sub === 'string' ? claims.sub : '';
+  if (!sub) {
+    throw new Error('OIDC ID Token missing sub');
+  }
+
+  if (options.provider === 'google') {
+    const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : '';
+    const emailVerified = claims.email_verified === true;
+    if (!email || !emailVerified) {
+      throw new Error('Google OIDC ID Token requires verified email');
+    }
+    const hd = typeof claims.hd === 'string' && claims.hd.trim() ? claims.hd.trim().toLowerCase() : undefined;
+    const displayName = typeof claims.name === 'string' && claims.name ? claims.name : email;
+    return {
+      provider: 'google',
+      issuer: iss,
+      sub,
+      subject: `google:email:${email}`,
+      username: email,
+      displayName,
+      email,
+      orgDomain: hd,
+    };
+  }
+
+  const preferredName = typeof claims.name === 'string' && claims.name ? claims.name : sub;
+  const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : undefined;
+  const corpNo = typeof claims.corporate_number === 'string' ? claims.corporate_number : undefined;
+  const subject = options.provider === 'gbizid' && corpNo
+    ? `gbizid:${corpNo}`
+    : `${options.provider}:sub:${sub}`;
+
+  return {
+    provider: options.provider,
+    issuer: iss,
+    sub,
+    subject,
+    username: email ?? sub,
+    displayName: preferredName,
+    email,
+    orgDomain: typeof claims.hd === 'string' ? claims.hd.toLowerCase() : undefined,
+  };
+}

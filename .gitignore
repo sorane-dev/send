@@ -1,0 +1,10 @@
+/node_modules/
+/worker-configuration.d.ts
+/.wrangler/
+/.firebase/
+.env*
+.dev.vars*
+/protocol/*.js
+/worker/*.js
+/deploy/firebase/*.js
+/firebase-debug*.log

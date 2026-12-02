@@ -1,0 +1,59 @@
+# Send
+
+Send is the Sorane distributed document delivery relay and client protocol.
+It implements `/api/delivery/v1` for signed endpoint manifests, recipient
+discovery, encrypted envelopes and blobs, and delivery threads. The client
+seals and opens encrypted documents.
+
+## Local development
+
+Use Node.js 22.
+
+```sh
+npm ci
+npm test
+npm run check:worker
+```
+
+Run a relay backed by SQLite and the local filesystem:
+
+```sh
+npm run build
+npm start
+```
+
+The container listens at `http://localhost:8080` by default. Set `DB_PATH` and
+`BLOB_DIR` for persistent storage. Build its image from the repository root
+with `docker build -f deploy/container/Dockerfile .`.
+
+Run the Cloudflare adapter with `npm run dev:worker` for local SQLite Durable
+Object and R2 emulation. This repository's Wrangler configuration describes
+a separate Worker and bucket. The legacy Docs and Spot hosts and their stored
+data require a separate cutover.
+
+The Firebase adapter in [deploy/firebase](deploy/firebase) provides the relay
+and thread stores backed by Firestore. Firebase configuration is in
+[firebase.json](firebase.json). Initialize Firebase for a target project
+before deploying. This adapter uses the relay's in-memory blob store unless
+a persistent blob adapter is supplied.
+
+## Protocol
+
+- [Distributed delivery design](docs/design/distributed-document-delivery.md)
+- [DID and name resolution design](docs/design/did-name-resolution.md)
+- [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
+- [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
+- [Lean specification](docs/formal/delivery/README.md)
+
+The interoperable client modules are in [protocol](protocol). Docs-specific
+Vault, form, editor and native integration lives in
+[Sorane Docs](https://github.com/sorane-dev/docs).
+
+## Origin and license
+
+The initial sources were extracted from the
+[Sorane Docs integration branch](https://github.com/sorane-dev/docs/tree/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134).
+Send's original code and specifications are available under your choice of
+the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+The bundled cryptography in `protocol/vendor` carries its own
+[MIT notice](protocol/vendor/noble-post-quantum-LICENSE.txt).

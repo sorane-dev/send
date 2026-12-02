@@ -1,0 +1,6 @@
+name = "delivery-spec"
+version = "0.2.0"
+defaultTargets = ["DeliverySpec"]
+
+[[lean_lib]]
+name = "DeliverySpec"

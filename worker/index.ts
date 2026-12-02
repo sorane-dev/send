@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import { DurableObject } from 'cloudflare:workers';
+import {
+  dispatchDeliveryRelay,
+  deliveryRelayOptionsFromEnv,
+  type AccountBindingRecord,
+  type AliasBindingRecord,
+  type DeliveryBlobStore,
+  type DeliveryEnvelopeInput,
+  type DeliveryRelayStore,
+  type DeliveryStoredEnvelope,
+} from './delivery-relay';
+import type {
+  DeliveryThreadMessage,
+  DeliveryThreadRecord,
+  DeliveryThreadStatus,
+  DeliveryThreadStore,
+} from './delivery-threads';
+import type { EndpointManifest } from '../protocol/delivery-verify';
+
+export class DeliveryRelay extends DurableObject {
+  private initialized = false;
+
+  private ensureSchema(): void {
+    if (this.initialized) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS delivery_manifests (
+        key_hash TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL,
+        manifest_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS delivery_accounts (
+        subject TEXT PRIMARY KEY,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS delivery_aliases (
+        alias_key TEXT PRIMARY KEY,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS delivery_challenges (
+        nonce TEXT PRIMARY KEY,
+        recipient_bucket TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS delivery_envelopes (
+        envelope_id TEXT PRIMARY KEY,
+        recipient_bucket TEXT NOT NULL,
+        envelope TEXT NOT NULL,
+        received_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_envelopes_received_at ON delivery_envelopes(received_at);
+      CREATE TABLE IF NOT EXISTS delivery_threads (
+        thread_id TEXT PRIMARY KEY,
+        procedure TEXT NOT NULL,
+        participants_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS delivery_thread_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        sender_bucket TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        envelope TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_thread_messages_thread_time
+        ON delivery_thread_messages(thread_id, created_at);
+      CREATE TABLE IF NOT EXISTS delivery_thread_index (
+        thread_id TEXT PRIMARY KEY,
+        procedure TEXT NOT NULL,
+        participants_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_thread_index_updated_at
+        ON delivery_thread_index(updated_at DESC);
+    `);
+    this.initialized = true;
+  }
+
+  async putDeliveryManifest(keyHash: string, manifest: EndpointManifest): Promise<'stored' | 'stale_seq'> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT seq FROM delivery_manifests WHERE key_hash = ?1 LIMIT 1', keyHash)
+      .toArray();
+    if (rows.length > 0 && manifest.seq <= Number(rows[0].seq)) {
+      return 'stale_seq';
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_manifests (key_hash, seq, manifest_json) VALUES (?1, ?2, ?3)
+       ON CONFLICT(key_hash) DO UPDATE SET seq = excluded.seq, manifest_json = excluded.manifest_json`,
+      keyHash,
+      manifest.seq,
+      JSON.stringify(manifest),
+    );
+    return 'stored';
+  }
+
+  async getDeliveryManifest(keyHash: string): Promise<EndpointManifest | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT manifest_json FROM delivery_manifests WHERE key_hash = ?1 LIMIT 1', keyHash)
+      .toArray();
+    if (rows.length === 0) return null;
+    return JSON.parse(String(rows[0].manifest_json)) as EndpointManifest;
+  }
+
+  async bindDeliveryAccount(record: AccountBindingRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_accounts (subject, record_json) VALUES (?1, ?2)
+       ON CONFLICT(subject) DO UPDATE SET record_json = excluded.record_json`,
+      record.subject,
+      JSON.stringify(record),
+    );
+  }
+
+  async getDeliveryAccountBinding(subject: string): Promise<AccountBindingRecord | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT record_json FROM delivery_accounts WHERE subject = ?1 LIMIT 1', subject)
+      .toArray();
+    if (rows.length === 0) return null;
+    return JSON.parse(String(rows[0].record_json)) as AccountBindingRecord;
+  }
+
+  async bindDeliveryAlias(record: AliasBindingRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_aliases (alias_key, record_json) VALUES (?1, ?2)
+       ON CONFLICT(alias_key) DO UPDATE SET record_json = excluded.record_json`,
+      record.alias_key,
+      JSON.stringify(record),
+    );
+  }
+
+  async getDeliveryAliasBinding(aliasKey: string): Promise<AliasBindingRecord | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT record_json FROM delivery_aliases WHERE alias_key = ?1 LIMIT 1', aliasKey)
+      .toArray();
+    if (rows.length === 0) return null;
+    return JSON.parse(String(rows[0].record_json)) as AliasBindingRecord;
+  }
+
+  async deleteDeliveryAliasBinding(aliasKey: string): Promise<boolean> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT 1 FROM delivery_aliases WHERE alias_key = ?1 LIMIT 1', aliasKey)
+      .toArray();
+    if (rows.length === 0) return false;
+    this.ctx.storage.sql.exec('DELETE FROM delivery_aliases WHERE alias_key = ?1', aliasKey);
+    return true;
+  }
+
+  async putDeliveryChallenge(nonce: string, recipientBucket: string, expiresAt: number): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_challenges (nonce, recipient_bucket, expires_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(nonce) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, expires_at = excluded.expires_at`,
+      nonce,
+      recipientBucket,
+      expiresAt,
+    );
+  }
+
+  async consumeDeliveryChallenge(nonce: string, recipientBucket: string, now: number): Promise<boolean> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT recipient_bucket, expires_at FROM delivery_challenges WHERE nonce = ?1 LIMIT 1', nonce)
+      .toArray();
+    if (rows.length === 0) return false;
+    this.ctx.storage.sql.exec('DELETE FROM delivery_challenges WHERE nonce = ?1', nonce);
+    return String(rows[0].recipient_bucket) === recipientBucket && Number(rows[0].expires_at) > now;
+  }
+
+  async putDeliveryEnvelopes(
+    recipientBucket: string,
+    items: DeliveryEnvelopeInput[],
+    now: number,
+  ): Promise<{ accepted: string[]; duplicates: string[] }> {
+    this.ensureSchema();
+    const accepted: string[] = [];
+    const duplicates: string[] = [];
+    for (const item of items) {
+      const existing = this.ctx.storage.sql
+        .exec('SELECT 1 FROM delivery_envelopes WHERE envelope_id = ?1 LIMIT 1', item.envelope_id)
+        .toArray();
+      if (existing.length > 0) {
+        duplicates.push(item.envelope_id);
+        continue;
+      }
+      this.ctx.storage.sql.exec(
+        'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?1, ?2, ?3, ?4)',
+        item.envelope_id,
+        recipientBucket,
+        item.envelope,
+        now,
+      );
+      accepted.push(item.envelope_id);
+    }
+    return { accepted, duplicates };
+  }
+
+  async listDeliveryInbox(recipientBucket: string, since: number): Promise<DeliveryStoredEnvelope[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at >= ?2 ORDER BY received_at ASC',
+        recipientBucket,
+        since,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      envelope_id: String(row.envelope_id),
+      recipient_bucket: String(row.recipient_bucket),
+      envelope: String(row.envelope),
+      received_at: Number(row.received_at),
+    }));
+  }
+
+  async ackDeliveryEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<number> {
+    this.ensureSchema();
+    let removed = 0;
+    for (const id of envelopeIds) {
+      const existing = this.ctx.storage.sql
+        .exec(
+          'SELECT 1 FROM delivery_envelopes WHERE envelope_id = ?1 AND recipient_bucket = ?2 LIMIT 1',
+          id,
+          recipientBucket,
+        )
+        .toArray();
+      if (existing.length > 0) {
+        this.ctx.storage.sql.exec(
+          'DELETE FROM delivery_envelopes WHERE envelope_id = ?1 AND recipient_bucket = ?2',
+          id,
+          recipientBucket,
+        );
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  async pruneExpiredDeliveryEnvelopes(recipientBucket: string, cutoffMs: number): Promise<number> {
+    this.ensureSchema();
+    const countRows = this.ctx.storage.sql
+      .exec(
+        'SELECT COUNT(*) AS cnt FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at <= ?2',
+        recipientBucket,
+        cutoffMs,
+      )
+      .toArray();
+    const count = Number(countRows[0]?.cnt ?? 0);
+    if (count > 0) {
+      this.ctx.storage.sql.exec(
+        'DELETE FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at <= ?2',
+        recipientBucket,
+        cutoffMs,
+      );
+    }
+    return count;
+  }
+
+  // --- Distributed Document Delivery v2 Thread DO SQLite methods ---
+
+  async createDeliveryThread(
+    record: DeliveryThreadRecord,
+    initialMessage?: DeliveryThreadMessage,
+  ): Promise<{ outcome: 'created' | 'duplicate' | 'full'; participants: string[] }> {
+    this.ensureSchema();
+    const existing = this.ctx.storage.sql
+      .exec('SELECT 1 FROM delivery_threads WHERE thread_id = ?1 LIMIT 1', record.thread_id)
+      .toArray();
+    if (existing.length > 0) {
+      return { outcome: 'duplicate', participants: [] };
+    }
+    const participants = [...new Set(record.participants)];
+    if (participants.length > 16) {
+      return { outcome: 'full', participants: [] };
+    }
+    this.ctx.storage.sql.exec(
+      'INSERT INTO delivery_threads (thread_id, procedure, participants_json, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)',
+      record.thread_id,
+      record.procedure,
+      JSON.stringify(participants),
+      record.status,
+      record.created_at,
+      record.updated_at,
+    );
+    if (initialMessage) {
+      this.ctx.storage.sql.exec(
+        'INSERT INTO delivery_thread_messages (message_id, thread_id, sender_bucket, kind, envelope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)',
+        initialMessage.message_id,
+        initialMessage.thread_id,
+        initialMessage.sender_bucket,
+        initialMessage.kind,
+        initialMessage.envelope,
+        initialMessage.created_at,
+      );
+    }
+    return { outcome: 'created', participants };
+  }
+
+  async getDeliveryThread(threadId: string): Promise<DeliveryThreadRecord | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT thread_id, procedure, participants_json, status, created_at, updated_at FROM delivery_threads WHERE thread_id = ?1 LIMIT 1',
+        threadId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    return {
+      thread_id: String(row.thread_id),
+      procedure: String(row.procedure),
+      participants: JSON.parse(String(row.participants_json)) as string[],
+      status: String(row.status) as DeliveryThreadStatus,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+    };
+  }
+
+  async appendDeliveryThreadMessage(input: {
+    message: DeliveryThreadMessage;
+    nextStatus: DeliveryThreadStatus;
+    inviteBucket?: string;
+  }): Promise<
+    | { ok: true; thread: DeliveryThreadRecord; duplicate: boolean }
+    | { ok: false; reason: 'not_found' | 'forbidden' | 'full' }
+  > {
+    this.ensureSchema();
+    const thread = await this.getDeliveryThread(input.message.thread_id);
+    if (!thread) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (!thread.participants.includes(input.message.sender_bucket)) {
+      return { ok: false, reason: 'forbidden' };
+    }
+    const existingMsg = this.ctx.storage.sql
+      .exec(
+        'SELECT 1 FROM delivery_thread_messages WHERE message_id = ?1 AND thread_id = ?2 LIMIT 1',
+        input.message.message_id,
+        input.message.thread_id,
+      )
+      .toArray();
+    if (existingMsg.length > 0) {
+      return { ok: true, thread, duplicate: true };
+    }
+    const countRows = this.ctx.storage.sql
+      .exec('SELECT COUNT(*) AS cnt FROM delivery_thread_messages WHERE thread_id = ?1', input.message.thread_id)
+      .toArray();
+    const msgCount = Number(countRows[0]?.cnt ?? 0);
+    const addsParticipant = Boolean(input.inviteBucket && !thread.participants.includes(input.inviteBucket));
+    if (msgCount >= 200 || (addsParticipant && thread.participants.length >= 16)) {
+      return { ok: false, reason: 'full' };
+    }
+    this.ctx.storage.sql.exec(
+      'INSERT INTO delivery_thread_messages (message_id, thread_id, sender_bucket, kind, envelope, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)',
+      input.message.message_id,
+      input.message.thread_id,
+      input.message.sender_bucket,
+      input.message.kind,
+      input.message.envelope,
+      input.message.created_at,
+    );
+    const participants = [...thread.participants];
+    if (input.inviteBucket && addsParticipant) {
+      participants.push(input.inviteBucket);
+    }
+    const updated: DeliveryThreadRecord = {
+      ...thread,
+      participants,
+      status: input.nextStatus,
+      updated_at: input.message.created_at,
+    };
+    this.ctx.storage.sql.exec(
+      'UPDATE delivery_threads SET participants_json = ?1, status = ?2, updated_at = ?3 WHERE thread_id = ?4',
+      JSON.stringify(updated.participants),
+      updated.status,
+      updated.updated_at,
+      updated.thread_id,
+    );
+    return { ok: true, thread: updated, duplicate: false };
+  }
+
+  async listDeliveryThreadMessages(threadId: string, since: number): Promise<DeliveryThreadMessage[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT message_id, thread_id, sender_bucket, kind, envelope, created_at FROM delivery_thread_messages WHERE thread_id = ?1 AND created_at >= ?2 ORDER BY created_at ASC',
+        threadId,
+        since,
+      )
+      .toArray();
+    return rows.map((row) => ({
+      message_id: String(row.message_id),
+      thread_id: String(row.thread_id),
+      sender_bucket: String(row.sender_bucket),
+      kind: String(row.kind) as DeliveryThreadMessage['kind'],
+      envelope: String(row.envelope),
+      created_at: Number(row.created_at),
+    }));
+  }
+
+  async upsertParticipantThreadIndex(record: DeliveryThreadRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_thread_index (thread_id, procedure, participants_json, status, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         procedure = excluded.procedure,
+         participants_json = excluded.participants_json,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+      record.thread_id,
+      record.procedure,
+      JSON.stringify(record.participants),
+      record.status,
+      record.created_at,
+      record.updated_at,
+    );
+  }
+
+  async listParticipantThreads(status?: DeliveryThreadStatus): Promise<DeliveryThreadRecord[]> {
+    this.ensureSchema();
+    const rows = status
+      ? this.ctx.storage.sql
+          .exec(
+            'SELECT thread_id, procedure, participants_json, status, created_at, updated_at FROM delivery_thread_index WHERE status = ?1 ORDER BY updated_at DESC',
+            status,
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec(
+            'SELECT thread_id, procedure, participants_json, status, created_at, updated_at FROM delivery_thread_index ORDER BY updated_at DESC',
+          )
+          .toArray();
+    return rows.map((row) => ({
+      thread_id: String(row.thread_id),
+      procedure: String(row.procedure),
+      participants: JSON.parse(String(row.participants_json)) as string[],
+      status: String(row.status) as DeliveryThreadStatus,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+    }));
+  }
+}
+
+export function createDurableDeliveryStore(namespace: DurableObjectNamespace<DeliveryRelay>): DeliveryRelayStore {
+  const bucketStub = (keyHash: string) => namespace.get(namespace.idFromName(`delivery:${keyHash}`));
+  const accountStub = (subject: string) => namespace.get(namespace.idFromName(`account:${subject}`));
+  const aliasStub = (aliasKey: string) => namespace.get(namespace.idFromName(`alias:${aliasKey}`));
+  return {
+    putManifest(keyHash, manifest) {
+      return bucketStub(keyHash).putDeliveryManifest(keyHash, manifest);
+    },
+    getManifest(keyHash) {
+      return bucketStub(keyHash).getDeliveryManifest(keyHash);
+    },
+    bindAccount(record) {
+      return accountStub(record.subject).bindDeliveryAccount(record);
+    },
+    getAccountBinding(subject) {
+      return accountStub(subject).getDeliveryAccountBinding(subject);
+    },
+    bindAlias(record) {
+      return aliasStub(record.alias_key).bindDeliveryAlias(record);
+    },
+    getAliasBinding(aliasKey) {
+      return aliasStub(aliasKey).getDeliveryAliasBinding(aliasKey);
+    },
+    deleteAliasBinding(aliasKey) {
+      return aliasStub(aliasKey).deleteDeliveryAliasBinding(aliasKey);
+    },
+    putChallenge(nonce, recipientBucket, expiresAt) {
+      return bucketStub(recipientBucket).putDeliveryChallenge(nonce, recipientBucket, expiresAt);
+    },
+    consumeChallenge(nonce, recipientBucket, now) {
+      return bucketStub(recipientBucket).consumeDeliveryChallenge(nonce, recipientBucket, now);
+    },
+    putEnvelopes(recipientBucket, items, now) {
+      return bucketStub(recipientBucket).putDeliveryEnvelopes(recipientBucket, items, now);
+    },
+    listInbox(recipientBucket, since) {
+      return bucketStub(recipientBucket).listDeliveryInbox(recipientBucket, since);
+    },
+    ackEnvelopes(recipientBucket, envelopeIds) {
+      return bucketStub(recipientBucket).ackDeliveryEnvelopes(recipientBucket, envelopeIds);
+    },
+    pruneExpiredEnvelopes(recipientBucket, cutoffMs) {
+      return bucketStub(recipientBucket).pruneExpiredDeliveryEnvelopes(recipientBucket, cutoffMs);
+    },
+  };
+}
+
+// A blob is stored under its id with its owner in customMetadata, plus an empty `owners/<bucket>/<id>` marker holding
+// its size, so one owner's usage is a prefix listing (R2 listing is strongly consistent).
+// Upload order: reserve the marker, count usage with it included (refuse and drop it if over), then create the blob with
+// `If-None-Match: *` so only one uploader can ever create it. Concurrent uploads by one key may both be refused near the
+// cap, never both accepted past it. There is no bucket-wide byte cap here: summing it would list every marker on each
+// upload, and R2 has no cheap counter; bound total storage with R2 bucket lifecycle rules / billing alerts instead.
+export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
+  const marker = (owner: string, blobId: string) => `owners/${owner}/${blobId}`;
+  const usage = async (owner: string) => {
+    let sum = 0;
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix: `owners/${owner}/`, cursor, include: ['customMetadata'] });
+      for (const obj of page.objects) sum += Number(obj.customMetadata?.size ?? 0) || 0;
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    return sum;
+  };
+  const ownerOf = async (blobId: string) => (await bucket.head(blobId))?.customMetadata?.owner ?? null;
+  return {
+    async put(blobId, bytes, owner, limits) {
+      const current = await ownerOf(blobId);
+      if (current !== null) return current === owner ? 'duplicate' : 'conflict';
+      await bucket.put(marker(owner, blobId), new Uint8Array(0), { customMetadata: { size: String(bytes.byteLength) } });
+      if (await usage(owner) > limits.maxOwnerBytes) {
+        await bucket.delete(marker(owner, blobId));
+        return 'quota';
+      }
+      const recipientsCsv = (limits.recipients ?? []).join(',');
+      const created = await bucket.put(blobId, bytes, {
+        customMetadata: {
+          owner,
+          ...(recipientsCsv ? { recipients: recipientsCsv } : {}),
+        },
+        onlyIf: new Headers({ 'If-None-Match': '*' }),
+      });
+      if (created) return 'stored';
+      // Someone created it between our check and our put.
+      const winner = await ownerOf(blobId);
+      if (winner === owner) return 'duplicate';
+      await bucket.delete(marker(owner, blobId));
+      return 'conflict';
+    },
+    async get(blobId) {
+      const obj = await bucket.get(blobId);
+      if (!obj) return null;
+      return new Uint8Array(await obj.arrayBuffer());
+    },
+    ownerOf,
+    async canDelete(blobId, callerBucket) {
+      const head = await bucket.head(blobId);
+      if (!head) return false;
+      if (head.customMetadata?.owner === callerBucket) return true;
+      const recipients = (head.customMetadata?.recipients ?? '').split(',').filter(Boolean);
+      return recipients.includes(callerBucket);
+    },
+    async ackRecipient(blobId, callerBucket) {
+      const head = await bucket.head(blobId);
+      if (!head) return 'not_found';
+      const owner = head.customMetadata?.owner;
+      const ackPrefix = `acks/${blobId}/`;
+      const deleteWithMarkers = async () => {
+        const ackKeys: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await bucket.list({ prefix: ackPrefix, cursor });
+          for (const obj of page.objects) ackKeys.push(obj.key);
+          cursor = page.truncated ? page.cursor : undefined;
+        } while (cursor);
+        const keys = owner ? [blobId, marker(owner, blobId), ...ackKeys] : [blobId, ...ackKeys];
+        await bucket.delete(keys);
+      };
+      if (owner === callerBucket) {
+        await deleteWithMarkers();
+        return 'deleted';
+      }
+      const recipients = (head.customMetadata?.recipients ?? '').split(',').filter(Boolean);
+      if (!recipients.includes(callerBucket)) {
+        return 'forbidden';
+      }
+      await bucket.put(`${ackPrefix}${callerBucket}`, new Uint8Array(0));
+      const acked = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix: ackPrefix, cursor });
+        for (const obj of page.objects) {
+          acked.add(obj.key.slice(ackPrefix.length));
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      if (recipients.every((r) => acked.has(r))) {
+        await deleteWithMarkers();
+        return 'deleted';
+      }
+      return 'retained';
+    },
+    async delete(blobId) {
+      const head = await bucket.head(blobId);
+      const owner = head?.customMetadata?.owner;
+      await bucket.delete(owner ? [blobId, marker(owner, blobId)] : [blobId]);
+      return Boolean(head);
+    },
+  };
+}
+
+
+export function createDurableDeliveryThreadStore(
+  namespace: DurableObjectNamespace<DeliveryRelay>,
+): DeliveryThreadStore {
+  const threadStub = (threadId: string) => namespace.get(namespace.idFromName(`thread:${threadId}`));
+  const bucketStub = (bucket: string) => namespace.get(namespace.idFromName(`delivery:${bucket}`));
+  return {
+    async createThread(record, initialMessage) {
+      const res = await threadStub(record.thread_id).createDeliveryThread(record, initialMessage);
+      if (res.outcome === 'created') {
+        const indexedRecord: DeliveryThreadRecord = { ...record, participants: res.participants };
+        await Promise.all(res.participants.map((b) => bucketStub(b).upsertParticipantThreadIndex(indexedRecord)));
+      }
+      return res.outcome;
+    },
+    getThread(threadId) {
+      return threadStub(threadId).getDeliveryThread(threadId);
+    },
+    async appendMessage(input) {
+      const res = await threadStub(input.message.thread_id).appendDeliveryThreadMessage(input);
+      if (res.ok && !res.duplicate) {
+        await Promise.all(res.thread.participants.map((b) => bucketStub(b).upsertParticipantThreadIndex(res.thread)));
+      }
+      return res;
+    },
+    listMessages(threadId, since) {
+      return threadStub(threadId).listDeliveryThreadMessages(threadId, since);
+    },
+    listThreadsForParticipant(bucket, status) {
+      return bucketStub(bucket).listParticipantThreads(status);
+    },
+  };
+}
+
+export default {
+  async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
+    const response = await dispatchDeliveryRelay(
+      request,
+      createDurableDeliveryStore(env.DELIVERY_RELAY),
+      deliveryRelayOptionsFromEnv({ ...env }, {
+        blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
+        threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
+      }),
+    );
+    return response ?? Response.json({ error: 'not_found' }, { status: 404 });
+  },
+} satisfies ExportedHandler<CloudflareEnv>;

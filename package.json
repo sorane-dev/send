@@ -1,0 +1,35 @@
+{
+  "name": "@sorane-dev/send",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Distributed document delivery relay and client protocol",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "deploy/firebase/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check:worker": "wrangler types worker-configuration.d.ts --env-interface CloudflareEnv && tsc -p worker/tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "node deploy/container/server.mjs",
+    "dev:worker": "wrangler dev --local"
+  },
+  "dependencies": {
+    "firebase-admin": "14.5.1",
+    "firebase-functions": "7.4.0"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "ws": "8.23.1"
+    },
+    "firebase-admin": {
+      "@firebase/database-compat": "2.1.7"
+    }
+  }
+}

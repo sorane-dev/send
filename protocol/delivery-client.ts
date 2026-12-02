@@ -1,0 +1,1159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Disaster-resilient multi-node client for Distributed Document Delivery v2.
+// Supports fallback / parallel fan-out submission and idempotent multi-relay inbox aggregation.
+
+import { base64UrlEncode } from './cose-envelope.js';
+import {
+  createSignedManifest,
+  didJwkFromPublicJwk,
+  generateEncryptionKeyPair,
+  generateSigningKeyPair,
+  keyHashFromDid,
+  signCoseSign1,
+  type DeliveryPrivateJwk,
+  type DeliverySigningPrivateJwk,
+  type DeliverySigningPublicJwk,
+  type EndpointManifest,
+  type RelayEndpoint,
+  type SealedDeliveryEnvelope,
+} from './delivery-envelope.js';
+import {
+  collectFromDropRelay,
+  deleteFromDropRelay,
+  isAdHocDropProvider,
+  submitToDropRelay,
+  type DropAuthOptions,
+} from './drop-transport.js';
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface RelayDeliveryAttempt {
+  url: string;
+  provider: RelayEndpoint['provider'];
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
+export interface MultiRelaySubmitResult {
+  envelopeId: string;
+  succeeded: RelayDeliveryAttempt[];
+  failed: RelayDeliveryAttempt[];
+}
+
+export interface CollectedInboxItem {
+  envelope_id: string;
+  envelope: string;
+  received_at: number;
+  sources: string[];
+}
+
+function normalizeRelayBase(url: string): string {
+  return url.replace(/\/+$/g, '');
+}
+
+export async function deliverEnvelopeToRelays(
+  manifest: EndpointManifest,
+  sealed: SealedDeliveryEnvelope,
+  options: {
+    mode?: 'fallback' | 'fanout';
+    fetchImpl?: FetchLike;
+    dropAuth?: DropAuthOptions;
+  } = {},
+): Promise<MultiRelaySubmitResult> {
+  const mode = options.mode ?? 'fallback';
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const bucket = await keyHashFromDid(manifest.subject_did);
+  const relays = [...manifest.relays].sort((a, b) => a.priority - b.priority);
+
+  const submitOne = async (relay: RelayEndpoint): Promise<RelayDeliveryAttempt> => {
+    try {
+      if (isAdHocDropProvider(relay.provider)) {
+        await submitToDropRelay(relay, bucket, sealed, options.dropAuth, fetchImpl);
+        return { url: relay.url, provider: relay.provider, ok: true, status: 200 };
+      }
+
+      const endpoint = `${normalizeRelayBase(relay.url)}/submit`;
+      const res = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          recipient_bucket: bucket,
+          items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
+        }),
+      });
+      if (!res.ok) {
+        return { url: relay.url, provider: relay.provider, ok: false, status: res.status };
+      }
+      return { url: relay.url, provider: relay.provider, ok: true, status: res.status };
+    } catch (err) {
+      return {
+        url: relay.url,
+        provider: relay.provider,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const succeeded: RelayDeliveryAttempt[] = [];
+  const failed: RelayDeliveryAttempt[] = [];
+
+  if (mode === 'fanout') {
+    const results = await Promise.all(relays.map((r) => submitOne(r)));
+    for (const r of results) {
+      if (r.ok) succeeded.push(r);
+      else failed.push(r);
+    }
+  } else {
+    for (const relay of relays) {
+      const res = await submitOne(relay);
+      if (res.ok) {
+        succeeded.push(res);
+        break;
+      }
+      failed.push(res);
+    }
+  }
+
+  if (succeeded.length === 0) {
+    throw new Error(`All relay deliveries failed (${failed.length} attempted)`);
+  }
+
+  return {
+    envelopeId: sealed.envelopeId,
+    succeeded,
+    failed,
+  };
+}
+
+export interface ProcessedEnvelopeRecord {
+  envelopeId: string;
+  ackedAt: number;
+  expiresAt: number;
+  pendingRelays: string[];
+}
+
+export interface ProcessedEnvelopeStore {
+  has(envelopeId: string): boolean;
+  get(envelopeId: string): ProcessedEnvelopeRecord | null;
+  record(envelopeId: string, pendingRelays: string[], nowMs?: number, ttlMs?: number): void;
+  markAcked(envelopeId: string, relayUrl: string): void;
+  prune(nowMs?: number): number;
+  list(): ProcessedEnvelopeRecord[];
+}
+
+const DEFAULT_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_TOMBSTONE_STORAGE_KEY = 'sorane.delivery.processedEnvelopes.v1';
+
+export function createProcessedEnvelopeStore(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+  storageKey = DEFAULT_TOMBSTONE_STORAGE_KEY,
+): ProcessedEnvelopeStore {
+  const targetStorage = storage === undefined
+    ? (typeof localStorage !== 'undefined' ? localStorage : null)
+    : storage;
+  const entries = new Map<string, ProcessedEnvelopeRecord>();
+
+  if (targetStorage) {
+    try {
+      const raw = targetStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ProcessedEnvelopeRecord[];
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item.envelopeId === 'string' && typeof item.expiresAt === 'number') {
+              entries.set(item.envelopeId, {
+                envelopeId: item.envelopeId,
+                ackedAt: Number(item.ackedAt ?? 0),
+                expiresAt: item.expiresAt,
+                pendingRelays: Array.isArray(item.pendingRelays) ? item.pendingRelays : [],
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt localStorage entries
+    }
+  }
+
+  const persist = (): void => {
+    if (!targetStorage) return;
+    try {
+      targetStorage.setItem(storageKey, JSON.stringify(Array.from(entries.values())));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  return {
+    has(envelopeId) {
+      return entries.has(envelopeId);
+    },
+    get(envelopeId) {
+      return entries.get(envelopeId) ?? null;
+    },
+    record(envelopeId, pendingRelays, nowMs = Date.now(), ttlMs = DEFAULT_TOMBSTONE_TTL_MS) {
+      entries.set(envelopeId, {
+        envelopeId,
+        ackedAt: nowMs,
+        expiresAt: nowMs + ttlMs,
+        pendingRelays: Array.from(new Set(pendingRelays)),
+      });
+      persist();
+    },
+    markAcked(envelopeId, relayUrl) {
+      const existing = entries.get(envelopeId);
+      if (!existing) return;
+      existing.pendingRelays = existing.pendingRelays.filter((u) => u !== relayUrl);
+      persist();
+    },
+    prune(nowMs = Date.now()) {
+      let removed = 0;
+      for (const [id, rec] of entries.entries()) {
+        if (rec.expiresAt <= nowMs) {
+          entries.delete(id);
+          removed++;
+        }
+      }
+      if (removed > 0) persist();
+      return removed;
+    },
+    list() {
+      return Array.from(entries.values());
+    },
+  };
+}
+
+export async function exchangeAuthSession(
+  rootPrivateJwk: DeliverySigningPrivateJwk,
+  rootPublicJwk: DeliverySigningPublicJwk,
+  relayBaseUrl: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<{ token: string; did: string; recipientBucket: string; expiresInMs: number; headers: Record<string, string> }> {
+  const did = didJwkFromPublicJwk(rootPublicJwk);
+  const bucket = await keyHashFromDid(did);
+  const base = normalizeRelayBase(relayBaseUrl);
+  const chRes = await fetchImpl(`${base}/challenge?recipient_bucket=${bucket}`);
+  if (!chRes.ok) {
+    throw new Error(`Challenge request failed: ${chRes.status}`);
+  }
+  const chJson = (await chRes.json()) as { nonce: string };
+  const payload = new TextEncoder().encode(`${chJson.nonce}:${bucket}`);
+  const sigBytes = await signCoseSign1(payload, rootPrivateJwk, { kid: `${did}#root` });
+  const sig = base64UrlEncode(sigBytes);
+  const sessRes = await fetchImpl(`${base}/auth/session`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ did, nonce: chJson.nonce, sig }),
+  });
+  if (!sessRes.ok) {
+    throw new Error(`Auth session exchange failed: ${sessRes.status}`);
+  }
+  const sessJson = (await sessRes.json()) as { token: string; expires_in_ms: number };
+  return {
+    token: sessJson.token,
+    did,
+    recipientBucket: bucket,
+    expiresInMs: sessJson.expires_in_ms,
+    headers: { authorization: `Bearer ${sessJson.token}` },
+  };
+}
+
+export async function buildChallengeHeaders(
+  rootPrivateJwk: DeliverySigningPrivateJwk,
+  rootPublicJwk: DeliverySigningPublicJwk,
+  relayBaseUrl: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<Record<string, string>> {
+  const did = didJwkFromPublicJwk(rootPublicJwk);
+  const bucket = await keyHashFromDid(did);
+  const base = normalizeRelayBase(relayBaseUrl);
+  const chRes = await fetchImpl(`${base}/challenge?recipient_bucket=${bucket}`);
+  if (!chRes.ok) {
+    throw new Error(`Challenge request failed: ${chRes.status}`);
+  }
+  const chJson = (await chRes.json()) as { nonce: string };
+  const payload = new TextEncoder().encode(`${chJson.nonce}:${bucket}`);
+  const sigBytes = await signCoseSign1(payload, rootPrivateJwk, { kid: `${did}#root` });
+  const sig = base64UrlEncode(sigBytes);
+  // Large PQC signatures (e.g. SLH-DSA-SHA2-128f ~23 KB base64url) exceed HTTP header limits;
+  // automatically exchange them in the POST /auth/session body for a compact Bearer token.
+  if (sig.length > 6000) {
+    const sessRes = await fetchImpl(`${base}/auth/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ did, nonce: chJson.nonce, sig }),
+    });
+    if (sessRes.ok) {
+      const sessJson = (await sessRes.json()) as { token: string };
+      return { authorization: `Bearer ${sessJson.token}` };
+    }
+  }
+  return {
+    'x-delivery-did': did,
+    'x-delivery-nonce': chJson.nonce,
+    'x-delivery-sig': sig,
+  };
+}
+
+export async function collectInboxFromRelays(
+  relays: RelayEndpoint[],
+  rootPrivateJwk: DeliverySigningPrivateJwk,
+  rootPublicJwk: DeliverySigningPublicJwk,
+  options: {
+    since?: number;
+    fetchImpl?: FetchLike;
+    dropAuth?: DropAuthOptions;
+    processedStore?: ProcessedEnvelopeStore;
+    nowMs?: () => number;
+  } = {},
+): Promise<{
+  items: CollectedInboxItem[];
+  errors: Array<{ url: string; error: string }>;
+  reackedCount: number;
+}> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const since = options.since ?? 0;
+  const deduped = new Map<string, CollectedInboxItem>();
+  const errors: Array<{ url: string; error: string }> = [];
+  const recipientBucket = await keyHashFromDid(didJwkFromPublicJwk(rootPublicJwk));
+  const processedStore = options.processedStore;
+  const nowMs = options.nowMs ? options.nowMs() : Date.now();
+  processedStore?.prune(nowMs);
+  let reackedCount = 0;
+
+  for (const relay of relays) {
+    try {
+      let receivedItems: Array<{ envelope_id: string; envelope: string; received_at: number }>;
+      if (isAdHocDropProvider(relay.provider)) {
+        receivedItems = await collectFromDropRelay(relay, recipientBucket, options.dropAuth, fetchImpl);
+      } else {
+        const base = normalizeRelayBase(relay.url);
+        const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
+        const res = await fetchImpl(`${base}/inbox?since=${since}`, { headers });
+        if (!res.ok) {
+          errors.push({ url: relay.url, error: `HTTP ${res.status}` });
+          continue;
+        }
+        const data = (await res.json()) as {
+          items: Array<{ envelope_id: string; envelope: string; received_at: number }>;
+        };
+        receivedItems = data.items;
+      }
+
+      const zombieIds: string[] = [];
+      for (const item of receivedItems) {
+        if (processedStore?.has(item.envelope_id)) {
+          zombieIds.push(item.envelope_id);
+          continue;
+        }
+        const existing = deduped.get(item.envelope_id);
+        if (existing) {
+          existing.sources.push(relay.url);
+        } else {
+          deduped.set(item.envelope_id, {
+            envelope_id: item.envelope_id,
+            envelope: item.envelope,
+            received_at: item.received_at,
+            sources: [relay.url],
+          });
+        }
+      }
+
+      // Opportunistic Re-Ack for zombie envelopes on recovered relays
+      if (zombieIds.length > 0 && processedStore) {
+        if (isAdHocDropProvider(relay.provider)) {
+          for (const zid of zombieIds) {
+            try {
+              const deleted = await deleteFromDropRelay(relay, recipientBucket, zid, options.dropAuth, fetchImpl);
+              if (deleted) {
+                processedStore.markAcked(zid, relay.url);
+                reackedCount += 1;
+              }
+            } catch {
+              // Ignore transient drop GC errors
+            }
+          }
+        } else {
+          try {
+            const base = normalizeRelayBase(relay.url);
+            const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
+            const ackRes = await fetchImpl(`${base}/inbox/ack`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...headers },
+              body: JSON.stringify({ envelope_ids: zombieIds }),
+            });
+            if (ackRes.ok) {
+              for (const zid of zombieIds) {
+                processedStore.markAcked(zid, relay.url);
+              }
+              reackedCount += zombieIds.length;
+            }
+          } catch {
+            // Ignore transient opportunistic re-ack failures
+          }
+        }
+      }
+    } catch (err) {
+      errors.push({ url: relay.url, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  return {
+    items: Array.from(deduped.values()).sort((a, b) => a.received_at - b.received_at),
+    errors,
+    reackedCount,
+  };
+}
+
+/**
+ * A blob id is the SHA-256 of the encrypted bytes, as 64 lowercase hex digits. It comes from the sender's envelope
+ * (`blob_ref.blob_id`) and goes into the relay URL, so anything else ("../inbox", "x?y", "a/b") would make the client
+ * request another path of the recipient's relays: refuse it before any request.
+ */
+function assertBlobId(blobId: string): void {
+  if (!/^[0-9a-f]{64}$/.test(blobId)) {
+    throw new Error('Invalid blob id (expected 64 lowercase hex digits)');
+  }
+}
+
+export async function uploadEncryptedBlobToRelays(
+  relays: RelayEndpoint[],
+  blobId: string,
+  encryptedBytes: Uint8Array,
+  options: {
+    mode?: 'fallback' | 'fanout';
+    fetchImpl?: FetchLike;
+    /** The sender's root key: relays record it as the blob's owner. */
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    /** Optional recipient key hashes authorized to delete this blob on inbox/ack. */
+    recipientBuckets?: string[];
+  },
+): Promise<{ blobId: string; succeeded: string[]; failed: string[] }> {
+  assertBlobId(blobId);
+  const mode = options.mode ?? 'fallback';
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const targets = [...relays]
+    .filter((r) => !isAdHocDropProvider(r.provider))
+    .sort((a, b) => a.priority - b.priority);
+
+  const succeeded: string[] = [];
+  const failed: string[] = [];
+  const recipientBuckets = (options.recipientBuckets ?? []).filter((b) => /^[a-f0-9]{64}$/.test(b));
+
+  const uploadOne = async (relay: RelayEndpoint): Promise<boolean> => {
+    const endpoint = `${normalizeRelayBase(relay.url)}/blobs/${blobId}`;
+    const bodyCopy = new Uint8Array(encryptedBytes.byteLength);
+    bodyCopy.set(encryptedBytes);
+    try {
+      const challenge = await buildChallengeHeaders(
+        options.auth.rootPrivateJwk,
+        options.auth.rootPublicJwk,
+        relay.url,
+        fetchImpl,
+      );
+      const res = await fetchImpl(endpoint, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/octet-stream',
+          ...(recipientBuckets.length > 0 ? { 'x-delivery-recipients': recipientBuckets.join(',') } : {}),
+          ...challenge,
+        },
+        body: bodyCopy.buffer,
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+
+  if (mode === 'fanout') {
+    const results = await Promise.all(targets.map(async (r) => ({ url: r.url, ok: await uploadOne(r) })));
+    for (const r of results) {
+      if (r.ok) succeeded.push(r.url);
+      else failed.push(r.url);
+    }
+  } else {
+    for (const relay of targets) {
+      if (await uploadOne(relay)) {
+        succeeded.push(relay.url);
+        break;
+      }
+      failed.push(relay.url);
+    }
+  }
+
+  if (succeeded.length === 0) {
+    throw new Error(`All blob uploads failed for ${blobId}`);
+  }
+  return { blobId, succeeded, failed };
+}
+
+export async function ackInboxEnvelopes(
+  relays: RelayEndpoint[],
+  rootPrivateJwk: DeliverySigningPrivateJwk,
+  rootPublicJwk: DeliverySigningPublicJwk,
+  envelopeIds: string[],
+  options: {
+    blobIds?: string[];
+    fetchImpl?: FetchLike;
+    dropAuth?: DropAuthOptions;
+    processedStore?: ProcessedEnvelopeStore;
+    nowMs?: () => number;
+  } = {},
+): Promise<{ removed: number; blobsDeleted: number }> {
+  const uniqueIds = Array.from(new Set(envelopeIds.filter((id) => /^[a-f0-9]{64}$/.test(id))));
+  if (uniqueIds.length === 0) {
+    return { removed: 0, blobsDeleted: 0 };
+  }
+  const uniqueBlobs = Array.from(new Set((options.blobIds ?? []).filter((id) => /^[a-f0-9]{64}$/.test(id))));
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const nowMs = options.nowMs ? options.nowMs() : Date.now();
+  const recipientBucket = await keyHashFromDid(didJwkFromPublicJwk(rootPublicJwk));
+  let removed = 0;
+  let blobsDeleted = 0;
+  const pendingRelays: string[] = [];
+
+  for (const relay of relays) {
+    if (isAdHocDropProvider(relay.provider)) {
+      if (!options.dropAuth) {
+        pendingRelays.push(relay.url);
+        continue;
+      }
+      let allDeleted = true;
+      for (const eid of uniqueIds) {
+        try {
+          const ok = await deleteFromDropRelay(relay, recipientBucket, eid, options.dropAuth, fetchImpl);
+          if (ok) removed += 1;
+        } catch {
+          allDeleted = false;
+        }
+      }
+      if (!allDeleted) pendingRelays.push(relay.url);
+      continue;
+    }
+
+    try {
+      const base = normalizeRelayBase(relay.url);
+      const headers = await buildChallengeHeaders(rootPrivateJwk, rootPublicJwk, base, fetchImpl);
+      const res = await fetchImpl(`${base}/inbox/ack`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({
+          envelope_ids: uniqueIds,
+          ...(uniqueBlobs.length > 0 ? { blob_ids: uniqueBlobs } : {}),
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { removed?: number; blobs_deleted?: number };
+        removed += Number(json.removed ?? 0);
+        blobsDeleted += Number(json.blobs_deleted ?? 0);
+      } else {
+        pendingRelays.push(relay.url);
+      }
+    } catch {
+      pendingRelays.push(relay.url);
+    }
+  }
+
+  if (options.processedStore) {
+    for (const eid of uniqueIds) {
+      options.processedStore.record(eid, pendingRelays, nowMs);
+    }
+  }
+
+  return { removed, blobsDeleted };
+}
+
+export async function deleteEncryptedBlobFromRelays(
+  relays: RelayEndpoint[],
+  blobId: string,
+  options: {
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+  },
+): Promise<{ deletedFrom: string[] }> {
+  assertBlobId(blobId);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const deletedFrom: string[] = [];
+  for (const relay of relays) {
+    if (isAdHocDropProvider(relay.provider)) continue;
+    try {
+      const base = normalizeRelayBase(relay.url);
+      const headers = await buildChallengeHeaders(
+        options.auth.rootPrivateJwk,
+        options.auth.rootPublicJwk,
+        base,
+        fetchImpl,
+      );
+      const res = await fetchImpl(`${base}/blobs/${blobId}`, {
+        method: 'DELETE',
+        headers,
+      });
+      if (res.ok) {
+        deletedFrom.push(relay.url);
+      }
+    } catch {
+      // Ignore transient delete failures
+    }
+  }
+  return { deletedFrom };
+}
+
+export async function downloadEncryptedBlobFromRelays(
+  relays: RelayEndpoint[],
+  blobId: string,
+  options: { fetchImpl?: FetchLike } = {},
+): Promise<Uint8Array> {
+  assertBlobId(blobId);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const targets = [...relays]
+    .filter((r) => !isAdHocDropProvider(r.provider))
+    .sort((a, b) => a.priority - b.priority);
+
+  for (const relay of targets) {
+    const endpoint = `${normalizeRelayBase(relay.url)}/blobs/${blobId}`;
+    try {
+      const res = await fetchImpl(endpoint, { method: 'GET' });
+      if (res.ok) {
+        return new Uint8Array(await res.arrayBuffer());
+      }
+    } catch {
+      // Try next mirror relay
+    }
+  }
+  throw new Error(`Unable to download blob ${blobId} from any relay`);
+}
+
+export type ThreadStatus =
+  | 'submitted'
+  | 'needs_clarification'
+  | 'escalated'
+  | 'resubmitted'
+  | 'accepted';
+
+export type ThreadMessageKind =
+  | 'submission'
+  | 'validation_report'
+  | 'clarification_request'
+  | 'handoff'
+  | 'acceptance';
+
+export interface ThreadRecord {
+  thread_id: string;
+  procedure: string;
+  participants: string[];
+  status: ThreadStatus;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ThreadMessageItem {
+  message_id: string;
+  thread_id: string;
+  sender_bucket: string;
+  kind: ThreadMessageKind;
+  envelope: string;
+  created_at: number;
+}
+
+export interface ThreadAuth {
+  rootPrivateJwk: DeliverySigningPrivateJwk;
+  rootPublicJwk: DeliverySigningPublicJwk;
+}
+
+export async function createDeliveryThread(
+  relayBaseUrl: string,
+  auth: ThreadAuth,
+  input: {
+    threadId: string;
+    procedure: string;
+    participants: string[];
+    messageId?: string;
+    envelope?: string;
+  },
+  options: { fetchImpl?: FetchLike } = {},
+): Promise<ThreadRecord> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relayBaseUrl);
+  const headers = await buildChallengeHeaders(
+    auth.rootPrivateJwk,
+    auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const res = await fetchImpl(`${base}/threads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({
+      thread_id: input.threadId,
+      procedure: input.procedure,
+      participants: input.participants,
+      ...(input.messageId ? { message_id: input.messageId } : {}),
+      ...(input.envelope ? { envelope: input.envelope } : {}),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Thread creation failed (${res.status}): ${await res.text()}`);
+  }
+  const data = (await res.json()) as { thread: ThreadRecord };
+  return data.thread;
+}
+
+export async function postDeliveryThreadMessage(
+  relayBaseUrl: string,
+  auth: ThreadAuth,
+  input: {
+    threadId: string;
+    messageId: string;
+    kind: ThreadMessageKind;
+    envelope: string;
+    inviteBucket?: string;
+  },
+  options: { fetchImpl?: FetchLike } = {},
+): Promise<{ thread: ThreadRecord; duplicate: boolean }> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relayBaseUrl);
+  const headers = await buildChallengeHeaders(
+    auth.rootPrivateJwk,
+    auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const res = await fetchImpl(`${base}/threads/message`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({
+      thread_id: input.threadId,
+      message_id: input.messageId,
+      kind: input.kind,
+      envelope: input.envelope,
+      ...(input.inviteBucket ? { invite_bucket: input.inviteBucket } : {}),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Thread message post failed (${res.status}): ${await res.text()}`);
+  }
+  const data = (await res.json()) as { thread: ThreadRecord; duplicate: boolean };
+  return { thread: data.thread, duplicate: data.duplicate };
+}
+
+export async function getDeliveryThread(
+  relayBaseUrl: string,
+  auth: ThreadAuth,
+  threadId: string,
+  options: { since?: number; fetchImpl?: FetchLike } = {},
+): Promise<{ thread: ThreadRecord; items: ThreadMessageItem[] }> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relayBaseUrl);
+  const headers = await buildChallengeHeaders(
+    auth.rootPrivateJwk,
+    auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const since = options.since ?? 0;
+  const res = await fetchImpl(
+    `${base}/threads?thread_id=${encodeURIComponent(threadId)}&since=${since}`,
+    { headers },
+  );
+  if (!res.ok) {
+    throw new Error(`Thread fetch failed (${res.status}): ${await res.text()}`);
+  }
+  return (await res.json()) as { thread: ThreadRecord; items: ThreadMessageItem[] };
+}
+
+export async function listDeliveryThreads(
+  relayBaseUrl: string,
+  auth: ThreadAuth,
+  options: { status?: ThreadStatus; fetchImpl?: FetchLike } = {},
+): Promise<ThreadRecord[]> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = normalizeRelayBase(relayBaseUrl);
+  const headers = await buildChallengeHeaders(
+    auth.rootPrivateJwk,
+    auth.rootPublicJwk,
+    base,
+    fetchImpl,
+  );
+  const qs = options.status ? `?status=${encodeURIComponent(options.status)}` : '';
+  const res = await fetchImpl(`${base}/threads/list${qs}`, { headers });
+  if (!res.ok) {
+    throw new Error(`Thread list failed (${res.status}): ${await res.text()}`);
+  }
+  const data = (await res.json()) as { items: ThreadRecord[] };
+  return data.items;
+}
+
+function sortHttpRelays(relays: RelayEndpoint[]): RelayEndpoint[] {
+  const httpOnly = relays.filter((r) => !isAdHocDropProvider(r.provider));
+  if (httpOnly.length === 0) {
+    throw new Error('No HTTP relay endpoints configured for thread operation');
+  }
+  return [...httpOnly].sort((a, b) => a.priority - b.priority);
+}
+
+export async function createDeliveryThreadOnRelays(
+  relays: RelayEndpoint[],
+  auth: ThreadAuth,
+  input: {
+    threadId: string;
+    procedure: string;
+    participants: string[];
+    messageId?: string;
+    envelope?: string;
+  },
+  options: { mode?: 'fallback' | 'fanout'; fetchImpl?: FetchLike } = {},
+): Promise<{ thread: ThreadRecord; results: Array<{ relay: string; ok: boolean; error?: string }> }> {
+  const targets = sortHttpRelays(relays);
+  const mode = options.mode ?? 'fallback';
+
+  if (mode === 'fanout') {
+    let firstThread: ThreadRecord | null = null;
+    const results = await Promise.all(
+      targets.map(async (relay) => {
+        try {
+          const thread = await createDeliveryThread(relay.url, auth, input, { fetchImpl: options.fetchImpl });
+          if (!firstThread) firstThread = thread;
+          return { relay: relay.url, ok: true };
+        } catch (err) {
+          return { relay: relay.url, ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }),
+    );
+    if (!firstThread) {
+      throw new Error(`All relays failed to create thread: ${results.map((r) => r.error).join('; ')}`);
+    }
+    return { thread: firstThread, results };
+  }
+
+  const results: Array<{ relay: string; ok: boolean; error?: string }> = [];
+  for (const relay of targets) {
+    try {
+      const thread = await createDeliveryThread(relay.url, auth, input, { fetchImpl: options.fetchImpl });
+      results.push({ relay: relay.url, ok: true });
+      return { thread, results };
+    } catch (err) {
+      results.push({ relay: relay.url, ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  throw new Error(`All relays failed to create thread: ${results.map((r) => r.error).join('; ')}`);
+}
+
+export async function postDeliveryThreadMessageOnRelays(
+  relays: RelayEndpoint[],
+  auth: ThreadAuth,
+  input: {
+    threadId: string;
+    messageId: string;
+    kind: ThreadMessageKind;
+    envelope: string;
+    inviteBucket?: string;
+  },
+  options: { mode?: 'fallback' | 'fanout'; fetchImpl?: FetchLike } = {},
+): Promise<{ thread: ThreadRecord; duplicate: boolean; results: Array<{ relay: string; ok: boolean; duplicate?: boolean; error?: string }> }> {
+  const targets = sortHttpRelays(relays);
+  const mode = options.mode ?? 'fallback';
+
+  if (mode === 'fanout') {
+    let first: { thread: ThreadRecord; duplicate: boolean } | null = null;
+    const results = await Promise.all(
+      targets.map(async (relay) => {
+        try {
+          const res = await postDeliveryThreadMessage(relay.url, auth, input, { fetchImpl: options.fetchImpl });
+          if (!first) first = res;
+          return { relay: relay.url, ok: true, duplicate: res.duplicate };
+        } catch (err) {
+          return { relay: relay.url, ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      }),
+    );
+    if (!first) {
+      throw new Error(`All relays failed to post thread message: ${results.map((r) => r.error).join('; ')}`);
+    }
+    const chosen: { thread: ThreadRecord; duplicate: boolean } = first;
+    return { thread: chosen.thread, duplicate: chosen.duplicate, results };
+  }
+
+  const results: Array<{ relay: string; ok: boolean; duplicate?: boolean; error?: string }> = [];
+  for (const relay of targets) {
+    try {
+      const res = await postDeliveryThreadMessage(relay.url, auth, input, { fetchImpl: options.fetchImpl });
+      results.push({ relay: relay.url, ok: true, duplicate: res.duplicate });
+      return { thread: res.thread, duplicate: res.duplicate, results };
+    } catch (err) {
+      results.push({ relay: relay.url, ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  throw new Error(`All relays failed to post thread message: ${results.map((r) => r.error).join('; ')}`);
+}
+
+const THREAD_STATUS_RANK: Record<ThreadStatus, number> = {
+  submitted: 0,
+  needs_clarification: 1,
+  escalated: 2,
+  resubmitted: 3,
+  accepted: 4,
+};
+
+export function joinThreadStatus(a: ThreadStatus, b: ThreadStatus): ThreadStatus {
+  if (a === 'accepted' || b === 'accepted') return 'accepted';
+  return THREAD_STATUS_RANK[b] > THREAD_STATUS_RANK[a] ? b : a;
+}
+
+function mergeThreadRecords(a: ThreadRecord, b: ThreadRecord): ThreadRecord {
+  const newest = b.updated_at > a.updated_at ? b : a;
+  return {
+    ...newest,
+    participants: Array.from(new Set([...a.participants, ...b.participants])),
+    status: joinThreadStatus(a.status, b.status),
+    created_at: Math.min(a.created_at, b.created_at),
+    updated_at: Math.max(a.updated_at, b.updated_at),
+  };
+}
+
+export async function getDeliveryThreadFromRelays(
+  relays: RelayEndpoint[],
+  auth: ThreadAuth,
+  threadId: string,
+  options: { since?: number; fetchImpl?: FetchLike } = {},
+): Promise<{ thread: ThreadRecord; items: ThreadMessageItem[]; errors: Array<{ relay: string; error: string }> }> {
+  const targets = sortHttpRelays(relays);
+  const errors: Array<{ relay: string; error: string }> = [];
+  let mergedThread: ThreadRecord | null = null;
+  const seen = new Map<string, ThreadMessageItem>();
+
+  await Promise.all(
+    targets.map(async (relay) => {
+      try {
+        const res = await getDeliveryThread(relay.url, auth, threadId, options);
+        mergedThread = mergedThread ? mergeThreadRecords(mergedThread, res.thread) : res.thread;
+        for (const item of res.items) {
+          if (!seen.has(item.message_id)) {
+            seen.set(item.message_id, item);
+          }
+        }
+      } catch (err) {
+        errors.push({ relay: relay.url, error: err instanceof Error ? err.message : String(err) });
+      }
+    }),
+  );
+
+  if (!mergedThread) {
+    throw new Error(`All relays failed to fetch thread: ${errors.map((e) => e.error).join('; ')}`);
+  }
+  const items = [...seen.values()].sort((a, b) => a.created_at - b.created_at);
+  return { thread: mergedThread, items, errors };
+}
+
+export async function listDeliveryThreadsFromRelays(
+  relays: RelayEndpoint[],
+  auth: ThreadAuth,
+  options: { status?: ThreadStatus; fetchImpl?: FetchLike } = {},
+): Promise<{ items: ThreadRecord[]; errors: Array<{ relay: string; error: string }> }> {
+  const targets = sortHttpRelays(relays);
+  const errors: Array<{ relay: string; error: string }> = [];
+  const seen = new Map<string, ThreadRecord>();
+  let okCount = 0;
+
+  await Promise.all(
+    targets.map(async (relay) => {
+      try {
+        const items = await listDeliveryThreads(relay.url, auth, options);
+        okCount += 1;
+        for (const t of items) {
+          const prev = seen.get(t.thread_id);
+          seen.set(t.thread_id, prev ? mergeThreadRecords(prev, t) : t);
+        }
+      } catch (err) {
+        errors.push({ relay: relay.url, error: err instanceof Error ? err.message : String(err) });
+      }
+    }),
+  );
+
+  if (okCount === 0) {
+    throw new Error(`All relays failed to list threads: ${errors.map((e) => e.error).join('; ')}`);
+  }
+  const items = [...seen.values()].sort((a, b) => b.updated_at - a.updated_at);
+  return { items, errors };
+}
+
+export interface PairwiseIdentityRecord {
+  peerKey: string;
+  did: string;
+  bucket: string;
+  rootPrivateJwk: DeliverySigningPrivateJwk;
+  rootPublicJwk: DeliverySigningPublicJwk;
+  encPrivateJwk: DeliveryPrivateJwk;
+  manifest: EndpointManifest;
+  active: boolean;
+  createdAt: number;
+  lastPolledAt: number;
+}
+
+export interface PairwiseIdentityStore {
+  get(peerKey: string): PairwiseIdentityRecord | null;
+  getOrCreate(
+    peerKey: string,
+    relays: RelayEndpoint[],
+    nowMs?: number,
+  ): Promise<PairwiseIdentityRecord>;
+  setActive(peerKey: string, active: boolean): void;
+  list(options?: { activeOnly?: boolean }): PairwiseIdentityRecord[];
+}
+
+const DEFAULT_PAIRWISE_STORAGE_KEY = 'sorane.delivery.pairwiseIdentities.v1';
+
+export function createPairwiseIdentityStore(
+  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+  storageKey = DEFAULT_PAIRWISE_STORAGE_KEY,
+): PairwiseIdentityStore {
+  const targetStorage = storage === undefined
+    ? (typeof localStorage !== 'undefined' ? localStorage : null)
+    : storage;
+  const entries = new Map<string, PairwiseIdentityRecord>();
+
+  if (targetStorage) {
+    try {
+      const raw = targetStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw) as PairwiseIdentityRecord[];
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item.peerKey === 'string' && typeof item.did === 'string' && item.manifest) {
+              entries.set(item.peerKey, item);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt localStorage entries
+    }
+  }
+
+  const persist = (): void => {
+    if (!targetStorage) return;
+    try {
+      targetStorage.setItem(storageKey, JSON.stringify(Array.from(entries.values())));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  return {
+    get(peerKey) {
+      return entries.get(peerKey) ?? null;
+    },
+    async getOrCreate(peerKey, relays, nowMs = Date.now()) {
+      const existing = entries.get(peerKey);
+      if (existing) return existing;
+      const signKp = await generateSigningKeyPair();
+      const encKp = await generateEncryptionKeyPair('#enc-1');
+      const did = didJwkFromPublicJwk(signKp.publicJwk);
+      const bucket = await keyHashFromDid(did);
+      const manifest = await createSignedManifest({
+        rootPrivateJwk: signKp.privateJwk,
+        rootPublicJwk: signKp.publicJwk,
+        encryptionKeys: [{ id: encKp.id, alg: encKp.alg, publicKeyJwk: encKp.publicJwk }],
+        relays,
+        seq: 1,
+        now: Math.floor(nowMs / 1000),
+      });
+      const rec: PairwiseIdentityRecord = {
+        peerKey,
+        did,
+        bucket,
+        rootPrivateJwk: signKp.privateJwk,
+        rootPublicJwk: signKp.publicJwk,
+        encPrivateJwk: encKp.privateJwk,
+        manifest,
+        active: true,
+        createdAt: nowMs,
+        lastPolledAt: 0,
+      };
+      entries.set(peerKey, rec);
+      persist();
+      return rec;
+    },
+    setActive(peerKey, active) {
+      const rec = entries.get(peerKey);
+      if (!rec) return;
+      rec.active = active;
+      persist();
+    },
+    list(options = {}) {
+      const all = Array.from(entries.values());
+      return options.activeOnly ? all.filter((r) => r.active) : all;
+    },
+  };
+}
+
+/**
+ * Polls active pairwise identities independently (never linking N buckets in a single HTTP request)
+ * with bounded concurrency to avoid O(N) connection spikes while preserving metadata unlinkability.
+ */
+export async function collectPairwiseInboxes(
+  store: PairwiseIdentityStore,
+  options: {
+    peerKeys?: string[];
+    activeOnly?: boolean;
+    concurrency?: number;
+    since?: number;
+    fetchImpl?: FetchLike;
+    dropAuth?: DropAuthOptions;
+    processedStore?: ProcessedEnvelopeStore;
+    nowMs?: () => number;
+  } = {},
+): Promise<Array<{
+  peerKey: string;
+  did: string;
+  items: CollectedInboxItem[];
+  errors: Array<{ url: string; error: string }>;
+  reackedCount: number;
+}>> {
+  const candidates = options.peerKeys
+    ? options.peerKeys
+        .map((k) => store.get(k))
+        .filter((r): r is PairwiseIdentityRecord => Boolean(r))
+    : store.list({ activeOnly: options.activeOnly ?? true });
+
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? 4, 16));
+  const results: Array<{
+    peerKey: string;
+    did: string;
+    items: CollectedInboxItem[];
+    errors: Array<{ url: string; error: string }>;
+    reackedCount: number;
+  }> = [];
+
+  for (let i = 0; i < candidates.length; i += concurrency) {
+    const batch = candidates.slice(i, i + concurrency);
+    const batchResults = await Promise.all(
+      batch.map(async (rec) => {
+        const res = await collectInboxFromRelays(
+          rec.manifest.relays,
+          rec.rootPrivateJwk,
+          rec.rootPublicJwk,
+          {
+            since: options.since ?? rec.lastPolledAt,
+            fetchImpl: options.fetchImpl,
+            dropAuth: options.dropAuth,
+            processedStore: options.processedStore,
+            nowMs: options.nowMs,
+          },
+        );
+        rec.lastPolledAt = options.nowMs ? options.nowMs() : Date.now();
+        return {
+          peerKey: rec.peerKey,
+          did: rec.did,
+          ...res,
+        };
+      }),
+    );
+    results.push(...batchResults);
+  }
+
+  return results;
+}

@@ -1,0 +1,387 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Distributed Document Delivery Relay API",
+    "version": "1.0.0",
+    "description": "Portable zero-knowledge relay, directory service, blob store, and bidirectional thread API for Distributed Document Delivery v2 (/api/delivery/v1)."
+  },
+  "servers": [
+    {
+      "url": "/api/delivery/v1",
+      "description": "Relative relay base path (Cloudflare Workers, Firebase Functions, or Government Cloud container)"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "DeliveryKeyChallenge": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-delivery-sig",
+        "description": "Challenge-response COSE_Sign1 proof using x-delivery-did, x-delivery-nonce (from GET /challenge), and x-delivery-sig over `${nonce}:${bucket}`."
+      },
+      "DeliverySessionAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Short-lived (5 min) bucket-scoped session token (`sdd_sess_...`) issued by POST /auth/session for large PQC signatures."
+      },
+      "TenantBearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Tenant read token, blind alias read token, tenant PoP JWT (iat/exp/jti), or Google Workspace OIDC ID token."
+      }
+    },
+    "schemas": {
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "detail": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      },
+      "EndpointManifest": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/EndpointManifest"
+      },
+      "KeySuccessionCert": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/KeySuccessionCert"
+      },
+      "AliasBindingRecord": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/AliasBindingRecord"
+      },
+      "DeliveryThreadRecord": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/DeliveryThreadRecord"
+      },
+      "DeliveryThreadMessage": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/DeliveryThreadMessage"
+      }
+    }
+  },
+  "paths": {
+    "/challenge": {
+      "get": {
+        "summary": "Issue one-time challenge nonce for key-ownership proof",
+        "parameters": [
+          {
+            "name": "recipient_bucket",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Issued nonce with 5-minute TTL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["nonce", "recipient_bucket", "expires_in_ms"],
+                  "properties": {
+                    "nonce": { "type": "string" },
+                    "recipient_bucket": { "type": "string" },
+                    "expires_in_ms": { "type": "integer", "const": 300000 }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "invalid_recipient_bucket" }
+        }
+      }
+    },
+    "/auth/session": {
+      "post": {
+        "summary": "Exchange body-signed key challenge (supports large PQC signatures) for a 5-minute Bearer session token",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["did", "nonce", "sig"],
+                "properties": {
+                  "did": { "type": "string" },
+                  "nonce": { "type": "string" },
+                  "sig": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Issued short-lived Bearer session token" },
+          "400": { "description": "invalid_json | invalid_session_request | invalid_did" },
+          "401": { "description": "invalid_or_expired_nonce | challenge_payload_mismatch | invalid_challenge_signature" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/manifests/{key_hash}": {
+      "get": {
+        "summary": "Fetch latest signed EndpointManifest for key_hash",
+        "parameters": [
+          { "name": "key_hash", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Signed EndpointManifest" },
+          "404": { "description": "manifest_not_found" }
+        }
+      },
+      "put": {
+        "summary": "Register or update signed EndpointManifest (strictly monotonic seq)",
+        "parameters": [
+          { "name": "key_hash", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EndpointManifest" } } } },
+        "responses": {
+          "200": { "description": "Manifest stored" },
+          "400": { "description": "invalid_json | invalid_manifest | key_hash_mismatch" },
+          "409": { "description": "stale_manifest_seq" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/manifests/{key_hash}/succeed": {
+      "post": {
+        "summary": "Rotate root DID via mutually signed KeySuccessionCert and optionally migrate alias bindings",
+        "parameters": [
+          { "name": "key_hash", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["cert", "new_manifest"],
+                "properties": {
+                  "cert": { "$ref": "#/components/schemas/KeySuccessionCert" },
+                  "new_manifest": { "$ref": "#/components/schemas/EndpointManifest" },
+                  "old_manifest": { "$ref": "#/components/schemas/EndpointManifest" },
+                  "alias_keys": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Key succession recorded and new manifest stored" },
+          "400": { "description": "invalid_json | invalid_succession_request | invalid_succession | key_hash_mismatch | new_manifest_did_mismatch | old_manifest_did_mismatch | old_manifest_successor_mismatch" },
+          "409": { "description": "stale_manifest_seq" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/accounts/bind": {
+      "post": {
+        "summary": "Bind GitHub/GitLab account via OAuth token and mirror to directory aliases",
+        "responses": {
+          "200": { "description": "Account bound" },
+          "400": { "description": "invalid_json | invalid_bind_request | invalid_manifest" },
+          "401": { "description": "provider_auth_failed" },
+          "409": { "description": "stale_manifest_seq" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/accounts/bind-oidc": {
+      "post": {
+        "summary": "Bind OIDC identity (Google / g-Biz ID / Digital Auth) and mirror to directory aliases",
+        "responses": {
+          "200": { "description": "OIDC account bound" },
+          "400": { "description": "invalid_json | invalid_oidc_bind_request | invalid_manifest | oidc_provider_not_configured" },
+          "401": { "description": "oidc_auth_failed" },
+          "409": { "description": "stale_manifest_seq" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/accounts": {
+      "get": {
+        "summary": "Lookup account binding and manifest by subject",
+        "parameters": [
+          { "name": "subject", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Account binding and manifest" },
+          "400": { "description": "missing_subject" },
+          "404": { "description": "account_not_found" }
+        }
+      }
+    },
+    "/aliases/bind": {
+      "post": {
+        "summary": "Bind normalized AliasKey to did:jwk with attestation (OAuth / OIDC / VC / self_asserted)",
+        "responses": {
+          "200": { "description": "Alias bound" },
+          "400": { "description": "invalid_json | invalid_alias_bind_request | invalid_manifest | invalid_alias_key | invalid_vc_attestation | blind_alias_requires_tenant_id" },
+          "401": { "description": "provider_auth_failed | oidc_auth_failed | vc_verification_failed" },
+          "403": { "description": "alias_key_mismatch | corp_requires_attestation | idp_alias_requires_verification" },
+          "409": { "description": "alias_already_bound | stale_manifest_seq" },
+          "413": { "description": "payload_too_large" }
+        }
+      },
+      "delete": {
+        "summary": "Unbind AliasKey (owner key-challenge required)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "alias", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Alias deleted" },
+          "400": { "description": "invalid_alias_key" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "alias_owner_mismatch" },
+          "404": { "description": "alias_not_found" }
+        }
+      }
+    },
+    "/aliases/resolve": {
+      "get": {
+        "summary": "Resolve AliasKey to did:jwk, trust_level, attestation, and EndpointManifest",
+        "description": "Public for non-blind aliases. For person:blind:* aliases, authentication is checked BEFORE existence lookup to prevent existence oracles.",
+        "security": [{}, { "TenantBearerAuth": [] }, { "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "alias", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Resolved alias binding and manifest" },
+          "400": { "description": "invalid_alias_key" },
+          "401": { "description": "blind_alias_requires_tenant_auth" },
+          "404": { "description": "alias_not_found" }
+        }
+      }
+    },
+    "/blobs/{blob_id}": {
+      "put": {
+        "summary": "Upload content-addressed encrypted blob (max 25 MiB per blob, 200 MiB per owner key)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          { "name": "x-delivery-recipients", "in": "header", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Duplicate blob owned by same key" },
+          "201": { "description": "Blob stored" },
+          "400": { "description": "empty_blob | blob_hash_mismatch" },
+          "401": { "description": "unauthorized" },
+          "409": { "description": "blob_owned_by_another_key" },
+          "413": { "description": "payload_too_large" },
+          "507": { "description": "blob_quota_exceeded | blob_store_full" }
+        }
+      },
+      "get": {
+        "summary": "Download encrypted blob bytes",
+        "parameters": [
+          { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Encrypted octet-stream" },
+          "404": { "description": "blob_not_found" }
+        }
+      },
+      "delete": {
+        "summary": "Delete encrypted blob (owner or authorized recipient key-challenge required)",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Blob deleted" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "blob_not_found" }
+        }
+      }
+    },
+    "/submit": {
+      "post": {
+        "summary": "Idempotently submit up to 50 encrypted COSE envelopes to recipient_bucket",
+        "responses": {
+          "200": { "description": "Envelopes accepted or deduplicated" },
+          "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/inbox": {
+      "get": {
+        "summary": "Retrieve encrypted envelopes for authenticated recipient key",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Recipient inbox items" },
+          "401": { "description": "unauthorized" }
+        }
+      }
+    },
+    "/inbox/ack": {
+      "post": {
+        "summary": "Acknowledge/delete envelopes and optionally delete authorized associated blobs",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Envelopes acknowledged" },
+          "400": { "description": "invalid_envelope_ids" },
+          "401": { "description": "unauthorized" },
+          "413": { "description": "payload_too_large" }
+        }
+      }
+    },
+    "/threads": {
+      "post": {
+        "summary": "Create bidirectional zero-knowledge delivery thread",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "201": { "description": "Thread created" },
+          "400": { "description": "invalid_thread_metadata | invalid_participant_bucket | too_many_participants | invalid_initial_message" },
+          "401": { "description": "unauthorized" },
+          "409": { "description": "thread_already_exists" },
+          "507": { "description": "thread_store_full" }
+        }
+      },
+      "get": {
+        "summary": "Fetch thread metadata and messages since timestamp",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "thread_id", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Thread and messages" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "thread_not_found" }
+        }
+      }
+    },
+    "/threads/message": {
+      "post": {
+        "summary": "Append encrypted message and advance thread state",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Message appended" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "forbidden" },
+          "404": { "description": "thread_not_found" },
+          "507": { "description": "thread_store_full" }
+        }
+      }
+    },
+    "/threads/list": {
+      "get": {
+        "summary": "List threads for authenticated participant bucket",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/DeliveryThreadRecord/properties/status" } }
+        ],
+        "responses": {
+          "200": { "description": "Participant threads" },
+          "401": { "description": "unauthorized" }
+        }
+      }
+    }
+  }
+}

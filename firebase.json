@@ -1,0 +1,18 @@
+{
+  "functions": {
+    "source": ".",
+    "codebase": "sorane-delivery-relay",
+    "runtime": "nodejs22",
+    "ignore": [
+      "node_modules",
+      ".git",
+      ".github",
+      ".wrangler",
+      ".env.local",
+      "firebase-debug.log",
+      "docs",
+      "test"
+    ],
+    "predeploy": ["npm run build"]
+  }
+}

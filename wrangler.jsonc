@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "send-relay",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-02",
+  "workers_dev": false,
+  "durable_objects": {
+    "bindings": [{ "name": "DELIVERY_RELAY", "class_name": "DeliveryRelay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DeliveryRelay"] }],
+  "r2_buckets": [{ "binding": "DELIVERY_BLOBS", "bucket_name": "send-relay-blobs" }],
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": true }
+  }
+}

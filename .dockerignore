@@ -1,0 +1,8 @@
+.git
+node_modules
+.wrangler
+.firebase
+.env*
+.dev.vars*
+docs
+test

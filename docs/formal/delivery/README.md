@@ -1,0 +1,23 @@
+# Distributed Document Delivery v2 — Lean 4 Formal Specification
+
+このディレクトリは [Distributed Document Delivery 設計書](../../design/distributed-document-delivery.md) および [DID 名前解決設計書](../../design/did-name-resolution.md) の主要なプロトコル不変条件を Lean 4（`v4.36.0`、外部依存なし）で形式化し、機械的に検証するための仕様スイートです。
+
+## モジュール構成と検証済み定理
+
+| モジュール | 検証内容 | 主な定理 |
+| :--- | :--- | :--- |
+| [Basic.lean](DeliverySpec/Basic.lean) | コア型定義（DID、暗号スイート、AliasKind、RelayProvider、ThreadStatus） | — |
+| [Crypto.lean](DeliverySpec/Crypto.lean) | 暗号アジリティー・HNDL 耐性・宛先バインディング | `selectWrapKeys_hndl_exclusive`, `selectWrapKeys_no_mixed_classical_and_pqc`, `alg_confusion_rejected`, `openEnvelope_recipient_binding` |
+| [Directory.lean](DeliverySpec/Directory.lean) | ディレクトリーサービス不変条件・存在オラクル非干渉 | `putManifest_seq_monotonic`, `reserved_prefix_rejects_self_asserted`, `vc_attested_cannot_takeover_other_did`, `deleteAlias_only_owner`, `blind_resolve_no_existence_oracle` |
+| [Bcp.lean](DeliverySpec/Bcp.lean) | BCP マルチリレー配信・DTN 回収・スレッド状態マージ・Blob 容量/所有権 | `bcp_deliverable_if_one_relay_up`, `collectInbox_complete_under_outage`, `submission_after_clarification_is_resubmitted`, `mergeThreadSummary_idempotent`, `mergeThreadSummary_assoc`, `mergeThreadSummary_preserves_max_timestamp`, `addParticipant_preserves_cap`, `putBlob_exclusive_ownership`, `putBlob_preserves_quota`, `canDeleteBlob_authorized` |
+| [Trace.lean](DeliverySpec/Trace.lean) | TOFU Vault 状態遷移・End-to-End 配送トレース精査・Tombstone/Drop/サブ鍵失効 | `tofu_did_immutable`, `tofu_seq_no_rollback`, `tofu_no_equivocation`, `e2e_survivable_delivery`, `e2e_confidentiality_recipient_isolation`, `e2e_ack_removes_from_up_relays`, `zombie_tombstone_at_most_once`, `drop_createOnly_preserves_existing`, `subkey_revocation_preserves_bucket` |
+| [Concurrency.lean](DeliverySpec/Concurrency.lean) | 並行インターリーブ（TOCTOU）検証 | `concurrent_blob_quota_invariant`, `concurrent_thread_cap_invariant`, `concurrent_tofu_did_invariant` |
+| [Adversary.lean](DeliverySpec/Adversary.lean) | Dolev-Yao 能動的攻撃者モデル（なりすまし・取り違え防止） | `dolev_yao_no_impersonation`, `dolev_yao_no_misdelivery` |
+| [Refinement.lean](DeliverySpec/Refinement.lean) | スレッド Lattice 収束・サブ鍵/継承・PoP JWT 境界・CC Blob 保護 | `statusJoin_assoc`, `expired_subkey_rejected`, `revoked_subkey_rejected`, `succession_requires_both_signatures`, `pop_jwt_no_replay`, `pop_jwt_bounded_lifetime`, `cc_unread_recipient_blob_preserved` |
+
+## 検証コマンド
+
+```sh
+cd docs/formal/delivery
+lake build
+```
