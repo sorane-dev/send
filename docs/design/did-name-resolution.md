@@ -99,6 +99,8 @@ flowchart LR
 
 ### 5.1 信頼レベル（Trust Level）と裏付け要件
 
+以下はディレクトリの共通契約と TypeScript の実装を記述する。Rust リレーでは予約外の `self_asserted` だけを登録・公開解決できる。過去に保存された予約済み・検証済みのレコードも解決時に返さない。発行者付き VC または IdP を検証する経路が実装されるまで、呼び出し側が申告した信頼レベルや保持者の鍵署名から信頼レベルを昇格させない。
+
 | Trust Level | 登録可能な Alias | 必須となる暗号学的裏付け（Attestation） | UI バッジ表示 |
 | :--- | :--- | :--- | :--- |
 | **`vc_attested`** | `corp:jp:*`, `person:blind:*`, 各種 | 検証済み VC（`sd-jwt`, `mdoc`, `domain-linkage`, `corp-registry`, `jwt_vc`）＋ `verifyVcAttestation` 検証 | `公的VC検証済` |

@@ -184,12 +184,14 @@ theorem submit_envelope_hash_mismatch_rejected (claimed actual : EnvelopeId)
 structure NotificationEndpoint where
   isHttps : Bool
   isPrivateOrLoopback : Bool
+  isAllowlisted : Bool
   deriving DecidableEq, Repr
 
 def MAX_SUBSCRIPTIONS_PER_BUCKET : Nat := 8
 
 def acceptNotificationSubscription (ep : NotificationEndpoint) (existingCount : Nat) : Bool :=
-  ep.isHttps && !ep.isPrivateOrLoopback && existingCount < MAX_SUBSCRIPTIONS_PER_BUCKET
+  ep.isHttps && !ep.isPrivateOrLoopback && ep.isAllowlisted &&
+    existingCount < MAX_SUBSCRIPTIONS_PER_BUCKET
 
 theorem notification_ssrf_blocked (ep : NotificationEndpoint) (n : Nat)
     (hbad : ep.isHttps = false ∨ ep.isPrivateOrLoopback = true) :
@@ -204,6 +206,34 @@ theorem notification_cap_enforced (ep : NotificationEndpoint) (n : Nat)
     acceptNotificationSubscription ep n = false := by
   unfold acceptNotificationSubscription
   simp [Nat.not_lt.mpr hfull]
+
+/-- Recheck the destination immediately before sending. Redirects are rejected. -/
+def maySendNotification (ep : NotificationEndpoint) (isRedirect : Bool) : Bool :=
+  ep.isHttps && !ep.isPrivateOrLoopback && ep.isAllowlisted && !isRedirect
+
+theorem notification_unlisted_not_sent (ep : NotificationEndpoint) (redirect : Bool)
+    (hunlisted : ep.isAllowlisted = false) :
+    maySendNotification ep redirect = false := by
+  simp [maySendNotification, hunlisted]
+
+theorem notification_redirect_not_followed (ep : NotificationEndpoint) :
+    maySendNotification ep true = false := by
+  simp [maySendNotification]
+
+/-- A delivery receipt requires removal by this ACK and the original recipient. -/
+def mayIssueDeliveryReceipt (removed : List EnvelopeId) (id : EnvelopeId)
+    (caller recipient : KeyHash) : Bool :=
+  decide (id ∈ removed) && caller == recipient
+
+theorem unrelated_ack_receipt_rejected (removed : List EnvelopeId) (id : EnvelopeId)
+    (caller recipient : KeyHash) (hmissing : id ∉ removed) :
+    mayIssueDeliveryReceipt removed id caller recipient = false := by
+  simp [mayIssueDeliveryReceipt, hmissing]
+
+theorem receipt_recipient_mismatch_rejected (removed : List EnvelopeId) (id : EnvelopeId)
+    (caller recipient : KeyHash) (hne : caller ≠ recipient) :
+    mayIssueDeliveryReceipt removed id caller recipient = false := by
+  simp [mayIssueDeliveryReceipt, hne]
 
 /-- 5c. Fallback GET /blobs/:id requires owner or authorized recipient (§6.4). -/
 def authorizeBlobRead (owner : KeyHash) (recipients : List KeyHash)

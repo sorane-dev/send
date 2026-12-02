@@ -60,7 +60,19 @@ Outbound notifications require an explicit list of trusted HTTPS hostnames in
 `DELIVERY_NOTIFICATION_HOSTS` (comma-separated, default HTTPS port, no
 wildcards). Previously registered endpoints outside the list are skipped.
 The Rust relay rejects reserved and verified aliases, and deliveries that
-require OID4VP, until it has an issuer-backed credential verifier.
+require OID4VP, until it has an issuer-backed credential verifier. The Rust
+client bounds DEFLATE expansion at 64 MiB and applies a 200× ratio cap with
+a 1 MiB allowance for small messages.
+
+The release uses Workers Builds on `sorane-dev/send`'s `main` branch. The Worker
+runs the Node.js 22 tests, type-check and site build before Wrangler deploys.
+Set `DELIVERY_NOTIFICATION_HOSTS` as a Worker runtime variable when enabling
+notifications. Enable Rust Webhooks with the same variable on the Rust relay.
+S3 presign and issuer-backed OID4VP also require their deployment settings.
+
+Clients should follow the inbox `next_cursor` using the same `since` value
+and authenticate each page until the cursor is absent. Upgrade clients that
+assumed the full inbox would be returned in one response.
 
 ## Protocol
 
@@ -80,14 +92,15 @@ Strict, single-binary Rust implementations live in the Cargo workspace:
 
 - `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest`, Profile A/B/D types)
 - `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, SigV4 presigner
-- `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, SSRF validator, alias normalization, OID4VP KB-JWT verifier, `StreamHub`
+- `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`
 - `crates/send-relay-bin`: Axum + bundled SQLite relay server (`PORT=8080`, `DB_PATH`, `S3_*`, `BLIND_READ_TOKEN`), container build at `deploy/rust/Dockerfile`
 - `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `thread-*`)
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
+cargo audit
 cargo llvm-cov --workspace --summary-only --fail-under-lines 75
 cargo build --release -p send-relay-bin -p send-client
 ```
