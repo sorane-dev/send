@@ -513,6 +513,7 @@ test('Hybrid encrypted blob delivery handles 128 KiB binary across multi-cloud r
     mode: 'fanout',
     fetchImpl: relayFetch,
     auth: { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
+    recipientBuckets: [await keyHashFromDid(recipient.did)],
   });
   assert.equal(uploadRes.succeeded.length, 2);
 
@@ -546,7 +547,10 @@ test('Hybrid encrypted blob delivery handles 128 KiB binary across multi-cloud r
   const downloadedEncrypted = await downloadEncryptedBlobFromRelays(
     manifest.relays,
     opened.payload.blob_ref.blob_id,
-    { fetchImpl: relayFetch },
+    {
+      fetchImpl: relayFetch,
+      auth: { rootPrivateJwk: recipient.privateJwk, rootPublicJwk: recipient.publicJwk },
+    },
   );
   const decryptedPlain = await decryptBlobBytes(downloadedEncrypted, opened.payload.blob_ref);
   assert.deepEqual(decryptedPlain, plainBytes);
@@ -600,6 +604,7 @@ test('Government Cloud container server persists Manifest and Inbox in node:sqli
     });
     await uploadEncryptedBlobToRelays(manifest.relays, ref.blob_id, encryptedBytes, {
       auth: { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
+      recipientBuckets: [keyHash],
     });
     const sealed = await sealDeliveryEnvelope({
       senderPrivateJwk: sender.privateJwk,
@@ -629,7 +634,9 @@ test('Government Cloud container server persists Manifest and Inbox in node:sqli
       recipientPrivateJwk: recipEnc.privateJwk,
       recipientDid: recipient.did,
     });
-    const downloaded = await downloadEncryptedBlobFromRelays(restartedRelays, opened.payload.blob_ref.blob_id);
+    const downloaded = await downloadEncryptedBlobFromRelays(restartedRelays, opened.payload.blob_ref.blob_id, {
+      auth: { rootPrivateJwk: recipient.privateJwk, rootPublicJwk: recipient.publicJwk },
+    });
     const restored = await decryptBlobBytes(downloaded, opened.payload.blob_ref);
     assert.equal(new TextDecoder().decode(restored), 'Government Cloud E2EE Document Payload');
   } finally {
@@ -1156,15 +1163,17 @@ test('relay blobs: uploads are signed, only the uploader deletes, and each key h
 
   assert.equal((await relayFetch(url, { method: 'PUT', body: bytes })).status, 401, 'an unsigned upload is refused');
   assert.equal((await relayFetch(url, { method: 'PUT', headers: await signed(owner), body: bytes })).status, 201);
-  assert.equal((await relayFetch(url, { method: 'GET' })).status, 200);
+  assert.equal((await relayFetch(url, { method: 'GET' })).status, 401, 'an unsigned download is refused');
+  assert.equal((await relayFetch(url, { method: 'GET', headers: await signed(other) })).status, 403, 'another key cannot download the blob');
+  assert.equal((await relayFetch(url, { method: 'GET', headers: await signed(owner) })).status, 200);
 
   const otherDelete = await relayFetch(url, { method: 'DELETE', headers: await signed(other) });
   assert.equal(otherDelete.status, 403, 'another key cannot delete the blob');
-  assert.equal((await relayFetch(url, { method: 'GET' })).status, 200);
+  assert.equal((await relayFetch(url, { method: 'GET', headers: await signed(owner) })).status, 200);
 
   const ownerDelete = await relayFetch(url, { method: 'DELETE', headers: await signed(owner) });
   assert.equal(ownerDelete.status, 200);
-  assert.equal((await relayFetch(url, { method: 'GET' })).status, 404);
+  assert.equal((await relayFetch(url, { method: 'GET', headers: await signed(owner) })).status, 404);
   assert.equal((await relayFetch(url, { method: 'DELETE', headers: await signed(owner) })).status, 404);
 
   // Another key cannot take over an existing id; the owner re-uploading it is a no-op.

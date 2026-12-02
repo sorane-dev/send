@@ -1,6 +1,6 @@
 # Distributed Document Delivery（汎用分散文書配信基盤）設計書
 
-> **ステータス**: 改定済み（Core・512 KiB 生バイナリ COSE・S3 Presign/Multipart・チャンク AEAD・DO WebSocket Hibernation・WebRTC シグナリング・通知・eDelivery 証跡 VC 実装済み／Pull 型 `blob_url`・OID4VP 窓口強制・残余ハードニングは仕様確定・順次反映 / 更新 2026-12-02）
+> **ステータス**: 実装済み（Core・512 KiB 生バイナリ COSE・S3 Presign/Multipart・チャンク AEAD・Push/Pull 両対応・DO WebSocket Hibernation・WebRTC シグナリング・通知 SSRF 防御・eDelivery 証跡 VC・OID4VP 認可ゲート実装済み / 更新 2026-12-02）
 > **関連ドキュメント**: [DID 名前解決＆表記揺らぎ正規化設計書](did-name-resolution.md) / [Spot Relay プロトコル設計（PoC）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/spot-relay-protocol.md) / [フォーム入力支援 × Vault × VC 統合設計書](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/vault-form-vc-architecture.md) / [Phase 4 設計書（Web・モバイル・レシピ）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/phase4-web-mobile-vc.md)
 > **機械可読仕様・形式検証**: [Protocol JSON Schema](../schemas/delivery-protocol-v2.schema.json) / [Relay OpenAPI 3.1](../schemas/delivery-relay-v1.openapi.json) / [Lean 4 形式検証スイート](../formal/delivery/README.md)
 
@@ -31,11 +31,11 @@ Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`
 
 | 層 | スコープ | 主な API / 仕様 | 実装状態 |
 | :--- | :--- | :--- | :--- |
-| **Core（最小準拠リレー）** | 鍵ベース DID・署名付き Manifest・COSE Sign-then-Encrypt（ワンショット `<= 512 KiB`）・Inbox・S3 Presign/Multipart Blob（Push / Pull） | `/challenge`, `/auth/session`, `/manifests/*`, `/submit`, `/inbox`, `/inbox/ack`, `/blobs/*` | 実装済み（Pull 型 `blob_url` クライアント・`/submit` ハッシュ再検証・フォールバック GET 認可は順次反映） |
+| **Core（最小準拠リレー）** | 鍵ベース DID・署名付き Manifest・COSE Sign-then-Encrypt（ワンショット `<= 512 KiB`）・Inbox・S3 Presign/Multipart Blob（Push / Pull） | `/challenge`, `/auth/session`, `/manifests/*`, `/submit`, `/inbox`, `/inbox/ack`, `/blobs/*` | 実装済み（`/submit` ハッシュ再検証・フォールバック GET 認可・Pull `downloadBlobFromRef` 検疫含む） |
 | **Profile A: Directory** | 公開フェデレーション・テナント限定 Blind 解決・OIDC/VC バインディング・TOFU Vault | `/aliases/bind`, `/aliases/resolve`（旧 `/accounts/*` は互換・非推奨） | 実装済み |
-| **Profile B: Realtime & Signaling** | WebSocket（DO Hibernation）生バイナリ COSE・SSE フォールバック・Web Push / Webhook・WebRTC エフェメラルシグナリング | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` | 実装済み（通知 SSRF 遮断・購読数上限は順次反映） |
+| **Profile B: Realtime & Signaling** | WebSocket（DO Hibernation）生バイナリ COSE・SSE フォールバック・Web Push / Webhook・WebRTC エフェメラルシグナリング | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` | 実装済み（通知 SSRF 遮断・8 件上限・`x-ws-auth` 偽装防止含む） |
 | **Profile C: eDelivery & Workflow** | 3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API | `/receipts/:id`, `/threads*` | 実装済み |
-| **Profile D: Identity Authz** | OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull アクセス・Push 窓口書込認可） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp` | 仕様確定（`vc-verifier` 基盤あり・窓口強制は順次反映） |
+| **Profile D: Identity Authz** | OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull アクセス・Push 窓口書込認可） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp` | 実装済み（Push 窓口ゲート・Pull `verifyOid4vpPullResponse` 検証含む） |
 
 ---
 

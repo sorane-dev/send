@@ -21,6 +21,7 @@ import {
   type EndpointManifest,
   type RelayEndpoint,
   type SealedDeliveryEnvelope,
+  type SubmissionPolicy,
 } from './delivery-envelope.js';
 import {
   collectFromDropRelay,
@@ -855,10 +856,81 @@ export async function deleteEncryptedBlobFromRelays(
   return { deletedFrom };
 }
 
+function isPrivateOrLoopbackIpv4(octets: number[]): boolean {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true; // Multicast / reserved
+  return false;
+}
+
+function parseIpv4Literal(host: string): number[] | null {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+/**
+ * Validates that a remote URL (Pull `blob_url` or notification endpoint) is HTTPS
+ * and does not point to localhost, loopback, private networks, or cloud metadata IPs.
+ */
+export function validateSafeHttpsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Unsafe URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL must not contain embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) {
+    throw new Error(`Unsafe loopback hostname: ${host}`);
+  }
+  const ipv4 = parseIpv4Literal(host);
+  if (ipv4 && isPrivateOrLoopbackIpv4(ipv4)) {
+    throw new Error(`Unsafe private/loopback IPv4 address: ${host}`);
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const v6 = host.slice(1, -1).toLowerCase();
+    if (
+      v6 === '::' ||
+      v6 === '::1' ||
+      v6.startsWith('fc') ||
+      v6.startsWith('fd') ||
+      v6.startsWith('fe8') ||
+      v6.startsWith('fe9') ||
+      v6.startsWith('fea') ||
+      v6.startsWith('feb') ||
+      v6.startsWith('::ffff:')
+    ) {
+      throw new Error(`Unsafe private/loopback IPv6 address: ${host}`);
+    }
+  }
+  return parsed;
+}
+
 export async function downloadEncryptedBlobFromRelays(
   relays: RelayEndpoint[],
   blobId: string,
-  options: { fetchImpl?: FetchLike } = {},
+  options: {
+    fetchImpl?: FetchLike;
+    auth?: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+  } = {},
 ): Promise<Uint8Array> {
   assertBlobId(blobId);
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -867,9 +939,13 @@ export async function downloadEncryptedBlobFromRelays(
     .sort((a, b) => a.priority - b.priority);
 
   for (const relay of targets) {
-    const endpoint = `${normalizeRelayBase(relay.url)}/blobs/${blobId}`;
+    const base = normalizeRelayBase(relay.url);
+    const endpoint = `${base}/blobs/${blobId}`;
     try {
-      const res = await fetchImpl(endpoint, { method: 'GET' });
+      const headers = options.auth
+        ? await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, fetchImpl)
+        : undefined;
+      const res = await fetchImpl(endpoint, { method: 'GET', ...(headers ? { headers } : {}) });
       if (res.ok) {
         return new Uint8Array(await res.arrayBuffer());
       }
@@ -888,6 +964,7 @@ export async function uploadEncryptedBlobViaPresign(
     fetchImpl?: FetchLike;
     auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
     recipientBuckets?: string[];
+    oid4vpProofHeader?: string;
   },
 ): Promise<{ blobId: string; method: 'presign' | 'direct' }> {
   assertBlobId(blobId);
@@ -908,7 +985,11 @@ export async function uploadEncryptedBlobViaPresign(
   );
   const presignRes = await fetchImpl(`${base}/blobs/presign-upload`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...challenge },
+    headers: {
+      'content-type': 'application/json',
+      ...(options.oid4vpProofHeader ? { 'x-delivery-oid4vp': options.oid4vpProofHeader } : {}),
+      ...challenge,
+    },
     body: JSON.stringify({
       blob_id: blobId,
       size_bytes: encryptedBytes.byteLength,
@@ -986,7 +1067,16 @@ export async function downloadEncryptedBlobViaPresign(
         headers: challenge,
       });
       if (presignRes.status === 501 || presignRes.status === 404) {
-        const directRes = await fetchImpl(`${base}/blobs/${blobId}`, { method: 'GET' });
+        const directChallenge = await buildChallengeHeaders(
+          options.auth.rootPrivateJwk,
+          options.auth.rootPublicJwk,
+          base,
+          fetchImpl,
+        );
+        const directRes = await fetchImpl(`${base}/blobs/${blobId}`, {
+          method: 'GET',
+          headers: directChallenge,
+        });
         if (directRes.ok) {
           return new Uint8Array(await directRes.arrayBuffer());
         }
@@ -1003,6 +1093,109 @@ export async function downloadEncryptedBlobViaPresign(
     }
   }
   throw new Error(`Unable to download blob ${blobId} from any relay`);
+}
+
+export class BlobQuarantinedError extends Error {
+  constructor(message = 'Sender-hosted blob_url fetch blocked by quarantine policy') {
+    super(message);
+    this.name = 'BlobQuarantinedError';
+  }
+}
+
+function isTrustSufficient(
+  minLevel: SubmissionPolicy['min_trust_level'],
+  actual: 'vc_attested' | 'idp_verified' | 'self_asserted',
+): boolean {
+  if (!minLevel || minLevel === 'self_asserted') return true;
+  if (minLevel === 'idp_verified') return actual === 'idp_verified' || actual === 'vc_attested';
+  return actual === 'vc_attested';
+}
+
+/**
+ * Unified blob downloader supporting both recipient-hosted (Push) relays and sender-hosted (Pull) `blob_url`.
+ * Enforces quarantine non-interference and HTTPS/SSRF guards before issuing any network request for `blob_url`.
+ */
+export async function downloadBlobFromRef(
+  relays: RelayEndpoint[],
+  blobRef: DeliveryBlobRef,
+  options: {
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+    policy?: SubmissionPolicy;
+    senderTrustLevel?: 'vc_attested' | 'idp_verified' | 'self_asserted';
+    userApproved?: boolean;
+  },
+): Promise<Uint8Array> {
+  assertBlobId(blobRef.blob_id);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const isSenderHosted = blobRef.hosting_mode === 'sender_hosted' || Boolean(blobRef.blob_url);
+
+  if (isSenderHosted && blobRef.blob_url) {
+    const senderTrust = options.senderTrustLevel ?? 'self_asserted';
+    if (
+      !options.userApproved &&
+      options.policy?.quarantine_unknown_senders &&
+      !isTrustSufficient(options.policy.min_trust_level ?? 'idp_verified', senderTrust)
+    ) {
+      throw new BlobQuarantinedError();
+    }
+    const safeUrl = validateSafeHttpsUrl(blobRef.blob_url);
+    const res = await fetchImpl(safeUrl.toString(), { method: 'GET' });
+    if (!res.ok) {
+      throw new Error(`Sender-hosted blob fetch failed: ${res.status}`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const actualHex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+    if (actualHex !== blobRef.blob_id) {
+      throw new Error(`Sender-hosted blob digest mismatch: expected ${blobRef.blob_id}, got ${actualHex}`);
+    }
+    return bytes;
+  }
+
+  return downloadEncryptedBlobViaPresign(relays, blobRef.blob_id, {
+    auth: options.auth,
+    fetchImpl,
+  });
+}
+
+export interface Oid4vpPullRequest {
+  verifierDid: string;
+  nonce: string;
+  expiresAtSec: number;
+  acceptedVcTypes?: string[];
+}
+
+export interface Oid4vpPullResponse {
+  requesterDid: string;
+  cnfDid: string;
+  audDid: string;
+  nonce: string;
+  vcType: string;
+  sigValid: boolean;
+}
+
+/**
+ * Verifies an OID4VP pull-access authorization response against replay, cross-verifier (`aud`)
+ * replay, key-binding (`cnf`), expiry, and accepted VC type constraints (matches Lean `verifyOid4vpAuthz`).
+ */
+export function verifyOid4vpPullResponse(
+  req: Oid4vpPullRequest,
+  resp: Oid4vpPullResponse,
+  options: { nowSec?: number; seenNonces?: Set<string> } = {},
+): { ok: true } | { ok: false; reason: string } {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  if (!resp.sigValid) return { ok: false, reason: 'invalid_signature' };
+  if (resp.nonce !== req.nonce) return { ok: false, reason: 'nonce_mismatch' };
+  if (options.seenNonces?.has(req.nonce)) return { ok: false, reason: 'nonce_replayed' };
+  if (nowSec >= req.expiresAtSec) return { ok: false, reason: 'request_expired' };
+  if (resp.cnfDid !== resp.requesterDid) return { ok: false, reason: 'key_binding_mismatch' };
+  if (resp.audDid !== req.verifierDid) return { ok: false, reason: 'audience_mismatch' };
+  if (req.acceptedVcTypes && req.acceptedVcTypes.length > 0 && !req.acceptedVcTypes.includes(resp.vcType)) {
+    return { ok: false, reason: 'vc_type_not_accepted' };
+  }
+  options.seenNonces?.add(req.nonce);
+  return { ok: true };
 }
 
 export async function uploadEncryptedBlobChunksViaMultipart(

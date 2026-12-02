@@ -204,6 +204,7 @@ const MAX_BLOB_BYTES = 25 * 1024 * 1024;
 export const MAX_PRESIGN_BLOB_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB single PUT limit for S3/R2
 // Per uploading key. Keys are free to mint, so this bounds one sender, not the store; the in-memory store has its own ceiling.
 export const MAX_BLOB_BYTES_PER_KEY = 200 * 1024 * 1024;
+export const MAX_SUBSCRIPTIONS_PER_BUCKET = 8;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -211,9 +212,54 @@ const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'access-control-allow-headers':
-    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket',
+    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-oid4vp',
   'cache-control': 'no-store',
 };
+
+function isPrivateOrLoopbackIpv4(octets: number[]): boolean {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+export function isSafeHttpsEndpointUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) return false;
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
+    if (isPrivateOrLoopbackIpv4(parts.map(Number))) return false;
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const v6 = host.slice(1, -1).toLowerCase();
+    if (
+      v6 === '::' ||
+      v6 === '::1' ||
+      v6.startsWith('fc') ||
+      v6.startsWith('fd') ||
+      v6.startsWith('fe8') ||
+      v6.startsWith('fe9') ||
+      v6.startsWith('fea') ||
+      v6.startsWith('feb') ||
+      v6.startsWith('::ffff:')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -750,6 +796,15 @@ export interface DeliveryRelayOptions {
     did: string;
     attestation: Record<string, unknown>;
   }) => Promise<{ verifiedName?: string; orgDomain?: string; credentialDigest?: string } | null>;
+  /** Optional OID4VP verifier for endpoints gated by `submission_policy.require_oid4vp`. */
+  verifyOid4vp?: (input: {
+    proofHeader: string;
+    recipientBucket: string;
+    recipientManifest: EndpointManifest;
+    senderDid?: string;
+    acceptedVcTypes?: string[];
+    nowMs: number;
+  }) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> | undefined {
@@ -881,6 +936,76 @@ export async function dispatchDeliveryRelay(
           .filter((s) => HEX_SHA256_RE.test(s))
           .slice(0, 16)
       : [];
+
+    const verifyOid4vpGate = async (
+      targetBucket: string,
+      targetManifest: EndpointManifest,
+      callerDid?: string,
+      callerBucket?: string,
+    ): Promise<Response | null> => {
+      if (!targetManifest.submission_policy?.require_oid4vp) return null;
+      const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
+      if (!oid4vpHeader) {
+        return jsonResponse({ error: 'oid4vp_required' }, 403);
+      }
+      if (options.verifyOid4vp) {
+        const vpRes = await options.verifyOid4vp({
+          proofHeader: oid4vpHeader,
+          recipientBucket: targetBucket,
+          recipientManifest: targetManifest,
+          senderDid: callerDid,
+          acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
+          nowMs,
+        });
+        if (!vpRes.ok) {
+          return jsonResponse({ error: 'oid4vp_verification_failed', detail: vpRes.reason }, 401);
+        }
+        return null;
+      }
+      if (!callerDid || !callerBucket) {
+        return jsonResponse({ error: 'oid4vp_required', detail: 'sender_key_challenge_required' }, 403);
+      }
+      let parsedProof: Record<string, unknown> | null = null;
+      try {
+        const p = JSON.parse(oid4vpHeader) as unknown;
+        if (p && typeof p === 'object' && !Array.isArray(p)) parsedProof = p as Record<string, unknown>;
+      } catch {
+        parsedProof = null;
+      }
+      if (!parsedProof) {
+        return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_oid4vp_header' }, 401);
+      }
+      let vcResult;
+      try {
+        vcResult = await verifyAliasVcAttestation({
+          aliasKey: `oid4vp:${targetBucket}`,
+          did: callerDid,
+          attestation: parsedProof,
+          trustedIssuerJwks: options.trustedIssuerJwks,
+          trustedIssuers: options.trustedIssuers,
+          issuerFetch: options.issuerFetch,
+          keyBindingAudience: options.vcAudience ?? [url.origin, targetManifest.subject_did],
+          nowSec,
+        });
+      } catch (err) {
+        return jsonResponse(
+          { error: 'oid4vp_verification_failed', detail: err instanceof Error ? err.message : String(err) },
+          401,
+        );
+      }
+      if (!vcResult.keyBindingNonce || !(await store.consumeChallenge(vcResult.keyBindingNonce, callerBucket, nowMs))) {
+        return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
+      }
+      return null;
+    };
+
+    for (const targetBucket of recipients) {
+      const targetManifest = await store.getManifest(targetBucket);
+      if (targetManifest) {
+        const gateErr = await verifyOid4vpGate(targetBucket, targetManifest, auth.did, auth.bucket);
+        if (gateErr) return gateErr;
+      }
+    }
 
     await blobStore.pruneExpired?.(nowMs);
     if (!blobStore.reserveBlob) {
@@ -1188,6 +1313,17 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ ok: true, blob_id: blobId, status: outcome }, outcome === 'stored' ? 201 : 200);
     }
     if (request.method === 'GET') {
+      const auth = await verifyKeyChallenge(request, store, nowMs);
+      if (!auth.ok) return auth.response;
+      const meta = blobStore.getBlobMeta ? await blobStore.getBlobMeta(blobId) : null;
+      const owner = meta ? meta.owner : await blobStore.ownerOf(blobId);
+      if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+      const allowed = meta
+        ? meta.owner === auth.bucket || meta.recipients.includes(auth.bucket)
+        : blobStore.canDelete
+          ? await blobStore.canDelete(blobId, auth.bucket)
+          : owner === auth.bucket;
+      if (!allowed) return jsonResponse({ error: 'forbidden' }, 403);
       const bytes = await blobStore.get(blobId);
       if (!bytes) return jsonResponse({ error: 'blob_not_found' }, 404);
       const copy = new Uint8Array(bytes.byteLength);
@@ -1987,10 +2123,12 @@ export async function dispatchDeliveryRelay(
 
   if (url.pathname === '/api/delivery/v1/submit' && request.method === 'POST') {
     let senderBucket: string | undefined;
+    let senderDid: string | undefined;
     if (request.headers.get('x-delivery-did') || request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')) {
       const senderAuth = await verifyKeyChallenge(request, store, nowMs);
       if (!senderAuth.ok) return senderAuth.response;
       senderBucket = senderAuth.bucket;
+      senderDid = senderAuth.did;
     }
 
     const contentType = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
@@ -2043,7 +2181,76 @@ export async function dispatchDeliveryRelay(
         ) {
           return jsonResponse({ error: 'invalid_envelope' }, 400);
         }
+        let decodedBytes: Uint8Array;
+        try {
+          decodedBytes = base64UrlDecodeBytes(envelope.slice(5));
+        } catch {
+          return jsonResponse({ error: 'invalid_envelope' }, 400);
+        }
+        if (decodedBytes.byteLength === 0) {
+          return jsonResponse({ error: 'invalid_envelope' }, 400);
+        }
+        const actualEnvelopeId = await sha256HexBytes(decodedBytes);
+        if (actualEnvelopeId !== envelopeId) {
+          return jsonResponse({ error: 'envelope_hash_mismatch' }, 400);
+        }
         validItems.push({ envelope_id: envelopeId, envelope });
+      }
+    }
+
+    const recipientManifest = await store.getManifest(recipientBucket);
+    if (recipientManifest?.submission_policy?.require_oid4vp) {
+      const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
+      if (!oid4vpHeader) {
+        return jsonResponse({ error: 'oid4vp_required' }, 403);
+      }
+      if (options.verifyOid4vp) {
+        const vpRes = await options.verifyOid4vp({
+          proofHeader: oid4vpHeader,
+          recipientBucket,
+          recipientManifest,
+          senderDid,
+          acceptedVcTypes: recipientManifest.submission_policy.accepted_vc_types,
+          nowMs,
+        });
+        if (!vpRes.ok) {
+          return jsonResponse({ error: 'oid4vp_verification_failed', detail: vpRes.reason }, 401);
+        }
+      } else {
+        if (!senderDid || !senderBucket) {
+          return jsonResponse({ error: 'oid4vp_required', detail: 'sender_key_challenge_required' }, 403);
+        }
+        let parsedProof: Record<string, unknown> | null = null;
+        try {
+          const p = JSON.parse(oid4vpHeader) as unknown;
+          if (p && typeof p === 'object' && !Array.isArray(p)) parsedProof = p as Record<string, unknown>;
+        } catch {
+          parsedProof = null;
+        }
+        if (!parsedProof) {
+          return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_oid4vp_header' }, 401);
+        }
+        let vcResult;
+        try {
+          vcResult = await verifyAliasVcAttestation({
+            aliasKey: `oid4vp:${recipientBucket}`,
+            did: senderDid,
+            attestation: parsedProof,
+            trustedIssuerJwks: options.trustedIssuerJwks,
+            trustedIssuers: options.trustedIssuers,
+            issuerFetch: options.issuerFetch,
+            keyBindingAudience: options.vcAudience ?? [url.origin, recipientManifest.subject_did],
+            nowSec,
+          });
+        } catch (err) {
+          return jsonResponse(
+            { error: 'oid4vp_verification_failed', detail: err instanceof Error ? err.message : String(err) },
+            401,
+          );
+        }
+        if (!vcResult.keyBindingNonce || !(await store.consumeChallenge(vcResult.keyBindingNonce, senderBucket, nowMs))) {
+          return jsonResponse({ error: 'oid4vp_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
+        }
       }
     }
 
@@ -2356,13 +2563,21 @@ export async function dispatchDeliveryRelay(
         return jsonResponse({ error: 'invalid_notification_channel' }, 400);
       }
       const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
-      if (!endpoint || (channel !== 'email_gateway' && !endpoint.startsWith('https://') && !endpoint.startsWith('http://'))) {
+      if (!endpoint) {
         return jsonResponse({ error: 'invalid_notification_endpoint' }, 400);
+      }
+      if (channel !== 'email_gateway' && !isSafeHttpsEndpointUrl(endpoint)) {
+        return jsonResponse({ error: 'ssrf_endpoint_rejected' }, 400);
       }
       const subId =
         typeof body.subscription_id === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(body.subscription_id)
           ? body.subscription_id
           : `sub_${randomNonceHex()}`;
+      const existingSubs = await notificationStore.listSubscriptions(auth.bucket);
+      const isUpdate = existingSubs.some((s) => s.subscription_id === subId);
+      if (!isUpdate && existingSubs.length >= MAX_SUBSCRIPTIONS_PER_BUCKET) {
+        return jsonResponse({ error: 'subscription_limit_exceeded' }, 429);
+      }
       const record: NotificationSubscriptionRecord = {
         subscription_id: subId,
         recipient_bucket: auth.bucket,

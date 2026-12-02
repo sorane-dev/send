@@ -243,7 +243,15 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
   assert.equal(putBlobRes.status, 201);
   assertDeclaredStatus(openapi, '/blobs/{blob_id}', 'put', putBlobRes.status);
 
-  const getBlobRes = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`);
+  const getBlobHeaders = await buildChallengeHeaders(
+    signKp.privateJwk,
+    signKp.publicJwk,
+    'https://relay.example.jp/api/delivery/v1',
+    callRelay,
+  );
+  const getBlobRes = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`, {
+    headers: getBlobHeaders,
+  });
   assert.equal(getBlobRes.status, 200);
   assertDeclaredStatus(openapi, '/blobs/{blob_id}', 'get', getBlobRes.status);
 
@@ -711,18 +719,30 @@ test('CC shared blob stays available for unread recipients until all recipients 
   });
   assert.equal(putRes.status, 201);
 
-  const envId1 = '1'.repeat(64);
-  const envId2 = '2'.repeat(64);
-  await callRelay('https://relay.example.jp/api/delivery/v1/submit', {
+  const bobEnvBytes = new TextEncoder().encode('bob-cc-envelope');
+  const carolEnvBytes = new TextEncoder().encode('carol-cc-envelope');
+  const shaHex = async (u8) =>
+    Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', u8)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const envId1 = await shaHex(bobEnvBytes);
+  const envId2 = await shaHex(carolEnvBytes);
+  const submit1 = await callRelay('https://relay.example.jp/api/delivery/v1/submit', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ recipient_bucket: bobBucket, items: [{ envelope_id: envId1, envelope: 'sdd1:bob' }] }),
+    body: JSON.stringify({
+      recipient_bucket: bobBucket,
+      items: [{ envelope_id: envId1, envelope: `sdd1:${Buffer.from(bobEnvBytes).toString('base64url')}` }],
+    }),
   });
-  await callRelay('https://relay.example.jp/api/delivery/v1/submit', {
+  assert.equal(submit1.status, 200);
+  const submit2 = await callRelay('https://relay.example.jp/api/delivery/v1/submit', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ recipient_bucket: carolBucket, items: [{ envelope_id: envId2, envelope: 'sdd1:carol' }] }),
+    body: JSON.stringify({
+      recipient_bucket: carolBucket,
+      items: [{ envelope_id: envId2, envelope: `sdd1:${Buffer.from(carolEnvBytes).toString('base64url')}` }],
+    }),
   });
+  assert.equal(submit2.status, 200);
 
   // Bob ACKs first -> blob must still be retained for Carol
   const bobAckHeaders = await buildChallengeHeaders(
@@ -738,7 +758,15 @@ test('CC shared blob stays available for unread recipients until all recipients 
   });
   assert.equal((await bobAck.json()).blobs_deleted, 0);
 
-  const getForCarol = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`);
+  const carolGetHeaders = await buildChallengeHeaders(
+    carol.privateJwk,
+    carol.publicJwk,
+    'https://relay.example.jp/api/delivery/v1',
+    callRelay,
+  );
+  const getForCarol = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`, {
+    headers: carolGetHeaders,
+  });
   assert.equal(getForCarol.status, 200);
 
   // Carol ACKs second -> all recipients have ACKed, so blob is now deleted
@@ -755,7 +783,15 @@ test('CC shared blob stays available for unread recipients until all recipients 
   });
   assert.equal((await carolAck.json()).blobs_deleted, 1);
 
-  const getAfterAllAck = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`);
+  const carolAfterHeaders = await buildChallengeHeaders(
+    carol.privateJwk,
+    carol.publicJwk,
+    'https://relay.example.jp/api/delivery/v1',
+    callRelay,
+  );
+  const getAfterAllAck = await callRelay(`https://relay.example.jp/api/delivery/v1/blobs/${blob.ref.blob_id}`, {
+    headers: carolAfterHeaders,
+  });
   assert.equal(getAfterAllAck.status, 404);
 });
 

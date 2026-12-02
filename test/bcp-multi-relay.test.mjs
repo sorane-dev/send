@@ -177,6 +177,7 @@ test('BCP multi-relay: threads and envelope/blob_ref survive primary relay outag
   await uploadEncryptedBlobToRelays(relays, encryptedBlob.ref.blob_id, encryptedBlob.encryptedBytes, {
     mode: 'fanout',
     auth: aliceAuth,
+    recipientBuckets: [bobBucket],
     fetchImpl,
   });
 
@@ -204,7 +205,10 @@ test('BCP multi-relay: threads and envelope/blob_ref survive primary relay outag
     recipientPrivateJwk: bobEnc.privateJwk,
   });
   assert.ok(opened.payload.blob_ref);
-  const dlBytes = await downloadEncryptedBlobFromRelays(relays, opened.payload.blob_ref.blob_id, { fetchImpl });
+  const dlBytes = await downloadEncryptedBlobFromRelays(relays, opened.payload.blob_ref.blob_id, {
+    fetchImpl,
+    auth: bobAuth,
+  });
   const plainBytes = await decryptBlobBytes(dlBytes, opened.payload.blob_ref);
   assert.equal(new TextDecoder().decode(plainBytes), 'BCP multi-relay encrypted payload');
 });

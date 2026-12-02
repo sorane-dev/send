@@ -91,6 +91,8 @@ export interface SubmissionPolicy {
   min_trust_level?: 'vc_attested' | 'idp_verified' | 'self_asserted';
   pow_difficulty?: number;
   quarantine_unknown_senders?: boolean;
+  require_oid4vp?: boolean;
+  accepted_vc_types?: string[];
 }
 
 export interface EndpointManifest {
@@ -647,6 +649,12 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
               : {}),
             ...(manifest.submission_policy.quarantine_unknown_senders !== undefined
               ? { quarantine_unknown_senders: manifest.submission_policy.quarantine_unknown_senders }
+              : {}),
+            ...(manifest.submission_policy.require_oid4vp !== undefined
+              ? { require_oid4vp: manifest.submission_policy.require_oid4vp }
+              : {}),
+            ...(manifest.submission_policy.accepted_vc_types !== undefined
+              ? { accepted_vc_types: manifest.submission_policy.accepted_vc_types }
               : {}),
           },
         }

@@ -953,6 +953,9 @@ export async function openDeliveryEnvelope<T = unknown>(
 
 export interface DeliveryBlobRef {
   blob_id: string;
+  /** Optional HTTPS direct download URL or sender-hosted presigned GET URL for pull-based distribution. */
+  blob_url?: string;
+  hosting_mode?: 'recipient_relay' | 'sender_hosted';
   plain_sha256: string;
   blob_key: string;
   /** 96-bit IV (base64url) for single-shot blob encryption, or 64-bit nonce_prefix (base64url) when chunked. */
