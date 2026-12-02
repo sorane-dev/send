@@ -197,8 +197,17 @@ function nextStatusForMessage(
 }
 
 export type KeyChallengeVerifier = () => Promise<
-  { ok: true; did: string; bucket: string } | { ok: false; response: Response }
+  | { ok: true; did: string; bucket: string; delegated?: boolean; scopes?: ReadonlySet<string> }
+  | { ok: false; response: Response }
 >;
+
+function hasThreadScope(
+  auth: { delegated?: boolean; scopes?: ReadonlySet<string> },
+  requiredScope: string,
+): boolean {
+  if (!auth.delegated) return true;
+  return Boolean(auth.scopes?.has(requiredScope));
+}
 
 export async function handleDeliveryThreadRoutes(
   request: Request,
@@ -211,6 +220,9 @@ export async function handleDeliveryThreadRoutes(
   if (url.pathname === '/api/delivery/v1/threads' && request.method === 'POST') {
     const auth = await verifyKeyChallenge();
     if (!auth.ok) return auth.response;
+    if (!hasThreadScope(auth, 'thread:post:submission')) {
+      return jsonResponse({ error: 'insufficient_delegation_scope', required_scope: 'thread:post:submission' }, 403);
+    }
 
     const body = await readJsonObject(request, 512 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
@@ -297,6 +309,11 @@ export async function handleDeliveryThreadRoutes(
       return jsonResponse({ error: 'invalid_thread_message' }, 400);
     }
 
+    const requiredScope = `thread:post:${kind}`;
+    if (!hasThreadScope(auth, requiredScope)) {
+      return jsonResponse({ error: 'insufficient_delegation_scope', required_scope: requiredScope }, 403);
+    }
+
     let inviteBucket: string | undefined;
     if (body.invite_bucket !== undefined) {
       if (kind !== 'handoff') {
@@ -347,6 +364,9 @@ export async function handleDeliveryThreadRoutes(
   if (url.pathname === '/api/delivery/v1/threads' && request.method === 'GET') {
     const auth = await verifyKeyChallenge();
     if (!auth.ok) return auth.response;
+    if (!hasThreadScope(auth, 'thread:read')) {
+      return jsonResponse({ error: 'insufficient_delegation_scope', required_scope: 'thread:read' }, 403);
+    }
 
     const threadId = (url.searchParams.get('thread_id') ?? '').trim();
     if (!THREAD_ID_RE.test(threadId)) {
@@ -369,6 +389,9 @@ export async function handleDeliveryThreadRoutes(
   if (url.pathname === '/api/delivery/v1/threads/list' && request.method === 'GET') {
     const auth = await verifyKeyChallenge();
     if (!auth.ok) return auth.response;
+    if (!hasThreadScope(auth, 'thread:read')) {
+      return jsonResponse({ error: 'insufficient_delegation_scope', required_scope: 'thread:read' }, 403);
+    }
 
     const statusParam = url.searchParams.get('status')?.trim();
     let status: DeliveryThreadStatus | undefined;

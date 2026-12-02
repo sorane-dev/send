@@ -8,6 +8,6 @@
     "skipLibCheck": true,
     "noEmitOnError": true
   },
-  "include": ["protocol/*.ts", "worker/*.ts", "deploy/firebase/*.ts"],
+  "include": ["protocol/*.ts", "worker/*.ts", "mcp/*.ts", "deploy/firebase/*.ts"],
   "exclude": ["worker/index.ts"]
 }

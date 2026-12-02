@@ -15,6 +15,7 @@
 | [Adversary.lean](DeliverySpec/Adversary.lean) | Dolev-Yao 能動的攻撃者モデル（なりすまし・取り違え防止） | `dolev_yao_no_impersonation`, `dolev_yao_no_misdelivery` |
 | [Refinement.lean](DeliverySpec/Refinement.lean) | スレッド Lattice 収束・サブ鍵/継承・PoP JWT 境界・CC Blob 保護 | `statusJoin_assoc`, `expired_subkey_rejected`, `revoked_subkey_rejected`, `succession_requires_both_signatures`, `pop_jwt_no_replay`, `pop_jwt_bounded_lifetime`, `cc_unread_recipient_blob_preserved` |
 | [DataPlaneAndAuthz.lean](DeliverySpec/DataPlaneAndAuthz.lean) | チャンク AEAD・Pull 検疫・OID4VP 認可・WebRTC シグナリング・リレー受付防御 | `empty_stream_rejected`, `chunk_reorder_rejected`, `truncated_stream_rejected`, `quarantine_blocks_unverified_autofetch`, `oid4vp_no_replay`, `oid4vp_no_cross_verifier_replay`, `oid4vp_requires_key_binding`, `webrtc_expired_signal_rejected`, `webrtc_cross_call_rejected`, `submit_envelope_hash_mismatch_rejected`, `notification_ssrf_blocked`, `notification_cap_enforced`, `fallback_blob_get_requires_authz`, `ws_query_token_forbidden` |
+| [Delegation.lean](DeliverySpec/Delegation.lean) | AI エージェント代理委任・再委任縮小・Manifest 即時失効・主体非偽装・HITL 承認・ルート専用操作防御・監査チェーン改ざん検知 | `delegation_no_privilege_escalation`, `chain_attenuation_monotonic`, `delegation_revoked_by_manifest_seq`, `agent_cannot_impersonate_principal`, `hitl_countersign_required_enforced`, `root_only_ops_reject_delegation`, `audit_chain_tamper_evident` |
 
 ## 検証コマンド
 

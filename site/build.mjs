@@ -143,6 +143,7 @@ const phase4Guide = page('Phase 4 統合ガイド | Sorane Send', 'Sorane Send �
             <tr><td><strong>Profile B: Realtime &amp; Signaling</strong></td><td>DO WebSocket Hibernation 生バイナリ COSE・SSE フォールバック・Web Push / CloudEvents Webhook・WebRTC シグナリング</td><td><code>/inbox/stream</code>, <code>/inbox/ephemeral</code>, <code>/notifications/subscriptions</code>, <code>webrtc.*</code></td></tr>
             <tr><td><strong>Profile C: eDelivery &amp; Workflow</strong></td><td>3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API</td><td><code>/receipts/:envelope_id</code>, <code>/threads*</code></td></tr>
             <tr><td><strong>Profile D: Identity Authz</strong></td><td>OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull データアクセス・Push 窓口書込認可）</td><td><code>oid4vci.*</code>, <code>oid4vp.*</code>, <code>submission_policy.require_oid4vp</code>, <code>x-delivery-oid4vp</code></td></tr>
+            <tr><td><strong>Profile E: Agent Delegation &amp; Audit</strong></td><td>AI エージェント代理権限 VC（スコープ縮小・Manifest <code>seq++</code> 即時失効）・Passkey HITL 承認副署・<code>ActorClaim</code>・改ざん検知監査チェーン v2・MCP/CLI/Skills</td><td><code>/auth/session</code> (delegated), <code>AgentDelegationCredential</code>, <code>ApprovalAttestation</code>, <code>agent.approval.*</code></td></tr>
           </tbody>
         </table>
       </section>

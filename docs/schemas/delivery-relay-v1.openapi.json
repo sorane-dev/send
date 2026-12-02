@@ -22,7 +22,7 @@
       "DeliverySessionAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "Short-lived (5 min) bucket-scoped session token (`sdd_sess_...`) issued by POST /auth/session for large PQC signatures."
+        "description": "Short-lived (5 min) bucket-scoped session token (`sdd_sess_...`) issued by POST /auth/session for large PQC signatures or delegated AI agent sessions."
       },
       "TenantBearerAuth": {
         "type": "http",
@@ -45,6 +45,9 @@
       },
       "KeySuccessionCert": {
         "$ref": "./delivery-protocol-v2.schema.json#/$defs/KeySuccessionCert"
+      },
+      "AgentDelegationCredential": {
+        "$ref": "./delivery-protocol-v2.schema.json#/$defs/AgentDelegationCredential"
       },
       "AliasBindingRecord": {
         "$ref": "./delivery-protocol-v2.schema.json#/$defs/AliasBindingRecord"
@@ -112,7 +115,7 @@
     },
     "/auth/session": {
       "post": {
-        "summary": "Exchange body-signed key challenge (supports large PQC signatures) for a 5-minute Bearer session token",
+        "summary": "Exchange body-signed key challenge (supports large PQC signatures and scoped AI agent delegation) for a 5-minute Bearer session token",
         "requestBody": {
           "required": true,
           "content": {
@@ -121,18 +124,22 @@
                 "type": "object",
                 "required": ["did", "nonce", "sig"],
                 "properties": {
-                  "did": { "type": "string" },
+                  "did": { "type": "string", "description": "Principal root did:jwk." },
                   "nonce": { "type": "string" },
-                  "sig": { "type": "string" }
+                  "sig": { "type": "string", "description": "Base64url COSE_Sign1 over `${nonce}:${bucket}` (root) or `${nonce}:${principal_bucket}:${actor_bucket}` (delegated agent)." },
+                  "actor_did": { "type": "string", "description": "Optional delegated AI agent did:jwk." },
+                  "signing_key_id": { "type": "string", "description": "Optional Manifest signing_keys[].id for delegated agent sessions." },
+                  "delegation_vc": { "$ref": "#/components/schemas/AgentDelegationCredential" }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Issued short-lived Bearer session token" },
+          "200": { "description": "Issued short-lived Bearer session token (root or scoped delegated session)" },
           "400": { "description": "invalid_json | invalid_session_request | invalid_did" },
-          "401": { "description": "invalid_or_expired_nonce | challenge_payload_mismatch | invalid_challenge_signature" },
+          "401": { "description": "invalid_or_expired_nonce | challenge_payload_mismatch | invalid_challenge_signature | invalid_delegation | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -433,7 +440,7 @@
     "/inbox": {
       "get": {
         "summary": "Retrieve encrypted envelopes for authenticated recipient key",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } },
           { "name": "cursor", "in": "query", "required": false, "schema": { "type": "string" } }
@@ -462,29 +469,32 @@
             } } }
           },
           "400": { "description": "invalid_cursor" },
-          "401": { "description": "unauthorized" }
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" }
         }
       }
     },
     "/inbox/stream": {
       "get": {
         "summary": "Real-time WebSocket (raw binary COSE frames, ephemeral WebRTC signaling; initial-frame auth only, query tokens forbidden) or SSE fallback stream",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "101": { "description": "WebSocket upgrade for bidirectional raw binary COSE frames and ephemeral signaling" },
           "200": { "description": "text/event-stream notification stream (SSE fallback)" },
-          "401": { "description": "unauthorized" }
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" }
         }
       }
     },
     "/inbox/ephemeral": {
       "post": {
         "summary": "Relay ephemeral raw binary COSE frame (up to 512 KiB, e.g. WebRTC answer/ice) without persistence",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Ephemeral COSE frame forwarded to active listeners" },
           "400": { "description": "invalid_recipient_bucket | invalid_envelope" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -492,11 +502,12 @@
     "/inbox/ack": {
       "post": {
         "summary": "Acknowledge envelopes in the authenticated inbox and optionally attach recipient receipt VCs",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "The relay issues delivery receipts only for envelope IDs removed by this acknowledgment." },
           "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -504,14 +515,14 @@
     "/receipts/{envelope_id}": {
       "get": {
         "summary": "Retrieve eDelivery Verifiable Credentials (submission, relay delivery, and recipient receipts)",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "envelope_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Receipt credentials for envelope_id" },
-          "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "receipt_not_found" }
         }
       }
@@ -519,31 +530,34 @@
     "/notifications/subscriptions": {
       "get": {
         "summary": "List zero-knowledge notification subscriptions for authenticated recipient",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Subscription list" },
-          "401": { "description": "unauthorized" }
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" }
         }
       },
       "post": {
         "summary": "Register Web Push, CloudEvents Webhook, or email gateway notification",
-        "description": "The host must be on the deployment allowlist and use the default HTTPS port. The relay revalidates before sending and rejects redirects. Each recipient bucket can register up to eight subscriptions.",
+        "description": "The host must be on the deployment allowlist and use the default HTTPS port. The relay revalidates before sending and rejects redirects. Each recipient bucket can register up to eight subscriptions. Root key required (delegated sessions rejected).",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
           "200": { "description": "Subscription registered" },
           "400": { "description": "invalid_json | invalid_notification_channel | invalid_notification_endpoint | ssrf_endpoint_rejected" },
           "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
           "413": { "description": "payload_too_large" },
           "429": { "description": "subscription_limit_exceeded" }
         }
       },
       "delete": {
-        "summary": "Unregister a notification subscription",
+        "summary": "Unregister a notification subscription (root key required)",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
           "200": { "description": "Subscription deleted" },
           "400": { "description": "invalid_subscription_id" },
           "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
           "404": { "description": "subscription_not_found" }
         }
       }
@@ -551,26 +565,27 @@
     "/threads": {
       "post": {
         "summary": "Create bidirectional zero-knowledge delivery thread",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "201": { "description": "Thread created" },
           "400": { "description": "invalid_thread_metadata | invalid_participant_bucket | too_many_participants | invalid_initial_message" },
-          "401": { "description": "unauthorized" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" },
           "409": { "description": "thread_already_exists" },
           "507": { "description": "thread_store_full" }
         }
       },
       "get": {
         "summary": "Fetch thread metadata and messages since timestamp",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "thread_id", "in": "query", "required": true, "schema": { "type": "string" } },
           { "name": "since", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
         ],
         "responses": {
           "200": { "description": "Thread and messages" },
-          "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "thread_not_found" }
         }
       }
@@ -578,11 +593,11 @@
     "/threads/message": {
       "post": {
         "summary": "Append encrypted message and advance thread state",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Message appended" },
-          "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "thread_not_found" },
           "507": { "description": "thread_store_full" }
         }
@@ -591,13 +606,14 @@
     "/threads/list": {
       "get": {
         "summary": "List threads for authenticated participant bucket",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "status", "in": "query", "required": false, "schema": { "$ref": "#/components/schemas/DeliveryThreadRecord/properties/status" } }
         ],
         "responses": {
           "200": { "description": "Participant threads" },
-          "401": { "description": "unauthorized" }
+          "401": { "description": "unauthorized | delegation_revoked" },
+          "403": { "description": "insufficient_delegation_scope" }
         }
       }
     }

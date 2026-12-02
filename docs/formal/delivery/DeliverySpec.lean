@@ -7,3 +7,4 @@ import DeliverySpec.Concurrency
 import DeliverySpec.Adversary
 import DeliverySpec.Refinement
 import DeliverySpec.DataPlaneAndAuthz
+import DeliverySpec.Delegation

@@ -62,19 +62,56 @@ export interface RelayEndpoint {
   provider: 'cloudflare' | 'firebase' | 'github-drop' | 'gitlab-drop' | 'googledrive-drop' | 'govcloud' | 'custom';
 }
 
+export type ActorType = 'principal' | 'ai_agent' | 'service_bot';
+
+export type DelegationScope =
+  | 'inbox:read'
+  | 'inbox:ack'
+  | 'blob:download'
+  | 'blob:upload'
+  | 'envelope:draft'
+  | 'envelope:send'
+  | 'thread:read'
+  | 'thread:post:submission'
+  | 'thread:post:validation_report'
+  | 'thread:post:clarification_request'
+  | 'thread:post:handoff'
+  | 'thread:post:acceptance'
+  | 'notification:read';
+
+export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
+  'inbox:read',
+  'inbox:ack',
+  'blob:download',
+  'blob:upload',
+  'envelope:draft',
+  'envelope:send',
+  'thread:read',
+  'thread:post:submission',
+  'thread:post:validation_report',
+  'thread:post:clarification_request',
+  'thread:post:handoff',
+  'thread:post:acceptance',
+  'notification:read',
+] as const;
+
 export interface ManifestEncryptionKey {
   id: string;
   alg: string;
   status?: 'active' | 'retiring';
   decrypt_only_until?: number;
   holder_label?: string;
-  role?: 'primary' | 'duty_officer' | 'escrow';
+  role?: 'primary' | 'duty_officer' | 'escrow' | 'agent_delegate';
   publicKeyJwk: DeliveryPublicJwk | Record<string, unknown>;
 }
 
 export interface ManifestSigningKey {
   id: string;
   alg: string;
+  actor_type?: ActorType;
+  actor_did?: string;
+  agent_label?: string;
+  scopes?: DelegationScope[];
   expires_at?: number;
   publicKeyJwk: DeliveryPublicJwk | Record<string, unknown>;
 }
@@ -93,6 +130,9 @@ export interface SubmissionPolicy {
   quarantine_unknown_senders?: boolean;
   require_oid4vp?: boolean;
   accepted_vc_types?: string[];
+  allow_delegated_agents?: boolean;
+  require_human_countersign_for_agents?: boolean;
+  blocked_agent_payload_kinds?: string[];
 }
 
 export interface EndpointManifest {
@@ -622,6 +662,10 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
           signing_keys: manifest.signing_keys.map((sk) => ({
             id: sk.id,
             alg: sk.alg,
+            ...(sk.actor_type !== undefined ? { actor_type: sk.actor_type } : {}),
+            ...(sk.actor_did !== undefined ? { actor_did: sk.actor_did } : {}),
+            ...(sk.agent_label !== undefined ? { agent_label: sk.agent_label } : {}),
+            ...(sk.scopes !== undefined ? { scopes: sk.scopes } : {}),
             ...(sk.expires_at !== undefined ? { expires_at: sk.expires_at } : {}),
             publicKeyJwk: canonicalPublicSigningJwk(sk.publicKeyJwk as Record<string, unknown>),
           })),
@@ -655,6 +699,15 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
               : {}),
             ...(manifest.submission_policy.accepted_vc_types !== undefined
               ? { accepted_vc_types: manifest.submission_policy.accepted_vc_types }
+              : {}),
+            ...(manifest.submission_policy.allow_delegated_agents !== undefined
+              ? { allow_delegated_agents: manifest.submission_policy.allow_delegated_agents }
+              : {}),
+            ...(manifest.submission_policy.require_human_countersign_for_agents !== undefined
+              ? { require_human_countersign_for_agents: manifest.submission_policy.require_human_countersign_for_agents }
+              : {}),
+            ...(manifest.submission_policy.blocked_agent_payload_kinds !== undefined
+              ? { blocked_agent_payload_kinds: manifest.submission_policy.blocked_agent_payload_kinds }
               : {}),
           },
         }

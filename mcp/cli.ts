@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Sorane Send Principal & AI Agent Delegation CLI + MCP launcher.
+// Supports structured JSON output for deterministic automation and HITL workflows.
+
+import {
+  computeDelegationDigest,
+  isDelegationScope,
+  issueAgentDelegationCredential,
+  issueApprovalAttestation,
+  verifyAgentDelegationCredential,
+  type DelegationScope,
+} from '../protocol/agent-delegation.js';
+import {
+  createSignedManifest,
+  generateEncryptionKeyPair,
+  generateSigningKeyPair,
+  keyHashFromDid,
+  type ManifestEncryptionKey,
+  type ManifestSigningKey,
+} from '../protocol/delivery-envelope.js';
+import {
+  defaultSendHomeDir,
+  loadAgentProfile,
+  loadDraft,
+  loadPrincipalProfile,
+  saveAgentProfile,
+  saveDraft,
+  savePrincipalProfile,
+  verifyProfileAuditChain,
+  type AgentProfileData,
+  type PrincipalProfileData,
+} from './profile-store.js';
+import { runStdioMcpServer } from './server.js';
+
+function getFlag(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx < 0 || idx + 1 >= args.length) return undefined;
+  return args[idx + 1];
+}
+
+function hasFlag(args: string[], flag: string): boolean {
+  return args.includes(flag);
+}
+
+function parseCsv(val: string | undefined): string[] {
+  if (!val) return [];
+  return val.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+async function publishManifestToRelays(
+  principal: PrincipalProfileData,
+  overrideRelay?: string,
+): Promise<Array<{ url: string; status: number; ok: boolean }>> {
+  if (!principal.manifest) throw new Error('No manifest prepared for principal');
+  const targets = overrideRelay
+    ? [overrideRelay.replace(/\/+$/, '')]
+    : principal.relays.map((r) => r.url.replace(/\/+$/, ''));
+  const results: Array<{ url: string; status: number; ok: boolean }> = [];
+  for (const base of targets) {
+    const res = await fetch(`${base}/manifests/${principal.keyHash}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(principal.manifest),
+    });
+    results.push({ url: base, status: res.status, ok: res.ok });
+  }
+  return results;
+}
+
+export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir()): Promise<{ code: number; output?: unknown }> {
+  const [cmd, sub, ...rest] = argv;
+  if (!cmd || cmd === '--help' || cmd === '-h') {
+    return {
+      code: 0,
+      output: {
+        usage: [
+          'principal init --name <name> --relay <url>',
+          'manifest publish --principal <name> [--relay <url>]',
+          'agent init --profile <name> --relay <url> [--with-decrypt-key]',
+          'delegate grant --principal <p> --agent-profile <a> --label <label> --scopes <csv> [--ttl-hours 24] [--allow-recipients <csv>] [--require-approval <csv>] [--grant-decrypt] [--publish]',
+          'delegate list --principal <p>',
+          'delegate revoke --principal <p> --kid <signing_key_id> [--publish]',
+          'approve --principal <p> --agent-profile <a> --draft <draft_id>',
+          'whoami --profile <a>',
+          'audit verify --profile <a>',
+          'mcp serve --profile <a>',
+        ],
+      },
+    };
+  }
+
+  if (cmd === 'principal' && sub === 'init') {
+    const name = getFlag(rest, '--name') ?? 'default';
+    const relayUrl = getFlag(rest, '--relay') ?? 'https://send.sorane.dev/api/delivery/v1';
+    const signing = await generateSigningKeyPair();
+    const enc = await generateEncryptionKeyPair('#enc-primary');
+    const keyHash = await keyHashFromDid(signing.did);
+    const relays = [{ priority: 1, url: relayUrl, provider: 'custom' as const }];
+    const manifest = await createSignedManifest({
+      rootPrivateJwk: signing.privateJwk,
+      rootPublicJwk: signing.publicJwk,
+      seq: 1,
+      encryptionKeys: [{ id: enc.id, alg: enc.alg, role: 'primary', publicKeyJwk: enc.publicJwk }],
+      signingKeys: [],
+      relays,
+    });
+    const data: PrincipalProfileData = {
+      schema: 'sorane.send.principal-profile.v1',
+      name,
+      did: signing.did,
+      keyHash,
+      signingPrivateJwk: signing.privateJwk,
+      signingPublicJwk: signing.publicJwk,
+      encryptionKeys: [{ id: enc.id, alg: enc.alg, privateJwk: enc.privateJwk, publicJwk: enc.publicJwk }],
+      relays,
+      manifest,
+    };
+    const savedPath = savePrincipalProfile(data, baseDir);
+    return { code: 0, output: { ok: true, name, did: signing.did, key_hash: keyHash, path: savedPath } };
+  }
+
+  if (cmd === 'manifest' && sub === 'publish') {
+    const principalName = getFlag(rest, '--principal') ?? 'default';
+    const overrideRelay = getFlag(rest, '--relay');
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    const results = await publishManifestToRelays(principal, overrideRelay);
+    return { code: 0, output: { ok: results.every((r) => r.ok), seq: principal.manifest?.seq, results } };
+  }
+
+  if (cmd === 'agent' && sub === 'init') {
+    const profileName = getFlag(rest, '--profile') ?? 'default-agent';
+    const relayUrl = getFlag(rest, '--relay') ?? 'https://send.sorane.dev/api/delivery/v1';
+    const signing = await generateSigningKeyPair();
+    const agentKeyHash = await keyHashFromDid(signing.did);
+    const withDecrypt = hasFlag(rest, '--with-decrypt-key');
+    const enc = withDecrypt ? await generateEncryptionKeyPair(`#enc-agent-${profileName}`) : undefined;
+    const data: AgentProfileData = {
+      schema: 'sorane.send.agent-profile.v1',
+      name: profileName,
+      agentDid: signing.did,
+      agentKeyHash,
+      signingPrivateJwk: signing.privateJwk,
+      signingPublicJwk: signing.publicJwk,
+      ...(enc ? { encryptionKey: { id: enc.id, alg: enc.alg, privateJwk: enc.privateJwk, publicJwk: enc.publicJwk } } : {}),
+      relays: [{ priority: 1, url: relayUrl, provider: 'custom' }],
+    };
+    const savedPath = saveAgentProfile(data, baseDir);
+    return {
+      code: 0,
+      output: {
+        ok: true,
+        profile: profileName,
+        agent_did: signing.did,
+        agent_key_hash: agentKeyHash,
+        has_encryption_key: Boolean(enc),
+        path: savedPath,
+      },
+    };
+  }
+
+  if (cmd === 'delegate' && sub === 'grant') {
+    const principalName = getFlag(rest, '--principal') ?? 'default';
+    const agentProfileName = getFlag(rest, '--agent-profile');
+    if (!agentProfileName) throw new Error('Missing --agent-profile');
+    const label = getFlag(rest, '--label') ?? agentProfileName;
+    const rawScopes = parseCsv(getFlag(rest, '--scopes'));
+    if (rawScopes.length === 0 || !rawScopes.every(isDelegationScope)) {
+      throw new Error(`Invalid --scopes: ${rawScopes.join(',')}`);
+    }
+    const scopes = rawScopes as DelegationScope[];
+    const ttlHours = Number(getFlag(rest, '--ttl-hours') ?? '24');
+    if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error('Invalid --ttl-hours');
+    const allowedRecipients = parseCsv(getFlag(rest, '--allow-recipients'));
+    const allowedKinds = parseCsv(getFlag(rest, '--allow-kinds'));
+    const requireApprovalRaw = parseCsv(getFlag(rest, '--require-approval'));
+    if (!requireApprovalRaw.every(isDelegationScope)) {
+      throw new Error(`Invalid --require-approval scopes: ${requireApprovalRaw.join(',')}`);
+    }
+    const grantDecrypt = hasFlag(rest, '--grant-decrypt');
+    const publish = hasFlag(rest, '--publish');
+
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    const agent = loadAgentProfile(agentProfileName, baseDir);
+    const nowMs = Date.now();
+    const validUntilMs = nowMs + Math.round(ttlHours * 3600 * 1000);
+    const signingKeyId = `#agent-${agentProfileName}`;
+    const nextSeq = (principal.manifest?.seq ?? 0) + 1;
+
+    const existingSignKeys: ManifestSigningKey[] = (principal.manifest?.signing_keys ?? []).filter(
+      (sk) => sk.id !== signingKeyId,
+    );
+    existingSignKeys.push({
+      id: signingKeyId,
+      alg: 'ES256',
+      actor_type: 'ai_agent',
+      actor_did: agent.agentDid,
+      agent_label: label,
+      scopes,
+      expires_at: Math.floor(validUntilMs / 1000),
+      publicKeyJwk: agent.signingPublicJwk,
+    });
+
+    const existingEncKeys: ManifestEncryptionKey[] = (principal.manifest?.encryption_keys ?? []).filter(
+      (ek) => !agent.encryptionKey || ek.id !== agent.encryptionKey.id,
+    );
+    if (grantDecrypt) {
+      if (!agent.encryptionKey) {
+        throw new Error('Agent profile has no encryption key; initialize with --with-decrypt-key first');
+      }
+      existingEncKeys.push({
+        id: agent.encryptionKey.id,
+        alg: agent.encryptionKey.alg,
+        role: 'agent_delegate',
+        status: 'active',
+        holder_label: label,
+        publicKeyJwk: agent.encryptionKey.publicJwk,
+      });
+    }
+
+    const updatedManifest = await createSignedManifest({
+      rootPrivateJwk: principal.signingPrivateJwk,
+      rootPublicJwk: principal.signingPublicJwk,
+      seq: nextSeq,
+      encryptionKeys: existingEncKeys,
+      signingKeys: existingSignKeys,
+      submissionPolicy: principal.manifest?.submission_policy,
+      relays: principal.relays,
+      now: Math.floor(nowMs / 1000),
+    });
+
+    const delegationVc = await issueAgentDelegationCredential({
+      issuerPrivateJwk: principal.signingPrivateJwk,
+      issuerPublicJwk: principal.signingPublicJwk,
+      validFromMs: nowMs,
+      validUntilMs,
+      subject: {
+        id: agent.agentDid,
+        principal_did: principal.did,
+        signing_key_id: signingKeyId,
+        ...(grantDecrypt && agent.encryptionKey ? { encryption_key_id: agent.encryptionKey.id } : {}),
+        actor_type: 'ai_agent',
+        agent_label: label,
+        scopes,
+        constraints: {
+          ...(allowedRecipients.length > 0 ? { allowed_recipients: allowedRecipients } : {}),
+          ...(allowedKinds.length > 0 ? { allowed_payload_kinds: allowedKinds } : {}),
+          ...(requireApprovalRaw.length > 0
+            ? { require_human_countersign_for: requireApprovalRaw as DelegationScope[] }
+            : {}),
+          max_delegation_depth: 0,
+        },
+        min_manifest_seq: nextSeq,
+      },
+    });
+    const digest = await computeDelegationDigest(delegationVc);
+
+    principal.manifest = updatedManifest;
+    savePrincipalProfile(principal, baseDir);
+
+    agent.principalDid = principal.did;
+    agent.signingKeyId = signingKeyId;
+    agent.delegationVc = delegationVc;
+    agent.relays = principal.relays;
+    saveAgentProfile(agent, baseDir);
+
+    const publishResults = publish ? await publishManifestToRelays(principal) : undefined;
+    return {
+      code: 0,
+      output: {
+        ok: true,
+        principal_did: principal.did,
+        agent_did: agent.agentDid,
+        signing_key_id: signingKeyId,
+        manifest_seq: nextSeq,
+        delegation_digest: digest,
+        scopes,
+        valid_until: delegationVc.validUntil,
+        ...(publishResults ? { publish_results: publishResults } : {}),
+      },
+    };
+  }
+
+  if (cmd === 'delegate' && sub === 'list') {
+    const principalName = getFlag(rest, '--principal') ?? 'default';
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    return {
+      code: 0,
+      output: {
+        principal_did: principal.did,
+        manifest_seq: principal.manifest?.seq ?? 0,
+        delegated_signing_keys: (principal.manifest?.signing_keys ?? []).map((sk) => ({
+          id: sk.id,
+          actor_type: sk.actor_type ?? 'principal',
+          actor_did: sk.actor_did ?? null,
+          agent_label: sk.agent_label ?? null,
+          scopes: sk.scopes ?? null,
+          expires_at: sk.expires_at ?? null,
+        })),
+        delegated_encryption_keys: (principal.manifest?.encryption_keys ?? [])
+          .filter((ek) => ek.role === 'agent_delegate')
+          .map((ek) => ({ id: ek.id, holder_label: ek.holder_label ?? null, status: ek.status ?? 'active' })),
+      },
+    };
+  }
+
+  if (cmd === 'delegate' && sub === 'revoke') {
+    const principalName = getFlag(rest, '--principal') ?? 'default';
+    const kid = getFlag(rest, '--kid');
+    if (!kid) throw new Error('Missing --kid');
+    const publish = hasFlag(rest, '--publish');
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    if (!principal.manifest) throw new Error('Principal has no manifest');
+    const nextSeq = principal.manifest.seq + 1;
+    const removedKey = (principal.manifest.signing_keys ?? []).find((sk) => sk.id === kid);
+    const remainingSign = (principal.manifest.signing_keys ?? []).filter((sk) => sk.id !== kid);
+    const remainingEnc = principal.manifest.encryption_keys.filter(
+      (ek) => !(ek.role === 'agent_delegate' && removedKey?.agent_label && ek.holder_label === removedKey.agent_label),
+    );
+    principal.manifest = await createSignedManifest({
+      rootPrivateJwk: principal.signingPrivateJwk,
+      rootPublicJwk: principal.signingPublicJwk,
+      seq: nextSeq,
+      encryptionKeys: remainingEnc,
+      signingKeys: remainingSign,
+      submissionPolicy: principal.manifest.submission_policy,
+      relays: principal.relays,
+    });
+    savePrincipalProfile(principal, baseDir);
+    const publishResults = publish ? await publishManifestToRelays(principal) : undefined;
+    return {
+      code: 0,
+      output: {
+        ok: true,
+        revoked_kid: kid,
+        found: Boolean(removedKey),
+        manifest_seq: nextSeq,
+        ...(publishResults ? { publish_results: publishResults } : {}),
+      },
+    };
+  }
+
+  if (cmd === 'approve') {
+    const allArgs = [sub, ...rest].filter((v): v is string => typeof v === 'string');
+    const principalName = getFlag(allArgs, '--principal') ?? 'default';
+    const agentProfileName = getFlag(allArgs, '--agent-profile');
+    const draftId = getFlag(allArgs, '--draft');
+    if (!agentProfileName || !draftId) throw new Error('Missing --agent-profile or --draft');
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    const draft = loadDraft(agentProfileName, draftId, baseDir);
+    if (draft.on_behalf_of_did !== principal.did) {
+      throw new Error('Draft principal DID does not match selected principal profile');
+    }
+    const approval = await issueApprovalAttestation({
+      principalPrivateJwk: principal.signingPrivateJwk,
+      principalPublicJwk: principal.signingPublicJwk,
+      recipientDid: draft.recipient_did,
+      docSha256: draft.doc_sha256,
+      delegationDigest: draft.delegation_digest,
+    });
+    draft.approval = approval;
+    saveDraft(agentProfileName, draft, baseDir);
+    return {
+      code: 0,
+      output: {
+        ok: true,
+        draft_id: draftId,
+        approved_by_did: principal.did,
+        recipient_did: draft.recipient_did,
+        doc_sha256: draft.doc_sha256,
+        approval,
+      },
+    };
+  }
+
+  if (cmd === 'whoami') {
+    const allArgs = [sub, ...rest].filter((v): v is string => typeof v === 'string');
+    const profileName = getFlag(allArgs, '--profile') ?? 'default-agent';
+    const agent = loadAgentProfile(profileName, baseDir);
+    const verified = agent.delegationVc
+      ? await verifyAgentDelegationCredential(agent.delegationVc, {
+          expectedPrincipalDid: agent.principalDid,
+          expectedActorDid: agent.agentDid,
+        })
+      : null;
+    return {
+      code: 0,
+      output: {
+        profile: agent.name,
+        agent_did: agent.agentDid,
+        agent_key_hash: agent.agentKeyHash,
+        principal_did: agent.principalDid ?? null,
+        signing_key_id: agent.signingKeyId ?? null,
+        delegation_valid: verified?.valid ?? false,
+        delegation_reason: verified?.reason ?? null,
+        scopes: verified?.valid ? verified.scopes : [],
+        valid_until: agent.delegationVc?.validUntil ?? null,
+      },
+    };
+  }
+
+  if (cmd === 'audit' && sub === 'verify') {
+    const profileName = getFlag(rest, '--profile') ?? 'default-agent';
+    const result = await verifyProfileAuditChain(profileName, baseDir);
+    return { code: result.valid ? 0 : 5, output: result };
+  }
+
+  if (cmd === 'mcp' && sub === 'serve') {
+    const profileName = getFlag(rest, '--profile') ?? process.env.SORANE_SEND_AGENT_PROFILE;
+    if (!profileName) throw new Error('Missing --profile');
+    runStdioMcpServer({ profileName, baseDir });
+    return { code: 0 };
+  }
+
+  return { code: 2, output: { error_code: 'unknown_command', argv } };
+}
+
+if (process.argv[1] && process.argv[1].endsWith('/cli.js')) {
+  runSendCli(process.argv.slice(2))
+    .then((res) => {
+      if (res.output !== undefined) {
+        process.stdout.write(`${JSON.stringify(res.output, null, 2)}\n`);
+      }
+      if (res.code !== 0) process.exit(res.code);
+    })
+    .catch((err) => {
+      process.stderr.write(`${JSON.stringify({ error: err instanceof Error ? err.message : String(err) })}\n`);
+      process.exit(1);
+    });
+}

@@ -17,6 +17,12 @@ import {
   type P256PublicJwk,
 } from '../protocol/delivery-verify.js';
 import {
+  computeEffectiveScopes,
+  verifyAgentDelegationCredential,
+  type AgentDelegationCredential,
+  type DelegationScope,
+} from '../protocol/agent-delegation.js';
+import {
   corporateAliasKey,
   type TrustLevel,
 } from '../protocol/alias-normalization.js';
@@ -410,12 +416,60 @@ const MAX_CHALLENGE_NONCE_CHARS = 256;
 const MAX_CHALLENGE_SIG_CHARS = 32768;
 const MAX_AUTH_SESSIONS_PER_STORE = 10_000;
 
-const storeAuthSessions = new WeakMap<
-  DeliveryRelayStore,
-  Map<string, { did: string; bucket: string; expiresAt: number }>
->();
+interface AuthSessionRecord {
+  did: string;
+  bucket: string;
+  expiresAt: number;
+  delegated?: boolean;
+  actorDid?: string;
+  actorBucket?: string;
+  signingKeyId?: string;
+  delegationDigest?: string;
+  scopes?: Set<DelegationScope>;
+}
 
-function getAuthSessionMap(store: DeliveryRelayStore): Map<string, { did: string; bucket: string; expiresAt: number }> {
+type VerifiedKeyChallenge =
+  | {
+      ok: true;
+      did: string;
+      bucket: string;
+      delegated: false;
+    }
+  | {
+      ok: true;
+      did: string;
+      bucket: string;
+      delegated: true;
+      actorDid: string;
+      actorBucket: string;
+      signingKeyId: string;
+      delegationDigest: string;
+      scopes: ReadonlySet<DelegationScope>;
+    }
+  | { ok: false; response: Response };
+
+function requireRootAuth(auth: Extract<VerifiedKeyChallenge, { ok: true }>): Response | null {
+  if (auth.delegated) {
+    return jsonResponse({ error: 'delegation_forbidden_for_root_operation' }, 403);
+  }
+  return null;
+}
+
+function requireDelegatedScope(
+  auth: Extract<VerifiedKeyChallenge, { ok: true }>,
+  ...allowedScopes: DelegationScope[]
+): Response | null {
+  if (!auth.delegated) return null;
+  if (allowedScopes.some((s) => auth.scopes.has(s))) return null;
+  return jsonResponse(
+    { error: 'insufficient_delegation_scope', required_scope: allowedScopes[0] },
+    403,
+  );
+}
+
+const storeAuthSessions = new WeakMap<DeliveryRelayStore, Map<string, AuthSessionRecord>>();
+
+function getAuthSessionMap(store: DeliveryRelayStore): Map<string, AuthSessionRecord> {
   let map = storeAuthSessions.get(store);
   if (!map) {
     map = new Map();
@@ -430,7 +484,7 @@ export async function verifyChallengeCredentials(
   sigB64: string,
   store: DeliveryRelayStore,
   nowMs: number,
-): Promise<{ ok: true; did: string; bucket: string } | { ok: false; response: Response }> {
+): Promise<{ ok: true; did: string; bucket: string; delegated: false } | { ok: false; response: Response }> {
   if (did.length > MAX_CHALLENGE_DID_CHARS) {
     return { ok: false, response: jsonResponse({ error: 'invalid_did' }, 400) };
   }
@@ -465,14 +519,14 @@ export async function verifyChallengeCredentials(
     return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_nonce' }, 401) };
   }
 
-  return { ok: true, did, bucket };
+  return { ok: true, did, bucket, delegated: false };
 }
 
 async function verifyKeyChallenge(
   request: Request,
   store: DeliveryRelayStore,
   nowMs: number,
-): Promise<{ ok: true; did: string; bucket: string } | { ok: false; response: Response }> {
+): Promise<VerifiedKeyChallenge> {
   const authHeader = request.headers.get('authorization') ?? '';
   const queryToken = new URL(request.url).searchParams.get('access_token') ?? '';
   const bearerToken = authHeader.startsWith('Bearer sdd_sess_')
@@ -487,7 +541,33 @@ async function verifyKeyChallenge(
       if (sess) sessions.delete(bearerToken);
       return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
     }
-    return { ok: true, did: sess.did, bucket: sess.bucket };
+    if (sess.delegated && sess.actorDid && sess.actorBucket && sess.signingKeyId && sess.delegationDigest && sess.scopes) {
+      // Live revocation check against the principal's latest EndpointManifest.
+      const manifest = await store.getManifest(sess.bucket);
+      const nowSec = Math.floor(nowMs / 1000);
+      const subkey = manifest?.signing_keys?.find((sk) => sk.id === sess.signingKeyId);
+      if (
+        !manifest
+        || !subkey
+        || (subkey.actor_did && subkey.actor_did !== sess.actorDid)
+        || (subkey.expires_at !== undefined && subkey.expires_at <= nowSec)
+      ) {
+        sessions.delete(bearerToken);
+        return { ok: false, response: jsonResponse({ error: 'delegation_revoked' }, 401) };
+      }
+      return {
+        ok: true,
+        did: sess.did,
+        bucket: sess.bucket,
+        delegated: true,
+        actorDid: sess.actorDid,
+        actorBucket: sess.actorBucket,
+        signingKeyId: sess.signingKeyId,
+        delegationDigest: sess.delegationDigest,
+        scopes: sess.scopes,
+      };
+    }
+    return { ok: true, did: sess.did, bucket: sess.bucket, delegated: false };
   }
 
   const did = request.headers.get('x-delivery-did') ?? '';
@@ -930,6 +1010,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/blobs/presign-upload' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) {
       return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     }
@@ -1011,6 +1093,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/blobs/multipart/initiate' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 64 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
@@ -1074,6 +1158,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/blobs/multipart/presign-part' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 16 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
@@ -1130,6 +1216,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/blobs/multipart/complete' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 512 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
@@ -1180,6 +1268,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/blobs/multipart/abort' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 16 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
@@ -1214,6 +1304,8 @@ export async function dispatchDeliveryRelay(
     const blobId = presignDownloadMatch[1];
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'blob:download');
+    if (scopeErr) return scopeErr;
     if (!options.s3Presign) {
       return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     }
@@ -1252,6 +1344,8 @@ export async function dispatchDeliveryRelay(
       // Uploads are signed like every other relay write, so each blob has an owner (plus optional authorized recipients).
       const auth = await verifyKeyChallenge(request, store, nowMs);
       if (!auth.ok) return auth.response;
+      const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+      if (scopeErr) return scopeErr;
       const rawBuf = await readBody(request, MAX_BLOB_BYTES).catch((err) => {
         if (err instanceof BodyTooLargeError) return 'too_large' as const;
         throw err;
@@ -1287,6 +1381,8 @@ export async function dispatchDeliveryRelay(
     if (request.method === 'GET') {
       const auth = await verifyKeyChallenge(request, store, nowMs);
       if (!auth.ok) return auth.response;
+      const scopeErr = requireDelegatedScope(auth, 'blob:download');
+      if (scopeErr) return scopeErr;
       const meta = blobStore.getBlobMeta ? await blobStore.getBlobMeta(blobId) : null;
       const owner = meta ? meta.owner : await blobStore.ownerOf(blobId);
       if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
@@ -1312,6 +1408,8 @@ export async function dispatchDeliveryRelay(
     if (request.method === 'DELETE') {
       const auth = await verifyKeyChallenge(request, store, nowMs);
       if (!auth.ok) return auth.response;
+      const scopeErr = requireDelegatedScope(auth, 'blob:upload', 'inbox:ack');
+      if (scopeErr) return scopeErr;
       const owner = await blobStore.ownerOf(blobId);
       if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
       const allowed = blobStore.canDelete
@@ -1354,8 +1452,6 @@ export async function dispatchDeliveryRelay(
     if (!did || !nonce || !sig) {
       return jsonResponse({ error: 'invalid_session_request' }, 400);
     }
-    const auth = await verifyChallengeCredentials(did, nonce, sig, store, nowMs);
-    if (!auth.ok) return auth.response;
 
     const sessions = getAuthSessionMap(store);
     for (const [k, v] of sessions.entries()) {
@@ -1365,6 +1461,126 @@ export async function dispatchDeliveryRelay(
       const oldestKey = sessions.keys().next().value;
       if (oldestKey) sessions.delete(oldestKey);
     }
+
+    // Profile E: Delegated AI agent scoped session exchange
+    if (body.actor_did !== undefined || body.signing_key_id !== undefined || body.delegation_vc !== undefined) {
+      const actorDid = typeof body.actor_did === 'string' ? body.actor_did : '';
+      const signingKeyId = typeof body.signing_key_id === 'string' ? body.signing_key_id : '';
+      const delegationVc = body.delegation_vc as AgentDelegationCredential | undefined;
+      if (!actorDid || !signingKeyId || !delegationVc || typeof delegationVc !== 'object') {
+        return jsonResponse({ error: 'invalid_session_request' }, 400);
+      }
+      if (did.length > MAX_CHALLENGE_DID_CHARS || actorDid.length > MAX_CHALLENGE_DID_CHARS) {
+        return jsonResponse({ error: 'invalid_did' }, 400);
+      }
+      if (nonce.length > MAX_CHALLENGE_NONCE_CHARS) {
+        return jsonResponse({ error: 'invalid_or_expired_nonce' }, 401);
+      }
+      if (sig.length > MAX_CHALLENGE_SIG_CHARS) {
+        return jsonResponse({ error: 'invalid_challenge_signature' }, 401);
+      }
+
+      let principalBucket: string;
+      let actorBucket: string;
+      let actorPubJwk;
+      try {
+        publicJwkFromDidJwk(did);
+        principalBucket = await keyHashFromDid(did);
+        actorPubJwk = publicJwkFromDidJwk(actorDid);
+        actorBucket = await keyHashFromDid(actorDid);
+      } catch {
+        return jsonResponse({ error: 'invalid_did' }, 400);
+      }
+
+      const manifest = await store.getManifest(principalBucket);
+      if (!manifest) {
+        return jsonResponse({ error: 'delegation_revoked', detail: 'principal_manifest_not_found' }, 401);
+      }
+      const subkey = manifest.signing_keys?.find((sk) => sk.id === signingKeyId);
+      if (!subkey || (subkey.expires_at !== undefined && subkey.expires_at <= nowSec)) {
+        return jsonResponse({ error: 'delegation_revoked', detail: 'signing_subkey_missing_or_expired' }, 401);
+      }
+      if (subkey.actor_did && subkey.actor_did !== actorDid) {
+        return jsonResponse({ error: 'invalid_delegation', detail: 'actor_did_mismatch_manifest' }, 401);
+      }
+      // Verify subkey's publicKeyJwk matches actorDid
+      try {
+        const subkeyDid = didJwkFromPublicJwk(subkey.publicKeyJwk as P256PublicJwk);
+        if (subkeyDid !== actorDid) {
+          return jsonResponse({ error: 'invalid_delegation', detail: 'subkey_jwk_mismatch_actor_did' }, 401);
+        }
+      } catch {
+        return jsonResponse({ error: 'invalid_delegation', detail: 'invalid_subkey_jwk' }, 401);
+      }
+
+      const vcCheck = await verifyAgentDelegationCredential(delegationVc, {
+        nowMs,
+        expectedPrincipalDid: did,
+        expectedActorDid: actorDid,
+        expectedSigningKeyId: signingKeyId,
+      });
+      if (!vcCheck.valid) {
+        return jsonResponse({ error: 'invalid_delegation', detail: vcCheck.reason }, 401);
+      }
+      if (
+        delegationVc.credentialSubject.min_manifest_seq !== undefined
+        && manifest.seq < delegationVc.credentialSubject.min_manifest_seq
+      ) {
+        return jsonResponse({ error: 'delegation_revoked', detail: 'manifest_seq_below_min' }, 401);
+      }
+
+      // Verify challenge signature by actor_did over `${nonce}:${principalBucket}:${actorBucket}`
+      try {
+        const verified = await verifyCoseSign1(base64UrlDecodeBytes(sig), actorPubJwk);
+        const signedText = new TextDecoder().decode(verified.payload);
+        if (signedText !== `${nonce}:${principalBucket}:${actorBucket}`) {
+          return jsonResponse({ error: 'challenge_payload_mismatch' }, 401);
+        }
+      } catch {
+        return jsonResponse({ error: 'invalid_challenge_signature' }, 401);
+      }
+
+      const validNonce = await store.consumeChallenge(nonce, principalBucket, nowMs);
+      if (!validNonce) {
+        return jsonResponse({ error: 'invalid_or_expired_nonce' }, 401);
+      }
+
+      const effectiveScopes = computeEffectiveScopes(subkey.scopes, vcCheck.scopes);
+      if (effectiveScopes.length === 0) {
+        return jsonResponse({ error: 'insufficient_delegation_scope' }, 403);
+      }
+
+      const token = `sdd_sess_${randomNonceHex()}${randomNonceHex()}`;
+      const sessionTtlMs = Math.min(CHALLENGE_TTL_MS, Math.max(1_000, vcCheck.validUntilMs - nowMs));
+      sessions.set(token, {
+        did,
+        bucket: principalBucket,
+        expiresAt: nowMs + sessionTtlMs,
+        delegated: true,
+        actorDid,
+        actorBucket,
+        signingKeyId,
+        delegationDigest: vcCheck.digest,
+        scopes: new Set(effectiveScopes),
+      });
+      return jsonResponse({
+        ok: true,
+        token,
+        did,
+        recipient_bucket: principalBucket,
+        delegated: true,
+        actor_did: actorDid,
+        actor_bucket: actorBucket,
+        signing_key_id: signingKeyId,
+        delegation_digest: vcCheck.digest,
+        scopes: effectiveScopes,
+        expires_in_ms: sessionTtlMs,
+      }, 200);
+    }
+
+    const auth = await verifyChallengeCredentials(did, nonce, sig, store, nowMs);
+    if (!auth.ok) return auth.response;
+
     const token = `sdd_sess_${randomNonceHex()}${randomNonceHex()}`;
     sessions.set(token, {
       did: auth.did,
@@ -1980,6 +2196,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/aliases/bind' && request.method === 'DELETE') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const rootErr = requireRootAuth(auth);
+    if (rootErr) return rootErr;
 
     let rawAlias = url.searchParams.get('alias') ?? '';
     if (!rawAlias) {
@@ -2101,11 +2319,19 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/submit' && request.method === 'POST') {
     let senderBucket: string | undefined;
     let senderDid: string | undefined;
+    let senderActorBucket: string | undefined;
+    let senderDelegationDigest: string | undefined;
     if (request.headers.get('x-delivery-did') || request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')) {
       const senderAuth = await verifyKeyChallenge(request, store, nowMs);
       if (!senderAuth.ok) return senderAuth.response;
+      const scopeErr = requireDelegatedScope(senderAuth, 'envelope:send');
+      if (scopeErr) return scopeErr;
       senderBucket = senderAuth.bucket;
       senderDid = senderAuth.did;
+      if (senderAuth.delegated) {
+        senderActorBucket = senderAuth.actorBucket;
+        senderDelegationDigest = senderAuth.delegationDigest;
+      }
     }
 
     const contentType = (request.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
@@ -2204,6 +2430,8 @@ export async function dispatchDeliveryRelay(
           submitted_at: nowMs,
           relay_url: relayBaseUrl,
           ...(senderBucket ? { sender_bucket: senderBucket } : {}),
+          ...(senderActorBucket ? { actor_key_hash: senderActorBucket } : {}),
+          ...(senderDelegationDigest ? { delegation_digest: senderDelegationDigest } : {}),
         },
         issuerPrivateJwk: relayKey.privateJwk,
         issuerPublicJwk: relayKey.publicJwk,
@@ -2248,6 +2476,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/inbox' && request.method === 'GET') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'inbox:read');
+    if (scopeErr) return scopeErr;
     await store.pruneExpiredEnvelopes?.(auth.bucket, nowMs - DEFAULT_DELIVERY_TTL_MS);
     const sinceParam = Number(url.searchParams.get('since') ?? '0');
     const since = Number.isSafeInteger(sinceParam) && sinceParam >= 0 ? sinceParam : 0;
@@ -2282,6 +2512,8 @@ export async function dispatchDeliveryRelay(
     if (hasAuthAttempt || !isWebSocket) {
       const auth = await verifyKeyChallenge(request, store, nowMs);
       if (!auth.ok) return auth.response;
+      const scopeErr = requireDelegatedScope(auth, 'inbox:read');
+      if (scopeErr) return scopeErr;
       authResult = { did: auth.did, bucket: auth.bucket };
     }
 
@@ -2321,6 +2553,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/inbox/ephemeral' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'envelope:send');
+    if (scopeErr) return scopeErr;
     const recipientBucket = (
       request.headers.get('x-delivery-recipient-bucket') ??
       url.searchParams.get('recipient_bucket') ??
@@ -2346,6 +2580,8 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/inbox/ack' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'inbox:ack');
+    if (scopeErr) return scopeErr;
     const body = await readJsonObject(request, 256 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -2371,10 +2607,15 @@ export async function dispatchDeliveryRelay(
         if (!HEX_SHA256_RE.test(eid)) continue;
         const vc = rawVc as DeliveryReceiptCredential<RecipientReceiptSubject>;
         const check = await verifyDeliveryReceiptCredential(vc);
+        const issuerOk = auth.delegated
+          ? vc.issuer === auth.actorDid
+            && vc.credentialSubject?.acted_on_behalf_of === auth.did
+            && vc.credentialSubject?.delegation_digest === auth.delegationDigest
+          : vc.issuer === auth.did;
         if (
           !check.valid
           || check.receiptType !== 'RecipientReceiptCredential'
-          || vc.issuer !== auth.did
+          || !issuerOk
           || vc.credentialSubject?.envelope_id !== eid
         ) {
           return jsonResponse({ error: 'invalid_recipient_receipt', envelope_id: eid }, 400);
@@ -2430,6 +2671,12 @@ export async function dispatchDeliveryRelay(
             recipient_bucket: auth.bucket,
             acked_at: nowMs,
             relay_url: relayBaseUrl,
+            ...(auth.delegated
+              ? {
+                  acked_by_actor_key_hash: auth.actorBucket,
+                  delegation_digest: auth.delegationDigest,
+                }
+              : {}),
           },
           issuerPrivateJwk: relayKey.privateJwk,
           issuerPublicJwk: relayKey.publicJwk,
@@ -2483,6 +2730,8 @@ export async function dispatchDeliveryRelay(
   if (receiptMatch && request.method === 'GET') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
+    const scopeErr = requireDelegatedScope(auth, 'inbox:read');
+    if (scopeErr) return scopeErr;
     const envelopeId = receiptMatch[1];
     const rec = await receiptStore.getReceipts(envelopeId);
     if (!rec) return jsonResponse({ error: 'receipt_not_found' }, 404);
@@ -2499,6 +2748,8 @@ export async function dispatchDeliveryRelay(
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
     if (request.method === 'GET') {
+      const scopeErr = requireDelegatedScope(auth, 'notification:read');
+      if (scopeErr) return scopeErr;
       const subscriptions = await notificationStore.listSubscriptions(auth.bucket);
       return jsonResponse(
         {
@@ -2510,6 +2761,8 @@ export async function dispatchDeliveryRelay(
       );
     }
     if (request.method === 'POST') {
+      const rootErr = requireRootAuth(auth);
+      if (rootErr) return rootErr;
       const body = await readJsonObject(request, 16 * 1024).catch((err) => {
         if (err instanceof BodyTooLargeError) return 'too_large' as const;
         throw err;
@@ -2551,6 +2804,8 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ ok: true, subscription: safeRecord }, 200);
     }
     if (request.method === 'DELETE') {
+      const rootErr = requireRootAuth(auth);
+      if (rootErr) return rootErr;
       const body = await readJsonObject(request, 8 * 1024).catch(() => null);
       const subId = typeof body?.subscription_id === 'string'
         ? body.subscription_id

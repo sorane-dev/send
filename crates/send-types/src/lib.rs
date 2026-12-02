@@ -243,10 +243,49 @@ pub enum EncryptionKeyStatus {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ActorType {
+    Principal,
+    AiAgent,
+    ServiceBot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum DelegationScope {
+    #[serde(rename = "inbox:read")]
+    InboxRead,
+    #[serde(rename = "inbox:ack")]
+    InboxAck,
+    #[serde(rename = "blob:download")]
+    BlobDownload,
+    #[serde(rename = "blob:upload")]
+    BlobUpload,
+    #[serde(rename = "envelope:draft")]
+    EnvelopeDraft,
+    #[serde(rename = "envelope:send")]
+    EnvelopeSend,
+    #[serde(rename = "thread:read")]
+    ThreadRead,
+    #[serde(rename = "thread:post:submission")]
+    ThreadPostSubmission,
+    #[serde(rename = "thread:post:validation_report")]
+    ThreadPostValidationReport,
+    #[serde(rename = "thread:post:clarification_request")]
+    ThreadPostClarificationRequest,
+    #[serde(rename = "thread:post:handoff")]
+    ThreadPostHandoff,
+    #[serde(rename = "thread:post:acceptance")]
+    ThreadPostAcceptance,
+    #[serde(rename = "notification:read")]
+    NotificationRead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EncryptionKeyRole {
     Primary,
     DutyOfficer,
     Escrow,
+    AgentDelegate,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -272,6 +311,14 @@ pub struct ManifestSigningKey {
     pub id: String,
     pub alg: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_type: Option<ActorType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_did: Option<DidJwk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<DelegationScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     #[serde(rename = "publicKeyJwk")]
     pub public_key_jwk: PublicJwk,
@@ -285,7 +332,7 @@ pub struct RelayEndpoint {
     pub provider: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +341,12 @@ pub struct SubmissionPolicy {
     pub require_oid4vp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_vc_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_delegated_agents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_human_countersign_for_agents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_agent_payload_kinds: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -672,6 +725,138 @@ impl SendUri {
             display_name,
         })
     }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationConstraints {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_recipients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_payload_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_envelope_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_blob_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_human_countersign_for: Vec<DelegationScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delegation_depth: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDelegationSubject {
+    pub id: DidJwk,
+    pub principal_did: DidJwk,
+    pub signing_key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_id: Option<String>,
+    pub actor_type: ActorType,
+    pub agent_label: String,
+    pub scopes: Vec<DelegationScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<DelegationConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_manifest_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_delegation: Option<Box<AgentDelegationCredential>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDelegationCredential {
+    #[serde(rename = "@context")]
+    pub context: Vec<String>,
+    #[serde(rename = "type")]
+    pub vc_type: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub issuer: DidJwk,
+    #[serde(rename = "validFrom")]
+    pub valid_from: String,
+    #[serde(rename = "validUntil")]
+    pub valid_until: String,
+    #[serde(rename = "credentialSubject")]
+    pub credential_subject: AgentDelegationSubject,
+    pub proof: ReceiptProof,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAttestation {
+    pub schema: String,
+    pub approved_by_did: DidJwk,
+    pub recipient_did: DidJwk,
+    pub doc_sha256: Digest32,
+    pub delegation_digest: Digest32,
+    pub approved_at: u64,
+    pub proof: String,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorRuntimeMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorClaim {
+    pub actor_type: ActorType,
+    pub actor_did: DidJwk,
+    pub on_behalf_of: DidJwk,
+    pub signing_key_id: String,
+    pub delegation_digest: Digest32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_vc: Option<AgentDelegationCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<ActorRuntimeMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_approval: Option<ApprovalAttestation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgOpenAuditAction {
+    Open,
+    DownloadBlob,
+    Draft,
+    Send,
+    Ack,
+    ThreadPost,
+    PolicyDenied,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgOpenAuditEntryV2 {
+    pub schema: String,
+    pub seq: u64,
+    pub prev_entry_hash: Digest32,
+    pub action: OrgOpenAuditAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_id: Option<EnvelopeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    pub recipient_did: DidJwk,
+    pub opened_by_did: DidJwk,
+    pub opened_by_kid: String,
+    pub on_behalf_of_did: DidJwk,
+    pub actor_type: ActorType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_digest: Option<Digest32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub opened_at: u64,
+    pub proof: String,
 }
 
 #[cfg(test)]
