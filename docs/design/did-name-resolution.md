@@ -155,3 +155,19 @@ flowchart LR
 1. **シート / 文書エディタ UI からのワンクリック接続**: [`tools_reconcile.rs`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/crates/ibis-doc-service/src/tools_reconcile.rs) の `FIELDMATCH` 結果行（法人番号・ABR 住所）から直接 `window.soraneDelivery.resolveFromReconcile(...)` を呼び出す操作導線の追加。
 2. **本番 VC 検証器の接続**: `DeliveryRelayOptions.verifyVcAttestation` へ SD-JWT / mDOC / Domain Linkage VC 検証器を接続し、デジタル認証アプリ・商業登記 VC による自動検証を有効化。
 3. **TOFU キャッシュの更新・鍵ローテーション UI**: `AliasVaultStore` 上のピン留め済み連絡先一覧表示、`forceRefresh` による `manifest.seq` 更新確認、ピン解除 UI の追加。
+
+---
+
+## 8. 二層 ID モデルによるホスト非依存 BCP と Matrix / Web 相互補完
+
+### 8.1 設計原則（Trust Anchor と Discovery Hint の直交分離）
+- **正規 ID（不変の Trust Anchor）**: ホスト名を含まない `KeyHash`（`= sha256(did:jwk)`）のみ。
+- **発見エイリアス（可変の Discovery Hint）**:
+  - `web:<domain>`: `https://<domain>/.well-known/sorane-send.json`（`WellKnownSendDescriptor`, `schema = "sorane.delivery.wellknown.v1"`）
+  - `matrix:@localpart:server`: Matrix `.well-known/matrix/client` → Homeserver `/_matrix/client/v3/profile/{mxid}/dev.sorane.send.endpoint`（`MatrixEndpointBinding`, `schema = "dev.sorane.send.endpoint.v1"`）
+
+### 8.2 乗っ取り耐性と BCP 継続フロー
+1. **双方向リンク検証**: Web / Matrix 側が公開する記述子には `did:jwk` による `COSE_Sign1` 署名（`proof`）を必須とし、Web ホストや Matrix Homeserver による勝手な `KeyHash` 差し替えを防ぐ。
+2. **ローカル TOFU ピン留め (`TofuVault`)**: 初回解決後は `alias -> (did, key_hash, relays)` をローカルに固定する。2回目以降にドメインや Matrix アカウントが乗っ取られて異なる `KeyHash` が返された場合は `TofuKeyMismatch` として即拒否する。
+3. **正当な鍵交代とドメイン独立継続**: 正当な鍵交代は旧鍵・新鍵の二重署名を持つ `KeySuccessionCert` のみで許可し、配送自体はマニフェスト上の独立リレー群で継続する（`crates/send-client/src/lib.rs`, `crates/send-crypto/src/cose.rs`）。
+

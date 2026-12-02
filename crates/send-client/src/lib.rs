@@ -8,13 +8,13 @@ use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, C
 use send_crypto::cose::{
     CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
     open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
-    verify_matrix_binding, verify_well_known_descriptor,
+    verify_key_succession, verify_matrix_binding, verify_well_known_descriptor,
 };
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
     AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryBody, DeliveryPayload,
-    DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
+    DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash, KeySuccessionCert,
     ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint, TrustLevel,
     WellKnownSendDescriptor,
 };
@@ -46,6 +46,97 @@ pub enum ClientError {
     Quarantined,
     #[error("unsafe blob url rejected: {0}")]
     UnsafeUrl(String),
+    #[error("TOFU key mismatch for {alias}: pinned {expected}, got {actual}")]
+    TofuKeyMismatch {
+        alias: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TofuEntry {
+    pub alias: String,
+    pub did: DidJwk,
+    pub key_hash: KeyHash,
+    pub relays: Vec<RelayEndpoint>,
+}
+
+/// Local Trust-On-First-Use (TOFU) store pinning discovery aliases to cryptographic `KeyHash`es.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TofuVault {
+    entries: HashMap<String, TofuEntry>,
+}
+
+impl TofuVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, alias: &str) -> Option<&TofuEntry> {
+        self.entries.get(alias)
+    }
+
+    pub fn pin_or_verify(
+        &mut self,
+        alias: &str,
+        did: DidJwk,
+        key_hash: KeyHash,
+        relays: Vec<RelayEndpoint>,
+    ) -> Result<&TofuEntry, ClientError> {
+        if let Some(existing) = self.entries.get(alias)
+            && (existing.did != did || existing.key_hash != key_hash)
+        {
+            return Err(ClientError::TofuKeyMismatch {
+                alias: alias.to_string(),
+                expected: existing.key_hash.to_string(),
+                actual: key_hash.to_string(),
+            });
+        }
+        let entry = self
+            .entries
+            .entry(alias.to_string())
+            .or_insert_with(|| TofuEntry {
+                alias: alias.to_string(),
+                did: did.clone(),
+                key_hash,
+                relays: relays.clone(),
+            });
+        if !relays.is_empty() {
+            entry.relays = relays;
+        }
+        Ok(entry)
+    }
+
+    pub fn apply_key_succession(
+        &mut self,
+        alias: &str,
+        cert: &KeySuccessionCert,
+    ) -> Result<&TofuEntry, ClientError> {
+        verify_key_succession(cert)?;
+        let Some(existing) = self.entries.get_mut(alias) else {
+            return Err(ClientError::Malformed(format!("no TOFU entry for {alias}")));
+        };
+        if existing.did != cert.old_did {
+            return Err(ClientError::TofuKeyMismatch {
+                alias: alias.to_string(),
+                expected: existing.did.as_str().to_string(),
+                actual: cert.old_did.as_str().to_string(),
+            });
+        }
+        existing.did = cert.new_did.clone();
+        Ok(existing)
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ClientError> {
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ClientError> {
+        let bytes = std::fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -569,6 +660,92 @@ impl SendClient {
     pub fn verify_matrix_endpoint(binding: &MatrixEndpointBinding) -> Result<(), ClientError> {
         Ok(verify_matrix_binding(binding)?)
     }
+
+    /// Resolves `@localpart:server` via `https://<server>/.well-known/matrix/client` (SSRF-guarded)
+    /// and fetches & verifies `dev.sorane.send.endpoint` from the Matrix Homeserver profile.
+    pub async fn resolve_matrix_id(
+        &self,
+        matrix_id: &str,
+    ) -> Result<MatrixEndpointBinding, ClientError> {
+        let mxid = matrix_id
+            .trim()
+            .trim_start_matches("matrix:")
+            .to_ascii_lowercase();
+        let Some(without_at) = mxid.strip_prefix('@') else {
+            return Err(ClientError::Malformed("expected @localpart:server".into()));
+        };
+        let Some((_local, server)) = without_at.split_once(':') else {
+            return Err(ClientError::Malformed("expected @localpart:server".into()));
+        };
+        let wk_url = format!("https://{server}/.well-known/matrix/client");
+        validate_notification_url(&wk_url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        let resp = self.http.get(&wk_url).send().await?;
+        if !resp.status().is_success() {
+            return Err(ClientError::RelayStatus {
+                status: resp.status().as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let wk: serde_json::Value = resp.json().await?;
+        let hs_base = wk["m.homeserver"]["base_url"]
+            .as_str()
+            .ok_or_else(|| ClientError::Malformed("missing m.homeserver.base_url".into()))?;
+        validate_notification_url(hs_base).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        self.fetch_and_verify_matrix_profile(hs_base, &mxid).await
+    }
+
+    pub async fn fetch_and_verify_matrix_profile(
+        &self,
+        homeserver_base: &str,
+        matrix_id: &str,
+    ) -> Result<MatrixEndpointBinding, ClientError> {
+        let base = homeserver_base.trim_end_matches('/');
+        let mxid = matrix_id
+            .trim()
+            .trim_start_matches("matrix:")
+            .to_ascii_lowercase();
+        let url = format!("{base}/_matrix/client/v3/profile/{mxid}/dev.sorane.send.endpoint");
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let binding: MatrixEndpointBinding = resp.json().await?;
+        if binding.matrix_id.to_ascii_lowercase() != mxid {
+            return Err(ClientError::Malformed(
+                "matrix_id mismatch in binding".into(),
+            ));
+        }
+        verify_matrix_binding(&binding)?;
+        Ok(binding)
+    }
+
+    /// Resolves `web:<domain>` or `matrix:@user:server` and enforces local TOFU pinning.
+    pub async fn resolve_with_tofu(
+        &self,
+        vault: &mut TofuVault,
+        alias: &str,
+    ) -> Result<TofuEntry, ClientError> {
+        if let Some(domain) = alias.strip_prefix("web:") {
+            let desc = self.resolve_well_known(domain).await?;
+            return Ok(vault
+                .pin_or_verify(alias, desc.did, desc.key_hash, desc.relays)?
+                .clone());
+        }
+        if let Some(mxid) = alias.strip_prefix("matrix:") {
+            let binding = self.resolve_matrix_id(mxid).await?;
+            return Ok(vault
+                .pin_or_verify(alias, binding.did, binding.key_hash, binding.relays)?
+                .clone());
+        }
+        let rec = self.resolve_alias(alias, None).await?;
+        Ok(vault
+            .pin_or_verify(alias, rec.did, rec.key_hash, vec![])?
+            .clone())
+    }
 }
 
 /// 2-pass constant-memory chunked encryption helper:
@@ -947,8 +1124,95 @@ mod tests {
         SendClient::verify_matrix_endpoint(&mx_binding).unwrap();
 
         // Rogue Matrix Homeserver swapping key_hash is rejected
-        let mut tampered = mx_binding;
+        let mut tampered = mx_binding.clone();
         tampered.key_hash = alice.key_hash().unwrap();
         assert!(SendClient::verify_matrix_endpoint(&tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn tofu_vault_blocks_hijack_and_matrix_profile_fetch_works() {
+        use axum::{Json, Router, routing::get};
+        use send_crypto::cose::{sign_key_succession, sign_matrix_binding};
+
+        let alice = IdentityBundle::generate().unwrap();
+        let bob = IdentityBundle::generate().unwrap();
+        let bob_new = IdentityBundle::generate().unwrap();
+        let attacker = IdentityBundle::generate().unwrap();
+
+        let mx_binding = sign_matrix_binding(
+            MatrixEndpointBinding {
+                schema: "dev.sorane.send.endpoint.v1".into(),
+                matrix_id: "@bob:matrix.example.org".into(),
+                did: bob.signing.did.clone(),
+                key_hash: bob.key_hash().unwrap(),
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "independent".into(),
+                }],
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+
+        let payload_clone = mx_binding.clone();
+        let hs_app = Router::new().route(
+            "/_matrix/client/v3/profile/@bob:matrix.example.org/dev.sorane.send.endpoint",
+            get(move || {
+                let p = payload_clone.clone();
+                async move { Json(p) }
+            }),
+        );
+        let hs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hs_addr = hs_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(hs_listener, hs_app).await.unwrap();
+        });
+
+        let client = SendClient::new("https://unused.example");
+        assert!(matches!(
+            client.resolve_matrix_id("@bob:127.0.0.1").await,
+            Err(ClientError::UnsafeUrl(_))
+        ));
+
+        let fetched = client
+            .fetch_and_verify_matrix_profile(
+                &format!("http://{hs_addr}"),
+                "@bob:matrix.example.org",
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched.key_hash, bob.key_hash().unwrap());
+
+        // TOFU pins Bob's KeyHash on first use
+        let mut vault = TofuVault::new();
+        vault
+            .pin_or_verify(
+                "matrix:@bob:matrix.example.org",
+                fetched.did.clone(),
+                fetched.key_hash,
+                fetched.relays.clone(),
+            )
+            .unwrap();
+
+        // Hijack attempt (attacker replaces key_hash on Matrix/domain) is blocked!
+        let err = vault
+            .pin_or_verify(
+                "matrix:@bob:matrix.example.org",
+                attacker.signing.did.clone(),
+                attacker.key_hash().unwrap(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(matches!(err, ClientError::TofuKeyMismatch { .. }));
+
+        // Authorized rotation via KeySuccessionCert succeeds and updates pinned DID
+        let cert = sign_key_succession(&bob.signing, &bob_new.signing, 2, 1_800_000_000).unwrap();
+        let updated = vault
+            .apply_key_succession("matrix:@bob:matrix.example.org", &cert)
+            .unwrap();
+        assert_eq!(updated.did, bob_new.signing.did);
+        let _ = alice;
     }
 }
