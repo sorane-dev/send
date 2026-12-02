@@ -20,7 +20,9 @@ use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
 use rand_core::{OsRng, RngCore};
-use send_types::{DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, PublicJwk};
+use send_types::{
+    DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert, PublicJwk,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sha3::Sha3_256;
@@ -480,9 +482,8 @@ fn build_external_aad(
     doc_id: &str,
     content_type: &str,
     doc_sha256: Option<&str>,
-    call_id: Option<&str>,
 ) -> Result<Vec<u8>, CoseError> {
-    let mut fields = vec![
+    let fields = vec![
         Value::Text("sorane.delivery.v2".into()),
         Value::Text(sender_did.as_str().into()),
         Value::Text(recipient_did.as_str().into()),
@@ -490,13 +491,9 @@ fn build_external_aad(
         Value::Text(content_type.into()),
         Value::Text(doc_sha256.unwrap_or("").into()),
     ];
-    if let Some(cid) = call_id {
-        fields.push(Value::Text(cid.into()));
-    }
     Ok(encode_cbor(&Value::Array(fields))?)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn seal_delivery_envelope(
     sender: &Es256SigningKeyPair,
     recipient_manifest: &EndpointManifest,
@@ -504,7 +501,6 @@ pub fn seal_delivery_envelope(
     content_type: &str,
     payload: &DeliveryPayload,
     doc_sha256: Option<&str>,
-    call_id: Option<&str>,
     now_sec: u64,
 ) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
     verify_signed_manifest(recipient_manifest, now_sec)?;
@@ -515,7 +511,6 @@ pub fn seal_delivery_envelope(
         doc_id,
         content_type,
         doc_sha256,
-        call_id,
     )?;
 
     let payload_json =
@@ -669,7 +664,6 @@ pub fn open_delivery_envelope(
     recipient_keys: &[&EncryptionPrivateKey],
     expected_recipient_did: &DidJwk,
     doc_sha256: Option<&str>,
-    call_id: Option<&str>,
     now_sec: u64,
 ) -> Result<OpenedEnvelope, CoseError> {
     let hash: [u8; 32] = Sha256::digest(cose_bytes).into();
@@ -807,7 +801,6 @@ pub fn open_delivery_envelope(
         &doc_id,
         &content_type,
         doc_sha256,
-        call_id,
     )?;
     let enc_aad = encode_cbor(&Value::Array(vec![
         Value::Text("Encrypt".into()),
@@ -919,13 +912,95 @@ pub fn verify_signed_manifest(manifest: &EndpointManifest, now_sec: u64) -> Resu
     Ok(())
 }
 
+pub fn canonical_succession_payload(cert: &KeySuccessionCert) -> Result<Vec<u8>, CoseError> {
+    let mut cloned = cert.clone();
+    cloned.old_proof = None;
+    cloned.new_proof = None;
+    serde_json::to_vec(&cloned).map_err(|e| CoseError::Manifest(e.to_string()))
+}
+
+pub fn sign_key_succession(
+    old_key: &Es256SigningKeyPair,
+    new_key: &Es256SigningKeyPair,
+    seq: u64,
+    issued_at: u64,
+) -> Result<KeySuccessionCert, CoseError> {
+    if old_key.did == new_key.did {
+        return Err(CoseError::Manifest(
+            "old_did and new_did must differ".into(),
+        ));
+    }
+    let mut cert = KeySuccessionCert {
+        schema: "sorane.delivery.key_succession.v1".into(),
+        old_did: old_key.did.clone(),
+        new_did: new_key.did.clone(),
+        seq,
+        issued_at,
+        old_proof: None,
+        new_proof: None,
+    };
+    let payload = canonical_succession_payload(&cert)?;
+    let old_sig = sign_cose_sign1(
+        &payload,
+        old_key,
+        &format!("{}#root", old_key.did),
+        &[],
+        vec![],
+    )?;
+    let new_sig = sign_cose_sign1(
+        &payload,
+        new_key,
+        &format!("{}#root", new_key.did),
+        &[],
+        vec![],
+    )?;
+    cert.old_proof = Some(Base64UrlUnpadded::encode_string(&old_sig));
+    cert.new_proof = Some(Base64UrlUnpadded::encode_string(&new_sig));
+    Ok(cert)
+}
+
+pub fn verify_key_succession(cert: &KeySuccessionCert) -> Result<(), CoseError> {
+    if cert.schema != "sorane.delivery.key_succession.v1" {
+        return Err(CoseError::Manifest("invalid key succession schema".into()));
+    }
+    if cert.seq == 0 || cert.old_did == cert.new_did {
+        return Err(CoseError::Manifest("invalid key succession fields".into()));
+    }
+    let old_b64 = cert
+        .old_proof
+        .as_deref()
+        .ok_or_else(|| CoseError::Manifest("missing old_proof".into()))?;
+    let new_b64 = cert
+        .new_proof
+        .as_deref()
+        .ok_or_else(|| CoseError::Manifest("missing new_proof".into()))?;
+    let expected = canonical_succession_payload(cert)?;
+
+    let old_cose =
+        Base64UrlUnpadded::decode_vec(old_b64).map_err(|_| CoseError::InvalidSignature)?;
+    let old_pub = cert.old_did.decode_public_jwk()?;
+    let old_ver = verify_cose_sign1(&old_cose, &old_pub, &[])?;
+    if old_ver.payload != expected {
+        return Err(CoseError::InvalidSignature);
+    }
+
+    let new_cose =
+        Base64UrlUnpadded::decode_vec(new_b64).map_err(|_| CoseError::InvalidSignature)?;
+    let new_pub = cert.new_did.decode_public_jwk()?;
+    let new_ver = verify_cose_sign1(&new_cose, &new_pub, &[])?;
+    if new_ver.payload != expected {
+        return Err(CoseError::InvalidSignature);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use send_types::{ManifestEncryptionKey, RelayEndpoint};
+    use send_types::{DeliveryBody, ManifestEncryptionKey, RelayEndpoint};
 
     #[test]
-    fn xwing_sign_then_encrypt_roundtrip_and_call_id_binding() {
+    fn xwing_sign_then_encrypt_roundtrip_and_expiry_binding() {
         let sender = Es256SigningKeyPair::generate().unwrap();
         let recipient = Es256SigningKeyPair::generate().unwrap();
         let rec_xwing = EncryptionPrivateKey::generate_xwing("#enc-xwing");
@@ -972,10 +1047,7 @@ mod tests {
         let payload = DeliveryPayload {
             kind: "webrtc.answer".into(),
             filename: None,
-            text: Some("v=0".into()),
-            body_bytes: None,
-            blob_ref: None,
-            call_id: Some("call-1".into()),
+            body: DeliveryBody::Text { text: "v=0".into() },
             expires_at: Some(now + 30),
         };
         let (env_id, cose_bytes) = seal_delivery_envelope(
@@ -985,45 +1057,30 @@ mod tests {
             "application/json",
             &payload,
             None,
-            Some("call-1"),
             now,
         )
         .unwrap();
 
         // X-Wing key opens it
-        let opened = open_delivery_envelope(
-            &cose_bytes,
-            &[&rec_xwing],
-            &recipient.did,
-            None,
-            Some("call-1"),
-            now + 5,
-        )
-        .unwrap();
+        let opened =
+            open_delivery_envelope(&cose_bytes, &[&rec_xwing], &recipient.did, None, now + 5)
+                .unwrap();
         assert_eq!(opened.envelope_id, env_id);
         assert_eq!(opened.payload.kind, "webrtc.answer");
 
         // P-256 classical key MUST NOT open it (HNDL protection: X-Wing exclusive)
         assert!(
-            open_delivery_envelope(
-                &cose_bytes,
-                &[&rec_p256],
-                &recipient.did,
-                None,
-                Some("call-1"),
-                now + 5,
-            )
-            .is_err()
+            open_delivery_envelope(&cose_bytes, &[&rec_p256], &recipient.did, None, now + 5,)
+                .is_err()
         );
 
-        // Wrong call_id fails AAD
+        // Wrong doc_sha256 fails AAD
         assert!(
             open_delivery_envelope(
                 &cose_bytes,
                 &[&rec_xwing],
                 &recipient.did,
-                None,
-                Some("call-wrong"),
+                Some("deadbeef"),
                 now + 5,
             )
             .is_err()
@@ -1031,15 +1088,24 @@ mod tests {
 
         // Expired payload fails
         assert!(matches!(
-            open_delivery_envelope(
-                &cose_bytes,
-                &[&rec_xwing],
-                &recipient.did,
-                None,
-                Some("call-1"),
-                now + 60
-            ),
+            open_delivery_envelope(&cose_bytes, &[&rec_xwing], &recipient.did, None, now + 60),
             Err(CoseError::Expired)
         ));
+    }
+
+    #[test]
+    fn key_succession_cert_requires_both_old_and_new_signatures() {
+        let old_k = Es256SigningKeyPair::generate().unwrap();
+        let new_k = Es256SigningKeyPair::generate().unwrap();
+        let cert = sign_key_succession(&old_k, &new_k, 2, 1_800_000_000).unwrap();
+        verify_key_succession(&cert).unwrap();
+
+        let mut tampered = cert.clone();
+        tampered.seq = 3;
+        assert!(verify_key_succession(&tampered).is_err());
+
+        let mut same = cert;
+        same.new_did = same.old_did.clone();
+        assert!(verify_key_succession(&same).is_err());
     }
 }

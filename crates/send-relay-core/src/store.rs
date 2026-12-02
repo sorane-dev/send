@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use send_types::{
-    AliasBindingRecord, BlobId, DeliveryReceiptCredential, DeliveryThreadMessage,
-    DeliveryThreadRecord, DeliveryThreadStatus, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
+    AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
+    KeyHash,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_DELIVERY_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_SUBS_PER_BUCKET: usize = 8;
 pub const INBOX_PAGE_SIZE: usize = 8;
-pub const MAX_THREAD_PARTICIPANTS: usize = 16;
+pub const MAX_ENVELOPES_PER_BUCKET: usize = 1000;
 pub const MAX_FALLBACK_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -27,6 +27,14 @@ pub enum StoreError {
     ReceiptConflict,
     #[error("internal storage error: {0}")]
     Internal(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PurgeStats {
+    pub challenges: usize,
+    pub sessions: usize,
+    pub envelopes: usize,
+    pub blobs: usize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -39,24 +47,6 @@ pub enum AliasBindOutcome {
 #[derive(Clone, Debug)]
 pub enum AliasDeleteOutcome {
     Deleted,
-    NotFound,
-    Forbidden,
-}
-
-#[derive(Clone, Debug)]
-pub enum ThreadCreateOutcome {
-    Created(DeliveryThreadRecord),
-    AlreadyExists,
-    TooManyParticipants,
-}
-
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub enum ThreadAppendOutcome {
-    Appended {
-        thread: DeliveryThreadRecord,
-        message: DeliveryThreadMessage,
-    },
     NotFound,
     Forbidden,
 }
@@ -185,6 +175,7 @@ pub trait RelayStore: Send + Sync {
         recipient_bucket: &KeyHash,
         ids: &[EnvelopeId],
     ) -> Result<Vec<EnvelopeId>, StoreError>;
+    async fn count_inbox(&self, recipient_bucket: &KeyHash) -> Result<usize, StoreError>;
 
     async fn reserve_blob(
         &self,
@@ -238,27 +229,10 @@ pub trait RelayStore: Send + Sync {
         requester_did: &DidJwk,
     ) -> Result<AliasDeleteOutcome, StoreError>;
 
-    async fn create_thread(
-        &self,
-        thread: DeliveryThreadRecord,
-    ) -> Result<ThreadCreateOutcome, StoreError>;
-    async fn get_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<(DeliveryThreadRecord, Vec<DeliveryThreadMessage>)>, StoreError>;
-    async fn append_thread_message(
-        &self,
-        thread_id: &str,
-        message: DeliveryThreadMessage,
-        next_status: DeliveryThreadStatus,
-    ) -> Result<ThreadAppendOutcome, StoreError>;
-    async fn list_participant_threads(
-        &self,
-        participant: &KeyHash,
-    ) -> Result<Vec<DeliveryThreadRecord>, StoreError>;
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError>;
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError>;
     async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError>;
+    async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError>;
 }
 
 #[derive(Default)]
@@ -273,9 +247,6 @@ struct MemState {
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
     receipts: HashMap<EnvelopeId, DeliveryReceiptRecord>,
     aliases: HashMap<String, AliasBindingRecord>,
-    threads: HashMap<String, DeliveryThreadRecord>,
-    thread_messages: HashMap<String, Vec<DeliveryThreadMessage>>,
-    thread_index: HashMap<KeyHash, HashSet<String>>,
     oid4vp_nonces: HashSet<String>,
 }
 
@@ -439,6 +410,15 @@ impl RelayStore for MemoryRelayStore {
             }
         }
         Ok(removed)
+    }
+
+    async fn count_inbox(&self, recipient_bucket: &KeyHash) -> Result<usize, StoreError> {
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .envelopes
+            .values()
+            .filter(|e| &e.recipient_bucket == recipient_bucket)
+            .count())
     }
 
     async fn reserve_blob(
@@ -681,87 +661,6 @@ impl RelayStore for MemoryRelayStore {
         Ok(AliasDeleteOutcome::Deleted)
     }
 
-    async fn create_thread(
-        &self,
-        thread: DeliveryThreadRecord,
-    ) -> Result<ThreadCreateOutcome, StoreError> {
-        if thread.participants.len() > MAX_THREAD_PARTICIPANTS {
-            return Ok(ThreadCreateOutcome::TooManyParticipants);
-        }
-        let mut s = self.state.lock().unwrap();
-        if s.threads.contains_key(&thread.thread_id) {
-            return Ok(ThreadCreateOutcome::AlreadyExists);
-        }
-        for p in &thread.participants {
-            s.thread_index
-                .entry(*p)
-                .or_default()
-                .insert(thread.thread_id.clone());
-        }
-        s.thread_messages
-            .insert(thread.thread_id.clone(), Vec::new());
-        s.threads.insert(thread.thread_id.clone(), thread.clone());
-        Ok(ThreadCreateOutcome::Created(thread))
-    }
-
-    async fn get_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<(DeliveryThreadRecord, Vec<DeliveryThreadMessage>)>, StoreError> {
-        let s = self.state.lock().unwrap();
-        let Some(thread) = s.threads.get(thread_id).cloned() else {
-            return Ok(None);
-        };
-        let msgs = s
-            .thread_messages
-            .get(thread_id)
-            .cloned()
-            .unwrap_or_default();
-        Ok(Some((thread, msgs)))
-    }
-
-    async fn append_thread_message(
-        &self,
-        thread_id: &str,
-        message: DeliveryThreadMessage,
-        next_status: DeliveryThreadStatus,
-    ) -> Result<ThreadAppendOutcome, StoreError> {
-        let mut s = self.state.lock().unwrap();
-        let Some(thread) = s.threads.get_mut(thread_id) else {
-            return Ok(ThreadAppendOutcome::NotFound);
-        };
-        if !thread.participants.contains(&message.sender_bucket) {
-            return Ok(ThreadAppendOutcome::Forbidden);
-        }
-        thread.status = thread.status.join(next_status);
-        thread.updated_at = thread.updated_at.max(message.created_at);
-        let updated = thread.clone();
-        s.thread_messages
-            .entry(thread_id.to_string())
-            .or_default()
-            .push(message.clone());
-        Ok(ThreadAppendOutcome::Appended {
-            thread: updated,
-            message,
-        })
-    }
-
-    async fn list_participant_threads(
-        &self,
-        participant: &KeyHash,
-    ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
-        let s = self.state.lock().unwrap();
-        let Some(ids) = s.thread_index.get(participant) else {
-            return Ok(Vec::new());
-        };
-        let mut out: Vec<DeliveryThreadRecord> = ids
-            .iter()
-            .filter_map(|id| s.threads.get(id).cloned())
-            .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        Ok(out)
-    }
-
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         let mut s = self.state.lock().unwrap();
         Ok(s.oid4vp_nonces.insert(nonce.to_string()))
@@ -775,12 +674,47 @@ impl RelayStore for MemoryRelayStore {
     async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.state.lock().unwrap().blob_data.get(blob_id).cloned())
     }
+
+    async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError> {
+        let mut st = self.state.lock().unwrap();
+        let mut stats = PurgeStats::default();
+
+        let prev_ch = st.challenges.len();
+        st.challenges.retain(|_, (_, exp)| *exp > now_ms);
+        stats.challenges = prev_ch - st.challenges.len();
+
+        let prev_sess = st.sessions.len();
+        st.sessions.retain(|_, (_, _, exp)| *exp > now_ms);
+        stats.sessions = prev_sess - st.sessions.len();
+
+        let prev_env = st.envelopes.len();
+        st.envelopes
+            .retain(|_, env| env.received_at.saturating_add(DEFAULT_DELIVERY_TTL_MS) > now_ms);
+        stats.envelopes = prev_env - st.envelopes.len();
+
+        let expired_blobs: Vec<(BlobId, KeyHash, u64)> = st
+            .blobs
+            .iter()
+            .filter_map(|(id, (owner, _, sz, exp))| {
+                exp.filter(|&e| e <= now_ms).map(|_| (*id, *owner, *sz))
+            })
+            .collect();
+        for (id, owner, sz) in expired_blobs {
+            st.blobs.remove(&id);
+            st.blob_data.remove(&id);
+            if let Some(used) = st.owner_bytes.get_mut(&owner) {
+                *used = used.saturating_sub(sz);
+            }
+            stats.blobs += 1;
+        }
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use send_types::{AliasAttestation, DeliveryThreadStatus, Digest32, PublicJwk, TrustLevel};
+    use send_types::{AliasAttestation, Digest32, PublicJwk, TrustLevel};
 
     fn test_did() -> DidJwk {
         DidJwk::from_public_jwk(&PublicJwk::Ec {
@@ -901,21 +835,32 @@ mod tests {
             AliasDeleteOutcome::Deleted
         ));
 
-        let thr = DeliveryThreadRecord {
-            thread_id: "t1".into(),
-            procedure: "proc".into(),
-            participants: vec![b1, b2],
-            status: DeliveryThreadStatus::Submitted,
-            created_at: 10,
-            updated_at: 10,
-        };
-        assert!(matches!(
-            store.create_thread(thr).await.unwrap(),
-            ThreadCreateOutcome::Created(_)
-        ));
-        assert!(store.get_thread("t1").await.unwrap().is_some());
-        assert_eq!(store.list_participant_threads(&b1).await.unwrap().len(), 1);
         assert!(store.record_oid4vp_nonce("once").await.unwrap());
         assert!(!store.record_oid4vp_nonce("once").await.unwrap());
+
+        // Count inbox & purge expired
+        let eid2 = EnvelopeId(Digest32::from_bytes([9u8; 32]));
+        store
+            .put_envelopes(&b1, vec![(eid2, vec![1])], 100)
+            .await
+            .unwrap();
+        assert_eq!(store.count_inbox(&b1).await.unwrap(), 1);
+        store.put_challenge("exp_ch", &b1, 200).await.unwrap();
+        store.put_session("exp_sess", &did, &b1, 200).await.unwrap();
+        let bid2 = BlobId(Digest32::from_bytes([8u8; 32]));
+        store
+            .reserve_blob(&bid2, &b1, 50, 100, &[b2], Some(200))
+            .await
+            .unwrap();
+
+        let stats = store
+            .purge_expired(100 + DEFAULT_DELIVERY_TTL_MS)
+            .await
+            .unwrap();
+        assert_eq!(stats.challenges, 1);
+        assert_eq!(stats.sessions, 1);
+        assert_eq!(stats.envelopes, 1);
+        assert_eq!(stats.blobs, 1);
+        assert_eq!(store.count_inbox(&b1).await.unwrap(), 0);
     }
 }

@@ -340,20 +340,36 @@ pub struct BlobRef {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeliveryBody {
+    Text { text: String },
+    Inline { bytes_b64: String },
+    Blob { blob_ref: Box<BlobRef> },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeliveryPayload {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_bytes: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blob_ref: Option<BlobRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<String>,
+    pub body: DeliveryBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeySuccessionCert {
+    pub schema: String,
+    pub old_did: DidJwk,
+    pub new_did: DidJwk,
+    pub seq: u64,
+    pub issued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_proof: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -417,67 +433,6 @@ pub struct AliasBindingRecord {
     pub tenant_id: Option<String>,
     pub attestation: AliasAttestation,
     pub updated_at: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryThreadStatus {
-    Submitted,
-    NeedsClarification,
-    Escalated,
-    Resubmitted,
-    Accepted,
-}
-
-impl DeliveryThreadStatus {
-    fn rank(self) -> u8 {
-        match self {
-            Self::Submitted => 0,
-            Self::NeedsClarification => 1,
-            Self::Resubmitted => 2,
-            Self::Escalated => 3,
-            Self::Accepted => 4,
-        }
-    }
-
-    /// Monotone join-semilattice transition (`accepted` is absorbing).
-    pub fn join(self, other: Self) -> Self {
-        if self.rank() >= other.rank() {
-            self
-        } else {
-            other
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryThreadMessageKind {
-    Submission,
-    ValidationReport,
-    ClarificationRequest,
-    Handoff,
-    Acceptance,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct DeliveryThreadRecord {
-    pub thread_id: String,
-    pub procedure: String,
-    pub participants: Vec<KeyHash>,
-    pub status: DeliveryThreadStatus,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct DeliveryThreadMessage {
-    pub message_id: String,
-    pub thread_id: String,
-    pub sender_bucket: KeyHash,
-    pub kind: DeliveryThreadMessageKind,
-    pub envelope: String,
-    pub created_at: u64,
 }
 
 #[cfg(test)]

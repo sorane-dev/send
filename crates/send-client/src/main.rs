@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Compact CLI for Sorane Send (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `thread-*`).
+//! Compact CLI for Sorane Send (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`).
 
 use send_client::{IdentityBundle, SendClient};
-use send_types::{DeliveryThreadMessageKind, EnvelopeId, KeyHash};
+use send_types::{DeliveryBody, EnvelopeId, KeyHash};
 use std::process::ExitCode;
 
 fn print_usage() {
@@ -14,9 +14,7 @@ fn print_usage() {
   send-client inbox <keyfile.json> <relay_base_url>
   send-client ack <keyfile.json> <relay_base_url> <envelope_id>
   send-client alias-bind <keyfile.json> <relay_base_url> <alias> [display_name]
-  send-client alias-resolve <relay_base_url> <alias> [bearer_token]
-  send-client thread-create <keyfile.json> <relay_base_url> <procedure> <participant_key_hash...>
-  send-client thread-post <keyfile.json> <relay_base_url> <thread_id> <kind> <envelope>"
+  send-client alias-resolve <relay_base_url> <alias> [bearer_token]"
     );
 }
 
@@ -78,10 +76,15 @@ async fn main() -> ExitCode {
                 let summary: Vec<_> = items
                     .iter()
                     .map(|it| {
+                        let text = match &it.payload.body {
+                            DeliveryBody::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        };
                         serde_json::json!({
                             "envelope_id": it.envelope_id,
                             "sender_did": it.sender_did,
-                            "text": it.payload.text,
+                            "kind": it.payload.kind,
+                            "text": text,
                             "received_at": it.received_at,
                         })
                     })
@@ -113,34 +116,6 @@ async fn main() -> ExitCode {
                 let token = args.get(4).map(String::as_str);
                 let client = SendClient::new(relay);
                 let out = client.resolve_alias(alias, token).await?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            }
-            "thread-create" => {
-                let path = args.get(2).ok_or("missing <keyfile.json>")?;
-                let relay = args.get(3).ok_or("missing <relay_base_url>")?;
-                let procedure = args.get(4).ok_or("missing <procedure>")?;
-                let mut participants = Vec::new();
-                for raw in args.iter().skip(5) {
-                    participants.push(raw.parse::<KeyHash>()?);
-                }
-                let id = IdentityBundle::load_from_file(path)?;
-                let client = SendClient::new(relay);
-                let out = client.create_thread(&id, procedure, &participants).await?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            }
-            "thread-post" => {
-                let path = args.get(2).ok_or("missing <keyfile.json>")?;
-                let relay = args.get(3).ok_or("missing <relay_base_url>")?;
-                let thread_id = args.get(4).ok_or("missing <thread_id>")?;
-                let kind_str = args.get(5).ok_or("missing <kind>")?;
-                let envelope = args.get(6).ok_or("missing <envelope>")?;
-                let kind: DeliveryThreadMessageKind =
-                    serde_json::from_value(serde_json::Value::String(kind_str.clone()))?;
-                let id = IdentityBundle::load_from_file(path)?;
-                let client = SendClient::new(relay);
-                let out = client
-                    .post_thread_message(&id, thread_id, kind, envelope)
-                    .await?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
             }
             _ => {

@@ -3,7 +3,7 @@
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,29 +12,29 @@ use axum::{Json, Router};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use send_crypto::cose::{Es256SigningKeyPair, key_hash_from_did, verify_signed_manifest};
+use send_crypto::cose::{
+    Es256SigningKeyPair, key_hash_from_did, verify_key_succession, verify_signed_manifest,
+};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_crypto::sigv4::{S3PresignConfig, presign_s3_url};
 use send_relay_core::directory::{is_blind_alias, is_reserved_alias_prefix, normalize_alias_key};
 use send_relay_core::ssrf::validate_notification_url;
 use send_relay_core::store::{
     AliasBindOutcome, AliasDeleteOutcome, BlobOutcome, CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS,
-    INBOX_PAGE_SIZE, MAX_COSE_BINARY_BYTES, MAX_FALLBACK_BLOB_BYTES, MAX_PRESIGN_BLOB_BYTES,
-    MAX_THREAD_PARTICIPANTS, NotificationChannel, NotificationSubscription, RelayStore,
-    ThreadAppendOutcome, ThreadCreateOutcome,
+    INBOX_PAGE_SIZE, MAX_COSE_BINARY_BYTES, MAX_ENVELOPES_PER_BUCKET, MAX_FALLBACK_BLOB_BYTES,
+    MAX_PRESIGN_BLOB_BYTES, NotificationChannel, NotificationSubscription, RelayStore,
 };
 use send_relay_core::stream::{StreamEvent, StreamHub};
 use send_relay_core::verify_challenge_credentials;
 use send_types::{
-    AliasAttestation, AliasBindingRecord, BlobId, DeliveryReceiptCredential, DeliveryThreadMessage,
-    DeliveryThreadMessageKind, DeliveryThreadRecord, DeliveryThreadStatus, DidJwk, Digest32,
-    EndpointManifest, EnvelopeId, KeyHash, TrustLevel,
+    AliasAttestation, AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, Digest32,
+    EndpointManifest, EnvelopeId, KeyHash, KeySuccessionCert, TrustLevel,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -138,14 +138,58 @@ async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "service": "send-relay-rs", "storage": "sqlite" }))
 }
 
+#[derive(Clone)]
+pub struct RateLimiter {
+    max_requests: u32,
+    window_ms: u64,
+    buckets: Arc<Mutex<HashMap<String, (u32, u64)>>>,
+}
+
+impl RateLimiter {
+    pub fn new(max_requests: u32, window_ms: u64) -> Self {
+        Self {
+            max_requests,
+            window_ms,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn allow(&self, key: &str, now_ms: u64) -> bool {
+        let mut guard = self.buckets.lock().unwrap();
+        if guard.len() > 10_000 {
+            guard.retain(|_, (_, reset_at)| *reset_at > now_ms);
+        }
+        let entry = guard
+            .entry(key.to_string())
+            .or_insert((0, now_ms.saturating_add(self.window_ms)));
+        if now_ms >= entry.1 {
+            *entry = (1, now_ms.saturating_add(self.window_ms));
+            return true;
+        }
+        if entry.0 >= self.max_requests {
+            return false;
+        }
+        entry.0 += 1;
+        true
+    }
+}
+
 #[derive(Deserialize)]
 struct ChallengeQuery {
     recipient_bucket: KeyHash,
 }
 
-async fn get_challenge(State(state): State<AppState>, Query(q): Query<ChallengeQuery>) -> Response {
+async fn get_challenge(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
+    Query(q): Query<ChallengeQuery>,
+) -> Response {
+    let ms = now_ms();
+    if !limiter.allow(&format!("challenge:{}", q.recipient_bucket), ms) {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded");
+    }
     let nonce = random_hex(16);
-    let exp = now_ms() + CHALLENGE_TTL_MS;
+    let exp = ms + CHALLENGE_TTL_MS;
     if state
         .store
         .put_challenge(&nonce, &q.recipient_bucket, exp)
@@ -230,6 +274,52 @@ async fn get_manifest(State(state): State<AppState>, Path(key_hash): Path<KeyHas
     match state.store.get_manifest(&key_hash).await {
         Ok(Some(m)) => Json(m).into_response(),
         Ok(None) => err_json(StatusCode::NOT_FOUND, "manifest_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ManifestSuccessionReq {
+    cert: KeySuccessionCert,
+    new_manifest: EndpointManifest,
+}
+
+async fn post_manifest_succeed(
+    State(state): State<AppState>,
+    Path(key_hash): Path<KeyHash>,
+    Json(req): Json<ManifestSuccessionReq>,
+) -> Response {
+    if verify_key_succession(&req.cert).is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_key_succession_cert");
+    }
+    let Ok(old_hash) = key_hash_from_did(&req.cert.old_did) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_old_did");
+    };
+    if old_hash != key_hash {
+        return err_json(StatusCode::FORBIDDEN, "key_hash_mismatch");
+    }
+    if req.new_manifest.subject_did != req.cert.new_did {
+        return err_json(StatusCode::BAD_REQUEST, "new_did_mismatch");
+    }
+    let sec = now_ms() / 1000;
+    if verify_signed_manifest(&req.new_manifest, sec).is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_manifest_signature");
+    }
+    if let Ok(Some(existing)) = state.store.get_manifest(&key_hash).await
+        && existing.subject_did != req.cert.old_did
+        && existing.subject_did != req.cert.new_did
+    {
+        return err_json(StatusCode::FORBIDDEN, "existing_subject_did_mismatch");
+    }
+    match state.store.put_manifest(&key_hash, &req.new_manifest).await {
+        Ok(true) => Json(serde_json::json!({
+            "ok": true,
+            "key_hash": key_hash,
+            "new_did": req.cert.new_did,
+            "seq": req.new_manifest.seq,
+        }))
+        .into_response(),
+        Ok(false) => err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
 }
@@ -739,7 +829,12 @@ struct SubmitJsonReq {
     items: Vec<SubmitJsonItem>,
 }
 
-async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_submit(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let sender_bucket =
         if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
             match authenticate_headers(&state, &headers, None).await {
@@ -814,6 +909,16 @@ async fn post_submit(State(state): State<AppState>, headers: HeaderMap, body: By
     }
 
     let ms = now_ms();
+    if !limiter.allow(&format!("submit:{recipient_bucket}"), ms) {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded");
+    }
+    match state.store.count_inbox(&recipient_bucket).await {
+        Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
+            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_full");
+        }
+        Ok(_) => {}
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
     let Ok((accepted, duplicates)) = state
         .store
@@ -1520,153 +1625,8 @@ async fn get_resolve_alias(
     }
 }
 
-#[derive(Deserialize)]
-struct CreateThreadRequest {
-    #[serde(default)]
-    thread_id: Option<String>,
-    procedure: String,
-    participants: Vec<KeyHash>,
-}
-
-#[derive(Deserialize)]
-struct ThreadQuery {
-    thread_id: String,
-}
-
-#[derive(Deserialize)]
-struct AppendThreadMessageRequest {
-    thread_id: String,
-    kind: DeliveryThreadMessageKind,
-    envelope: String,
-    #[serde(default)]
-    next_status: Option<DeliveryThreadStatus>,
-}
-
-async fn post_create_thread(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateThreadRequest>,
-) -> Response {
-    let (_, auth_bucket) = match authenticate_headers(&state, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let mut participants = Vec::with_capacity(req.participants.len() + 1);
-    participants.push(auth_bucket);
-    for p in req.participants {
-        if !participants.contains(&p) {
-            participants.push(p);
-        }
-    }
-    if participants.len() > MAX_THREAD_PARTICIPANTS {
-        return err_json(StatusCode::BAD_REQUEST, "too_many_participants");
-    }
-    let thread_id = req
-        .thread_id
-        .unwrap_or_else(|| format!("thr_{}", random_hex(16)));
-    let now = now_ms();
-    let thread = DeliveryThreadRecord {
-        thread_id,
-        procedure: req.procedure,
-        participants,
-        status: DeliveryThreadStatus::Submitted,
-        created_at: now,
-        updated_at: now,
-    };
-    match state.store.create_thread(thread).await {
-        Ok(ThreadCreateOutcome::Created(rec)) => (StatusCode::CREATED, Json(rec)).into_response(),
-        Ok(ThreadCreateOutcome::AlreadyExists) => {
-            err_json(StatusCode::CONFLICT, "thread_already_exists")
-        }
-        Ok(ThreadCreateOutcome::TooManyParticipants) => {
-            err_json(StatusCode::BAD_REQUEST, "too_many_participants")
-        }
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
-}
-
-async fn get_thread(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<ThreadQuery>,
-) -> Response {
-    let (_, auth_bucket) = match authenticate_headers(&state, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    match state.store.get_thread(&q.thread_id).await {
-        Ok(Some((thread, messages))) => {
-            if !thread.participants.contains(&auth_bucket) {
-                return err_json(StatusCode::FORBIDDEN, "thread_forbidden");
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "thread": thread, "messages": messages })),
-            )
-                .into_response()
-        }
-        Ok(None) => err_json(StatusCode::NOT_FOUND, "thread_not_found"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
-}
-
-async fn post_thread_message(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<AppendThreadMessageRequest>,
-) -> Response {
-    let (_, auth_bucket) = match authenticate_headers(&state, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let next_status = req.next_status.unwrap_or(match req.kind {
-        DeliveryThreadMessageKind::Submission => DeliveryThreadStatus::Submitted,
-        DeliveryThreadMessageKind::ValidationReport => DeliveryThreadStatus::Submitted,
-        DeliveryThreadMessageKind::ClarificationRequest => DeliveryThreadStatus::NeedsClarification,
-        DeliveryThreadMessageKind::Handoff => DeliveryThreadStatus::Escalated,
-        DeliveryThreadMessageKind::Acceptance => DeliveryThreadStatus::Accepted,
-    });
-    let now = now_ms();
-    let message = DeliveryThreadMessage {
-        message_id: format!("msg_{}", random_hex(12)),
-        thread_id: req.thread_id.clone(),
-        sender_bucket: auth_bucket,
-        kind: req.kind,
-        envelope: req.envelope,
-        created_at: now,
-    };
-    match state
-        .store
-        .append_thread_message(&req.thread_id, message, next_status)
-        .await
-    {
-        Ok(ThreadAppendOutcome::Appended { thread, message }) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "thread": thread, "message": message })),
-        )
-            .into_response(),
-        Ok(ThreadAppendOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "thread_not_found"),
-        Ok(ThreadAppendOutcome::Forbidden) => err_json(StatusCode::FORBIDDEN, "thread_forbidden"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
-}
-
-async fn get_threads_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (_, auth_bucket) = match authenticate_headers(&state, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    match state.store.list_participant_threads(&auth_bucket).await {
-        Ok(threads) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "threads": threads })),
-        )
-            .into_response(),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
-}
-
 pub fn build_router(state: AppState) -> Router {
+    let limiter = Arc::new(RateLimiter::new(120, 60_000));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/delivery/v1/challenge", get(get_challenge))
@@ -1674,6 +1634,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/delivery/v1/manifests/{key_hash}",
             get(get_manifest).put(put_manifest),
+        )
+        .route(
+            "/api/delivery/v1/manifests/{key_hash}/succeed",
+            post(post_manifest_succeed),
         )
         .route(
             "/api/delivery/v1/blobs/presign-upload",
@@ -1716,15 +1680,7 @@ pub fn build_router(state: AppState) -> Router {
             post(post_bind_alias).delete(delete_bind_alias),
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
-        .route(
-            "/api/delivery/v1/threads",
-            post(post_create_thread).get(get_thread),
-        )
-        .route(
-            "/api/delivery/v1/threads/message",
-            post(post_thread_message),
-        )
-        .route("/api/delivery/v1/threads/list", get(get_threads_list))
+        .layer(Extension(limiter))
         .with_state(state)
 }
 
@@ -1737,9 +1693,9 @@ mod tests {
     use http_body_util::BodyExt;
     use send_crypto::cose::{
         EncryptionPrivateKey, open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1,
-        sign_manifest,
+        sign_key_succession, sign_manifest,
     };
-    use send_types::{DeliveryPayload, ManifestEncryptionKey, RelayEndpoint};
+    use send_types::{DeliveryBody, DeliveryPayload, ManifestEncryptionKey, RelayEndpoint};
     use tower::ServiceExt;
 
     async fn call_json(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -1901,13 +1857,11 @@ mod tests {
             &DeliveryPayload {
                 kind: "document".into(),
                 filename: Some("notice.txt".into()),
-                text: Some("Hello Rust!".into()),
-                body_bytes: None,
-                blob_ref: None,
-                call_id: None,
+                body: DeliveryBody::Text {
+                    text: "Hello Rust!".into(),
+                },
                 expires_at: None,
             },
-            None,
             None,
             now_sec,
         )
@@ -1942,16 +1896,13 @@ mod tests {
         let env_str = inbox_json["items"][0]["envelope"].as_str().unwrap();
         let raw_cose =
             Base64UrlUnpadded::decode_vec(env_str.strip_prefix("sdd1:").unwrap()).unwrap();
-        let opened = open_delivery_envelope(
-            &raw_cose,
-            &[&rec_xwing],
-            &recipient.did,
-            None,
-            None,
-            now_sec,
-        )
-        .unwrap();
-        assert_eq!(opened.payload.text.as_deref(), Some("Hello Rust!"));
+        let opened =
+            open_delivery_envelope(&raw_cose, &[&rec_xwing], &recipient.did, None, now_sec)
+                .unwrap();
+        assert!(matches!(
+            opened.payload.body,
+            DeliveryBody::Text { ref text } if text == "Hello Rust!"
+        ));
 
         let rec_vc = issue_receipt_credential(
             "RecipientReceiptCredential",
@@ -2229,122 +2180,80 @@ mod tests {
         let (st_del_alice, _) = call_json(&app, del_alice.body(Body::empty()).unwrap()).await;
         assert_eq!(st_del_alice, StatusCode::OK);
 
-        // 5. Threads: >16 participants rejected, monotone status, participant ACL
-        let bob_bucket = key_hash_from_did(&bob.did).unwrap();
-        let mut too_many = Vec::new();
-        for _ in 0..16 {
-            let k = Es256SigningKeyPair::generate().unwrap();
-            too_many.push(key_hash_from_did(&k.did).unwrap());
-        }
-        let hdrs_a3 = auth_headers(&app, &alice).await;
-        let mut req_many = Request::builder()
-            .method("POST")
-            .uri("/api/delivery/v1/threads")
-            .header("content-type", "application/json");
-        for (k, v) in &hdrs_a3 {
-            req_many = req_many.header(*k, v);
-        }
-        let (st_many, _) = call_json(
+        // 5. KeySuccessionCert rotation (/manifests/{key_hash}/succeed) & RateLimiter
+        let alice_bucket = key_hash_from_did(&alice.did).unwrap();
+        let now_sec = now_ms() / 1000;
+        let m_old = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: alice.did.clone(),
+                seq: 1,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![],
+                signing_keys: vec![],
+                relays: vec![],
+                submission_policy: None,
+                proof: None,
+            },
+            &alice,
+        )
+        .unwrap();
+        let (st_m1, _) = call_json(
             &app,
-            req_many
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/manifests/{alice_bucket}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&m_old).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK);
+
+        let alice_new = Es256SigningKeyPair::generate().unwrap();
+        let cert = sign_key_succession(&alice, &alice_new, 2, now_sec).unwrap();
+        let m_new = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: alice_new.did.clone(),
+                seq: 2,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![],
+                signing_keys: vec![],
+                relays: vec![],
+                submission_policy: None,
+                proof: None,
+            },
+            &alice_new,
+        )
+        .unwrap();
+        let (st_succ, succ_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/delivery/v1/manifests/{alice_bucket}/succeed"))
+                .header("content-type", "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "procedure": "jp.nta.tax.v1",
-                        "participants": too_many
+                        "cert": cert,
+                        "new_manifest": m_new,
                     })
                     .to_string(),
                 ))
                 .unwrap(),
         )
         .await;
-        assert_eq!(st_many, StatusCode::BAD_REQUEST);
+        assert_eq!(st_succ, StatusCode::OK);
+        assert_eq!(succ_json["new_did"], alice_new.did.as_str());
 
-        let hdrs_a4 = auth_headers(&app, &alice).await;
-        let mut req_thr = Request::builder()
-            .method("POST")
-            .uri("/api/delivery/v1/threads")
-            .header("content-type", "application/json");
-        for (k, v) in &hdrs_a4 {
-            req_thr = req_thr.header(*k, v);
-        }
-        let (st_thr, thr_json) = call_json(
-            &app,
-            req_thr
-                .body(Body::from(
-                    serde_json::json!({
-                        "procedure": "jp.nta.tax.v1",
-                        "participants": [bob_bucket]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st_thr, StatusCode::CREATED);
-        let thread_id = thr_json["thread_id"].as_str().unwrap().to_owned();
-
-        // Non-participant Charlie -> 403
-        let hdrs_c = auth_headers(&app, &charlie).await;
-        let mut req_c = Request::builder()
-            .method("GET")
-            .uri(format!("/api/delivery/v1/threads?thread_id={thread_id}"));
-        for (k, v) in &hdrs_c {
-            req_c = req_c.header(*k, v);
-        }
-        let (st_c, _) = call_json(&app, req_c.body(Body::empty()).unwrap()).await;
-        assert_eq!(st_c, StatusCode::FORBIDDEN);
-
-        // Bob posts Acceptance -> status becomes accepted
-        let hdrs_b3 = auth_headers(&app, &bob).await;
-        let mut req_acc = Request::builder()
-            .method("POST")
-            .uri("/api/delivery/v1/threads/message")
-            .header("content-type", "application/json");
-        for (k, v) in &hdrs_b3 {
-            req_acc = req_acc.header(*k, v);
-        }
-        let (st_acc, acc_json) = call_json(
-            &app,
-            req_acc
-                .body(Body::from(
-                    serde_json::json!({
-                        "thread_id": thread_id,
-                        "kind": "acceptance",
-                        "envelope": "cose-b64-1"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st_acc, StatusCode::OK);
-        assert_eq!(acc_json["thread"]["status"], "accepted");
-
-        // Alice posts ClarificationRequest -> monotone join keeps accepted
-        let hdrs_a5 = auth_headers(&app, &alice).await;
-        let mut req_clar = Request::builder()
-            .method("POST")
-            .uri("/api/delivery/v1/threads/message")
-            .header("content-type", "application/json");
-        for (k, v) in &hdrs_a5 {
-            req_clar = req_clar.header(*k, v);
-        }
-        let (st_clar, clar_json) = call_json(
-            &app,
-            req_clar
-                .body(Body::from(
-                    serde_json::json!({
-                        "thread_id": thread_id,
-                        "kind": "clarification_request",
-                        "envelope": "cose-b64-2"
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st_clar, StatusCode::OK);
-        assert_eq!(clar_json["thread"]["status"], "accepted");
+        let rl = RateLimiter::new(2, 60_000);
+        assert!(rl.allow("k1", 1000));
+        assert!(rl.allow("k1", 1001));
+        assert!(!rl.allow("k1", 1002));
+        assert!(rl.allow("k1", 61_000));
+        let _ = charlie;
     }
 
     #[tokio::test]
@@ -2491,13 +2400,11 @@ mod tests {
             &DeliveryPayload {
                 kind: "text".into(),
                 filename: None,
-                text: Some("gated".into()),
-                body_bytes: None,
-                blob_ref: None,
-                call_id: None,
+                body: DeliveryBody::Text {
+                    text: "gated".into(),
+                },
                 expires_at: None,
             },
-            None,
             None,
             now_sec,
         )

@@ -12,8 +12,8 @@ use send_crypto::cose::{
 use send_crypto::receipt::issue_receipt_credential;
 use send_relay_core::ssrf::validate_notification_url;
 use send_types::{
-    AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryPayload, DeliveryReceiptCredential,
-    DeliveryThreadMessageKind, DeliveryThreadRecord, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
+    AliasBindingRecord, BlobHostingMode, BlobRef, DeliveryBody, DeliveryPayload,
+    DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
     ManifestEncryptionKey, RelayEndpoint, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
@@ -239,10 +239,9 @@ impl SendClient {
         let payload = DeliveryPayload {
             kind: "text".into(),
             filename: None,
-            text: Some(text.to_string()),
-            body_bytes: None,
-            blob_ref: None,
-            call_id: None,
+            body: DeliveryBody::Text {
+                text: text.to_string(),
+            },
             expires_at: None,
         };
         let (eid, cose_bytes) = seal_delivery_envelope(
@@ -252,36 +251,57 @@ impl SendClient {
             "text/plain; charset=utf-8",
             &payload,
             None,
-            None,
             now,
         )?;
-        let url = format!("{}/submit", self.relay_base);
-        let resp = self
-            .http
-            .post(&url)
-            .header(CONTENT_TYPE, "application/cose")
-            .header("x-delivery-recipient-bucket", recipient.to_string())
-            .body(cose_bytes)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ClientError::RelayStatus {
-                status: status.as_u16(),
-                body: resp.text().await.unwrap_or_default(),
-            });
+
+        let mut relay_urls: Vec<(u32, String)> = manifest
+            .relays
+            .iter()
+            .map(|r| (r.priority, r.url.trim_end_matches('/').to_string()))
+            .collect();
+        relay_urls.sort_by_key(|(prio, _)| *prio);
+        if relay_urls.is_empty() {
+            relay_urls.push((1, self.relay_base.clone()));
         }
-        let json: serde_json::Value = resp.json().await?;
-        let submission_receipt = json
-            .get("submission_receipt")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?;
-        Ok(SendResult {
-            envelope_id: eid,
-            submission_receipt,
-        })
+
+        let mut last_err: Option<ClientError> = None;
+        for (_, base) in relay_urls {
+            let url = format!("{base}/submit");
+            match self
+                .http
+                .post(&url)
+                .header(CONTENT_TYPE, "application/cose")
+                .header("x-delivery-recipient-bucket", recipient.to_string())
+                .body(cose_bytes.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        let json: serde_json::Value = resp.json().await?;
+                        let submission_receipt = json
+                            .get("submission_receipt")
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                            .map(serde_json::from_value)
+                            .transpose()?;
+                        return Ok(SendResult {
+                            envelope_id: eid,
+                            submission_receipt,
+                        });
+                    }
+                    last_err = Some(ClientError::RelayStatus {
+                        status: status.as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                Err(e) => {
+                    last_err = Some(ClientError::Http(e));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ClientError::Malformed("no relay available".into())))
     }
 
     pub async fn fetch_inbox(
@@ -328,7 +348,6 @@ impl SendClient {
                     &cose_bytes,
                     &[&recipient.encryption],
                     &recipient.signing.did,
-                    None,
                     None,
                     now,
                 )?;
@@ -433,64 +452,6 @@ impl SendClient {
             req = req.bearer_auth(tok);
         }
         let resp = req.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ClientError::RelayStatus {
-                status: status.as_u16(),
-                body: resp.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(resp.json().await?)
-    }
-
-    pub async fn create_thread(
-        &self,
-        id: &IdentityBundle,
-        procedure: &str,
-        participants: &[KeyHash],
-    ) -> Result<DeliveryThreadRecord, ClientError> {
-        let headers = self.auth_headers(&id.signing).await?;
-        let url = format!("{}/threads", self.relay_base);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&serde_json::json!({
-                "procedure": procedure,
-                "participants": participants,
-            }))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(ClientError::RelayStatus {
-                status: status.as_u16(),
-                body: resp.text().await.unwrap_or_default(),
-            });
-        }
-        Ok(resp.json().await?)
-    }
-
-    pub async fn post_thread_message(
-        &self,
-        id: &IdentityBundle,
-        thread_id: &str,
-        kind: DeliveryThreadMessageKind,
-        envelope: &str,
-    ) -> Result<serde_json::Value, ClientError> {
-        let headers = self.auth_headers(&id.signing).await?;
-        let url = format!("{}/threads/message", self.relay_base);
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&serde_json::json!({
-                "thread_id": thread_id,
-                "kind": kind,
-                "envelope": envelope,
-            }))
-            .send()
-            .await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -671,10 +632,10 @@ mod tests {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].envelope_id, sent.envelope_id);
         assert_eq!(inbox[0].sender_did, alice.signing.did);
-        assert_eq!(
-            inbox[0].payload.text.as_deref(),
-            Some("hello strict rust e2e")
-        );
+        assert!(matches!(
+            inbox[0].payload.body,
+            DeliveryBody::Text { ref text } if text == "hello strict rust e2e"
+        ));
 
         let ack = client.ack_envelope(&bob, &sent.envelope_id).await.unwrap();
         assert_eq!(ack["removed"], 1);
@@ -682,7 +643,7 @@ mod tests {
         let inbox_after = client.fetch_inbox(&bob).await.unwrap();
         assert!(inbox_after.is_empty());
 
-        // Profile A & B via SendClient
+        // Profile A via SendClient
         let bound = client
             .bind_alias(&alice, "local:alice-cli", Some("Alice CLI"))
             .await
@@ -690,21 +651,99 @@ mod tests {
         assert_eq!(bound.alias_key, "local:alice-cli");
         let resolved = client.resolve_alias("local:alice-cli", None).await.unwrap();
         assert_eq!(resolved.did, alice.signing.did);
+    }
 
-        let thr = client
-            .create_thread(&alice, "jp.nta.tax.v1", &[bob_bucket])
+    #[tokio::test]
+    async fn multi_relay_failover_routes_to_healthy_secondary_relay() {
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secondary_base = format!("http://{addr}/api/delivery/v1");
+
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: secondary_base.clone(),
+            blind_read_token: None,
+            notification_hosts: std::collections::HashSet::new(),
+        };
+        let app = build_router(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Allocate an unused port for dead primary relay
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_primary_base = format!("http://{dead_addr}/api/delivery/v1");
+
+        let alice = IdentityBundle::generate().unwrap();
+        let bob = IdentityBundle::generate().unwrap();
+        let bob_bucket = bob.key_hash().unwrap();
+
+        // Bob publishes manifest on secondary with dead primary at priority 1, healthy secondary at priority 2
+        let now = now_sec();
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: bob.signing.did.clone(),
+                seq: 1,
+                updated_at: now,
+                expires_at: now + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: bob.encryption.id().into(),
+                    alg: bob.encryption.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: bob.encryption.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                relays: vec![
+                    RelayEndpoint {
+                        priority: 1,
+                        url: dead_primary_base,
+                        provider: "dead-primary".into(),
+                    },
+                    RelayEndpoint {
+                        priority: 2,
+                        url: secondary_base.clone(),
+                        provider: "healthy-secondary".into(),
+                    },
+                ],
+                submission_policy: None,
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+
+        let client = SendClient::new(&secondary_base);
+        let resp = reqwest::Client::new()
+            .put(format!("{secondary_base}/manifests/{bob_bucket}"))
+            .json(&manifest)
+            .send()
             .await
             .unwrap();
-        let msg_res = client
-            .post_thread_message(
-                &bob,
-                &thr.thread_id,
-                DeliveryThreadMessageKind::Acceptance,
-                "sdd1:ok",
-            )
+        assert!(resp.status().is_success());
+
+        let sent = client
+            .send_text(&alice, &bob_bucket, "failover ok")
             .await
             .unwrap();
-        assert_eq!(msg_res["thread"]["status"], "accepted");
+        let inbox = client.fetch_inbox(&bob).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].envelope_id, sent.envelope_id);
+        assert!(matches!(
+            inbox[0].payload.body,
+            DeliveryBody::Text { ref text } if text == "failover ok"
+        ));
     }
 
     #[tokio::test]

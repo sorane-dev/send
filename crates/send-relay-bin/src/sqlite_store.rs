@@ -5,12 +5,12 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use send_relay_core::store::{
     AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta, BlobOutcome,
-    DeliveryReceiptRecord, MAX_SUBS_PER_BUCKET, MAX_THREAD_PARTICIPANTS, NotificationSubscription,
-    RelayStore, StoreError, StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
+    DEFAULT_DELIVERY_TTL_MS, DeliveryReceiptRecord, MAX_SUBS_PER_BUCKET, NotificationSubscription,
+    PurgeStats, RelayStore, StoreError, StoredEnvelope,
 };
 use send_types::{
-    AliasBindingRecord, BlobId, DeliveryReceiptCredential, DeliveryThreadMessage,
-    DeliveryThreadRecord, DeliveryThreadStatus, DidJwk, EndpointManifest, EnvelopeId, KeyHash,
+    AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
+    KeyHash,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -71,24 +71,6 @@ impl SqliteRelayStore {
                 alias_key TEXT PRIMARY KEY,
                 did TEXT NOT NULL,
                 record_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS threads (
-                thread_id TEXT PRIMARY KEY,
-                updated_at INTEGER NOT NULL,
-                record_json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS thread_messages (
-                message_id TEXT PRIMARY KEY,
-                thread_id TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                message_json TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_thread_messages_thread_created
-                ON thread_messages (thread_id, created_at);
-            CREATE TABLE IF NOT EXISTS thread_index (
-                participant TEXT NOT NULL,
-                thread_id TEXT NOT NULL,
-                PRIMARY KEY (participant, thread_id)
             );
             CREATE TABLE IF NOT EXISTS oid4vp_nonces (
                 nonce TEXT PRIMARY KEY
@@ -350,6 +332,18 @@ impl RelayStore for SqliteRelayStore {
             }
         }
         Ok(removed)
+    }
+
+    async fn count_inbox(&self, recipient_bucket: &KeyHash) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM envelopes WHERE recipient_bucket = ?1",
+                params![recipient_bucket.0.to_hex()],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(count.max(0) as usize)
     }
 
     async fn reserve_blob(
@@ -712,156 +706,6 @@ impl RelayStore for SqliteRelayStore {
         Ok(AliasDeleteOutcome::Deleted)
     }
 
-    async fn create_thread(
-        &self,
-        thread: DeliveryThreadRecord,
-    ) -> Result<ThreadCreateOutcome, StoreError> {
-        if thread.participants.len() > MAX_THREAD_PARTICIPANTS {
-            return Ok(ThreadCreateOutcome::TooManyParticipants);
-        }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM threads WHERE thread_id = ?1",
-                params![thread.thread_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if exists.is_some() {
-            return Ok(ThreadCreateOutcome::AlreadyExists);
-        }
-        let json =
-            serde_json::to_string(&thread).map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO threads (thread_id, updated_at, record_json) VALUES (?1, ?2, ?3)",
-            params![thread.thread_id, thread.updated_at as i64, json],
-        )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        for p in &thread.participants {
-            tx.execute(
-                "INSERT OR IGNORE INTO thread_index (participant, thread_id) VALUES (?1, ?2)",
-                params![p.0.to_hex(), thread.thread_id],
-            )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        }
-        tx.commit()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(ThreadCreateOutcome::Created(thread))
-    }
-
-    async fn get_thread(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<(DeliveryThreadRecord, Vec<DeliveryThreadMessage>)>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT record_json FROM threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some(thread_json) = json else {
-            return Ok(None);
-        };
-        let thread: DeliveryThreadRecord =
-            serde_json::from_str(&thread_json).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT message_json FROM thread_messages WHERE thread_id = ?1 ORDER BY created_at ASC",
-            )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![thread_id], |r| r.get::<_, String>(0))
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut messages = Vec::new();
-        for row in rows {
-            let msg_json = row.map_err(|e| StoreError::Internal(e.to_string()))?;
-            let msg: DeliveryThreadMessage =
-                serde_json::from_str(&msg_json).map_err(|e| StoreError::Internal(e.to_string()))?;
-            messages.push(msg);
-        }
-        Ok(Some((thread, messages)))
-    }
-
-    async fn append_thread_message(
-        &self,
-        thread_id: &str,
-        message: DeliveryThreadMessage,
-        next_status: DeliveryThreadStatus,
-    ) -> Result<ThreadAppendOutcome, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let json: Option<String> = tx
-            .query_row(
-                "SELECT record_json FROM threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some(thread_json) = json else {
-            return Ok(ThreadAppendOutcome::NotFound);
-        };
-        let mut thread: DeliveryThreadRecord =
-            serde_json::from_str(&thread_json).map_err(|e| StoreError::Internal(e.to_string()))?;
-        if !thread.participants.contains(&message.sender_bucket) {
-            return Ok(ThreadAppendOutcome::Forbidden);
-        }
-        thread.status = thread.status.join(next_status);
-        thread.updated_at = thread.updated_at.max(message.created_at);
-        let updated_json =
-            serde_json::to_string(&thread).map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.execute(
-            "UPDATE threads SET updated_at = ?1, record_json = ?2 WHERE thread_id = ?3",
-            params![thread.updated_at as i64, updated_json, thread_id],
-        )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let msg_json =
-            serde_json::to_string(&message).map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO thread_messages (message_id, thread_id, created_at, message_json) VALUES (?1, ?2, ?3, ?4)",
-            params![message.message_id, thread_id, message.created_at as i64, msg_json],
-        )
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(ThreadAppendOutcome::Appended { thread, message })
-    }
-
-    async fn list_participant_threads(
-        &self,
-        participant: &KeyHash,
-    ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.record_json FROM threads t
-                 INNER JOIN thread_index i ON t.thread_id = i.thread_id
-                 WHERE i.participant = ?1
-                 ORDER BY t.updated_at DESC",
-            )
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![participant.0.to_hex()], |r| r.get::<_, String>(0))
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(|e| StoreError::Internal(e.to_string()))?;
-            let rec: DeliveryThreadRecord =
-                serde_json::from_str(&json).map_err(|e| StoreError::Internal(e.to_string()))?;
-            out.push(rec);
-        }
-        Ok(out)
-    }
-
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
         let changed = conn
@@ -893,5 +737,51 @@ impl RelayStore for SqliteRelayStore {
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+
+    async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let now_i64 = now_ms as i64;
+        let challenges = tx
+            .execute(
+                "DELETE FROM challenges WHERE expires_at <= ?1",
+                params![now_i64],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let sessions = tx
+            .execute(
+                "DELETE FROM sessions WHERE expires_at <= ?1",
+                params![now_i64],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let env_cutoff = now_ms.saturating_sub(DEFAULT_DELIVERY_TTL_MS) as i64;
+        let envelopes = tx
+            .execute(
+                "DELETE FROM envelopes WHERE received_at <= ?1",
+                params![env_cutoff],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM blob_data WHERE blob_id IN (SELECT blob_id FROM blob_meta WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
+            params![now_i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let blobs = tx
+            .execute(
+                "DELETE FROM blob_meta WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_i64],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(PurgeStats {
+            challenges,
+            sessions,
+            envelopes,
+            blobs,
+        })
     }
 }
