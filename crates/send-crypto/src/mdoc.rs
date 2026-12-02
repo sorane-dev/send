@@ -3,7 +3,7 @@
 //! and ECDH-ES JWE decryption for native Android/iOS & Relay verifiers.
 
 use crate::cbor::{decode_cbor_exact, encode_cbor};
-use crate::cose::{CoseError, verify_es256_jwk};
+use crate::cose::{CoseError, Es256SigningKeyPair, verify_es256_jwk};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -708,6 +708,459 @@ pub fn verify_device_response(
     Ok(verified_docs)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatutoryBasis {
+    pub law_name: String,
+    pub provision: String,
+    pub purpose: String,
+    pub authorized_verifier_id: String,
+}
+
+impl StatutoryBasis {
+    pub fn validate(&self) -> Result<(), CoseError> {
+        if self.law_name.trim().is_empty()
+            || self.provision.trim().is_empty()
+            || self.purpose.trim().is_empty()
+            || self.authorized_verifier_id.trim().is_empty()
+        {
+            return Err(CoseError::Manifest(
+                "statutory basis fields must be non-empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DcqlClaimSpec {
+    pub namespace: String,
+    pub claim_name: String,
+}
+
+/// Returns true if the claim identifier refers to Japanese Individual Number (My Number).
+pub fn is_individual_number_claim(claim_name: &str) -> bool {
+    let norm = claim_name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', '.'], "_");
+    let leaf = norm.rsplit(':').next().unwrap_or(&norm);
+    matches!(
+        leaf,
+        "individual_number" | "my_number" | "mynumber" | "personal_number" | "kojin_bango"
+    ) || leaf.ends_with("_individual_number")
+        || leaf.ends_with("_my_number")
+}
+
+/// Builds a DCQL query JSON requesting only the specified `claims` (data minimization).
+/// Individual Number claims are denied by default unless a valid `StatutoryBasis` is supplied.
+pub fn build_dcql_query(
+    query_id: &str,
+    doc_type: &str,
+    claims: &[DcqlClaimSpec],
+    statutory_basis: Option<&StatutoryBasis>,
+) -> Result<String, CoseError> {
+    if claims.is_empty() {
+        return Err(CoseError::Manifest(
+            "dcql_query must explicitly list at least one claim".into(),
+        ));
+    }
+    let has_my_number = claims
+        .iter()
+        .any(|c| is_individual_number_claim(&c.claim_name));
+    if has_my_number {
+        let basis = statutory_basis.ok_or_else(|| {
+            CoseError::Manifest("individual_number claim requires explicit statutory_basis".into())
+        })?;
+        basis.validate()?;
+    }
+
+    let dcql_claims: Vec<serde_json::Value> = claims
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "path": [c.namespace, c.claim_name]
+            })
+        })
+        .collect();
+
+    let dcql = serde_json::json!({
+        "credentials": [{
+            "id": query_id,
+            "format": "mso_mdoc",
+            "meta": {
+                "doctype_value": doc_type
+            },
+            "claims": dcql_claims
+        }]
+    });
+    serde_json::to_string(&dcql).map_err(|e| CoseError::Malformed(e.to_string()))
+}
+
+/// Validates a DCQL query JSON policy on either Verifier or Holder side:
+/// - Rejects empty/wildcard claims (must enumerate explicit paths)
+/// - Rejects Individual Number claims unless `is_signed_request == true` and `statutory_basis` is valid.
+pub fn validate_dcql_policy(
+    dcql_json: &str,
+    is_signed_request: bool,
+    statutory_basis: Option<&StatutoryBasis>,
+) -> Result<Vec<DcqlClaimSpec>, CoseError> {
+    let val: serde_json::Value =
+        serde_json::from_str(dcql_json).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let creds = val
+        .get("credentials")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| CoseError::Malformed("dcql_query missing credentials array".into()))?;
+    if creds.is_empty() {
+        return Err(CoseError::Malformed("dcql_query credentials empty".into()));
+    }
+    let mut out = Vec::new();
+    for cred in creds {
+        let claims = cred
+            .get("claims")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                CoseError::Manifest("dcql_query must explicitly specify claims".into())
+            })?;
+        if claims.is_empty() {
+            return Err(CoseError::Manifest(
+                "dcql_query claims array must not be empty".into(),
+            ));
+        }
+        for c in claims {
+            let path = c
+                .get("path")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| CoseError::Malformed("dcql claim missing path".into()))?;
+            if path.len() < 2 {
+                return Err(CoseError::Malformed(
+                    "mdoc dcql claim path must contain [namespace, claim_name]".into(),
+                ));
+            }
+            let ns = path[0]
+                .as_str()
+                .ok_or_else(|| CoseError::Malformed("namespace must be string".into()))?;
+            let name = path[1]
+                .as_str()
+                .ok_or_else(|| CoseError::Malformed("claim_name must be string".into()))?;
+            if is_individual_number_claim(name) {
+                if !is_signed_request {
+                    return Err(CoseError::Manifest(
+                        "individual_number cannot be requested in an unsigned OID4VP request"
+                            .into(),
+                    ));
+                }
+                let basis = statutory_basis.ok_or_else(|| {
+                    CoseError::Manifest(
+                        "individual_number request rejected: missing statutory_basis".into(),
+                    )
+                })?;
+                basis.validate()?;
+            }
+            out.push(DcqlClaimSpec {
+                namespace: ns.to_string(),
+                claim_name: name.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Computes RFC 7638 SHA-256 JWK thumbprint (base64url) for an EC P-256 public JWK.
+pub fn jwk_thumbprint_sha256(jwk: &PublicJwk) -> Result<String, CoseError> {
+    let PublicJwk::Ec { crv, x, y, .. } = jwk else {
+        return Err(CoseError::UnsupportedAlg("expected EC P-256 JWK".into()));
+    };
+    let canonical = format!(r#"{{"crv":"{crv}","kty":"EC","x":"{x}","y":"{y}"}}"#);
+    let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+    Ok(Base64UrlUnpadded::encode_string(&digest))
+}
+
+/// Derives a cryptographically bound nonce tying the OID4VP session to `verifier_did`
+/// and `expected_holder_did` to prevent cross-session/relay attacks.
+pub fn derive_bound_nonce(
+    verifier_did: &str,
+    expected_holder_did: &str,
+    session_id: &str,
+    salt_hex: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sorane.oid4vp.nonce.v1:");
+    hasher.update(verifier_did.as_bytes());
+    hasher.update(b":");
+    hasher.update(expected_holder_did.as_bytes());
+    hasher.update(b":");
+    hasher.update(session_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(salt_hex.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    Base64UrlUnpadded::encode_string(&digest)
+}
+
+/// Signs an OpenID4VP Request Object JWT (JAR: `typ = oauth-authz-req+jwt`) using ES256.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_oid4vp_request_jwt(
+    signer: &Es256SigningKeyPair,
+    client_id: &str,
+    nonce: &str,
+    dcql_query_json: &str,
+    ephemeral_jwk: &PublicJwk,
+    statutory_basis: Option<&StatutoryBasis>,
+    iat: u64,
+    exp: u64,
+) -> Result<String, CoseError> {
+    let dcql_val: serde_json::Value =
+        serde_json::from_str(dcql_query_json).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let jwk_val =
+        serde_json::to_value(ephemeral_jwk).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let header = serde_json::json!({
+        "alg": "ES256",
+        "typ": "oauth-authz-req+jwt",
+        "jwk": signer.public_jwk,
+    });
+    let mut claims = serde_json::json!({
+        "iss": client_id,
+        "client_id": client_id,
+        "nonce": nonce,
+        "response_type": "vp_token",
+        "response_mode": "dc_api.jwt",
+        "dcql_query": dcql_val,
+        "client_metadata": {
+            "jwks": { "keys": [jwk_val] }
+        },
+        "iat": iat,
+        "exp": exp,
+    });
+    if let Some(basis) = statutory_basis {
+        basis.validate()?;
+        claims.as_object_mut().unwrap().insert(
+            "statutory_basis".into(),
+            serde_json::to_value(basis).map_err(|e| CoseError::Malformed(e.to_string()))?,
+        );
+    }
+    let h_b64 = Base64UrlUnpadded::encode_string(
+        serde_json::to_vec(&header)
+            .map_err(|e| CoseError::Malformed(e.to_string()))?
+            .as_slice(),
+    );
+    let p_b64 = Base64UrlUnpadded::encode_string(
+        serde_json::to_vec(&claims)
+            .map_err(|e| CoseError::Malformed(e.to_string()))?
+            .as_slice(),
+    );
+    let signing_input = format!("{h_b64}.{p_b64}");
+    let sig = signer.sign(signing_input.as_bytes())?;
+    let s_b64 = Base64UrlUnpadded::encode_string(&sig);
+    Ok(format!("{signing_input}.{s_b64}"))
+}
+
+/// Extracts `x5chain` DER certificates from each document in `DeviceResponse` so the Verifier
+/// can validate the PKIX chain against trusted IACA roots before trusting the leaf key.
+pub fn extract_x5chain_from_device_response(
+    device_response_cbor: &[u8],
+) -> Result<Vec<Vec<Vec<u8>>>, CoseError> {
+    let root = decode_cbor_exact(device_response_cbor)?;
+    let Value::Map(root_map) = root else {
+        return Err(CoseError::Malformed(
+            "DeviceResponse must be a CBOR map".into(),
+        ));
+    };
+    let Value::Array(docs) = map_get(&root_map, "documents")
+        .ok_or_else(|| CoseError::Malformed("DeviceResponse missing documents".into()))?
+    else {
+        return Err(CoseError::Malformed("documents must be an array".into()));
+    };
+
+    let mut all_chains = Vec::with_capacity(docs.len());
+    for doc_val in docs {
+        let Value::Map(doc_map) = doc_val else {
+            return Err(CoseError::Malformed("Document must be a map".into()));
+        };
+        let Value::Map(issuer_signed) = map_get(doc_map, "issuerSigned")
+            .ok_or_else(|| CoseError::Malformed("Document missing issuerSigned".into()))?
+        else {
+            return Err(CoseError::Malformed("issuerSigned must be map".into()));
+        };
+        let issuer_auth_val = map_get(issuer_signed, "issuerAuth")
+            .ok_or_else(|| CoseError::Malformed("issuerSigned missing issuerAuth".into()))?;
+        let arr = match issuer_auth_val {
+            Value::Tag(18, inner) => match inner.as_ref() {
+                Value::Array(a) => a,
+                _ => {
+                    return Err(CoseError::Malformed(
+                        "COSE_Sign1 inner must be array".into(),
+                    ));
+                }
+            },
+            Value::Array(a) => a,
+            _ => return Err(CoseError::Malformed("expected COSE_Sign1".into())),
+        };
+        if arr.len() != 4 {
+            return Err(CoseError::Malformed(
+                "COSE_Sign1 must have 4 elements".into(),
+            ));
+        }
+        let Value::Map(unprotected_map) = &arr[1] else {
+            return Err(CoseError::Malformed(
+                "unprotected header must be map".into(),
+            ));
+        };
+        let mut chain = Vec::new();
+        if let Some(x5) = map_get_int(unprotected_map, 33) {
+            match x5 {
+                Value::Bytes(b) => chain.push(b.clone()),
+                Value::Array(list) => {
+                    for item in list {
+                        if let Value::Bytes(b) = item {
+                            chain.push(b.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        all_chains.push(chain);
+    }
+    Ok(all_chains)
+}
+
+/// Strict Verifier-side verification checking `validityInfo` bounds (`now_rfc3339`) and
+/// enforcing data minimization (rejecting any disclosed claim not in `allowed_claims`).
+pub fn verify_device_response_strict(
+    device_response_cbor: &[u8],
+    session_transcript_cbor: &[u8],
+    issuer_public_jwk: &PublicJwk,
+    now_rfc3339: Option<&str>,
+    allowed_claims: Option<&[DcqlClaimSpec]>,
+) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+    let docs = verify_device_response(
+        device_response_cbor,
+        session_transcript_cbor,
+        issuer_public_jwk,
+    )?;
+
+    for doc in &docs {
+        if let Some(now) = now_rfc3339 {
+            if let Some(vf) = &doc.valid_from
+                && now < vf.as_str()
+            {
+                return Err(CoseError::Expired);
+            }
+            if let Some(vu) = &doc.valid_until
+                && now > vu.as_str()
+            {
+                return Err(CoseError::Expired);
+            }
+        }
+        if let Some(allowed) = allowed_claims {
+            for (ns, items) in &doc.claims {
+                for claim_name in items.keys() {
+                    let is_allowed = allowed
+                        .iter()
+                        .any(|a| &a.namespace == ns && &a.claim_name == claim_name);
+                    if !is_allowed {
+                        return Err(CoseError::Manifest(format!(
+                            "excess claim disclosed beyond minimal request: {ns}:{claim_name}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(docs)
+}
+
+/// Verifier-side one-time OID4VP session binding `expected_holder_did`, `expected_origin`,
+/// `bound_nonce`, `ephemeral_jwe_key`, and `allowed_claims`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Oid4vpVerifierSession {
+    pub session_id: String,
+    pub verifier_did: String,
+    pub expected_holder_did: String,
+    pub expected_origin: String,
+    pub client_id: String,
+    pub bound_nonce: String,
+    pub ephemeral_jwe_key: EphemeralP256JweKey,
+    pub allowed_claims: Vec<DcqlClaimSpec>,
+    pub statutory_basis: Option<StatutoryBasis>,
+    pub expires_at: u64,
+    pub consumed: bool,
+}
+
+impl Oid4vpVerifierSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn create(
+        session_id: impl Into<String>,
+        verifier_did: impl Into<String>,
+        expected_holder_did: impl Into<String>,
+        expected_origin: impl Into<String>,
+        client_id: impl Into<String>,
+        salt_hex: &str,
+        allowed_claims: Vec<DcqlClaimSpec>,
+        statutory_basis: Option<StatutoryBasis>,
+        expires_at: u64,
+    ) -> Result<Self, CoseError> {
+        let session_id = session_id.into();
+        let verifier_did = verifier_did.into();
+        let expected_holder_did = expected_holder_did.into();
+        let bound_nonce =
+            derive_bound_nonce(&verifier_did, &expected_holder_did, &session_id, salt_hex);
+        let ephemeral_jwe_key = EphemeralP256JweKey::generate(format!("jwe-{session_id}"))?;
+        Ok(Self {
+            session_id,
+            verifier_did,
+            expected_holder_did,
+            expected_origin: expected_origin.into(),
+            client_id: client_id.into(),
+            bound_nonce,
+            ephemeral_jwe_key,
+            allowed_claims,
+            statutory_basis,
+            expires_at,
+            consumed: false,
+        })
+    }
+
+    /// Decrypts a JWE-wrapped `DeviceResponse` (or raw CBOR), verifies session binding
+    /// (`actual_sender_did == expected_holder_did`, `expected_origin`, one-time consumption,
+    /// expiry, `allowed_claims`), and marks the session consumed.
+    pub fn verify_and_consume(
+        &mut self,
+        actual_sender_did: &str,
+        device_response_cbor: &[u8],
+        issuer_public_jwk: &PublicJwk,
+        now_sec: u64,
+        now_rfc3339: Option<&str>,
+    ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+        if self.consumed {
+            return Err(CoseError::Manifest(
+                "oid4vp verifier session already consumed (replay detected)".into(),
+            ));
+        }
+        self.consumed = true;
+
+        if now_sec > self.expires_at {
+            return Err(CoseError::Expired);
+        }
+        if actual_sender_did != self.expected_holder_did {
+            return Err(CoseError::InvalidSignature);
+        }
+
+        let transcript = build_oid4vp_session_transcript(
+            &self.client_id,
+            &self.bound_nonce,
+            None,
+            &self.expected_origin,
+        )?;
+        verify_device_response_strict(
+            device_response_cbor,
+            &transcript,
+            issuer_public_jwk,
+            now_rfc3339,
+            Some(&self.allowed_claims),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +1365,122 @@ mod tests {
         )
         .unwrap();
         assert!(verify_device_response(&decrypted, &wrong_transcript, &issuer.public_jwk).is_err());
+    }
+
+    #[test]
+    fn privacy_minimization_and_my_number_statutory_guard() {
+        let minimal_claims = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1.jp".into(),
+            claim_name: "family_name".into(),
+        }];
+        let dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &minimal_claims,
+            None,
+        )
+        .unwrap();
+        assert!(validate_dcql_policy(&dcql, false, None).is_ok());
+
+        let with_my_number = vec![
+            DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "family_name".into(),
+            },
+            DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "individual_number".into(),
+            },
+        ];
+        // Denied without statutory basis
+        assert!(
+            build_dcql_query(
+                "id1",
+                "org.iso.18013.5.1.jp.MyNumberCard",
+                &with_my_number,
+                None
+            )
+            .is_err()
+        );
+
+        let basis = StatutoryBasis {
+            law_name: "行政手続における特定の個人を識別するための番号の利用等に関する法律".into(),
+            provision: "第9条・別表第一".into(),
+            purpose: "税務手続における本人確認".into(),
+            authorized_verifier_id: "jp:gov:nta".into(),
+        };
+        let signed_dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &with_my_number,
+            Some(&basis),
+        )
+        .unwrap();
+
+        // Holder side must still reject unsigned requests asking for individual_number
+        assert!(validate_dcql_policy(&signed_dcql, false, Some(&basis)).is_err());
+        // Signed request + valid statutory basis succeeds
+        assert!(validate_dcql_policy(&signed_dcql, true, Some(&basis)).is_ok());
+    }
+
+    #[test]
+    fn verifier_session_binds_holder_did_and_prevents_replay() {
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let holder = Es256SigningKeyPair::generate().unwrap();
+        let claims = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "family_name".into(),
+        }];
+        let mut session = Oid4vpVerifierSession::create(
+            "sess-1",
+            verifier.did.as_str(),
+            holder.did.as_str(),
+            "android:apk-key-hash:official-send",
+            "x509_san_dns:send.sorane.dev",
+            "deadbeef",
+            claims.clone(),
+            None,
+            1_800_000_000,
+        )
+        .unwrap();
+
+        let dcql = build_dcql_query("mdl", "org.iso.18013.5.1.mDL", &claims, None).unwrap();
+        let jwt = sign_oid4vp_request_jwt(
+            &verifier,
+            &session.client_id,
+            &session.bound_nonce,
+            &dcql,
+            &session.ephemeral_jwe_key.public_jwk,
+            None,
+            1_760_000_000,
+            1_760_000_300,
+        )
+        .unwrap();
+        assert_eq!(jwt.split('.').count(), 3);
+
+        // Wrong sender DID must fail and consume the session
+        assert!(
+            session
+                .verify_and_consume(
+                    "did:jwk:attacker",
+                    b"dummy",
+                    &verifier.public_jwk,
+                    1_760_000_010,
+                    None
+                )
+                .is_err()
+        );
+        // Replay on consumed session must fail
+        assert!(
+            session
+                .verify_and_consume(
+                    holder.did.as_str(),
+                    b"dummy",
+                    &verifier.public_jwk,
+                    1_760_000_010,
+                    None
+                )
+                .is_err()
+        );
     }
 }

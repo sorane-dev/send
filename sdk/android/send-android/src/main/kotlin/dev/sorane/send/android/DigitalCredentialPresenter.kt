@@ -23,6 +23,9 @@ class DigitalCredentialPresenter(private val context: Context) {
         activityContext: Context,
         request: Oid4vpRequestPayload,
     ): Oid4vpResponsePayload {
+        // Client-side fail-safe: reject unsigned or unauthorized Individual Number requests
+        // before invoking the OS wallet UI.
+        Oid4vpDcApiBridge.validateRequestPolicy(request)
         val requestJson = Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(request)
         val option = GetDigitalCredentialOption(requestJson = requestJson)
         val getCredRequest = GetCredentialRequest(listOf(option))

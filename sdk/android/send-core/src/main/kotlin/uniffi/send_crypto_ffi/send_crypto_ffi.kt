@@ -764,6 +764,18 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -807,7 +819,13 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(`clientId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`jwkThumbprint`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(`queryId`: RustBuffer.ByValue,`docType`: RustBuffer.ByValue,`claims`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_create_oid4vp_verifier_session_json(`sessionId`: RustBuffer.ByValue,`verifierDid`: RustBuffer.ByValue,`expectedHolderDid`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,`allowedClaims`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,`expiresAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(`keyJson`: RustBuffer.ByValue,`jweCompact`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_extract_x5chain_der(`deviceResponseCbor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_generate_ephemeral_jwe_key(`kid`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -825,6 +843,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_sign_challenge(`identityJson`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(`dcqlJson`: RustBuffer.ByValue,`isSignedRequest`: Byte,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_verify_contact_card_json(`cardJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_send_crypto_ffi_fn_func_verify_delivery_receipt(`vcJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -836,6 +856,10 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_fn_func_verify_matrix_binding_json(`bindingJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response(`deviceResponseCbor`: RustBuffer.ByValue,`sessionTranscriptCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(`deviceResponseCbor`: RustBuffer.ByValue,`sessionTranscriptCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowRfc3339`: RustBuffer.ByValue,`allowedClaims`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(`descJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -955,7 +979,13 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_generate_ephemeral_jwe_key(
     ): Short
@@ -973,6 +1003,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_sign_challenge(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_delivery_receipt(
@@ -984,6 +1016,10 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_checksum_func_verify_matrix_binding_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json(
     ): Short
@@ -1022,7 +1058,16 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 6220.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query() != 26559.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 6206.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe() != 22821.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der() != 13653.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_generate_ephemeral_jwe_key() != 62453.toShort()) {
@@ -1049,6 +1094,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 3750.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 17605.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1065,6 +1113,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response() != 50999.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() != 51301.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 1284.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 3602.toShort()) {
@@ -1842,6 +1896,38 @@ public object FfiConverterTypeChunkEncryptorSession: FfiConverter<ChunkEncryptor
 
 
 
+data class DcqlClaimRecord (
+    var `namespace`: kotlin.String, 
+    var `claimName`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDcqlClaimRecord: FfiConverterRustBuffer<DcqlClaimRecord> {
+    override fun read(buf: ByteBuffer): DcqlClaimRecord {
+        return DcqlClaimRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DcqlClaimRecord) = (
+            FfiConverterString.allocationSize(value.`namespace`) +
+            FfiConverterString.allocationSize(value.`claimName`)
+    )
+
+    override fun write(value: DcqlClaimRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`namespace`, buf)
+            FfiConverterString.write(value.`claimName`, buf)
+    }
+}
+
+
+
 data class EphemeralJweKeyPair (
     var `keyJson`: kotlin.String, 
     var `publicJwkJson`: kotlin.String
@@ -1986,6 +2072,46 @@ public object FfiConverterTypeSealedEnvelope: FfiConverterRustBuffer<SealedEnvel
 
 
 
+data class StatutoryBasisRecord (
+    var `lawName`: kotlin.String, 
+    var `provision`: kotlin.String, 
+    var `purpose`: kotlin.String, 
+    var `authorizedVerifierId`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStatutoryBasisRecord: FfiConverterRustBuffer<StatutoryBasisRecord> {
+    override fun read(buf: ByteBuffer): StatutoryBasisRecord {
+        return StatutoryBasisRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: StatutoryBasisRecord) = (
+            FfiConverterString.allocationSize(value.`lawName`) +
+            FfiConverterString.allocationSize(value.`provision`) +
+            FfiConverterString.allocationSize(value.`purpose`) +
+            FfiConverterString.allocationSize(value.`authorizedVerifierId`)
+    )
+
+    override fun write(value: StatutoryBasisRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`lawName`, buf)
+            FfiConverterString.write(value.`provision`, buf)
+            FfiConverterString.write(value.`purpose`, buf)
+            FfiConverterString.write(value.`authorizedVerifierId`, buf)
+    }
+}
+
+
+
 data class VerifiedMdocInfo (
     var `docType`: kotlin.String, 
     var `claimsJson`: kotlin.String, 
@@ -2025,6 +2151,38 @@ public object FfiConverterTypeVerifiedMdocInfo: FfiConverterRustBuffer<VerifiedM
             FfiConverterSequenceByteArray.write(value.`issuerCertChainDer`, buf)
             FfiConverterOptionalString.write(value.`validFrom`, buf)
             FfiConverterOptionalString.write(value.`validUntil`, buf)
+    }
+}
+
+
+
+data class VerifiedSessionResult (
+    var `updatedSessionJson`: kotlin.String, 
+    var `documents`: List<VerifiedMdocInfo>
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeVerifiedSessionResult: FfiConverterRustBuffer<VerifiedSessionResult> {
+    override fun read(buf: ByteBuffer): VerifiedSessionResult {
+        return VerifiedSessionResult(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeVerifiedMdocInfo.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: VerifiedSessionResult) = (
+            FfiConverterString.allocationSize(value.`updatedSessionJson`) +
+            FfiConverterSequenceTypeVerifiedMdocInfo.allocationSize(value.`documents`)
+    )
+
+    override fun write(value: VerifiedSessionResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`updatedSessionJson`, buf)
+            FfiConverterSequenceTypeVerifiedMdocInfo.write(value.`documents`, buf)
     }
 }
 
@@ -2167,6 +2325,70 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeStatutoryBasisRecord: FfiConverterRustBuffer<StatutoryBasisRecord?> {
+    override fun read(buf: ByteBuffer): StatutoryBasisRecord? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeStatutoryBasisRecord.read(buf)
+    }
+
+    override fun allocationSize(value: StatutoryBasisRecord?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeStatutoryBasisRecord.allocationSize(value)
+        }
+    }
+
+    override fun write(value: StatutoryBasisRecord?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeStatutoryBasisRecord.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalSequenceTypeDcqlClaimRecord: FfiConverterRustBuffer<List<DcqlClaimRecord>?> {
+    override fun read(buf: ByteBuffer): List<DcqlClaimRecord>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceTypeDcqlClaimRecord.read(buf)
+    }
+
+    override fun allocationSize(value: List<DcqlClaimRecord>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceTypeDcqlClaimRecord.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<DcqlClaimRecord>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceTypeDcqlClaimRecord.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>> {
     override fun read(buf: ByteBuffer): List<kotlin.ByteArray> {
         val len = buf.getInt()
@@ -2185,6 +2407,34 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterByteArray.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeDcqlClaimRecord: FfiConverterRustBuffer<List<DcqlClaimRecord>> {
+    override fun read(buf: ByteBuffer): List<DcqlClaimRecord> {
+        val len = buf.getInt()
+        return List<DcqlClaimRecord>(len) {
+            FfiConverterTypeDcqlClaimRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<DcqlClaimRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeDcqlClaimRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<DcqlClaimRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeDcqlClaimRecord.write(it, buf)
         }
     }
 }
@@ -2216,6 +2466,34 @@ public object FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuffer<L
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List<List<kotlin.ByteArray>>> {
+    override fun read(buf: ByteBuffer): List<List<kotlin.ByteArray>> {
+        val len = buf.getInt()
+        return List<List<kotlin.ByteArray>>(len) {
+            FfiConverterSequenceByteArray.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<List<kotlin.ByteArray>>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterSequenceByteArray.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<List<kotlin.ByteArray>>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterSequenceByteArray.write(it, buf)
+        }
+    }
+}
     @Throws(CryptoFfiException::class) fun `buildAndSignManifest`(`identityJson`: kotlin.String, `seq`: kotlin.ULong, `relaysJson`: kotlin.String, `nowSec`: kotlin.ULong, `ttlSec`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -2236,11 +2514,41 @@ public object FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuffer<L
     }
     
 
+    @Throws(CryptoFfiException::class) fun `buildStrictDcqlQuery`(`queryId`: kotlin.String, `docType`: kotlin.String, `claims`: List<DcqlClaimRecord>, `statutoryBasis`: StatutoryBasisRecord?): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(
+        FfiConverterString.lower(`queryId`),FfiConverterString.lower(`docType`),FfiConverterSequenceTypeDcqlClaimRecord.lower(`claims`),FfiConverterOptionalTypeStatutoryBasisRecord.lower(`statutoryBasis`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `createOid4vpVerifierSessionJson`(`sessionId`: kotlin.String, `verifierDid`: kotlin.String, `expectedHolderDid`: kotlin.String, `expectedOrigin`: kotlin.String, `clientId`: kotlin.String, `saltHex`: kotlin.String, `allowedClaims`: List<DcqlClaimRecord>, `statutoryBasis`: StatutoryBasisRecord?, `expiresAt`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_create_oid4vp_verifier_session_json(
+        FfiConverterString.lower(`sessionId`),FfiConverterString.lower(`verifierDid`),FfiConverterString.lower(`expectedHolderDid`),FfiConverterString.lower(`expectedOrigin`),FfiConverterString.lower(`clientId`),FfiConverterString.lower(`saltHex`),FfiConverterSequenceTypeDcqlClaimRecord.lower(`allowedClaims`),FfiConverterOptionalTypeStatutoryBasisRecord.lower(`statutoryBasis`),FfiConverterULong.lower(`expiresAt`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `decryptOid4vpJwe`(`keyJson`: kotlin.String, `jweCompact`: kotlin.String): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(
         FfiConverterString.lower(`keyJson`),FfiConverterString.lower(`jweCompact`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `extractX5chainDer`(`deviceResponseCbor`: kotlin.ByteArray): List<List<kotlin.ByteArray>> {
+            return FfiConverterSequenceSequenceByteArray.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_extract_x5chain_der(
+        FfiConverterByteArray.lower(`deviceResponseCbor`),_status)
 }
     )
     }
@@ -2326,6 +2634,16 @@ public object FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuffer<L
     }
     
 
+    @Throws(CryptoFfiException::class) fun `validateOid4vpDcqlPolicy`(`dcqlJson`: kotlin.String, `isSignedRequest`: kotlin.Boolean, `statutoryBasis`: StatutoryBasisRecord?): List<DcqlClaimRecord> {
+            return FfiConverterSequenceTypeDcqlClaimRecord.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(
+        FfiConverterString.lower(`dcqlJson`),FfiConverterBoolean.lower(`isSignedRequest`),FfiConverterOptionalTypeStatutoryBasisRecord.lower(`statutoryBasis`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `verifyContactCardJson`(`cardJson`: kotlin.String)
         = 
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -2376,6 +2694,26 @@ public object FfiConverterSequenceTypeVerifiedMdocInfo: FfiConverterRustBuffer<L
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response(
         FfiConverterByteArray.lower(`deviceResponseCbor`),FfiConverterByteArray.lower(`sessionTranscriptCbor`),FfiConverterString.lower(`issuerPublicJwkJson`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `verifyMdocDeviceResponseStrict`(`deviceResponseCbor`: kotlin.ByteArray, `sessionTranscriptCbor`: kotlin.ByteArray, `issuerPublicJwkJson`: kotlin.String, `nowRfc3339`: kotlin.String?, `allowedClaims`: List<DcqlClaimRecord>?): List<VerifiedMdocInfo> {
+            return FfiConverterSequenceTypeVerifiedMdocInfo.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(
+        FfiConverterByteArray.lower(`deviceResponseCbor`),FfiConverterByteArray.lower(`sessionTranscriptCbor`),FfiConverterString.lower(`issuerPublicJwkJson`),FfiConverterOptionalString.lower(`nowRfc3339`),FfiConverterOptionalSequenceTypeDcqlClaimRecord.lower(`allowedClaims`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `verifyOid4vpVerifierSessionResponse`(`sessionJson`: kotlin.String, `actualSenderDid`: kotlin.String, `deviceResponseCbor`: kotlin.ByteArray, `issuerPublicJwkJson`: kotlin.String, `nowSec`: kotlin.ULong, `nowRfc3339`: kotlin.String?): VerifiedSessionResult {
+            return FfiConverterTypeVerifiedSessionResult.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(
+        FfiConverterString.lower(`sessionJson`),FfiConverterString.lower(`actualSenderDid`),FfiConverterByteArray.lower(`deviceResponseCbor`),FfiConverterString.lower(`issuerPublicJwkJson`),FfiConverterULong.lower(`nowSec`),FfiConverterOptionalString.lower(`nowRfc3339`),_status)
 }
     )
     }

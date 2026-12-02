@@ -13,7 +13,9 @@ use send_crypto::cose::{
     verify_well_known_descriptor,
 };
 use send_crypto::mdoc::{
-    EphemeralP256JweKey, build_oid4vp_session_transcript, verify_device_response,
+    DcqlClaimSpec, EphemeralP256JweKey, Oid4vpVerifierSession, StatutoryBasis, build_dcql_query,
+    build_oid4vp_session_transcript, extract_x5chain_from_device_response, validate_dcql_policy,
+    verify_device_response, verify_device_response_strict,
 };
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_types::{
@@ -485,6 +487,183 @@ pub fn verify_mdoc_device_response(
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StatutoryBasisRecord {
+    pub law_name: String,
+    pub provision: String,
+    pub purpose: String,
+    pub authorized_verifier_id: String,
+}
+
+impl From<StatutoryBasisRecord> for StatutoryBasis {
+    fn from(r: StatutoryBasisRecord) -> Self {
+        Self {
+            law_name: r.law_name,
+            provision: r.provision,
+            purpose: r.purpose,
+            authorized_verifier_id: r.authorized_verifier_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DcqlClaimRecord {
+    pub namespace: String,
+    pub claim_name: String,
+}
+
+impl From<DcqlClaimRecord> for DcqlClaimSpec {
+    fn from(r: DcqlClaimRecord) -> Self {
+        Self {
+            namespace: r.namespace,
+            claim_name: r.claim_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifiedSessionResult {
+    pub updated_session_json: String,
+    pub documents: Vec<VerifiedMdocInfo>,
+}
+
+#[uniffi::export]
+pub fn build_strict_dcql_query(
+    query_id: &str,
+    doc_type: &str,
+    claims: Vec<DcqlClaimRecord>,
+    statutory_basis: Option<StatutoryBasisRecord>,
+) -> Result<String, CryptoFfiError> {
+    let specs: Vec<DcqlClaimSpec> = claims.into_iter().map(Into::into).collect();
+    let basis = statutory_basis.map(StatutoryBasis::from);
+    Ok(build_dcql_query(
+        query_id,
+        doc_type,
+        &specs,
+        basis.as_ref(),
+    )?)
+}
+
+#[uniffi::export]
+pub fn validate_oid4vp_dcql_policy(
+    dcql_json: &str,
+    is_signed_request: bool,
+    statutory_basis: Option<StatutoryBasisRecord>,
+) -> Result<Vec<DcqlClaimRecord>, CryptoFfiError> {
+    let basis = statutory_basis.map(StatutoryBasis::from);
+    let specs = validate_dcql_policy(dcql_json, is_signed_request, basis.as_ref())?;
+    Ok(specs
+        .into_iter()
+        .map(|s| DcqlClaimRecord {
+            namespace: s.namespace,
+            claim_name: s.claim_name,
+        })
+        .collect())
+}
+
+#[uniffi::export]
+pub fn extract_x5chain_der(
+    device_response_cbor: Vec<u8>,
+) -> Result<Vec<Vec<Vec<u8>>>, CryptoFfiError> {
+    Ok(extract_x5chain_from_device_response(&device_response_cbor)?)
+}
+
+#[uniffi::export]
+pub fn verify_mdoc_device_response_strict(
+    device_response_cbor: Vec<u8>,
+    session_transcript_cbor: Vec<u8>,
+    issuer_public_jwk_json: &str,
+    now_rfc3339: Option<String>,
+    allowed_claims: Option<Vec<DcqlClaimRecord>>,
+) -> Result<Vec<VerifiedMdocInfo>, CryptoFfiError> {
+    let issuer_jwk: PublicJwk = serde_json::from_str(issuer_public_jwk_json)?;
+    let allowed_vec: Option<Vec<DcqlClaimSpec>> =
+        allowed_claims.map(|v| v.into_iter().map(Into::into).collect());
+    let docs = verify_device_response_strict(
+        &device_response_cbor,
+        &session_transcript_cbor,
+        &issuer_jwk,
+        now_rfc3339.as_deref(),
+        allowed_vec.as_deref(),
+    )?;
+    docs.into_iter()
+        .map(|d| {
+            Ok(VerifiedMdocInfo {
+                doc_type: d.doc_type,
+                claims_json: serde_json::to_string(&d.claims)?,
+                issuer_cert_chain_der: d.issuer_cert_chain_der,
+                valid_from: d.valid_from,
+                valid_until: d.valid_until,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn create_oid4vp_verifier_session_json(
+    session_id: &str,
+    verifier_did: &str,
+    expected_holder_did: &str,
+    expected_origin: &str,
+    client_id: &str,
+    salt_hex: &str,
+    allowed_claims: Vec<DcqlClaimRecord>,
+    statutory_basis: Option<StatutoryBasisRecord>,
+    expires_at: u64,
+) -> Result<String, CryptoFfiError> {
+    let claims: Vec<DcqlClaimSpec> = allowed_claims.into_iter().map(Into::into).collect();
+    let basis = statutory_basis.map(StatutoryBasis::from);
+    let session = Oid4vpVerifierSession::create(
+        session_id,
+        verifier_did,
+        expected_holder_did,
+        expected_origin,
+        client_id,
+        salt_hex,
+        claims,
+        basis,
+        expires_at,
+    )?;
+    Ok(serde_json::to_string(&session)?)
+}
+
+#[uniffi::export]
+pub fn verify_oid4vp_verifier_session_response(
+    session_json: &str,
+    actual_sender_did: &str,
+    device_response_cbor: Vec<u8>,
+    issuer_public_jwk_json: &str,
+    now_sec: u64,
+    now_rfc3339: Option<String>,
+) -> Result<VerifiedSessionResult, CryptoFfiError> {
+    let mut session: Oid4vpVerifierSession = serde_json::from_str(session_json)?;
+    let issuer_jwk: PublicJwk = serde_json::from_str(issuer_public_jwk_json)?;
+    let docs = session.verify_and_consume(
+        actual_sender_did,
+        &device_response_cbor,
+        &issuer_jwk,
+        now_sec,
+        now_rfc3339.as_deref(),
+    )?;
+    let mapped = docs
+        .into_iter()
+        .map(|d| {
+            Ok(VerifiedMdocInfo {
+                doc_type: d.doc_type,
+                claims_json: serde_json::to_string(&d.claims)?,
+                issuer_cert_chain_der: d.issuer_cert_chain_der,
+                valid_from: d.valid_from,
+                valid_until: d.valid_until,
+            })
+        })
+        .collect::<Result<Vec<_>, CryptoFfiError>>()?;
+    Ok(VerifiedSessionResult {
+        updated_session_json: serde_json::to_string(&session)?,
+        documents: mapped,
+    })
 }
 
 #[cfg(test)]

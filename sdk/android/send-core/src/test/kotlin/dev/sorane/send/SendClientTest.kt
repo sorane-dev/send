@@ -139,11 +139,16 @@ class SendClientTest {
         val ephKey = Oid4vpDcApiBridge.createEphemeralJweKey("eph-1")
         assertTrue(ephKey.publicJwkJson.contains("P-256"))
 
+        val dcql = Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId = "mdl",
+            docType = "org.iso.18013.5.1.mDL",
+            claims = listOf(DcqlClaimDto("org.iso.18013.5.1", "family_name")),
+        )
         val req = Oid4vpRequestPayload(
             protocol = "openid4vp-v1-unsigned",
             nonce = "nonce-abc",
             clientId = "android:apk-key-hash:demo",
-            dcqlQueryJson = """{"credentials":[{"id":"mdl","format":"mso_mdoc"}]}""",
+            dcqlQueryJson = dcql,
             ephemeralPublicJwkJson = ephKey.publicJwkJson,
         )
         val requestJson = Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(req)
@@ -158,5 +163,56 @@ class SendClientTest {
             origin = req.clientId,
         )
         assertTrue(transcript.isNotEmpty())
+    }
+
+    @Test
+    fun strictMyNumberPolicyAndX5ChainGuard() {
+        val minimal = listOf(DcqlClaimDto("org.iso.18013.5.1.jp", "family_name"))
+        val minimalDcql = Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId = "id1",
+            docType = "org.iso.18013.5.1.jp.MyNumberCard",
+            claims = minimal,
+        )
+        assertTrue(minimalDcql.contains("family_name"))
+
+        val withMyNumber = minimal + DcqlClaimDto("org.iso.18013.5.1.jp", "individual_number")
+        assertFailsWith<uniffi.send_crypto_ffi.CryptoFfiException> {
+            Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+                queryId = "id1",
+                docType = "org.iso.18013.5.1.jp.MyNumberCard",
+                claims = withMyNumber,
+                statutoryBasis = null,
+            )
+        }
+
+        val basis = StatutoryBasisDto(
+            lawName = "番号法",
+            provision = "第9条",
+            purpose = "税務手続",
+            authorizedVerifierId = "jp:gov:nta",
+        )
+        val strictDcql = Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId = "id1",
+            docType = "org.iso.18013.5.1.jp.MyNumberCard",
+            claims = withMyNumber,
+            statutoryBasis = basis,
+        )
+
+        // Unsigned request with individual_number must be rejected on Holder side too
+        val unsignedReq = Oid4vpRequestPayload(
+            protocol = "openid4vp-v1-unsigned",
+            nonce = "n1",
+            clientId = "android:apk-key-hash:test",
+            dcqlQueryJson = strictDcql,
+            statutoryBasis = basis,
+        )
+        assertFailsWith<uniffi.send_crypto_ffi.CryptoFfiException> {
+            Oid4vpDcApiBridge.validateRequestPolicy(unsignedReq)
+        }
+
+        // Empty x5chain must be rejected
+        assertFailsWith<SendException> {
+            X5ChainVerifier.verifyAndExtractLeafP256Jwk(emptyList(), emptyList())
+        }
     }
 }
