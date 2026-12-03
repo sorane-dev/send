@@ -135,11 +135,12 @@ stateDiagram-v2
 2. **軸 2：信頼の起点 / Attestation（直交して付け外しできる検証ガード）**
    - **OOB（物理対面・既存経路）**: 追加証明なし（人間が経路自体を担保）
    - **Anchor 署名**: 検証済みの固定 DID（`corp:jp:*` / `web:*` / `github:*` 等）による「この Pairwise/Thread DID は自組織・本人の正当なチャネルである」という COSE 署名
-   - **第三者紹介署名（Endorsement）**: 既存の `active` チャネル上の相手（知人・他機関・総合窓口）による署名付き紹介状
+   - **第三者紹介署名（Endorsement）**: 既存の `active` チャネル上の相手（知人・他機関・総合窓口）による署名付き紹介状（紹介された相手が**自分自身のチャネル**として接続）
+   - **代理委任証明（Delegation Proof）**: 本人（Principal）署名の `DelegationVc`（対象窓口 `target_anchor`・スコープ・期限限定、必要に応じ士業資格 VC・HITL カウンター署名併用。代理人が**本人に帰属するチャネル**を確立・操作）
    - **OID4VP / 属性 VC**: 本人確認（実名）または選択的開示の資格 VC（SD-JWT / mDOC）提示
 3. **軸 3：運用パラメータ**
    - **寿命（`kind`）**: `relationship`（継続） vs `thread`（案件完了で自動 `archived`）
-   - **鍵スコープ（`key_scope`）**: `personal`（個人鍵） vs `org_duty`（組織当番マルチキャスト） vs `role_restricted`（特定ロール限定、例: `pii_officer`・`counselor` のみ）
+   - **鍵スコープ（`key_scope`）**: `personal`（個人鍵） vs `org_duty`（組織当番マルチキャスト） vs `role_restricted`（特定ロール限定、例: `pii_officer`・`counselor`・`principal` のみ）
    - **プライバシーティア（`privacy_tier`）**: `standard`（Push 共有可） vs `high`（Push 共有禁止・独立ポーリング）
 
 ### 5.2 完全マトリクス（軸 1 × 軸 2 の全セルと代表シナリオ）
@@ -149,12 +150,14 @@ stateDiagram-v2
 | **1. OOB / 証明なし** | ・**対面 QR 交換**（`max_uses = 1`, `relationship`）<br>・**ワンタイム招待リンク**（`max_uses = 1`）<br>・**避難所掲示板 / イベント配布 QR**（`max_uses = N`） | ・**匿名相談・公益通報（内部告発）・災害時オープン受付**<br>（窓口側は Anchor 検証＋`counselor` 限定鍵、相談者側は本人確認なし＋`privacy_tier = high`） |
 | **2. Anchor 署名**<br>（固定 DID 束縛） | ・**組織起点の機微情報回収：マイナンバー収集等**（`thread`, `role_restricted: ["pii_officer"]`）<br>・**組織→個人の継続チャネル開設**：自治体マイページ、学校連絡網、かかりつけ病院（`relationship`） | ・**電子申請・企業問い合わせ**（個人→組織・片側 Anchor, `thread`）<br>・**B2B 企業間取引**（法人↔法人・双方向 `corp:jp:*` Anchor 署名, `relationship`） |
 | **3. 第三者紹介署名**<br>（Endorsement） | ・**知人紹介（Web of Trust）**<br>・**組織内の総合窓口 → 専門部署への引き継ぎ転送** | ・**紹介状付きノック（Vouched Knock）**<br>（診療情報提供書付き転院、取引先紹介による新規取引申請、紹介制コミュニティ参加） |
-| **4. OID4VP / 属性 VC**<br>（本人確認・資格証明） | ・**マイナンバー回収での本人確認付き提出**（Anchor 署名＋OID4VP）<br>・**資格限定・匿名招待**（学会員・医師・住民 VC のみ要求し実名非開示） | ・**本人確認必須の行政手続き・機密データセット Pull 認可**<br>・**匿名資格ノック**（住民限定パブリックコメント、医療従事者限定相談：`privacy_tier = high`） |
+| **4. 代理委任証明**<br>（Delegation Proof） | ・**本人宛て回収依頼の代理応答**（家族・成年後見人・顧問士業が委任状 VC で応答） | ・**士業・家族による代理申請**（e-Tax 税理士・e-Gov 社労士・特許弁理士が `DelegationVc`＋資格 VC で窓口へ `Knock`） |
+| **5. OID4VP / 属性 VC**<br>（本人確認・資格証明） | ・**マイナンバー回収での本人確認付き提出**（Anchor 署名＋OID4VP）<br>・**資格限定・匿名招待**（学会員・医師・住民 VC のみ要求し実名非開示） | ・**本人確認必須の行政手続き・機密データセット Pull 認可**<br>・**匿名資格ノック**（住民限定パブリックコメント、医療従事者限定相談：`privacy_tier = high`） |
 
 ### 5.3 意図的に禁止・制限する組み合わせ（安全境界）
 1. **`Knock` × 窓口側の Anchor 未検証（`self_asserted`）での機微送信**: 公開ディレクトリ上の未検証窓口への機微ペイロード送信・VC 提示をブロック（フィッシング防止）。
 2. **第三者紹介署名のみによる `vc_attested` への信頼昇格**: 紹介状はスパム除外・入口優先には使えるが、公的本人確認の代替にはしない。
 3. **`privacy_tier = high` × 共有 Push Endpoint**: 確立経路（`Invite` / `Knock`）を問わず、高秘匿チャネルの Push 共有を禁止。
+4. **代理人によるルート専用チャネル操作**: 代理人は本人に帰属するチャネルの破壊（`revoked`）や本人復号鍵の削除を行えない。
 
 ### 5.4 代表例：組織起点の機微情報回収（マイナンバー収集：`Invite` × Anchor 署名 × OID4VP × `role_restricted`）
 
@@ -176,27 +179,48 @@ sequenceDiagram
     Note over OrgT,User: 4. 双方で Org_T1 / User_T1 を archived 化し使い捨て破棄
 ```
 
+### 5.5 代理（Delegation）の統合モデルとスコープ境界
+
+既存の電子申請における最大の課題である「代理（税理士・社労士・司法書士・弁護士・家族・成年後見人・法人事務員・AI エージェント）」は、既存の Profile E（[エージェント委任と MCP 設計書](agent-delegation-and-mcp-ja.md)）と本モデルを接続することで統一的に扱える。
+
+1. **2 つの代理形態**:
+   - **チャネル内代理（In-Channel Delegation）**: 確立済みの本人チャネルの `EndpointManifest` に代理人サブ鍵と `DelegationVc` を追加。本人が `Manifest.seq` を更新すれば即時失効できる。
+   - **代理起点のチャネル確立（Proxy-Initiated Channel）**: 代理人が対象窓口（`target_anchor`）と `channelEstablish` スコープを限定した `DelegationVc`（＋必要に応じ士業資格 VC）を添えて `Knock` / `Invite` 応答を行い、**本人に帰属する案件チャネル**を立ち上げる。
+2. **非対称ルーティング（本人直達 vs 代理人共有）**:
+   - 案件チャネルの `EndpointManifest.encryption_keys[]` に `role: "principal"`（本人鍵）と `role: "delegate"`（代理人鍵）を並置する。
+   - 通常の補正・照会連絡は `allowed_roles: ["principal", "delegate"]`（双方復号可）、重要処分・交付決定・還付通知・登記識別情報等は **`allowed_roles: ["principal"]`（本人のみ復号可）** とすることで、代理人の不正や失踪があっても本人が確実に受領できる。
+3. **解任・引き継ぎの安全性**:
+   - 税理士・弁護士を変更する際は、本人が `EndpointManifest` から旧代理人鍵を除去（または `retiring` 化）して新代理人鍵を追加するだけで、**行政との案件チャネルと履歴を壊さずに代理人だけを切り離せる**。
+4. **動的 Social Graph のスコープ外として明示する領域**:
+   - **機関間バックエンド照会（情報提供 NW 等）**: 静的な G2G グラフ（固定 Anchor 同士または事前設定済み Pairwise チャネル）上の E2EE として素直にカバーできるため、動的な Social Graph 状態機械には組み込まない。
+   - **法定強制送達（Opt-out 不可）・開札前復号禁止（電子入札タイムロック）・公開公簿（官報等）**: 同意ベース Pairwise E2EE の外側の要件（みなし到達・閾値復号・公開透明性ログ）として境界を明確に分離する。
+
 ---
 
 ## 6. Lean 4 形式検証モデル（`DeliverySpec/SocialGraph.lean`）の設計
 
-2 プリミティブ × 3 軸への一般化により、ユースケースごとの個別証明は不要となり、Lean 4 で形式化すべき不変条件は以下の **3 層・10 定理** に集約される。
+2 プリミティブ × 3 軸（＋代理統合）への一般化により、Lean 4 で形式化すべき不変条件は以下の **4 層** に集約される。
 
 ### Layer 1：確立プリミティブ（`Invite` / `Knock`）の健全性
-1. **`invite_bounded_uses`**: `Invite` の消費回数は常に `used_count <= max_uses` を満たし、`max_uses = 1` の場合は 1 回消費後の別 `peer_did` による再利用・乗っ取りを必ず拒否する（`invite_single_use_no_replay`）。
+1. **`invite_bounded_uses` / `invite_single_use_no_replay`**: `Invite` の消費回数は常に `used_count <= max_uses` を満たし、`max_uses = 1` の場合は 1 回消費後の再利用・乗っ取りを必ず拒否する。
 2. **`invite_expired_rejected`**: `now > invite.expires_at` の期限切れ招待でのチャネル確立を拒否する。
-3. **`knock_upgrade_binds_session_and_peer`**: `Knock` からの Pairwise/Thread 昇格は、初回 `knock_id`（`nonce`）と双方の鍵署名が一致する当事者間でのみ成立し、第三者によるセッション乗っ取りを拒否する。
+3. **`knock_upgrade_binds_session_and_peer` / `sensitive_knock_rejects_self_asserted_target`**: `Knock` からの Pairwise/Thread 昇格は初回 `knock_id` と双方署名の一致を必須とし、未検証（`self_asserted`）窓口への機微 `Knock` を拒否する。
 
 ### Layer 2：直交ガード（Attestation・鍵スコープ・プライバシー）
 4. **`anchor_bound_invite_requires_verified_anchor`**: Anchor 署名必須の `Invite`（マイナンバー回収・自治体通知等）は、検証済み固定 Anchor DID の有効な署名がない限り拒否する。
-5. **`endorsement_requires_active_introducer`**: 第三者紹介（`Invite` / `Knock` 双方）は、紹介者との既存チャネルが `active` かつ未失効である場合のみ受理する。
-6. **`endorsement_no_trust_escalation`**: 第三者紹介のみではチャネルの信頼レベルを `vc_attested` へ昇格させない。
-7. **`role_restricted_thread_excludes_other_roles`**: `key_scope = role_restricted(allowed)` のスレッド暗号化鍵選択は、`allowed` に含まれないロール（例: 一般窓口鍵）を一切ラップ対象に含めない。
-8. **`high_privacy_tier_no_shared_push_endpoint`**: `privacy_tier = high` のバケットへ他バケットと同一の Web Push Endpoint を登録する操作を拒否する。
+5. **`endorsement_requires_active_introducer` / `endorsement_no_trust_escalation`**: 第三者紹介は紹介者チャネルが `active` である場合のみ受理し、紹介のみでは `vc_attested` へ昇格させない。
+6. **`role_restricted_thread_excludes_other_roles`**: `key_scope = role_restricted(allowed)` の暗号化鍵選択は `allowed` 外のロール（一般窓口鍵・代理人鍵等）をラップ対象に含めない。
+7. **`high_privacy_tier_no_shared_push_endpoint`**: `privacy_tier = high` のバケットへ他バケットと同一の Web Push Endpoint を登録する操作を拒否する。
 
 ### Layer 3：Contact / Channel Graph の状態機械と同期収束
-9. **`revoke_channel_isolates_blast_radius` / `terminated_channel_rejects_delivery`**: 1 チャネルを `revoked` にしても別チャネルの `active` 状態は不変であり、`revoked` / `archived` 遷移後の新規配送受理を拒否する。
-10. **`channel_state_join_semilattice` / `channel_sync_revocation_wins`**: マルチデバイス同期のチャネル状態マージは結合律・交換律・冪等律を満たし、片端末の `revoked` は他端末の古い `active` で復活しない。
+8. **`revoke_channel_isolates_blast_radius` / `terminated_channel_rejects_delivery`**: 1 チャネルを `revoked` にしても別チャネルの `active` 状態は不変であり、`revoked` / `archived` 遷移後の新規配送受理を拒否する。
+9. **`channelStatusJoin_idempotent` / `_comm` / `_assoc` / `channel_sync_revocation_wins`**: マルチデバイス同期のチャネル状態マージは Join-Semilattice を成し、片端末の `revoked` は他端末の古い `active` で復活しない。
+
+### Layer 4：代理（Delegation）× Social Graph 統合
+10. **`proxy_establish_requires_target_and_scope`**: 代理人によるチャネル確立は、有効な本人署名 `DelegationVc`・期限内・`channelEstablish` スコープ・対象 `target_anchor` 一致をすべて満たさない限り拒否する。
+11. **`delegate_cannot_perform_channel_root_op`**: 代理人は本人に帰属するチャネルの破壊（`revoked`）や本人鍵の削除（Root-Only 操作）を実行できない。
+12. **`principal_only_notification_excludes_delegate`**: `role_restricted: ["principal"]` を指定した重要通知では、`role = "delegate"` の代理人鍵がラップ対象から確実に除外される。
+13. **`removed_delegate_excluded_from_future_wraps`**: 本人が `EndpointManifest` から旧代理人鍵を除去した後は、チャネルを維持したまま旧代理人鍵が新規暗号化対象から即時除外される。
 
 ---
 

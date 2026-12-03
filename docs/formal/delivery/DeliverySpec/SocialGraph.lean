@@ -322,4 +322,92 @@ theorem channel_sync_archived_cannot_reopen_to_active :
     channelStatusJoin .active .archived = .archived := by
   simp [channelStatusJoin, channelStatusRank]
 
+/-! ## Layer 4: Delegation x Social Graph Integration (Human & AI Delegates) -/
+
+inductive ChannelActor where
+  | principal (did : Did)
+  | delegate (principalDid : Did) (actorDid : Did)
+  deriving DecidableEq, Repr
+
+inductive ChannelRootOp where
+  | revokePrincipalChannel
+  | removePrincipalKey
+  | addOrRemoveDelegateKey
+  deriving DecidableEq, Repr
+
+structure ChannelDelegationGrant where
+  principalDid : Did
+  actorDid : Did
+  allowedTargetAnchor : Did
+  allowChannelEstablish : Bool
+  validFrom : Timestamp
+  validUntil : Timestamp
+  principalSigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyProxyChannelEstablish (grant : ChannelDelegationGrant) (actorDid : Did)
+    (targetAnchor : Did) (now : Timestamp) : Bool :=
+  grant.principalSigValid &&
+  grant.allowChannelEstablish &&
+  grant.actorDid == actorDid &&
+  grant.allowedTargetAnchor == targetAnchor &&
+  grant.validFrom ≤ now &&
+  now < grant.validUntil
+
+theorem proxy_establish_requires_target_and_scope (grant : ChannelDelegationGrant)
+    (actorDid targetAnchor : Did) (now : Timestamp)
+    (hbad : grant.principalSigValid = false ∨
+            grant.allowChannelEstablish = false ∨
+            grant.actorDid ≠ actorDid ∨
+            grant.allowedTargetAnchor ≠ targetAnchor ∨
+            grant.validUntil ≤ now) :
+    verifyProxyChannelEstablish grant actorDid targetAnchor now = false := by
+  unfold verifyProxyChannelEstablish
+  rcases hbad with hsig | hscope | hactor | htarget | hexp
+  · simp [hsig]
+  · simp [hscope]
+  · have h : (grant.actorDid == actorDid) = false := beq_false_of_ne hactor
+    simp [h]
+  · have h : (grant.allowedTargetAnchor == targetAnchor) = false := beq_false_of_ne htarget
+    simp [h]
+  · have h : ¬ (now < grant.validUntil) := Nat.not_lt.mpr hexp
+    simp [h]
+
+def authorizeChannelRootOp (actor : ChannelActor) (_op : ChannelRootOp) : Bool :=
+  match actor with
+  | .principal _ => true
+  | .delegate _ _ => false
+
+theorem delegate_cannot_perform_channel_root_op (principalDid actorDid : Did)
+    (op : ChannelRootOp) :
+    authorizeChannelRootOp (.delegate principalDid actorDid) op = false := by
+  rfl
+
+theorem principal_only_notification_excludes_delegate (keys : List RoleEncryptionKey)
+    (k : RoleEncryptionKey) (hdel : k.role = "delegate") :
+    k ∉ selectScopedWrapKeys (.roleRestricted ["principal"]) keys := by
+  intro hmem
+  have h := role_restricted_thread_excludes_other_roles ["principal"] keys k hmem
+  rw [hdel] at h
+  simp at h
+
+def retireDelegateKey (keys : List RoleEncryptionKey) (delegateKid : String) :
+    List RoleEncryptionKey :=
+  keys.map (fun k => if k.kid == delegateKid then { k with retiring := true } else k)
+
+theorem removed_delegate_excluded_from_future_wraps (scope : KeyScope)
+    (keys : List RoleEncryptionKey) (delegateKid : String) (k : RoleEncryptionKey)
+    (hmem : k ∈ selectScopedWrapKeys scope (retireDelegateKey keys delegateKid)) :
+    k.kid ≠ delegateKid := by
+  unfold selectScopedWrapKeys retireDelegateKey at hmem
+  rw [List.mem_filter] at hmem
+  rcases hmem with ⟨hmap, hcond⟩
+  rw [List.mem_map] at hmap
+  rcases hmap with ⟨orig, _, rfl⟩
+  intro hkid
+  by_cases hmatch : orig.kid == delegateKid
+  · simp [hmatch] at hcond
+  · simp [hmatch] at hkid
+    exact hmatch (beq_iff_eq.mpr hkid)
+
 end DeliverySpec.SocialGraph

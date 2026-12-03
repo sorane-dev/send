@@ -75,11 +75,12 @@ All onboarding and channel-establishment flows collapse into **2 wire primitives
 2. **Axis 2 — Trust Bootstrap / Attestation** (orthogonal guards):
    - **OOB** (physical presence / existing out-of-band channel)
    - **Anchor Signature** (verified `corp:jp:*` / `web:*` / `github:*` Anchor DID binds the channel DID)
-   - **Third-Party Endorsement** (signed introduction from an existing `active` channel)
+   - **Third-Party Endorsement** (signed introduction from an existing `active` channel; peer opens **their own** channel)
+   - **Delegation Proof** (Principal-signed `DelegationVc` scoped to `target_anchor`, permissions, and TTL, optionally paired with professional license VC / HITL countersign; delegate establishes or operates a **Principal-owned** channel)
    - **OID4VP / Attribute VC** (full identity verification or selective-disclosure eligibility proof)
 3. **Axis 3 — Operational Parameters**:
    - `kind`: `relationship` vs `thread`
-   - `key_scope`: `personal` vs `org_duty` vs `role_restricted` (e.g., `pii_officer`, `counselor`)
+   - `key_scope`: `personal` vs `org_duty` vs `role_restricted` (e.g., `pii_officer`, `counselor`, `principal`)
    - `privacy_tier`: `standard` vs `high`
 
 ### Complete Scenario Matrix
@@ -89,12 +90,14 @@ All onboarding and channel-establishment flows collapse into **2 wire primitives
 | **1. OOB / None** | In-person QR (`max_uses = 1`), one-time invite link, shelter/event QR (`max_uses = N`) | **Anonymous consultation / whistleblowing / open disaster intake** (Anchor-verified intake + `counselor` keys; sender unverified + `privacy_tier = high`) |
 | **2. Anchor Signature** | **Org-initiated sensitive collection: My Number** (`thread`, `role_restricted: ["pii_officer"]`), ongoing org→individual channels (municipal portal, school, clinic) | **E-applications & support** (individual → org, single-sided Anchor), **B2B corporate channels** (mutual `corp:jp:*` Anchor signatures, `relationship`) |
 | **3. Third-Party Endorsement** | Friend introduction (Web of Trust), internal org handoff (front desk → specialist department) | **Vouched Knock** (medical referral transfer, partner-referred B2B onboarding, invite-only community intake) |
-| **4. OID4VP / Attribute VC** | Verified My Number submission (Anchor + OID4VP), **eligibility-only anonymous invite** (licensed professionals / members without real name) | Identity-gated public services & Pull dataset authz, **anonymous eligibility knock** (resident-only comment / clinician consultation, `privacy_tier = high`) |
+| **4. Delegation Proof** | Delegated response to Principal-addressed collection (family / guardian / licensed advisor) | **Licensed / family proxy filing** (tax accountant e-Tax, labor consultant e-Gov, patent attorney `Knock` with `DelegationVc` + license VC) |
+| **5. OID4VP / Attribute VC** | Verified My Number submission (Anchor + OID4VP), **eligibility-only anonymous invite** (licensed professionals / members without real name) | Identity-gated public services & Pull dataset authz, **anonymous eligibility knock** (resident-only comment / clinician consultation, `privacy_tier = high`) |
 
 ### Explicitly Guarded / Forbidden Combinations
 1. **Unverified (`self_asserted`) `Knock` target for sensitive payloads**: client blocks sensitive submissions / VC presentations to unverified public endpoints (anti-phishing).
 2. **Endorsement-only trust escalation**: a third-party introduction never escalates a channel to `vc_attested`.
 3. **`privacy_tier = high` with shared Push endpoints**: forbidden regardless of establishment primitive.
+4. **Delegate-initiated root-only channel operations**: delegates cannot revoke a Principal's channel or remove Principal decryption keys.
 
 ### Example: Organization-Initiated My Number Collection
 Symmetric to citizen-initiated e-applications (`Knock`), a company collecting an employee's or contractor's My Number uses **`Invite` + Anchor Signature + OID4VP + `role_restricted: ["pii_officer"]`**:
@@ -102,12 +105,18 @@ Symmetric to citizen-initiated e-applications (`Knock`), a company collecting an
 2. The individual's client verifies the Anchor signature before opening the submission flow (blocking fake collection sites), generates a disposable `User_T1`, and submits the COSE-encrypted payload + identity VC.
 3. Only PII-handling officers can decrypt (`OrgOpenAuditEntry` logs access); the organization returns a `RecipientReceiptCredential` and both sides transition `Org_T1` / `User_T1` to `archived`.
 
+### Delegation Integration and Scope Boundaries
+- **In-Channel vs. Proxy-Initiated Delegation**: connects Profile E (`AgentDelegationCredential`) to both established channels (adding a delegate subkey to `EndpointManifest`) and proxy-initiated filings (`Knock`/`Invite` with target-bound `DelegationVc`).
+- **Asymmetric Routing**: placing both `role: "principal"` and `role: "delegate"` keys on the channel manifest lets routine clarifications wrap to both (`["principal", "delegate"]`), while critical notices (decisions, refunds, registration tokens) restrict decryption to `["principal"]` only. Removing a delegate key cleanly hands off the channel without losing history.
+- **Explicit Scope Boundaries**: static G2G inter-agency queries (e.g., My Number Information Providing Network) operate over static E2EE graphs outside the dynamic Social Graph state machine; mandatory legal service (opt-out disallowed), pre-opening sealed bids (time-lock/threshold crypto), and public registries (e.g., Official Gazette) sit outside consent-based Pairwise E2EE.
+
 ---
 
 ## 6. Lean 4 Formal Verification Targets (`DeliverySpec/SocialGraph.lean`)
 
-The 2-primitive × 3-axis generalization collapses verification into **3 layers (10 core theorems)**:
+The 2-primitive × 3-axis model (with Delegation integration) collapses verification into **4 layers**:
 
-1. **Establishment soundness**: `invite_bounded_uses` / `invite_single_use_no_replay`, `invite_expired_rejected`, `knock_upgrade_binds_session_and_peer`.
+1. **Establishment soundness**: `invite_bounded_uses` / `invite_single_use_no_replay`, `invite_expired_rejected`, `knock_upgrade_binds_session_and_peer`, `sensitive_knock_rejects_self_asserted_target`.
 2. **Orthogonal guards**: `anchor_bound_invite_requires_verified_anchor`, `endorsement_requires_active_introducer`, `endorsement_no_trust_escalation`, `role_restricted_thread_excludes_other_roles`, `high_privacy_tier_no_shared_push_endpoint`.
-3. **Channel state machine & sync convergence**: `revoke_channel_isolates_blast_radius`, `terminated_channel_rejects_delivery`, `channel_state_join_semilattice`, `channel_sync_revocation_wins`.
+3. **Channel state machine & sync convergence**: `revoke_channel_isolates_blast_radius`, `terminated_channel_rejects_delivery`, `channelStatusJoin_idempotent` / `_comm` / `_assoc`, `channel_sync_revocation_wins`.
+4. **Delegation × Social Graph**: `proxy_establish_requires_target_and_scope`, `delegate_cannot_perform_channel_root_op`, `principal_only_notification_excludes_delegate`, `removed_delegate_excluded_from_future_wraps`.
