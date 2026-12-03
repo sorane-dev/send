@@ -281,3 +281,117 @@ export function s3PresignConfigFromEnv(env: Record<string, unknown>): S3PresignC
     forcePathStyle,
   };
 }
+
+export interface AwsSigV4Credentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export interface SignAwsSigV4Options {
+  endpoint: string;
+  region: string;
+  service: string;
+  credentials: AwsSigV4Credentials;
+  method: 'GET' | 'HEAD' | 'PUT' | 'DELETE' | 'POST';
+  path?: string;
+  queryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+  body?: Uint8Array | string;
+  /** Whether to include x-amz-content-sha256 header (required for S3, optional for DynamoDB). */
+  includeContentSha256Header?: boolean;
+  nowMs?: number;
+}
+
+/**
+ * Zero-dependency generic AWS SigV4 HTTP request signer (DynamoDB, S3, STS, KMS, etc.).
+ */
+export async function signAwsSigV4Request(
+  options: SignAwsSigV4Options,
+): Promise<{ url: string; headers: Record<string, string> }> {
+  const nowMs = options.nowMs ?? Date.now();
+  const { amzDate, dateStamp } = formatAmzDate(nowMs);
+  const credentialScope = `${dateStamp}/${options.region}/${options.service}/aws4_request`;
+  const parsed = new URL(options.endpoint);
+  const basePath = parsed.pathname.replace(/\/+$/, '');
+  const reqPath = options.path ? `/${options.path.replace(/^\/+/, '')}` : '';
+  const rawPath = `${basePath}${reqPath}` || '/';
+  const canonicalUri = encodeS3Path(rawPath);
+
+  const bodyBytes =
+    options.body === undefined
+      ? new Uint8Array(0)
+      : typeof options.body === 'string'
+        ? new TextEncoder().encode(options.body)
+        : options.body;
+  const bodyBuf = new ArrayBuffer(bodyBytes.byteLength);
+  new Uint8Array(bodyBuf).set(bodyBytes);
+  const payloadHash = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bodyBuf)));
+
+  const normalizedHeaders: Record<string, string> = {
+    host: parsed.host,
+    'x-amz-date': amzDate,
+  };
+  if (options.includeContentSha256Header) {
+    normalizedHeaders['x-amz-content-sha256'] = payloadHash;
+  }
+  if (options.credentials.sessionToken) {
+    normalizedHeaders['x-amz-security-token'] = options.credentials.sessionToken.trim();
+  }
+  if (options.headers) {
+    for (const [k, v] of Object.entries(options.headers)) {
+      const lower = k.trim().toLowerCase();
+      if (lower && lower !== 'host') normalizedHeaders[lower] = v.trim();
+    }
+  }
+
+  const headerKeys = Object.keys(normalizedHeaders).sort();
+  const signedHeadersList = headerKeys.join(';');
+  const canonicalHeaders = headerKeys.map((k) => `${k}:${normalizedHeaders[k]}\n`).join('');
+
+  const query = options.queryParams ?? {};
+  const canonicalQuery = Object.keys(query)
+    .sort()
+    .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(query[k])}`)
+    .join('&');
+
+  const canonicalRequest = [
+    options.method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeadersList,
+    payloadHash,
+  ].join('\n');
+
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    await sha256HexUtf8(canonicalRequest),
+  ].join('\n');
+
+  const signingKey = await deriveSigningKey(
+    options.credentials.secretAccessKey,
+    dateStamp,
+    options.region,
+    options.service,
+  );
+  const signature = toHex(await hmacSha256(signingKey, stringToSign));
+
+  const authorization =
+    `AWS4-HMAC-SHA256 Credential=${options.credentials.accessKeyId}/${credentialScope}, ` +
+    `SignedHeaders=${signedHeadersList}, Signature=${signature}`;
+
+  const outHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(normalizedHeaders)) {
+    if (k !== 'host') outHeaders[k] = v;
+  }
+  outHeaders['authorization'] = authorization;
+
+  const url = canonicalQuery
+    ? `${parsed.origin}${canonicalUri}?${canonicalQuery}`
+    : `${parsed.origin}${canonicalUri}`;
+  return { url, headers: outHeaders };
+}
+

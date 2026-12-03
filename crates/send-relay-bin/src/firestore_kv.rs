@@ -745,4 +745,378 @@ mod tests {
         assert_eq!(decoded.value, item.value);
         assert_eq!(decoded.expires_at_ms, Some(1_700_000_000_123));
     }
+
+    #[tokio::test]
+    async fn firestore_backend_full_kv_operations_and_metadata_token_against_mock_server() {
+        use axum::{
+            Json, Router,
+            extract::{Path, State},
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Mutex as StdMutex;
+        use tokio::net::TcpListener;
+
+        #[derive(Default)]
+        struct MockFirestore {
+            docs: BTreeMap<String, Value>,
+            tx_seq: u64,
+            abort_once: bool,
+        }
+
+        type Shared = Arc<StdMutex<MockFirestore>>;
+
+        let state: Shared = Arc::new(StdMutex::new(MockFirestore {
+            docs: BTreeMap::new(),
+            tx_seq: 0,
+            abort_once: true,
+        }));
+
+        let app = Router::new()
+            .route(
+                "/metadata/token",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("metadata-flavor").and_then(|v| v.to_str().ok())
+                        != Some("Google")
+                    {
+                        return (StatusCode::FORBIDDEN, Json(json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "access_token": "mock-gcp-tok", "expires_in": 3600 })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/projects/{proj}/databases/{db}/documents/{col}/{doc_id}",
+                get(
+                    |State(st): State<Shared>,
+                     Path((proj, db, col, doc_id)): Path<(String, String, String, String)>| async move {
+                        let name = format!("projects/{proj}/databases/{db}/documents/{col}/{doc_id}");
+                        let guard = st.lock().unwrap();
+                        match guard.docs.get(&name) {
+                            Some(doc) => (StatusCode::OK, Json(doc.clone())),
+                            None => (StatusCode::NOT_FOUND, Json(json!({ "error": { "code": 404 } }))),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/projects/{proj}/databases/{db}/{action}",
+                post(
+                    |State(st): State<Shared>,
+                     Path((_proj, _db, action)): Path<(String, String, String)>,
+                     Json(body): Json<Value>| async move {
+                        if action == "documents:beginTransaction" {
+                            let mut guard = st.lock().unwrap();
+                            guard.tx_seq += 1;
+                            let tx = format!("tx-{}", guard.tx_seq);
+                            return (StatusCode::OK, Json(json!({ "transaction": tx })));
+                        }
+                        if action == "documents:rollback" {
+                            return (StatusCode::OK, Json(json!({})));
+                        }
+                        if action == "documents:batchGet" {
+                            let guard = st.lock().unwrap();
+                            let docs = body
+                                .get("documents")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let out: Vec<Value> = docs
+                                .into_iter()
+                                .map(|d| {
+                                    let name = d.as_str().unwrap_or("");
+                                    match guard.docs.get(name) {
+                                        Some(doc) => json!({ "found": doc }),
+                                        None => json!({ "missing": name }),
+                                    }
+                                })
+                                .collect();
+                            return (StatusCode::OK, Json(Value::Array(out)));
+                        }
+                        if action == "documents:commit" {
+                            let mut guard = st.lock().unwrap();
+                            if guard.abort_once {
+                                guard.abort_once = false;
+                                return (
+                                    StatusCode::CONFLICT,
+                                    Json(json!({ "error": { "status": "ABORTED" } })),
+                                );
+                            }
+                            if let Some(writes) = body.get("writes").and_then(|v| v.as_array()) {
+                                for w in writes {
+                                    if let Some(upd) = w.get("update")
+                                        && let Some(name) = upd.get("name").and_then(|v| v.as_str())
+                                    {
+                                        guard.docs.insert(name.to_owned(), upd.clone());
+                                    } else if let Some(del) =
+                                        w.get("delete").and_then(|v| v.as_str())
+                                    {
+                                        guard.docs.remove(del);
+                                    }
+                                }
+                            }
+                            return (StatusCode::OK, Json(json!({ "writeResults": [] })));
+                        }
+                        if action == "documents:runQuery" {
+                            let guard = st.lock().unwrap();
+                            let sq = body.get("structuredQuery").cloned().unwrap_or(Value::Null);
+                            let mut pk_eq: Option<String> = None;
+                            let mut gte: Option<String> = None;
+                            let mut gt: Option<String> = None;
+                            let mut lte: Option<String> = None;
+                            let mut apply_filter = |f: &Value| {
+                                let Some(ff) = f.get("fieldFilter") else { return };
+                                let path = ff
+                                    .pointer("/field/fieldPath")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let op = ff.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                                let val = ff
+                                    .pointer("/value/stringValue")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned);
+                                match (path, op) {
+                                    ("pk", "EQUAL") => pk_eq = val,
+                                    ("sk", "GREATER_THAN_OR_EQUAL") => gte = val,
+                                    ("sk", "GREATER_THAN") => gt = val,
+                                    ("sk", "LESS_THAN_OR_EQUAL") => lte = val,
+                                    _ => {}
+                                }
+                            };
+                            if let Some(w) = sq.get("where") {
+                                if let Some(filters) =
+                                    w.pointer("/compositeFilter/filters").and_then(|v| v.as_array())
+                                {
+                                    for f in filters {
+                                        apply_filter(f);
+                                    }
+                                } else {
+                                    apply_filter(w);
+                                }
+                            }
+                            let desc = sq
+                                .pointer("/orderBy/0/direction")
+                                .and_then(|v| v.as_str())
+                                == Some("DESCENDING");
+                            let limit = sq
+                                .get("limit")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(100) as usize;
+                            let mut matched: Vec<(String, Value)> = guard
+                                .docs
+                                .values()
+                                .filter_map(|doc| {
+                                    let item = decode_doc(doc)?;
+                                    if pk_eq.as_deref().is_some_and(|p| p != item.pk) {
+                                        return None;
+                                    }
+                                    if gte.as_deref().is_some_and(|b| item.sk.as_str() < b) {
+                                        return None;
+                                    }
+                                    if gt.as_deref().is_some_and(|b| item.sk.as_str() <= b) {
+                                        return None;
+                                    }
+                                    if lte.as_deref().is_some_and(|b| item.sk.as_str() > b) {
+                                        return None;
+                                    }
+                                    Some((item.sk, doc.clone()))
+                                })
+                                .collect();
+                            matched.sort_by(|a, b| {
+                                if desc {
+                                    b.0.cmp(&a.0)
+                                } else {
+                                    a.0.cmp(&b.0)
+                                }
+                            });
+                            matched.truncate(limit);
+                            let out: Vec<Value> = matched
+                                .into_iter()
+                                .map(|(_, doc)| json!({ "document": doc }))
+                                .collect();
+                            return (StatusCode::OK, Json(Value::Array(out)));
+                        }
+                        (StatusCode::NOT_FOUND, Json(json!({})))
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let kv = FirestoreRestKvBackend::new(FirestoreRestKvConfig {
+            project_id: "demo-send".into(),
+            database_id: "(default)".into(),
+            collection: "sdd_kv".into(),
+            api_base_url: format!("http://{addr}/v1"),
+            static_token: None,
+            metadata_token_url: format!("http://{addr}/metadata/token"),
+        })
+        .unwrap();
+
+        let now = 1_700_000_000_000u64;
+        assert_eq!(kv.get("pk1", "missing", now).await.unwrap(), None);
+
+        // First put triggers one mock 409 ABORTED and succeeds on retry
+        assert!(
+            kv.put_if_absent("pk1", "k1", "v1", now, Some(now + 10_000))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.put_if_absent("pk1", "k1", "v2", now, None)
+                .await
+                .unwrap()
+        );
+        let got = kv.get("pk1", "k1", now).await.unwrap().unwrap();
+        assert_eq!(got.value, "v1");
+        assert_eq!(got.rev, 1);
+        // Expired at read time
+        assert_eq!(kv.get("pk1", "k1", now + 20_000).await.unwrap(), None);
+        // Overwrite expired entry
+        assert!(
+            kv.put_if_absent("pk1", "k1", "v2", now + 20_000, None)
+                .await
+                .unwrap()
+        );
+
+        // CAS (rev=0 reject on live, rev=0 create on absent, rev=1 -> rev=2, stale rev reject)
+        assert!(
+            !kv.compare_and_swap("pk1", "k1", 0, "nope", now + 20_000, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.compare_and_swap("pk1", "k2", 0, "init", now, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.compare_and_swap("pk1", "k2", 1, "upd", now, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.compare_and_swap("pk1", "k2", 1, "stale", now, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(kv.get("pk1", "k2", now).await.unwrap().unwrap().rev, 2);
+
+        // delete_if_rev & delete
+        assert!(!kv.delete_if_rev("pk1", "k2", 1).await.unwrap());
+        assert!(kv.delete_if_rev("pk1", "k2", 2).await.unwrap());
+        assert!(!kv.delete("pk1", "k2").await.unwrap());
+        assert!(kv.delete("pk1", "k1").await.unwrap());
+
+        // get_and_delete (live, then none, plus expired returns none)
+        assert!(
+            kv.put_if_absent("ch", "c1", "tok", now, Some(now + 5_000))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            kv.get_and_delete("ch", "c1", now)
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            "tok"
+        );
+        assert_eq!(kv.get_and_delete("ch", "c1", now).await.unwrap(), None);
+        assert!(
+            kv.put_if_absent("ch", "c2", "old", now, Some(now + 100))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            kv.get_and_delete("ch", "c2", now + 200).await.unwrap(),
+            None
+        );
+
+        // query_range (gte, gt, lte, asc/desc, expired skip, limit)
+        assert!(
+            kv.put_if_absent("inb#b", "a", "1", now, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.put_if_absent("inb#b", "b", "2", now, Some(now + 50))
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.put_if_absent("inb#b", "c", "3", now, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.put_if_absent("inb#b", "d", "4", now, None)
+                .await
+                .unwrap()
+        );
+        let page = kv
+            .query_range(
+                "inb#b",
+                &KvRangeOptions {
+                    gte_sk: Some("a".into()),
+                    gt_sk: None,
+                    lte_sk: Some("d".into()),
+                    limit: 2,
+                    ascending: true,
+                },
+                now + 100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|i| i.sk.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        let desc_page = kv
+            .query_range(
+                "inb#b",
+                &KvRangeOptions {
+                    gte_sk: None,
+                    gt_sk: Some("a".into()),
+                    lte_sk: None,
+                    limit: 5,
+                    ascending: false,
+                },
+                now + 100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            desc_page.iter().map(|i| i.sk.as_str()).collect::<Vec<_>>(),
+            vec!["d", "c"]
+        );
+
+        // atomic_add_bounded
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "q", 5, 0, 10, now, None)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "q", 6, 0, 10, now, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "q", -2, 0, 10, now, None)
+                .await
+                .unwrap(),
+            Some(3)
+        );
+    }
 }

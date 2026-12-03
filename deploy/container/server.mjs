@@ -20,7 +20,12 @@ import {
   generateRelaySigningKey,
   s3PresignConfigFromEnv,
 } from '../../worker/delivery-relay.js';
+import { azureBlobOptionsFromEnv, createAzureBlobObjectStore } from '../../worker/azure-blob-store.js';
+import { cosmosOptionsFromEnv, createCosmosKvBackend } from '../../worker/cosmos-kv.js';
+import { createDynamoDbKvBackend, dynamoDbOptionsFromEnv } from '../../worker/dynamodb-kv.js';
 import { createFirestoreRestKvBackend, firestoreOptionsFromEnv } from '../../worker/firestore-kv.js';
+import { createOciNoSqlKvBackend, ociNoSqlOptionsFromEnv } from '../../worker/oci-nosql-kv.js';
+import { createValkeyKvBackend, valkeyOptionsFromEnv } from '../../worker/valkey-kv.js';
 import {
   createKvRelayBundle,
   createMemoryKvBackend,
@@ -729,14 +734,38 @@ export function startContainerServer(options = {}) {
   const rateLimitPerMin = options.rateLimitPerMin ?? (Number(env.RATE_LIMIT_PER_MIN ?? 0) || 0);
 
   const explicitBackend = String(options.storageBackend ?? env.STORAGE_BACKEND ?? '').trim().toLowerCase();
-  const fsOptions = options.firestoreOptions ?? (explicitBackend !== 'sqlite' && explicitBackend !== 'memory' && !options.dbPath
-    ? firestoreOptionsFromEnv(env, options.fetchImpl)
-    : null);
+  const autoDetect = !options.dbPath && (!explicitBackend || explicitBackend === 'kvs');
+  const fsOptions = options.firestoreOptions ?? (
+    explicitBackend === 'firestore' || autoDetect ? firestoreOptionsFromEnv(env, options.fetchImpl) : null
+  );
+  const ddbOptions = options.dynamoDbOptions ?? (
+    explicitBackend === 'dynamodb' || autoDetect ? dynamoDbOptionsFromEnv(env, options.fetchImpl) : null
+  );
+  const valkeyOptions = options.valkeyOptions ?? (
+    explicitBackend === 'valkey' || explicitBackend === 'redis' || autoDetect ? valkeyOptionsFromEnv(env) : null
+  );
+  const ociOptions = options.ociNoSqlOptions ?? (
+    explicitBackend === 'oci' || explicitBackend === 'oci-nosql' || autoDetect ? ociNoSqlOptionsFromEnv(env, options.fetchImpl) : null
+  );
+  const cosmosOptions = options.cosmosOptions ?? (
+    explicitBackend === 'cosmos' || explicitBackend === 'cosmosdb' || autoDetect ? cosmosOptionsFromEnv(env, options.fetchImpl) : null
+  );
   const useKvs = Boolean(options.kvBackend)
     || explicitBackend === 'kvs'
     || explicitBackend === 'firestore'
+    || explicitBackend === 'dynamodb'
+    || explicitBackend === 'valkey'
+    || explicitBackend === 'redis'
+    || explicitBackend === 'oci'
+    || explicitBackend === 'oci-nosql'
+    || explicitBackend === 'cosmos'
+    || explicitBackend === 'cosmosdb'
     || explicitBackend === 'memory'
-    || Boolean(fsOptions);
+    || Boolean(fsOptions)
+    || Boolean(ddbOptions)
+    || Boolean(valkeyOptions)
+    || Boolean(ociOptions)
+    || Boolean(cosmosOptions);
 
   let storageKind = 'sqlite';
   let immutable = false;
@@ -763,18 +792,55 @@ export function startContainerServer(options = {}) {
     } else if (explicitBackend === 'memory') {
       kv = createMemoryKvBackend();
       storageKind = 'memory';
-    } else {
+    } else if (explicitBackend === 'firestore' || (autoDetect && Boolean(fsOptions))) {
       const resolvedFs = fsOptions ?? firestoreOptionsFromEnv(env, options.fetchImpl);
       if (!resolvedFs) {
         throw new Error('FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) is required when STORAGE_BACKEND=firestore');
       }
       kv = createFirestoreRestKvBackend(resolvedFs);
       storageKind = 'firestore';
+    } else if (explicitBackend === 'dynamodb' || (autoDetect && Boolean(ddbOptions))) {
+      const resolvedDdb = ddbOptions ?? dynamoDbOptionsFromEnv(env, options.fetchImpl);
+      if (!resolvedDdb) {
+        throw new Error('DYNAMODB_TABLE or DYNAMODB_ENDPOINT is required when STORAGE_BACKEND=dynamodb');
+      }
+      kv = createDynamoDbKvBackend(resolvedDdb);
+      storageKind = 'dynamodb';
+    } else if (explicitBackend === 'valkey' || explicitBackend === 'redis' || (autoDetect && Boolean(valkeyOptions))) {
+      const resolvedValkey = valkeyOptions ?? valkeyOptionsFromEnv(env);
+      if (!resolvedValkey) {
+        throw new Error('VALKEY_URL (or REDIS_URL) is required when STORAGE_BACKEND=valkey');
+      }
+      const valkeyKv = createValkeyKvBackend(resolvedValkey);
+      kv = valkeyKv;
+      cleanupResources = () => valkeyKv.close();
+      storageKind = 'valkey';
+    } else if (explicitBackend === 'oci' || explicitBackend === 'oci-nosql' || (autoDetect && Boolean(ociOptions))) {
+      const resolvedOci = ociOptions ?? ociNoSqlOptionsFromEnv(env, options.fetchImpl);
+      if (!resolvedOci) {
+        throw new Error('OCI_COMPARTMENT_ID and OCI_NOSQL_ENDPOINT/OCI_REGION are required when STORAGE_BACKEND=oci');
+      }
+      kv = createOciNoSqlKvBackend(resolvedOci);
+      storageKind = 'oci';
+    } else if (explicitBackend === 'cosmos' || explicitBackend === 'cosmosdb' || (autoDetect && Boolean(cosmosOptions))) {
+      const resolvedCosmos = cosmosOptions ?? cosmosOptionsFromEnv(env, options.fetchImpl);
+      if (!resolvedCosmos) {
+        throw new Error('COSMOS_ENDPOINT is required when STORAGE_BACKEND=cosmos');
+      }
+      kv = createCosmosKvBackend(resolvedCosmos);
+      storageKind = 'cosmos';
+    } else {
+      throw new Error('No KVS backend configured for STORAGE_BACKEND=kvs');
     }
 
     const s3Cfg = options.s3Presign ?? s3PresignConfigFromEnv(env);
+    const azureBlobCfg = options.azureBlobOptions ?? azureBlobOptionsFromEnv(env, options.fetchImpl);
     const objectStore = options.objectStore
-      ?? (s3Cfg ? createS3ObjectStore(s3Cfg, options.fetchImpl) : (storageKind === 'memory' ? createMemoryObjectStore() : undefined));
+      ?? (s3Cfg
+        ? createS3ObjectStore(s3Cfg, options.fetchImpl)
+        : azureBlobCfg
+          ? createAzureBlobObjectStore(azureBlobCfg)
+          : (storageKind === 'memory' ? createMemoryObjectStore() : undefined));
     const inlineMax = options.inlineEnvelopeMaxBytes ?? (Number(env.KVS_INLINE_ENVELOPE_MAX_BYTES) || undefined);
     const bundle = createKvRelayBundle(kv, {
       objectStore,

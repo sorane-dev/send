@@ -1,0 +1,30 @@
+{
+  "id": "sdd_kv",
+  "partitionKey": {
+    "paths": ["/pk"],
+    "kind": "Hash",
+    "version": 2
+  },
+  "defaultTtl": -1,
+  "indexingPolicy": {
+    "indexingMode": "consistent",
+    "automatic": true,
+    "includedPaths": [
+      { "path": "/pk/?" },
+      { "path": "/sk/?" }
+    ],
+    "excludedPaths": [
+      { "path": "/*" }
+    ],
+    "compositeIndexes": [
+      [
+        { "path": "/pk", "order": "ascending" },
+        { "path": "/sk", "order": "ascending" }
+      ],
+      [
+        { "path": "/pk", "order": "ascending" },
+        { "path": "/sk", "order": "descending" }
+      ]
+    ]
+  }
+}
