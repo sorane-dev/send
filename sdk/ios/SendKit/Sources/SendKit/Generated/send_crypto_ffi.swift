@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -281,7 +349,7 @@ private func makeRustCall<T, E: Swift.Error>(
     _ callback: (UnsafeMutablePointer<RustCallStatus>) -> T,
     errorHandler: ((RustBuffer) throws -> E)?
 ) throws -> T {
-    uniffiEnsureInitialized()
+    uniffiEnsureSendCryptoFfiInitialized()
     var callStatus = RustCallStatus.init()
     let returnedVal = callback(&callStatus)
     try uniffiCheckCallStatus(callStatus: callStatus, errorHandler: errorHandler)
@@ -352,18 +420,29 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
         callStatus.pointee.errorBuf = FfiConverterString.lower(String(describing: error))
     }
 }
-fileprivate class UniffiHandleMap<T> {
-    private var map: [UInt64: T] = [:]
+// Initial value and increment amount for handles. 
+// These ensure that SWIFT handles always have the lowest bit set
+fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
+fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
+
+fileprivate final class UniffiHandleMap<T>: @unchecked Sendable {
+    // All mutation happens with this lock held, which is why we implement @unchecked Sendable.
     private let lock = NSLock()
-    private var currentHandle: UInt64 = 1
+    private var map: [UInt64: T] = [:]
+    private var currentHandle: UInt64 = UNIFFI_HANDLEMAP_INITIAL
 
     func insert(obj: T) -> UInt64 {
         lock.withLock {
-            let handle = currentHandle
-            currentHandle += 1
-            map[handle] = obj
-            return handle
+            return doInsert(obj)
         }
+    }
+
+    // Low-level insert function, this assumes `lock` is held.
+    private func doInsert(_ obj: T) -> UInt64 {
+        let handle = currentHandle
+        currentHandle += UNIFFI_HANDLEMAP_DELTA
+        map[handle] = obj
+        return handle
     }
 
      func get(handle: UInt64) throws -> T {
@@ -372,6 +451,15 @@ fileprivate class UniffiHandleMap<T> {
                 throw UniffiInternalError.unexpectedStaleHandle
             }
             return obj
+        }
+    }
+
+     func clone(handle: UInt64) throws -> UInt64 {
+        try lock.withLock {
+            guard let obj = map[handle] else {
+                throw UniffiInternalError.unexpectedStaleHandle
+            }
+            return doInsert(obj)
         }
     }
 
@@ -394,7 +482,13 @@ fileprivate class UniffiHandleMap<T> {
 
 
 // Public interface members begin here.
-
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -483,7 +577,11 @@ fileprivate struct FfiConverterString: FfiConverter {
             return String()
         }
         let bytes = UnsafeBufferPointer<UInt8>(start: value.data!, count: Int(value.len))
-        return String(bytes: bytes, encoding: String.Encoding.utf8)!
+        // Use Swift's native UTF-8 decoder; `String(bytes:encoding:.utf8)` goes
+        // through Foundation's NSString and silently strips a leading U+FEFF BOM.
+        // Invalid UTF-8 substitutes U+FFFD instead of trapping (unreachable
+        // given Rust's `String` invariant).
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public static func lower(_ value: String) -> RustBuffer {
@@ -499,7 +597,8 @@ fileprivate struct FfiConverterString: FfiConverter {
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> String {
         let len: Int32 = try readInt(&buf)
-        return String(bytes: try readBytes(&buf, count: Int(len)), encoding: String.Encoding.utf8)!
+        // See `lift` above for why we avoid Foundation's NSString-backed decoder here.
+        return String(decoding: try readBytes(&buf, count: Int(len)), as: UTF8.self)
     }
 
     public static func write(_ value: String, into buf: inout [UInt8]) {
@@ -530,285 +629,285 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
-public protocol ChunkDecryptorSessionProtocol : AnyObject {
+public protocol ChunkDecryptorSessionProtocol: AnyObject, Sendable {
     
     func decryptChunk(encChunk: Data) throws  -> Data
     
     func finish() throws 
     
 }
+open class ChunkDecryptorSession: ChunkDecryptorSessionProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class ChunkDecryptorSession:
-    ChunkDecryptorSessionProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_send_crypto_ffi_fn_clone_chunkdecryptorsession(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_send_crypto_ffi_fn_clone_chunkdecryptorsession(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_send_crypto_ffi_fn_free_chunkdecryptorsession(pointer, $0) }
+        try! rustCall { uniffi_send_crypto_ffi_fn_free_chunkdecryptorsession(handle, $0) }
     }
 
     
-public static func fromBlobRefJson(blobRefJson: String, docId: String)throws  -> ChunkDecryptorSession {
-    return try  FfiConverterTypeChunkDecryptorSession.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public static func fromBlobRefJson(blobRefJson: String, docId: String)throws  -> ChunkDecryptorSession  {
+    return try  FfiConverterTypeChunkDecryptorSession_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_constructor_chunkdecryptorsession_from_blob_ref_json(
         FfiConverterString.lower(blobRefJson),
-        FfiConverterString.lower(docId),$0
+        FfiConverterString.lower(docId),uniffiCallStatus
     )
 })
 }
     
 
     
-open func decryptChunk(encChunk: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
-    uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_decrypt_chunk(self.uniffiClonePointer(),
-        FfiConverterData.lower(encChunk),$0
+open func decryptChunk(encChunk: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_decrypt_chunk(
+            self.uniffiCloneHandle(),
+        FfiConverterData.lower(encChunk),uniffiCallStatus
     )
 })
 }
     
-open func finish()throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
-    uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_finish(self.uniffiClonePointer(),$0
+open func finish()throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_finish(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
     
 
+    
 }
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeChunkDecryptorSession: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ChunkDecryptorSession
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ChunkDecryptorSession {
-        return ChunkDecryptorSession(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ChunkDecryptorSession {
+        return ChunkDecryptorSession(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: ChunkDecryptorSession) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: ChunkDecryptorSession) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChunkDecryptorSession {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ChunkDecryptorSession, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChunkDecryptorSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> ChunkDecryptorSession {
-    return try FfiConverterTypeChunkDecryptorSession.lift(pointer)
+public func FfiConverterTypeChunkDecryptorSession_lift(_ handle: UInt64) throws -> ChunkDecryptorSession {
+    return try FfiConverterTypeChunkDecryptorSession.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChunkDecryptorSession_lower(_ value: ChunkDecryptorSession) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeChunkDecryptorSession_lower(_ value: ChunkDecryptorSession) -> UInt64 {
     return FfiConverterTypeChunkDecryptorSession.lower(value)
 }
 
 
 
 
-public protocol ChunkEncryptorSessionProtocol : AnyObject {
+
+
+public protocol ChunkEncryptorSessionProtocol: AnyObject, Sendable {
     
     func encryptChunk(plainChunk: Data, isLast: Bool) throws  -> Data
     
     func finish(filename: String, mimeType: String) throws  -> String
     
 }
+open class ChunkEncryptorSession: ChunkEncryptorSessionProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
 
-open class ChunkEncryptorSession:
-    ChunkEncryptorSessionProtocol {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public struct NoPointer {
+    public struct NoHandle {
         public init() {}
     }
 
     // TODO: We'd like this to be `private` but for Swifty reasons,
     // we can't implement `FfiConverter` without making this `required` and we can't
     // make it `required` without making it `public`.
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
     }
 
     // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
     //
     // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
+    public init(noHandle: NoHandle) {
+        self.handle = 0
     }
 
 #if swift(>=5.8)
     @_documentation(visibility: private)
 #endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_send_crypto_ffi_fn_clone_chunkencryptorsession(self.pointer, $0) }
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_send_crypto_ffi_fn_clone_chunkencryptorsession(self.handle, $0) }
     }
 public convenience init(docId: String, chunkSize: UInt64) {
-    let pointer =
+    let handle =
         try! rustCall() {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_constructor_chunkencryptorsession_new(
         FfiConverterString.lower(docId),
-        FfiConverterUInt64.lower(chunkSize),$0
+        FfiConverterUInt64.lower(chunkSize),uniffiCallStatus
     )
 }
-    self.init(unsafeFromRawPointer: pointer)
+    self.init(unsafeFromHandle: handle)
 }
 
     deinit {
-        guard let pointer = pointer else {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
             return
         }
 
-        try! rustCall { uniffi_send_crypto_ffi_fn_free_chunkencryptorsession(pointer, $0) }
+        try! rustCall { uniffi_send_crypto_ffi_fn_free_chunkencryptorsession(handle, $0) }
     }
 
     
 
     
-open func encryptChunk(plainChunk: Data, isLast: Bool)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
-    uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_encrypt_chunk(self.uniffiClonePointer(),
+open func encryptChunk(plainChunk: Data, isLast: Bool)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_encrypt_chunk(
+            self.uniffiCloneHandle(),
         FfiConverterData.lower(plainChunk),
-        FfiConverterBool.lower(isLast),$0
+        FfiConverterBool.lower(isLast),uniffiCallStatus
     )
 })
 }
     
-open func finish(filename: String, mimeType: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
-    uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(self.uniffiClonePointer(),
+open func finish(filename: String, mimeType: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(
+            self.uniffiCloneHandle(),
         FfiConverterString.lower(filename),
-        FfiConverterString.lower(mimeType),$0
+        FfiConverterString.lower(mimeType),uniffiCallStatus
     )
 })
 }
     
 
+    
 }
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
 public struct FfiConverterTypeChunkEncryptorSession: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
+    typealias FfiType = UInt64
     typealias SwiftType = ChunkEncryptorSession
 
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> ChunkEncryptorSession {
-        return ChunkEncryptorSession(unsafeFromRawPointer: pointer)
+    public static func lift(_ handle: UInt64) throws -> ChunkEncryptorSession {
+        return ChunkEncryptorSession(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: ChunkEncryptorSession) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
+    public static func lower(_ value: ChunkEncryptorSession) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChunkEncryptorSession {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
     }
 
     public static func write(_ value: ChunkEncryptorSession, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+        writeInt(&buf, lower(value))
     }
 }
 
 
-
-
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChunkEncryptorSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> ChunkEncryptorSession {
-    return try FfiConverterTypeChunkEncryptorSession.lift(pointer)
+public func FfiConverterTypeChunkEncryptorSession_lift(_ handle: UInt64) throws -> ChunkEncryptorSession {
+    return try FfiConverterTypeChunkEncryptorSession.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeChunkEncryptorSession_lower(_ value: ChunkEncryptorSession) -> UnsafeMutableRawPointer {
+@Sendable public func FfiConverterTypeChunkEncryptorSession_lower(_ value: ChunkEncryptorSession) -> UInt64 {
     return FfiConverterTypeChunkEncryptorSession.lower(value)
 }
 
 
-public struct CoseSign1Tbs {
+
+
+public struct CoseSign1Tbs: Equatable, Hashable {
     public var protectedBytes: Data
     public var sigStructure: Data
 
@@ -818,27 +917,15 @@ public struct CoseSign1Tbs {
         self.protectedBytes = protectedBytes
         self.sigStructure = sigStructure
     }
+
+    
+
+    
 }
 
-
-
-extension CoseSign1Tbs: Equatable, Hashable {
-    public static func ==(lhs: CoseSign1Tbs, rhs: CoseSign1Tbs) -> Bool {
-        if lhs.protectedBytes != rhs.protectedBytes {
-            return false
-        }
-        if lhs.sigStructure != rhs.sigStructure {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(protectedBytes)
-        hasher.combine(sigStructure)
-    }
-}
-
+#if compiler(>=6)
+extension CoseSign1Tbs: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -869,12 +956,12 @@ public func FfiConverterTypeCoseSign1Tbs_lift(_ buf: RustBuffer) throws -> CoseS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeCoseSign1Tbs_lower(_ value: CoseSign1Tbs) -> RustBuffer {
+@Sendable public func FfiConverterTypeCoseSign1Tbs_lower(_ value: CoseSign1Tbs) -> RustBuffer {
     return FfiConverterTypeCoseSign1Tbs.lower(value)
 }
 
 
-public struct DcqlClaimRecord {
+public struct DcqlClaimRecord: Equatable, Hashable {
     public var namespace: String
     public var claimName: String
 
@@ -884,27 +971,15 @@ public struct DcqlClaimRecord {
         self.namespace = namespace
         self.claimName = claimName
     }
+
+    
+
+    
 }
 
-
-
-extension DcqlClaimRecord: Equatable, Hashable {
-    public static func ==(lhs: DcqlClaimRecord, rhs: DcqlClaimRecord) -> Bool {
-        if lhs.namespace != rhs.namespace {
-            return false
-        }
-        if lhs.claimName != rhs.claimName {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(namespace)
-        hasher.combine(claimName)
-    }
-}
-
+#if compiler(>=6)
+extension DcqlClaimRecord: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -935,12 +1010,12 @@ public func FfiConverterTypeDcqlClaimRecord_lift(_ buf: RustBuffer) throws -> Dc
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDcqlClaimRecord_lower(_ value: DcqlClaimRecord) -> RustBuffer {
+@Sendable public func FfiConverterTypeDcqlClaimRecord_lower(_ value: DcqlClaimRecord) -> RustBuffer {
     return FfiConverterTypeDcqlClaimRecord.lower(value)
 }
 
 
-public struct DelegationIssueResult {
+public struct DelegationIssueResult: Equatable, Hashable {
     public var delegationVcJson: String
     public var delegationDigest: String
 
@@ -950,27 +1025,15 @@ public struct DelegationIssueResult {
         self.delegationVcJson = delegationVcJson
         self.delegationDigest = delegationDigest
     }
+
+    
+
+    
 }
 
-
-
-extension DelegationIssueResult: Equatable, Hashable {
-    public static func ==(lhs: DelegationIssueResult, rhs: DelegationIssueResult) -> Bool {
-        if lhs.delegationVcJson != rhs.delegationVcJson {
-            return false
-        }
-        if lhs.delegationDigest != rhs.delegationDigest {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(delegationVcJson)
-        hasher.combine(delegationDigest)
-    }
-}
-
+#if compiler(>=6)
+extension DelegationIssueResult: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1001,12 +1064,12 @@ public func FfiConverterTypeDelegationIssueResult_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDelegationIssueResult_lower(_ value: DelegationIssueResult) -> RustBuffer {
+@Sendable public func FfiConverterTypeDelegationIssueResult_lower(_ value: DelegationIssueResult) -> RustBuffer {
     return FfiConverterTypeDelegationIssueResult.lower(value)
 }
 
 
-public struct EphemeralJweKeyPair {
+public struct EphemeralJweKeyPair: Equatable, Hashable {
     public var keyJson: String
     public var publicJwkJson: String
 
@@ -1016,27 +1079,15 @@ public struct EphemeralJweKeyPair {
         self.keyJson = keyJson
         self.publicJwkJson = publicJwkJson
     }
+
+    
+
+    
 }
 
-
-
-extension EphemeralJweKeyPair: Equatable, Hashable {
-    public static func ==(lhs: EphemeralJweKeyPair, rhs: EphemeralJweKeyPair) -> Bool {
-        if lhs.keyJson != rhs.keyJson {
-            return false
-        }
-        if lhs.publicJwkJson != rhs.publicJwkJson {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(keyJson)
-        hasher.combine(publicJwkJson)
-    }
-}
-
+#if compiler(>=6)
+extension EphemeralJweKeyPair: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1067,12 +1118,12 @@ public func FfiConverterTypeEphemeralJweKeyPair_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEphemeralJweKeyPair_lower(_ value: EphemeralJweKeyPair) -> RustBuffer {
+@Sendable public func FfiConverterTypeEphemeralJweKeyPair_lower(_ value: EphemeralJweKeyPair) -> RustBuffer {
     return FfiConverterTypeEphemeralJweKeyPair.lower(value)
 }
 
 
-public struct IdentityInfo {
+public struct IdentityInfo: Equatable, Hashable {
     public var did: String
     public var keyHash: String
 
@@ -1082,27 +1133,15 @@ public struct IdentityInfo {
         self.did = did
         self.keyHash = keyHash
     }
+
+    
+
+    
 }
 
-
-
-extension IdentityInfo: Equatable, Hashable {
-    public static func ==(lhs: IdentityInfo, rhs: IdentityInfo) -> Bool {
-        if lhs.did != rhs.did {
-            return false
-        }
-        if lhs.keyHash != rhs.keyHash {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(did)
-        hasher.combine(keyHash)
-    }
-}
-
+#if compiler(>=6)
+extension IdentityInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1133,12 +1172,12 @@ public func FfiConverterTypeIdentityInfo_lift(_ buf: RustBuffer) throws -> Ident
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeIdentityInfo_lower(_ value: IdentityInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeIdentityInfo_lower(_ value: IdentityInfo) -> RustBuffer {
     return FfiConverterTypeIdentityInfo.lower(value)
 }
 
 
-public struct OpenedEnvelopeInfo {
+public struct OpenedEnvelopeInfo: Equatable, Hashable {
     public var envelopeId: String
     public var senderDid: String
     public var recipientDid: String
@@ -1156,43 +1195,15 @@ public struct OpenedEnvelopeInfo {
         self.contentType = contentType
         self.payloadJson = payloadJson
     }
+
+    
+
+    
 }
 
-
-
-extension OpenedEnvelopeInfo: Equatable, Hashable {
-    public static func ==(lhs: OpenedEnvelopeInfo, rhs: OpenedEnvelopeInfo) -> Bool {
-        if lhs.envelopeId != rhs.envelopeId {
-            return false
-        }
-        if lhs.senderDid != rhs.senderDid {
-            return false
-        }
-        if lhs.recipientDid != rhs.recipientDid {
-            return false
-        }
-        if lhs.docId != rhs.docId {
-            return false
-        }
-        if lhs.contentType != rhs.contentType {
-            return false
-        }
-        if lhs.payloadJson != rhs.payloadJson {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(envelopeId)
-        hasher.combine(senderDid)
-        hasher.combine(recipientDid)
-        hasher.combine(docId)
-        hasher.combine(contentType)
-        hasher.combine(payloadJson)
-    }
-}
-
+#if compiler(>=6)
+extension OpenedEnvelopeInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1231,12 +1242,12 @@ public func FfiConverterTypeOpenedEnvelopeInfo_lift(_ buf: RustBuffer) throws ->
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeOpenedEnvelopeInfo_lower(_ value: OpenedEnvelopeInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeOpenedEnvelopeInfo_lower(_ value: OpenedEnvelopeInfo) -> RustBuffer {
     return FfiConverterTypeOpenedEnvelopeInfo.lower(value)
 }
 
 
-public struct PassportDg1 {
+public struct PassportDg1: Equatable, Hashable {
     public var name: String
     public var birthDate: String
     public var expiryDate: String
@@ -1252,39 +1263,15 @@ public struct PassportDg1 {
         self.sex = sex
         self.nationality = nationality
     }
+
+    
+
+    
 }
 
-
-
-extension PassportDg1: Equatable, Hashable {
-    public static func ==(lhs: PassportDg1, rhs: PassportDg1) -> Bool {
-        if lhs.name != rhs.name {
-            return false
-        }
-        if lhs.birthDate != rhs.birthDate {
-            return false
-        }
-        if lhs.expiryDate != rhs.expiryDate {
-            return false
-        }
-        if lhs.sex != rhs.sex {
-            return false
-        }
-        if lhs.nationality != rhs.nationality {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(name)
-        hasher.combine(birthDate)
-        hasher.combine(expiryDate)
-        hasher.combine(sex)
-        hasher.combine(nationality)
-    }
-}
-
+#if compiler(>=6)
+extension PassportDg1: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1293,10 +1280,10 @@ public struct FfiConverterTypePassportDg1: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PassportDg1 {
         return
             try PassportDg1(
-                name: FfiConverterString.read(from: &buf),
-                birthDate: FfiConverterString.read(from: &buf),
-                expiryDate: FfiConverterString.read(from: &buf),
-                sex: FfiConverterOptionString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf), 
+                birthDate: FfiConverterString.read(from: &buf), 
+                expiryDate: FfiConverterString.read(from: &buf), 
+                sex: FfiConverterOptionString.read(from: &buf), 
                 nationality: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -1321,12 +1308,12 @@ public func FfiConverterTypePassportDg1_lift(_ buf: RustBuffer) throws -> Passpo
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePassportDg1_lower(_ value: PassportDg1) -> RustBuffer {
+@Sendable public func FfiConverterTypePassportDg1_lower(_ value: PassportDg1) -> RustBuffer {
     return FfiConverterTypePassportDg1.lower(value)
 }
 
 
-public struct PassportEvidence {
+public struct PassportEvidence: Equatable, Hashable {
     public var attributes: PassportDg1
     /**
      * Original ICAO files in a versioned local CBOR container.
@@ -1335,34 +1322,22 @@ public struct PassportEvidence {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(attributes: PassportDg1,
+    public init(attributes: PassportDg1, 
         /**
          * Original ICAO files in a versioned local CBOR container.
          */cbor: Data) {
         self.attributes = attributes
         self.cbor = cbor
     }
+
+    
+
+    
 }
 
-
-
-extension PassportEvidence: Equatable, Hashable {
-    public static func ==(lhs: PassportEvidence, rhs: PassportEvidence) -> Bool {
-        if lhs.attributes != rhs.attributes {
-            return false
-        }
-        if lhs.cbor != rhs.cbor {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(attributes)
-        hasher.combine(cbor)
-    }
-}
-
+#if compiler(>=6)
+extension PassportEvidence: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1371,7 +1346,7 @@ public struct FfiConverterTypePassportEvidence: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PassportEvidence {
         return
             try PassportEvidence(
-                attributes: FfiConverterTypePassportDg1.read(from: &buf),
+                attributes: FfiConverterTypePassportDg1.read(from: &buf), 
                 cbor: FfiConverterData.read(from: &buf)
         )
     }
@@ -1393,12 +1368,12 @@ public func FfiConverterTypePassportEvidence_lift(_ buf: RustBuffer) throws -> P
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePassportEvidence_lower(_ value: PassportEvidence) -> RustBuffer {
+@Sendable public func FfiConverterTypePassportEvidence_lower(_ value: PassportEvidence) -> RustBuffer {
     return FfiConverterTypePassportEvidence.lower(value)
 }
 
 
-public struct SealedEnvelope {
+public struct SealedEnvelope: Equatable, Hashable {
     public var envelopeId: String
     public var coseBytes: Data
 
@@ -1408,27 +1383,15 @@ public struct SealedEnvelope {
         self.envelopeId = envelopeId
         self.coseBytes = coseBytes
     }
+
+    
+
+    
 }
 
-
-
-extension SealedEnvelope: Equatable, Hashable {
-    public static func ==(lhs: SealedEnvelope, rhs: SealedEnvelope) -> Bool {
-        if lhs.envelopeId != rhs.envelopeId {
-            return false
-        }
-        if lhs.coseBytes != rhs.coseBytes {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(envelopeId)
-        hasher.combine(coseBytes)
-    }
-}
-
+#if compiler(>=6)
+extension SealedEnvelope: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1459,12 +1422,12 @@ public func FfiConverterTypeSealedEnvelope_lift(_ buf: RustBuffer) throws -> Sea
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSealedEnvelope_lower(_ value: SealedEnvelope) -> RustBuffer {
+@Sendable public func FfiConverterTypeSealedEnvelope_lower(_ value: SealedEnvelope) -> RustBuffer {
     return FfiConverterTypeSealedEnvelope.lower(value)
 }
 
 
-public struct StatutoryBasisRecord {
+public struct StatutoryBasisRecord: Equatable, Hashable {
     public var lawName: String
     public var provision: String
     public var purpose: String
@@ -1478,35 +1441,15 @@ public struct StatutoryBasisRecord {
         self.purpose = purpose
         self.authorizedVerifierId = authorizedVerifierId
     }
+
+    
+
+    
 }
 
-
-
-extension StatutoryBasisRecord: Equatable, Hashable {
-    public static func ==(lhs: StatutoryBasisRecord, rhs: StatutoryBasisRecord) -> Bool {
-        if lhs.lawName != rhs.lawName {
-            return false
-        }
-        if lhs.provision != rhs.provision {
-            return false
-        }
-        if lhs.purpose != rhs.purpose {
-            return false
-        }
-        if lhs.authorizedVerifierId != rhs.authorizedVerifierId {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(lawName)
-        hasher.combine(provision)
-        hasher.combine(purpose)
-        hasher.combine(authorizedVerifierId)
-    }
-}
-
+#if compiler(>=6)
+extension StatutoryBasisRecord: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1541,12 +1484,12 @@ public func FfiConverterTypeStatutoryBasisRecord_lift(_ buf: RustBuffer) throws 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeStatutoryBasisRecord_lower(_ value: StatutoryBasisRecord) -> RustBuffer {
+@Sendable public func FfiConverterTypeStatutoryBasisRecord_lower(_ value: StatutoryBasisRecord) -> RustBuffer {
     return FfiConverterTypeStatutoryBasisRecord.lower(value)
 }
 
 
-public struct VerifiedDelegationFfi {
+public struct VerifiedDelegationFfi: Equatable, Hashable {
     public var delegationDigest: String
     public var principalDid: String
     public var actorDid: String
@@ -1566,47 +1509,15 @@ public struct VerifiedDelegationFfi {
         self.scopes = scopes
         self.depth = depth
     }
+
+    
+
+    
 }
 
-
-
-extension VerifiedDelegationFfi: Equatable, Hashable {
-    public static func ==(lhs: VerifiedDelegationFfi, rhs: VerifiedDelegationFfi) -> Bool {
-        if lhs.delegationDigest != rhs.delegationDigest {
-            return false
-        }
-        if lhs.principalDid != rhs.principalDid {
-            return false
-        }
-        if lhs.actorDid != rhs.actorDid {
-            return false
-        }
-        if lhs.signingKeyId != rhs.signingKeyId {
-            return false
-        }
-        if lhs.agentLabel != rhs.agentLabel {
-            return false
-        }
-        if lhs.scopes != rhs.scopes {
-            return false
-        }
-        if lhs.depth != rhs.depth {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(delegationDigest)
-        hasher.combine(principalDid)
-        hasher.combine(actorDid)
-        hasher.combine(signingKeyId)
-        hasher.combine(agentLabel)
-        hasher.combine(scopes)
-        hasher.combine(depth)
-    }
-}
-
+#if compiler(>=6)
+extension VerifiedDelegationFfi: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1647,12 +1558,12 @@ public func FfiConverterTypeVerifiedDelegationFfi_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifiedDelegationFfi_lower(_ value: VerifiedDelegationFfi) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifiedDelegationFfi_lower(_ value: VerifiedDelegationFfi) -> RustBuffer {
     return FfiConverterTypeVerifiedDelegationFfi.lower(value)
 }
 
 
-public struct VerifiedMdocInfo {
+public struct VerifiedMdocInfo: Equatable, Hashable {
     public var docType: String
     public var claimsJson: String
     public var issuerCertChainDer: [Data]
@@ -1668,39 +1579,15 @@ public struct VerifiedMdocInfo {
         self.validFrom = validFrom
         self.validUntil = validUntil
     }
+
+    
+
+    
 }
 
-
-
-extension VerifiedMdocInfo: Equatable, Hashable {
-    public static func ==(lhs: VerifiedMdocInfo, rhs: VerifiedMdocInfo) -> Bool {
-        if lhs.docType != rhs.docType {
-            return false
-        }
-        if lhs.claimsJson != rhs.claimsJson {
-            return false
-        }
-        if lhs.issuerCertChainDer != rhs.issuerCertChainDer {
-            return false
-        }
-        if lhs.validFrom != rhs.validFrom {
-            return false
-        }
-        if lhs.validUntil != rhs.validUntil {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(docType)
-        hasher.combine(claimsJson)
-        hasher.combine(issuerCertChainDer)
-        hasher.combine(validFrom)
-        hasher.combine(validUntil)
-    }
-}
-
+#if compiler(>=6)
+extension VerifiedMdocInfo: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1737,12 +1624,12 @@ public func FfiConverterTypeVerifiedMdocInfo_lift(_ buf: RustBuffer) throws -> V
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifiedMdocInfo_lower(_ value: VerifiedMdocInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifiedMdocInfo_lower(_ value: VerifiedMdocInfo) -> RustBuffer {
     return FfiConverterTypeVerifiedMdocInfo.lower(value)
 }
 
 
-public struct VerifiedSessionResult {
+public struct VerifiedSessionResult: Equatable, Hashable {
     public var updatedSessionJson: String
     public var documents: [VerifiedMdocInfo]
 
@@ -1752,27 +1639,15 @@ public struct VerifiedSessionResult {
         self.updatedSessionJson = updatedSessionJson
         self.documents = documents
     }
+
+    
+
+    
 }
 
-
-
-extension VerifiedSessionResult: Equatable, Hashable {
-    public static func ==(lhs: VerifiedSessionResult, rhs: VerifiedSessionResult) -> Bool {
-        if lhs.updatedSessionJson != rhs.updatedSessionJson {
-            return false
-        }
-        if lhs.documents != rhs.documents {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(updatedSessionJson)
-        hasher.combine(documents)
-    }
-}
-
+#if compiler(>=6)
+extension VerifiedSessionResult: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1803,12 +1678,13 @@ public func FfiConverterTypeVerifiedSessionResult_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerifiedSessionResult_lower(_ value: VerifiedSessionResult) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerifiedSessionResult_lower(_ value: VerifiedSessionResult) -> RustBuffer {
     return FfiConverterTypeVerifiedSessionResult.lower(value)
 }
 
 
-public enum CryptoFfiError {
+public 
+enum CryptoFfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -1818,8 +1694,21 @@ public enum CryptoFfiError {
     )
     case InvalidState(msg: String
     )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension CryptoFfiError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1874,24 +1763,44 @@ public struct FfiConverterTypeCryptoFfiError: FfiConverterRustBuffer {
 }
 
 
-extension CryptoFfiError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCryptoFfiError_lift(_ buf: RustBuffer) throws -> CryptoFfiError {
+    return try FfiConverterTypeCryptoFfiError.lift(buf)
+}
 
-extension CryptoFfiError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCryptoFfiError_lower(_ value: CryptoFfiError) -> RustBuffer {
+    return FfiConverterTypeCryptoFfiError.lower(value)
 }
 
 
-public enum PassportReadError {
+public 
+enum PassportReadError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
-
-
+    
+    
     case InvalidData
     case UnsupportedPace
     case AccessFailed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
 }
 
+#if compiler(>=6)
+extension PassportReadError: Sendable {}
+#endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -1903,9 +1812,9 @@ public struct FfiConverterTypePassportReadError: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
 
+        
 
-
-
+        
         case 1: return .InvalidData
         case 2: return .UnsupportedPace
         case 3: return .AccessFailed
@@ -1917,64 +1826,81 @@ public struct FfiConverterTypePassportReadError: FfiConverterRustBuffer {
     public static func write(_ value: PassportReadError, into buf: inout [UInt8]) {
         switch value {
 
+        
 
-
-
-
+        
+        
         case .InvalidData:
             writeInt(&buf, Int32(1))
-
-
+        
+        
         case .UnsupportedPace:
             writeInt(&buf, Int32(2))
-
-
+        
+        
         case .AccessFailed:
             writeInt(&buf, Int32(3))
-
+        
         }
     }
 }
 
 
-extension PassportReadError: Equatable, Hashable {}
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePassportReadError_lift(_ buf: RustBuffer) throws -> PassportReadError {
+    return try FfiConverterTypePassportReadError.lift(buf)
+}
 
-extension PassportReadError: Foundation.LocalizedError {
-    public var errorDescription: String? {
-        String(reflecting: self)
-    }
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePassportReadError_lower(_ value: PassportReadError) -> RustBuffer {
+    return FfiConverterTypePassportReadError.lower(value)
 }
 
 
 
 
-public protocol PassportTransport : AnyObject {
-
+public protocol PassportTransport: AnyObject, Sendable {
+    
     func transceive(command: Data)  -> Data?
-
+    
 }
 
-// Magic number for the Rust proxy to call using the same mechanism as every other method,
-// to free the callback once it's dropped by Rust.
-private let IDX_CALLBACK_FREE: Int32 = 0
-// Callback return codes
-private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
-private let UNIFFI_CALLBACK_ERROR: Int32 = 1
-private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfacePassportTransport {
 
     // Create the VTable using a series of closures.
     // Swift automatically converts these into C callback functions.
-    static var vtable: UniffiVTableCallbackInterfacePassportTransport = UniffiVTableCallbackInterfacePassportTransport(
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfacePassportTransport = UniffiVTableCallbackInterfacePassportTransport(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterCallbackInterfacePassportTransport.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface PassportTransport: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterCallbackInterfacePassportTransport.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface PassportTransport: handle missing in uniffiClone")
+            }
+        },
         transceive: { (
             uniffiHandle: UInt64,
             command: RustBuffer,
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let command = command
+
+            let makeCall: @Sendable () throws -> Data? = {
                 () throws -> Data? in
                 guard let uniffiObj = try? FfiConverterCallbackInterfacePassportTransport.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1984,25 +1910,31 @@ fileprivate struct UniffiCallbackInterfacePassportTransport {
                 )
             }
 
-
+            
             let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionData.lower($0) }
             uniffiTraitInterfaceCall(
                 callStatus: uniffiCallStatus,
                 makeCall: makeCall,
                 writeReturn: writeReturn
             )
-        },
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            let result = try? FfiConverterCallbackInterfacePassportTransport.handleMap.remove(handle: uniffiHandle)
-            if result == nil {
-                print("Uniffi callback interface PassportTransport: handle missing in uniffiFree")
-            }
         }
     )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfacePassportTransport> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfacePassportTransport>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
 }
 
 private func uniffiCallbackInitPassportTransport() {
-    uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(&UniffiCallbackInterfacePassportTransport.vtable)
+    uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(UniffiCallbackInterfacePassportTransport.vtablePtr)
 }
 
 // FfiConverter protocol for callback interfaces
@@ -2010,7 +1942,7 @@ private func uniffiCallbackInitPassportTransport() {
 @_documentation(visibility: private)
 #endif
 fileprivate struct FfiConverterCallbackInterfacePassportTransport {
-    fileprivate static var handleMap = UniffiHandleMap<PassportTransport>()
+    fileprivate static let handleMap = UniffiHandleMap<PassportTransport>()
 }
 
 #if swift(>=5.8)
@@ -2048,6 +1980,21 @@ extension FfiConverterCallbackInterfacePassportTransport : FfiConverter {
     public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
         writeInt(&buf, lower(v))
     }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfacePassportTransport_lift(_ handle: UInt64) throws -> PassportTransport {
+    return try FfiConverterCallbackInterfacePassportTransport.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterCallbackInterfacePassportTransport_lower(_ v: PassportTransport) -> UInt64 {
+    return FfiConverterCallbackInterfacePassportTransport.lower(v)
 }
 
 #if swift(>=5.8)
@@ -2273,23 +2220,25 @@ fileprivate struct FfiConverterSequenceSequenceData: FfiConverterRustBuffer {
 /**
  * Assembles a `COSE_Sign1` (Tag 18) from `prepare_cose_sign1_tbs` output and a raw signature.
  */
-public func assembleCoseSign1(protectedBytes: Data, payload: Data, rawSignature: Data)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func assembleCoseSign1(protectedBytes: Data, payload: Data, rawSignature: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_assemble_cose_sign1(
         FfiConverterData.lower(protectedBytes),
         FfiConverterData.lower(payload),
-        FfiConverterData.lower(rawSignature),$0
+        FfiConverterData.lower(rawSignature),uniffiCallStatus
     )
 })
 }
-public func buildAndSignManifest(identityJson: String, seq: UInt64, relaysJson: String, nowSec: UInt64, ttlSec: UInt64)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func buildAndSignManifest(identityJson: String, seq: UInt64, relaysJson: String, nowSec: UInt64, ttlSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest(
         FfiConverterString.lower(identityJson),
         FfiConverterUInt64.lower(seq),
         FfiConverterString.lower(relaysJson),
         FfiConverterUInt64.lower(nowSec),
-        FfiConverterUInt64.lower(ttlSec),$0
+        FfiConverterUInt64.lower(ttlSec),uniffiCallStatus
     )
 })
 }
@@ -2297,8 +2246,9 @@ public func buildAndSignManifest(identityJson: String, seq: UInt64, relaysJson: 
  * Builds and signs a v2 `EndpointManifest` including delegated AI agent signing keys
  * and optional `agent_delegate` encryption keys from a mobile Principal wallet.
  */
-public func buildAndSignManifestWithAgents(identityJson: String, seq: UInt64, relaysJson: String, agentSigningKeysJson: String, extraEncryptionKeysJson: String?, nowSec: UInt64, ttlSec: UInt64)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func buildAndSignManifestWithAgents(identityJson: String, seq: UInt64, relaysJson: String, agentSigningKeysJson: String, extraEncryptionKeysJson: String?, nowSec: UInt64, ttlSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest_with_agents(
         FfiConverterString.lower(identityJson),
         FfiConverterUInt64.lower(seq),
@@ -2306,32 +2256,43 @@ public func buildAndSignManifestWithAgents(identityJson: String, seq: UInt64, re
         FfiConverterString.lower(agentSigningKeysJson),
         FfiConverterOptionString.lower(extraEncryptionKeysJson),
         FfiConverterUInt64.lower(nowSec),
-        FfiConverterUInt64.lower(ttlSec),$0
+        FfiConverterUInt64.lower(ttlSec),uniffiCallStatus
     )
 })
 }
-public func buildOid4vpMdocTranscript(clientId: String, nonce: String, jwkThumbprint: String?, origin: String)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func buildOid4vpMdocTranscript(clientId: String, nonce: String, jwkThumbprint: String?, origin: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(
         FfiConverterString.lower(clientId),
         FfiConverterString.lower(nonce),
         FfiConverterOptionString.lower(jwkThumbprint),
-        FfiConverterString.lower(origin),$0
+        FfiConverterString.lower(origin),uniffiCallStatus
     )
 })
 }
-public func buildStrictDcqlQuery(queryId: String, docType: String, claims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func buildStrictDcqlQuery(queryId: String, docType: String, claims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(
         FfiConverterString.lower(queryId),
         FfiConverterString.lower(docType),
         FfiConverterSequenceTypeDcqlClaimRecord.lower(claims),
-        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),$0
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),uniffiCallStatus
     )
 })
 }
-public func createOid4vpVerifierSessionJson(sessionId: String, verifierDid: String, expectedHolderDid: String, expectedOrigin: String, clientId: String, saltHex: String, allowedClaims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?, expiresAt: UInt64)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func computeJwkThumbprintSha256(publicJwkJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_compute_jwk_thumbprint_sha256(
+        FfiConverterString.lower(publicJwkJson),uniffiCallStatus
+    )
+})
+}
+public func createOid4vpVerifierSessionJson(sessionId: String, verifierDid: String, expectedHolderDid: String, expectedOrigin: String, clientId: String, saltHex: String, allowedClaims: [DcqlClaimRecord], statutoryBasis: StatutoryBasisRecord?, expiresAt: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_create_oid4vp_verifier_session_json(
         FfiConverterString.lower(sessionId),
         FfiConverterString.lower(verifierDid),
@@ -2341,103 +2302,106 @@ public func createOid4vpVerifierSessionJson(sessionId: String, verifierDid: Stri
         FfiConverterString.lower(saltHex),
         FfiConverterSequenceTypeDcqlClaimRecord.lower(allowedClaims),
         FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),
-        FfiConverterUInt64.lower(expiresAt),$0
+        FfiConverterUInt64.lower(expiresAt),uniffiCallStatus
     )
 })
 }
-public func decryptOid4vpJwe(keyJson: String, jweCompact: String)throws  -> Data {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func decryptOid4vpJwe(keyJson: String, jweCompact: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(
         FfiConverterString.lower(keyJson),
-        FfiConverterString.lower(jweCompact),$0
+        FfiConverterString.lower(jweCompact),uniffiCallStatus
     )
 })
 }
-public func extractX5chainDer(deviceResponseCbor: Data)throws  -> [[Data]] {
-    return try  FfiConverterSequenceSequenceData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func extractX5chainDer(deviceResponseCbor: Data)throws  -> [[Data]]  {
+    return try  FfiConverterSequenceSequenceData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_extract_x5chain_der(
-        FfiConverterData.lower(deviceResponseCbor),$0
+        FfiConverterData.lower(deviceResponseCbor),uniffiCallStatus
     )
 })
 }
-public func generateEphemeralJweKey(kid: String)throws  -> EphemeralJweKeyPair {
-    return try  FfiConverterTypeEphemeralJweKeyPair.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func generateEphemeralJweKey(kid: String)throws  -> EphemeralJweKeyPair  {
+    return try  FfiConverterTypeEphemeralJweKeyPair_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_generate_ephemeral_jwe_key(
-        FfiConverterString.lower(kid),$0
+        FfiConverterString.lower(kid),uniffiCallStatus
     )
 })
 }
-public func generateIdentityJson()throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
-    uniffi_send_crypto_ffi_fn_func_generate_identity_json($0
+public func generateIdentityJson()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_generate_identity_json(uniffiCallStatus
     )
 })
 }
-public func inspectIdentity(identityJson: String)throws  -> IdentityInfo {
-    return try  FfiConverterTypeIdentityInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func inspectIdentity(identityJson: String)throws  -> IdentityInfo  {
+    return try  FfiConverterTypeIdentityInfo_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_inspect_identity(
-        FfiConverterString.lower(identityJson),$0
-    )
-})
-}
-public func inspectPassportEvidence(cbor: Data)throws  -> PassportDg1 {
-    return try  FfiConverterTypePassportDg1.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
-    uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(
-        FfiConverterData.lower(cbor),$0
+        FfiConverterString.lower(identityJson),uniffiCallStatus
     )
 })
 }
 /**
  * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
  */
-public func issueAgentDelegationJson(principalIdentityJson: String, subjectJson: String, validFromMs: UInt64, validUntilMs: UInt64)throws  -> DelegationIssueResult {
-    return try  FfiConverterTypeDelegationIssueResult.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func issueAgentDelegationJson(principalIdentityJson: String, subjectJson: String, validFromMs: UInt64, validUntilMs: UInt64)throws  -> DelegationIssueResult  {
+    return try  FfiConverterTypeDelegationIssueResult_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(
         FfiConverterString.lower(principalIdentityJson),
         FfiConverterString.lower(subjectJson),
         FfiConverterUInt64.lower(validFromMs),
-        FfiConverterUInt64.lower(validUntilMs),$0
+        FfiConverterUInt64.lower(validUntilMs),uniffiCallStatus
     )
 })
 }
 /**
  * Issues a Principal-signed HITL `ApprovalAttestation` from an Android/iOS biometric wallet.
  */
-public func issueApprovalAttestationJson(principalIdentityJson: String, recipientDid: String, docSha256Hex: String, delegationDigestHex: String, approvedAtSec: UInt64)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func issueApprovalAttestationJson(principalIdentityJson: String, recipientDid: String, docSha256Hex: String, delegationDigestHex: String, approvedAtSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_issue_approval_attestation_json(
         FfiConverterString.lower(principalIdentityJson),
         FfiConverterString.lower(recipientDid),
         FfiConverterString.lower(docSha256Hex),
         FfiConverterString.lower(delegationDigestHex),
-        FfiConverterUInt64.lower(approvedAtSec),$0
+        FfiConverterUInt64.lower(approvedAtSec),uniffiCallStatus
     )
 })
 }
-public func issueDeliveryReceipt(identityJson: String, receiptType: String, subjectJson: String, createdIso: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func issueDeliveryReceipt(identityJson: String, receiptType: String, subjectJson: String, createdIso: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_issue_delivery_receipt(
         FfiConverterString.lower(identityJson),
         FfiConverterString.lower(receiptType),
         FfiConverterString.lower(subjectJson),
-        FfiConverterString.lower(createdIso),$0
+        FfiConverterString.lower(createdIso),uniffiCallStatus
     )
 })
 }
-public func keyHashFromDidStr(did: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func keyHashFromDidStr(did: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_key_hash_from_did_str(
-        FfiConverterString.lower(did),$0
+        FfiConverterString.lower(did),uniffiCallStatus
     )
 })
 }
-public func openEnvelope(coseBytes: Data, recipientIdentityJson: String, docSha256: String?, nowSec: UInt64)throws  -> OpenedEnvelopeInfo {
-    return try  FfiConverterTypeOpenedEnvelopeInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func openEnvelope(coseBytes: Data, recipientIdentityJson: String, docSha256: String?, nowSec: UInt64)throws  -> OpenedEnvelopeInfo  {
+    return try  FfiConverterTypeOpenedEnvelopeInfo_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_open_envelope(
         FfiConverterData.lower(coseBytes),
         FfiConverterString.lower(recipientIdentityJson),
         FfiConverterOptionString.lower(docSha256),
-        FfiConverterUInt64.lower(nowSec),$0
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
     )
 })
 }
@@ -2445,36 +2409,20 @@ public func openEnvelope(coseBytes: Data, recipientIdentityJson: String, docSha2
  * Builds the COSE protected header and `Sig_structure` so hardware keys
  * (iOS Secure Enclave / Android Keystore) can sign externally.
  */
-public func prepareCoseSign1Tbs(alg: Int64, kid: String, externalAad: Data, payload: Data)throws  -> CoseSign1Tbs {
-    return try  FfiConverterTypeCoseSign1Tbs.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func prepareCoseSign1Tbs(alg: Int64, kid: String, externalAad: Data, payload: Data)throws  -> CoseSign1Tbs  {
+    return try  FfiConverterTypeCoseSign1Tbs_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(
         FfiConverterInt64.lower(alg),
         FfiConverterString.lower(kid),
         FfiConverterData.lower(externalAad),
-        FfiConverterData.lower(payload),$0
+        FfiConverterData.lower(payload),uniffiCallStatus
     )
 })
 }
-public func readPassportDg1(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportDg1 {
-    return try  FfiConverterTypePassportDg1.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
-    uniffi_send_crypto_ffi_fn_func_read_passport_dg1(
-        FfiConverterString.lower(mrzLine2),
-        FfiConverterCallbackInterfacePassportTransport.lower(transport),
-        FfiConverterUInt32.lower(maxTransceiveLength),$0
-    )
-})
-}
-public func readPassportEvidence(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportEvidence {
-    return try  FfiConverterTypePassportEvidence.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
-    uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
-        FfiConverterString.lower(mrzLine2),
-        FfiConverterCallbackInterfacePassportTransport.lower(transport),
-        FfiConverterUInt32.lower(maxTransceiveLength),$0
-    )
-})
-}
-public func sealEnvelope(senderIdentityJson: String, recipientManifestJson: String, docId: String, contentType: String, payloadJson: String, docSha256: String?, nowSec: UInt64)throws  -> SealedEnvelope {
-    return try  FfiConverterTypeSealedEnvelope.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func sealEnvelope(senderIdentityJson: String, recipientManifestJson: String, docId: String, contentType: String, payloadJson: String, docSha256: String?, nowSec: UInt64)throws  -> SealedEnvelope  {
+    return try  FfiConverterTypeSealedEnvelope_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_seal_envelope(
         FfiConverterString.lower(senderIdentityJson),
         FfiConverterString.lower(recipientManifestJson),
@@ -2482,123 +2430,193 @@ public func sealEnvelope(senderIdentityJson: String, recipientManifestJson: Stri
         FfiConverterString.lower(contentType),
         FfiConverterString.lower(payloadJson),
         FfiConverterOptionString.lower(docSha256),
-        FfiConverterUInt64.lower(nowSec),$0
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
     )
 })
 }
-public func signChallenge(identityJson: String, nonce: String, bucket: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func signChallenge(identityJson: String, nonce: String, bucket: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_sign_challenge(
         FfiConverterString.lower(identityJson),
         FfiConverterString.lower(nonce),
-        FfiConverterString.lower(bucket),$0
+        FfiConverterString.lower(bucket),uniffiCallStatus
     )
 })
 }
-public func validateOid4vpDcqlPolicy(dcqlJson: String, isSignedRequest: Bool, statutoryBasis: StatutoryBasisRecord?)throws  -> [DcqlClaimRecord] {
-    return try  FfiConverterSequenceTypeDcqlClaimRecord.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func signOid4vpRequestJwtFfi(identityJson: String, clientId: String, nonce: String, dcqlQueryJson: String, ephemeralPublicJwkJson: String, statutoryBasis: StatutoryBasisRecord?, iat: UInt64, exp: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_sign_oid4vp_request_jwt_ffi(
+        FfiConverterString.lower(identityJson),
+        FfiConverterString.lower(clientId),
+        FfiConverterString.lower(nonce),
+        FfiConverterString.lower(dcqlQueryJson),
+        FfiConverterString.lower(ephemeralPublicJwkJson),
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),
+        FfiConverterUInt64.lower(iat),
+        FfiConverterUInt64.lower(exp),uniffiCallStatus
+    )
+})
+}
+public func validateOid4vpDcqlPolicy(dcqlJson: String, isSignedRequest: Bool, statutoryBasis: StatutoryBasisRecord?)throws  -> [DcqlClaimRecord]  {
+    return try  FfiConverterSequenceTypeDcqlClaimRecord.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(
         FfiConverterString.lower(dcqlJson),
         FfiConverterBool.lower(isSignedRequest),
-        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),$0
+        FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),uniffiCallStatus
     )
 })
 }
 /**
  * Verifies a Profile E `AgentDelegationCredential` (including re-delegation monotonic attenuation).
  */
-public func verifyAgentDelegationJson(delegationVcJson: String, nowMs: UInt64, expectedPrincipalDid: String?, expectedActorDid: String?, expectedSigningKeyId: String?)throws  -> VerifiedDelegationFfi {
-    return try  FfiConverterTypeVerifiedDelegationFfi.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyAgentDelegationJson(delegationVcJson: String, nowMs: UInt64, expectedPrincipalDid: String?, expectedActorDid: String?, expectedSigningKeyId: String?)throws  -> VerifiedDelegationFfi  {
+    return try  FfiConverterTypeVerifiedDelegationFfi_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_agent_delegation_json(
         FfiConverterString.lower(delegationVcJson),
         FfiConverterUInt64.lower(nowMs),
         FfiConverterOptionString.lower(expectedPrincipalDid),
         FfiConverterOptionString.lower(expectedActorDid),
-        FfiConverterOptionString.lower(expectedSigningKeyId),$0
+        FfiConverterOptionString.lower(expectedSigningKeyId),uniffiCallStatus
     )
 })
 }
 /**
  * Verifies a Principal-signed HITL `ApprovalAttestation`.
  */
-public func verifyApprovalAttestationJson(approvalJson: String, principalDid: String, recipientDid: String, docSha256Hex: String?, delegationDigestHex: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyApprovalAttestationJson(approvalJson: String, principalDid: String, recipientDid: String, docSha256Hex: String?, delegationDigestHex: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_approval_attestation_json(
         FfiConverterString.lower(approvalJson),
         FfiConverterString.lower(principalDid),
         FfiConverterString.lower(recipientDid),
         FfiConverterOptionString.lower(docSha256Hex),
-        FfiConverterString.lower(delegationDigestHex),$0
+        FfiConverterString.lower(delegationDigestHex),uniffiCallStatus
     )
 }
 }
-public func verifyContactCardJson(cardJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyContactCardJson(cardJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_contact_card_json(
-        FfiConverterString.lower(cardJson),$0
+        FfiConverterString.lower(cardJson),uniffiCallStatus
     )
 }
 }
-public func verifyDeliveryReceipt(vcJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyDeliveryReceipt(vcJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_delivery_receipt(
-        FfiConverterString.lower(vcJson),$0
+        FfiConverterString.lower(vcJson),uniffiCallStatus
     )
 }
 }
-public func verifyKeySuccessionJson(certJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyKeySuccessionJson(certJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_key_succession_json(
-        FfiConverterString.lower(certJson),$0
+        FfiConverterString.lower(certJson),uniffiCallStatus
     )
 }
 }
-public func verifyManifest(manifestJson: String, nowSec: UInt64)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyManifest(manifestJson: String, nowSec: UInt64)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_manifest(
         FfiConverterString.lower(manifestJson),
-        FfiConverterUInt64.lower(nowSec),$0
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
     )
 }
 }
-public func verifyMatrixBindingJson(bindingJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyMatrixBindingJson(bindingJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_matrix_binding_json(
-        FfiConverterString.lower(bindingJson),$0
+        FfiConverterString.lower(bindingJson),uniffiCallStatus
     )
 }
 }
-public func verifyMdocDeviceResponse(deviceResponseCbor: Data, sessionTranscriptCbor: Data, issuerPublicJwkJson: String)throws  -> [VerifiedMdocInfo] {
-    return try  FfiConverterSequenceTypeVerifiedMdocInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyMdocDeviceResponse(deviceResponseCbor: Data, sessionTranscriptCbor: Data, issuerPublicJwkJson: String)throws  -> [VerifiedMdocInfo]  {
+    return try  FfiConverterSequenceTypeVerifiedMdocInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response(
         FfiConverterData.lower(deviceResponseCbor),
         FfiConverterData.lower(sessionTranscriptCbor),
-        FfiConverterString.lower(issuerPublicJwkJson),$0
+        FfiConverterString.lower(issuerPublicJwkJson),uniffiCallStatus
     )
 })
 }
-public func verifyMdocDeviceResponseStrict(deviceResponseCbor: Data, sessionTranscriptCbor: Data, issuerPublicJwkJson: String, nowRfc3339: String?, allowedClaims: [DcqlClaimRecord]?)throws  -> [VerifiedMdocInfo] {
-    return try  FfiConverterSequenceTypeVerifiedMdocInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyMdocDeviceResponseStrict(deviceResponseCbor: Data, sessionTranscriptCbor: Data, issuerPublicJwkJson: String, nowRfc3339: String?, allowedClaims: [DcqlClaimRecord]?)throws  -> [VerifiedMdocInfo]  {
+    return try  FfiConverterSequenceTypeVerifiedMdocInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(
         FfiConverterData.lower(deviceResponseCbor),
         FfiConverterData.lower(sessionTranscriptCbor),
         FfiConverterString.lower(issuerPublicJwkJson),
         FfiConverterOptionString.lower(nowRfc3339),
-        FfiConverterOptionSequenceTypeDcqlClaimRecord.lower(allowedClaims),$0
+        FfiConverterOptionSequenceTypeDcqlClaimRecord.lower(allowedClaims),uniffiCallStatus
     )
 })
 }
-public func verifyOid4vpVerifierSessionResponse(sessionJson: String, actualSenderDid: String, deviceResponseCbor: Data, issuerPublicJwkJson: String, nowSec: UInt64, nowRfc3339: String?)throws  -> VerifiedSessionResult {
-    return try  FfiConverterTypeVerifiedSessionResult.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyOid4vpVerifierSessionResponse(sessionJson: String, actualSenderDid: String, deviceResponseCbor: Data, issuerPublicJwkJson: String, nowSec: UInt64, nowRfc3339: String?)throws  -> VerifiedSessionResult  {
+    return try  FfiConverterTypeVerifiedSessionResult_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(
         FfiConverterString.lower(sessionJson),
         FfiConverterString.lower(actualSenderDid),
         FfiConverterData.lower(deviceResponseCbor),
         FfiConverterString.lower(issuerPublicJwkJson),
         FfiConverterUInt64.lower(nowSec),
-        FfiConverterOptionString.lower(nowRfc3339),$0
+        FfiConverterOptionString.lower(nowRfc3339),uniffiCallStatus
     )
 })
 }
-public func verifyWellKnownDescriptorJson(descJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+public func verifyOid4vpVerifierSessionResponseWithEncryption(sessionJson: String, actualSenderDid: String, deviceResponseCbor: Data, issuerPublicJwkJson: String, nowSec: UInt64, nowRfc3339: String?, isJweEncrypted: Bool)throws  -> VerifiedSessionResult  {
+    return try  FfiConverterTypeVerifiedSessionResult_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response_with_encryption(
+        FfiConverterString.lower(sessionJson),
+        FfiConverterString.lower(actualSenderDid),
+        FfiConverterData.lower(deviceResponseCbor),
+        FfiConverterString.lower(issuerPublicJwkJson),
+        FfiConverterUInt64.lower(nowSec),
+        FfiConverterOptionString.lower(nowRfc3339),
+        FfiConverterBool.lower(isJweEncrypted),uniffiCallStatus
+    )
+})
+}
+public func verifyWellKnownDescriptorJson(descJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(
-        FfiConverterString.lower(descJson),$0
+        FfiConverterString.lower(descJson),uniffiCallStatus
     )
 }
+}
+public func inspectPassportEvidence(cbor: Data)throws  -> PassportDg1  {
+    return try  FfiConverterTypePassportDg1_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(
+        FfiConverterData.lower(cbor),uniffiCallStatus
+    )
+})
+}
+public func readPassportDg1(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportDg1  {
+    return try  FfiConverterTypePassportDg1_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_read_passport_dg1(
+        FfiConverterString.lower(mrzLine2),
+        FfiConverterCallbackInterfacePassportTransport_lower(transport),
+        FfiConverterUInt32.lower(maxTransceiveLength),uniffiCallStatus
+    )
+})
+}
+public func readPassportEvidence(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportEvidence  {
+    return try  FfiConverterTypePassportEvidence_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
+        FfiConverterString.lower(mrzLine2),
+        FfiConverterCallbackInterfacePassportTransport_lower(transport),
+        FfiConverterUInt32.lower(maxTransceiveLength),uniffiCallStatus
+    )
+})
 }
 
 private enum InitializationResult {
@@ -2608,135 +2626,144 @@ private enum InitializationResult {
 }
 // Use a global variable to perform the versioning checks. Swift ensures that
 // the code inside is only computed once.
-private var initializationResult: InitializationResult = {
+private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 26
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_send_crypto_ffi_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_assemble_cose_sign1() != 4233) {
+    if (uniffi_send_crypto_ffi_checksum_func_assemble_cose_sign1() != 59458) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest() != 64034) {
+    if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest() != 24096) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() != 20532) {
+    if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() != 51650) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 6220) {
+    if (uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 34216) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query() != 26559) {
+    if (uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query() != 8869) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 6206) {
+    if (uniffi_send_crypto_ffi_checksum_func_compute_jwk_thumbprint_sha256() != 48105) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe() != 22821) {
+    if (uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 11074) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der() != 13653) {
+    if (uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe() != 44317) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_generate_ephemeral_jwe_key() != 62453) {
+    if (uniffi_send_crypto_ffi_checksum_func_extract_x5chain_der() != 2072) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_generate_identity_json() != 59702) {
+    if (uniffi_send_crypto_ffi_checksum_func_generate_ephemeral_jwe_key() != 53402) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 18336) {
+    if (uniffi_send_crypto_ffi_checksum_func_generate_identity_json() != 22091) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 12353) {
+    if (uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 15394) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 35060) {
+    if (uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 27757) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json() != 52525) {
+    if (uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json() != 9490) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_issue_delivery_receipt() != 56202) {
+    if (uniffi_send_crypto_ffi_checksum_func_issue_delivery_receipt() != 21756) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_key_hash_from_did_str() != 57203) {
+    if (uniffi_send_crypto_ffi_checksum_func_key_hash_from_did_str() != 22698) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_open_envelope() != 34986) {
+    if (uniffi_send_crypto_ffi_checksum_func_open_envelope() != 13673) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 25157) {
+    if (uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 33246) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_read_passport_dg1() != 61548) {
+    if (uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 43648) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() != 9072) {
+    if (uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 42156) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 49205) {
+    if (uniffi_send_crypto_ffi_checksum_func_sign_oid4vp_request_jwt_ffi() != 4183) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 3750) {
+    if (uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 18425) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() != 57338) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() != 10176) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() != 21167) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() != 25987) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 462) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 17605) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_delivery_receipt() != 52952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_delivery_receipt() != 6964) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_key_succession_json() != 33914) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_key_succession_json() != 55491) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_manifest() != 61986) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_manifest() != 32277) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_matrix_binding_json() != 23086) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_matrix_binding_json() != 42573) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response() != 56450) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response() != 50999) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() != 3626) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() != 51301) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 41034) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 1284) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption() != 49574) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 3602) {
+    if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 22770) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_decrypt_chunk() != 51191) {
+    if (uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 18813) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_finish() != 43348) {
+    if (uniffi_send_crypto_ffi_checksum_func_read_passport_dg1() != 6194) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_method_chunkencryptorsession_encrypt_chunk() != 1463) {
+    if (uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() != 17276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_method_chunkencryptorsession_finish() != 25816) {
+    if (uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_decrypt_chunk() != 30283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_blob_ref_json() != 33930) {
+    if (uniffi_send_crypto_ffi_checksum_method_chunkdecryptorsession_finish() != 62398) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 8689) {
+    if (uniffi_send_crypto_ffi_checksum_method_chunkencryptorsession_encrypt_chunk() != 11919) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() != 38155) {
+    if (uniffi_send_crypto_ffi_checksum_method_chunkencryptorsession_finish() != 13644) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_blob_ref_json() != 42642) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 56656) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() != 65335) {
         return InitializationResult.apiChecksumMismatch
     }
 
@@ -2744,7 +2771,9 @@ private var initializationResult: InitializationResult = {
     return InitializationResult.ok
 }()
 
-private func uniffiEnsureInitialized() {
+// Make the ensure init function public so that other modules which have external type references to
+// our types can call it.
+public func uniffiEnsureSendCryptoFfiInitialized() {
     switch initializationResult {
     case .ok:
         break

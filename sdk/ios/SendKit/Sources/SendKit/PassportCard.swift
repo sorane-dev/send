@@ -55,7 +55,7 @@ public func parsePassportAccessKey(_ input: String) -> String? {
     return line
 }
 
-private final class CardTransportBridge: PassportTransport {
+private final class CardTransportBridge: PassportTransport, @unchecked Sendable {
     private let card: CardTransport
     var transportError: PhysicalCardReadError?
 

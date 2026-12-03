@@ -11,7 +11,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use send_crypto::cose::{
     Es256SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_key_succession,
     verify_signed_manifest,
