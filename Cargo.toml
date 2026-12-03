@@ -23,7 +23,7 @@ hex = "0.4"
 base64ct = { version = "1", features = ["alloc"] }
 sha2 = "0.10"
 hmac = "0.12"
-hkdf = "0.12"
+hkdf = "0.13"
 aes-gcm = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
