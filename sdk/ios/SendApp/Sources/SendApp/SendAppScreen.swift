@@ -7,6 +7,7 @@ public struct SendAppScreen: View {
     @ObservedObject var viewModel: SendViewModel
     @State private var showFilePicker = false
     @State private var showStorage = false
+    @State private var showPhysicalCard = false
 
     public init(viewModel: SendViewModel) {
         self.viewModel = viewModel
@@ -138,7 +139,11 @@ public struct SendAppScreen: View {
                 case let .failure(error): viewModel.errorMessage = error.localizedDescription
                 }
             }
+            .toolbar {
+                Button("ID Card (NFC)") { showPhysicalCard = true }
+            }
             .sheet(isPresented: $showStorage) { StorageBucketScreen(viewModel: viewModel) }
+            .sheet(isPresented: $showPhysicalCard) { PhysicalCardSheet() }
         }
     }
     private func isAttachment(_ item: InboxItem) -> Bool {

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import XCTest
+@testable import SendKit
+
+private final class ScriptedCard: CardTransport {
+    private var steps: [(expected: Data, response: Data)]
+    private var index = 0
+
+    init(_ steps: (Data, Data)...) {
+        self.steps = steps
+    }
+
+    func exchange(_ command: Data) throws -> Data {
+        guard index < steps.count else {
+            XCTFail("Unexpected extra APDU at index \(index): \(command.map { String(format: "%02x", $0) }.joined())")
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+        let step = steps[index]
+        index += 1
+        XCTAssertEqual(command, step.expected, "APDU mismatch at step \(index - 1)")
+        return step.response
+    }
+
+    func assertComplete(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(index, steps.count, "Not all scripted APDUs were consumed", file: file, line: line)
+    }
+}
+
+final class PhysicalCardTests: XCTestCase {
+    private let myNumberSelect = Data([0x00, 0xA4, 0x04, 0x0C, 0x0A, 0xD3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x08])
+    private let myNumberFrontSelect = Data([0x00, 0xA4, 0x04, 0x0C, 0x0A, 0xD3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x02])
+
+    private func tlv(_ tag: Int, _ value: Data) -> Data {
+        var out = Data()
+        if tag > 0xFF {
+            out.append(UInt8((tag >> 8) & 0xFF))
+            out.append(UInt8(tag & 0xFF))
+        } else {
+            out.append(UInt8(tag & 0xFF))
+        }
+        if value.count < 0x80 {
+            out.append(UInt8(value.count))
+        } else if value.count <= 0xFF {
+            out.append(0x81)
+            out.append(UInt8(value.count))
+        } else {
+            out.append(0x82)
+            out.append(UInt8((value.count >> 8) & 0xFF))
+            out.append(UInt8(value.count & 0xFF))
+        }
+        out.append(value)
+        return out
+    }
+
+    private func success(_ body: Data = Data()) -> Data {
+        body + Data([0x90, 0x00])
+    }
+
+    private func selectFile(_ id: UInt16) -> Data {
+        Data([0x00, 0xA4, 0x02, 0x0C, 0x02, UInt8(id >> 8), UInt8(id & 0xFF)])
+    }
+
+    private func verify(_ pin: String, ref: UInt8 = 0x80) -> Data {
+        let bytes = Data(pin.utf8)
+        return Data([0x00, 0x20, 0x00, ref, UInt8(bytes.count)]) + bytes
+    }
+
+    func testMyNumberReadsBasicAttributesAcrossMultipleApdus() throws {
+        let address = String(repeating: "東京都千代田区", count: 13)
+        let attributes = tlv(
+            0xFF20,
+            tlv(0xDF22, Data("山田 太郎".utf8)) +
+                tlv(0xDF23, Data(address.utf8)) +
+                tlv(0xDF24, Data("19800301".utf8)) +
+                tlv(0xDF25, Data("1".utf8))
+        )
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (selectFile(0x0011), success()),
+            (verify("1234"), success()),
+            (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes.prefix(256))),
+            (Data([0x00, 0xB0, 0x01, 0x00, 0x00]), success(attributes.dropFirst(256)))
+        )
+
+        let result = try readJapaneseCard(kind: .myNumberCard, pin: "1234", card: card).attributes
+        XCTAssertEqual(result.name, "山田 太郎")
+        XCTAssertEqual(result.address, address)
+        XCTAssertEqual(result.dateOfBirth, "1980-03-01")
+        XCTAssertEqual(result.sex, "M")
+        card.assertComplete()
+    }
+
+    func testWrongPinReportsRemainingAttempts() throws {
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (selectFile(0x0011), success()),
+            (verify("1234"), Data([0x63, 0xC2]))
+        )
+        XCTAssertThrowsError(try readJapaneseCard(kind: .myNumberCard, pin: "1234", card: card)) { err in
+            guard let cardErr = err as? PhysicalCardReadError else {
+                XCTFail("Expected PhysicalCardReadError")
+                return
+            }
+            XCTAssertEqual(cardErr.reason, .incorrectPin)
+            XCTAssertEqual(cardErr.remainingAttempts, 2)
+        }
+        card.assertComplete()
+    }
+
+    func testMyNumberUsesCodeBForTextAndPortrait() throws {
+        let codeB = "55030120301234"
+        let attributes = tlv(
+            0xFF20,
+            tlv(0xDF22, Data("山田 太郎".utf8)) + tlv(0xDF24, Data("19800301".utf8))
+        )
+        let photo = Data([0xFF, 0x4F, 0xFF, 0x51])
+        let front = tlv(0xFF20, tlv(0xDF25, Data([0x01, 0x02])) + tlv(0xDF27, photo))
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (verify(codeB, ref: 0x95), success()),
+            (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes)),
+            (myNumberFrontSelect, success()),
+            (selectFile(0x0012), success()),
+            (verify(codeB), success()),
+            (selectFile(0x0002), success()),
+            (Data([0x00, 0xB0, 0x00, 0x00, 0x00]), success(front))
+        )
+
+        let res = try readJapaneseCard(kind: .myNumberCard, pin: codeB, card: card, includePortrait: true)
+        XCTAssertEqual(res.attributes.name, "山田 太郎")
+        XCTAssertEqual(res.portraitData, photo)
+        card.assertComplete()
+    }
+
+    func testMyNumberRejectsFourDigitPinWhenPortraitRequested() throws {
+        let card = ScriptedCard()
+        XCTAssertThrowsError(try readJapaneseCard(kind: .myNumberCard, pin: "1234", card: card, includePortrait: true)) { err in
+            XCTAssertEqual((err as? PhysicalCardReadError)?.reason, .invalidAccessCode)
+        }
+        card.assertComplete()
+    }
+
+    func testWrongCardDoesNotReceivePin() throws {
+        let card = ScriptedCard((myNumberSelect, Data([0x6A, 0x82])))
+        XCTAssertThrowsError(try readJapaneseCard(kind: .myNumberCard, pin: "1234", card: card)) { err in
+            XCTAssertEqual((err as? PhysicalCardReadError)?.reason, .wrongCard)
+        }
+        card.assertComplete()
+    }
+
+    func testPassportMrzValidationAndUniFfiTransportBridge() throws {
+        let validMrz = "L898902C36UTO7408122F1204159ZE184226B<<<<<10"
+        XCTAssertEqual(parsePassportAccessKey(validMrz), validMrz)
+        XCTAssertNil(parsePassportAccessKey("INVALID"))
+
+        final class MockPassportCard: CardTransport {
+            var commands: [Data] = []
+            func exchange(_ command: Data) throws -> Data {
+                commands.append(command)
+                return commands.count == 1 ? Data([0x90, 0x00]) : Data([0x69, 0x82])
+            }
+        }
+
+        let mock = MockPassportCard()
+        XCTAssertThrowsError(try readPassport(mrzLine2: validMrz, card: mock)) { err in
+            XCTAssertEqual((err as? PhysicalCardReadError)?.reason, .passportAccessFailed)
+        }
+        XCTAssertEqual(mock.commands.count, 2)
+        XCTAssertEqual(mock.commands[0], Data([0x00, 0xA4, 0x00, 0x0C, 0x02, 0x3F, 0x00]))
+        XCTAssertEqual(mock.commands[1], Data([0x00, 0xA4, 0x02, 0x0C, 0x02, 0x01, 0x1C]))
+    }
+}

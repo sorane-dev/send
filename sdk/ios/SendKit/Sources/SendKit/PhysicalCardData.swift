@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import Foundation
+
+public enum PhysicalCardKind: Int, CaseIterable, Codable, Sendable {
+    case myNumberCard = 0
+    case drivingLicence = 1
+    case passport = 2
+
+    /// Check the access input before enabling NFC or sending a VERIFY command.
+    public func acceptsAccessCode(
+        _ input: String?,
+        includePortrait: Bool = false,
+        licencePin2: String? = nil
+    ) -> Bool {
+        switch self {
+        case .myNumberCard:
+            return licencePin2 == nil && isDigits(input, length: includePortrait ? 14 : 4)
+        case .drivingLicence:
+            let pin1Ok = input == nil || isDigits(input, length: 4)
+            let pin2Ok = (includePortrait && input != nil) ? isDigits(licencePin2, length: 4) : (licencePin2 == nil)
+            return pin1Ok && pin2Ok
+        case .passport:
+            return !includePortrait && licencePin2 == nil && input != nil && parsePassportAccessKey(input!) != nil
+        }
+    }
+
+    private func isDigits(_ s: String?, length: Int) -> Bool {
+        guard let s, s.count == length else { return false }
+        return s.allSatisfy { $0 >= "0" && $0 <= "9" }
+    }
+}
+
+/// Chip data for local display. This record carries no issuer or holder verification.
+public final class PhysicalCardData: @unchecked Sendable {
+    public let kind: PhysicalCardKind
+    public let name: String
+    public let dateOfBirth: String
+    public let address: String?
+    public let sex: String?
+    public let nationality: String?
+    public let expiryDate: String?
+    public internal(set) var portraitData: Data?
+    internal var passportEvidence: Data?
+
+    public var hasPassportEvidence: Bool { passportEvidence != nil }
+
+    public init(
+        kind: PhysicalCardKind,
+        name: String,
+        dateOfBirth: String,
+        address: String? = nil,
+        sex: String? = nil,
+        nationality: String? = nil,
+        expiryDate: String? = nil,
+        portraitData: Data? = nil,
+        passportEvidence: Data? = nil
+    ) {
+        self.kind = kind
+        self.name = name
+        self.dateOfBirth = dateOfBirth
+        self.address = address
+        self.sex = sex
+        self.nationality = nationality
+        self.expiryDate = expiryDate
+        self.portraitData = portraitData
+        self.passportEvidence = passportEvidence
+    }
+
+    public func clearPassportEvidence() {
+        if var ev = passportEvidence {
+            ev.resetBytes(in: 0..<ev.count)
+        }
+        passportEvidence = nil
+    }
+}
+
+public struct PhysicalCardReadError: Error, Equatable, LocalizedError {
+    public enum Reason: String, Sendable {
+        case invalidAccessCode = "INVALID_ACCESS_CODE"
+        case nfcUnavailable = "NFC_UNAVAILABLE"
+        case nfcDisabled = "NFC_DISABLED"
+        case timedOut = "TIMED_OUT"
+        case wrongCard = "WRONG_CARD"
+        case incorrectPin = "INCORRECT_PIN"
+        case pinBlocked = "PIN_BLOCKED"
+        case pinRequired = "PIN_REQUIRED"
+        case connectionLost = "CONNECTION_LOST"
+        case unsupportedPassport = "UNSUPPORTED_PASSPORT"
+        case passportAccessFailed = "PASSPORT_ACCESS_FAILED"
+        case invalidCardData = "INVALID_CARD_DATA"
+    }
+
+    public let reason: Reason
+    public let remainingAttempts: Int?
+    public let failedPinNumber: Int?
+
+    public init(reason: Reason, remainingAttempts: Int? = nil, failedPinNumber: Int? = nil) {
+        self.reason = reason
+        self.remainingAttempts = remainingAttempts
+        self.failedPinNumber = failedPinNumber
+    }
+
+    public var errorDescription: String? { reason.rawValue }
+}
+
+public protocol CardTransport {
+    func exchange(_ command: Data) throws -> Data
+}
+
+private let statusOK = 0x9000
+private let statusEndOfFile = 0x6282
+private let maxCardFile = 4096
+
+func apdu(_ bytes: UInt8...) -> Data {
+    Data(bytes)
+}
+
+func statusWord(of response: Data) throws -> Int {
+    guard response.count >= 2 else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    let sw1 = Int(response[response.count - 2])
+    let sw2 = Int(response[response.count - 1])
+    return (sw1 << 8) | sw2
+}
+
+extension CardTransport {
+    func selectFile(_ id: Int) throws {
+        let res = try exchange(Data([0x00, 0xA4, 0x02, 0x0C, 0x02, UInt8((id >> 8) & 0xFF), UInt8(id & 0xFF)]))
+        if try statusWord(of: res) != statusOK {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+    }
+
+    func selectApplication(_ aid: Data) throws {
+        var cmd = Data([0x00, 0xA4, 0x04, 0x0C, UInt8(aid.count)])
+        cmd.append(aid)
+        let res = try exchange(cmd)
+        if try statusWord(of: res) != statusOK {
+            throw PhysicalCardReadError(reason: .wrongCard)
+        }
+    }
+
+    func verifyPin(_ pin: String, reference: UInt8 = 0x80, pinNumber: Int? = nil) throws {
+        let pinBytes = Array(pin.utf8)
+        var cmd = Data([0x00, 0x20, 0x00, reference, UInt8(pinBytes.count)])
+        cmd.append(contentsOf: pinBytes)
+        defer { cmd.resetBytes(in: 0..<cmd.count) }
+        let res = try exchange(cmd)
+        let sw = try statusWord(of: res)
+        if sw == statusOK {
+            return
+        } else if sw == 0x6983 || sw == 0x6984 || sw == 0x63C0 {
+            throw PhysicalCardReadError(reason: .pinBlocked, failedPinNumber: pinNumber)
+        } else if (sw & 0xFFF0) == 0x63C0 {
+            throw PhysicalCardReadError(reason: .incorrectPin, remainingAttempts: sw & 0x0F, failedPinNumber: pinNumber)
+        } else if sw == 0x6300 {
+            throw PhysicalCardReadError(reason: .incorrectPin, failedPinNumber: pinNumber)
+        } else {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+    }
+
+    func readBinary(shortFileId: Int? = nil, maxLength: Int = maxCardFile) throws -> Data {
+        var result = Data()
+        while true {
+            let offset = result.count
+            let high: UInt8 = (offset == 0 && shortFileId != nil)
+                ? UInt8(0x80 | (shortFileId! & 0x1F))
+                : UInt8((offset >> 8) & 0xFF)
+            let low = UInt8(offset & 0xFF)
+            var cmd = Data([0x00, 0xB0, high, low, 0x00])
+            var response = try exchange(cmd)
+            var requested = 256
+            if (try statusWord(of: response) >> 8) == 0x6C {
+                let le = response[response.count - 1]
+                cmd[4] = le
+                requested = le == 0 ? 256 : Int(le)
+                response = try exchange(cmd)
+            }
+            let sw = try statusWord(of: response)
+            if sw == 0x6B00 && offset > 0 && response.count == 2 {
+                return result
+            }
+            if sw != statusOK && sw != statusEndOfFile {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            let length = response.count - 2
+            if length > requested || offset + length > maxLength {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            result.append(response.prefix(length))
+            if sw == statusEndOfFile || length < requested {
+                return result
+            }
+        }
+    }
+}
+
+public struct JapaneseCardReadResult: Sendable {
+    public let attributes: PhysicalCardData
+    public let portraitData: Data?
+}
+
+public func readJapaneseCard(
+    kind: PhysicalCardKind,
+    pin: String?,
+    card: CardTransport,
+    includePortrait: Bool = false,
+    licencePin2: String? = nil
+) throws -> JapaneseCardReadResult {
+    guard kind.acceptsAccessCode(pin, includePortrait: includePortrait, licencePin2: licencePin2) else {
+        throw PhysicalCardReadError(reason: .invalidAccessCode)
+    }
+
+    var rawBytes: Data
+    switch kind {
+    case .myNumberCard:
+        try card.selectApplication(Data([0xD3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x08]))
+        if includePortrait {
+            try card.verifyPin(pin!, reference: 0x95)
+        } else {
+            try card.selectFile(0x0011)
+            try card.verifyPin(pin!)
+        }
+        rawBytes = try card.readBinary(shortFileId: 2)
+
+    case .drivingLicence:
+        let df1 = licenceAid(1)
+        try card.selectApplication(df1)
+        try selectLicenceMasterFile(card)
+        if pin == nil {
+            try card.selectFile(0x000A)
+            let ef0a = try card.readBinary()
+            if ef0a != Data([0x05, 0x01, 0x00]) {
+                throw PhysicalCardReadError(reason: .pinRequired)
+            }
+        }
+        try card.selectFile(1)
+        try card.verifyPin(pin ?? "****", pinNumber: 1)
+        try card.selectApplication(df1)
+        try card.selectFile(1)
+        rawBytes = try card.readBinary()
+
+    case .passport:
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+
+    defer { rawBytes.resetBytes(in: 0..<rawBytes.count) }
+    let attributes: PhysicalCardData = switch kind {
+    case .myNumberCard:
+        try parseMyNumberAttributes(rawBytes)
+    case .drivingLicence:
+        try parseDrivingLicenceAttributes(rawBytes)
+    case .passport:
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+
+    let portrait: Data?
+    if includePortrait {
+        switch kind {
+        case .myNumberCard:
+            portrait = try readMyNumberPortrait(card: card, codeB: pin!)
+        case .drivingLicence:
+            portrait = try readLicencePortrait(card: card, pin2: licencePin2 ?? "****")
+        case .passport:
+            portrait = nil
+        }
+        attributes.portraitData = portrait
+    } else {
+        portrait = nil
+    }
+
+    return JapaneseCardReadResult(attributes: attributes, portraitData: portrait)
+}
+
+private func licenceAid(_ file: UInt8) -> Data {
+    Data([0xA0, 0x00, 0x00, 0x02, 0x31, file, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+private func selectLicenceMasterFile(_ card: CardTransport) throws {
+    let res = try card.exchange(Data([0x00, 0xA4, 0x00, 0x00]))
+    if try statusWord(of: res) != statusOK {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+}
+
+private func readMyNumberPortrait(card: CardTransport, codeB: String) throws -> Data? {
+    try card.selectApplication(Data([0xD3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x02]))
+    try card.selectFile(0x0012)
+    try card.verifyPin(codeB)
+    try card.selectFile(2)
+    var raw = try card.readBinary(maxLength: 16_384)
+    defer { raw.resetBytes(in: 0..<raw.count) }
+    return try extractPortrait(from: raw, photoTag: 0xDF27, maxSize: 12_288)
+}
+
+private func readLicencePortrait(card: CardTransport, pin2: String) throws -> Data? {
+    try selectLicenceMasterFile(card)
+    try card.selectFile(2)
+    try card.verifyPin(pin2, pinNumber: 2)
+    try card.selectApplication(licenceAid(2))
+    try card.selectFile(1)
+    var raw = try card.readBinary()
+    defer { raw.resetBytes(in: 0..<raw.count) }
+    return try extractPortrait(from: raw, photoTag: 0x5F40, maxSize: 2000)
+}
+
+private func extractPortrait(from data: Data, photoTag: Int, maxSize: Int) throws -> Data? {
+    var result: Data?
+    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+        if tag == photoTag {
+            if result != nil || (to - from) > maxSize {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            if to > from {
+                result = data.subdata(in: from..<to)
+            }
+        }
+    }
+    return result
+}
+
+func readTlv(
+    _ data: Data,
+    start: Int,
+    end: Int,
+    berTags: Bool,
+    depth: Int = 0,
+    visit: (_ tag: Int, _ from: Int, _ to: Int) throws -> Void
+) throws {
+    if depth > 4 {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    var pos = start
+    while pos < end {
+        let first = Int(data[pos])
+        pos += 1
+        if first == 0 || (first == 0xFF && (!berTags || pos == end || data[pos] == 0xFF)) {
+            continue
+        }
+        var tag = first
+        if berTags && (first & 0x1F) == 0x1F {
+            if pos >= end { throw PhysicalCardReadError(reason: .invalidCardData) }
+            let second = Int(data[pos])
+            pos += 1
+            if (second & 0x80) != 0 { throw PhysicalCardReadError(reason: .invalidCardData) }
+            tag = (first << 8) | second
+        }
+        if pos >= end { throw PhysicalCardReadError(reason: .invalidCardData) }
+        var length = Int(data[pos])
+        pos += 1
+        if length >= 0x80 {
+            let count = length & 0x7F
+            if count < 1 || count > 2 || pos + count > end {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            length = 0
+            for _ in 0..<count {
+                length = (length << 8) | Int(data[pos])
+                pos += 1
+            }
+        }
+        if length > end - pos {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+        let next = pos + length
+        if berTags && (first & 0x20) != 0 {
+            try readTlv(data, start: pos, end: next, berTags: true, depth: depth + 1, visit: visit)
+        } else {
+            try visit(tag, pos, next)
+        }
+        pos = next
+    }
+}
+
+func parseMyNumberAttributes(_ data: Data) throws -> PhysicalCardData {
+    var name: String?
+    var birth: String?
+    var address: String?
+    var sex: String?
+
+    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+        switch tag {
+        case 0xDF22:
+            guard let s = String(data: data.subdata(in: from..<to), encoding: .utf8) else {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            name = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        case 0xDF23:
+            guard let s = String(data: data.subdata(in: from..<to), encoding: .utf8) else {
+                throw PhysicalCardReadError(reason: .invalidCardData)
+            }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            address = trimmed.isEmpty ? nil : trimmed
+        case 0xDF24:
+            if to - from >= 8,
+               let raw = String(data: data.subdata(in: from..<(from + 8)), encoding: .ascii),
+               raw.count == 8,
+               raw.allSatisfy({ $0 >= "0" && $0 <= "9" })
+            {
+                let y = raw.prefix(4)
+                let m = raw.dropFirst(4).prefix(2)
+                let d = raw.dropFirst(6).prefix(2)
+                birth = "\(y)-\(m)-\(d)"
+            }
+        case 0xDF25:
+            if from < to {
+                switch data[from] {
+                case 0x31: sex = "M"
+                case 0x32: sex = "F"
+                case 0x33: sex = "X"
+                default: sex = nil
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    guard let validName = name, !validName.isEmpty, let validBirth = birth else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    return PhysicalCardData(
+        kind: .myNumberCard,
+        name: validName,
+        dateOfBirth: validBirth,
+        address: address,
+        sex: sex
+    )
+}
+
+private func licenceText(_ data: Data, from: Int, to: Int) throws -> String {
+    guard (to - from) % 2 == 0 else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    var euc = Data()
+    var i = from
+    while i < to {
+        let row = data[i]
+        let cell = data[i + 1]
+        i += 2
+        if row == 0xFF && ((cell >= 0xF1 && cell <= 0xF7) || cell == 0xFA) {
+            euc.append(0x3F) // '?'
+        } else if (row >= 0x21 && row <= 0x7E) && (cell >= 0x21 && cell <= 0x7E) {
+            euc.append(row | 0x80)
+            euc.append(cell | 0x80)
+        } else {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+    }
+    guard let decoded = String(data: euc, encoding: .japaneseEUC) else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    return decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private func licenceDate(_ data: Data, from: Int, to: Int) -> String? {
+    guard to - from == 7,
+          let raw = String(data: data.subdata(in: from..<to), encoding: .ascii),
+          raw.count == 7,
+          raw.allSatisfy({ $0 >= "0" && $0 <= "9" })
+    else { return nil }
+    let yyStr = String(raw.dropFirst(1).prefix(2))
+    guard yyStr != "00", let yy = Int(yyStr),
+          let mm = Int(raw.dropFirst(3).prefix(2)),
+          let dd = Int(raw.dropFirst(5).prefix(2))
+    else { return nil }
+    let yearBase: Int
+    switch raw.first {
+    case "1": yearBase = 1867
+    case "2": yearBase = 1911
+    case "3": yearBase = 1925
+    case "4": yearBase = 1988
+    case "5": yearBase = 2018
+    default: return nil
+    }
+    return String(format: "%04d-%02d-%02d", yearBase + yy, mm, dd)
+}
+
+func parseDrivingLicenceAttributes(_ data: Data) throws -> PhysicalCardData {
+    var name: String?
+    var birth: String?
+    var address: String?
+    var expiry: String?
+
+    try readTlv(data, start: 0, end: data.count, berTags: false) { tag, from, to in
+        switch tag {
+        case 0x12: name = try licenceText(data, from: from, to: to)
+        case 0x16: birth = licenceDate(data, from: from, to: to)
+        case 0x17:
+            let addr = try licenceText(data, from: from, to: to)
+            address = addr.isEmpty ? nil : addr
+        case 0x1B: expiry = licenceDate(data, from: from, to: to)
+        default: break
+        }
+    }
+
+    guard let validName = name, !validName.isEmpty, let validBirth = birth else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    return PhysicalCardData(
+        kind: .drivingLicence,
+        name: validName,
+        dateOfBirth: validBirth,
+        address: address,
+        expiryDate: expiry
+    )
+}
