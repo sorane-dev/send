@@ -23,6 +23,8 @@ jobs:
       - name: Build SendCryptoFfi.xcframework and generate Swift bindings
         run: ./sdk/ios/SendKit/scripts/build-xcframework.sh
       - name: Run Swift package tests
+        env:
+          NSUnbufferedIO: "YES"
         run: swift test --package-path sdk/ios/SendKit
       - name: Build SwiftUI SendApp
         run: swift build --package-path sdk/ios/SendApp

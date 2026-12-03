@@ -141,7 +141,7 @@ public enum PortraitVaultCipher {
         #if canImport(CryptoKit)
         let key = deriveAes256Key(prf: prf, salt: salt)
         let gcmNonce = try AES.GCM.Nonce(data: nonce)
-        let sealed = try AES.GCM.seal(plaintext, using: key, authenticating: header)
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: gcmNonce, authenticating: header)
         var out = header
         out.append(sealed.ciphertext)
         out.append(sealed.tag)
