@@ -376,20 +376,24 @@ export function createDynamoDbKvBackend(options: DynamoDbKvOptions): KvBackend {
       let keyCond = 'pk = :pk';
       let extraLteFilter: string | undefined;
 
-      if (opts.gteSk !== undefined && opts.lteSk !== undefined) {
+      // Resolve stricter lower bound when both gteSk and gtSk are supplied (e.g. inbox since + pagination cursor).
+      const useGt = opts.gtSk !== undefined && (opts.gteSk === undefined || opts.gtSk >= opts.gteSk);
+      const useGte = opts.gteSk !== undefined && !useGt;
+
+      if (useGte && opts.lteSk !== undefined) {
         keyCond = 'pk = :pk AND sk BETWEEN :gte AND :lte';
-        exprValues[':gte'] = { S: opts.gteSk };
+        exprValues[':gte'] = { S: opts.gteSk! };
         exprValues[':lte'] = { S: opts.lteSk };
-      } else if (opts.gtSk !== undefined && opts.lteSk !== undefined) {
+      } else if (useGt && opts.lteSk !== undefined) {
         keyCond = 'pk = :pk AND sk > :gt';
-        exprValues[':gt'] = { S: opts.gtSk };
+        exprValues[':gt'] = { S: opts.gtSk! };
         extraLteFilter = opts.lteSk;
-      } else if (opts.gteSk !== undefined) {
+      } else if (useGte) {
         keyCond = 'pk = :pk AND sk >= :gte';
-        exprValues[':gte'] = { S: opts.gteSk };
-      } else if (opts.gtSk !== undefined) {
+        exprValues[':gte'] = { S: opts.gteSk! };
+      } else if (useGt) {
         keyCond = 'pk = :pk AND sk > :gt';
-        exprValues[':gt'] = { S: opts.gtSk };
+        exprValues[':gt'] = { S: opts.gtSk! };
       } else if (opts.lteSk !== undefined) {
         keyCond = 'pk = :pk AND sk <= :lte';
         exprValues[':lte'] = { S: opts.lteSk };

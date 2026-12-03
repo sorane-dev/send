@@ -99,6 +99,8 @@ export async function exchangeGitOAuthCode(
       'content-type': 'application/x-www-form-urlencoded',
     },
     body: params.toString(),
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) {
     throw new Error(`OAuth token exchange failed (${config.kind}): ${res.status}`);
@@ -119,8 +121,12 @@ export async function fetchGitAccountProfile(
   accessToken: string,
   host?: string,
   fetchImpl: FetchLike = fetch,
+  allowedHosts?: readonly string[],
 ): Promise<GitAccountProfile> {
-  const normHost = normalizeGitHost(kind, host);
+  const effectiveAllowed = allowedHosts && allowedHosts.length > 0
+    ? allowedHosts
+    : [kind === 'github' ? 'github.com' : 'gitlab.com'];
+  const normHost = normalizeGitHost(kind, host, effectiveAllowed);
   const apiBase = apiBaseForHost(kind, normHost);
   const endpoint = `${apiBase}/user`;
 
@@ -130,6 +136,8 @@ export async function fetchGitAccountProfile(
       authorization: `Bearer ${accessToken}`,
       'user-agent': 'sorane-delivery/2.0',
     },
+    redirect: 'error',
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${kind} user profile: ${res.status}`);

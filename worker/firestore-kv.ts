@@ -411,33 +411,56 @@ export function createFirestoreRestKvBackend(options: FirestoreRestKvOptions): K
       }
 
       const direction = opts.ascending === false ? 'DESCENDING' : 'ASCENDING';
-      // Request slightly more than limit to absorb logically expired items pending background TTL cleanup.
       const fetchLimit = Math.min(512, Math.max(opts.limit, opts.limit * 2));
-      const res = await fetchImpl(`${apiBase}/${docsParent}:runQuery`, {
-        method: 'POST',
-        headers: await authHeaders(),
-        body: JSON.stringify({
-          structuredQuery: {
-            from: [{ collectionId: collection }],
-            where: filters.length === 1 ? filters[0] : { compositeFilter: { op: 'AND', filters } },
-            orderBy: [{ field: { fieldPath: 'sk' }, direction }],
-            limit: fetchLimit,
-          },
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        throw new Error(`Firestore runQuery failed (${res.status}): ${text}`);
-      }
-      const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
       const out: KvItem[] = [];
-      for (const row of rows) {
-        if (!row.document) continue;
-        const item = decodeDocument(row.document);
-        if (!item || isLogicallyExpired(item, nowMs)) continue;
-        out.push(item);
-        if (out.length >= opts.limit) break;
+      let pageCursorSk: string | undefined;
+
+      for (let page = 0; page < 16 && out.length < opts.limit; page++) {
+        const pageFilters = [...filters];
+        if (pageCursorSk !== undefined) {
+          pageFilters.push({
+            fieldFilter: {
+              field: { fieldPath: 'sk' },
+              op: direction === 'ASCENDING' ? 'GREATER_THAN' : 'LESS_THAN',
+              value: { stringValue: pageCursorSk },
+            },
+          });
+        }
+        const res = await fetchImpl(`${apiBase}/${docsParent}:runQuery`, {
+          method: 'POST',
+          headers: await authHeaders(),
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: collection }],
+              where: pageFilters.length === 1 ? pageFilters[0] : { compositeFilter: { op: 'AND', filters: pageFilters } },
+              orderBy: [{ field: { fieldPath: 'sk' }, direction }],
+              limit: fetchLimit,
+            },
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          throw new Error(`Firestore runQuery failed (${res.status}): ${text}`);
+        }
+        const rows = (await res.json()) as Array<{ document?: FirestoreDocument }>;
+        let docCount = 0;
+        let lastSk: string | undefined;
+        for (const row of rows) {
+          if (!row.document) continue;
+          docCount++;
+          const item = decodeDocument(row.document);
+          if (!item) continue;
+          lastSk = item.sk;
+          if (isLogicallyExpired(item, nowMs)) continue;
+          out.push(item);
+          if (out.length >= opts.limit) break;
+        }
+        if (docCount < fetchLimit || !lastSk || lastSk === pageCursorSk) {
+          break;
+        }
+        pageCursorSk = lastSk;
       }
       return out;
     },

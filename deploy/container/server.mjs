@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { mkdirSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { mkdir, open, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
@@ -561,7 +561,9 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
         await unlink(ownerPath(blobId)).catch(() => {});
         return 'deleted';
       }
-      await writeFile(ownerPath(blobId), JSON.stringify({ ...meta, recipients: remaining }));
+      const tmpPath = `${ownerPath(blobId)}.tmp.${process.pid}.${Date.now()}`;
+      await writeFile(tmpPath, JSON.stringify({ ...meta, recipients: remaining }));
+      await rename(tmpPath, ownerPath(blobId));
       return 'retained';
     },
     async delete(blobId) {
@@ -609,16 +611,17 @@ export function createSqliteNotificationStore(dbPathOrConn) {
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS delivery_notifications (
-      subscription_id TEXT PRIMARY KEY,
+      subscription_id TEXT NOT NULL,
       recipient_bucket TEXT NOT NULL,
-      record_json TEXT NOT NULL
+      record_json TEXT NOT NULL,
+      PRIMARY KEY (recipient_bucket, subscription_id)
     );
     CREATE INDEX IF NOT EXISTS idx_delivery_notifications_bucket
       ON delivery_notifications(recipient_bucket);
   `);
   const stmtUpsert = db.prepare(`
     INSERT INTO delivery_notifications (subscription_id, recipient_bucket, record_json) VALUES (?, ?, ?)
-    ON CONFLICT(subscription_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json
+    ON CONFLICT(recipient_bucket, subscription_id) DO UPDATE SET record_json = excluded.record_json
   `);
   const stmtList = db.prepare('SELECT record_json FROM delivery_notifications WHERE recipient_bucket = ?');
   const stmtDelete = db.prepare('DELETE FROM delivery_notifications WHERE subscription_id = ? AND recipient_bucket = ?');
@@ -720,8 +723,12 @@ function resolveRequestOrigin(req, port, env, options) {
 
 function resolveClientKey(req, trustProxy) {
   if (trustProxy && typeof req.headers['x-forwarded-for'] === 'string') {
-    const first = req.headers['x-forwarded-for'].split(',')[0].trim();
-    if (first) return first;
+    const parts = req.headers['x-forwarded-for']
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost;
   }
   return req.socket?.remoteAddress ?? 'unknown';
 }
@@ -954,6 +961,10 @@ export function startContainerServer(options = {}) {
           for (const [k, v] of localRateBuckets) {
             if (v.win < win) localRateBuckets.delete(k);
           }
+          if (localRateBuckets.size > 50_000) {
+            const oldest = localRateBuckets.keys().next().value;
+            if (oldest !== undefined) localRateBuckets.delete(oldest);
+          }
         }
         const cur = localRateBuckets.get(clientKey);
         if (!cur || cur.win < win) {
@@ -1074,8 +1085,9 @@ export function startContainerServer(options = {}) {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) {
+        console.error('Storage maintenance failed:', err instanceof Error ? err.message : String(err));
         res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'maintenance_failed', detail: err instanceof Error ? err.message : String(err) }));
+        res.end(JSON.stringify({ error: 'maintenance_failed' }));
       }
       return;
     }
@@ -1134,12 +1146,13 @@ export function startContainerServer(options = {}) {
         res.end();
       }
     } catch (err) {
+      console.error('Unhandled relay error:', err instanceof Error ? err.message : String(err));
       if (res.headersSent || res.destroyed) {
         res.destroy();
         return;
       }
       res.writeHead(500, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'internal_error', detail: err instanceof Error ? err.message : String(err) }));
+      res.end(JSON.stringify({ error: 'internal_error' }));
     }
   });
 

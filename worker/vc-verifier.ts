@@ -387,16 +387,32 @@ async function resolveTrustedKeysForIssuer(
   } catch (error) {
     if (cacheTtlMs > 0) {
       const message = error instanceof Error ? error.message : String(error);
+      if (issuerFailureCache.size >= 256) issuerFailureCache.clear();
       issuerFailureCache.set(normalizedIss, { message, expiresAtMs: nowMs + ISSUER_FAILURE_CACHE_TTL_MS });
     }
     throw error;
   }
   issuerFailureCache.delete(normalizedIss);
   if (cacheTtlMs > 0) {
+    if (issuerKeyCache.size >= 256) issuerKeyCache.clear();
     issuerKeyCache.set(normalizedIss, { keys, expiresAtMs: nowMs + cacheTtlMs });
   }
   return keys;
 }
+
+const FORBIDDEN_DISCLOSURE_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '_sd',
+  '_sd_alg',
+  'iss',
+  'sub',
+  'exp',
+  'nbf',
+  'iat',
+  'cnf',
+]);
 
 export async function verifySdJwtCredential(
   sdJwtCompact: string,
@@ -449,27 +465,58 @@ export async function verifySdJwtCredential(
   }
   const disclosures = disclosureSegments.filter((s) => s.length > 0);
 
-  const sdDigests = new Set<string>();
-  collectSdDigests(claims, sdDigests);
+  // Only allow disclosures referenced by top-level `_sd` or `credentialSubject._sd`
+  // to populate merged top-level claims, preventing arbitrary nested `_sd` objects from spoofing top-level claims.
+  const allowedTopSdDigests = new Set<string>();
+  if (Array.isArray(claims._sd)) {
+    for (const d of claims._sd) {
+      if (typeof d === 'string') allowedTopSdDigests.add(d);
+    }
+  }
+  const credSubObj = claims.credentialSubject && typeof claims.credentialSubject === 'object' && !Array.isArray(claims.credentialSubject)
+    ? (claims.credentialSubject as Record<string, unknown>)
+    : null;
+  if (credSubObj && Array.isArray(credSubObj._sd)) {
+    for (const d of credSubObj._sd) {
+      if (typeof d === 'string') allowedTopSdDigests.add(d);
+    }
+  }
+  const allSdDigests = new Set<string>();
+  collectSdDigests(claims, allSdDigests);
 
-  const mergedClaims: Record<string, unknown> = { ...claims };
-  if (claims.credentialSubject && typeof claims.credentialSubject === 'object') {
-    Object.assign(mergedClaims, claims.credentialSubject as Record<string, unknown>);
+  const mergedClaims: Record<string, unknown> = Object.assign(Object.create(null), claims);
+  if (credSubObj) {
+    for (const [k, v] of Object.entries(credSubObj)) {
+      if (!FORBIDDEN_DISCLOSURE_KEYS.has(k)) {
+        mergedClaims[k] = v;
+      }
+    }
   }
 
+  const seenDigests = new Set<string>();
   for (const rawDisclosure of disclosures) {
     const hashBytes = new Uint8Array(
       await crypto.subtle.digest('SHA-256', toArrayBuffer(new TextEncoder().encode(rawDisclosure))),
     );
     const digest = base64UrlEncodeBytes(hashBytes);
-    if (!sdDigests.has(digest)) {
+    if (!allSdDigests.has(digest)) {
       throw new Error('SD-JWT disclosure digest mismatch');
     }
+    if (seenDigests.has(digest)) {
+      throw new Error('Duplicate SD-JWT disclosure');
+    }
+    seenDigests.add(digest);
     const decoded = decodeJsonBase64Url<unknown>(rawDisclosure);
     if (!Array.isArray(decoded) || decoded.length !== 3 || typeof decoded[1] !== 'string') {
       throw new Error('Malformed SD-JWT disclosure');
     }
-    mergedClaims[decoded[1]] = decoded[2];
+    const claimName = decoded[1];
+    if (FORBIDDEN_DISCLOSURE_KEYS.has(claimName)) {
+      throw new Error(`Forbidden SD-JWT disclosure claim name: ${claimName}`);
+    }
+    if (allowedTopSdDigests.has(digest)) {
+      mergedClaims[claimName] = decoded[2];
+    }
   }
 
   // The key-binding JWT is what shows that the holder (not whoever copied the credential)

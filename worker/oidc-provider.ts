@@ -42,6 +42,7 @@ export interface VerifiedOidcIdentity {
   displayName: string;
   email?: string;
   orgDomain?: string;
+  corporateNumber?: string;
 }
 
 export const GOOGLE_OIDC_PRESET: OidcProviderPreset = {
@@ -52,6 +53,8 @@ export const GOOGLE_OIDC_PRESET: OidcProviderPreset = {
   tokenEndpoint: 'https://oauth2.googleapis.com/token',
   jwksUri: 'https://www.googleapis.com/oauth2/v3/certs',
 };
+
+const oidcJwksCache = new Map<string, { jwks: OidcJwks; expiresAtMs: number }>();
 
 export function buildOidcAuthorizeUrl(
   preset: Pick<OidcProviderPreset, 'authorizeEndpoint'>,
@@ -171,8 +174,11 @@ export async function verifyOidcIdToken(
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const acceptedIssuers = options.acceptedIssuers
     ?? (options.provider === 'google' ? GOOGLE_OIDC_PRESET.acceptedIssuers : []);
+  if (acceptedIssuers.length === 0) {
+    throw new Error(`Missing acceptedIssuers for OIDC provider: ${options.provider}`);
+  }
   const iss = typeof claims.iss === 'string' ? claims.iss : '';
-  if (acceptedIssuers.length > 0 && !acceptedIssuers.includes(iss)) {
+  if (!acceptedIssuers.includes(iss)) {
     throw new Error(`Invalid OIDC issuer: ${iss}`);
   }
 
@@ -202,12 +208,26 @@ export async function verifyOidcIdToken(
     if (!jwksUri) {
       throw new Error('Missing JWKS or jwksUri for OIDC verification');
     }
-    const fetchImpl = options.fetchImpl ?? fetch;
-    const res = await fetchImpl(jwksUri, { headers: { accept: 'application/json' } });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch JWKS: ${res.status}`);
+    const nowMs = nowSec * 1000;
+    const cached = !options.fetchImpl ? oidcJwksCache.get(jwksUri) : undefined;
+    if (cached && cached.expiresAtMs > nowMs) {
+      jwks = cached.jwks;
+    } else {
+      const fetchImpl = options.fetchImpl ?? fetch;
+      const res = await fetchImpl(jwksUri, {
+        headers: { accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch JWKS: ${res.status}`);
+      }
+      jwks = (await res.json()) as OidcJwks;
+      if (!options.fetchImpl) {
+        if (oidcJwksCache.size > 32) oidcJwksCache.clear();
+        oidcJwksCache.set(jwksUri, { jwks, expiresAtMs: nowMs + 10 * 60 * 1000 });
+      }
     }
-    jwks = (await res.json()) as OidcJwks;
   }
 
   await verifyJwtSignature(`${headerPart}.${payloadPart}`, sigPart, header, jwks);
@@ -253,5 +273,6 @@ export async function verifyOidcIdToken(
     displayName: preferredName,
     email,
     orgDomain: typeof claims.hd === 'string' ? claims.hd.toLowerCase() : undefined,
+    corporateNumber: corpNo,
   };
 }
