@@ -38,6 +38,8 @@ inductive DelegationScope where
   | threadPostHandoff
   | threadPostAcceptance
   | notificationRead
+  | oid4vpRequest
+  | oid4vpVerify
   deriving DecidableEq, Repr
 
 /-- Root-only administrative relay operations that can NEVER be delegated. -/
@@ -47,6 +49,7 @@ inductive RootOnlyOp where
   | bindAlias
   | deleteAlias
   | mutateNotificationSub
+  | manageStorageBuckets
   deriving DecidableEq, Repr
 
 /-- Relay session authentication kind. -/

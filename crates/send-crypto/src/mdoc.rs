@@ -1137,13 +1137,13 @@ impl Oid4vpVerifierSession {
         now_sec: u64,
         now_rfc3339: Option<&str>,
     ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
-        self.verify_and_consume_with_encryption(
+        self.verify_and_consume_with_thumbprint(
             actual_sender_did,
             device_response_cbor,
             issuer_public_jwk,
+            None,
             now_sec,
             now_rfc3339,
-            false,
         )
     }
 
@@ -1159,6 +1159,32 @@ impl Oid4vpVerifierSession {
         now_rfc3339: Option<&str>,
         is_jwe_encrypted: bool,
     ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+        let thumbprint = if is_jwe_encrypted {
+            Some(jwk_thumbprint_sha256(&self.ephemeral_jwe_key.public_jwk)?)
+        } else {
+            None
+        };
+        self.verify_and_consume_with_thumbprint(
+            actual_sender_did,
+            device_response_cbor,
+            issuer_public_jwk,
+            thumbprint.as_deref(),
+            now_sec,
+            now_rfc3339,
+        )
+    }
+
+    /// Same as `verify_and_consume`, binding an explicit `jwk_thumbprint` (e.g. RFC 7638 thumbprint
+    /// of `ephemeral_jwe_key.public_jwk` when the response was JWE-encrypted under `dc_api.jwt`).
+    pub fn verify_and_consume_with_thumbprint(
+        &mut self,
+        actual_sender_did: &str,
+        device_response_cbor: &[u8],
+        issuer_public_jwk: &PublicJwk,
+        jwk_thumbprint: Option<&str>,
+        now_sec: u64,
+        now_rfc3339: Option<&str>,
+    ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
         if self.consumed {
             return Err(CoseError::Manifest(
                 "oid4vp verifier session already consumed (replay detected)".into(),
@@ -1173,15 +1199,10 @@ impl Oid4vpVerifierSession {
             return Err(CoseError::InvalidSignature);
         }
 
-        let thumbprint = if is_jwe_encrypted {
-            Some(jwk_thumbprint_sha256(&self.ephemeral_jwe_key.public_jwk)?)
-        } else {
-            None
-        };
         let transcript = build_oid4vp_session_transcript(
             &self.client_id,
             &self.bound_nonce,
-            thumbprint.as_deref(),
+            jwk_thumbprint,
             &self.expected_origin,
         )?;
         verify_device_response_strict(
@@ -1205,6 +1226,27 @@ impl Oid4vpVerifierSession {
         now_sec: u64,
         now_rfc3339: Option<&str>,
     ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+        self.verify_and_consume_with_iaca_roots_and_thumbprint(
+            actual_sender_did,
+            device_response_cbor,
+            trusted_iaca_roots_der,
+            None,
+            now_sec,
+            now_rfc3339,
+        )
+    }
+
+    /// Same as `verify_and_consume_with_iaca_roots`, binding an explicit `jwk_thumbprint`
+    /// (use `Some(&jwk_thumbprint_sha256(&self.ephemeral_jwe_key.public_jwk)?)` for `dc_api.jwt` JWE responses).
+    pub fn verify_and_consume_with_iaca_roots_and_thumbprint(
+        &mut self,
+        actual_sender_did: &str,
+        device_response_cbor: &[u8],
+        trusted_iaca_roots_der: &[Vec<u8>],
+        jwk_thumbprint: Option<&str>,
+        now_sec: u64,
+        now_rfc3339: Option<&str>,
+    ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
         let chains = extract_x5chain_from_device_response(device_response_cbor)?;
         let first_chain = chains.first().ok_or_else(|| {
             CoseError::Malformed("no mdoc document present in DeviceResponse".into())
@@ -1214,10 +1256,11 @@ impl Oid4vpVerifierSession {
             trusted_iaca_roots_der,
             Some(now_sec),
         )?;
-        self.verify_and_consume(
+        self.verify_and_consume_with_thumbprint(
             actual_sender_did,
             device_response_cbor,
             &leaf_jwk,
+            jwk_thumbprint,
             now_sec,
             now_rfc3339,
         )

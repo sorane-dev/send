@@ -7,6 +7,7 @@ import (
 	"compress/flate"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/sorane-dev/send/interop/go/send"
@@ -521,5 +522,66 @@ func TestReceiptCredentialAndKeySuccession(t *testing.T) {
 	cert.IssuedAt++
 	if err := send.VerifyKeySuccession(cert); err == nil {
 		t.Fatal("expected tampered KeySuccessionCert to fail")
+	}
+}
+
+func TestManifestProfileESubmissionPolicyCanonicalParity(t *testing.T) {
+	root, err := send.GenerateES256SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := send.GenerateXWingEncryptionKey("#enc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encEntry, err := enc.ManifestEntry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowAgents := true
+	requireCountersign := true
+	now := int64(1_800_000_000)
+	manifest, err := send.SignManifest(send.EndpointManifest{
+		Schema:         send.ManifestSchemaV2,
+		SubjectDID:     root.DID,
+		Seq:            1,
+		UpdatedAt:      now,
+		ExpiresAt:      now + 3600,
+		EncryptionKeys: []send.ManifestEncryptionKey{encEntry},
+		SubmissionPolicy: &send.SubmissionPolicy{
+			MinTrustLevel:                    "idp_verified",
+			AllowDelegatedAgents:             &allowAgents,
+			RequireHumanCountersignForAgents: &requireCountersign,
+			BlockedAgentPayloadKinds:         []string{"oid4vp.response"},
+		},
+		Relays: []send.RelayEndpoint{{Priority: 1, URL: "https://relay.example.jp", Provider: "custom"}},
+	}, root)
+	if err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded send.EndpointManifest
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := send.VerifySignedManifest(&decoded, now+10); err != nil {
+		t.Fatalf("VerifySignedManifest with Profile E SubmissionPolicy failed: %v", err)
+	}
+	canon, err := send.CanonicalManifestPayloadBytes(&decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(canon)
+	for _, want := range []string{
+		`"allow_delegated_agents":true`,
+		`"require_human_countersign_for_agents":true`,
+		`"blocked_agent_payload_kinds":["oid4vp.response"]`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("canonical manifest missing %s: %s", want, s)
+		}
 	}
 }

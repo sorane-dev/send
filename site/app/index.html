@@ -234,6 +234,8 @@
               <label><input type="checkbox" value="blob:upload"> <code>blob:upload</code></label>
               <label><input type="checkbox" value="envelope:send"> <code>envelope:send</code></label>
               <label><input type="checkbox" value="thread:read"> <code>thread:read</code></label>
+              <label><input type="checkbox" value="oid4vp:request"> <code>oid4vp:request</code></label>
+              <label><input type="checkbox" value="oid4vp:verify"> <code>oid4vp:verify</code></label>
             </div>
           </div>
           <label class="check-row">
@@ -247,6 +249,10 @@
           <div class="field">
             <label for="grant-allowed-recipients">Allowed recipients (optional, comma-separated)</label>
             <input id="grant-allowed-recipients" type="text" placeholder="Example: corp:jp:*, did:jwk:...">
+          </div>
+          <div class="field">
+            <label for="grant-allowed-oid4vp-claims">Allowed OID4VP claims (optional, comma-separated)</label>
+            <input id="grant-allowed-oid4vp-claims" type="text" placeholder="Example: org.iso.18013.5.1:age_over_20, family_name">
           </div>
           <button type="submit" class="btn primary full">Issue delegation and register it in the manifest</button>
         </form>

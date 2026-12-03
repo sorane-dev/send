@@ -442,6 +442,11 @@ async fn main() -> ExitCode {
                     serde_json::from_str(&std::fs::read_to_string(issuer_jwk_path)?)?;
                 let cred_raw = std::fs::read_to_string(cred_path)?;
                 let cred_val: serde_json::Value = serde_json::from_str(&cred_raw)?;
+                let is_jwe = cred_val
+                    .get("data")
+                    .and_then(|d| d.get("response"))
+                    .and_then(|v| v.as_str())
+                    .is_some();
                 let cbor_bytes = if let Some(jwe) = cred_val
                     .get("data")
                     .and_then(|d| d.get("response"))
@@ -472,10 +477,18 @@ async fn main() -> ExitCode {
                     use base64ct::{Base64UrlUnpadded, Encoding};
                     Base64UrlUnpadded::decode_vec(b64)?
                 };
-                let docs = session.verify_and_consume(
+                let thumbprint = if is_jwe {
+                    Some(send_crypto::mdoc::jwk_thumbprint_sha256(
+                        &session.ephemeral_jwe_key.public_jwk,
+                    )?)
+                } else {
+                    None
+                };
+                let docs = session.verify_and_consume_with_thumbprint(
                     sender_did,
                     &cbor_bytes,
                     &issuer_jwk,
+                    thumbprint.as_deref(),
                     now_ms() / 1000,
                     None,
                 )?;

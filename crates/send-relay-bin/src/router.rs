@@ -745,9 +745,12 @@ async fn get_presign_download(
 #[derive(Deserialize)]
 struct MultipartInitReq {
     blob_id: BlobId,
+    #[serde(alias = "total_size_bytes")]
     size_bytes: u64,
     #[serde(default)]
     recipients: Vec<KeyHash>,
+    #[serde(default)]
+    storage_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -777,6 +780,13 @@ async fn post_multipart_init(
         return r;
     }
     let caller = auth.bucket;
+    if req
+        .storage_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "custom_storage_not_configured");
+    }
     for rec in &req.recipients {
         if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
             return resp;
@@ -935,6 +945,74 @@ async fn post_multipart_complete(
         "expires_at": signed.expires_at_ms,
     }))
     .into_response()
+}
+
+async fn post_multipart_abort(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(req): Json<MultipartCompleteReq>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
+        return r;
+    }
+    let caller = auth.bucket;
+    let Some(s3) = &state.s3_presign else {
+        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
+    };
+    if req.upload_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+    }
+    let meta = match state.store.get_blob_meta(&req.blob_id).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if meta.owner != caller {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let mut query = BTreeMap::new();
+    query.insert("uploadId".into(), req.upload_id);
+    let Ok(signed) = presign_s3_url(
+        s3,
+        "DELETE",
+        &format!("blobs/{}", req.blob_id.0),
+        300,
+        &query,
+        &BTreeMap::new(),
+        now_ms(),
+    ) else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+    };
+    let _ = state.store.delete_blob(&req.blob_id).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "aborted": true,
+        "blob_id": req.blob_id,
+        "method": "DELETE",
+        "abort_url": signed.url,
+        "expires_at": signed.expires_at_ms,
+    }))
+    .into_response()
+}
+
+async fn handle_storage_buckets(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    err_json(StatusCode::NOT_IMPLEMENTED, "custom_storage_not_configured")
 }
 
 async fn put_fallback_blob(
@@ -2054,12 +2132,27 @@ pub fn build_router(state: AppState) -> Router {
             post(post_manifest_succeed),
         )
         .route(
+            "/api/delivery/v1/storage/buckets",
+            get(handle_storage_buckets)
+                .post(handle_storage_buckets)
+                .patch(handle_storage_buckets)
+                .delete(handle_storage_buckets),
+        )
+        .route(
             "/api/delivery/v1/blobs/presign-upload",
             post(post_presign_upload),
         )
         .route(
+            "/api/delivery/v1/blobs/multipart/initiate",
+            post(post_multipart_init),
+        )
+        .route(
             "/api/delivery/v1/blobs/multipart/init",
             post(post_multipart_init),
+        )
+        .route(
+            "/api/delivery/v1/blobs/multipart/presign-part",
+            post(post_multipart_part_url),
         )
         .route(
             "/api/delivery/v1/blobs/multipart/part-url",
@@ -2068,6 +2161,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/delivery/v1/blobs/multipart/complete",
             post(post_multipart_complete),
+        )
+        .route(
+            "/api/delivery/v1/blobs/multipart/abort",
+            post(post_multipart_abort),
         )
         .route(
             "/api/delivery/v1/blobs/{blob_id}",
@@ -3588,5 +3685,287 @@ mod tests {
         .await;
         assert_eq!(st_reex, StatusCode::UNAUTHORIZED);
         assert_eq!(reex_json["error"], "delegation_revoked");
+    }
+
+    #[tokio::test]
+    async fn openapi_multipart_routes_and_storage_buckets_root_only_enforcement() {
+        use send_crypto::delegation::issue_delegation_credential;
+        use send_types::{
+            ActorType, AgentDelegationSubject, DelegationConstraints, ManifestSigningKey,
+        };
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: Some(S3PresignConfig {
+                endpoint: "https://s3.mock.local".into(),
+                region: "auto".into(),
+                bucket: "send-blobs".into(),
+                access_key_id: "AKIA_TEST".into(),
+                secret_access_key: "SECRET_TEST".into(),
+                force_path_style: true,
+            }),
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+            blind_read_token: None,
+            notification_hosts: Default::default(),
+        };
+        let app = build_router(state);
+
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let agent = Es256SigningKeyPair::generate().unwrap();
+        let principal_xwing = EncryptionPrivateKey::generate_xwing("#enc-1");
+        let principal_bucket = key_hash_from_did(&principal.did).unwrap();
+        let now_sec = now_ms() / 1000;
+
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: principal.did.clone(),
+                seq: 1,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: principal_xwing.id().into(),
+                    alg: principal_xwing.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: principal_xwing.public_jwk().clone(),
+                }],
+                signing_keys: vec![ManifestSigningKey {
+                    id: "#agent-blob".into(),
+                    alg: "ES256".into(),
+                    public_key_jwk: agent.public_jwk.clone(),
+                    expires_at: Some(now_sec + 3600),
+                    actor_type: Some(ActorType::AiAgent),
+                    actor_did: Some(agent.did.clone()),
+                    agent_label: Some("blob-bot".into()),
+                    scopes: Some(vec![
+                        DelegationScope::BlobUpload,
+                        DelegationScope::BlobDownload,
+                    ]),
+                }],
+                successor: None,
+                submission_policy: None,
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "custom".into(),
+                }],
+                proof: None,
+            },
+            &principal,
+        )
+        .unwrap();
+        let (st_put, _) = call_json(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/manifests/{principal_bucket}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&manifest).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK);
+
+        let blob_vc = issue_delegation_credential(
+            &principal,
+            AgentDelegationSubject {
+                id: agent.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-blob".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "blob-bot".into(),
+                scopes: vec![DelegationScope::BlobUpload, DelegationScope::BlobDownload],
+                constraints: Some(DelegationConstraints::default()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms().saturating_sub(1000),
+            now_ms() + 3_600_000,
+        )
+        .unwrap();
+
+        let (st_ch, ch) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/delivery/v1/challenge?recipient_bucket={principal_bucket}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ch, StatusCode::OK);
+        let nonce = ch["nonce"].as_str().unwrap().to_string();
+        let actor_bucket = key_hash_from_did(&agent.did).unwrap();
+        let sig_payload = format!("{nonce}:{principal_bucket}:{actor_bucket}");
+        let sig = sign_cose_sign1(
+            sig_payload.as_bytes(),
+            &agent,
+            &format!("{}#agent", agent.did),
+            &[],
+            vec![],
+        )
+        .unwrap();
+        let (st_sess, sess_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/auth/session")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "did": principal.did,
+                        "actor_did": agent.did,
+                        "signing_key_id": "#agent-blob",
+                        "nonce": nonce,
+                        "sig": Base64UrlUnpadded::encode_string(&sig),
+                        "delegation_vc": blob_vc,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sess, StatusCode::OK);
+        let token = sess_json["token"].as_str().unwrap().to_string();
+
+        // 1. /storage/buckets rejects delegated token with 403 delegation_forbidden_for_root_operation
+        let (st_del_bkt, del_bkt_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/storage/buckets")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del_bkt, StatusCode::FORBIDDEN);
+        assert_eq!(
+            del_bkt_json["error"],
+            "delegation_forbidden_for_root_operation"
+        );
+
+        // 2. /storage/buckets returns 501 custom_storage_not_configured for root auth
+        let root_hdrs = auth_headers(&app, &principal).await;
+        let mut root_bkt_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/storage/buckets")
+            .header("content-type", "application/json");
+        for (k, v) in &root_hdrs {
+            root_bkt_req = root_bkt_req.header(*k, v);
+        }
+        let (st_root_bkt, root_bkt_json) =
+            call_json(&app, root_bkt_req.body(Body::from("{}")).unwrap()).await;
+        assert_eq!(st_root_bkt, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(root_bkt_json["error"], "custom_storage_not_configured");
+
+        // 3. OpenAPI multipart/initiate with storage_id returns 501 custom_storage_not_configured
+        let blob_id = "e".repeat(64);
+        let (st_custom, custom_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/blobs/multipart/initiate")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": blob_id,
+                        "total_size_bytes": 16384,
+                        "storage_id": "custom-s3-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_custom, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(custom_json["error"], "custom_storage_not_configured");
+
+        // 4. OpenAPI multipart/initiate (with total_size_bytes alias), presign-part, and abort
+        let (st_init, init_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/blobs/multipart/initiate")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": blob_id,
+                        "total_size_bytes": 16384
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_init, StatusCode::OK);
+        assert!(init_json["init_url"].as_str().unwrap().contains("uploads"));
+
+        let (st_part, part_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/blobs/multipart/presign-part")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": blob_id,
+                        "upload_id": "upload-test-1",
+                        "part_number": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_part, StatusCode::OK);
+        assert!(
+            part_json["upload_url"]
+                .as_str()
+                .unwrap()
+                .contains("partNumber=1")
+        );
+
+        let (st_abort, abort_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/blobs/multipart/abort")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "blob_id": blob_id,
+                        "upload_id": "upload-test-1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_abort, StatusCode::OK);
+        assert_eq!(abort_json["aborted"], true);
+        assert_eq!(abort_json["method"], "DELETE");
+        assert!(
+            abort_json["abort_url"]
+                .as_str()
+                .unwrap()
+                .contains("uploadId=upload-test-1")
+        );
     }
 }

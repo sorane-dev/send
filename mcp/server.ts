@@ -5,6 +5,8 @@
 // untrusted external data, and appends tamper-evident OrgOpenAuditEntry v2 logs.
 
 import { X509Certificate, randomBytes } from 'node:crypto';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   computeDelegationDigest,
@@ -20,16 +22,22 @@ import {
   type OrgOpenAuditEntryV2,
 } from '../protocol/agent-delegation.js';
 import {
+  DEFAULT_BLOB_CHUNK_SIZE,
   assertRecipientMatches,
+  decryptBlobBytes,
+  encryptBlobChunks,
   extractRecipientDidFromDocument,
   keyHashFromDid,
   openDeliveryEnvelope,
   sealDeliveryEnvelope,
   verifySignedManifest,
+  type DeliveryBlobRef,
   type EndpointManifest,
 } from '../protocol/delivery-envelope.js';
 import {
   base64UrlDecode,
+  concatBytes,
+  toArrayBuffer,
 } from '../protocol/cose-envelope.js';
 import {
   canonicalPublicP256Jwk,
@@ -41,6 +49,7 @@ import {
   extractDeviceResponseCbor,
   extractX5chainFromDeviceResponse,
   isIndividualNumberClaim,
+  verifyX5chainAndExtractLeafP256Jwk,
   type DcqlClaimSpec,
   type Oid4vpRequestPayload,
   type StatutoryBasis,
@@ -55,6 +64,7 @@ import {
 } from '../protocol/agent-oid4vp.js';
 import {
   exchangeDelegatedAuthSession,
+  validateSafeHttpsUrlWithDns,
   type FetchLike,
 } from '../protocol/delivery-client.js';
 import {
@@ -88,15 +98,15 @@ export interface VerifiedX5ChainInfo {
 }
 
 /**
- * Node-native zero-dependency X.509 `x5chain` PKIX validator against pinned trusted IACA root PEMs.
- * Verifies certificate validity dates, cryptographic signature links leaf -> intermediate(s) -> trusted root,
- * and exports the verified leaf EC P-256 public JWK for ISO/IEC 18013-5 `issuerAuth` verification.
+ * Unified X.509 `x5chain` PKIX validator against pinned trusted IACA root PEMs.
+ * Converts PEM roots to DER and delegates strict BasicConstraints/KeyUsage/validity/signature
+ * verification to `protocol/oid4vp-mdoc.ts::verifyX5chainAndExtractLeafP256Jwk`.
  */
-export function verifyX5ChainWithIacaPems(
+export async function verifyX5ChainWithIacaPems(
   certChainDer: Uint8Array[],
   trustedIacaPems: string[],
   nowMs = Date.now(),
-): VerifiedX5ChainInfo {
+): Promise<VerifiedX5ChainInfo> {
   if (!certChainDer || certChainDer.length === 0) {
     throw new Error('x5chain_missing: DeviceResponse issuerAuth contains no x5chain certificates');
   }
@@ -106,47 +116,28 @@ export function verifyX5ChainWithIacaPems(
 
   const chain = certChainDer.map((der) => new X509Certificate(Buffer.from(der)));
   const roots = trustedIacaPems.map((pem) => new X509Certificate(pem));
+  const rootDers = roots.map((r) => new Uint8Array(r.raw));
 
-  const checkValidity = (cert: X509Certificate, label: string) => {
-    const notBefore = Date.parse(cert.validFrom);
-    const notAfter = Date.parse(cert.validTo);
-    if (!Number.isFinite(notBefore) || !Number.isFinite(notAfter)) {
-      throw new Error(`x5chain_invalid_dates: ${label}`);
+  let leafJwk: JsonWebKey;
+  try {
+    leafJwk = await verifyX5chainAndExtractLeafP256Jwk(
+      certChainDer,
+      rootDers,
+      Math.floor(nowMs / 1000),
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('not anchored to any trusted IACA root')) {
+      throw new Error(`x5chain_untrusted_root: ${msg}`);
     }
-    if (nowMs < notBefore || nowMs > notAfter) {
-      throw new Error(`x5chain_cert_expired_or_not_yet_valid: ${label}`);
-    }
-  };
-
-  for (let i = 0; i < chain.length; i++) {
-    checkValidity(chain[i], `chain[${i}]`);
-    if (i < chain.length - 1) {
-      if (!chain[i].checkIssued(chain[i + 1]) || !chain[i].verify(chain[i + 1].publicKey)) {
-        throw new Error(`x5chain_signature_invalid: link ${i} -> ${i + 1}`);
-      }
-    }
+    throw new Error(`x5chain_pkix_failed: ${msg}`);
   }
 
-  const top = chain[chain.length - 1];
-  let matchedRoot: X509Certificate | undefined;
-  for (const root of roots) {
-    checkValidity(root, 'trusted_root');
-    if (top.raw.equals(root.raw) && root.verify(root.publicKey)) {
-      matchedRoot = root;
-      break;
-    }
-    if (top.checkIssued(root) && top.verify(root.publicKey)) {
-      matchedRoot = root;
-      break;
-    }
-  }
-  if (!matchedRoot) {
-    throw new Error('x5chain_untrusted_root: certificate chain does not anchor to any pinned trusted IACA root');
-  }
-
+  const matchedRoot = roots.find((root) =>
+    chain.some((cert) => cert.raw.equals(root.raw) || (cert.checkIssued(root) && cert.verify(root.publicKey))),
+  );
   const leaf = chain[0];
-  const exported = leaf.publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
-  if (exported.kty !== 'EC' || exported.crv !== 'P-256' || typeof exported.x !== 'string' || typeof exported.y !== 'string') {
+  if (leafJwk.kty !== 'EC' || leafJwk.crv !== 'P-256' || typeof leafJwk.x !== 'string' || typeof leafJwk.y !== 'string') {
     throw new Error('x5chain_leaf_unsupported_key: leaf certificate must contain an EC P-256 public key');
   }
 
@@ -154,12 +145,12 @@ export function verifyX5ChainWithIacaPems(
     leafPublicJwk: canonicalPublicP256Jwk({
       kty: 'EC',
       crv: 'P-256',
-      x: exported.x,
-      y: exported.y,
+      x: leafJwk.x,
+      y: leafJwk.y,
     }),
     leafSubject: leaf.subject,
     issuerSubject: leaf.issuer,
-    trustedRootSubject: matchedRoot.subject,
+    trustedRootSubject: matchedRoot?.subject ?? roots[0].subject,
     chainLength: chain.length,
   };
 }
@@ -248,6 +239,7 @@ const ALL_TOOLS: McpToolDef[] = [
         kind: { type: 'string' },
         text: { type: 'string' },
         filename: { type: 'string' },
+        blob_ref: { type: 'object', description: 'Optional DeliveryBlobRef returned by send_upload_blob for encrypted streaming attachments.' },
         document_markdown: { type: 'string', description: 'Optional markdown document with frontmatter recipient_did for anti-misdelivery binding.' },
         task_id: { type: 'string' },
       },
@@ -380,6 +372,50 @@ const ALL_TOOLS: McpToolDef[] = [
         issuer_public_jwk: {
           type: 'object',
           description: 'Explicit EC P-256 issuer public JWK fallback when trusted_iaca_pems is not provided (dev/test only).',
+        },
+        task_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_upload_blob',
+    description: 'Encrypt a local file using chunked AES-256-GCM AEAD and upload to relay (presigned S3 PUT or fallback relay blob endpoint) using delegated Bearer session, returning DeliveryBlobRef.',
+    requiredScope: 'blob:upload',
+    inputSchema: {
+      type: 'object',
+      required: ['file_path'],
+      properties: {
+        file_path: { type: 'string', description: 'Path to local file to encrypt and upload.' },
+        doc_id: { type: 'string', description: 'Document ID bound into chunked AEAD AAD (auto-generated if omitted).' },
+        filename: { type: 'string', description: 'Filename recorded in DeliveryBlobRef (defaults to basename of file_path).' },
+        mime_type: { type: 'string', description: 'MIME type recorded in DeliveryBlobRef (defaults to application/octet-stream).' },
+        recipient_dids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional recipient did:jwk list to authorize for blob download on the relay.',
+        },
+        chunk_size: { type: 'integer', minimum: 4096, maximum: 16777216 },
+        task_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_download_blob',
+    description: 'Download an encrypted attachment (via delegated relay presign/fallback or SSRF-guarded external blob_url), verify cipher_sha256 & plain_sha256, decrypt chunks, and write plaintext with 0600 permissions.',
+    requiredScope: 'blob:download',
+    inputSchema: {
+      type: 'object',
+      required: ['blob_ref', 'output_path'],
+      properties: {
+        blob_ref: { type: 'object', description: 'DeliveryBlobRef from an opened delivery envelope.' },
+        output_path: { type: 'string', description: 'Local path where verified decrypted file will be written.' },
+        doc_id: { type: 'string', description: 'Envelope doc_id required for chunked AEAD blobs.' },
+        sender_trust_level: {
+          type: 'string',
+          enum: ['vc_attested', 'idp_verified', 'self_asserted', 'unknown'],
+          description: 'Verified sender trust level (external blob_url is quarantined for unknown/self_asserted senders).',
         },
         task_id: { type: 'string' },
       },
@@ -761,7 +797,32 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
           if (toolName === 'send_resolve_recipient') {
             const target = String(args.alias_or_key_hash ?? '').trim();
-            const relayUrl = primaryRelayUrl(ctx.profile, typeof args.relay_url === 'string' ? args.relay_url : undefined);
+            const customRelayUrl = typeof args.relay_url === 'string' && args.relay_url.trim()
+              ? args.relay_url.trim()
+              : undefined;
+            if (customRelayUrl) {
+              try {
+                await validateSafeHttpsUrlWithDns(customRelayUrl);
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err);
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    detail: `send_resolve_recipient blocked unsafe relay_url: ${reason}`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'ssrf_blocked_relay_url', reason }, true),
+                };
+              }
+            }
+            const relayUrl = primaryRelayUrl(ctx.profile, customRelayUrl);
             if (/^[a-f0-9]{64}$/.test(target)) {
               const manifest = await fetchManifestByKeyHash(relayUrl, target);
               const pinned = pinOrVerifyTofuContact(
@@ -1050,6 +1111,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               kind,
               ...(typeof args.text === 'string' ? { text: args.text } : {}),
               ...(typeof args.filename === 'string' ? { filename: args.filename } : {}),
+              ...(args.blob_ref && typeof args.blob_ref === 'object' ? { blob_ref: args.blob_ref } : {}),
               ...(typeof args.document_markdown === 'string' ? { markdown: args.document_markdown } : {}),
             };
             const docSha256 = await sha256HexBytes(new TextEncoder().encode(JSON.stringify(payload)));
@@ -1578,8 +1640,15 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
 
             const stored = loadOid4vpSession(ctx.profile.name, sessionId, baseDir);
+            let isJweEncrypted = true;
             let deviceResponseCbor: Uint8Array;
             if (typeof args.credential_json === 'string' && args.credential_json.trim()) {
+              try {
+                const parsedCred = JSON.parse(args.credential_json) as { data?: { response?: unknown } };
+                isJweEncrypted = typeof parsedCred?.data?.response === 'string';
+              } catch {
+                // extractDeviceResponseCbor will raise a descriptive parse error
+              }
               deviceResponseCbor = await extractDeviceResponseCbor(
                 args.credential_json,
                 stored.ephemeral_private_jwk,
@@ -1613,7 +1682,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'x5chain_missing' }, true),
                 };
               }
-              pkixInfo = verifyX5ChainWithIacaPems(chains[0], trustedIacaPems, getNowMs());
+              pkixInfo = await verifyX5ChainWithIacaPems(chains[0], trustedIacaPems, getNowMs());
               issuerPublicJwk = pkixInfo.leafPublicJwk;
             } else if (args.issuer_public_jwk && typeof args.issuer_public_jwk === 'object') {
               issuerPublicJwk = canonicalPublicP256Jwk(args.issuer_public_jwk as P256PublicJwk);
@@ -1634,6 +1703,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               actualSenderDid,
               deviceResponseCbor,
               issuerPublicJwk,
+              isJweEncrypted,
               nowSec,
             });
 
@@ -1698,6 +1768,291 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   : null,
                 documents: redacted.redacted_documents,
                 isolated_pii_refs: isolatedRefs,
+                audit_seq: auditEntry.seq,
+              }),
+            };
+          }
+
+          if (toolName === 'send_upload_blob') {
+            const filePath = String(args.file_path ?? '').trim();
+            if (!filePath) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'missing_file_path' }, true),
+              };
+            }
+            const docId = typeof args.doc_id === 'string' && args.doc_id.trim()
+              ? args.doc_id.trim()
+              : `doc-${randomBytes(8).toString('hex')}`;
+            const filename = typeof args.filename === 'string' && args.filename.trim()
+              ? args.filename.trim()
+              : basename(filePath);
+            const mimeType = typeof args.mime_type === 'string' && args.mime_type.trim()
+              ? args.mime_type.trim()
+              : 'application/octet-stream';
+            const chunkSize = typeof args.chunk_size === 'number' && Number.isSafeInteger(args.chunk_size)
+              ? Math.min(16 * 1024 * 1024, Math.max(4096, args.chunk_size))
+              : DEFAULT_BLOB_CHUNK_SIZE;
+            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+            const recipientDids = Array.isArray(args.recipient_dids)
+              ? (args.recipient_dids as unknown[]).filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map((d) => d.trim())
+              : [];
+
+            for (const recDid of recipientDids) {
+              if (!matchesAllowedRecipient(recDid, [], ctx.constraints?.allowed_recipients)) {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    recipientDid: recDid,
+                    docId,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: 'Blob upload blocked: recipient outside allowed_recipients constraint',
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'recipient_not_allowed_by_delegation', recipient_did: recDid }, true),
+                };
+              }
+            }
+
+            const plainBytes = new Uint8Array(readFileSync(filePath));
+            const encChunks: Uint8Array[] = [];
+            const gen = encryptBlobChunks([plainBytes], { docId, filename, mimeType, chunkSize });
+            let blobRef: DeliveryBlobRef;
+            while (true) {
+              const step = await gen.next();
+              if (step.done) {
+                blobRef = step.value;
+                break;
+              }
+              encChunks.push(step.value.encryptedChunk);
+            }
+            const encryptedBytes = concatBytes(...encChunks);
+
+            const relayUrl = primaryRelayUrl(ctx.profile);
+            const sess = await obtainDelegatedSession(ctx.profile, relayUrl);
+            const recipientBuckets: string[] = [];
+            for (const recDid of recipientDids) {
+              recipientBuckets.push(await keyHashFromDid(recDid));
+            }
+
+            let uploadMode: 'presign' | 'fallback' = 'fallback';
+            const presignRes = await fetchImpl(`${relayUrl}/blobs/presign-upload`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...sess.headers },
+              body: JSON.stringify({
+                blob_id: blobRef.blob_id,
+                size_bytes: encryptedBytes.byteLength,
+                recipients: recipientBuckets,
+              }),
+            });
+            if (presignRes.ok) {
+              const presignJson = (await presignRes.json()) as { upload_url?: string };
+              if (typeof presignJson.upload_url === 'string' && presignJson.upload_url) {
+                const putRes = await fetchImpl(presignJson.upload_url, {
+                  method: 'PUT',
+                  headers: { 'content-type': 'application/octet-stream' },
+                  body: toArrayBuffer(encryptedBytes),
+                });
+                if (!putRes.ok) {
+                  return {
+                    jsonrpc: '2.0',
+                    id,
+                    result: jsonToolResult(
+                      { error_code: 'blob_presign_put_failed', status: putRes.status, body: await putRes.text() },
+                      true,
+                    ),
+                  };
+                }
+                uploadMode = 'presign';
+              }
+            }
+            if (uploadMode === 'fallback') {
+              const headers: Record<string, string> = {
+                'content-type': 'application/octet-stream',
+                ...sess.headers,
+              };
+              if (recipientBuckets.length > 0) {
+                headers['x-delivery-recipients'] = recipientBuckets.join(',');
+              }
+              const putRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}`, {
+                method: 'PUT',
+                headers,
+                body: toArrayBuffer(encryptedBytes),
+              });
+              if (!putRes.ok) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    { error_code: 'blob_upload_failed', status: putRes.status, body: await putRes.text() },
+                    true,
+                  ),
+                };
+              }
+            }
+
+            const auditEntry = await appendAuditEntry(
+              ctx.profile,
+              {
+                action: 'draft',
+                docId,
+                recipientDid: recipientDids[0] ?? ctx.profile.principalDid!,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: `blob_upload=${blobRef.blob_id};mode=${uploadMode};bytes=${encryptedBytes.byteLength}`,
+              },
+              baseDir,
+            );
+
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: jsonToolResult({
+                blob_ref: blobRef,
+                doc_id: docId,
+                encrypted_size_bytes: encryptedBytes.byteLength,
+                upload_mode: uploadMode,
+                audit_seq: auditEntry.seq,
+              }),
+            };
+          }
+
+          if (toolName === 'send_download_blob') {
+            const blobRef = args.blob_ref as DeliveryBlobRef | undefined;
+            const outputPath = String(args.output_path ?? '').trim();
+            const docId = typeof args.doc_id === 'string' && args.doc_id.trim() ? args.doc_id.trim() : undefined;
+            const senderTrustLevel = typeof args.sender_trust_level === 'string' ? args.sender_trust_level : 'unknown';
+            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+
+            if (!blobRef || typeof blobRef !== 'object' || typeof blobRef.blob_id !== 'string' || !/^[a-f0-9]{64}$/.test(blobRef.blob_id)) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'invalid_blob_ref' }, true),
+              };
+            }
+            if (!outputPath) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'missing_output_path' }, true),
+              };
+            }
+
+            let encryptedBytes: Uint8Array;
+            if (typeof blobRef.blob_url === 'string' && blobRef.blob_url.trim()) {
+              if (senderTrustLevel === 'unknown' || senderTrustLevel === 'self_asserted') {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    docId,
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: `Blocked external blob_url download for ${senderTrustLevel} sender`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'external_blob_url_quarantined', sender_trust_level: senderTrustLevel }, true),
+                };
+              }
+              try {
+                await validateSafeHttpsUrlWithDns(blobRef.blob_url.trim());
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err);
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    docId,
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: `Blocked unsafe external blob_url: ${reason}`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'ssrf_blocked_blob_url', reason }, true),
+                };
+              }
+              const dlRes = await fetchImpl(blobRef.blob_url.trim(), { redirect: 'error' });
+              if (!dlRes.ok) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'blob_download_failed', status: dlRes.status }, true),
+                };
+              }
+              encryptedBytes = new Uint8Array(await dlRes.arrayBuffer());
+            } else {
+              const relayUrl = primaryRelayUrl(ctx.profile);
+              const sess = await obtainDelegatedSession(ctx.profile, relayUrl);
+              let dlRes: Response | null = null;
+              const presignRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}/presign-download`, {
+                headers: sess.headers,
+              });
+              if (presignRes.ok) {
+                const presignJson = (await presignRes.json()) as { download_url?: string };
+                if (typeof presignJson.download_url === 'string' && presignJson.download_url) {
+                  dlRes = await fetchImpl(presignJson.download_url, { redirect: 'error' });
+                }
+              }
+              if (!dlRes) {
+                dlRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}`, {
+                  headers: sess.headers,
+                });
+              }
+              if (!dlRes.ok) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'blob_download_failed', status: dlRes.status }, true),
+                };
+              }
+              encryptedBytes = new Uint8Array(await dlRes.arrayBuffer());
+            }
+
+            const plainBytes = await decryptBlobBytes(encryptedBytes, blobRef, docId);
+            mkdirSync(dirname(outputPath), { recursive: true, mode: 0o700 });
+            writeFileSync(outputPath, plainBytes, { mode: 0o600 });
+            chmodSync(outputPath, 0o600);
+
+            const auditEntry = await appendAuditEntry(
+              ctx.profile,
+              {
+                action: 'open',
+                docId,
+                recipientDid: ctx.profile.principalDid!,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: `blob_download=${blobRef.blob_id};plain_bytes=${plainBytes.byteLength}`,
+              },
+              baseDir,
+            );
+
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: jsonToolResult({
+                ok: true,
+                output_path: outputPath,
+                blob_id: blobRef.blob_id,
+                size_bytes: plainBytes.byteLength,
+                plain_sha256: blobRef.plain_sha256,
                 audit_seq: auditEntry.seq,
               }),
             };

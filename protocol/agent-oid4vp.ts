@@ -12,6 +12,7 @@ import type { DelegationConstraints } from './agent-delegation.js';
 import {
   buildOid4vpSessionTranscript,
   isIndividualNumberClaim,
+  jwkThumbprintSha256,
   validateDcqlPolicy,
   validateStatutoryBasis,
   verifyMdocDeviceResponseStrict,
@@ -111,12 +112,7 @@ export function validateAgentOid4vpDcqlPolicy(
  * Computes RFC 7638 SHA-256 JWK thumbprint (base64url) for an EC P-256 public JWK.
  */
 export async function computeP256JwkThumbprint(jwk: JsonWebKey): Promise<string> {
-  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
-    throw new Error('Expected EC P-256 public JWK for thumbprint');
-  }
-  const canonical = JSON.stringify({ crv: 'P-256', kty: 'EC', x: jwk.x, y: jwk.y });
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(TE.encode(canonical))));
-  return base64UrlEncode(digest);
+  return jwkThumbprintSha256(jwk);
 }
 
 /**
@@ -175,13 +171,14 @@ export async function signOid4vpRequestJwt(params: {
 /**
  * Verifies an ISO/IEC 18013-5 DeviceResponse against an Oid4vpVerifierSession
  * (1-time consumption, expiry, actual_sender_did == expected_holder_did, SessionTranscript
- * with JWK thumbprint, validityInfo, and strict allowed_claims minimization).
+ * binding jwkThumbprint when JWE-encrypted or null when unencrypted, validityInfo, and strict allowed_claims).
  */
 export async function verifyAndConsumeAgentOid4vpSession(params: {
   session: Oid4vpVerifierSession;
   actualSenderDid: string;
   deviceResponseCbor: Uint8Array;
   issuerPublicJwk: P256PublicJwk;
+  isJweEncrypted?: boolean;
   nowSec?: number;
   nowRfc3339?: string;
 }): Promise<{ session: Oid4vpVerifierSession; documents: VerifiedMdocDocument[] }> {
@@ -198,11 +195,13 @@ export async function verifyAndConsumeAgentOid4vpSession(params: {
       `oid4vp_holder_did_mismatch: expected ${params.session.expected_holder_did}, got ${params.actualSenderDid}`,
     );
   }
-  const thumbprint = await computeP256JwkThumbprint(params.session.ephemeral_jwe_key.publicJwk);
+  const jwkThumbprint = params.isJweEncrypted === false
+    ? null
+    : await jwkThumbprintSha256(params.session.ephemeral_jwe_key.publicJwk);
   const transcript = await buildOid4vpSessionTranscript(
     params.session.client_id,
     params.session.bound_nonce,
-    thumbprint,
+    jwkThumbprint,
     params.session.expected_origin,
   );
   const documents = await verifyMdocDeviceResponseStrict(

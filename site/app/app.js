@@ -762,6 +762,8 @@ async function handleGrantAgent(e) {
   const requireHitl = $('grant-require-hitl').checked;
   const allowedRaw = $('grant-allowed-recipients').value.trim();
   const allowedRecipients = allowedRaw ? allowedRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  const allowedClaimsRaw = $('grant-allowed-oid4vp-claims')?.value.trim() || '';
+  const allowedOid4vpClaims = allowedClaimsRaw ? allowedClaimsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 
   await verifyPrincipalPresenceIfPasskeyProtected();
 
@@ -773,6 +775,7 @@ async function handleGrantAgent(e) {
     ttlHours,
     requireHumanCountersignFor: requireHitl && scopes.includes('envelope:send') ? ['envelope:send'] : [],
     allowedRecipients,
+    ...(allowedOid4vpClaims.length > 0 ? { allowedOid4vpClaims } : {}),
   });
 
   state.identity.manifest = granted.manifest;
