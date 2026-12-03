@@ -126,6 +126,14 @@ optional profiles independently:
   intended S3 provider, and operational validation of concurrent load,
   failure recovery, and credential rotation.
 
+## Project metrics
+
+The charts track first-party implementation and test code size across stacks and multi-stack test coverage (Rust, TypeScript / Node.js, and Go). See the [measurement scope](metrics/README.md) and [dependency inventory](metrics/dependency-inventory.md) for details.
+
+![Codebase growth: implementation and test source lines](metrics/code-size.svg)
+
+![Multi-stack test coverage over time](metrics/coverage.svg)
+
 ## Local development
 
 Use Node.js 22.
