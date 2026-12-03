@@ -730,6 +730,7 @@ pub fn build_and_sign_manifest_with_agents(
             signing_keys,
             relays,
             submission_policy: None,
+            successor: None,
             proof: None,
         },
         &bundle.signing,
