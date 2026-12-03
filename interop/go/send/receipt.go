@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package send
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
+)
+
+var (
+	ErrInvalidReceipt  = errors.New("receipt: invalid credential structure")
+	ErrUntrustedIssuer = errors.New("receipt: untrusted issuer DID")
+)
+
+// canonicalizeJSONBytes parses JSON with UseNumber() to preserve numeric precision
+// and re-encodes it with all object keys sorted lexicographically and without HTML escaping.
+func canonicalizeJSONBytes(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := writeCanonicalJSON(&buf, v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeCanonicalJSON(buf *bytes.Buffer, v any) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case json.Number:
+		buf.WriteString(val.String())
+	case string:
+		b, err := marshalJSONNoEscape(val)
+		if err != nil {
+			return err
+		}
+		buf.Write(b)
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalJSON(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			kb, err := marshalJSONNoEscape(k)
+			if err != nil {
+				return err
+			}
+			buf.Write(kb)
+			buf.WriteByte(':')
+			if err := writeCanonicalJSON(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		b, err := marshalJSONNoEscape(val)
+		if err != nil {
+			return err
+		}
+		canon, err := canonicalizeJSONBytes(b)
+		if err != nil {
+			return err
+		}
+		buf.Write(canon)
+	}
+	return nil
+}
+
+func unsignedReceiptCanonicalPayload(vc *DeliveryReceiptCredential) ([]byte, error) {
+	unsigned := map[string]any{
+		"@context":          vc.Context,
+		"type":              vc.Type,
+		"issuer":            vc.Issuer,
+		"validFrom":         vc.ValidFrom,
+		"credentialSubject": vc.CredentialSubject,
+	}
+	if len(vc.Evidence) > 0 {
+		unsigned["evidence"] = vc.Evidence
+	}
+	raw, err := marshalJSONNoEscape(unsigned)
+	if err != nil {
+		return nil, err
+	}
+	return canonicalizeJSONBytes(raw)
+}
+
+// signReceiptCOSESign1 signs a VC canonical payload using the exact COSE_Sign1 layout
+// of protocol/delivery-receipt.ts: protected={1:-7}, unprotected={4: bstr(kid)}.
+func signReceiptCOSESign1(payload []byte, issuer *ES256SigningKey, verificationMethod string) ([]byte, error) {
+	protBytes, err := EncodeCBOR(map[int64]any{1: int64(COSEAlgES256)})
+	if err != nil {
+		return nil, err
+	}
+	sigStruct, err := EncodeCBOR([]any{
+		"Signature1",
+		protBytes,
+		[]byte{},
+		payload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sig, err := issuer.SignRaw(sigStruct)
+	if err != nil {
+		return nil, err
+	}
+	unprotected := map[int64]any{
+		4: []byte(verificationMethod),
+	}
+	return EncodeCBOR(cbor.Tag{
+		Number: COSETagSign1,
+		Content: []any{
+			protBytes,
+			unprotected,
+			payload,
+			sig,
+		},
+	})
+}
+
+// IssueReceiptCredential issues a W3C VC Data Model v2.0 receipt with CoseSign1Proof2024.
+func IssueReceiptCredential(
+	receiptType string,
+	subject map[string]any,
+	issuer *ES256SigningKey,
+	createdISO string,
+	evidence map[string]any,
+) (*DeliveryReceiptCredential, error) {
+	if issuer == nil {
+		return nil, fmt.Errorf("%w: nil issuer", ErrInvalidReceipt)
+	}
+	if createdISO == "" {
+		createdISO = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	vm := issuer.DID + "#root"
+	vc := &DeliveryReceiptCredential{
+		Context:           []string{VCContextV2},
+		Type:              []string{"VerifiableCredential", receiptType},
+		Issuer:            issuer.DID,
+		ValidFrom:         createdISO,
+		CredentialSubject: subject,
+		Evidence:          evidence,
+	}
+	payload, err := unsignedReceiptCanonicalPayload(vc)
+	if err != nil {
+		return nil, err
+	}
+	coseBytes, err := signReceiptCOSESign1(payload, issuer, vm)
+	if err != nil {
+		return nil, err
+	}
+	vc.Proof = ReceiptProof{
+		Type:               ProofTypeCOSESign1,
+		VerificationMethod: vm,
+		Created:            createdISO,
+		ProofValue:         b64url.EncodeToString(coseBytes),
+	}
+	return vc, nil
+}
+
+// IssueRecipientReceiptCredential issues an end-to-end RecipientReceiptCredential
+// matching protocol/delivery-receipt.ts issueRecipientReceiptCredential.
+func IssueRecipientReceiptCredential(
+	envelopeID, docSHA256, senderDID string,
+	recipient *ES256SigningKey,
+	verifiedAtMs int64,
+) (*DeliveryReceiptCredential, error) {
+	if verifiedAtMs == 0 {
+		verifiedAtMs = time.Now().UnixMilli()
+	}
+	createdISO := time.UnixMilli(verifiedAtMs).UTC().Format("2006-01-02T15:04:05.000Z")
+	subject := map[string]any{
+		"id":            recipient.DID,
+		"envelope_id":   envelopeID,
+		"doc_sha256":    docSHA256,
+		"sender_did":    senderDID,
+		"recipient_did": recipient.DID,
+		"verified_at":   verifiedAtMs,
+	}
+	return IssueReceiptCredential("RecipientReceiptCredential", subject, recipient, createdISO, nil)
+}
+
+// VerifyReceiptCredential validates a W3C VC v2.0 CoseSign1Proof2024 delivery receipt.
+// If expectedIssuerDID is non-empty, it pins and enforces vc.Issuer == expectedIssuerDID.
+func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID string) error {
+	if vc == nil {
+		return ErrInvalidReceipt
+	}
+	if !slices.Contains(vc.Context, VCContextV2) {
+		return fmt.Errorf("%w: missing VC v2 context", ErrInvalidReceipt)
+	}
+	if len(vc.Type) < 2 || vc.Type[0] != "VerifiableCredential" {
+		return fmt.Errorf("%w: invalid VC type", ErrInvalidReceipt)
+	}
+	switch vc.Type[1] {
+	case "SubmissionReceiptCredential", "RelayDeliveryReceiptCredential", "RecipientReceiptCredential":
+	default:
+		return fmt.Errorf("%w: unsupported receipt type %q", ErrInvalidReceipt, vc.Type[1])
+	}
+	if !strings.HasPrefix(vc.Issuer, "did:jwk:") {
+		return fmt.Errorf("%w: invalid issuer DID", ErrInvalidReceipt)
+	}
+	if expectedIssuerDID != "" && vc.Issuer != expectedIssuerDID {
+		return fmt.Errorf("%w: expected %s, got %s", ErrUntrustedIssuer, expectedIssuerDID, vc.Issuer)
+	}
+	if vc.Proof.Type != ProofTypeCOSESign1 || vc.Proof.ProofValue == "" {
+		return fmt.Errorf("%w: unsupported or missing proof", ErrInvalidReceipt)
+	}
+	if !strings.HasPrefix(vc.Proof.VerificationMethod, vc.Issuer+"#") {
+		return fmt.Errorf("%w: verificationMethod mismatch", ErrInvalidSignature)
+	}
+
+	pub, err := PublicJWKFromDidJWK(vc.Issuer)
+	if err != nil {
+		return err
+	}
+	expectedPayload, err := unsignedReceiptCanonicalPayload(vc)
+	if err != nil {
+		return err
+	}
+	coseBytes, err := b64url.DecodeString(vc.Proof.ProofValue)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+	ver, err := VerifyCOSE1(coseBytes, pub, nil)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(ver.Payload, expectedPayload) {
+		return ErrInvalidSignature
+	}
+	return nil
+}

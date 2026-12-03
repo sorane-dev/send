@@ -47,3 +47,30 @@ jobs:
       - run: cargo audit
       - run: cargo deny check
       - run: docker build -f deploy/rust/Dockerfile .
+
+  interop:
+    name: Cross-language interop (Go / TS / Rust)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: npm ci && npm run build
+      - run: cargo build --locked -p send-relay-bin -p send-client
+      - working-directory: interop/go
+        run: go vet ./...
+      - working-directory: interop/go
+        run: go test -v -count=1 -race ./...
+

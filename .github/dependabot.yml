@@ -35,3 +35,11 @@ updates:
       interval: weekly
     commit-message:
       prefix: "chore(docker)"
+
+  - package-ecosystem: gomod
+    directory: /interop/go
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(go)"
+

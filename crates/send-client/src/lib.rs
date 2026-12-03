@@ -308,12 +308,13 @@ impl SendClient {
                     public_key_jwk: id.encryption.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: self.relay_base.clone(),
-                    provider: "sorane-rust".into(),
+                    provider: "custom".into(),
                 }],
-                submission_policy: None,
                 proof: None,
             },
             &id.signing,
@@ -497,7 +498,7 @@ impl SendClient {
     ) -> Result<serde_json::Value, ClientError> {
         let headers = self.auth_headers(&recipient.signing).await?;
         let vc = issue_receipt_credential(
-            "DeliveryReceiptCredential",
+            "RecipientReceiptCredential",
             serde_json::json!({
                 "id": recipient.signing.did,
                 "envelope_id": envelope_id.0.to_hex(),
@@ -1247,6 +1248,8 @@ mod tests {
                     public_key_jwk: bob.encryption.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
                 relays: vec![
                     RelayEndpoint {
                         priority: 1,
@@ -1259,7 +1262,6 @@ mod tests {
                         provider: "healthy-secondary".into(),
                     },
                 ],
-                submission_policy: None,
                 proof: None,
             },
             &bob.signing,
@@ -1537,7 +1539,7 @@ mod tests {
         assert!(matches!(err, ClientError::TofuKeyMismatch { .. }));
 
         // Authorized rotation via KeySuccessionCert succeeds and updates pinned DID
-        let cert = sign_key_succession(&bob.signing, &bob_new.signing, 2, 1_800_000_000).unwrap();
+        let cert = sign_key_succession(&bob.signing, &bob_new.signing, 1_800_000_000).unwrap();
         let updated = vault
             .apply_key_succession("matrix:@bob:matrix.example.org", &cert)
             .unwrap();
@@ -1713,12 +1715,13 @@ mod tests {
                     agent_label: Some("triage-agent".into()),
                     scopes: Some(vec![DelegationScope::InboxRead, DelegationScope::InboxAck]),
                 }],
+                successor: None,
+                submission_policy: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: relay_base.clone(),
                     provider: "sorane-rust".into(),
                 }],
-                submission_policy: None,
                 proof: None,
             },
             &principal.signing,

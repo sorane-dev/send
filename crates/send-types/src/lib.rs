@@ -155,8 +155,7 @@ impl DidJwk {
     }
 
     pub fn from_public_jwk(jwk: &PublicJwk) -> Result<Self, TypeError> {
-        let canonical =
-            serde_json::to_vec(jwk).map_err(|e| TypeError::InvalidDidJwk(e.to_string()))?;
+        let canonical = jwk.canonical_json_bytes()?;
         let encoded = Base64UrlUnpadded::encode_string(&canonical);
         Ok(Self(format!("did:jwk:{encoded}")))
     }
@@ -232,6 +231,92 @@ pub enum PublicJwk {
         #[serde(skip_serializing_if = "Option::is_none")]
         kid: Option<String>,
     },
+}
+
+impl PublicJwk {
+    /// Serializes the public JWK in RFC 7638 lexicographical key order without optional metadata
+    /// such as `kid`, matching `protocol/delivery-verify.ts` byte-for-byte.
+    pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, TypeError> {
+        match self {
+            PublicJwk::Ec { crv, x, y, .. } => {
+                #[derive(Serialize)]
+                struct CanonicalEc<'a> {
+                    crv: &'a str,
+                    kty: &'static str,
+                    x: &'a str,
+                    y: &'a str,
+                }
+                serde_json::to_vec(&CanonicalEc {
+                    crv,
+                    kty: "EC",
+                    x,
+                    y,
+                })
+                .map_err(|e| TypeError::InvalidDidJwk(e.to_string()))
+            }
+            PublicJwk::Akp { alg, pub_key, .. } => {
+                #[derive(Serialize)]
+                struct CanonicalAkp<'a> {
+                    alg: &'a str,
+                    kty: &'static str,
+                    #[serde(rename = "pub")]
+                    pub_key: &'a str,
+                }
+                serde_json::to_vec(&CanonicalAkp {
+                    alg,
+                    kty: "AKP",
+                    pub_key,
+                })
+                .map_err(|e| TypeError::InvalidDidJwk(e.to_string()))
+            }
+        }
+    }
+
+    /// Returns a zero-copy wrapper that serializes this JWK in RFC 7638 canonical key order
+    /// without optional metadata such as `kid`.
+    pub fn as_canonical(&self) -> CanonicalPublicJwk<'_> {
+        CanonicalPublicJwk(self)
+    }
+}
+
+pub struct CanonicalPublicJwk<'a>(pub &'a PublicJwk);
+
+impl Serialize for CanonicalPublicJwk<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            PublicJwk::Ec { crv, x, y, .. } => {
+                #[derive(Serialize)]
+                struct CanonicalEc<'a> {
+                    crv: &'a str,
+                    kty: &'static str,
+                    x: &'a str,
+                    y: &'a str,
+                }
+                CanonicalEc {
+                    crv,
+                    kty: "EC",
+                    x,
+                    y,
+                }
+                .serialize(serializer)
+            }
+            PublicJwk::Akp { alg, pub_key, .. } => {
+                #[derive(Serialize)]
+                struct CanonicalAkp<'a> {
+                    alg: &'a str,
+                    kty: &'static str,
+                    #[serde(rename = "pub")]
+                    pub_key: &'a str,
+                }
+                CanonicalAkp {
+                    alg,
+                    kty: "AKP",
+                    pub_key,
+                }
+                .serialize(serializer)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -341,6 +426,10 @@ pub struct RelayEndpoint {
 pub struct SubmissionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_trust_level: Option<TrustLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_difficulty: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_unknown_senders: Option<bool>,
     #[serde(default)]
     pub require_oid4vp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -364,9 +453,11 @@ pub struct EndpointManifest {
     pub encryption_keys: Vec<ManifestEncryptionKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_keys: Vec<ManifestSigningKey>,
-    pub relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<KeySuccessionCert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_policy: Option<SubmissionPolicy>,
+    pub relays: Vec<RelayEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
 }
@@ -422,15 +513,11 @@ pub struct DeliveryPayload {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeySuccessionCert {
-    pub schema: String,
     pub old_did: DidJwk,
     pub new_did: DidJwk,
-    pub seq: u64,
     pub issued_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub old_proof: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_proof: Option<String>,
+    pub old_sig: String,
+    pub new_sig: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

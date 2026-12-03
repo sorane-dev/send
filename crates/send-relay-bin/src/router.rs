@@ -268,6 +268,10 @@ async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true, "service": "send-relay-rs", "storage": "sqlite" }))
 }
 
+async fn get_receipt_issuer(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({ "issuer": state.relay_key.did }))
+}
+
 #[derive(Clone)]
 pub struct RateLimiter {
     max_requests: u32,
@@ -2038,6 +2042,7 @@ pub fn build_router(state: AppState) -> Router {
     let delegated_sessions = Arc::new(DelegatedSessionStore::default());
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/delivery/v1/receipt-issuer", get(get_receipt_issuer))
         .route("/api/delivery/v1/challenge", get(get_challenge))
         .route("/api/delivery/v1/auth/session", post(post_auth_session))
         .route(
@@ -2197,12 +2202,13 @@ mod tests {
                     public_key_jwk: rec_xwing.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: "https://relay.example.jp/api/delivery/v1".into(),
                     provider: "govcloud".into(),
                 }],
-                submission_policy: None,
                 proof: None,
             },
             &recipient,
@@ -2594,6 +2600,16 @@ mod tests {
         // 5. KeySuccessionCert rotation (/manifests/{key_hash}/succeed) & RateLimiter
         let alice_bucket = key_hash_from_did(&alice.did).unwrap();
         let now_sec = now_ms() / 1000;
+        let alice_enc = EncryptionPrivateKey::generate_xwing("#enc-alice-1");
+        let alice_enc_entry = ManifestEncryptionKey {
+            id: alice_enc.id().into(),
+            alg: alice_enc.alg_name().into(),
+            status: None,
+            decrypt_only_until: None,
+            holder_label: None,
+            role: None,
+            public_key_jwk: alice_enc.public_jwk().clone(),
+        };
         let m_old = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
@@ -2601,10 +2617,11 @@ mod tests {
                 seq: 1,
                 updated_at: now_sec,
                 expires_at: now_sec + 3600,
-                encryption_keys: vec![],
+                encryption_keys: vec![alice_enc_entry.clone()],
                 signing_keys: vec![],
-                relays: vec![],
+                successor: None,
                 submission_policy: None,
+                relays: vec![],
                 proof: None,
             },
             &alice,
@@ -2623,7 +2640,7 @@ mod tests {
         assert_eq!(st_m1, StatusCode::OK);
 
         let alice_new = Es256SigningKeyPair::generate().unwrap();
-        let cert = sign_key_succession(&alice, &alice_new, 2, now_sec).unwrap();
+        let cert = sign_key_succession(&alice, &alice_new, now_sec).unwrap();
         let m_new = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
@@ -2631,10 +2648,11 @@ mod tests {
                 seq: 2,
                 updated_at: now_sec,
                 expires_at: now_sec + 3600,
-                encryption_keys: vec![],
+                encryption_keys: vec![alice_enc_entry],
                 signing_keys: vec![],
-                relays: vec![],
+                successor: None,
                 submission_policy: None,
+                relays: vec![],
                 proof: None,
             },
             &alice_new,
@@ -2775,17 +2793,18 @@ mod tests {
                     public_key_jwk: rec_xwing.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
-                relays: vec![RelayEndpoint {
-                    priority: 1,
-                    url: "https://relay.example.jp/api/delivery/v1".into(),
-                    provider: "govcloud".into(),
-                }],
+                successor: None,
                 submission_policy: Some(send_types::SubmissionPolicy {
                     min_trust_level: Some(TrustLevel::VcAttested),
                     require_oid4vp: true,
                     accepted_vc_types: vec!["jp.go.digital.IdentityCredential".into()],
                     ..Default::default()
                 }),
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "govcloud".into(),
+                }],
                 proof: None,
             },
             &recipient,
@@ -3143,12 +3162,13 @@ mod tests {
                         DelegationScope::EnvelopeSend,
                     ]),
                 }],
+                successor: None,
+                submission_policy: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: "https://relay.example.jp/api/delivery/v1".into(),
                     provider: "govcloud".into(),
                 }],
-                submission_policy: None,
                 proof: None,
             },
             &principal,
@@ -3518,12 +3538,13 @@ mod tests {
                     public_key_jwk: principal_xwing.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: "https://relay.example.jp/api/delivery/v1".into(),
                     provider: "govcloud".into(),
                 }],
-                submission_policy: None,
                 proof: None,
             },
             &principal,
