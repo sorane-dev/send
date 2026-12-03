@@ -1,0 +1,43 @@
+# Sorane Send — Independent Go Implementation (`interop/go`)
+
+Independent, minimal-dependency Go 1.24+ implementation of the **Sorane Send v2**
+cryptographic envelope protocol and Relay API (`/api/delivery/v1`) client, built to
+verify specification portability and cross-language interoperability.
+
+## Cryptography & Dependencies
+
+All cryptographic primitives use **Go 1.24 standard library packages only** (zero
+third-party crypto dependencies):
+
+- **X-Wing Hybrid PQ KEM** (`draft-connolly-cfrg-xwing-kem`): `crypto/mlkem` (FIPS 203 ML-KEM-768) + `crypto/ecdh` (X25519) + `crypto/sha3` (SHAKE256 + SHA3-256, label `\.//^\`)
+- **Classical Fallback KEM** (`ECDH-ES+HKDF-256`): `crypto/ecdh` (P-256) + `crypto/hkdf` (SHA-256)
+- **Signatures (`ES256`)**: `crypto/ecdsa` (P-256, raw 64-byte IEEE P1363 `r || s`)
+- **AEAD**: `crypto/aes` + `crypto/cipher` (AES-256-GCM for COSE content, KEK wrap, single & chunked blobs)
+- **Compression**: `compress/flate` with deflate-bomb bounds (64 MiB max, 200x ratio cap, 1 MiB floor)
+- **CBOR**: single external dependency `github.com/fxamacker/cbor/v2` configured with duplicate-key rejection, max nesting depth 32, indefinite-length forbidden, and trailing-byte rejection.
+
+## Running Tests
+
+From the repository root, build TypeScript and the Rust binaries once so all cross-language tests (including the 3-language Rust ↔ Go ↔ TypeScript matrix against both Node.js SQLite Relay and Rust Axum/SQLite Relay) run:
+
+```sh
+npm ci
+npm run build
+cargo build --locked -p send-relay-bin -p send-client
+```
+
+Then run the full Go unit, cross-language, and 3-language E2E suite:
+
+```sh
+cd interop/go
+go test -v -race ./...
+```
+
+## Standalone CLI (`cmd/send-interop`)
+
+```sh
+go run ./cmd/send-interop keygen
+go run ./cmd/send-interop verify-manifest -file manifest.json
+go run ./cmd/send-interop verify-receipt -file receipt.json -issuer did:jwk:...
+go run ./cmd/send-interop e2e -relay http://127.0.0.1:8080/api/delivery/v1
+```
