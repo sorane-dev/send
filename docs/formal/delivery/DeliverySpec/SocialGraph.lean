@@ -5,13 +5,20 @@
     - docs/design/did-management-and-social-graph-ja.md
   Verifies the generalized 2-primitive (Invite / Knock) x 3-axis model:
     1. Establishment primitive soundness (bounded Invite uses, single-use replay, expiry,
-       Knock-to-Pairwise upgrade session binding, sensitive Knock anti-phishing).
-    2. Orthogonal guards (Anchor signature binding, active introducer requirement,
-       no endorsement trust escalation, role-restricted key scoping, high-privacy Push isolation).
+       multi-use Invite Pairwise upgrade, Knock-to-Pairwise upgrade responder/session/manifest
+       binding, sensitive Knock anti-phishing).
+    2. Orthogonal guards (Anchor signature binding, active introducer + valid endorsement
+       signature, no endorsement trust escalation, role-restricted key scoping, high-privacy
+       Push isolation).
     3. Contact/Channel Graph state machine & multi-device sync convergence
-       (localized revocation blast radius, terminal rejection, Join-Semilattice & Revocation Wins).
+       (localized revocation blast radius, terminal rejection, 5-state Revocation-Wins
+       Join-Semilattice, orthogonal LWW muted toggle).
+    4. Unified Profile E Delegation x Social Graph integration (`DelegationScope.channelEstablish`,
+       target anchor scoping, Principal encryption key binding, root-only op isolation,
+       Principal-only notifications, delegate key retirement).
 -/
 import DeliverySpec.Basic
+import DeliverySpec.Delegation
 
 namespace DeliverySpec.SocialGraph
 
@@ -34,13 +41,18 @@ inductive PrivacyTier where
   | high
   deriving DecidableEq, Repr
 
+/-- Monotonic 5-state channel lifecycle (muted is tracked orthogonally via LWW `MuteState`). -/
 inductive ChannelStatus where
   | invited
   | pendingVerification
   | active
-  | muted
   | archived
   | revoked
+  deriving DecidableEq, Repr
+
+structure MuteState where
+  muted : Bool
+  updatedAt : Timestamp
   deriving DecidableEq, Repr
 
 inductive KeyScope where
@@ -54,6 +66,7 @@ structure ChannelEntry where
   bucket : KeyHash
   kind : ChannelKind
   status : ChannelStatus
+  mute : MuteState
   privacyTier : PrivacyTier
   deriving DecidableEq, Repr
 
@@ -62,12 +75,12 @@ def ChannelStatus.isActiveForEndorsement : ChannelStatus → Bool
   | _ => false
 
 def canAcceptDelivery (ch : ChannelEntry) : Bool :=
-  ch.status == .active || ch.status == .muted
+  ch.status == .active
 
 def hasActiveChannel (graph : List ChannelEntry) (cid : String) : Bool :=
   graph.any (fun ch => ch.channelId == cid && ch.status.isActiveForEndorsement)
 
-/-! ## Layer 1 & 2A: Invite Primitive & Attestation Guards -/
+/-! ## Layer 1 & 2A: Invite Primitive, Attestation Guards & Multi-Use Pairwise Upgrade -/
 
 structure InviteState where
   inviteNonce : String
@@ -81,6 +94,7 @@ structure InviteState where
   anchorTrust : TrustLevel
   requiresEndorsement : Bool
   endorserChannelId : Option String
+  endorsementSigValid : Bool
   deriving DecidableEq, Repr
 
 def verifyAnchorGuard (inv : InviteState) : Bool :=
@@ -91,6 +105,7 @@ def verifyAnchorGuard (inv : InviteState) : Bool :=
 
 def verifyEndorsementGuard (inv : InviteState) (graph : List ChannelEntry) : Bool :=
   if inv.requiresEndorsement then
+    inv.endorsementSigValid &&
     match inv.endorserChannelId with
     | some cid => hasActiveChannel graph cid
     | none => false
@@ -156,7 +171,35 @@ theorem endorsement_requires_active_introducer (inv : InviteState)
     rw [hcid] at hnoactive
     simp [hreq, hnoactive]
 
-/-! ## Layer 1B: Knock Primitive & Session-Bound Upgrade -/
+theorem endorsement_requires_valid_signature (inv : InviteState)
+    (graph : List ChannelEntry) (now : Timestamp)
+    (hreq : inv.requiresEndorsement = true)
+    (hbadsig : inv.endorsementSigValid = false) :
+    acceptInvite inv graph now = none := by
+  unfold acceptInvite verifyEndorsementGuard
+  simp [hreq, hbadsig]
+
+structure MultiUseInviteUpgrade where
+  inviteNonce : String
+  inviterChannelDid : Did
+  upgradedChannelDid : Did
+  inviterSigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyMultiUseInviteUpgrade (inv : InviteState) (upg : MultiUseInviteUpgrade) : Bool :=
+  upg.inviteNonce == inv.inviteNonce &&
+  upg.inviterChannelDid == inv.inviterChannelDid &&
+  upg.upgradedChannelDid != inv.inviterChannelDid &&
+  upg.inviterSigValid
+
+theorem multi_use_invite_upgrades_to_distinct_channel (inv : InviteState)
+    (upg : MultiUseInviteUpgrade)
+    (hsame : upg.upgradedChannelDid = inv.inviterChannelDid) :
+    verifyMultiUseInviteUpgrade inv upg = false := by
+  unfold verifyMultiUseInviteUpgrade
+  simp [hsame]
+
+/-! ## Layer 1B: Knock Primitive & Session/Responder-Bound Upgrade -/
 
 structure KnockRequest where
   knockId : String
@@ -175,30 +218,43 @@ structure KnockUpgradeResponse where
   boundInitiatorDid : Did
   initiatorSigValid : Bool
   responderSigValid : Bool
+  manifestsValid : Bool
   deriving DecidableEq, Repr
 
 def verifyKnockUpgrade (req : KnockRequest) (resp : KnockUpgradeResponse) : Bool :=
   req.policyPassed &&
   (if req.isSensitive then req.targetTrust != .selfAsserted else true) &&
+  resp.responderDid == req.targetAnchorDid &&
   req.knockId == resp.knockId &&
   req.initiatorDid == resp.boundInitiatorDid &&
   resp.initiatorSigValid &&
-  resp.responderSigValid
+  resp.responderSigValid &&
+  resp.manifestsValid
+
+theorem knock_upgrade_binds_responder_to_target_anchor (req : KnockRequest)
+    (resp : KnockUpgradeResponse)
+    (hne : resp.responderDid ≠ req.targetAnchorDid) :
+    verifyKnockUpgrade req resp = false := by
+  unfold verifyKnockUpgrade
+  have h : (resp.responderDid == req.targetAnchorDid) = false := beq_false_of_ne hne
+  simp [h]
 
 theorem knock_upgrade_binds_session_and_peer (req : KnockRequest) (resp : KnockUpgradeResponse)
     (hbad : req.knockId ≠ resp.knockId ∨
             req.initiatorDid ≠ resp.boundInitiatorDid ∨
             resp.initiatorSigValid = false ∨
-            resp.responderSigValid = false) :
+            resp.responderSigValid = false ∨
+            resp.manifestsValid = false) :
     verifyKnockUpgrade req resp = false := by
   unfold verifyKnockUpgrade
-  rcases hbad with hkid | hpeer | hisig | hrsig
+  rcases hbad with hkid | hpeer | hisig | hrsig | hman
   · have h : (req.knockId == resp.knockId) = false := beq_false_of_ne hkid
     simp [h]
   · have h : (req.initiatorDid == resp.boundInitiatorDid) = false := beq_false_of_ne hpeer
     simp [h]
   · simp [hisig]
   · simp [hrsig]
+  · simp [hman]
 
 theorem sensitive_knock_rejects_self_asserted_target (req : KnockRequest)
     (resp : KnockUpgradeResponse)
@@ -267,7 +323,7 @@ theorem high_privacy_tier_no_shared_push_endpoint (existing : List PushBinding)
   simp only [Bool.not_eq_false', List.any_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne]
   exact ⟨b, hmem, hep, hne⟩
 
-/-! ## Layer 3: Contact/Channel Graph Revocation & Multi-Device Sync Lattice -/
+/-! ## Layer 3: Contact/Channel Graph Revocation, 5-State Lattice & Orthogonal LWW Mute -/
 
 def revokeChannel (graph : List ChannelEntry) (targetId : String) : List ChannelEntry :=
   graph.map (fun ch => if ch.channelId == targetId then { ch with status := .revoked } else ch)
@@ -288,14 +344,13 @@ theorem terminated_channel_rejects_delivery (ch : ChannelEntry)
   unfold canAcceptDelivery
   rcases hterm with h | h <;> simp [h]
 
-/-- Monotonic rank for multi-device ContactVault merge (Revocation Wins). -/
+/-- Monotonic rank for multi-device ContactVault lifecycle merge (Revocation Wins). -/
 def channelStatusRank : ChannelStatus → Nat
   | .invited => 0
   | .pendingVerification => 1
   | .active => 2
-  | .muted => 3
-  | .archived => 4
-  | .revoked => 5
+  | .archived => 3
+  | .revoked => 4
 
 def channelStatusJoin (a b : ChannelStatus) : ChannelStatus :=
   if channelStatusRank b > channelStatusRank a then b else a
@@ -322,7 +377,17 @@ theorem channel_sync_archived_cannot_reopen_to_active :
     channelStatusJoin .active .archived = .archived := by
   simp [channelStatusJoin, channelStatusRank]
 
-/-! ## Layer 4: Delegation x Social Graph Integration (Human & AI Delegates) -/
+/-- Orthogonal LWW merge for reversible mute toggle (independent of lifecycle semilattice). -/
+def muteJoin (a b : MuteState) : MuteState :=
+  if a.updatedAt < b.updatedAt then b else a
+
+theorem mute_toggle_reversible_on_active (t1 t2 : Timestamp) (hlt : t1 < t2) :
+    (muteJoin { muted := true, updatedAt := t1 } { muted := false, updatedAt := t2 }).muted =
+      false := by
+  unfold muteJoin
+  simp [hlt]
+
+/-! ## Layer 4: Unified Profile E Delegation x Social Graph Integration -/
 
 inductive ChannelActor where
   | principal (did : Did)
@@ -335,43 +400,47 @@ inductive ChannelRootOp where
   | addOrRemoveDelegateKey
   deriving DecidableEq, Repr
 
-structure ChannelDelegationGrant where
+/-- Projection of Profile E `AgentDelegationCredential` for proxy channel establishment. -/
+structure ProxyChannelDelegation where
   principalDid : Did
   actorDid : Did
-  allowedTargetAnchor : Did
-  allowChannelEstablish : Bool
+  scopes : List Delegation.DelegationScope
+  allowedTargetAnchors : List Did
   validFrom : Timestamp
   validUntil : Timestamp
   principalSigValid : Bool
+  principalEncKeyBound : Bool
   deriving DecidableEq, Repr
 
-def verifyProxyChannelEstablish (grant : ChannelDelegationGrant) (actorDid : Did)
+def verifyProxyChannelEstablish (vc : ProxyChannelDelegation) (actorDid : Did)
     (targetAnchor : Did) (now : Timestamp) : Bool :=
-  grant.principalSigValid &&
-  grant.allowChannelEstablish &&
-  grant.actorDid == actorDid &&
-  grant.allowedTargetAnchor == targetAnchor &&
-  grant.validFrom ≤ now &&
-  now < grant.validUntil
+  vc.principalSigValid &&
+  vc.scopes.contains Delegation.DelegationScope.channelEstablish &&
+  vc.actorDid == actorDid &&
+  vc.allowedTargetAnchors.contains targetAnchor &&
+  vc.validFrom ≤ now &&
+  now < vc.validUntil &&
+  vc.principalEncKeyBound
 
-theorem proxy_establish_requires_target_and_scope (grant : ChannelDelegationGrant)
+theorem proxy_establish_requires_target_and_scope (vc : ProxyChannelDelegation)
     (actorDid targetAnchor : Did) (now : Timestamp)
-    (hbad : grant.principalSigValid = false ∨
-            grant.allowChannelEstablish = false ∨
-            grant.actorDid ≠ actorDid ∨
-            grant.allowedTargetAnchor ≠ targetAnchor ∨
-            grant.validUntil ≤ now) :
-    verifyProxyChannelEstablish grant actorDid targetAnchor now = false := by
+    (hbad : vc.principalSigValid = false ∨
+            vc.scopes.contains Delegation.DelegationScope.channelEstablish = false ∨
+            vc.actorDid ≠ actorDid ∨
+            vc.allowedTargetAnchors.contains targetAnchor = false ∨
+            vc.validUntil ≤ now ∨
+            vc.principalEncKeyBound = false) :
+    verifyProxyChannelEstablish vc actorDid targetAnchor now = false := by
   unfold verifyProxyChannelEstablish
-  rcases hbad with hsig | hscope | hactor | htarget | hexp
+  rcases hbad with hsig | hscope | hactor | htarget | hexp | hpkey
   · simp [hsig]
   · simp [hscope]
-  · have h : (grant.actorDid == actorDid) = false := beq_false_of_ne hactor
+  · have h : (vc.actorDid == actorDid) = false := beq_false_of_ne hactor
     simp [h]
-  · have h : (grant.allowedTargetAnchor == targetAnchor) = false := beq_false_of_ne htarget
+  · simp [htarget]
+  · have h : ¬ (now < vc.validUntil) := Nat.not_lt.mpr hexp
     simp [h]
-  · have h : ¬ (now < grant.validUntil) := Nat.not_lt.mpr hexp
-    simp [h]
+  · simp [hpkey]
 
 def authorizeChannelRootOp (actor : ChannelActor) (_op : ChannelRootOp) : Bool :=
   match actor with

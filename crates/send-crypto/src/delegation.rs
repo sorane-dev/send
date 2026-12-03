@@ -466,6 +466,22 @@ fn verify_delegation_inner(
                     ));
                 }
             }
+            if !pc.allowed_target_anchors.is_empty() {
+                let child_anchors = subj
+                    .constraints
+                    .as_ref()
+                    .map(|c| c.allowed_target_anchors.as_slice())
+                    .unwrap_or(&[]);
+                if child_anchors.is_empty()
+                    || !child_anchors
+                        .iter()
+                        .all(|a| pc.allowed_target_anchors.contains(a))
+                {
+                    return Err(CoseError::Malformed(
+                        "redelegation_target_anchor_escalation".into(),
+                    ));
+                }
+            }
         }
         let parent_allow_mynum = parent
             .credential_subject

@@ -37,6 +37,7 @@ export interface DelegationConstraints {
   max_delegation_depth?: number;
   allow_statutory_individual_number?: boolean;
   allowed_oid4vp_claims?: string[];
+  allowed_target_anchors?: string[];
 }
 
 export interface AgentDelegationSubject {
@@ -550,6 +551,13 @@ export async function verifyAgentDelegationCredential(
       const childClaims = subj.constraints?.allowed_oid4vp_claims;
       if (!childClaims || childClaims.length === 0 || !childClaims.every((c) => parentClaims.has(c))) {
         return fail('redelegation_oid4vp_claims_escalation');
+      }
+    }
+    if (parentRes.constraints?.allowed_target_anchors && parentRes.constraints.allowed_target_anchors.length > 0) {
+      const parentAnchors = new Set(parentRes.constraints.allowed_target_anchors);
+      const childAnchors = subj.constraints?.allowed_target_anchors;
+      if (!childAnchors || childAnchors.length === 0 || !childAnchors.every((a) => parentAnchors.has(a))) {
+        return fail('redelegation_target_anchor_escalation');
       }
     }
     const parentAllowMyNum = parentRes.constraints?.allow_statutory_individual_number === true;

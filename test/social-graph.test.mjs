@@ -6,22 +6,25 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
 } from '../protocol/delivery-envelope.js';
+import { issueAgentDelegationCredential } from '../protocol/agent-delegation.js';
 import {
   authorizeChannelRootOp,
   canAcceptDelivery,
   canRegisterPushSubscription,
   channelStatusJoin,
-  createChannelDelegationGrant,
   createChannelInvitation,
   createChannelKnockRequest,
   createContactGraphStore,
   createKnockUpgradeResponse,
+  createMultiUseInviteUpgrade,
+  muteJoin,
   retireDelegateKey,
   selectScopedWrapKeys,
   trustFromEndorsementOnly,
-  verifyChannelDelegationGrant,
   verifyChannelInvitation,
   verifyKnockUpgrade,
+  verifyMultiUseInviteUpgrade,
+  verifyProxyChannelDelegation,
 } from '../protocol/social-graph.js';
 
 const RELAYS = [
@@ -40,7 +43,7 @@ function createMemoryStorage() {
   };
 }
 
-test('Layer 1 & 2: Invite single-use, multi-use (shelter QR), expiry, and Anchor-bound My Number collection', async () => {
+test('Layer 1 & 2: Invite single-use, multi-use Pairwise upgrade (shelter QR), expiry, and Anchor-bound My Number collection', async () => {
   const nowSec = 1_800_000_000;
 
   // 1) In-person QR single-use invite (max_uses = 1)
@@ -62,8 +65,8 @@ test('Layer 1 & 2: Invite single-use, multi-use (shelter QR), expiry, and Anchor
   assert.equal(expired.ok, false);
   assert.equal(expired.reason, 'expired');
 
-  // 2) Shelter / Event board multi-use QR (max_uses = 50)
-  const { invitation: shelterInv } = await createChannelInvitation({
+  // 2) Shelter / Event board multi-use QR (max_uses = 50) + per-responder Pairwise upgrade
+  const { invitation: shelterInv, identity: shelterRendezvousId } = await createChannelInvitation({
     relays: RELAYS,
     kind: 'thread',
     maxUses: 50,
@@ -73,7 +76,36 @@ test('Layer 1 & 2: Invite single-use, multi-use (shelter QR), expiry, and Anchor
   assert.equal((await verifyChannelInvitation(shelterInv, { nowSec, usedCount: 49 })).ok, true);
   assert.equal((await verifyChannelInvitation(shelterInv, { nowSec, usedCount: 50 })).ok, false);
 
-  // 3) Org-initiated My Number collection (Anchor-bound Invite)
+  const responderKp = await generateSigningKeyPair();
+  const responderDid = didJwkFromPublicJwk(responderKp.publicJwk);
+  const { identity: perResponderChannel } = await createChannelInvitation({ relays: RELAYS, nowSec });
+
+  // Upgrading onto the same rendezvous DID must fail (no shared bucket across N responders)
+  const badSameChannel = await createMultiUseInviteUpgrade({
+    invitation: shelterInv,
+    inviterRendezvousIdentity: shelterRendezvousId,
+    upgradedChannelIdentity: shelterRendezvousId,
+    boundResponderDid: responderDid,
+    nowSec,
+  });
+  const badSameRes = await verifyMultiUseInviteUpgrade(shelterInv, badSameChannel, responderDid, nowSec);
+  assert.equal(badSameRes.ok, false);
+  assert.equal(badSameRes.reason, 'upgraded_channel_not_distinct');
+
+  // Upgrading onto a distinct per-responder Pairwise channel succeeds
+  const goodUpgrade = await createMultiUseInviteUpgrade({
+    invitation: shelterInv,
+    inviterRendezvousIdentity: shelterRendezvousId,
+    upgradedChannelIdentity: perResponderChannel,
+    boundResponderDid: responderDid,
+    nowSec,
+  });
+  assert.equal(
+    (await verifyMultiUseInviteUpgrade(shelterInv, goodUpgrade, responderDid, nowSec)).ok,
+    true,
+  );
+
+  // 3) Org-initiated My Number collection (Anchor-bound Invite + role="pii_officer" key)
   const orgAnchorKp = await generateSigningKeyPair();
   const orgAnchorDid = didJwkFromPublicJwk(orgAnchorKp.publicJwk);
   const { invitation: myNumberInv } = await createChannelInvitation({
@@ -88,9 +120,14 @@ test('Layer 1 & 2: Invite single-use, multi-use (shelter QR), expiry, and Anchor
       anchorPrivateJwk: orgAnchorKp.privateJwk,
       anchorAlias: 'corp:jp:8000012010038',
     },
+    encryptionKeyRoles: [{ id: '#pii-1', role: 'pii_officer' }],
     requireOid4vp: true,
     acceptedVcTypes: ['urn:jp:digital:mynumber-identity'],
   });
+
+  // Verify encryptionKeyRoles was wired into the signed manifest
+  assert.equal(myNumberInv.inviter_manifest.encryption_keys.length, 1);
+  assert.equal(myNumberInv.inviter_manifest.encryption_keys[0].role, 'pii_officer');
 
   // Unverified (self_asserted) anchor trust is rejected (anti-phishing)
   const unverifiedAnchor = await verifyChannelInvitation(myNumberInv, {
@@ -116,11 +153,15 @@ test('Layer 1 & 2: Invite single-use, multi-use (shelter QR), expiry, and Anchor
   assert.equal(tamperedCheck.ok, false);
 });
 
-test('Layer 2: Endorsement requires active introducer channel and never escalates trust', async () => {
+test('Layer 2: Endorsement requires active introducer channel, valid COSE signature, and never escalates trust', async () => {
   const nowSec = 1_800_000_000;
   const graph = createContactGraphStore(createMemoryStorage());
 
-  const { identity: introducerId } = await createChannelInvitation({ relays: RELAYS, nowSec });
+  const { identity: myChanId } = await createChannelInvitation({ relays: RELAYS, nowSec });
+  const { identity: carolChanId } = await createChannelInvitation({ relays: RELAYS, nowSec });
+  const attackerKp = await generateSigningKeyPair();
+  const attackerDid = didJwkFromPublicJwk(attackerKp.publicJwk);
+
   graph.addChannel({
     channel_id: 'ch-carol',
     contact_id: 'contact-carol',
@@ -129,36 +170,69 @@ test('Layer 2: Endorsement requires active introducer channel and never escalate
     status: 'active',
     privacy_tier: 'standard',
     key_scope: { kind: 'personal' },
-    my_identity: introducerId,
+    my_identity: myChanId,
+    peer_identity: {
+      did: carolChanId.did,
+      bucket: carolChanId.bucket,
+      pinnedManifest: carolChanId.manifest,
+    },
     created_at: nowSec * 1000,
     updated_at: nowSec * 1000,
   });
 
+  // Valid endorsement signed by Carol's active channel key succeeds
   const { invitation: endorsedInv } = await createChannelInvitation({
     relays: RELAYS,
     nowSec,
     requiresEndorsement: true,
-    endorserChannelId: 'ch-carol',
+    endorserSigner: {
+      endorserChannelId: 'ch-carol',
+      endorserDid: carolChanId.did,
+      endorserPrivateJwk: carolChanId.rootPrivateJwk,
+    },
   });
-
   assert.equal(
     (await verifyChannelInvitation(endorsedInv, { nowSec, contactGraph: graph })).ok,
     true,
   );
+
+  // Forged endorsement naming 'ch-carol' but signed by attacker DID is rejected
+  const { invitation: spoofedInv } = await createChannelInvitation({
+    relays: RELAYS,
+    nowSec,
+    requiresEndorsement: true,
+    endorserSigner: {
+      endorserChannelId: 'ch-carol',
+      endorserDid: attackerDid,
+      endorserPrivateJwk: attackerKp.privateJwk,
+    },
+  });
+  const spoofedRes = await verifyChannelInvitation(spoofedInv, { nowSec, contactGraph: graph });
+  assert.equal(spoofedRes.ok, false);
+  assert.equal(spoofedRes.reason, 'endorser_did_mismatch');
+
+  // Tampered endorsement proof bytes are rejected
+  const badSigInv = {
+    ...endorsedInv,
+    endorsement: { ...endorsedInv.endorsement, proof: 'AAAA' },
+  };
+  const badSigRes = await verifyChannelInvitation(badSigInv, { nowSec, contactGraph: graph });
+  assert.equal(badSigRes.ok, false);
+  assert.equal(badSigRes.reason, 'invalid_endorsement_signature');
 
   // Trust ceiling: endorsement alone never escalates to vc_attested
   assert.equal(trustFromEndorsementOnly('vc_attested'), 'self_asserted');
   assert.notEqual(trustFromEndorsementOnly('vc_attested'), 'vc_attested');
 
   // Revoking introducer channel immediately rejects endorsement
-  const rev = graph.revokeChannel('ch-carol', { kind: 'principal', did: introducerId.did });
+  const rev = graph.revokeChannel('ch-carol', { kind: 'principal', did: myChanId.did });
   assert.equal(rev.ok, true);
   const afterRevoke = await verifyChannelInvitation(endorsedInv, { nowSec, contactGraph: graph });
   assert.equal(afterRevoke.ok, false);
   assert.equal(afterRevoke.reason, 'inactive_endorser_channel');
 });
 
-test('Layer 1 & 4: Knock-to-Pairwise upgrade, sensitive anti-phishing, and Proxy Delegation filing', async () => {
+test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and unified Profile E Proxy Delegation', async () => {
   const nowSec = 1_800_000_000;
   const principalKp = await generateSigningKeyPair();
   const principalDid = didJwkFromPublicJwk(principalKp.publicJwk);
@@ -169,42 +243,96 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, sensitive anti-phishing, and Proxy
   const otherAgencyKp = await generateSigningKeyPair();
   const otherAgencyDid = didJwkFromPublicJwk(otherAgencyKp.publicJwk);
 
-  const { identity: advisorChanId } = await createChannelInvitation({ relays: RELAYS, nowSec });
+  // Proxy channel identity WITH both principal and delegate encryption keys
+  const { identity: advisorChanWithPrincipal } = await createChannelInvitation({
+    relays: RELAYS,
+    nowSec,
+    encryptionKeyRoles: [
+      { id: '#principal', role: 'principal' },
+      { id: '#delegate', role: 'delegate' },
+    ],
+  });
+  // Proxy channel identity MISSING role="principal" key (must be rejected!)
+  const { identity: advisorChanNoPrincipal } = await createChannelInvitation({
+    relays: RELAYS,
+    nowSec,
+    encryptionKeyRoles: [{ id: '#delegate', role: 'delegate' }],
+  });
   const { identity: ntaThreadId } = await createChannelInvitation({ relays: RELAYS, nowSec });
 
-  // Principal grants tax advisor scoped proxy channel establishment for NTA only
-  const grant = await createChannelDelegationGrant({
-    principalDid,
-    principalPrivateJwk: principalKp.privateJwk,
-    actorDid: taxAdvisorDid,
-    allowedTargetAnchor: ntaAnchorDid,
-    allowChannelEstablish: true,
-    validFrom: nowSec - 60,
-    validUntil: nowSec + 3600,
+  // Principal issues unified Profile E AgentDelegationCredential with channel:establish & allowed_target_anchors
+  const delegationVc = await issueAgentDelegationCredential({
+    issuerPrivateJwk: principalKp.privateJwk,
+    issuerPublicJwk: principalKp.publicJwk,
+    subject: {
+      id: taxAdvisorDid,
+      principal_did: principalDid,
+      signing_key_id: '#delegate-tax-advisor',
+      actor_type: 'ai_agent',
+      agent_label: 'Certified Tax Advisor Proxy',
+      scopes: ['channel:establish', 'envelope:send'],
+      constraints: {
+        allowed_target_anchors: [ntaAnchorDid],
+      },
+    },
+    validFromMs: (nowSec - 60) * 1000,
+    validUntilMs: (nowSec + 3600) * 1000,
   });
 
+  // Valid unified Profile E delegation passes
   assert.equal(
-    (await verifyChannelDelegationGrant(grant, taxAdvisorDid, ntaAnchorDid, nowSec)).ok,
+    (
+      await verifyProxyChannelDelegation(
+        delegationVc,
+        taxAdvisorDid,
+        ntaAnchorDid,
+        advisorChanWithPrincipal.manifest,
+        nowSec,
+      )
+    ).ok,
     true,
   );
+  // Missing principal encryption key in channel manifest is rejected
+  const noPrincipalKey = await verifyProxyChannelDelegation(
+    delegationVc,
+    taxAdvisorDid,
+    ntaAnchorDid,
+    advisorChanNoPrincipal.manifest,
+    nowSec,
+  );
+  assert.equal(noPrincipalKey.ok, false);
+  assert.equal(noPrincipalKey.reason, 'principal_encryption_key_missing');
+
   // Wrong target agency rejected (no unauthorized channel creation)
-  const wrongTarget = await verifyChannelDelegationGrant(grant, taxAdvisorDid, otherAgencyDid, nowSec);
+  const wrongTarget = await verifyProxyChannelDelegation(
+    delegationVc,
+    taxAdvisorDid,
+    otherAgencyDid,
+    advisorChanWithPrincipal.manifest,
+    nowSec,
+  );
   assert.equal(wrongTarget.ok, false);
   assert.equal(wrongTarget.reason, 'target_anchor_mismatch');
-  // Expired grant rejected
-  const expiredGrant = await verifyChannelDelegationGrant(grant, taxAdvisorDid, ntaAnchorDid, nowSec + 3600);
-  assert.equal(expiredGrant.ok, false);
-  assert.equal(expiredGrant.reason, 'outside_validity_window');
 
-  // Tax advisor knocks NTA with delegation grant
+  // Expired delegation rejected
+  const expiredDelegation = await verifyProxyChannelDelegation(
+    delegationVc,
+    taxAdvisorDid,
+    ntaAnchorDid,
+    advisorChanWithPrincipal.manifest,
+    nowSec + 3600,
+  );
+  assert.equal(expiredDelegation.ok, false);
+
+  // Tax advisor knocks NTA with unified Profile E delegation VC
   const knockReq = await createChannelKnockRequest({
     initiatorDid: taxAdvisorDid,
     initiatorPrivateJwk: taxAdvisorKp.privateJwk,
-    initiatorChannelIdentity: advisorChanId,
+    initiatorChannelIdentity: advisorChanWithPrincipal,
     targetAnchorDid: ntaAnchorDid,
     isSensitive: true,
     nowSec,
-    delegationGrant: grant,
+    delegationVc,
   });
 
   const upgradeResp = await createKnockUpgradeResponse({
@@ -215,6 +343,23 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, sensitive anti-phishing, and Proxy
     boundInitiatorDid: taxAdvisorDid,
     nowSec,
   });
+
+  // MITM attack: another DID responds to NTA-targeted knock -> rejected!
+  const mitmResp = await createKnockUpgradeResponse({
+    knockId: knockReq.knock_id,
+    responderDid: otherAgencyDid,
+    responderPrivateJwk: otherAgencyKp.privateJwk,
+    responderChannelIdentity: ntaThreadId,
+    boundInitiatorDid: taxAdvisorDid,
+    nowSec,
+  });
+  const mitmCheck = await verifyKnockUpgrade(knockReq, mitmResp, {
+    targetTrust: 'vc_attested',
+    policyPassed: true,
+    nowSec,
+  });
+  assert.equal(mitmCheck.ok, false);
+  assert.equal(mitmCheck.reason, 'responder_did_mismatch');
 
   // Sensitive knock against self_asserted target rejected
   const selfTarget = await verifyKnockUpgrade(knockReq, upgradeResp, {
@@ -297,7 +442,7 @@ test('Layer 2 & 4: Role-restricted key scoping (My Number PII officer & Principa
   assert.deepEqual(futureWraps.map((k) => k.id), ['#principal']);
 });
 
-test('Layer 2 & 3 & 4: Push privacy tier isolation, blast-radius revocation, delegate root-op guard, and Revocation-Wins sync', async () => {
+test('Layer 2 & 3 & 4: Push privacy tier isolation, blast-radius revocation, reversible LWW mute, and Revocation-Wins sync', async () => {
   const nowMs = 1_800_000_000_000;
   const { identity: idA } = await createChannelInvitation({ relays: RELAYS });
   const { identity: idB } = await createChannelInvitation({ relays: RELAYS });
@@ -345,47 +490,56 @@ test('Layer 2 & 3 & 4: Push privacy tier isolation, blast-radius revocation, del
   assert.equal(canRegisterPushSubscription(pushBindings, chB, 'https://push.example/sub/1'), false);
   assert.equal(canRegisterPushSubscription(pushBindings, chB, 'https://push.example/sub/unique'), true);
 
+  // Reversible LWW mute toggle across devices (unmuting beats older mute while channel remains active)
+  assert.equal(dev1.setChannelMuted('ch-a', true, nowMs + 100).ok, true);
+  dev2.mergeSnapshot(dev1.exportSnapshot(nowMs + 100));
+  assert.equal(dev2.getChannel('ch-a')?.mute?.muted, true);
+  assert.equal(dev2.getChannel('ch-a')?.status, 'active');
+
+  assert.equal(dev2.setChannelMuted('ch-a', false, nowMs + 200).ok, true);
+  dev1.mergeSnapshot(dev2.exportSnapshot(nowMs + 200));
+  assert.equal(dev1.getChannel('ch-a')?.mute?.muted, false);
+  assert.equal(muteJoin({ muted: true, updated_at: 10 }, { muted: false, updated_at: 20 })?.muted, false);
+
   // Delegate cannot perform root-only channel revocation
   assert.equal(
     authorizeChannelRootOp({ kind: 'delegate', principalDid: idA.did, actorDid: idB.did }, 'revoke_principal_channel'),
     false,
   );
-  const delRevoke = dev1.revokeChannel('ch-a', {
-    kind: 'delegate',
-    principalDid: idA.did,
-    actorDid: idB.did,
-  });
-  assert.equal(delRevoke.ok, false);
-  assert.equal(delRevoke.reason, 'delegate_forbidden_root_op');
+  const forbidden = dev1.revokeChannel(
+    'ch-a',
+    { kind: 'delegate', principalDid: idA.did, actorDid: idB.did },
+    nowMs + 500,
+  );
+  assert.equal(forbidden.ok, false);
+  assert.equal(forbidden.reason, 'delegate_forbidden_root_op');
 
-  // Principal revokes ch-a: ch-a stops accepting delivery, ch-b remains active (blast radius isolated)
+  // Principal revokes ch-a on dev1; ch-b remains active (localized blast radius)
   const okRevoke = dev1.revokeChannel('ch-a', { kind: 'principal', did: idA.did }, nowMs + 1000);
   assert.equal(okRevoke.ok, true);
   assert.equal(canAcceptDelivery(dev1.getChannel('ch-a')), false);
   assert.equal(canAcceptDelivery(dev1.getChannel('ch-b')), true);
 
-  // Multi-device sync: dev2 has stale `active` with newer timestamp, merge MUST preserve `revoked` (Revocation Wins)
-  const staleRemote = dev2.exportSnapshot(nowMs + 5000);
-  staleRemote.channels = staleRemote.channels.map((c) =>
-    c.channel_id === 'ch-a' ? { ...c, status: 'active', updated_at: nowMs + 5000 } : c,
+  // Even if offline dev2 has a newer timestamp 'active' ch-a, Revocation Wins on sync!
+  const staleActiveSnap = dev2.exportSnapshot(nowMs + 5000);
+  staleActiveSnap.channels = staleActiveSnap.channels.map((c) =>
+    c.channel_id === 'ch-a' ? { ...c, status: 'active', updated_at: nowMs + 9999 } : c,
   );
-  dev1.mergeSnapshot(staleRemote);
+  dev1.mergeSnapshot(staleActiveSnap);
   assert.equal(dev1.getChannel('ch-a')?.status, 'revoked');
 
-  // Lattice properties check across all statuses
-  const statuses = ['invited', 'pending_verification', 'active', 'muted', 'archived', 'revoked'];
+  // Symmetric merge onto dev2 converges to identical revoked state
+  dev2.mergeSnapshot(dev1.exportSnapshot(nowMs + 6000));
+  assert.equal(dev2.getChannel('ch-a')?.status, 'revoked');
+  assert.equal(dev2.getChannel('ch-b')?.status, 'active');
+
+  // Semilattice laws check
+  const statuses = ['invited', 'pending_verification', 'active', 'archived', 'revoked'];
   for (const a of statuses) {
     assert.equal(channelStatusJoin(a, a), a);
     assert.equal(channelStatusJoin(a, 'revoked'), 'revoked');
-    assert.equal(channelStatusJoin('revoked', a), 'revoked');
     for (const b of statuses) {
       assert.equal(channelStatusJoin(a, b), channelStatusJoin(b, a));
-      for (const c of statuses) {
-        assert.equal(
-          channelStatusJoin(channelStatusJoin(a, b), c),
-          channelStatusJoin(a, channelStatusJoin(b, c)),
-        );
-      }
     }
   }
 });

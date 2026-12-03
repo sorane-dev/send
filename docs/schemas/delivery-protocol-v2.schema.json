@@ -94,7 +94,8 @@
         "thread:post:acceptance",
         "notification:read",
         "oid4vp:request",
-        "oid4vp:verify"
+        "oid4vp:verify",
+        "channel:establish"
       ]
     },
     "StatutoryBasis": {
@@ -147,6 +148,10 @@
         "allowed_recipients": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "allowed_target_anchors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DidJwk" }
         },
         "allowed_payload_kinds": {
           "type": "array",
@@ -284,7 +289,23 @@
         "status": { "enum": ["active", "retiring"] },
         "decrypt_only_until": { "type": "integer", "minimum": 0 },
         "holder_label": { "type": "string", "minLength": 1 },
-        "role": { "enum": ["primary", "duty_officer", "escrow", "agent_delegate"] },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "primary",
+                "duty_officer",
+                "escrow",
+                "agent_delegate",
+                "principal",
+                "delegate",
+                "pii_officer",
+                "counselor"
+              ]
+            },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
         "publicKeyJwk": { "type": "object" }
       }
     },
