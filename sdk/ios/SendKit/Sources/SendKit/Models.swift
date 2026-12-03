@@ -218,6 +218,7 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
         let kind = try container.decode(String.self, forKey: .kind)
         let filename = try container.decodeIfPresent(String.self, forKey: .filename)
         let expiresAt = try container.decodeIfPresent(UInt64.self, forKey: .expiresAt)
+        let act = try container.decodeIfPresent(ActorClaim.self, forKey: .act)
         var body = try container.decode(DeliveryBody.self, forKey: .body)
 
         // Interoperate with send-types / Android wire format where oid4vp payloads are carried in DeliveryBody.text JSON.
@@ -229,10 +230,7 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
             }
         }
 
-        self.kind = kind
-        self.filename = filename
-        self.body = body
-        self.expiresAt = expiresAt
+        self.init(kind: kind, filename: filename, body: body, expiresAt: expiresAt, act: act)
     }
 }
 
