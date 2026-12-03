@@ -155,6 +155,7 @@ assumed the full inbox would be returned in one response.
 
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
 - [DID and name resolution design](docs/design/did-name-resolution.md)
+- [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
