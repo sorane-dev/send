@@ -65,6 +65,10 @@ final class PhysicalCardTests: XCTestCase {
         return Data([0x00, 0x20, 0x00, ref, UInt8(bytes.count)]) + bytes
     }
 
+    private func verifyStatus(ref: UInt8 = 0x80) -> Data {
+        Data([0x00, 0x20, 0x00, ref])
+    }
+
     func testMyNumberReadsBasicAttributesAcrossMultipleApdus() throws {
         let address = String(repeating: "東京都千代田区", count: 13)
         let attributes = tlv(
@@ -87,6 +91,7 @@ final class PhysicalCardTests: XCTestCase {
         XCTAssertEqual(result.address, address)
         XCTAssertEqual(result.dateOfBirth, "1980-03-01")
         XCTAssertEqual(result.sex, "M")
+        XCTAssertEqual(result.myNumberInputPinAvailable, true)
         card.assertComplete()
     }
 
@@ -119,6 +124,8 @@ final class PhysicalCardTests: XCTestCase {
             (myNumberSelect, success()),
             (verify(codeB, ref: 0x95), success()),
             (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes)),
+            (selectFile(0x0011), success()),
+            (verifyStatus(), Data([0x63, 0xC3])),
             (myNumberFrontSelect, success()),
             (selectFile(0x0012), success()),
             (verify(codeB), success()),
@@ -128,6 +135,60 @@ final class PhysicalCardTests: XCTestCase {
 
         let res = try readJapaneseCard(kind: .myNumberCard, pin: codeB, card: card, includePortrait: true)
         XCTAssertEqual(res.attributes.name, "山田 太郎")
+        XCTAssertEqual(res.attributes.myNumberInputPinAvailable, true)
+        XCTAssertEqual(res.portraitData, photo)
+        card.assertComplete()
+    }
+
+    func testMyNumberDetectsDisabledOrFaceAuthPinWithoutFailingRead() throws {
+        let codeB = "55030120301234"
+        let attributes = tlv(
+            0xFF20,
+            tlv(0xDF22, Data("山田 花子".utf8)) + tlv(0xDF24, Data("19800301".utf8))
+        )
+        let photo = Data([0xFF, 0x4F, 0xFF, 0x51])
+        let front = tlv(0xFF20, tlv(0xDF27, photo))
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (verify(codeB, ref: 0x95), success()),
+            (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes)),
+            (selectFile(0x0011), success()),
+            (verifyStatus(), Data([0x63, 0xC0])),
+            (myNumberFrontSelect, success()),
+            (selectFile(0x0012), success()),
+            (verify(codeB), success()),
+            (selectFile(0x0002), success()),
+            (Data([0x00, 0xB0, 0x00, 0x00, 0x00]), success(front))
+        )
+
+        let res = try readJapaneseCard(kind: .myNumberCard, pin: codeB, card: card, includePortrait: true)
+        XCTAssertEqual(res.attributes.myNumberInputPinAvailable, false)
+        XCTAssertEqual(res.portraitData, photo)
+        card.assertComplete()
+    }
+
+    func testMyNumberTreatsUnexpectedPinProbeStatusAsUnknownWithoutFailingRead() throws {
+        let codeB = "55030120301234"
+        let attributes = tlv(
+            0xFF20,
+            tlv(0xDF22, Data("山田 花子".utf8)) + tlv(0xDF24, Data("19800301".utf8))
+        )
+        let photo = Data([0xFF, 0x4F, 0xFF, 0x51])
+        let front = tlv(0xFF20, tlv(0xDF27, photo))
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (verify(codeB, ref: 0x95), success()),
+            (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes)),
+            (selectFile(0x0011), Data([0x6F, 0x00])),
+            (myNumberFrontSelect, success()),
+            (selectFile(0x0012), success()),
+            (verify(codeB), success()),
+            (selectFile(0x0002), success()),
+            (Data([0x00, 0xB0, 0x00, 0x00, 0x00]), success(front))
+        )
+
+        let res = try readJapaneseCard(kind: .myNumberCard, pin: codeB, card: card, includePortrait: true)
+        XCTAssertNil(res.attributes.myNumberInputPinAvailable)
         XCTAssertEqual(res.portraitData, photo)
         card.assertComplete()
     }

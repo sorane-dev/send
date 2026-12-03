@@ -20,9 +20,9 @@ and `disableStorageBucket`. [Storage specification](../../docs/design/custom-s3-
 
 ## Architecture
 
-- **`crates/send-crypto-ffi`**: Thin UniFFI wrapper over `send-crypto` and `send-types` (pure Rust, no network/DB dependencies).
-- **`sdk/android/send-core`**: Kotlin/JVM library implementing HTTP transport (OkHttp), Coroutines API (`SendClient`), SSRF guard (`SsrfGuard`), and `TofuVault`.
-- **`sdk/android/send-android`**: Android Library module integrating `EncryptedSharedPreferences` / Android Keystore (`AndroidSendStorage`) and JNA `.aar`.
+- **`crates/send-crypto-ffi`**: Thin UniFFI wrapper over `send-crypto` and `send-types` (pure Rust, no network/DB dependencies) exposing COSE/X-Wing, chunked AES-256-GCM, OID4VP/mdoc verification, and Profile E delegation/HITL crypto.
+- **`sdk/android/send-core`**: Kotlin/JVM library implementing HTTP transport (OkHttp), Coroutines API (`SendClient`), 3-tier DID & 2-primitive (`Invite` / `Knock`) × 3-axis Social Graph (`SocialGraph`, `ContactVault` 5-state sync lattice), Profile E delegation & HITL approval (`AgentDelegationBridge`), OID4VP/PKIX (`Oid4vpModels`, `X5ChainVerifier`), SSRF guard (`SsrfGuard`), and `TofuVault`.
+- **`sdk/android/send-android`**: Android Library module integrating `EncryptedSharedPreferences` / Android Keystore (`AndroidSendStorage`), NFC physical ID/passport reading, Passkey PRF vault, and JNA `.aar`.
 
 ## Reading physical identity documents
 
@@ -50,6 +50,11 @@ The app displays results in a screenshot-protected dialog and clears them on dis
 ### Saving a face image with a passkey
 
 After reading a card with a face image, tap **暗号化して保存**. On first use, create and verify a PRF-capable passkey when prompted. The app keeps one image per document type. **保存したIC書類データ** opens or deletes the saved images after passkey verification.
+
+Local storage eligibility follows a hybrid policy (`PhysicalCardImportPolicy`):
+
+- **IC driving licence** and **electronic passport**: open for local encrypted import to all users.
+- **Physical My Number Card**: intended for users who cannot use Android My Number Card attribute credentials (カード代替電磁的記録). Local saving is enabled automatically when the device lacks Android 12+ / StrongBox (e.g. limited-function mode / 機能限定版), when the card holder is under 15, or when the card's 4-digit input-support PIN is disabled or locked (e.g. face-auth My Number Card). On devices that may support カード代替電磁的記録, the app recommends the OS wallet and requires explicit user confirmation that カード代替電磁的記録 is unavailable for their device or card before saving.
 
 The Android app evaluates a photo-specific WebAuthn PRF input and derives an AES-256-GCM key using HKDF-SHA-256. Each write uses a fresh KDF salt and GCM nonce. The app persists only the encrypted images, envelope parameters and passkey credential ID in its private no-backup directory. It does not persist PRF output, keys, PINs or other card attributes, or transmit images to the relay. Losing access to the passkey prevents recovery of the saved images. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
 

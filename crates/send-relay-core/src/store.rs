@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use send_types::{
-    AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
-    KeyHash,
+    AliasBindingRecord, BlobId, DelegationScope, DeliveryReceiptCredential, DidJwk, Digest32,
+    EndpointManifest, EnvelopeId, KeyHash,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,8 @@ pub const MAX_SUBS_PER_BUCKET: usize = 8;
 pub const INBOX_PAGE_SIZE: usize = 8;
 pub const MAX_ENVELOPES_PER_BUCKET: usize = 1000;
 pub const MAX_FALLBACK_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_THREAD_PARTICIPANTS: usize = 16;
+pub const MAX_THREAD_MESSAGES: usize = 200;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -120,6 +122,76 @@ pub struct DeliveryReceiptRecord {
     pub updated_at: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DelegatedSessionRecord {
+    pub did: DidJwk,
+    pub bucket: KeyHash,
+    pub actor_did: DidJwk,
+    pub actor_bucket: KeyHash,
+    pub signing_key_id: String,
+    pub delegation_digest: Digest32,
+    pub scopes: HashSet<DelegationScope>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryThreadStatus {
+    Submitted,
+    NeedsClarification,
+    Escalated,
+    Resubmitted,
+    Accepted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryThreadMessageKind {
+    Submission,
+    ValidationReport,
+    ClarificationRequest,
+    Handoff,
+    Acceptance,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryThreadRecord {
+    pub thread_id: String,
+    pub procedure: String,
+    pub participants: Vec<KeyHash>,
+    pub status: DeliveryThreadStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeliveryThreadMessage {
+    pub message_id: String,
+    pub thread_id: String,
+    pub sender_bucket: KeyHash,
+    pub kind: DeliveryThreadMessageKind,
+    pub envelope: String,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThreadCreateOutcome {
+    Created,
+    Duplicate,
+    Full,
+}
+
+#[derive(Clone, Debug)]
+pub enum ThreadAppendOutcome {
+    Appended {
+        thread: DeliveryThreadRecord,
+        duplicate: bool,
+    },
+    NotFound,
+    Forbidden,
+    Full,
+}
+
 #[async_trait]
 pub trait RelayStore: Send + Sync {
     async fn put_manifest(
@@ -157,6 +229,18 @@ pub trait RelayStore: Send + Sync {
         token: &str,
         now_ms: u64,
     ) -> Result<Option<(DidJwk, KeyHash)>, StoreError>;
+
+    async fn put_delegated_session(
+        &self,
+        token: &str,
+        record: DelegatedSessionRecord,
+    ) -> Result<(), StoreError>;
+    async fn get_delegated_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<DelegatedSessionRecord>, StoreError>;
+    async fn delete_delegated_session(&self, token: &str) -> Result<(), StoreError>;
 
     async fn put_envelopes(
         &self,
@@ -230,6 +314,55 @@ pub trait RelayStore: Send + Sync {
     ) -> Result<AliasDeleteOutcome, StoreError>;
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError>;
+    async fn record_oid4vp_nonce_with_ttl(
+        &self,
+        nonce: &str,
+        _expires_at_ms: u64,
+        _now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.record_oid4vp_nonce(nonce).await
+    }
+
+    async fn create_thread(
+        &self,
+        record: DeliveryThreadRecord,
+        initial_message: Option<DeliveryThreadMessage>,
+    ) -> Result<ThreadCreateOutcome, StoreError>;
+    async fn get_thread(&self, thread_id: &str)
+    -> Result<Option<DeliveryThreadRecord>, StoreError>;
+    async fn append_thread_message(
+        &self,
+        message: DeliveryThreadMessage,
+        next_status: DeliveryThreadStatus,
+        invite_bucket: Option<KeyHash>,
+    ) -> Result<ThreadAppendOutcome, StoreError>;
+    async fn list_thread_messages(
+        &self,
+        thread_id: &str,
+        since_ms: u64,
+    ) -> Result<Vec<DeliveryThreadMessage>, StoreError>;
+    async fn list_threads_for_participant(
+        &self,
+        bucket: &KeyHash,
+        status: Option<DeliveryThreadStatus>,
+    ) -> Result<Vec<DeliveryThreadRecord>, StoreError>;
+
+    async fn admit_rate_limit(
+        &self,
+        _client_key: &str,
+        _limit_per_min: u32,
+        _now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    async fn get_or_init_relay_signing_key(
+        &self,
+        key_json_if_absent: &str,
+    ) -> Result<String, StoreError> {
+        Ok(key_json_if_absent.to_owned())
+    }
+
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError>;
     async fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Option<Vec<u8>>, StoreError>;
     async fn purge_expired(&self, now_ms: u64) -> Result<PurgeStats, StoreError>;
@@ -240,14 +373,18 @@ struct MemState {
     manifests: HashMap<KeyHash, EndpointManifest>,
     challenges: HashMap<String, (KeyHash, u64)>,
     sessions: HashMap<String, (DidJwk, KeyHash, u64)>,
-    envelopes: HashMap<EnvelopeId, StoredEnvelope>,
+    delegated_sessions: HashMap<String, DelegatedSessionRecord>,
+    envelopes: HashMap<(KeyHash, EnvelopeId), StoredEnvelope>,
     blobs: HashMap<BlobId, (KeyHash, HashSet<KeyHash>, u64, Option<u64>)>,
     blob_data: HashMap<BlobId, Vec<u8>>,
     owner_bytes: HashMap<KeyHash, u64>,
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
     receipts: HashMap<EnvelopeId, DeliveryReceiptRecord>,
     aliases: HashMap<String, AliasBindingRecord>,
-    oid4vp_nonces: HashSet<String>,
+    oid4vp_nonces: HashMap<String, u64>,
+    threads: HashMap<String, DeliveryThreadRecord>,
+    thread_messages: HashMap<String, Vec<DeliveryThreadMessage>>,
+    relay_signing_key: Option<String>,
 }
 
 #[derive(Default)]
@@ -343,6 +480,40 @@ impl RelayStore for MemoryRelayStore {
         Ok(Some((did, bucket)))
     }
 
+    async fn put_delegated_session(
+        &self,
+        token: &str,
+        record: DelegatedSessionRecord,
+    ) -> Result<(), StoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .delegated_sessions
+            .insert(token.to_owned(), record);
+        Ok(())
+    }
+
+    async fn get_delegated_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<DelegatedSessionRecord>, StoreError> {
+        let mut st = self.state.lock().unwrap();
+        let Some(rec) = st.delegated_sessions.get(token).cloned() else {
+            return Ok(None);
+        };
+        if rec.expires_at_ms <= now_ms {
+            st.delegated_sessions.remove(token);
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn delete_delegated_session(&self, token: &str) -> Result<(), StoreError> {
+        self.state.lock().unwrap().delegated_sessions.remove(token);
+        Ok(())
+    }
+
     async fn put_envelopes(
         &self,
         recipient_bucket: &KeyHash,
@@ -353,7 +524,9 @@ impl RelayStore for MemoryRelayStore {
         let mut accepted = Vec::new();
         let mut duplicates = Vec::new();
         for (id, cose_bytes) in items {
-            if let std::collections::hash_map::Entry::Vacant(e) = st.envelopes.entry(id) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                st.envelopes.entry((*recipient_bucket, id))
+            {
                 e.insert(StoredEnvelope {
                     envelope_id: id,
                     recipient_bucket: *recipient_bucket,
@@ -400,12 +573,7 @@ impl RelayStore for MemoryRelayStore {
         let mut st = self.state.lock().unwrap();
         let mut removed = Vec::new();
         for id in ids {
-            if st
-                .envelopes
-                .get(id)
-                .is_some_and(|e| &e.recipient_bucket == recipient_bucket)
-            {
-                st.envelopes.remove(id);
+            if st.envelopes.remove(&(*recipient_bucket, *id)).is_some() {
                 removed.push(*id);
             }
         }
@@ -483,6 +651,7 @@ impl RelayStore for MemoryRelayStore {
         let size_val = *size;
         if &owner_val == caller {
             st.blobs.remove(blob_id);
+            st.blob_data.remove(blob_id);
             let left = st
                 .owner_bytes
                 .get(&owner_val)
@@ -501,6 +670,7 @@ impl RelayStore for MemoryRelayStore {
         }
         if recs.is_empty() {
             st.blobs.remove(blob_id);
+            st.blob_data.remove(blob_id);
             let left = st
                 .owner_bytes
                 .get(&owner_val)
@@ -522,6 +692,7 @@ impl RelayStore for MemoryRelayStore {
         let Some((owner, _, size, _)) = st.blobs.remove(blob_id) else {
             return Ok(false);
         };
+        st.blob_data.remove(blob_id);
         let left = st
             .owner_bytes
             .get(&owner)
@@ -663,7 +834,160 @@ impl RelayStore for MemoryRelayStore {
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         let mut s = self.state.lock().unwrap();
-        Ok(s.oid4vp_nonces.insert(nonce.to_string()))
+        if s.oid4vp_nonces.contains_key(nonce) {
+            return Ok(false);
+        }
+        s.oid4vp_nonces.insert(nonce.to_string(), u64::MAX);
+        Ok(true)
+    }
+
+    async fn record_oid4vp_nonce_with_ttl(
+        &self,
+        nonce: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let mut s = self.state.lock().unwrap();
+        if s.oid4vp_nonces.get(nonce).is_some_and(|&exp| exp > now_ms) {
+            return Ok(false);
+        }
+        s.oid4vp_nonces.insert(nonce.to_string(), expires_at_ms);
+        Ok(true)
+    }
+
+    async fn create_thread(
+        &self,
+        mut record: DeliveryThreadRecord,
+        initial_message: Option<DeliveryThreadMessage>,
+    ) -> Result<ThreadCreateOutcome, StoreError> {
+        let mut st = self.state.lock().unwrap();
+        if st.threads.contains_key(&record.thread_id) {
+            return Ok(ThreadCreateOutcome::Duplicate);
+        }
+        let mut uniq = Vec::new();
+        for p in record.participants {
+            if !uniq.contains(&p) {
+                uniq.push(p);
+            }
+        }
+        if uniq.len() > MAX_THREAD_PARTICIPANTS {
+            return Ok(ThreadCreateOutcome::Full);
+        }
+        record.participants = uniq;
+        let tid = record.thread_id.clone();
+        st.threads.insert(tid.clone(), record);
+        st.thread_messages
+            .insert(tid, initial_message.into_iter().collect());
+        Ok(ThreadCreateOutcome::Created)
+    }
+
+    async fn get_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<DeliveryThreadRecord>, StoreError> {
+        Ok(self.state.lock().unwrap().threads.get(thread_id).cloned())
+    }
+
+    async fn append_thread_message(
+        &self,
+        message: DeliveryThreadMessage,
+        next_status: DeliveryThreadStatus,
+        invite_bucket: Option<KeyHash>,
+    ) -> Result<ThreadAppendOutcome, StoreError> {
+        let mut st = self.state.lock().unwrap();
+        let Some(existing_thread) = st.threads.get(&message.thread_id).cloned() else {
+            return Ok(ThreadAppendOutcome::NotFound);
+        };
+        if !existing_thread
+            .participants
+            .contains(&message.sender_bucket)
+        {
+            return Ok(ThreadAppendOutcome::Forbidden);
+        }
+        let msgs = st
+            .thread_messages
+            .entry(message.thread_id.clone())
+            .or_default();
+        if msgs.iter().any(|m| m.message_id == message.message_id) {
+            return Ok(ThreadAppendOutcome::Appended {
+                thread: existing_thread,
+                duplicate: true,
+            });
+        }
+        let adds_participant = invite_bucket
+            .as_ref()
+            .is_some_and(|b| !existing_thread.participants.contains(b));
+        if msgs.len() >= MAX_THREAD_MESSAGES
+            || (adds_participant && existing_thread.participants.len() >= MAX_THREAD_PARTICIPANTS)
+        {
+            return Ok(ThreadAppendOutcome::Full);
+        }
+        let created_at = message.created_at;
+        msgs.push(message);
+        let thread = st.threads.get_mut(&existing_thread.thread_id).unwrap();
+        if let Some(b) = invite_bucket
+            && !thread.participants.contains(&b)
+        {
+            thread.participants.push(b);
+        }
+        thread.status = next_status;
+        thread.updated_at = created_at;
+        Ok(ThreadAppendOutcome::Appended {
+            thread: thread.clone(),
+            duplicate: false,
+        })
+    }
+
+    async fn list_thread_messages(
+        &self,
+        thread_id: &str,
+        since_ms: u64,
+    ) -> Result<Vec<DeliveryThreadMessage>, StoreError> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<_> = st
+            .thread_messages
+            .get(thread_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.created_at >= since_ms)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        Ok(out)
+    }
+
+    async fn list_threads_for_participant(
+        &self,
+        bucket: &KeyHash,
+        status: Option<DeliveryThreadStatus>,
+    ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<_> = st
+            .threads
+            .values()
+            .filter(|t| t.participants.contains(bucket) && status.is_none_or(|s| t.status == s))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(out)
+    }
+
+    async fn get_or_init_relay_signing_key(
+        &self,
+        key_json_if_absent: &str,
+    ) -> Result<String, StoreError> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = &st.relay_signing_key {
+            return Ok(existing.clone());
+        }
+        st.relay_signing_key = Some(key_json_if_absent.to_owned());
+        Ok(key_json_if_absent.to_owned())
     }
 
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
@@ -683,9 +1007,13 @@ impl RelayStore for MemoryRelayStore {
         st.challenges.retain(|_, (_, exp)| *exp > now_ms);
         stats.challenges = prev_ch - st.challenges.len();
 
-        let prev_sess = st.sessions.len();
+        let prev_sess = st.sessions.len() + st.delegated_sessions.len();
         st.sessions.retain(|_, (_, _, exp)| *exp > now_ms);
-        stats.sessions = prev_sess - st.sessions.len();
+        st.delegated_sessions
+            .retain(|_, rec| rec.expires_at_ms > now_ms);
+        stats.sessions = prev_sess - (st.sessions.len() + st.delegated_sessions.len());
+
+        st.oid4vp_nonces.retain(|_, exp| *exp > now_ms);
 
         let prev_env = st.envelopes.len();
         st.envelopes

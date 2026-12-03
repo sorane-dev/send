@@ -2,26 +2,121 @@
 
 **English** · [日本語](docs/README-ja.md)
 
-**Sorane Send is a working prototype for cryptographic agility in distributed
-document delivery.** It is not production-ready. Use synthetic data and test
-keys when evaluating the public demo, clients, and relays.
+**Sorane Send is a working prototype for cryptographic agility and decentralized,
+capability-based document delivery.** It is not production-ready. Use synthetic
+data and test keys when evaluating the public demo, clients, and relays.
 
-The prototype exercises algorithm selection across signed endpoint manifests,
-COSE envelopes, and relays. It uses X-Wing as the preferred key encapsulation
-mechanism, includes a P-256 fallback for recipients with only classical keys,
-and uses ES256 by default for signing. The TypeScript library exercises
-SLH-DSA and FN-DSA as experimental signature options. Algorithm availability
-varies by implementation. [Protocol design](docs/design/distributed-document-delivery.md)
+[Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/) · [Protocol design](docs/design/distributed-document-delivery.md) · [DID & Social Graph design](docs/design/did-management-and-social-graph.md)
 
-The relay implements `/api/delivery/v1` for signed endpoint manifests, recipient
-discovery, encrypted envelopes and blobs, and delivery threads.
-[Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/)
+---
+
+## Architecture overview
+
+Sorane Send separates **identity**, **channel establishment**, **cryptographic
+transport**, and **relay placement** into composable layers built on uniform
+self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents:
+
+### 1. Cryptographic agility & 3-tier data plane (Core)
+
+- **COSE Sign-then-Encrypt envelopes**: every payload is signed (`COSE_Sign1`)
+  and encrypted (`COSE_Encrypt`) with external AAD binding the recipient DID,
+  document ID, and metadata.
+- **Post-quantum-first key selection**: `X-Wing` (ML-KEM-768 + X25519) is the
+  preferred KEM (wrapped exclusively when available to preserve HNDL security),
+  with `P-256` (`ECDH-ES+HKDF-256`) fallback for classical-only recipients.
+  Signing defaults to `ES256`; TypeScript also exercises `SLH-DSA` and `FN-DSA`
+  as experimental signature options. Algorithm availability varies by SDK.
+- **Three-tier payload transport (Push & Pull)**: inline COSE envelopes
+  (`<= 512 KiB` binary), single presigned S3 PUT (`< 10 MiB`), and streaming
+  chunked-AEAD multipart (`>= 10 MiB` or custom storage profiles), supporting
+  both recipient-hosted Push and sender-hosted Pull (`blob_url` with quarantine
+  and dual hash verification).
+
+### 2. Three-tier `did:jwk` & generalized Social Graph (2 primitives × 3 axes)
+
+Rather than introducing multiple DID methods or exposing permanent public
+inboxes to spam, Sorane Send classifies uniform `did:jwk` identities by role and
+lifecycle and collapses channel onboarding into **2 wire primitives × 3 axes**
+([full design](docs/design/did-management-and-social-graph.md)):
+
+| Tier | Role | Public Directory | Lifecycle |
+| :--- | :--- | :--- | :--- |
+| **1. Public / Anchor DID** | Intake entry point & trust anchor (`corp:jp:*`, `web:*`, `github:*`, DNS TXT) | **Yes** | Long-lived (`KeySuccessionCert`) |
+| **2. Pairwise Relationship DID** | Persistent 1-to-1 channel & secret anti-spam capability bucket | **No** | Local `revoked` per peer |
+| **3. Thread / Ephemeral DID** | Scoped per-case / per-collection channel (e-applications, My Number collection, anonymous consultation) | **No** | `archived` / discarded on close |
+
+- **Capability-based anti-spam & `ContactVault`**: unpublished 256-bit Pairwise
+  buckets prevent directory-scraped spam and enable canary tracing with
+  localized revocation. Local contacts and channels are stored in a Passkey
+  PRF-encrypted `ContactVault` whose multi-device sync uses a **5-state
+  Join-Semilattice** (`revoked > archived > active > pending_verification > invited`,
+  so revocation always wins) plus orthogonal Last-Write-Wins (LWW) muting and
+  privacy-tiered notifications (`standard` shared push vs. `high` strict
+  per-bucket isolation).
+- **2 primitives (`Invite` / `Knock`) × 3 axes**:
+  1. **Establishment Primitive**: **`Invite`** (bounded capability
+     `ChannelInvitation` with `max_uses` and expiry; `max_uses > 1` upgrades
+     each responder onto a distinct Pairwise DID via `channel.invite-upgrade`)
+     or **`Knock`** (public Anchor intake guarded by `submission_policy` →
+     authenticated upgrade to a dedicated Pairwise/Thread DID).
+  2. **Trust Bootstrap (orthogonal guards)**: OOB / None, Anchor Signature,
+     Third-Party Endorsement (`EndorsementAttestation`, no trust escalation),
+     **Delegation Proof** (unified Profile E `AgentDelegationCredential` with
+     `channel:establish` and `allowed_target_anchors`), and OID4VP / Attribute VC.
+  3. **Operational Parameters**: `kind` (`relationship` | `thread`),
+     `key_scope` (`personal` | `org_duty` | `role_restricted`), and
+     `privacy_tier` (`standard` | `high`).
+
+This single model covers interpersonal messaging, shelter/event QRs,
+citizen-initiated e-applications, organization-initiated sensitive collection
+(such as Japanese My Number collection with `role_restricted: ["pii_officer"]`),
+B2B exchanges, anonymous whistleblowing/consultation, and licensed/family/AI
+proxy filing (with mandatory `role: "principal"` key binding and asymmetric
+routing).
+
+### 3. Core + Optional Profiles (A–E)
+
+Clients and relays implement `/api/delivery/v1` starting from **Core** and adopt
+optional profiles independently:
+
+| Layer | Capabilities | Key endpoints / constructs |
+| :--- | :--- | :--- |
+| **Core** | `did:jwk`, signed `EndpointManifest`, COSE Sign-then-Encrypt, Inbox, Push/Pull S3 Presign & chunked-AEAD Multipart | `/challenge`, `/auth/session`, `/manifests/*`, `/submit`, `/inbox`, `/inbox/ack`, `/blobs/*` |
+| **Social Graph** | 3-tier DIDs, `Invite` / `Knock` establishment, `ContactVault` 5-state sync lattice, Pairwise anti-spam, role-scoped keys | `ChannelInvitation`, `channel.knock`, `channel.accept`, `channel.invite-upgrade`, `EndorsementAttestation` |
+| **Profile A: Directory** | Public & tenant-scoped blind alias resolution, OIDC/VC binding, TOFU vault | `/aliases/bind`, `/aliases/resolve` |
+| **Profile B: Realtime & Signaling** | Binary COSE WebSocket (DO Hibernation), SSE fallback, Web Push / CloudEvents webhooks, ephemeral WebRTC signaling | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` |
+| **Profile C: eDelivery & Workflow** | 3-layer delivery receipt VCs (submission, relay delivery, recipient verification) & formal review threads | `/receipts/:envelope_id`, `/threads*` |
+| **Profile D: Identity Authz** | OID4VCI issuance & OID4VP (`SD-JWT VC` / `ISO 18013-5 mdoc`) authorization for Pull datasets & Push intake | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp`, `x-delivery-oid4vp` |
+| **Profile E: Agent Delegation & Audit** | Scoped `AgentDelegationCredential` (including `channel:establish`), `seq++` instant revocation, Passkey HITL `ApprovalAttestation`, `OrgOpenAuditEntry` v2 hash chain | `/auth/session` (delegated), `agent.approval.*`, CLI / MCP / Skills |
+
+### 4. Cross-stack implementations
+
+| Stack | Path | Scope |
+| :--- | :--- | :--- |
+| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/firebase`](deploy/firebase) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, Firestore KVS, Cloudflare Worker/DO/R2, Firebase adapters |
+| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & Firestore KVS relay (with TEE foundation), `send-client` CLI, `send-crypto` (including `social_graph`, `delegation`, `mdoc`), UniFFI bindings |
+| **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph, Profile E delegation |
+| **Android / Kotlin SDK & App** | [`sdk/android/`](sdk/android) | Kotlin/Coroutines SDK, Compose app, NFC physical ID/passport reader, Passkey PRF vault, OID4VP/DC API, Social Graph, Profile E HITL |
+| **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
+| **Web PWA** | [`site/app/`](site/app/index.html) | Static browser client built to `dist/app/` with Passkey PRF vault, S3 bucket management, and HITL delegation modal |
+| **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server, principal/agent/delegation CLI, 7 operational Agent Skills |
+| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 14 executable specification modules with zero-`sorry` proofs |
+
+---
 
 ## Validation status
 
-- Lean 4 checks selected protocol invariants in explicit models, including
-  algorithm selection, recipient binding, storage authorization, and byte
-  accounting. Cross-language and adapter tests exercise the implementations.
+- Lean 4 checks selected protocol invariants in explicit models across 14
+  modules, including algorithm selection and HNDL exclusivity, recipient
+  binding, directory non-interference, BCP survivability, Dolev-Yao adversary
+  bounds, chunked AEAD framing, OID4VP authorization, Profile E delegation and
+  audit chains, custom S3 storage, and **25 zero-`sorry` theorems** in
+  [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean)
+  covering `Invite`/`Knock` establishment, endorsement signatures, 5-state sync
+  convergence, push privacy, and proxy channel delegation.
+- Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
+  and Swift implementations, including the Social Graph state machine and
+  delegation guards.
 - Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android
   debug build, the iOS Simulator build, and the Web bucket selection screen
@@ -155,12 +250,15 @@ assumed the full inbox would be returned in one response.
 
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
 - [Full-stack cryptographic agility & Crypto-Break Fire Drill design](docs/design/crypto-agility-and-fire-drill.md)
-- [DID and name resolution design](docs/design/did-name-resolution.md)
 - [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)
+- [DID and name resolution design](docs/design/did-name-resolution.md)
+- [KVS backend, immutable containers, and Confidential Computing design](docs/design/kvs-stateless-containers.md)
+- [Custom S3 storage and streaming transfers](docs/design/custom-s3-storage.md)
+- [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](docs/design/oid4vp-mdoc-dc-api.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
-- [Lean specification](docs/formal/delivery/README.md)
+- [Lean 4 formal specification](docs/formal/delivery/README.md)
 
 ### Cryptographic agility & cross-SDK interoperability matrix
 
@@ -179,21 +277,21 @@ assumed the full inbox would be returned in one response.
 | `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
 
 The interoperable client modules are in [protocol](protocol) (including
-standalone discovery and Passkey WebAuthn PRF vault helpers in
-[findability.ts](protocol/findability.ts)). A static Web PWA client is built
-into `dist/app/` from [site/app](site/app/index.html). Docs-specific Vault,
-form, editor and native integration lives in
-[Sorane Docs](https://github.com/sorane-dev/docs).
+[`social-graph.ts`](protocol/social-graph.ts) and standalone discovery / Passkey
+WebAuthn PRF vault helpers in [`findability.ts`](protocol/findability.ts)). A
+static Web PWA client is built into `dist/app/` from
+[site/app](site/app/index.html). Docs-specific Vault, form, editor and native
+integration lives in [Sorane Docs](https://github.com/sorane-dev/docs).
 
 ## Rust Runtime & CLI (`crates/`)
 
 Strict, single-binary Rust implementations live in the Cargo workspace:
 
 - `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest`, Profile A/B/D/E types)
-- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Profile E delegation/approval/audit-chain v2 crypto, SigV4 presigner
+- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Social Graph (`Invite`/`Knock`, `ContactVault`, endorsement & proxy channel verification), Profile E delegation/approval/audit-chain v2 crypto, OID4VP/mdoc, SigV4 presigner
 - `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`
 - `crates/send-relay-bin`: Axum + bundled SQLite relay server (`PORT=8080`, `DB_PATH`, `S3_*`, `BLIND_READ_TOKEN`), container build at `deploy/rust/Dockerfile`
-- `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)
+- `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `send-file`, `save-file`, `storage-*`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)
 - `crates/send-crypto-ffi`: UniFFI bindings for Android (Kotlin) and iOS (Swift) exposing COSE/X-Wing, chunked AES-GCM, OID4VP/mdoc verification, and Profile E delegation & HITL approval (`AgentDelegationBridge`)
 
 ```bash
@@ -208,9 +306,18 @@ cargo build --release -p send-relay-bin -p send-client
 
 ## AI Agent Delegation, CLI, MCP Server & Skills (Profile E × Profile D)
 
-AI agents participate without sharing a Principal's root key by using an independent `agent_did`, a Principal-signed `AgentDelegationCredential` (W3C VC v2 + `CoseSign1Proof2024`), scoped relay sessions (`POST /api/delivery/v1/auth/session`), Passkey-protected Web PWA & Android/iOS mobile HITL approval (`ApprovalAttestation`), and a tamper-evident `OrgOpenAuditEntry` v2 hash chain. See [agent-delegation-and-mcp.md](docs/design/agent-delegation-and-mcp.md).
+AI agents and human proxies participate without sharing a Principal's root key
+by using an independent `agent_did`, a Principal-signed
+`AgentDelegationCredential` (W3C VC v2 + `CoseSign1Proof2024`), scoped relay
+sessions (`POST /api/delivery/v1/auth/session`), Passkey-protected Web PWA &
+Android/iOS mobile HITL approval (`ApprovalAttestation`), and a tamper-evident
+`OrgOpenAuditEntry` v2 hash chain. When combined with the Social Graph model,
+the same credential authorizes proxy channel establishment (`channel:establish`
++ `allowed_target_anchors`) while binding an active `role: "principal"` key for
+asymmetric routing. See [agent-delegation-and-mcp.md](docs/design/agent-delegation-and-mcp.md)
+and [did-management-and-social-graph.md](docs/design/did-management-and-social-graph.md).
 
-- **Protocol & Relays (TS + Rust)**: [`protocol/agent-delegation.ts`](protocol/agent-delegation.ts), [`protocol/agent-workflow.ts`](protocol/agent-workflow.ts), [`protocol/oid4vp-mdoc.ts`](protocol/oid4vp-mdoc.ts), [`worker/delivery-relay.ts`](worker/delivery-relay.ts), [`crates/send-crypto/src/delegation.rs`](crates/send-crypto/src/delegation.rs), [`crates/send-crypto/src/mdoc.rs`](crates/send-crypto/src/mdoc.rs), [`crates/send-relay-bin/src/router.rs`](crates/send-relay-bin/src/router.rs), and 10 Lean 4 proofs in [`docs/formal/delivery/DeliverySpec/Delegation.lean`](docs/formal/delivery/DeliverySpec/Delegation.lean).
+- **Protocol & Relays (TS + Rust)**: [`protocol/agent-delegation.ts`](protocol/agent-delegation.ts), [`protocol/agent-workflow.ts`](protocol/agent-workflow.ts), [`protocol/social-graph.ts`](protocol/social-graph.ts), [`protocol/oid4vp-mdoc.ts`](protocol/oid4vp-mdoc.ts), [`worker/delivery-relay.ts`](worker/delivery-relay.ts), [`crates/send-crypto/src/delegation.rs`](crates/send-crypto/src/delegation.rs), [`crates/send-crypto/src/social_graph.rs`](crates/send-crypto/src/social_graph.rs), [`crates/send-crypto/src/mdoc.rs`](crates/send-crypto/src/mdoc.rs), [`crates/send-relay-bin/src/router.rs`](crates/send-relay-bin/src/router.rs), and Lean 4 proofs in [`DeliverySpec/Delegation.lean`](docs/formal/delivery/DeliverySpec/Delegation.lean) & [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean).
 - **OID4VP / ISO 18013-5 (mdoc) & My Number Statutory Guard**: `send_create_oid4vp_request` / `send_verify_oid4vp_response` MCP tools enforce DCQL data minimization, `x5chain` PKIX IACA pinning, 1-time session binding (`bound_nonce` + `expected_holder_did`), Japanese Individual Number statutory + HITL countersign guards, local `pii-vault` isolation from LLM context, and Holder-side mobile wallet escalation (`oid4vp_triage`).
 - **Web PWA & Mobile HITL Delegation UI**: [`site/app/index.html`](site/app/index.html) / [`site/app/app.js`](site/app/app.js) (`🤖` modal) and Android/iOS [`AgentDelegationBridge`](sdk/android/send-core/src/main/kotlin/dev/sorane/send/AgentDelegationBridge.kt) / [`AgentDelegationBridge.swift`](sdk/ios/SendKit/Sources/SendKit/AgentDelegationBridge.swift).
 - **CLI & Zero-Dependency MCP Server (`mcp/`)**:

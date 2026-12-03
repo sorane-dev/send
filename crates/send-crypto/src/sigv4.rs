@@ -90,15 +90,118 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], SigV4Error> {
     Ok(mac.finalize().into_bytes().into())
 }
 
+fn derive_signing_key_for_service(
+    secret: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+) -> Result<[u8; 32], SigV4Error> {
+    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes())?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
 fn derive_signing_key(
     secret: &str,
     date_stamp: &str,
     region: &str,
 ) -> Result<[u8; 32], SigV4Error> {
-    let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date_stamp.as_bytes())?;
-    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
-    let k_service = hmac_sha256(&k_region, b"s3")?;
-    hmac_sha256(&k_service, b"aws4_request")
+    derive_signing_key_for_service(secret, date_stamp, region, "s3")
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct AwsSigV4Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+pub struct SignedAwsRequest {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Zero-dependency generic AWS SigV4 HTTP request signer (DynamoDB, S3, STS, KMS, etc.).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_aws_sigv4_request(
+    creds: &AwsSigV4Credentials,
+    region: &str,
+    service: &str,
+    method: &str,
+    endpoint: &str,
+    path: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body: &[u8],
+    include_content_sha256_header: bool,
+    now_ms: u64,
+) -> Result<SignedAwsRequest, SigV4Error> {
+    let (date_stamp, amz_date) = format_amz_date(now_ms / 1000);
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let (origin, host, base_path) = parse_origin_and_host(endpoint)?;
+    let clean_path = path.trim_start_matches('/');
+    let raw_path = if clean_path.is_empty() {
+        if base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            base_path
+        }
+    } else {
+        format!("{base_path}/{clean_path}")
+    };
+    let canonical_uri = encode_s3_path(&raw_path);
+    let payload_hash = hex::encode(Sha256::digest(body));
+
+    let mut norm_headers = BTreeMap::new();
+    norm_headers.insert("host".to_owned(), host);
+    norm_headers.insert("x-amz-date".to_owned(), amz_date.clone());
+    if include_content_sha256_header {
+        norm_headers.insert("x-amz-content-sha256".to_owned(), payload_hash.clone());
+    }
+    if let Some(ref tok) = creds.session_token
+        && !tok.trim().is_empty()
+    {
+        norm_headers.insert("x-amz-security-token".to_owned(), tok.trim().to_owned());
+    }
+    for (k, v) in extra_headers {
+        let lower = k.trim().to_lowercase();
+        if !lower.is_empty() && lower != "host" {
+            norm_headers.insert(lower, v.trim().to_owned());
+        }
+    }
+
+    let signed_headers_list = norm_headers.keys().cloned().collect::<Vec<_>>().join(";");
+    let canonical_headers = norm_headers
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers_list}\n{payload_hash}"
+    );
+    let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+    let signing_key =
+        derive_signing_key_for_service(&creds.secret_access_key, &date_stamp, region, service)?;
+    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes())?);
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers_list}, Signature={signature}",
+        creds.access_key_id
+    );
+
+    let mut out_headers = BTreeMap::new();
+    for (k, v) in norm_headers {
+        if k != "host" {
+            out_headers.insert(k, v);
+        }
+    }
+    out_headers.insert("authorization".to_owned(), authorization);
+
+    Ok(SignedAwsRequest {
+        url: format!("{origin}{canonical_uri}"),
+        headers: out_headers,
+    })
 }
 
 fn parse_origin_and_host(endpoint: &str) -> Result<(String, String, String), SigV4Error> {
@@ -231,6 +334,46 @@ mod tests {
         assert!(
             res.url
                 .contains("X-Amz-SignedHeaders=content-length%3Bhost%3Bx-amz-checksum-sha256")
+        );
+    }
+
+    #[test]
+    fn sign_aws_sigv4_request_signs_dynamodb_with_session_token() {
+        let creds = AwsSigV4Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("session-tok-123".into()),
+        };
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("content-type".into(), "application/x-amz-json-1.0".into());
+        hdrs.insert("x-amz-target".into(), "DynamoDB_20120810.GetItem".into());
+        let signed = sign_aws_sigv4_request(
+            &creds,
+            "ap-northeast-1",
+            "dynamodb",
+            "POST",
+            "https://dynamodb.ap-northeast-1.amazonaws.com",
+            "/",
+            &hdrs,
+            b"{\"TableName\":\"sdd_kv\"}",
+            false,
+            1_796_205_600_000,
+        )
+        .unwrap();
+        assert_eq!(signed.url, "https://dynamodb.ap-northeast-1.amazonaws.com/");
+        let auth = signed.headers.get("authorization").unwrap();
+        assert!(auth.contains(
+            "Credential=AKIAIOSFODNN7EXAMPLE/20261202/ap-northeast-1/dynamodb/aws4_request"
+        ));
+        assert!(auth.contains(
+            "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
+        ));
+        assert_eq!(
+            signed
+                .headers
+                .get("x-amz-security-token")
+                .map(String::as_str),
+            Some("session-tok-123")
         );
     }
 }

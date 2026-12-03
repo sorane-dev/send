@@ -4,5 +4,6 @@
     "strict": true, "skipLibCheck": true, "resolveJsonModule": true,
     "lib": ["ES2022"], "noEmit": true
   },
-  "include": ["./*.ts", "../worker-configuration.d.ts"]
+  "include": ["./*.ts", "../worker-configuration.d.ts"],
+  "exclude": ["./valkey-kv.ts", "./oci-nosql-kv.ts"]
 }
