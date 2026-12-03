@@ -143,18 +143,49 @@ export function parseDnsTxtDescriptor(txt: string): ParsedDnsTxtRecord {
   return { keyHash, did, relays };
 }
 
+const SAFE_WEBFINGER_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function assertSafeFindabilityHttpsUrl(rawUrl: string): URL {
+  const u = new URL(rawUrl);
+  if (u.protocol !== 'https:') {
+    throw new Error(`WebFinger endpoint must use https: ${rawUrl}`);
+  }
+  if (u.port && u.port !== '443') {
+    throw new Error(`WebFinger endpoint must use default port 443: ${rawUrl}`);
+  }
+  if (u.username || u.password) {
+    throw new Error('WebFinger endpoint URL must not include credentials');
+  }
+  const host = u.hostname.replace(/\.+$/, '').toLowerCase();
+  if (
+    !SAFE_WEBFINGER_DOMAIN_RE.test(host)
+    || host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || /^(\d+\.){3}\d+$/.test(host)
+  ) {
+    throw new Error(`Blocked SSRF host in WebFinger endpoint: ${host}`);
+  }
+  return u;
+}
+
 export async function resolveWebFingerAcct(
   acct: string,
   fetchFn: typeof fetch = fetch,
 ): Promise<{ subject: string; endpointUrl: string; descriptor: Record<string, unknown> }> {
   const normalized = acct.trim().replace(/^acct:/, '');
   const at = normalized.indexOf('@');
-  if (at <= 0 || at === normalized.length - 1 || normalized.includes('/')) {
+  if (at <= 0 || at === normalized.length - 1 || normalized.includes('/') || normalized.includes('?') || normalized.includes('#')) {
     throw new Error('invalid acct:user@domain');
   }
-  const domain = normalized.slice(at + 1);
+  const domain = normalized.slice(at + 1).replace(/\.+$/, '').toLowerCase();
+  assertSafeFindabilityHttpsUrl(`https://${domain}/.well-known/webfinger`);
   const wfUrl = `https://${domain}/.well-known/webfinger?resource=${encodeURIComponent(`acct:${normalized}`)}`;
-  const res = await fetchFn(wfUrl, { headers: { accept: 'application/jrd+json, application/json' } });
+  const res = await fetchFn(wfUrl, {
+    headers: { accept: 'application/jrd+json, application/json' },
+    redirect: 'error',
+  });
   if (!res.ok) {
     throw new Error(`webfinger fetch failed: ${res.status}`);
   }
@@ -163,7 +194,11 @@ export async function resolveWebFingerAcct(
   if (!link?.href) {
     throw new Error('missing sorane send-endpoint link in webfinger');
   }
-  const descRes = await fetchFn(link.href, { headers: { accept: 'application/json' } });
+  assertSafeFindabilityHttpsUrl(link.href);
+  const descRes = await fetchFn(link.href, {
+    headers: { accept: 'application/json' },
+    redirect: 'error',
+  });
   if (!descRes.ok) {
     throw new Error(`descriptor fetch failed: ${descRes.status}`);
   }

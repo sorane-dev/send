@@ -6,6 +6,7 @@
 import {
   deleteGitMirrorFile,
   listGitMirrorFiles,
+  normalizeGitHost,
   readGitMirrorFile,
   upsertGitMirrorFile,
   type GitMirrorTarget,
@@ -18,28 +19,68 @@ export interface DropAuthOptions {
   githubToken?: string;
   gitlabToken?: string;
   googleAccessToken?: string;
+  /** Optional explicit allowlist of trusted git hosts (defaults strictly to github.com / gitlab.com). */
+  allowedGitHosts?: readonly string[];
+  /** Optional explicit allowlist of trusted Google Drive proxy origins. */
+  allowedProxyOrigins?: readonly string[];
+}
+
+const DRIVE_FOLDER_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function assertSafeProxyUrl(u: URL, allowedOrigins?: readonly string[]): void {
+  if (u.protocol !== 'https:') {
+    throw new Error(`googledrive-drop proxy must use https: ${u.toString()}`);
+  }
+  if (u.username || u.password) {
+    throw new Error('googledrive-drop proxy URL must not contain credentials');
+  }
+  const host = u.hostname.replace(/\.+$/, '').toLowerCase();
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || /^(\d+\.){3}\d+$/.test(host)
+    || host.includes(':')
+  ) {
+    throw new Error(`Blocked SSRF target in googledrive-drop proxy URL: ${host}`);
+  }
+  if (allowedOrigins && allowedOrigins.length > 0 && !allowedOrigins.includes(u.origin)) {
+    throw new Error(`Untrusted googledrive-drop proxy origin: ${u.origin}`);
+  }
 }
 
 export function isAdHocDropProvider(provider: RelayEndpoint['provider']): boolean {
   return provider === 'github-drop' || provider === 'gitlab-drop' || provider === 'googledrive-drop';
 }
 
-function parseGitDropUrl(relay: RelayEndpoint): Omit<GitMirrorTarget, 'path'> & { dir: string } {
+function parseGitDropUrl(
+  relay: RelayEndpoint,
+  allowedGitHosts?: readonly string[],
+): Omit<GitMirrorTarget, 'path'> & { dir: string } {
   const u = new URL(relay.url);
   if (relay.provider === 'github-drop') {
+    const allowed = allowedGitHosts && allowedGitHosts.length > 0 ? allowedGitHosts : ['github.com'];
     if (u.protocol === 'github:') {
       const owner = u.hostname;
       const parts = u.pathname.replace(/^\/+/, '').split('/');
       const repo = parts[0] ?? '';
       const branch = parts[1] ?? 'main';
       const dir = parts.slice(2).join('/') || 'inbox';
-      return { provider: 'github', host: 'github.com', repository: `${owner}/${repo}`, branch, dir };
+      return {
+        provider: 'github',
+        host: normalizeGitHost('github', 'github.com', allowed),
+        repository: `${owner}/${repo}`,
+        branch,
+        dir,
+      };
     }
     const m = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/contents\/?(.*)$/);
     if (!m) throw new Error(`Invalid github-drop URL: ${relay.url}`);
+    const rawHost = u.hostname === 'api.github.com' ? 'github.com' : u.hostname;
     return {
       provider: 'github',
-      host: u.hostname === 'api.github.com' ? 'github.com' : u.hostname,
+      host: normalizeGitHost('github', rawHost, allowed),
       repository: m[1],
       branch: u.searchParams.get('ref') ?? 'main',
       dir: m[2].replace(/\/+$/g, '') || 'inbox',
@@ -47,7 +88,8 @@ function parseGitDropUrl(relay: RelayEndpoint): Omit<GitMirrorTarget, 'path'> & 
   }
 
   if (u.protocol === 'gitlab:') {
-    const host = u.hostname;
+    const allowed = allowedGitHosts && allowedGitHosts.length > 0 ? allowedGitHosts : ['gitlab.com'];
+    const host = normalizeGitHost('gitlab', u.hostname, allowed);
     const parts = u.pathname.replace(/^\/+/, '').split('/');
     // Format: gitlab://host/group/project/-/branch/dir (or gitlab://host/group/project/branch/dir)
     const dashIdx = parts.indexOf('-');
@@ -66,15 +108,23 @@ function parseGitDropUrl(relay: RelayEndpoint): Omit<GitMirrorTarget, 'path'> & 
   throw new Error(`Invalid gitlab-drop URL: ${relay.url}`);
 }
 
-function parseGoogleDriveDropUrl(urlStr: string): { mode: 'direct' | 'proxy'; folderId: string; proxyBase?: string } {
+function parseGoogleDriveDropUrl(
+  urlStr: string,
+  allowedProxyOrigins?: readonly string[],
+): { mode: 'direct' | 'proxy'; folderId: string; proxyBase?: string } {
   if (urlStr.startsWith('googledrive://')) {
     const folderId = urlStr.slice('googledrive://'.length).replace(/^\/+|\/+$/g, '');
-    if (!folderId) throw new Error(`Missing folderId in googledrive-drop URL: ${urlStr}`);
+    if (!folderId || !DRIVE_FOLDER_ID_RE.test(folderId)) {
+      throw new Error(`Invalid or missing folderId in googledrive-drop URL: ${urlStr}`);
+    }
     return { mode: 'direct', folderId };
   }
   const u = new URL(urlStr);
+  assertSafeProxyUrl(u, allowedProxyOrigins);
   const folderId = u.searchParams.get('folder_id') ?? '';
-  if (!folderId) throw new Error(`Missing folder_id in googledrive-drop URL: ${urlStr}`);
+  if (!folderId || !DRIVE_FOLDER_ID_RE.test(folderId)) {
+    throw new Error(`Invalid or missing folder_id in googledrive-drop URL: ${urlStr}`);
+  }
   return { mode: 'proxy', folderId, proxyBase: `${u.origin}${u.pathname.replace(/\/+$/g, '')}` };
 }
 
@@ -103,7 +153,7 @@ export async function submitToDropRelay(
   if (relay.provider === 'github-drop' || relay.provider === 'gitlab-drop') {
     const token = relay.provider === 'github-drop' ? auth.githubToken : auth.gitlabToken;
     if (!token) throw new Error(`Missing access token for ${relay.provider}`);
-    const parsed = parseGitDropUrl(relay);
+    const parsed = parseGitDropUrl(relay, auth.allowedGitHosts);
     await upsertGitMirrorFile(
       { ...parsed, path: `${parsed.dir}/${filename}` },
       sealed.envelope,
@@ -116,7 +166,7 @@ export async function submitToDropRelay(
   }
 
   if (relay.provider === 'googledrive-drop') {
-    const parsed = parseGoogleDriveDropUrl(relay.url);
+    const parsed = parseGoogleDriveDropUrl(relay.url, auth.allowedProxyOrigins);
     if (parsed.mode === 'proxy') {
       const res = await fetchImpl(
         `${parsed.proxyBase}/file?folder_id=${encodeURIComponent(parsed.folderId)}&name=${encodeURIComponent(filename)}&mime_type=text%2Fplain`,
@@ -124,6 +174,7 @@ export async function submitToDropRelay(
           method: 'PUT',
           headers: { 'content-type': 'text/plain; charset=utf-8' },
           body: sealed.envelope,
+          redirect: 'error',
         },
       );
       if (!res.ok) throw new Error(`googledrive-drop proxy upload failed: ${res.status}`);
@@ -143,6 +194,7 @@ export async function submitToDropRelay(
         'content-type': `multipart/related; boundary=${boundary}`,
       },
       body: multipart,
+      redirect: 'error',
     });
     if (!res.ok) throw new Error(`googledrive-drop upload failed: ${res.status}`);
   }
@@ -158,7 +210,7 @@ export async function collectFromDropRelay(
 
   if (relay.provider === 'github-drop' || relay.provider === 'gitlab-drop') {
     const token = relay.provider === 'github-drop' ? auth.githubToken : auth.gitlabToken;
-    const parsed = parseGitDropUrl(relay);
+    const parsed = parseGitDropUrl(relay, auth.allowedGitHosts);
     const files = await listGitMirrorFiles({ ...parsed, path: parsed.dir }, token, fetchImpl);
     for (const f of files) {
       const envelopeId = extractDropEnvelopeId(f.name, bucket);
@@ -172,15 +224,19 @@ export async function collectFromDropRelay(
   }
 
   if (relay.provider === 'googledrive-drop') {
-    const parsed = parseGoogleDriveDropUrl(relay.url);
+    const parsed = parseGoogleDriveDropUrl(relay.url, auth.allowedProxyOrigins);
     if (parsed.mode === 'proxy') {
-      const listRes = await fetchImpl(`${parsed.proxyBase}/files?folder_id=${encodeURIComponent(parsed.folderId)}`);
+      const listRes = await fetchImpl(`${parsed.proxyBase}/files?folder_id=${encodeURIComponent(parsed.folderId)}`, {
+        redirect: 'error',
+      });
       if (!listRes.ok) throw new Error(`googledrive-drop proxy list failed: ${listRes.status}`);
       const listJson = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
       for (const f of listJson.files ?? []) {
         const envelopeId = extractDropEnvelopeId(f.name, bucket);
         if (!envelopeId) continue;
-        const fileRes = await fetchImpl(`${parsed.proxyBase}/file?id=${encodeURIComponent(f.id)}`);
+        const fileRes = await fetchImpl(`${parsed.proxyBase}/file?id=${encodeURIComponent(f.id)}`, {
+          redirect: 'error',
+        });
         if (fileRes.ok) {
           results.push({ envelope_id: envelopeId, envelope: (await fileRes.text()).trim(), received_at: 0 });
         }
@@ -194,7 +250,7 @@ export async function collectFromDropRelay(
     const q = `'${parsed.folderId}' in parents and trashed = false`;
     const listRes = await fetchImpl(
       `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`,
-      { headers: { authorization: `Bearer ${auth.googleAccessToken}` } },
+      { headers: { authorization: `Bearer ${auth.googleAccessToken}` }, redirect: 'error' },
     );
     if (!listRes.ok) throw new Error(`googledrive-drop list failed: ${listRes.status}`);
     const listJson = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
@@ -203,6 +259,7 @@ export async function collectFromDropRelay(
       if (!envelopeId) continue;
       const fileRes = await fetchImpl(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}?alt=media`, {
         headers: { authorization: `Bearer ${auth.googleAccessToken}` },
+        redirect: 'error',
       });
       if (fileRes.ok) {
         results.push({ envelope_id: envelopeId, envelope: (await fileRes.text()).trim(), received_at: 0 });
@@ -224,7 +281,7 @@ export async function deleteFromDropRelay(
   if (relay.provider === 'github-drop' || relay.provider === 'gitlab-drop') {
     const token = relay.provider === 'github-drop' ? auth.githubToken : auth.gitlabToken;
     if (!token) return false;
-    const parsed = parseGitDropUrl(relay);
+    const parsed = parseGitDropUrl(relay, auth.allowedGitHosts);
     const fullDeleted = await deleteGitMirrorFile(
       { ...parsed, path: `${parsed.dir}/${bucket}-${envelopeId}.sdd` },
       `chore(delivery): gc envelope ${envelopeId.slice(0, 12)}`,
@@ -241,16 +298,21 @@ export async function deleteFromDropRelay(
   }
 
   if (relay.provider === 'googledrive-drop') {
-    const parsed = parseGoogleDriveDropUrl(relay.url);
+    const parsed = parseGoogleDriveDropUrl(relay.url, auth.allowedProxyOrigins);
     const matchesTarget = (name: string): boolean => extractDropEnvelopeId(name, bucket) === envelopeId;
     if (parsed.mode === 'proxy') {
-      const listRes = await fetchImpl(`${parsed.proxyBase}/files?folder_id=${encodeURIComponent(parsed.folderId)}`);
+      const listRes = await fetchImpl(`${parsed.proxyBase}/files?folder_id=${encodeURIComponent(parsed.folderId)}`, {
+        redirect: 'error',
+      });
       if (!listRes.ok) return false;
       const listJson = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
       let deleted = false;
       for (const f of listJson.files ?? []) {
         if (!matchesTarget(f.name)) continue;
-        const delRes = await fetchImpl(`${parsed.proxyBase}/file?id=${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+        const delRes = await fetchImpl(`${parsed.proxyBase}/file?id=${encodeURIComponent(f.id)}`, {
+          method: 'DELETE',
+          redirect: 'error',
+        });
         if (delRes.ok) deleted = true;
       }
       return deleted;
@@ -260,7 +322,7 @@ export async function deleteFromDropRelay(
     const q = `'${parsed.folderId}' in parents and trashed = false`;
     const listRes = await fetchImpl(
       `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`,
-      { headers: { authorization: `Bearer ${auth.googleAccessToken}` } },
+      { headers: { authorization: `Bearer ${auth.googleAccessToken}` }, redirect: 'error' },
     );
     if (!listRes.ok) return false;
     const listJson = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
@@ -270,6 +332,7 @@ export async function deleteFromDropRelay(
       const delRes = await fetchImpl(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}`, {
         method: 'DELETE',
         headers: { authorization: `Bearer ${auth.googleAccessToken}` },
+        redirect: 'error',
       });
       if (delRes.ok) deleted = true;
     }

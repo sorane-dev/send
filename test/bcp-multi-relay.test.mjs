@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createFileBlobStore, createSqliteDeliveryThreadStore } from '../deploy/container/server.mjs';
-import { createFirestoreDeliveryThreadStore } from '../deploy/firebase/firestore-delivery-store.js';
+import { createKvRelayBundle, createMemoryKvBackend } from '../worker/kvs-store.js';
 import {
   createSignedManifest,
   decryptBlobBytes,
@@ -270,69 +270,8 @@ test('container SQLite DeliveryThreadStore persists threads and messages across 
   }
 });
 
-test('firebase Firestore DeliveryThreadStore creates, appends, invites, and queries threads', async () => {
-  const collections = new Map();
-  const getCol = (name) => {
-    if (!collections.has(name)) collections.set(name, new Map());
-    return collections.get(name);
-  };
-  const makeQuery = (colMap, filters = [], order = null) => ({
-    where(field, op, value) {
-      return makeQuery(colMap, [...filters, { field, op, value }], order);
-    },
-    orderBy(field, direction = 'asc') {
-      return makeQuery(colMap, filters, { field, direction });
-    },
-    async get() {
-      let rows = [...colMap.values()];
-      for (const f of filters) {
-        rows = rows.filter((r) => {
-          if (f.op === '==') return r[f.field] === f.value;
-          if (f.op === '>=') return Number(r[f.field]) >= Number(f.value);
-          if (f.op === 'array-contains') return Array.isArray(r[f.field]) && r[f.field].includes(f.value);
-          return false;
-        });
-      }
-      if (order) {
-        rows.sort((a, b) => (
-          order.direction === 'desc'
-            ? Number(b[order.field]) - Number(a[order.field])
-            : Number(a[order.field]) - Number(b[order.field])
-        ));
-      }
-      return { docs: rows.map((r) => ({ data: () => ({ ...r }) })) };
-    },
-  });
-  const mockDb = {
-    collection(name) {
-      const colMap = getCol(name);
-      return {
-        doc(id) {
-          return {
-            async get() {
-              const data = colMap.get(id);
-              return { exists: data !== undefined, data: () => (data ? { ...data } : undefined) };
-            },
-            async set(data, options) {
-              if (options?.merge && colMap.has(id)) {
-                colMap.set(id, { ...colMap.get(id), ...data });
-              } else {
-                colMap.set(id, { ...data });
-              }
-            },
-            async delete() {
-              colMap.delete(id);
-            },
-          };
-        },
-        where(field, op, value) {
-          return makeQuery(colMap, [{ field, op, value }]);
-        },
-      };
-    },
-  };
-
-  const threadStore = createFirestoreDeliveryThreadStore(mockDb);
+test('KVS DeliveryThreadStore creates, appends, invites, and queries threads', async () => {
+  const { threadStore } = createKvRelayBundle(createMemoryKvBackend());
   const alice = 'a'.repeat(64);
   const bob = 'b'.repeat(64);
   const carol = 'c'.repeat(64);

@@ -200,42 +200,59 @@ function randomHex(byteLen: number): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function sortJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = sortJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function canonicalJsonBytes(value: Record<string, unknown>): Uint8Array {
+  return enc.encode(JSON.stringify(sortJsonValue(value)));
+}
+
 function canonicalInviteBytes(
   inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'>,
 ): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: inv.schema,
-      invite_nonce: inv.invite_nonce,
-      inviter_channel_did: inv.inviter_channel_did,
-      inviter_manifest_seq: inv.inviter_manifest.seq,
-      inviter_manifest_proof: inv.inviter_manifest.proof,
-      kind: inv.kind,
-      privacy_tier: inv.privacy_tier,
-      expires_at: inv.expires_at,
-      max_uses: inv.max_uses,
-      requires_verified_anchor: inv.requires_verified_anchor,
-      requires_endorsement: inv.requires_endorsement,
-      require_oid4vp: inv.require_oid4vp ?? false,
-      accepted_vc_types: inv.accepted_vc_types ?? [],
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: inv.schema,
+    invite_nonce: inv.invite_nonce,
+    inviter_channel_did: inv.inviter_channel_did,
+    inviter_manifest_seq: inv.inviter_manifest.seq,
+    inviter_manifest_proof: inv.inviter_manifest.proof,
+    kind: inv.kind,
+    privacy_tier: inv.privacy_tier,
+    expires_at: inv.expires_at,
+    max_uses: inv.max_uses,
+    requires_verified_anchor: inv.requires_verified_anchor,
+    requires_endorsement: inv.requires_endorsement,
+    require_oid4vp: inv.require_oid4vp ?? false,
+    accepted_vc_types: inv.accepted_vc_types ?? [],
+  });
 }
 
 function canonicalAnchorBindingBytes(
   inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'>,
   anchorDid: string,
 ): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: 'sorane.delivery.channel.invite.anchor.v1',
-      anchor_did: anchorDid,
-      invite_nonce: inv.invite_nonce,
-      inviter_channel_did: inv.inviter_channel_did,
-      expires_at: inv.expires_at,
-      max_uses: inv.max_uses,
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: 'sorane.delivery.channel.invite.anchor.v1',
+    anchor_did: anchorDid,
+    invite_nonce: inv.invite_nonce,
+    inviter_channel_did: inv.inviter_channel_did,
+    expires_at: inv.expires_at,
+    max_uses: inv.max_uses,
+  });
 }
 
 function canonicalEndorsementBindingBytes(
@@ -243,60 +260,52 @@ function canonicalEndorsementBindingBytes(
   endorserChannelId: string,
   endorserDid: string,
 ): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: 'sorane.delivery.channel.invite.endorsement.v1',
-      endorser_channel_id: endorserChannelId,
-      endorser_did: endorserDid,
-      invite_nonce: inv.invite_nonce,
-      inviter_channel_did: inv.inviter_channel_did,
-      expires_at: inv.expires_at,
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: 'sorane.delivery.channel.invite.endorsement.v1',
+    endorser_channel_id: endorserChannelId,
+    endorser_did: endorserDid,
+    invite_nonce: inv.invite_nonce,
+    inviter_channel_did: inv.inviter_channel_did,
+    expires_at: inv.expires_at,
+  });
 }
 
 function canonicalInviteUpgradeBytes(resp: Omit<ChannelInviteUpgradeResponse, 'proof'>): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: resp.schema,
-      invite_nonce: resp.invite_nonce,
-      inviter_channel_did: resp.inviter_channel_did,
-      upgraded_channel_did: resp.upgraded_channel_did,
-      upgraded_manifest_proof: resp.upgraded_manifest.proof,
-      bound_responder_did: resp.bound_responder_did,
-      issued_at: resp.issued_at,
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: resp.schema,
+    invite_nonce: resp.invite_nonce,
+    inviter_channel_did: resp.inviter_channel_did,
+    upgraded_channel_did: resp.upgraded_channel_did,
+    upgraded_manifest_proof: resp.upgraded_manifest.proof,
+    bound_responder_did: resp.bound_responder_did,
+    issued_at: resp.issued_at,
+  });
 }
 
 function canonicalKnockBytes(req: Omit<ChannelKnockRequest, 'proof'>): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: req.schema,
-      knock_id: req.knock_id,
-      initiator_did: req.initiator_did,
-      initiator_channel_did: req.initiator_channel_did,
-      initiator_manifest_proof: req.initiator_manifest.proof,
-      target_anchor_did: req.target_anchor_did,
-      is_sensitive: req.is_sensitive,
-      created_at: req.created_at,
-      delegation_proof: req.delegation_vc?.proof.proofValue ?? null,
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: req.schema,
+    knock_id: req.knock_id,
+    initiator_did: req.initiator_did,
+    initiator_channel_did: req.initiator_channel_did,
+    initiator_manifest_proof: req.initiator_manifest.proof,
+    target_anchor_did: req.target_anchor_did,
+    is_sensitive: req.is_sensitive,
+    created_at: req.created_at,
+    delegation_proof: req.delegation_vc?.proof.proofValue ?? null,
+  });
 }
 
 function canonicalKnockUpgradeBytes(resp: Omit<ChannelKnockUpgradeResponse, 'proof'>): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: resp.schema,
-      knock_id: resp.knock_id,
-      responder_did: resp.responder_did,
-      responder_channel_did: resp.responder_channel_did,
-      responder_manifest_proof: resp.responder_manifest.proof,
-      bound_initiator_did: resp.bound_initiator_did,
-      issued_at: resp.issued_at,
-    }),
-  );
+  return canonicalJsonBytes({
+    schema: resp.schema,
+    knock_id: resp.knock_id,
+    responder_did: resp.responder_did,
+    responder_channel_did: resp.responder_channel_did,
+    responder_manifest_proof: resp.responder_manifest.proof,
+    bound_initiator_did: resp.bound_initiator_did,
+    issued_at: resp.issued_at,
+  });
 }
 
 // ============================================================================
@@ -534,7 +543,7 @@ export async function verifyChannelInvitation(
     if (!ch || ch.status !== 'active') {
       return { ok: false, reason: 'inactive_endorser_channel' };
     }
-    if (ch.peer_identity && ch.peer_identity.did !== endorsement.endorser_did) {
+    if (!ch.peer_identity || ch.peer_identity.did !== endorsement.endorser_did) {
       return { ok: false, reason: 'endorser_did_mismatch' };
     }
     try {
@@ -838,6 +847,7 @@ export async function verifyProxyChannelDelegation(
   targetAnchorDid: string,
   initiatorManifest: EndpointManifest,
   nowSec = Math.floor(Date.now() / 1000),
+  principalManifest?: EndpointManifest,
 ): Promise<{ ok: boolean; reason?: string; principalDid?: string }> {
   const verified = await verifyAgentDelegationCredential(vc, {
     nowMs: nowSec * 1000,
@@ -853,11 +863,32 @@ export async function verifyProxyChannelDelegation(
   if (!allowedAnchors || allowedAnchors.length === 0 || !allowedAnchors.includes(targetAnchorDid)) {
     return { ok: false, reason: 'target_anchor_mismatch' };
   }
-  const hasPrincipalKey = initiatorManifest.encryption_keys.some(
+  const activePrincipalKeys = initiatorManifest.encryption_keys.filter(
     (k) => k.status !== 'retiring' && k.role === 'principal',
   );
-  if (!hasPrincipalKey) {
+  if (activePrincipalKeys.length === 0) {
     return { ok: false, reason: 'principal_encryption_key_missing' };
+  }
+  if (principalManifest) {
+    if (principalManifest.subject_did !== verified.principalDid) {
+      return { ok: false, reason: 'principal_manifest_did_mismatch' };
+    }
+    try {
+      await verifySignedManifest(principalManifest, nowSec);
+    } catch {
+      return { ok: false, reason: 'invalid_principal_manifest' };
+    }
+    const principalKeyFingerprints = new Set(
+      principalManifest.encryption_keys
+        .filter((k) => k.status !== 'retiring')
+        .map((k) => JSON.stringify(sortJsonValue(k.publicKeyJwk))),
+    );
+    const boundToPrincipal = activePrincipalKeys.some((k) =>
+      principalKeyFingerprints.has(JSON.stringify(sortJsonValue(k.publicKeyJwk))),
+    );
+    if (!boundToPrincipal) {
+      return { ok: false, reason: 'principal_encryption_key_unbound' };
+    }
   }
   return { ok: true, principalDid: verified.principalDid };
 }
@@ -922,16 +953,16 @@ export interface ContactGraphStore {
 
 const DEFAULT_CONTACT_GRAPH_STORAGE_KEY = 'sorane.delivery.contactGraph.v1';
 
+/**
+ * Creates a Contact / Channel graph store. Defaults to memory-only (`storage = null`) so channel
+ * private keys are never silently written in plaintext to `localStorage`; pass an encrypted
+ * storage adapter when persistence is needed.
+ */
 export function createContactGraphStore(
-  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null = null,
   storageKey = DEFAULT_CONTACT_GRAPH_STORAGE_KEY,
 ): ContactGraphStore {
-  const targetStorage =
-    storage === undefined
-      ? typeof localStorage !== 'undefined'
-        ? localStorage
-        : null
-      : storage;
+  const targetStorage = storage;
 
   const contacts = new Map<string, ContactRecord>();
   const channels = new Map<string, ChannelRecord>();
@@ -970,6 +1001,21 @@ export function createContactGraphStore(
     }
   };
 
+  const assertActiveBucketDisjoint = (candidate: ChannelRecord): void => {
+    if (!canAcceptDelivery(candidate)) return;
+    for (const existing of channels.values()) {
+      if (
+        existing.channel_id !== candidate.channel_id &&
+        existing.my_identity.bucket === candidate.my_identity.bucket &&
+        canAcceptDelivery(existing)
+      ) {
+        throw new Error(
+          `Pairwise bucket ${candidate.my_identity.bucket} is already bound to active channel ${existing.channel_id}`,
+        );
+      }
+    }
+  };
+
   return {
     upsertContact(contact) {
       contacts.set(contact.contact_id, contact);
@@ -983,18 +1029,7 @@ export function createContactGraphStore(
     },
     addChannel(channel) {
       // Enforce pairwise bucket disjointness across distinct active channels
-      for (const existing of channels.values()) {
-        if (
-          existing.channel_id !== channel.channel_id &&
-          existing.my_identity.bucket === channel.my_identity.bucket &&
-          canAcceptDelivery(existing) &&
-          canAcceptDelivery(channel)
-        ) {
-          throw new Error(
-            `Pairwise bucket ${channel.my_identity.bucket} is already bound to active channel ${existing.channel_id}`,
-          );
-        }
-      }
+      assertActiveBucketDisjoint(channel);
       channels.set(channel.channel_id, channel);
       persist();
     },
@@ -1078,6 +1113,7 @@ export function createContactGraphStore(
       for (const rch of remote.channels) {
         const local = channels.get(rch.channel_id);
         if (!local) {
+          assertActiveBucketDisjoint(rch);
           channels.set(rch.channel_id, rch);
         } else {
           // Theorem: channel_sync_revocation_wins & Join-Semilattice convergence
@@ -1091,7 +1127,7 @@ export function createContactGraphStore(
                 }
               : local.invite_state ?? rch.invite_state;
           const newer = rch.updated_at > local.updated_at ? rch : local;
-          channels.set(rch.channel_id, {
+          const merged: ChannelRecord = {
             ...newer,
             status: mergedStatus,
             ...(mergedMute ? { mute: mergedMute } : {}),
@@ -1101,7 +1137,9 @@ export function createContactGraphStore(
               mergedStatus === 'revoked'
                 ? local.revoked_at ?? rch.revoked_at ?? Math.max(local.updated_at, rch.updated_at)
                 : undefined,
-          });
+          };
+          assertActiveBucketDisjoint(merged);
+          channels.set(rch.channel_id, merged);
         }
       }
       persist();

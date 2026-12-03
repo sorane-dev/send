@@ -14,13 +14,41 @@ export interface GitMirrorTarget {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-const SAFE_HOST_RE = /^[a-z0-9.-]{1,120}$/i;
+const SAFE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
-export function normalizeGitHost(kind: GitProviderKind, host?: string): string {
+function isBlockedGitHost(host: string): boolean {
+  const h = host.replace(/\.+$/, '').toLowerCase();
+  if (
+    h === 'localhost'
+    || h.endsWith('.localhost')
+    || h.endsWith('.local')
+    || h.endsWith('.internal')
+    || h === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+  // Reject IPv4 literals (including private, loopback, link-local, metadata, or raw IPs)
+  if (/^\d+(?:\.\d+){0,3}$/.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+export function normalizeGitHost(
+  kind: GitProviderKind,
+  host?: string,
+  allowedHosts?: readonly string[],
+): string {
   const fallback = kind === 'github' ? 'github.com' : 'gitlab.com';
-  const trimmed = (host ?? fallback).trim().toLowerCase();
-  if (!SAFE_HOST_RE.test(trimmed)) {
-    throw new Error(`Invalid git provider host: ${trimmed}`);
+  const trimmed = (host ?? fallback).trim().replace(/\.+$/, '').toLowerCase();
+  if (!SAFE_HOST_RE.test(trimmed) || isBlockedGitHost(trimmed)) {
+    throw new Error(`Invalid or blocked git provider host: ${trimmed}`);
+  }
+  if (allowedHosts && allowedHosts.length > 0) {
+    const allowed = new Set(allowedHosts.map((h) => h.trim().replace(/\.+$/, '').toLowerCase()));
+    if (!allowed.has(trimmed)) {
+      throw new Error(`Untrusted git provider host: ${trimmed}`);
+    }
   }
   return trimmed;
 }

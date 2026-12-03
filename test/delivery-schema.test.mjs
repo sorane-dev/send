@@ -930,3 +930,49 @@ test('KeySuccessionCert rotates root DID via POST /manifests/{key_hash}/succeed 
   assert.equal(migrated?.did, newDid);
   assert.equal(vault.get('github:example-org')?.did, newDid);
 });
+
+test('Schema AliasKey uses anyOf (no overlapping oneOf rejection) and openDeliveryEnvelope normalizes legacy nested body', async () => {
+  const schema = JSON.parse(readFileSync(new URL('../docs/schemas/delivery-protocol-v2.schema.json', import.meta.url), 'utf8'));
+  assert.equal(schema.$id, 'https://send.sorane.dev/schemas/delivery-protocol-v2.schema.json');
+  assert.ok(Array.isArray(schema.$defs.AliasKey.anyOf), 'AliasKey must use anyOf rather than overlapping oneOf');
+  assert.equal(schema.$defs.AliasKey.oneOf, undefined);
+  assert.ok(schema.$defs.ChannelInvitation, 'Social Graph ChannelInvitation must be present in schema $defs');
+
+  const aliasPatterns = schema.$defs.AliasKey.anyOf.map((branch) => new RegExp(branch.pattern));
+  for (const sample of ['github:octocat', 'gitlab:team-a', 'corp:jp:1234567890123', `person:blind:${'a'.repeat(64)}`, 'local:alice']) {
+    assert.ok(aliasPatterns.some((re) => re.test(sample)), `AliasKey schema must accept ${sample}`);
+  }
+
+  // Backward compatibility: openDeliveryEnvelope normalizes legacy nested body: { type, ... } to canonical flat fields
+  const senderKp = await generateSigningKeyPair();
+  const recipientKp = await generateSigningKeyPair();
+  const recipientEnc = await generateEncryptionKeyPair('#enc-compat');
+  const recipientManifest = await createSignedManifest({
+    rootPrivateJwk: recipientKp.privateJwk,
+    rootPublicJwk: recipientKp.publicJwk,
+    encryptionKeys: [{ id: recipientEnc.id, alg: recipientEnc.alg, publicKeyJwk: recipientEnc.publicJwk }],
+    relays: [{ priority: 1, url: 'https://relay.example.jp/api/delivery/v1', provider: 'cloudflare' }],
+    seq: 1,
+  });
+
+  const legacySealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: senderKp.privateJwk,
+    senderPublicJwk: senderKp.publicJwk,
+    recipientManifest,
+    docId: 'doc-legacy-body',
+    contentType: 'text/plain',
+    payload: {
+      kind: 'note',
+      filename: 'legacy.txt',
+      body: { type: 'text', text: 'hello from legacy nested wire format' },
+    },
+  });
+  const opened = await openDeliveryEnvelope(legacySealed.envelope, {
+    recipientDid: recipientManifest.subject_did,
+    recipientPrivateJwk: recipientEnc.privateJwk,
+    recipientKeyId: recipientEnc.id,
+  });
+  assert.equal(opened.payload.kind, 'note');
+  assert.equal(opened.payload.text, 'hello from legacy nested wire format');
+});
+
