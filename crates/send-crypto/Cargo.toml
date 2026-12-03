@@ -4,6 +4,9 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+test-certs = []
+
 [dependencies]
 aes-gcm.workspace = true
 base64ct.workspace = true

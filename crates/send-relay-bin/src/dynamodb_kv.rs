@@ -190,6 +190,7 @@ impl DynamoDbKvBackend {
     pub fn new(config: DynamoDbKvConfig) -> Result<Self, StoreError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(Self {
@@ -255,6 +256,12 @@ impl DynamoDbKvBackend {
                 .send()
                 .await
                 .map_err(|e| StoreError::Internal(format!("AWS IMDSv2 role failed: {e}")))?;
+            if !role_res.status().is_success() {
+                return Err(StoreError::Internal(format!(
+                    "AWS IMDSv2 role returned {}",
+                    role_res.status()
+                )));
+            }
             let role_text = role_res
                 .text()
                 .await
@@ -274,6 +281,12 @@ impl DynamoDbKvBackend {
                 .send()
                 .await
                 .map_err(|e| StoreError::Internal(format!("AWS IMDSv2 creds failed: {e}")))?;
+            if !cred_res.status().is_success() {
+                return Err(StoreError::Internal(format!(
+                    "AWS IMDSv2 creds returned {}",
+                    cred_res.status()
+                )));
+            }
             cred_res
                 .json()
                 .await
@@ -517,37 +530,59 @@ impl KvBackend for DynamoDbKvBackend {
         expr_values.insert(":pk".into(), json!({ "S": pk }));
         let mut extra_lte: Option<&str> = None;
 
-        let key_cond = match (&opts.gte_sk, &opts.gt_sk, &opts.lte_sk) {
-            (Some(gte), _, Some(lte)) => {
+        // Pick the stricter lower bound when both gte_sk and gt_sk are provided (e.g. inbox since + cursor).
+        enum Lower<'a> {
+            None,
+            Gte(&'a str),
+            Gt(&'a str),
+        }
+        let lower = match (opts.gte_sk.as_deref(), opts.gt_sk.as_deref()) {
+            (Some(gte), Some(gt)) => {
+                if gt >= gte {
+                    Lower::Gt(gt)
+                } else {
+                    Lower::Gte(gte)
+                }
+            }
+            (Some(gte), None) => Lower::Gte(gte),
+            (None, Some(gt)) => Lower::Gt(gt),
+            (None, None) => Lower::None,
+        };
+
+        let key_cond = match (lower, opts.lte_sk.as_deref()) {
+            (Lower::Gte(gte), Some(lte)) => {
                 expr_values.insert(":gte".into(), json!({ "S": gte }));
                 expr_values.insert(":lte".into(), json!({ "S": lte }));
                 "pk = :pk AND sk BETWEEN :gte AND :lte"
             }
-            (None, Some(gt), Some(lte)) => {
+            (Lower::Gt(gt), Some(lte)) => {
                 expr_values.insert(":gt".into(), json!({ "S": gt }));
-                extra_lte = Some(lte.as_str());
+                extra_lte = Some(lte);
                 "pk = :pk AND sk > :gt"
             }
-            (Some(gte), _, None) => {
+            (Lower::Gte(gte), None) => {
                 expr_values.insert(":gte".into(), json!({ "S": gte }));
                 "pk = :pk AND sk >= :gte"
             }
-            (None, Some(gt), None) => {
+            (Lower::Gt(gt), None) => {
                 expr_values.insert(":gt".into(), json!({ "S": gt }));
                 "pk = :pk AND sk > :gt"
             }
-            (None, None, Some(lte)) => {
+            (Lower::None, Some(lte)) => {
                 expr_values.insert(":lte".into(), json!({ "S": lte }));
                 "pk = :pk AND sk <= :lte"
             }
-            (None, None, None) => "pk = :pk",
+            (Lower::None, None) => "pk = :pk",
         };
 
         let mut out = Vec::new();
         let mut last_key: Option<Value> = None;
         let page_limit = opts.limit.saturating_mul(2).clamp(opts.limit, 512);
 
-        while out.len() < opts.limit {
+        for _ in 0..32 {
+            if out.len() >= opts.limit {
+                break;
+            }
             let mut body = Map::new();
             body.insert("TableName".into(), json!(self.config.table_name));
             body.insert("KeyConditionExpression".into(), json!(key_cond));

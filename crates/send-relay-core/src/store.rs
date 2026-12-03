@@ -18,8 +18,8 @@ pub const CHALLENGE_TTL_MS: u64 = 5 * 60 * 1000;
 pub const DEFAULT_DELIVERY_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_SUBS_PER_BUCKET: usize = 8;
 pub const INBOX_PAGE_SIZE: usize = 8;
-pub const MAX_ENVELOPES_PER_BUCKET: usize = 1000;
-pub const MAX_FALLBACK_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ENVELOPES_PER_BUCKET: usize = 256;
+pub const MAX_FALLBACK_BLOB_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_THREAD_PARTICIPANTS: usize = 16;
 pub const MAX_THREAD_MESSAGES: usize = 200;
 
@@ -27,8 +27,44 @@ pub const MAX_THREAD_MESSAGES: usize = 200;
 pub enum StoreError {
     #[error("receipt ownership conflict")]
     ReceiptConflict,
+    #[error("inbox quota exceeded")]
+    InboxQuotaExceeded,
     #[error("internal storage error: {0}")]
     Internal(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccountBindingRecord {
+    pub subject: String,
+    pub provider: String,
+    pub host: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_domain: Option<String>,
+    pub did: DidJwk,
+    pub key_hash: KeyHash,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StorageBucketRecord {
+    pub storage_id: String,
+    pub owner: KeyHash,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    pub path_style: bool,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +126,7 @@ pub enum BlobAckOutcome {
 pub enum NotificationChannel {
     WebPush,
     Webhook,
+    EmailGateway,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -306,12 +343,57 @@ pub trait RelayStore: Send + Sync {
     ) -> Result<Option<DeliveryReceiptRecord>, StoreError>;
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError>;
+    async fn force_bind_alias(
+        &self,
+        record: AliasBindingRecord,
+    ) -> Result<AliasBindingRecord, StoreError> {
+        match self.bind_alias(record).await? {
+            AliasBindOutcome::Bound(rec) => Ok(rec),
+            AliasBindOutcome::Conflict { .. } => Err(StoreError::Internal(
+                "force_bind_alias not implemented".into(),
+            )),
+        }
+    }
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError>;
     async fn delete_alias(
         &self,
         alias_key: &str,
         requester_did: &DidJwk,
     ) -> Result<AliasDeleteOutcome, StoreError>;
+
+    async fn bind_account(&self, _record: AccountBindingRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn get_account(
+        &self,
+        _subject: &str,
+    ) -> Result<Option<AccountBindingRecord>, StoreError> {
+        Ok(None)
+    }
+
+    async fn put_storage_bucket(&self, _record: StorageBucketRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn list_storage_buckets(
+        &self,
+        _owner: &KeyHash,
+    ) -> Result<Vec<StorageBucketRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+    async fn get_storage_bucket(
+        &self,
+        _owner: &KeyHash,
+        _storage_id: &str,
+    ) -> Result<Option<StorageBucketRecord>, StoreError> {
+        Ok(None)
+    }
+    async fn delete_storage_bucket(
+        &self,
+        _owner: &KeyHash,
+        _storage_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError>;
     async fn record_oid4vp_nonce_with_ttl(
@@ -381,6 +463,8 @@ struct MemState {
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
     receipts: HashMap<EnvelopeId, DeliveryReceiptRecord>,
     aliases: HashMap<String, AliasBindingRecord>,
+    accounts: HashMap<String, AccountBindingRecord>,
+    storage_buckets: HashMap<(KeyHash, String), StorageBucketRecord>,
     oid4vp_nonces: HashMap<String, u64>,
     threads: HashMap<String, DeliveryThreadRecord>,
     thread_messages: HashMap<String, Vec<DeliveryThreadMessage>>,
@@ -521,22 +605,36 @@ impl RelayStore for MemoryRelayStore {
         now_ms: u64,
     ) -> Result<(Vec<EnvelopeId>, Vec<EnvelopeId>), StoreError> {
         let mut st = self.state.lock().unwrap();
-        let mut accepted = Vec::new();
+        let current_count = st
+            .envelopes
+            .values()
+            .filter(|e| &e.recipient_bucket == recipient_bucket)
+            .count();
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
         let mut duplicates = Vec::new();
         for (id, cose_bytes) in items {
-            if let std::collections::hash_map::Entry::Vacant(e) =
-                st.envelopes.entry((*recipient_bucket, id))
-            {
-                e.insert(StoredEnvelope {
+            if st.envelopes.contains_key(&(*recipient_bucket, id)) || !seen.insert(id) {
+                duplicates.push(id);
+            } else {
+                pending.push((id, cose_bytes));
+            }
+        }
+        if current_count + pending.len() > MAX_ENVELOPES_PER_BUCKET {
+            return Err(StoreError::InboxQuotaExceeded);
+        }
+        let mut accepted = Vec::with_capacity(pending.len());
+        for (id, cose_bytes) in pending {
+            st.envelopes.insert(
+                (*recipient_bucket, id),
+                StoredEnvelope {
                     envelope_id: id,
                     recipient_bucket: *recipient_bucket,
                     cose_bytes,
                     received_at: now_ms,
-                });
-                accepted.push(id);
-            } else {
-                duplicates.push(id);
-            }
+                },
+            );
+            accepted.push(id);
         }
         Ok((accepted, duplicates))
     }
@@ -812,6 +910,15 @@ impl RelayStore for MemoryRelayStore {
         Ok(AliasBindOutcome::Bound(record))
     }
 
+    async fn force_bind_alias(
+        &self,
+        record: AliasBindingRecord,
+    ) -> Result<AliasBindingRecord, StoreError> {
+        let mut s = self.state.lock().unwrap();
+        s.aliases.insert(record.alias_key.clone(), record.clone());
+        Ok(record)
+    }
+
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError> {
         Ok(self.state.lock().unwrap().aliases.get(alias_key).cloned())
     }
@@ -830,6 +937,79 @@ impl RelayStore for MemoryRelayStore {
         }
         s.aliases.remove(alias_key);
         Ok(AliasDeleteOutcome::Deleted)
+    }
+
+    async fn bind_account(&self, record: AccountBindingRecord) -> Result<(), StoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .accounts
+            .insert(record.subject.clone(), record);
+        Ok(())
+    }
+
+    async fn get_account(
+        &self,
+        subject: &str,
+    ) -> Result<Option<AccountBindingRecord>, StoreError> {
+        Ok(self.state.lock().unwrap().accounts.get(subject).cloned())
+    }
+
+    async fn put_storage_bucket(&self, record: StorageBucketRecord) -> Result<(), StoreError> {
+        let mut s = self.state.lock().unwrap();
+        if record.is_default {
+            for ((owner, _), existing) in s.storage_buckets.iter_mut() {
+                if owner == &record.owner {
+                    existing.is_default = false;
+                }
+            }
+        }
+        s.storage_buckets
+            .insert((record.owner, record.storage_id.clone()), record);
+        Ok(())
+    }
+
+    async fn list_storage_buckets(
+        &self,
+        owner: &KeyHash,
+    ) -> Result<Vec<StorageBucketRecord>, StoreError> {
+        let s = self.state.lock().unwrap();
+        let mut out: Vec<_> = s
+            .storage_buckets
+            .iter()
+            .filter(|((o, _), _)| o == owner)
+            .map(|(_, v)| v.clone())
+            .collect();
+        out.sort_by_key(|r| r.created_at);
+        Ok(out)
+    }
+
+    async fn get_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<Option<StorageBucketRecord>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .storage_buckets
+            .get(&(*owner, storage_id.to_owned()))
+            .cloned())
+    }
+
+    async fn delete_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .storage_buckets
+            .remove(&(*owner, storage_id.to_owned()))
+            .is_some())
     }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
@@ -1150,7 +1330,9 @@ mod tests {
                 provider: None,
                 issuer: None,
                 subject: None,
+                format: None,
                 verified_at: 1,
+                credential_digest: None,
             },
             updated_at: 1,
         };

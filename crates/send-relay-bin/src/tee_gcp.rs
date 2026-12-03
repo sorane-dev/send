@@ -74,6 +74,7 @@ impl ConfidentialSpaceAttestationProvider {
     pub fn new(config: ConfidentialSpaceConfig) -> Result<Self, String> {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { client, config })
@@ -136,27 +137,38 @@ fn extract_oidc_token(raw: &str) -> String {
 
 #[cfg(unix)]
 async fn fetch_unix_socket_token(socket_path: &str, payload: &Value) -> Result<String, String> {
+    const MAX_TEE_RESPONSE_BYTES: u64 = 256 * 1024;
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let mut stream = tokio::net::UnixStream::connect(socket_path)
-        .await
-        .map_err(|e| format!("connect Confidential Space socket {socket_path}: {e}"))?;
-    let req = format!(
-        "POST /v1/token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("write socket headers: {e}"))?;
-    stream
-        .write_all(&body)
-        .await
-        .map_err(|e| format!("write socket body: {e}"))?;
-    let mut resp = Vec::new();
-    stream
-        .read_to_end(&mut resp)
-        .await
-        .map_err(|e| format!("read socket response: {e}"))?;
+    let timeout = Duration::from_secs(10);
+    let resp = tokio::time::timeout(timeout, async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| format!("connect Confidential Space socket {socket_path}: {e}"))?;
+        let req = format!(
+            "POST /v1/token HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write socket headers: {e}"))?;
+        stream
+            .write_all(&body)
+            .await
+            .map_err(|e| format!("write socket body: {e}"))?;
+        let mut resp = Vec::new();
+        stream
+            .take(MAX_TEE_RESPONSE_BYTES + 1)
+            .read_to_end(&mut resp)
+            .await
+            .map_err(|e| format!("read socket response: {e}"))?;
+        if resp.len() as u64 > MAX_TEE_RESPONSE_BYTES {
+            return Err("teeserver.sock response exceeded maximum size".to_owned());
+        }
+        Ok::<Vec<u8>, String>(resp)
+    })
+    .await
+    .map_err(|_| "Confidential Space socket request timed out".to_owned())??;
     let text = String::from_utf8(resp).map_err(|e| format!("utf8 socket response: {e}"))?;
     let (head, body_part) = text
         .split_once("\r\n\r\n")
@@ -246,30 +258,43 @@ impl GcpKmsTeeUnwrapConfig {
 
 /// Exchanges a Confidential Space TEE OIDC attestation token for a short-lived GCP STS token
 /// and calls Cloud KMS `:decrypt`, returning the plaintext inside a `ZeroizedSecret`.
+fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to an initialized u8.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub async fn unwrap_secret_via_gcp_kms(
     attestation: &ConfidentialSpaceAttestationProvider,
     kms_cfg: &GcpKmsTeeUnwrapConfig,
     ciphertext_b64: &str,
 ) -> Result<ZeroizedSecret, String> {
-    let oidc_token = attestation
-        .fetch_oidc_token(&kms_cfg.wif_audience, &[])
-        .await?;
+    let oidc_token = ZeroizedSecret::new(
+        attestation
+            .fetch_oidc_token(&kms_cfg.wif_audience, &[])
+            .await?,
+    );
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
 
     // 1. Exchange TEE OIDC token via GCP Security Token Service (Workload Identity Federation)
+    let sts_body = json!({
+        "audience": kms_cfg.wif_audience,
+        "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
+        "subjectToken": oidc_token.expose(),
+    });
+    drop(oidc_token);
     let sts_res = client
         .post(&kms_cfg.sts_endpoint)
-        .json(&json!({
-            "audience": kms_cfg.wif_audience,
-            "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
-            "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
-            "scope": "https://www.googleapis.com/auth/cloud-platform",
-            "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
-            "subjectToken": oidc_token,
-        }))
+        .json(&sts_body)
         .send()
         .await
         .map_err(|e| format!("GCP STS token exchange failed: {e}"))?;
@@ -279,10 +304,13 @@ pub async fn unwrap_secret_via_gcp_kms(
         return Err(format!("GCP STS token exchange failed ({st}): {text}"));
     }
     let sts_json: Value = sts_res.json().await.map_err(|e| e.to_string())?;
-    let access_token = sts_json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "GCP STS response missing access_token".to_owned())?;
+    let access_token = ZeroizedSecret::new(
+        sts_json
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "GCP STS response missing access_token".to_owned())?
+            .to_owned(),
+    );
 
     // 2. Call Cloud KMS :decrypt with the attestation-gated access token
     let kms_url = format!(
@@ -292,25 +320,40 @@ pub async fn unwrap_secret_via_gcp_kms(
     );
     let kms_res = client
         .post(&kms_url)
-        .bearer_auth(access_token)
+        .bearer_auth(access_token.expose())
         .json(&json!({ "ciphertext": ciphertext_b64.trim() }))
         .send()
         .await
-        .map_err(|e| format!("Cloud KMS decrypt failed: {e}"))?;
+        .map_err(|e| format!("Cloud KMS decrypt failed: {e}"));
+    drop(access_token);
+    let kms_res = kms_res?;
     if !kms_res.status().is_success() {
         let st = kms_res.status();
         let text = kms_res.text().await.unwrap_or_default();
         return Err(format!("Cloud KMS decrypt failed ({st}): {text}"));
     }
     let kms_json: Value = kms_res.json().await.map_err(|e| e.to_string())?;
-    let plaintext_b64 = kms_json
-        .get("plaintext")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Cloud KMS decrypt response missing plaintext".to_owned())?;
-    let plaintext_bytes = Base64::decode_vec(plaintext_b64.trim())
+    let plaintext_b64 = ZeroizedSecret::new(
+        kms_json
+            .get("plaintext")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Cloud KMS decrypt response missing plaintext".to_owned())?
+            .trim()
+            .to_owned(),
+    );
+    let mut plaintext_bytes = Base64::decode_vec(plaintext_b64.expose())
         .map_err(|e| format!("decode KMS plaintext base64: {e}"))?;
-    let plaintext_str = String::from_utf8(plaintext_bytes)
-        .map_err(|e| format!("KMS plaintext is not valid UTF-8: {e}"))?;
+    drop(plaintext_b64);
+    let plaintext_str = match String::from_utf8(plaintext_bytes.clone()) {
+        Ok(s) => {
+            wipe_bytes(&mut plaintext_bytes);
+            s
+        }
+        Err(e) => {
+            wipe_bytes(&mut plaintext_bytes);
+            return Err(format!("KMS plaintext is not valid UTF-8: {e}"));
+        }
+    };
     Ok(ZeroizedSecret::new(plaintext_str))
 }
 

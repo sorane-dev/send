@@ -206,17 +206,112 @@ pub fn sign_aws_sigv4_request(
 
 fn parse_origin_and_host(endpoint: &str) -> Result<(String, String, String), SigV4Error> {
     let trimmed = endpoint.trim_end_matches('/');
-    let (scheme, rest) = trimmed
+    let (scheme_raw, rest) = trimmed
         .split_once("://")
         .ok_or_else(|| SigV4Error::InvalidEndpoint(endpoint.into()))?;
-    let (host, base_path) = match rest.split_once('/') {
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (host_raw, base_path) = match rest.split_once('/') {
         Some((h, p)) => (h, format!("/{}", p.trim_end_matches('/'))),
         None => (rest, String::new()),
     };
-    if host.is_empty() {
+    if host_raw.is_empty() {
         return Err(SigV4Error::InvalidEndpoint(endpoint.into()));
     }
-    Ok((format!("{scheme}://{host}"), host.to_owned(), base_path))
+    let host_lower = host_raw.to_ascii_lowercase();
+    let host = if scheme == "https" && host_lower.ends_with(":443") {
+        host_lower.trim_end_matches(":443").to_owned()
+    } else if scheme == "http" && host_lower.ends_with(":80") {
+        host_lower.trim_end_matches(":80").to_owned()
+    } else {
+        host_lower
+    };
+    Ok((format!("{scheme}://{host}"), host, base_path))
+}
+
+/// Signs an S3 request with optional query parameters (e.g. `?uploads=`, `?uploadId=...`) for
+/// server-side Multipart orchestration (`CreateMultipartUpload`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `DELETE`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_request_with_query(
+    config: &S3PresignConfig,
+    method: &str,
+    key: &str,
+    query_params: &BTreeMap<String, String>,
+    extra_headers: &BTreeMap<String, String>,
+    body: &[u8],
+    now_ms: u64,
+) -> Result<SignedAwsRequest, SigV4Error> {
+    let (date_stamp, amz_date) = format_amz_date(now_ms / 1000);
+    let scope = format!("{date_stamp}/{}/s3/aws4_request", config.region);
+
+    let (base_origin, base_host, base_path) = parse_origin_and_host(&config.endpoint)?;
+    let clean_key = key.trim_start_matches('/');
+    let (origin, host, canonical_uri) = if config.force_path_style {
+        let raw_path = format!("{base_path}/{}/{clean_key}", config.bucket);
+        (base_origin, base_host, encode_s3_path(&raw_path))
+    } else {
+        let scheme = base_origin.split("://").next().unwrap_or("https");
+        let h = format!("{}.{base_host}", config.bucket);
+        (
+            format!("{scheme}://{h}"),
+            h,
+            encode_s3_path(&format!("/{clean_key}")),
+        )
+    };
+
+    let payload_hash = hex::encode(Sha256::digest(body));
+    let mut norm_headers = BTreeMap::new();
+    norm_headers.insert("host".to_owned(), host);
+    norm_headers.insert("x-amz-date".to_owned(), amz_date.clone());
+    norm_headers.insert("x-amz-content-sha256".to_owned(), payload_hash.clone());
+    for (k, v) in extra_headers {
+        let lower = k.trim().to_lowercase();
+        if !lower.is_empty() && lower != "host" {
+            norm_headers.insert(lower, v.trim().to_owned());
+        }
+    }
+
+    let signed_headers_list = norm_headers.keys().cloned().collect::<Vec<_>>().join(";");
+    let canonical_headers = norm_headers
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
+
+    let canonical_query = query_params
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_rfc3986(k), encode_rfc3986(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_list}\n{payload_hash}"
+    );
+    let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+    let signing_key = derive_signing_key(&config.secret_access_key, &date_stamp, &config.region)?;
+    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes())?);
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers_list}, Signature={signature}",
+        config.access_key_id
+    );
+
+    let mut out_headers = BTreeMap::new();
+    for (k, v) in norm_headers {
+        if k != "host" {
+            out_headers.insert(k, v);
+        }
+    }
+    out_headers.insert("authorization".to_owned(), authorization);
+
+    let url = if canonical_query.is_empty() {
+        format!("{origin}{canonical_uri}")
+    } else {
+        format!("{origin}{canonical_uri}?{canonical_query}")
+    };
+    Ok(SignedAwsRequest {
+        url,
+        headers: out_headers,
+    })
 }
 
 pub fn presign_s3_url(

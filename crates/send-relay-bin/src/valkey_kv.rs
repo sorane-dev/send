@@ -102,30 +102,44 @@ redis.call('ZREM', KEYS[2], ARGV[1])
 return 1";
 
 const LUA_QUERY_RANGE: &str = "-- sdd_kv:query_range
-local sks
-if ARGV[4] == '1' then
-  sks = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[2], ARGV[3])
-else
-  sks = redis.call('ZREVRANGEBYLEX', KEYS[1], ARGV[3], ARGV[2])
-end
 local limit = tonumber(ARGV[5])
 local now = tonumber(ARGV[6])
 local out = {}
-for _, sk in ipairs(sks) do
-  local ik = ARGV[1] .. sk
-  local f = redis.call('HMGET', ik, 'pk', 'sk', 'rev', 'val', 'exp')
-  if not f[3] then
-    redis.call('ZREM', KEYS[1], sk)
+if limit <= 0 then return out end
+local batch = math.min(256, math.max(limit * 2, 32))
+local max_scan = math.max(limit * 8, 512)
+local offset = 0
+local scanned = 0
+while #out < limit and scanned < max_scan do
+  local sks
+  if ARGV[4] == '1' then
+    sks = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[2], ARGV[3], 'LIMIT', offset, batch)
   else
-    local exp = f[5] and tonumber(f[5]) or nil
-    if exp and exp <= now then
-      redis.call('DEL', ik)
+    sks = redis.call('ZREVRANGEBYLEX', KEYS[1], ARGV[3], ARGV[2], 'LIMIT', offset, batch)
+  end
+  if #sks == 0 then break end
+  local removed = 0
+  for _, sk in ipairs(sks) do
+    scanned = scanned + 1
+    local ik = ARGV[1] .. sk
+    local f = redis.call('HMGET', ik, 'pk', 'sk', 'rev', 'val', 'exp')
+    if not f[3] then
       redis.call('ZREM', KEYS[1], sk)
+      removed = removed + 1
     else
-      table.insert(out, { f[1], f[2], f[3], f[4], f[5] or '' })
-      if #out >= limit then break end
+      local exp = f[5] and tonumber(f[5]) or nil
+      if exp and exp <= now then
+        redis.call('DEL', ik)
+        redis.call('ZREM', KEYS[1], sk)
+        removed = removed + 1
+      else
+        table.insert(out, { f[1], f[2], f[3], f[4], f[5] or '' })
+        if #out >= limit then break end
+      end
     end
   end
+  if #sks < batch then break end
+  offset = offset + (#sks - removed)
 end
 return out";
 
@@ -159,6 +173,11 @@ else
 end
 redis.call('ZADD', KEYS[2], 0, ARGV[2])
 return tostring(next_val)";
+
+const MAX_RESP_BULK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESP_ARRAY_LEN: usize = 10_000;
+const MAX_RESP_DEPTH: usize = 8;
+const VALKEY_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct ValkeyKvConfig {
@@ -246,12 +265,27 @@ async fn read_crlf_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<St
     if n == 0 {
         return Err(StoreError::Internal("Valkey unexpected EOF".into()));
     }
+    if line.len() > 64 * 1024 {
+        return Err(StoreError::Internal("Valkey RESP line too long".into()));
+    }
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 async fn read_resp<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> Result<RespValue, StoreError> {
+    read_resp_depth(reader, 0).await
+}
+
+async fn read_resp_depth<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+    depth: usize,
+) -> Result<RespValue, StoreError> {
+    if depth > MAX_RESP_DEPTH {
+        return Err(StoreError::Internal(
+            "Valkey RESP nesting depth exceeded".into(),
+        ));
+    }
     let line = read_crlf_line(reader).await?;
     let mut chars = line.chars();
     let Some(prefix) = chars.next() else {
@@ -274,12 +308,19 @@ async fn read_resp<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             if len < 0 {
                 return Ok(RespValue::Null);
             }
-            let mut buf = vec![0u8; len as usize + 2];
+            let len_usize = usize::try_from(len)
+                .map_err(|_| StoreError::Internal("Valkey bulk len overflow".into()))?;
+            if len_usize > MAX_RESP_BULK_BYTES {
+                return Err(StoreError::Internal(
+                    "Valkey RESP bulk string exceeds maximum size".into(),
+                ));
+            }
+            let mut buf = vec![0u8; len_usize + 2];
             reader
                 .read_exact(&mut buf)
                 .await
                 .map_err(|e| StoreError::Internal(format!("Valkey bulk read: {e}")))?;
-            buf.truncate(len as usize);
+            buf.truncate(len_usize);
             let s = String::from_utf8(buf)
                 .map_err(|e| StoreError::Internal(format!("Valkey utf8: {e}")))?;
             Ok(RespValue::Bulk(s))
@@ -291,9 +332,16 @@ async fn read_resp<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
             if count < 0 {
                 return Ok(RespValue::Null);
             }
-            let mut items = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                items.push(Box::pin(read_resp(reader)).await?);
+            let count_usize = usize::try_from(count)
+                .map_err(|_| StoreError::Internal("Valkey array len overflow".into()))?;
+            if count_usize > MAX_RESP_ARRAY_LEN {
+                return Err(StoreError::Internal(
+                    "Valkey RESP array exceeds maximum length".into(),
+                ));
+            }
+            let mut items = Vec::with_capacity(count_usize.min(256));
+            for _ in 0..count_usize {
+                items.push(Box::pin(read_resp_depth(reader, depth + 1)).await?);
             }
             Ok(RespValue::Array(items))
         }
@@ -408,6 +456,26 @@ pub struct ValkeyKvBackend {
     stream: Arc<Mutex<Option<BufReader<ValkeyStream>>>>,
 }
 
+fn pct_decode_url_part(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 impl ValkeyKvBackend {
     pub fn new(config: ValkeyKvConfig) -> Result<Self, StoreError> {
         let parsed = Url::parse(&config.url)
@@ -431,11 +499,11 @@ impl ValkeyKvBackend {
         let port = parsed.port().unwrap_or(6379);
         let username = config.username.or_else(|| {
             let u = parsed.username();
-            (!u.is_empty()).then(|| u.to_owned())
+            (!u.is_empty()).then(|| pct_decode_url_part(u))
         });
         let password = config
             .password
-            .or_else(|| parsed.password().map(str::to_owned));
+            .or_else(|| parsed.password().map(pct_decode_url_part));
         let db = parsed
             .path()
             .trim_start_matches('/')
@@ -479,14 +547,21 @@ impl ValkeyKvBackend {
     async fn command(&self, args: &[&str]) -> Result<RespValue, StoreError> {
         let mut guard = self.stream.lock().await;
         if guard.is_none() {
-            let tcp = TcpStream::connect(&self.conn_info.addr)
+            let tcp = tokio::time::timeout(VALKEY_IO_TIMEOUT, TcpStream::connect(&self.conn_info.addr))
                 .await
+                .map_err(|_| StoreError::Internal("Valkey connect timed out".into()))?
                 .map_err(|e| StoreError::Internal(format!("Valkey connect failed: {e}")))?;
             let _ = tcp.set_nodelay(true);
             let io = if let Some(ref connector) = self.conn_info.tls {
                 let server_name = ServerName::try_from(self.conn_info.host.clone())
                     .map_err(|e| StoreError::Internal(format!("invalid Valkey TLS host: {e}")))?;
-                let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                let tls_stream = tokio::time::timeout(
+                    VALKEY_IO_TIMEOUT,
+                    connector.connect(server_name, tcp),
+                )
+                .await
+                .map_err(|_| StoreError::Internal("Valkey TLS handshake timed out".into()))?
+                .map_err(|e| {
                     StoreError::Internal(format!("Valkey TLS handshake failed: {e}"))
                 })?;
                 ValkeyStream::Tls(Box::new(tls_stream))
@@ -499,50 +574,68 @@ impl ValkeyKvBackend {
                     Some(ref user) => encode_resp_command(&["AUTH", user, pass]),
                     None => encode_resp_command(&["AUTH", pass]),
                 };
-                reader
-                    .get_mut()
-                    .write_all(&auth_cmd)
-                    .await
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                reader
-                    .get_mut()
-                    .flush()
-                    .await
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                let _ = read_resp(&mut reader).await?;
+                tokio::time::timeout(VALKEY_IO_TIMEOUT, async {
+                    reader
+                        .get_mut()
+                        .write_all(&auth_cmd)
+                        .await
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    reader
+                        .get_mut()
+                        .flush()
+                        .await
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    read_resp(&mut reader).await
+                })
+                .await
+                .map_err(|_| StoreError::Internal("Valkey AUTH timed out".into()))??;
             }
             if let Some(db) = self.conn_info.db {
                 let db_s = db.to_string();
                 let sel = encode_resp_command(&["SELECT", &db_s]);
-                reader
-                    .get_mut()
-                    .write_all(&sel)
-                    .await
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                reader
-                    .get_mut()
-                    .flush()
-                    .await
-                    .map_err(|e| StoreError::Internal(e.to_string()))?;
-                let _ = read_resp(&mut reader).await?;
+                tokio::time::timeout(VALKEY_IO_TIMEOUT, async {
+                    reader
+                        .get_mut()
+                        .write_all(&sel)
+                        .await
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    reader
+                        .get_mut()
+                        .flush()
+                        .await
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    read_resp(&mut reader).await
+                })
+                .await
+                .map_err(|_| StoreError::Internal("Valkey SELECT timed out".into()))??;
             }
             *guard = Some(reader);
         }
         let reader = guard.as_mut().unwrap();
         let encoded = encode_resp_command(args);
-        if let Err(e) = reader.get_mut().write_all(&encoded).await {
-            *guard = None;
-            return Err(StoreError::Internal(format!("Valkey write failed: {e}")));
-        }
-        if let Err(e) = reader.get_mut().flush().await {
-            *guard = None;
-            return Err(StoreError::Internal(format!("Valkey flush failed: {e}")));
-        }
-        match read_resp(reader).await {
-            Ok(v) => Ok(v),
-            Err(e) => {
+        let res = tokio::time::timeout(VALKEY_IO_TIMEOUT, async {
+            reader
+                .get_mut()
+                .write_all(&encoded)
+                .await
+                .map_err(|e| StoreError::Internal(format!("Valkey write failed: {e}")))?;
+            reader
+                .get_mut()
+                .flush()
+                .await
+                .map_err(|e| StoreError::Internal(format!("Valkey flush failed: {e}")))?;
+            read_resp(reader).await
+        })
+        .await;
+        match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => {
                 *guard = None;
                 Err(e)
+            }
+            Err(_) => {
+                *guard = None;
+                Err(StoreError::Internal("Valkey command timed out".into()))
             }
         }
     }
@@ -696,12 +789,18 @@ impl KvBackend for ValkeyKvBackend {
     ) -> Result<Vec<KvItem>, StoreError> {
         let xk = self.idx_key(pk);
         let item_prefix = self.item_prefix(pk);
-        let min_bound = if let Some(ref gte) = opts.gte_sk {
-            format!("[{gte}")
-        } else if let Some(ref gt) = opts.gt_sk {
-            format!("({gt}")
-        } else {
-            "-".into()
+        // Pick the stricter lower bound when both gte_sk and gt_sk are provided (e.g. inbox since + cursor).
+        let min_bound = match (opts.gte_sk.as_deref(), opts.gt_sk.as_deref()) {
+            (Some(gte), Some(gt)) => {
+                if gt >= gte {
+                    format!("({gt}")
+                } else {
+                    format!("[{gte}")
+                }
+            }
+            (Some(gte), None) => format!("[{gte}"),
+            (None, Some(gt)) => format!("({gt}"),
+            (None, None) => "-".into(),
         };
         let max_bound = opts
             .lte_sk

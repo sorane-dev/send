@@ -14,10 +14,11 @@ use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
 use rand_core::OsRng;
-use send_types::PublicJwk;
+use send_types::{DidJwk, PublicJwk};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifiedMdocDocument {
@@ -66,10 +67,15 @@ impl EphemeralP256JweKey {
             return Err(CoseError::Malformed("expected 5-part compact JWE".into()));
         }
         let protected_b64 = parts[0];
-        let _encrypted_key = parts[1];
+        let encrypted_key = parts[1];
         let iv_b64 = parts[2];
         let ciphertext_b64 = parts[3];
         let tag_b64 = parts[4];
+        if !encrypted_key.is_empty() {
+            return Err(CoseError::Malformed(
+                "ECDH-ES direct JWE must have empty encrypted key segment".into(),
+            ));
+        }
 
         let protected_bytes = Base64UrlUnpadded::decode_vec(protected_b64)
             .map_err(|_| CoseError::Malformed("invalid JWE protected header".into()))?;
@@ -102,6 +108,13 @@ impl EphemeralP256JweKey {
         let epk = header
             .get("epk")
             .ok_or_else(|| CoseError::Malformed("missing JWE epk".into()))?;
+        if epk.get("kty").and_then(|v| v.as_str()) != Some("EC")
+            || epk.get("crv").and_then(|v| v.as_str()) != Some("P-256")
+        {
+            return Err(CoseError::Malformed(
+                "JWE epk must be EC P-256".into(),
+            ));
+        }
         let epk_x = epk
             .get("x")
             .and_then(|v| v.as_str())
@@ -135,16 +148,26 @@ impl EphemeralP256JweKey {
         let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), peer_pk.as_affine());
 
         // RFC 7518 Concat KDF (SHA-256)
-        let apu = header
-            .get("apu")
-            .and_then(|v| v.as_str())
-            .map(|s| Base64UrlUnpadded::decode_vec(s).unwrap_or_default())
-            .unwrap_or_default();
-        let apv = header
-            .get("apv")
-            .and_then(|v| v.as_str())
-            .map(|s| Base64UrlUnpadded::decode_vec(s).unwrap_or_default())
-            .unwrap_or_default();
+        let apu = match header.get("apu") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| CoseError::Malformed("invalid JWE apu".into()))?;
+                Base64UrlUnpadded::decode_vec(s)
+                    .map_err(|_| CoseError::Malformed("invalid JWE apu base64url".into()))?
+            }
+            None => Vec::new(),
+        };
+        let apv = match header.get("apv") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| CoseError::Malformed("invalid JWE apv".into()))?;
+                Base64UrlUnpadded::decode_vec(s)
+                    .map_err(|_| CoseError::Malformed("invalid JWE apv base64url".into()))?
+            }
+            None => Vec::new(),
+        };
 
         let cek = concat_kdf_sha256(
             shared.raw_secret_bytes().as_slice(),
@@ -451,6 +474,23 @@ fn verify_cose_sign1_raw(
             "protected header must be bytes".into(),
         ));
     };
+    let protected_val = decode_cbor_exact(protected_bytes)?;
+    let Value::Map(protected_map) = &protected_val else {
+        return Err(CoseError::Malformed(
+            "COSE_Sign1 protected header must be a CBOR map".into(),
+        ));
+    };
+    let alg_ok = map_get_int(protected_map, 1)
+        .and_then(|v| match v {
+            Value::Integer(n) => i128::from(*n).try_into().ok(),
+            _ => None,
+        })
+        .is_some_and(|alg: i64| alg == -7);
+    if !alg_ok {
+        return Err(CoseError::Malformed(
+            "only ES256 (alg -7) COSE_Sign1 is supported in mDOC".into(),
+        ));
+    }
     let Value::Map(unprotected_map) = &arr[1] else {
         return Err(CoseError::Malformed(
             "unprotected header must be map".into(),
@@ -459,7 +499,11 @@ fn verify_cose_sign1_raw(
     let payload_bytes = match (&arr[2], detached_payload) {
         (Value::Bytes(b), None) => b.clone(),
         (Value::Null, Some(d)) => d.to_vec(),
-        (Value::Bytes(b), Some(_)) => b.clone(),
+        (Value::Bytes(_), Some(_)) => {
+            return Err(CoseError::Malformed(
+                "COSE_Sign1 must have null payload when detached payload is required".into(),
+            ));
+        }
         _ => return Err(CoseError::Malformed("missing COSE_Sign1 payload".into())),
     };
     let Value::Bytes(sig) = &arr[3] else {
@@ -513,6 +557,11 @@ pub fn verify_device_response(
     else {
         return Err(CoseError::Malformed("documents must be an array".into()));
     };
+    if docs.is_empty() {
+        return Err(CoseError::Malformed(
+            "DeviceResponse documents array must be non-empty".into(),
+        ));
+    }
 
     let transcript_val = decode_cbor_exact(session_transcript_cbor)?;
     let mut verified_docs = Vec::with_capacity(docs.len());
@@ -550,10 +599,16 @@ pub fn verify_device_response(
         let Value::Map(mso_map) = mso_val else {
             return Err(CoseError::Malformed("MSO must be a CBOR map".into()));
         };
-        if let Some(Value::Text(mso_doc_type)) = map_get(&mso_map, "docType")
-            && mso_doc_type != doc_type
+        match map_get(&mso_map, "docType") {
+            Some(Value::Text(mso_doc_type)) if mso_doc_type == doc_type => {}
+            _ => return Err(CoseError::Malformed("MSO docType missing or mismatch".into())),
+        }
+        if let Some(Value::Text(alg)) = map_get(&mso_map, "digestAlgorithm")
+            && alg != "SHA-256"
         {
-            return Err(CoseError::Malformed("MSO docType mismatch".into()));
+            return Err(CoseError::Malformed(format!(
+                "unsupported MSO digestAlgorithm: {alg}"
+            )));
         }
 
         // Extract valueDigests
@@ -739,16 +794,35 @@ pub struct DcqlClaimSpec {
 
 /// Returns true if the claim identifier refers to Japanese Individual Number (My Number).
 pub fn is_individual_number_claim(claim_name: &str) -> bool {
-    let norm = claim_name
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['-', '.'], "_");
-    let leaf = norm.rsplit(':').next().unwrap_or(&norm);
+    let trimmed = claim_name.trim();
+    if trimmed.contains("個人番号") || trimmed.contains("マイナンバー") {
+        return true;
+    }
+    let mut snake = String::with_capacity(trimmed.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_uppercase() && prev_lower_or_digit {
+            snake.push('_');
+        }
+        if ch == '-' || ch == '.' {
+            snake.push('_');
+        } else {
+            snake.push(ch.to_ascii_lowercase());
+        }
+        prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    let leaf = snake.rsplit(':').next().unwrap_or(&snake);
+    let compact = leaf.replace('_', "");
     matches!(
         leaf,
-        "individual_number" | "my_number" | "mynumber" | "personal_number" | "kojin_bango"
+        "individual_number" | "my_number" | "personal_number" | "kojin_bango"
+    ) || matches!(
+        compact.as_str(),
+        "individualnumber" | "mynumber" | "personalnumber" | "kojinbango"
     ) || leaf.ends_with("_individual_number")
         || leaf.ends_with("_my_number")
+        || leaf.ends_with("_personal_number")
+        || leaf.ends_with("_kojin_bango")
 }
 
 /// Builds a DCQL query JSON requesting only the specified `claims` (data minimization).
@@ -842,7 +916,16 @@ pub fn validate_dcql_policy(
             let name = path[1]
                 .as_str()
                 .ok_or_else(|| CoseError::Malformed("claim_name must be string".into()))?;
-            if is_individual_number_claim(name) {
+            let mut is_my_number = is_individual_number_claim(name);
+            for seg in &path[1..] {
+                let s = seg
+                    .as_str()
+                    .ok_or_else(|| CoseError::Malformed("claim path segment must be string".into()))?;
+                if is_individual_number_claim(s) {
+                    is_my_number = true;
+                }
+            }
+            if is_my_number {
                 if !is_signed_request {
                     return Err(CoseError::Manifest(
                         "individual_number cannot be requested in an unsigned OID4VP request"
@@ -959,6 +1042,238 @@ pub fn sign_oid4vp_request_jwt(
     Ok(format!("{signing_input}.{s_b64}"))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedOid4vpRequestJwt {
+    pub iss: String,
+    pub client_id: String,
+    pub aud: Option<String>,
+    pub nonce: String,
+    pub iat: Option<u64>,
+    pub exp: u64,
+    pub dcql_query_json: String,
+    pub statutory_basis: Option<StatutoryBasis>,
+    pub signer_jwk: PublicJwk,
+}
+
+fn extract_did_jwk_from_client_id(client_id: &str) -> Option<&str> {
+    if client_id.starts_with("did:jwk:") {
+        Some(client_id)
+    } else {
+        client_id
+            .strip_prefix("decentralized_identifier:")
+            .filter(|s| s.starts_with("did:jwk:"))
+    }
+}
+
+/// Verifies an OpenID4VP Request Object JWT (JAR: `alg == "ES256"`, `typ == "oauth-authz-req+jwt"`).
+/// Validates the header, claims (`iss`, `client_id`, `aud`, `nonce`, `iat`, `exp`, `dcql_query`,
+/// optional `statutory_basis`), and ES256 signature against `expected_signer_jwk` or the client
+/// `did:jwk:...` / header `jwk`.
+pub fn verify_oid4vp_request_jwt(
+    jwt: &str,
+    expected_signer_jwk: Option<&PublicJwk>,
+    expected_client_id: Option<&str>,
+    expected_aud: Option<&str>,
+    expected_nonce: Option<&str>,
+    now_sec: Option<u64>,
+) -> Result<VerifiedOid4vpRequestJwt, CoseError> {
+    let parts: Vec<&str> = jwt.trim().split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return Err(CoseError::Malformed(
+            "OID4VP JAR must be a 3-part compact JWS".into(),
+        ));
+    }
+    let header_bytes = Base64UrlUnpadded::decode_vec(parts[0])
+        .map_err(|_| CoseError::Malformed("invalid OID4VP JAR header base64url".into()))?;
+    let payload_bytes = Base64UrlUnpadded::decode_vec(parts[1])
+        .map_err(|_| CoseError::Malformed("invalid OID4VP JAR payload base64url".into()))?;
+    let sig_bytes = Base64UrlUnpadded::decode_vec(parts[2])
+        .map_err(|_| CoseError::Malformed("invalid OID4VP JAR signature base64url".into()))?;
+
+    let header: serde_json::Value = serde_json::from_slice(&header_bytes)
+        .map_err(|e| CoseError::Malformed(format!("invalid OID4VP JAR header JSON: {e}")))?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| CoseError::Malformed(format!("invalid OID4VP JAR payload JSON: {e}")))?;
+
+    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err(CoseError::UnsupportedAlg(
+            "OID4VP JAR alg must be ES256".into(),
+        ));
+    }
+    if header.get("typ").and_then(|v| v.as_str()) != Some("oauth-authz-req+jwt") {
+        return Err(CoseError::Malformed(
+            "OID4VP JAR typ must be oauth-authz-req+jwt".into(),
+        ));
+    }
+
+    let iss = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CoseError::Malformed("OID4VP JAR missing iss".into()))?
+        .to_string();
+    let client_id = claims
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CoseError::Malformed("OID4VP JAR missing client_id".into()))?
+        .to_string();
+    if iss != client_id {
+        return Err(CoseError::Malformed(
+            "OID4VP JAR iss and client_id mismatch".into(),
+        ));
+    }
+    if let Some(exp_cid) = expected_client_id
+        && client_id != exp_cid
+    {
+        return Err(CoseError::Malformed("OID4VP JAR client_id mismatch".into()));
+    }
+
+    let aud_val = claims.get("aud");
+    let aud_single = match aud_val {
+        None => None,
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(serde_json::Value::Array(arr)) if !arr.is_empty() => {
+            let mut first = None;
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CoseError::Malformed("OID4VP JAR aud entries must be non-empty strings".into()))?;
+                if first.is_none() {
+                    first = Some(s.to_string());
+                }
+            }
+            first
+        }
+        _ => return Err(CoseError::Malformed("OID4VP JAR invalid aud claim".into())),
+    };
+    if let Some(exp_aud) = expected_aud {
+        let matched = match aud_val {
+            Some(serde_json::Value::String(s)) => s == exp_aud,
+            Some(serde_json::Value::Array(arr)) => {
+                arr.iter().any(|v| v.as_str() == Some(exp_aud))
+            }
+            _ => false,
+        };
+        if !matched {
+            return Err(CoseError::Malformed("OID4VP JAR aud mismatch".into()));
+        }
+    }
+
+    let nonce = claims
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CoseError::Malformed("OID4VP JAR missing nonce".into()))?
+        .to_string();
+    if let Some(exp_nonce) = expected_nonce
+        && nonce != exp_nonce
+    {
+        return Err(CoseError::Malformed("OID4VP JAR nonce mismatch".into()));
+    }
+
+    let exp = claims
+        .get("exp")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| CoseError::Malformed("OID4VP JAR missing exp".into()))?;
+    let iat = match claims.get("iat") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| CoseError::Malformed("OID4VP JAR invalid iat".into()))?,
+        ),
+    };
+    if let Some(iat_val) = iat
+        && exp <= iat_val
+    {
+        return Err(CoseError::Malformed(
+            "OID4VP JAR exp must be greater than iat".into(),
+        ));
+    }
+    if let Some(now) = now_sec {
+        if now > exp {
+            return Err(CoseError::Expired);
+        }
+        if let Some(iat_val) = iat
+            && iat_val > now.saturating_add(300)
+        {
+            return Err(CoseError::Malformed(
+                "OID4VP JAR iat is too far in the future".into(),
+            ));
+        }
+    }
+
+    let dcql_val = claims
+        .get("dcql_query")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| CoseError::Malformed("OID4VP JAR missing dcql_query object".into()))?;
+    let dcql_query_json =
+        serde_json::to_string(dcql_val).map_err(|e| CoseError::Malformed(e.to_string()))?;
+
+    let statutory_basis = match claims.get("statutory_basis") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let basis: StatutoryBasis = serde_json::from_value(v.clone())
+                .map_err(|e| CoseError::Malformed(format!("invalid JAR statutory_basis: {e}")))?;
+            basis.validate()?;
+            Some(basis)
+        }
+    };
+
+    let header_jwk: Option<PublicJwk> = match header.get("jwk") {
+        None => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| CoseError::Malformed(format!("invalid OID4VP JAR header jwk: {e}")))?,
+        ),
+    };
+
+    let verifying_jwk = if let Some(did_str) = extract_did_jwk_from_client_id(&client_id) {
+        let did_key = DidJwk::from_str(did_str)?.decode_public_jwk()?;
+        let did_canon = did_key.canonical_json_bytes()?;
+        if let Some(exp_jwk) = expected_signer_jwk
+            && exp_jwk.canonical_json_bytes()? != did_canon
+        {
+            return Err(CoseError::InvalidSignature);
+        }
+        if let Some(hj) = &header_jwk
+            && hj.canonical_json_bytes()? != did_canon
+        {
+            return Err(CoseError::InvalidSignature);
+        }
+        did_key
+    } else if let Some(exp_jwk) = expected_signer_jwk {
+        if let Some(hj) = &header_jwk
+            && hj.canonical_json_bytes()? != exp_jwk.canonical_json_bytes()?
+        {
+            return Err(CoseError::InvalidSignature);
+        }
+        exp_jwk.clone()
+    } else if let Some(hj) = header_jwk {
+        hj
+    } else {
+        return Err(CoseError::Malformed(
+            "OID4VP JAR missing verifying key (did:jwk, expected_signer_jwk, or header jwk)".into(),
+        ));
+    };
+
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    verify_es256_jwk(&verifying_jwk, signing_input.as_bytes(), &sig_bytes)?;
+
+    Ok(VerifiedOid4vpRequestJwt {
+        iss,
+        client_id,
+        aud: aud_single,
+        nonce,
+        iat,
+        exp,
+        dcql_query_json,
+        statutory_basis,
+        signer_jwk: verifying_jwk,
+    })
+}
+
 /// Extracts `x5chain` DER certificates from each document in `DeviceResponse` so the Verifier
 /// can validate the PKIX chain against trusted IACA roots before trusting the leaf key.
 pub fn extract_x5chain_from_device_response(
@@ -1046,14 +1361,18 @@ pub fn verify_device_response_strict(
 
     for doc in &docs {
         if let Some(now) = now_rfc3339 {
-            if let Some(vf) = &doc.valid_from
-                && now < vf.as_str()
-            {
-                return Err(CoseError::Expired);
-            }
-            if let Some(vu) = &doc.valid_until
-                && now > vu.as_str()
-            {
+            let now_ms = crate::delegation::parse_rfc3339_utc_ms(now)
+                .map_err(|_| CoseError::Malformed("invalid now_rfc3339 timestamp".into()))?;
+            let (Some(vf), Some(vu)) = (&doc.valid_from, &doc.valid_until) else {
+                return Err(CoseError::Malformed(
+                    "mdoc missing required validityInfo validFrom/validUntil".into(),
+                ));
+            };
+            let vf_ms = crate::delegation::parse_rfc3339_utc_ms(vf)
+                .map_err(|_| CoseError::Malformed("invalid mdoc validFrom timestamp".into()))?;
+            let vu_ms = crate::delegation::parse_rfc3339_utc_ms(vu)
+                .map_err(|_| CoseError::Malformed("invalid mdoc validUntil timestamp".into()))?;
+            if now_ms < vf_ms || now_ms > vu_ms {
                 return Err(CoseError::Expired);
             }
         }
@@ -1769,5 +2088,140 @@ mod tests {
             verified[0].claims["org.iso.18013.5.1"]["family_name"],
             serde_json::json!("Sorane")
         );
+    }
+
+    #[test]
+    fn verify_oid4vp_request_jwt_enforces_signature_claims_and_did_binding() {
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let attacker = Es256SigningKeyPair::generate().unwrap();
+        let eph = EphemeralP256JweKey::generate("eph-jar").unwrap();
+        let claims = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1.jp".into(),
+            claim_name: "family_name".into(),
+        }];
+        let dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &claims,
+            None,
+        )
+        .unwrap();
+        let jwt = sign_oid4vp_request_jwt(
+            &verifier,
+            verifier.did.as_str(),
+            "nonce-123",
+            &dcql,
+            &eph.public_jwk,
+            None,
+            1_800_000_000,
+            1_800_000_300,
+        )
+        .unwrap();
+
+        // Happy path
+        let verified = verify_oid4vp_request_jwt(
+            &jwt,
+            Some(&verifier.public_jwk),
+            Some(verifier.did.as_str()),
+            None,
+            Some("nonce-123"),
+            Some(1_800_000_010),
+        )
+        .unwrap();
+        assert_eq!(verified.client_id, verifier.did.as_str());
+        assert_eq!(verified.nonce, "nonce-123");
+
+        // Expired JAR rejected
+        assert!(matches!(
+            verify_oid4vp_request_jwt(
+                &jwt,
+                None,
+                Some(verifier.did.as_str()),
+                None,
+                Some("nonce-123"),
+                Some(1_800_000_301),
+            ),
+            Err(CoseError::Expired)
+        ));
+
+        // Nonce mismatch rejected
+        assert!(
+            verify_oid4vp_request_jwt(
+                &jwt,
+                None,
+                Some(verifier.did.as_str()),
+                None,
+                Some("wrong-nonce"),
+                Some(1_800_000_010),
+            )
+            .is_err()
+        );
+
+        // Expected aud missing rejected
+        assert!(
+            verify_oid4vp_request_jwt(
+                &jwt,
+                None,
+                Some(verifier.did.as_str()),
+                Some("https://holder.example"),
+                Some("nonce-123"),
+                Some(1_800_000_010),
+            )
+            .is_err()
+        );
+
+        // Attacker signs claiming verifier.did -> DID binding rejects header.jwk substitution
+        let forged = sign_oid4vp_request_jwt(
+            &attacker,
+            verifier.did.as_str(),
+            "nonce-123",
+            &dcql,
+            &eph.public_jwk,
+            None,
+            1_800_000_000,
+            1_800_000_300,
+        )
+        .unwrap();
+        assert!(
+            verify_oid4vp_request_jwt(
+                &forged,
+                None,
+                Some(verifier.did.as_str()),
+                None,
+                Some("nonce-123"),
+                Some(1_800_000_010),
+            )
+            .is_err()
+        );
+
+        // Tampered signature rejected
+        let mut parts: Vec<&str> = jwt.split('.').collect();
+        let mut sig = Base64UrlUnpadded::decode_vec(parts[2]).unwrap();
+        sig[0] ^= 0xff;
+        let bad_sig = Base64UrlUnpadded::encode_string(&sig);
+        parts[2] = &bad_sig;
+        let tampered_jwt = parts.join(".");
+        assert!(
+            verify_oid4vp_request_jwt(
+                &tampered_jwt,
+                None,
+                Some(verifier.did.as_str()),
+                None,
+                Some("nonce-123"),
+                Some(1_800_000_010),
+            )
+            .is_err()
+        );
+
+        // Nested DCQL path with individual_number rejected on unsigned request
+        let nested_dcql = serde_json::json!({
+            "credentials": [{
+                "id": "id1",
+                "format": "mso_mdoc",
+                "claims": [{ "path": ["org.iso.18013.5.1.jp", "nested", "individualNumber"] }]
+            }]
+        })
+        .to_string();
+        assert!(validate_dcql_policy(&nested_dcql, false, None).is_err());
     }
 }

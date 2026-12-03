@@ -52,13 +52,13 @@ impl StreamHub {
             return 0;
         };
         let mut delivered = 0;
-        list.retain(|tx| {
-            if tx.try_send(event.clone()).is_ok() {
+        list.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(()) => {
                 delivered += 1;
                 true
-            } else {
-                false
             }
+            Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         });
         if list.is_empty() {
             guard.remove(bucket);

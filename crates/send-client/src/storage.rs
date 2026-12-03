@@ -67,7 +67,7 @@ impl SendClient {
         signer: &Es256SigningKeyPair,
         method: Method,
         path: &str,
-        body: Option<Value>,
+        body: Option<&Value>,
     ) -> Result<T, ClientError> {
         let headers = self.auth_headers(signer).await?;
         let mut request = self
@@ -75,7 +75,7 @@ impl SendClient {
             .request(method, format!("{}/{path}", self.relay_base))
             .headers(headers);
         if let Some(body) = body {
-            request = request.json(&body);
+            request = request.json(body);
         }
         let response = request.send().await?;
         let status = response.status();
@@ -105,12 +105,13 @@ impl SendClient {
         struct Registered {
             bucket: StorageBucket,
         }
+        let body = serde_json::to_value(input)?;
         let response: Registered = self
             .storage_request(
                 &identity.signing,
                 Method::POST,
                 "storage/buckets",
-                Some(serde_json::to_value(input)?),
+                Some(&body),
             )
             .await?;
         Ok(response.bucket)
@@ -121,12 +122,13 @@ impl SendClient {
         identity: &IdentityBundle,
         id: Option<&str>,
     ) -> Result<(), ClientError> {
+        let body = json!({"storage_id": id});
         let _: Value = self
             .storage_request(
                 &identity.signing,
                 Method::PATCH,
                 "storage/buckets",
-                Some(json!({"storage_id": id})),
+                Some(&body),
             )
             .await?;
         Ok(())
@@ -137,12 +139,13 @@ impl SendClient {
         identity: &IdentityBundle,
         id: &str,
     ) -> Result<(), ClientError> {
+        let body = json!({"storage_id": id});
         let _: Value = self
             .storage_request(
                 &identity.signing,
                 Method::DELETE,
                 "storage/buckets",
-                Some(json!({"storage_id": id})),
+                Some(&body),
             )
             .await?;
         Ok(())
@@ -190,7 +193,7 @@ impl SendClient {
                 &sender.signing,
                 Method::POST,
                 "blobs/multipart/initiate",
-                Some(input),
+                Some(&input),
             )
             .await?;
         let upload_id = &reservation.upload_id;
@@ -230,7 +233,7 @@ impl SendClient {
                         &sender.signing,
                         Method::POST,
                         "blobs/multipart/complete",
-                        Some(completion.clone()),
+                        Some(&completion),
                     )
                     .await;
                 match result {
@@ -250,12 +253,13 @@ impl SendClient {
         let reference = match transfer {
             Ok(reference) => reference,
             Err(error) => {
+                let abort_body = json!({"blob_id": blob_id, "upload_id": upload_id});
                 let _ = self
                     .storage_request::<Value>(
                         &sender.signing,
                         Method::POST,
                         "blobs/multipart/abort",
-                        Some(json!({"blob_id": blob_id, "upload_id": upload_id})),
+                        Some(&abort_body),
                     )
                     .await;
                 return Err(error);
@@ -267,6 +271,7 @@ impl SendClient {
             body: DeliveryBody::Blob {
                 blob_ref: Box::new(reference),
             },
+            call_id: None,
             expires_at: None,
             act: None,
         };
@@ -316,6 +321,11 @@ impl SendClient {
         ciphertext: Vec<u8>,
         grant: &mut Option<String>,
     ) -> Result<String, ClientError> {
+        // Convert once into a template RequestBuilder holding a refcounted in-memory Body so
+        // retries perform O(1) zero-copy clones instead of copying the 5 MiB chunk per attempt.
+        let template = storage
+            .put("http://placeholder.invalid")
+            .body(ciphertext);
         for attempt in 0..3 {
             let mut signed = None;
             if let Some(token) = grant.as_ref() {
@@ -345,7 +355,7 @@ impl SendClient {
                         sender,
                         Method::POST,
                         "blobs/multipart/presign-part",
-                        Some(sign_body.clone()),
+                        Some(sign_body),
                     )
                     .await?
                 }
@@ -353,11 +363,20 @@ impl SendClient {
             if signed.part_grant.is_some() {
                 *grant = signed.part_grant;
             }
-            let mut request = storage.put(signed.upload_url).body(ciphertext.clone());
+            let mut request = template
+                .try_clone()
+                .ok_or_else(|| ClientError::Malformed("in-memory part body not cloneable".into()))?
+                .build()?;
+            *request.url_mut() = reqwest::Url::parse(&signed.upload_url)
+                .map_err(|e| ClientError::Malformed(format!("invalid upload_url: {e}")))?;
             for (key, value) in signed.required_headers {
-                request = request.header(key, value);
+                let name = HeaderName::from_bytes(key.as_bytes())
+                    .map_err(|e| ClientError::Malformed(e.to_string()))?;
+                let val = HeaderValue::from_str(&value)
+                    .map_err(|e| ClientError::Malformed(e.to_string()))?;
+                request.headers_mut().insert(name, val);
             }
-            match request.send().await {
+            match storage.execute(request).await {
                 Ok(response) if response.status().is_success() => {
                     return response
                         .headers()

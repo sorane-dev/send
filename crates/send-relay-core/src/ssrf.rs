@@ -33,15 +33,30 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let embedded_v4 = |hi: u16, lo: u16| {
+        Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && (seg[2] == 1
+            || (seg[2..6].iter().all(|&s| s == 0) && is_forbidden_v4(embedded_v4(seg[6], seg[7]))));
+    let is_6to4 = seg[0] == 0x2002 && is_forbidden_v4(embedded_v4(seg[1], seg[2]));
+    let is_v4_compat = seg[..6].iter().all(|&s| s == 0) && (seg[6] != 0 || seg[7] > 1);
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         // ULA fc00::/7
-        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xfe00) == 0xfc00
         // Link-local fe80::/10
-        || (ip.segments()[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local fec0::/10
+        || (seg[0] & 0xffc0) == 0xfec0
         // IPv4-mapped ::ffff:0:0/96
         || ip.to_ipv4_mapped().is_some_and(is_forbidden_v4)
+        || is_v4_compat
+        || is_nat64
+        || is_6to4
 }
 
 /// Returns true if the given IP address is loopback, private, CGNAT, link-local,
@@ -56,6 +71,7 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
 pub fn is_forbidden_hostname(domain: &str) -> bool {
     let d = domain.trim_end_matches('.').to_ascii_lowercase();
     d.is_empty()
+        || !d.contains('.')
         || d == "localhost"
         || d.ends_with(".localhost")
         || d.ends_with(".local")

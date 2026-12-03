@@ -370,8 +370,7 @@ pub enum DelegationScope {
     ChannelEstablish,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum EncryptionKeyRole {
     Primary,
     DutyOfficer,
@@ -381,6 +380,60 @@ pub enum EncryptionKeyRole {
     Delegate,
     PiiOfficer,
     Counselor,
+    Other(String),
+}
+
+impl EncryptionKeyRole {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Primary => "primary",
+            Self::DutyOfficer => "duty_officer",
+            Self::Escrow => "escrow",
+            Self::AgentDelegate => "agent_delegate",
+            Self::Principal => "principal",
+            Self::Delegate => "delegate",
+            Self::PiiOfficer => "pii_officer",
+            Self::Counselor => "counselor",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+impl FromStr for EncryptionKeyRole {
+    type Err = TypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(TypeError::InvalidField {
+                field: "role",
+                reason: "encryption key role must be non-empty".into(),
+            });
+        }
+        Ok(match s {
+            "primary" => Self::Primary,
+            "duty_officer" => Self::DutyOfficer,
+            "escrow" => Self::Escrow,
+            "agent_delegate" => Self::AgentDelegate,
+            "principal" => Self::Principal,
+            "delegate" => Self::Delegate,
+            "pii_officer" => Self::PiiOfficer,
+            "counselor" => Self::Counselor,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+impl Serialize for EncryptionKeyRole {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EncryptionKeyRole {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        EncryptionKeyRole::from_str(&s).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -427,6 +480,10 @@ pub struct RelayEndpoint {
     pub provider: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionPolicy {
@@ -436,7 +493,7 @@ pub struct SubmissionPolicy {
     pub pow_difficulty: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine_unknown_senders: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub require_oid4vp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_vc_types: Vec<String>,
@@ -471,6 +528,7 @@ pub struct EndpointManifest {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlobHostingMode {
+    #[serde(rename = "recipient_relay", alias = "relay_hosted")]
     RelayHosted,
     SenderHosted,
 }
@@ -505,17 +563,112 @@ pub enum DeliveryBody {
     Blob { blob_ref: Box<BlobRef> },
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeliveryPayload {
     pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     pub body: DeliveryBody,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub expires_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<ActorClaim>,
+}
+
+impl Serialize for DeliveryPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct FlatDeliveryPayload<'a> {
+            kind: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            filename: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body_bytes: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            blob_ref: Option<&'a BlobRef>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            call_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_at: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            act: Option<&'a ActorClaim>,
+        }
+
+        let (text, body_bytes, blob_ref) = match &self.body {
+            DeliveryBody::Text { text } => (Some(text.as_str()), None, None),
+            DeliveryBody::Inline { bytes_b64 } => (None, Some(bytes_b64.as_str()), None),
+            DeliveryBody::Blob { blob_ref } => (None, None, Some(blob_ref.as_ref())),
+        };
+        FlatDeliveryPayload {
+            kind: &self.kind,
+            filename: self.filename.as_deref(),
+            text,
+            body_bytes,
+            blob_ref,
+            call_id: self.call_id.as_deref(),
+            expires_at: self.expires_at,
+            act: self.act.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeliveryPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireDeliveryPayload {
+            kind: String,
+            #[serde(default)]
+            filename: Option<String>,
+            #[serde(default)]
+            body: Option<DeliveryBody>,
+            #[serde(default)]
+            text: Option<String>,
+            #[serde(default)]
+            body_bytes: Option<String>,
+            #[serde(default)]
+            blob_ref: Option<Box<BlobRef>>,
+            #[serde(default)]
+            call_id: Option<String>,
+            #[serde(default)]
+            expires_at: Option<u64>,
+            #[serde(default)]
+            act: Option<ActorClaim>,
+        }
+
+        let wire = WireDeliveryPayload::deserialize(deserializer)?;
+        let present = usize::from(wire.body.is_some())
+            + usize::from(wire.text.is_some())
+            + usize::from(wire.body_bytes.is_some())
+            + usize::from(wire.blob_ref.is_some());
+        if present > 1 {
+            return Err(serde::de::Error::custom(
+                "ambiguous delivery payload: specify only one of text, body_bytes, blob_ref, or body",
+            ));
+        }
+        let body = if let Some(b) = wire.body {
+            b
+        } else if let Some(text) = wire.text {
+            DeliveryBody::Text { text }
+        } else if let Some(bytes_b64) = wire.body_bytes {
+            DeliveryBody::Inline { bytes_b64 }
+        } else if let Some(blob_ref) = wire.blob_ref {
+            DeliveryBody::Blob { blob_ref }
+        } else {
+            return Err(serde::de::Error::custom(
+                "delivery payload missing one of text, body_bytes, blob_ref, or body",
+            ));
+        };
+        Ok(DeliveryPayload {
+            kind: wire.kind,
+            filename: wire.filename,
+            body,
+            call_id: wire.call_id,
+            expires_at: wire.expires_at,
+            act: wire.act,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -565,6 +718,14 @@ pub struct ReceiptProof {
     pub proof_value: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptLevel {
+    PrincipalConfirmed,
+    #[serde(rename = "agent_intake", alias = "agent_accepted")]
+    AgentIntake,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeliveryReceiptCredential {
     #[serde(rename = "@context")]
@@ -598,7 +759,11 @@ pub struct AliasAttestation {
     pub issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     pub verified_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_digest: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1031,6 +1196,128 @@ mod tests {
                 "https://send.sorane.dev".to_string(),
                 "https://backup.example".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn delivery_payload_emits_flat_schema_and_accepts_flat_and_legacy() {
+        let text_payload = DeliveryPayload {
+            kind: "webrtc.offer".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: "v=0".into(),
+            },
+            call_id: Some("call-1".into()),
+            expires_at: Some(1_800_000_100),
+            act: None,
+        };
+        let flat_val = serde_json::to_value(&text_payload).unwrap();
+        assert_eq!(flat_val["kind"], "webrtc.offer");
+        assert_eq!(flat_val["text"], "v=0");
+        assert_eq!(flat_val["call_id"], "call-1");
+        assert!(flat_val.get("body").is_none());
+        let decoded_flat: DeliveryPayload = serde_json::from_value(flat_val).unwrap();
+        assert_eq!(decoded_flat, text_payload);
+
+        let inline_payload = DeliveryPayload {
+            kind: "document".into(),
+            filename: Some("a.bin".into()),
+            body: DeliveryBody::Inline {
+                bytes_b64: "AQID".into(),
+            },
+            call_id: None,
+            expires_at: None,
+            act: None,
+        };
+        let inline_val = serde_json::to_value(&inline_payload).unwrap();
+        assert_eq!(inline_val["body_bytes"], "AQID");
+        assert!(inline_val.get("body").is_none());
+        assert_eq!(
+            serde_json::from_value::<DeliveryPayload>(inline_val).unwrap(),
+            inline_payload
+        );
+
+        let legacy = serde_json::json!({
+            "kind": "document",
+            "body": { "type": "text", "text": "legacy hello" }
+        });
+        let decoded_legacy: DeliveryPayload = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            decoded_legacy.body,
+            DeliveryBody::Text {
+                text: "legacy hello".into()
+            }
+        );
+
+        // Ambiguous payload must be rejected
+        let ambiguous = serde_json::json!({
+            "kind": "document",
+            "text": "a",
+            "body_bytes": "AQID"
+        });
+        assert!(serde_json::from_value::<DeliveryPayload>(ambiguous).is_err());
+    }
+
+    #[test]
+    fn types_wire_parity_submission_policy_blob_hosting_roles_receipt_and_alias() {
+        let policy = SubmissionPolicy::default();
+        let policy_json = serde_json::to_value(&policy).unwrap();
+        assert!(policy_json.get("require_oid4vp").is_none());
+        let policy_true = SubmissionPolicy {
+            require_oid4vp: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&policy_true).unwrap()["require_oid4vp"],
+            true
+        );
+
+        assert_eq!(
+            serde_json::to_value(BlobHostingMode::RelayHosted).unwrap(),
+            "recipient_relay"
+        );
+        assert_eq!(
+            serde_json::from_str::<BlobHostingMode>("\"recipient_relay\"").unwrap(),
+            BlobHostingMode::RelayHosted
+        );
+        assert_eq!(
+            serde_json::from_str::<BlobHostingMode>("\"relay_hosted\"").unwrap(),
+            BlobHostingMode::RelayHosted
+        );
+
+        let custom_role: EncryptionKeyRole = serde_json::from_str("\"legal_counsel\"").unwrap();
+        assert_eq!(custom_role, EncryptionKeyRole::Other("legal_counsel".into()));
+        assert_eq!(serde_json::to_string(&custom_role).unwrap(), "\"legal_counsel\"");
+        assert!(serde_json::from_str::<EncryptionKeyRole>("\"\"").is_err());
+
+        assert_eq!(
+            serde_json::to_value(ReceiptLevel::AgentIntake).unwrap(),
+            "agent_intake"
+        );
+        assert_eq!(
+            serde_json::from_str::<ReceiptLevel>("\"agent_accepted\"").unwrap(),
+            ReceiptLevel::AgentIntake
+        );
+        assert_eq!(
+            serde_json::from_str::<ReceiptLevel>("\"principal_confirmed\"").unwrap(),
+            ReceiptLevel::PrincipalConfirmed
+        );
+
+        let att = AliasAttestation {
+            kind: "vc".into(),
+            provider: Some("digital-agency".into()),
+            issuer: Some("did:jwk:example".into()),
+            subject: Some("corp:jp:8000012010038".into()),
+            format: Some("sd-jwt".into()),
+            verified_at: 1_800_000_000,
+            credential_digest: Some("a".repeat(64)),
+        };
+        let att_val = serde_json::to_value(&att).unwrap();
+        assert_eq!(att_val["format"], "sd-jwt");
+        assert_eq!(att_val["credential_digest"], "a".repeat(64));
+        assert_eq!(
+            serde_json::from_value::<AliasAttestation>(att_val).unwrap(),
+            att
         );
     }
 }
