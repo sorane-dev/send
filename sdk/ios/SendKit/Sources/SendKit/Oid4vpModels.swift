@@ -203,16 +203,21 @@ public enum Oid4vpDcApiBridge {
                 "response_mode": "dc_api",
                 "dcql_query": dcqlObj,
             ]
+            var clientMetadata: [String: Any] = [
+                "vp_formats_supported": [
+                    "mso_mdoc": [
+                        "issuerauth_alg_values": [-7],
+                        "deviceauth_alg_values": [-7],
+                    ]
+                ]
+            ]
             if let jwkJson = req.ephemeralPublicJwkJson,
                let jwkData = jwkJson.data(using: .utf8),
                let jwkObj = try? JSONSerialization.jsonObject(with: jwkData)
             {
-                obj["client_metadata"] = [
-                    "jwks": [
-                        "keys": [jwkObj]
-                    ]
-                ]
+                clientMetadata["jwks"] = ["keys": [jwkObj]]
             }
+            obj["client_metadata"] = clientMetadata
             dataObj = obj
         }
 
@@ -274,12 +279,18 @@ public enum Oid4vpDcApiBridge {
             } else {
                 return decrypted
             }
-        } else if let vpToken = data["vp_token"] as? [String: Any],
-                  let arr = vpToken[queryId] as? [String],
-                  let first = arr.first,
-                  let decoded = decodeBase64Url(first)
-        {
-            return decoded
+        } else if let vpToken = data["vp_token"] as? [String: Any] {
+            if let arr = vpToken[queryId] as? [String], let first = arr.first,
+               let decoded = decodeBase64Url(first)
+            {
+                return decoded
+            } else if let str = vpToken[queryId] as? String,
+                      let decoded = decodeBase64Url(str)
+            {
+                return decoded
+            } else {
+                throw SendClientError.malformedResponse("Missing vp_token entry for query '\(queryId)'")
+            }
         } else {
             throw SendClientError.malformedResponse("Missing vp_token entry for query '\(queryId)'")
         }

@@ -18,8 +18,9 @@ use send_crypto::delegation::{
 };
 use send_crypto::mdoc::{
     DcqlClaimSpec, EphemeralP256JweKey, Oid4vpVerifierSession, StatutoryBasis, build_dcql_query,
-    build_oid4vp_session_transcript, extract_x5chain_from_device_response, validate_dcql_policy,
-    verify_device_response, verify_device_response_strict,
+    build_oid4vp_session_transcript, extract_x5chain_from_device_response, jwk_thumbprint_sha256,
+    sign_oid4vp_request_jwt, validate_dcql_policy, verify_device_response,
+    verify_device_response_strict,
 };
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_types::{
@@ -855,6 +856,77 @@ pub fn verify_approval_attestation_json(
         &exp_digest,
     )?;
     Ok(())
+}
+
+#[uniffi::export]
+pub fn compute_jwk_thumbprint_sha256(public_jwk_json: &str) -> Result<String, CryptoFfiError> {
+    let jwk: PublicJwk = serde_json::from_str(public_jwk_json)?;
+    Ok(jwk_thumbprint_sha256(&jwk)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn sign_oid4vp_request_jwt_ffi(
+    identity_json: &str,
+    client_id: &str,
+    nonce: &str,
+    dcql_query_json: &str,
+    ephemeral_public_jwk_json: &str,
+    statutory_basis: Option<StatutoryBasisRecord>,
+    iat: u64,
+    exp: u64,
+) -> Result<String, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let eph_jwk: PublicJwk = serde_json::from_str(ephemeral_public_jwk_json)?;
+    let basis = statutory_basis.map(StatutoryBasis::from);
+    Ok(sign_oid4vp_request_jwt(
+        &bundle.signing,
+        client_id,
+        nonce,
+        dcql_query_json,
+        &eph_jwk,
+        basis.as_ref(),
+        iat,
+        exp,
+    )?)
+}
+
+#[uniffi::export]
+pub fn verify_oid4vp_verifier_session_response_with_encryption(
+    session_json: &str,
+    actual_sender_did: &str,
+    device_response_cbor: Vec<u8>,
+    issuer_public_jwk_json: &str,
+    now_sec: u64,
+    now_rfc3339: Option<String>,
+    is_jwe_encrypted: bool,
+) -> Result<VerifiedSessionResult, CryptoFfiError> {
+    let mut session: Oid4vpVerifierSession = serde_json::from_str(session_json)?;
+    let issuer_jwk: PublicJwk = serde_json::from_str(issuer_public_jwk_json)?;
+    let docs = session.verify_and_consume_with_encryption(
+        actual_sender_did,
+        &device_response_cbor,
+        &issuer_jwk,
+        now_sec,
+        now_rfc3339.as_deref(),
+        is_jwe_encrypted,
+    )?;
+    let mapped = docs
+        .into_iter()
+        .map(|d| {
+            Ok(VerifiedMdocInfo {
+                doc_type: d.doc_type,
+                claims_json: serde_json::to_string(&d.claims)?,
+                issuer_cert_chain_der: d.issuer_cert_chain_der,
+                valid_from: d.valid_from,
+                valid_until: d.valid_until,
+            })
+        })
+        .collect::<Result<Vec<_>, CryptoFfiError>>()?;
+    Ok(VerifiedSessionResult {
+        updated_session_json: serde_json::to_string(&session)?,
+        documents: mapped,
+    })
 }
 
 #[cfg(test)]

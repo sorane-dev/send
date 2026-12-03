@@ -925,7 +925,13 @@ pub fn sign_oid4vp_request_jwt(
         "response_mode": "dc_api.jwt",
         "dcql_query": dcql_val,
         "client_metadata": {
-            "jwks": { "keys": [jwk_val] }
+            "jwks": { "keys": [jwk_val] },
+            "vp_formats_supported": {
+                "mso_mdoc": {
+                    "issuerauth_alg_values": [-7],
+                    "deviceauth_alg_values": [-7]
+                }
+            }
         },
         "iat": iat,
         "exp": exp,
@@ -1131,6 +1137,28 @@ impl Oid4vpVerifierSession {
         now_sec: u64,
         now_rfc3339: Option<&str>,
     ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+        self.verify_and_consume_with_encryption(
+            actual_sender_did,
+            device_response_cbor,
+            issuer_public_jwk,
+            now_sec,
+            now_rfc3339,
+            false,
+        )
+    }
+
+    /// Same as `verify_and_consume`, but when `is_jwe_encrypted` is true, computes the
+    /// RFC 7638 SHA-256 thumbprint of `ephemeral_jwe_key.public_jwk` and includes it in
+    /// `OpenID4VPHandover` per OpenID4VP 1.0 Appendix B.2.6.1.
+    pub fn verify_and_consume_with_encryption(
+        &mut self,
+        actual_sender_did: &str,
+        device_response_cbor: &[u8],
+        issuer_public_jwk: &PublicJwk,
+        now_sec: u64,
+        now_rfc3339: Option<&str>,
+        is_jwe_encrypted: bool,
+    ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
         if self.consumed {
             return Err(CoseError::Manifest(
                 "oid4vp verifier session already consumed (replay detected)".into(),
@@ -1145,10 +1173,15 @@ impl Oid4vpVerifierSession {
             return Err(CoseError::InvalidSignature);
         }
 
+        let thumbprint = if is_jwe_encrypted {
+            Some(jwk_thumbprint_sha256(&self.ephemeral_jwe_key.public_jwk)?)
+        } else {
+            None
+        };
         let transcript = build_oid4vp_session_transcript(
             &self.client_id,
             &self.bound_nonce,
-            None,
+            thumbprint.as_deref(),
             &self.expected_origin,
         )?;
         verify_device_response_strict(
@@ -1511,6 +1544,187 @@ mod tests {
                     None
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn verifier_session_encrypted_response_uses_jwk_thumbprint() {
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        let device = Es256SigningKeyPair::generate().unwrap();
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let holder = Es256SigningKeyPair::generate().unwrap();
+        let claims = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "family_name".into(),
+        }];
+        let mut session = Oid4vpVerifierSession::create(
+            "sess-enc-1",
+            verifier.did.as_str(),
+            holder.did.as_str(),
+            "android:apk-key-hash:official-send",
+            "android:apk-key-hash:official-send",
+            "cafebabe",
+            claims,
+            None,
+            1_800_000_000,
+        )
+        .unwrap();
+
+        let item = Value::Tag(
+            24,
+            Box::new(Value::Bytes(
+                encode_cbor(&Value::Map(vec![
+                    (Value::Text("digestID".into()), Value::Integer(0.into())),
+                    (Value::Text("random".into()), Value::Bytes(vec![9, 8, 7, 6])),
+                    (
+                        Value::Text("elementIdentifier".into()),
+                        Value::Text("family_name".into()),
+                    ),
+                    (
+                        Value::Text("elementValue".into()),
+                        Value::Text("Sorane".into()),
+                    ),
+                ]))
+                .unwrap(),
+            )),
+        );
+        let item_digest: [u8; 32] = Sha256::digest(encode_cbor(&item).unwrap()).into();
+        let mso = Value::Map(vec![
+            (Value::Text("version".into()), Value::Text("1.0".into())),
+            (
+                Value::Text("digestAlgorithm".into()),
+                Value::Text("SHA-256".into()),
+            ),
+            (
+                Value::Text("docType".into()),
+                Value::Text("org.iso.18013.5.1.mDL".into()),
+            ),
+            (
+                Value::Text("valueDigests".into()),
+                Value::Map(vec![(
+                    Value::Text("org.iso.18013.5.1".into()),
+                    Value::Map(vec![(
+                        Value::Integer(0.into()),
+                        Value::Bytes(item_digest.to_vec()),
+                    )]),
+                )]),
+            ),
+            (
+                Value::Text("deviceKeyInfo".into()),
+                Value::Map(vec![(
+                    Value::Text("deviceKey".into()),
+                    public_jwk_to_cose_key(&device.public_jwk),
+                )]),
+            ),
+        ]);
+        let mso_wrapped = encode_cbor(&Value::Tag(
+            24,
+            Box::new(Value::Bytes(encode_cbor(&mso).unwrap())),
+        ))
+        .unwrap();
+        let issuer_auth = sign_cose_sign1_for_test(&issuer, Some(&mso_wrapped), None);
+
+        let thumbprint = jwk_thumbprint_sha256(&session.ephemeral_jwe_key.public_jwk).unwrap();
+        let transcript = build_oid4vp_session_transcript(
+            &session.client_id,
+            &session.bound_nonce,
+            Some(&thumbprint),
+            &session.expected_origin,
+        )
+        .unwrap();
+        let device_ns = Value::Tag(
+            24,
+            Box::new(Value::Bytes(encode_cbor(&Value::Map(vec![])).unwrap())),
+        );
+        let device_auth_payload = encode_cbor(&Value::Tag(
+            24,
+            Box::new(Value::Bytes(
+                encode_cbor(&Value::Array(vec![
+                    Value::Text("DeviceAuthentication".into()),
+                    decode_cbor_exact(&transcript).unwrap(),
+                    Value::Text("org.iso.18013.5.1.mDL".into()),
+                    device_ns.clone(),
+                ]))
+                .unwrap(),
+            )),
+        ))
+        .unwrap();
+        let device_sig = sign_cose_sign1_for_test(&device, None, Some(&device_auth_payload));
+        let device_response = encode_cbor(&Value::Map(vec![
+            (Value::Text("version".into()), Value::Text("1.0".into())),
+            (
+                Value::Text("documents".into()),
+                Value::Array(vec![Value::Map(vec![
+                    (
+                        Value::Text("docType".into()),
+                        Value::Text("org.iso.18013.5.1.mDL".into()),
+                    ),
+                    (
+                        Value::Text("issuerSigned".into()),
+                        Value::Map(vec![
+                            (
+                                Value::Text("nameSpaces".into()),
+                                Value::Map(vec![(
+                                    Value::Text("org.iso.18013.5.1".into()),
+                                    Value::Array(vec![item]),
+                                )]),
+                            ),
+                            (Value::Text("issuerAuth".into()), issuer_auth),
+                        ]),
+                    ),
+                    (
+                        Value::Text("deviceSigned".into()),
+                        Value::Map(vec![
+                            (Value::Text("nameSpaces".into()), device_ns),
+                            (
+                                Value::Text("deviceAuth".into()),
+                                Value::Map(vec![(
+                                    Value::Text("deviceSignature".into()),
+                                    device_sig,
+                                )]),
+                            ),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]))
+        .unwrap();
+
+        let jwe =
+            encrypt_jwe_compact_ecdh_es(&session.ephemeral_jwe_key.public_jwk, &device_response)
+                .unwrap();
+        let decrypted = session.ephemeral_jwe_key.decrypt_jwe_compact(&jwe).unwrap();
+
+        // Unencrypted mode (thumbprint=None) must fail against thumbprint-bound DeviceAuth
+        let mut session_wrong = session.clone();
+        assert!(
+            session_wrong
+                .verify_and_consume_with_encryption(
+                    holder.did.as_str(),
+                    &decrypted,
+                    &issuer.public_jwk,
+                    1_760_000_010,
+                    None,
+                    false,
+                )
+                .is_err()
+        );
+
+        // Encrypted mode (thumbprint included) must succeed
+        let verified = session
+            .verify_and_consume_with_encryption(
+                holder.did.as_str(),
+                &decrypted,
+                &issuer.public_jwk,
+                1_760_000_010,
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(
+            verified[0].claims["org.iso.18013.5.1"]["family_name"],
+            serde_json::json!("Sorane")
         );
     }
 }

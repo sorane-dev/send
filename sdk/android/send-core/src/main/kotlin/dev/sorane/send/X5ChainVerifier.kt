@@ -23,6 +23,16 @@ object X5ChainVerifier {
         return cf.generateCertificate(ByteArrayInputStream(der)) as X509Certificate
     }
 
+    fun parseX509Pem(pem: String): List<X509Certificate> {
+        val cf = CertificateFactory.getInstance("X.509")
+        val regex = Regex("-----BEGIN CERTIFICATE-----([\\s\\S]*?)-----END CERTIFICATE-----")
+        return regex.findAll(pem).map { match ->
+            val b64 = match.groupValues[1].replace(Regex("\\s+"), "")
+            val der = Base64.getDecoder().decode(b64)
+            cf.generateCertificate(ByteArrayInputStream(der)) as X509Certificate
+        }.toList()
+    }
+
     /**
      * Validates `certChainDer` (leaf DS certificate first) against `trustedIacaRoots`
      * using Java's PKIX CertPathValidator and returns the verified leaf P-256 public JWK JSON.

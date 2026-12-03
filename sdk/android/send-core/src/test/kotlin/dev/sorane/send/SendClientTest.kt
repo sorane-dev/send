@@ -187,12 +187,27 @@ class SendClientTest {
         val requestJson = Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(req)
         assertTrue(requestJson.contains("openid4vp-v1-unsigned"))
         assertTrue(requestJson.contains("dcql_query"))
+        assertTrue(requestJson.contains("vp_formats_supported"))
+        assertTrue(requestJson.contains("mso_mdoc"))
         assertTrue(requestJson.contains("eph-1"))
+
+        val thumbprint = Oid4vpDcApiBridge.computeJwkThumbprint(ephKey.publicJwkJson)
+        assertEquals(43, thumbprint.length)
+
+        val signer = SendIdentity.generate()
+        val signedJwt = Oid4vpDcApiBridge.signRequestJwt(
+            identity = signer,
+            clientId = req.clientId,
+            nonce = req.nonce,
+            dcqlQueryJson = dcql,
+            ephemeralPublicJwkJson = ephKey.publicJwkJson,
+        )
+        assertEquals(3, signedJwt.split('.').size)
 
         val transcript = uniffi.send_crypto_ffi.buildOid4vpMdocTranscript(
             clientId = req.clientId,
             nonce = req.nonce,
-            jwkThumbprint = null,
+            jwkThumbprint = thumbprint,
             origin = req.clientId,
         )
         assertTrue(transcript.isNotEmpty())

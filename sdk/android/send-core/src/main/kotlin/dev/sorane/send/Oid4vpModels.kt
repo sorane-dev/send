@@ -17,13 +17,15 @@ import uniffi.send_crypto_ffi.VerifiedMdocInfo
 import uniffi.send_crypto_ffi.VerifiedSessionResult
 import uniffi.send_crypto_ffi.buildOid4vpMdocTranscript
 import uniffi.send_crypto_ffi.buildStrictDcqlQuery
+import uniffi.send_crypto_ffi.computeJwkThumbprintSha256
 import uniffi.send_crypto_ffi.createOid4vpVerifierSessionJson
 import uniffi.send_crypto_ffi.decryptOid4vpJwe
 import uniffi.send_crypto_ffi.extractX5chainDer
 import uniffi.send_crypto_ffi.generateEphemeralJweKey
+import uniffi.send_crypto_ffi.signOid4vpRequestJwtFfi
 import uniffi.send_crypto_ffi.validateOid4vpDcqlPolicy
 import uniffi.send_crypto_ffi.verifyMdocDeviceResponseStrict
-import uniffi.send_crypto_ffi.verifyOid4vpVerifierSessionResponse
+import uniffi.send_crypto_ffi.verifyOid4vpVerifierSessionResponseWithEncryption
 import java.security.cert.X509Certificate
 import java.time.Instant
 import java.time.format.DateTimeFormatter
@@ -139,6 +141,29 @@ object Oid4vpDcApiBridge {
         expiresAt = expiresAtSec.toULong(),
     )
 
+    fun computeJwkThumbprint(publicJwkJson: String): String =
+        computeJwkThumbprintSha256(publicJwkJson)
+
+    fun signRequestJwt(
+        identity: SendIdentity,
+        clientId: String,
+        nonce: String,
+        dcqlQueryJson: String,
+        ephemeralPublicJwkJson: String,
+        statutoryBasis: StatutoryBasisDto? = null,
+        iat: Long = Instant.now().epochSecond,
+        exp: Long = Instant.now().epochSecond + 300L,
+    ): String = signOid4vpRequestJwtFfi(
+        identityJson = identity.identityJson,
+        clientId = clientId,
+        nonce = nonce,
+        dcqlQueryJson = dcqlQueryJson,
+        ephemeralPublicJwkJson = ephemeralPublicJwkJson,
+        statutoryBasis = statutoryBasis?.toFfi(),
+        iat = iat.toULong(),
+        exp = exp.toULong(),
+    )
+
     /**
      * Builds the `requestJson` string expected by `androidx.credentials.GetDigitalCredentialOption`.
      */
@@ -156,20 +181,32 @@ object Oid4vpDcApiBridge {
                 put("response_type", "vp_token")
                 put("response_mode", "dc_api")
                 put("dcql_query", dcqlEl)
-                if (req.ephemeralPublicJwkJson != null) {
-                    val jwkEl = json.parseToJsonElement(req.ephemeralPublicJwkJson)
-                    put(
-                        "client_metadata",
-                        buildJsonObject {
+                put(
+                    "client_metadata",
+                    buildJsonObject {
+                        if (req.ephemeralPublicJwkJson != null) {
+                            val jwkEl = json.parseToJsonElement(req.ephemeralPublicJwkJson)
                             put(
                                 "jwks",
                                 buildJsonObject {
                                     put("keys", buildJsonArray { add(jwkEl) })
                                 },
                             )
-                        },
-                    )
-                }
+                        }
+                        put(
+                            "vp_formats_supported",
+                            buildJsonObject {
+                                put(
+                                    "mso_mdoc",
+                                    buildJsonObject {
+                                        put("issuerauth_alg_values", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(-7)) })
+                                        put("deviceauth_alg_values", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(-7)) })
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
             }
         }
 
@@ -204,30 +241,42 @@ object Oid4vpDcApiBridge {
         credentialJson: String,
         jweKeyJson: String?,
         queryId: String = "mdl",
-    ): ByteArray {
+    ): ByteArray = extractDeviceResponseCborWithEncryptionInfo(credentialJson, jweKeyJson, queryId).first
+
+    private fun extractVpTokenEntry(vpTokenObj: JsonObject, queryId: String): ByteArray {
+        val entry = vpTokenObj[queryId]
+            ?: throw SendException("Missing vp_token entry for query '$queryId'")
+        val b64 = when (entry) {
+            is JsonArray -> entry.firstOrNull()?.jsonPrimitive?.content
+                ?: throw SendException("Empty vp_token array for query '$queryId'")
+            else -> entry.jsonPrimitive.content
+        }
+        return Base64.getUrlDecoder().decode(b64)
+    }
+
+    fun extractDeviceResponseCborWithEncryptionInfo(
+        credentialJson: String,
+        jweKeyJson: String?,
+        queryId: String = "mdl",
+    ): Pair<ByteArray, Boolean> {
         val (_, data) = parseCredentialJson(credentialJson)
         return if (data.containsKey("response") && jweKeyJson != null) {
             val jwe = data["response"]!!.jsonPrimitive.content
             val decryptedBytes = decryptOid4vpJwe(jweKeyJson, jwe)
             val decryptedText = decryptedBytes.decodeToString()
-            if (decryptedText.trimStart().startsWith("{")) {
+            val cbor = if (decryptedText.trimStart().startsWith("{")) {
                 val inner = json.parseToJsonElement(decryptedText).jsonObject
-                val arr = inner["vp_token"]?.jsonObject?.get(queryId) as? JsonArray
-                    ?: throw SendException("Decrypted JWE missing vp_token['$queryId']")
-                val b64 = arr.firstOrNull()?.jsonPrimitive?.content
-                    ?: throw SendException("Empty vp_token array")
-                Base64.getUrlDecoder().decode(b64)
+                val vpTokenObj = inner["vp_token"]?.jsonObject
+                    ?: throw SendException("Decrypted JWE missing vp_token")
+                extractVpTokenEntry(vpTokenObj, queryId)
             } else {
                 decryptedBytes
             }
+            cbor to true
         } else {
             val vpTokenObj = data["vp_token"]?.jsonObject
                 ?: throw SendException("Missing vp_token in DigitalCredential data")
-            val arr = vpTokenObj[queryId] as? JsonArray
-                ?: throw SendException("Missing vp_token entry for query '$queryId'")
-            val b64 = arr.firstOrNull()?.jsonPrimitive?.content
-                ?: throw SendException("Empty vp_token array for query '$queryId'")
-            Base64.getUrlDecoder().decode(b64)
+            extractVpTokenEntry(vpTokenObj, queryId) to false
         }
     }
 
@@ -248,7 +297,7 @@ object Oid4vpDcApiBridge {
         nowEpochSec: Long = Instant.now().epochSecond,
         nowRfc3339: String = DateTimeFormatter.ISO_INSTANT.format(Instant.now()),
     ): VerifiedSessionResult {
-        val cbor = extractDeviceResponseCbor(credentialJson, jweKeyJson, queryId)
+        val (cbor, isEncrypted) = extractDeviceResponseCborWithEncryptionInfo(credentialJson, jweKeyJson, queryId)
         val chains = extractX5chainDer(cbor)
         val firstChain = chains.firstOrNull()
             ?: throw SendException("No mdoc document present in DeviceResponse")
@@ -256,13 +305,14 @@ object Oid4vpDcApiBridge {
             certChainDer = firstChain,
             trustedIacaRoots = trustedIacaRoots,
         )
-        return verifyOid4vpVerifierSessionResponse(
+        return verifyOid4vpVerifierSessionResponseWithEncryption(
             sessionJson = sessionJson,
             actualSenderDid = actualSenderDid,
             deviceResponseCbor = cbor,
             issuerPublicJwkJson = verifiedLeafJwk,
             nowSec = nowEpochSec.toULong(),
             nowRfc3339 = nowRfc3339,
+            isJweEncrypted = isEncrypted,
         )
     }
 
@@ -276,12 +326,13 @@ object Oid4vpDcApiBridge {
         queryId: String = "mdl",
         nowRfc3339: String? = null,
         allowedClaims: List<DcqlClaimDto>? = null,
+        jwkThumbprint: String? = null,
     ): List<VerifiedMdocInfo> {
         val deviceResponseCbor = extractDeviceResponseCbor(credentialJson, jweKeyJson, queryId)
         val transcript = buildOid4vpMdocTranscript(
             clientId = clientId,
             nonce = nonce,
-            jwkThumbprint = null,
+            jwkThumbprint = jwkThumbprint,
             origin = origin,
         )
         return verifyMdocDeviceResponseStrict(

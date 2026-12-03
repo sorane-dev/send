@@ -1,0 +1,81 @@
+name: Android App & SDK (SendApp)
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'android-v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  android-apk:
+    name: Build SendApp APK & Test send-core
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Android SDK/NDK, Gradle, and cargo-ndk
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+          mkdir -p "$RUNNER_TEMP/send-tools"
+          cd "$RUNNER_TEMP/send-tools"
+          curl --fail --silent --show-error --location --output gradle.zip \
+            https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip' | sha256sum --check
+          unzip -q gradle.zip
+          echo "$PWD/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+
+      - name: Build host FFI library and run send-core tests
+        run: |
+          cargo build --locked -p send-crypto-ffi
+          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest
+
+      - name: Build Android jniLibs via cargo-ndk
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o sdk/android/send-android/src/main/jniLibs \
+            build --release --locked -p send-crypto-ffi
+
+      - name: Assemble debug APK for device testing
+        run: gradle --no-daemon -p sdk/android :app:assembleDebug
+
+      - name: Upload SendApp debug APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: send-app-debug-apk
+          path: sdk/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+      - name: Publish GitHub Pre-release on android-v* tag
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" \
+            sdk/android/app/build/outputs/apk/debug/app-debug.apk \
+            --prerelease \
+            --title "Sorane Send Android (${TAG})" \
+            --notes "Debug APK for on-device Multipaz Wallet / OpenID4VP interoperability testing."

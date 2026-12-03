@@ -141,10 +141,14 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     ackedIds = state.ackedIds,
                     savedIds = state.savedAttachments,
                     onSave = viewModel::saveAttachment,
+                    verifiedOid4vpResults = state.verifiedOid4vpResults,
                     onRefresh = { viewModel.refreshInbox() },
                     onAck = { viewModel.ackEnvelope(it) },
                     onPresentOid4vp = { senderDid, reqJson ->
                         viewModel.presentAndRespondOid4vp(context, senderDid, reqJson)
+                    },
+                    onVerifyOid4vp = { envelopeId, senderDid, respJson ->
+                        viewModel.verifyOid4vpResponse(envelopeId, senderDid, respJson)
                     },
                 )
                 1 -> SendTab(
@@ -152,6 +156,9 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     onSendText = { to, msg -> viewModel.sendText(to, msg) },
                     onSendFile = viewModel::sendUriAttachment,
                     onStorage = { showStorage = true; viewModel.loadStorageBuckets() },
+                    onSendOid4vpRequest = { to, docType, ns, claims, origin ->
+                        viewModel.sendOid4vpRequest(to, docType, ns, claims, origin)
+                    },
                 )
                 2 -> IdentityTab(
                     state = state,
@@ -159,6 +166,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     onUpdateRelay = { viewModel.updateRelayUrl(it) },
                     onPublishManifest = { viewModel.publishManifest() },
                     onBindAlias = { alias, name -> viewModel.bindAlias(alias, name) },
+                    onUpdateIacaPem = { viewModel.updateTrustedIacaPem(it) },
                 )
             }
         }
@@ -171,9 +179,11 @@ private fun InboxTab(
     ackedIds: Set<String>,
     savedIds: Set<String>,
     onSave: (InboxItem, Uri) -> Unit,
+    verifiedOid4vpResults: Map<String, String>,
     onRefresh: () -> Unit,
     onAck: (String) -> Unit,
     onPresentOid4vp: (String, String) -> Unit,
+    onVerifyOid4vp: (String, String, String) -> Unit,
 ) {
     var pendingId by rememberSaveable { mutableStateOf<String?>(null) }
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -237,6 +247,16 @@ private fun InboxTab(
                     }
                     Spacer(Modifier.height(10.dp))
                     val payloadBody = item.payload.body
+                    val verifiedSummary = verifiedOid4vpResults[item.envelopeId]
+                    if (verifiedSummary != null) {
+                        Text(
+                            text = "Verified mdoc:\n$verifiedSummary",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -256,6 +276,11 @@ private fun InboxTab(
                                 pendingId = item.envelopeId
                                 savePicker.launch(filename.substringAfterLast('/').substringAfterLast('\\').ifBlank { "attachment.bin" })
                             }) { Text("Save") }
+                        }
+                        if (item.payload.kind == "oid4vp.response" && payloadBody is DeliveryBody.Text) {
+                            Button(onClick = { onVerifyOid4vp(item.envelopeId, item.senderDid, payloadBody.text) }) {
+                                Text("Verify mdoc")
+                            }
                         }
                         if (isAcked) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -285,10 +310,15 @@ private fun SendTab(
     onSendText: (String, String) -> Unit,
     onSendFile: (String, Uri, String?) -> Unit,
     onStorage: () -> Unit,
+    onSendOid4vpRequest: (String, String, String, List<String>, String?) -> Unit,
 ) {
     var recipient by rememberSaveable { mutableStateOf("") }
     var messageText by rememberSaveable { mutableStateOf("") }
     var storageId by rememberSaveable(state.relayUrl) { mutableStateOf<String?>(null) }
+    var docType by rememberSaveable { mutableStateOf("org.iso.18013.5.1.mDL") }
+    var namespace by rememberSaveable { mutableStateOf("org.iso.18013.5.1") }
+    var claimsCsv by rememberSaveable { mutableStateOf("family_name, given_name") }
+    var expectedOrigin by remember(state.appOrigin) { mutableStateOf(state.appOrigin) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
@@ -305,13 +335,22 @@ private fun SendTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        OutlinedTextField(
-            value = recipient,
-            onValueChange = { recipient = it },
-            label = { Text("Recipient (key hash, alias, or web:domain)") },
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = recipient,
+                onValueChange = { recipient = it },
+                label = { Text("Recipient (KeyHash, DID, alias, or 'self')") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            OutlinedButton(onClick = { recipient = state.keyHash }) {
+                Text("Self")
+            }
+        }
 
         OutlinedButton(onClick = onStorage, enabled = !state.isLoading) { Text("Manage S3 buckets") }
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -345,7 +384,7 @@ private fun SendTab(
             label = { Text("Message to encrypt") },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp),
+                .height(120.dp),
         )
 
         Row(
@@ -374,6 +413,67 @@ private fun SendTab(
                 Text("Send message")
             }
         }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+        Text("OID4VP Credential Request (DC API / Multipaz)", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AssistChip(
+                onClick = {
+                    docType = "org.iso.18013.5.1.mDL"
+                    namespace = "org.iso.18013.5.1"
+                    claimsCsv = "family_name, given_name"
+                },
+                label = { Text("mDL") },
+            )
+            AssistChip(
+                onClick = {
+                    docType = "eu.europa.ec.eudi.pid.1"
+                    namespace = "eu.europa.ec.eudi.pid.1"
+                    claimsCsv = "family_name, given_name"
+                },
+                label = { Text("EU PID") },
+            )
+        }
+        OutlinedTextField(
+            value = docType,
+            onValueChange = { docType = it },
+            label = { Text("docType") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = namespace,
+            onValueChange = { namespace = it },
+            label = { Text("namespace") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = claimsCsv,
+            onValueChange = { claimsCsv = it },
+            label = { Text("Claims (comma-separated)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        OutlinedTextField(
+            value = expectedOrigin,
+            onValueChange = { expectedOrigin = it },
+            label = { Text("Expected Origin (android:apk-key-hash:...)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        Button(
+            onClick = {
+                val target = recipient.ifBlank { "self" }
+                val claims = claimsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                onSendOid4vpRequest(target, docType, namespace, claims, expectedOrigin)
+            },
+            enabled = docType.isNotBlank() && namespace.isNotBlank() && claimsCsv.isNotBlank() && !state.isLoading,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Send OID4VP Request")
+        }
     }
 }
 
@@ -384,11 +484,13 @@ private fun IdentityTab(
     onUpdateRelay: (String) -> Unit,
     onPublishManifest: () -> Unit,
     onBindAlias: (String, String?) -> Unit,
+    onUpdateIacaPem: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     var relayInput by remember(state.relayUrl) { mutableStateOf(state.relayUrl) }
     var aliasInput by rememberSaveable { mutableStateOf("") }
     var displayNameInput by rememberSaveable { mutableStateOf("") }
+    var iacaPemInput by remember(state.trustedIacaPem) { mutableStateOf(state.trustedIacaPem) }
 
     Column(
         modifier = Modifier
@@ -414,6 +516,19 @@ private fun IdentityTab(
                     )
                     IconButton(onClick = { clipboard.setText(AnnotatedString(state.keyHash)) }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy KeyHash")
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Origin: ${state.appOrigin}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(onClick = { clipboard.setText(AnnotatedString(state.appOrigin)) }) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy App Origin")
                     }
                 }
                 Text(
@@ -457,6 +572,24 @@ private fun IdentityTab(
         val uriHandler = LocalUriHandler.current
         TextButton(onClick = { uriHandler.openUri("https://send.sorane.dev/android/privacy/") }) {
             Text("Privacy policy")
+        }
+
+        HorizontalDivider()
+
+        Text("Trusted IACA Root PEM (Multipaz / Test)", style = MaterialTheme.typography.titleSmall)
+        OutlinedTextField(
+            value = iacaPemInput,
+            onValueChange = { iacaPemInput = it },
+            label = { Text("-----BEGIN CERTIFICATE----- ...") },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(120.dp),
+        )
+        OutlinedButton(
+            onClick = { onUpdateIacaPem(iacaPemInput) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Save IACA Root PEM")
         }
 
         HorizontalDivider()

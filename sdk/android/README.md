@@ -193,3 +193,11 @@ The app does not send data read from identity documents to the delivery relay.
 **Full description**
 
 soraneSend は、暗号アジリティーを検証する working prototype です。文書配信の評価には合成ファイルとテスト鍵を使ってください。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。
+
+## OID4VP / Multipaz Wallet Interoperability (W3C Digital Credentials API)
+
+The `:app` sample includes end-to-end OID4VP wiring (`Send` tab request builder, `CredentialManager` `GetDigitalCredentialOption` presenter, and `Inbox` `Verify mdoc` verifier) backed by `crates/send-crypto/src/mdoc.rs`.
+
+- **Origin & `client_id`**: Copy the app's `android:apk-key-hash:...` origin from the **Identity** tab when testing `openid4vp-v1-unsigned` requests so `OpenID4VPHandover` matches the OS-verified caller origin.
+- **Trusted IACA Root**: Paste the Wallet's test IACA root certificate PEM into **Identity → Trusted IACA Root PEM** before verifying `oid4vp.response`.
+- See [docs/design/oid4vp-mdoc-dc-api.md](../../docs/design/oid4vp-mdoc-dc-api.md) for `jwkThumbprint`, `StatutoryBasis`, and platform limitations.

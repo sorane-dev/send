@@ -817,6 +817,12 @@ internal open class UniffiVTableCallbackInterfacePassportTransport(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -869,6 +875,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(`queryId`: RustBuffer.ByValue,`docType`: RustBuffer.ByValue,`claims`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_compute_jwk_thumbprint_sha256(`publicJwkJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_create_oid4vp_verifier_session_json(`sessionId`: RustBuffer.ByValue,`verifierDid`: RustBuffer.ByValue,`expectedHolderDid`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,`allowedClaims`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,`expiresAt`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_decrypt_oid4vp_jwe(`keyJson`: RustBuffer.ByValue,`jweCompact`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -881,7 +889,7 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_inspect_identity(`identityJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(`cbor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    fun uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(`cbor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(`principalIdentityJson`: RustBuffer.ByValue,`subjectJson`: RustBuffer.ByValue,`validFromMs`: Long,`validUntilMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -895,13 +903,15 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(`alg`: Long,`kid`: RustBuffer.ByValue,`externalAad`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_send_crypto_ffi_fn_func_read_passport_dg1(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus,
+    fun uniffi_send_crypto_ffi_fn_func_read_passport_dg1(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_send_crypto_ffi_fn_func_read_passport_evidence(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus,
+    fun uniffi_send_crypto_ffi_fn_func_read_passport_evidence(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_sign_challenge(`identityJson`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_sign_oid4vp_request_jwt_ffi(`identityJson`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`dcqlQueryJson`: RustBuffer.ByValue,`ephemeralPublicJwkJson`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,`iat`: Long,`exp`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(`dcqlJson`: RustBuffer.ByValue,`isSignedRequest`: Byte,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -924,6 +934,8 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(`deviceResponseCbor`: RustBuffer.ByValue,`sessionTranscriptCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowRfc3339`: RustBuffer.ByValue,`allowedClaims`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response_with_encryption(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,`isJweEncrypted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(`descJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1049,6 +1061,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_compute_jwk_thumbprint_sha256(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_decrypt_oid4vp_jwe(
@@ -1083,6 +1097,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_sign_challenge(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_sign_oid4vp_request_jwt_ffi(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json(
@@ -1104,6 +1120,8 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json(
     ): Short
@@ -1151,6 +1169,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query() != 26559.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_compute_jwk_thumbprint_sha256() != 7693.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json() != 6206.toShort()) {
@@ -1204,6 +1225,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 3750.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_sign_oid4vp_request_jwt_ffi() != 27319.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1235,6 +1259,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 1284.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption() != 15163.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 3602.toShort()) {
@@ -2270,13 +2297,13 @@ public object FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer<OpenedE
 
 
 data class PassportDg1 (
-    var `name`: kotlin.String,
-    var `birthDate`: kotlin.String,
-    var `expiryDate`: kotlin.String,
-    var `sex`: kotlin.String?,
+    var `name`: kotlin.String, 
+    var `birthDate`: kotlin.String, 
+    var `expiryDate`: kotlin.String, 
+    var `sex`: kotlin.String?, 
     var `nationality`: kotlin.String?
 ) {
-
+    
     companion object
 }
 
@@ -2314,13 +2341,13 @@ public object FfiConverterTypePassportDg1: FfiConverterRustBuffer<PassportDg1> {
 
 
 data class PassportEvidence (
-    var `attributes`: PassportDg1,
+    var `attributes`: PassportDg1, 
     /**
      * Original ICAO files in a versioned local CBOR container.
      */
     var `cbor`: kotlin.ByteArray
 ) {
-
+    
     companion object
 }
 
@@ -2652,31 +2679,31 @@ public object FfiConverterTypeCryptoFfiError : FfiConverterRustBuffer<CryptoFfiE
 
 
 sealed class PassportReadException: kotlin.Exception() {
-
+    
     class InvalidData(
         ) : PassportReadException() {
         override val message
             get() = ""
     }
-
+    
     class UnsupportedPace(
         ) : PassportReadException() {
         override val message
             get() = ""
     }
-
+    
     class AccessFailed(
         ) : PassportReadException() {
         override val message
             get() = ""
     }
-
+    
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<PassportReadException> {
         override fun lift(error_buf: RustBuffer.ByValue): PassportReadException = FfiConverterTypePassportReadError.lift(error_buf)
     }
 
-
+    
 }
 
 /**
@@ -2684,7 +2711,7 @@ sealed class PassportReadException: kotlin.Exception() {
  */
 public object FfiConverterTypePassportReadError : FfiConverterRustBuffer<PassportReadException> {
     override fun read(buf: ByteBuffer): PassportReadException {
-
+        
 
         return when(buf.getInt()) {
             1 -> PassportReadException.InvalidData()
@@ -2735,9 +2762,9 @@ public object FfiConverterTypePassportReadError : FfiConverterRustBuffer<Passpor
 
 
 public interface PassportTransport {
-
+    
     fun `transceive`(`command`: kotlin.ByteArray): kotlin.ByteArray?
-
+    
     companion object
 }
 
@@ -3138,6 +3165,16 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(CryptoFfiException::class) fun `computeJwkThumbprintSha256`(`publicJwkJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_compute_jwk_thumbprint_sha256(
+        FfiConverterString.lower(`publicJwkJson`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `createOid4vpVerifierSessionJson`(`sessionId`: kotlin.String, `verifierDid`: kotlin.String, `expectedHolderDid`: kotlin.String, `expectedOrigin`: kotlin.String, `clientId`: kotlin.String, `saltHex`: kotlin.String, `allowedClaims`: List<DcqlClaimRecord>, `statutoryBasis`: StatutoryBasisRecord?, `expiresAt`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -3206,7 +3243,7 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
         /**
          * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
@@ -3286,7 +3323,7 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(PassportReadException::class) fun `readPassportEvidence`(`mrzLine2`: kotlin.String, `transport`: PassportTransport, `maxTransceiveLength`: kotlin.UInt): PassportEvidence {
             return FfiConverterTypePassportEvidence.lift(
@@ -3296,7 +3333,7 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(CryptoFfiException::class) fun `sealEnvelope`(`senderIdentityJson`: kotlin.String, `recipientManifestJson`: kotlin.String, `docId`: kotlin.String, `contentType`: kotlin.String, `payloadJson`: kotlin.String, `docSha256`: kotlin.String?, `nowSec`: kotlin.ULong): SealedEnvelope {
             return FfiConverterTypeSealedEnvelope.lift(
@@ -3313,6 +3350,16 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_sign_challenge(
         FfiConverterString.lower(`identityJson`),FfiConverterString.lower(`nonce`),FfiConverterString.lower(`bucket`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `signOid4vpRequestJwtFfi`(`identityJson`: kotlin.String, `clientId`: kotlin.String, `nonce`: kotlin.String, `dcqlQueryJson`: kotlin.String, `ephemeralPublicJwkJson`: kotlin.String, `statutoryBasis`: StatutoryBasisRecord?, `iat`: kotlin.ULong, `exp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_sign_oid4vp_request_jwt_ffi(
+        FfiConverterString.lower(`identityJson`),FfiConverterString.lower(`clientId`),FfiConverterString.lower(`nonce`),FfiConverterString.lower(`dcqlQueryJson`),FfiConverterString.lower(`ephemeralPublicJwkJson`),FfiConverterOptionalTypeStatutoryBasisRecord.lower(`statutoryBasis`),FfiConverterULong.lower(`iat`),FfiConverterULong.lower(`exp`),_status)
 }
     )
     }
@@ -3423,6 +3470,16 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(
         FfiConverterString.lower(`sessionJson`),FfiConverterString.lower(`actualSenderDid`),FfiConverterByteArray.lower(`deviceResponseCbor`),FfiConverterString.lower(`issuerPublicJwkJson`),FfiConverterULong.lower(`nowSec`),FfiConverterOptionalString.lower(`nowRfc3339`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `verifyOid4vpVerifierSessionResponseWithEncryption`(`sessionJson`: kotlin.String, `actualSenderDid`: kotlin.String, `deviceResponseCbor`: kotlin.ByteArray, `issuerPublicJwkJson`: kotlin.String, `nowSec`: kotlin.ULong, `nowRfc3339`: kotlin.String?, `isJweEncrypted`: kotlin.Boolean): VerifiedSessionResult {
+            return FfiConverterTypeVerifiedSessionResult.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response_with_encryption(
+        FfiConverterString.lower(`sessionJson`),FfiConverterString.lower(`actualSenderDid`),FfiConverterByteArray.lower(`deviceResponseCbor`),FfiConverterString.lower(`issuerPublicJwkJson`),FfiConverterULong.lower(`nowSec`),FfiConverterOptionalString.lower(`nowRfc3339`),FfiConverterBoolean.lower(`isJweEncrypted`),_status)
 }
     )
     }
