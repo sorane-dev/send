@@ -385,3 +385,296 @@ impl SendClient {
         unreachable!("part upload returns at the final attempt")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, Bytes, to_bytes};
+    use axum::extract::{Request, State};
+    use axum::http::{StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::{Json, Router};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Fixture {
+        manifest: Option<Value>,
+        profile: Option<Value>,
+        default_id: Option<String>,
+        reservation: Option<Value>,
+        parts: BTreeMap<u64, Bytes>,
+        failed_put: Option<Bytes>,
+        renewed_grant: bool,
+        completed: usize,
+        aborted: usize,
+        envelope: Vec<u8>,
+    }
+
+    async fn handle(State(state): State<Arc<Mutex<Fixture>>>, request: Request) -> Response {
+        let (head, body) = request.into_parts();
+        let data = to_bytes(body, 8 * 1024 * 1024).await.unwrap();
+        let body = serde_json::from_slice::<Value>(&data).unwrap_or(Value::Null);
+        let path = head.uri.path();
+        let authorized = head.headers.contains_key("x-delivery-sig");
+        let host = head.headers[header::HOST].to_str().unwrap();
+        let mut state = state.lock().unwrap();
+        let result = match path.trim_start_matches("/api/delivery/v1") {
+            "/challenge" => json!({"nonce": "fixture-challenge"}),
+            "/storage/buckets" => {
+                assert!(authorized);
+                match head.method {
+                    Method::POST => {
+                        assert_eq!(body["access_key_id"], "fixture-access");
+                        let profile = json!({
+                            "id": "fixture-bucket", "label": body["label"], "endpoint": body["endpoint"],
+                            "bucket": body["bucket"], "region": body["region"], "forcePathStyle": true,
+                            "maxFileBytes": 5_000_000_000u64, "active": true,
+                        });
+                        state.profile = Some(profile.clone());
+                        json!({"bucket": profile})
+                    }
+                    Method::PATCH => {
+                        state.default_id = body["storage_id"].as_str().map(str::to_owned);
+                        json!({"ok": true})
+                    }
+                    Method::DELETE => {
+                        assert_eq!(body["storage_id"], "fixture-bucket");
+                        state.profile.as_mut().unwrap()["active"] = json!(false);
+                        json!({"ok": true})
+                    }
+                    Method::GET => json!({
+                        "buckets": state.profile.iter().collect::<Vec<_>>(),
+                        "default_id": state.default_id,
+                    }),
+                    _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }
+            "/blobs/multipart/initiate" => {
+                assert!(authorized);
+                assert_eq!(body["storage_id"], "fixture-bucket");
+                state.reservation = Some(body);
+                json!({"upload_id": "fixture-upload", "part_grant": "expired-grant"})
+            }
+            "/blobs/multipart/presign-part" => {
+                assert_eq!(
+                    body["blob_id"],
+                    state.reservation.as_ref().unwrap()["blob_id"]
+                );
+                assert_eq!(body["upload_id"], "fixture-upload");
+                let part = body["part_number"].as_u64().unwrap();
+                let grant = body["part_grant"].as_str();
+                if grant == Some("expired-grant") {
+                    assert!(!authorized);
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if grant == Some("fresh-grant") {
+                    assert!(!authorized);
+                    state.renewed_grant = true;
+                } else {
+                    assert!(authorized);
+                }
+                json!({
+                    "upload_url": format!("http://{host}/parts/{part}"),
+                    "required_headers": {"x-fixture-checksum": body["sha256_base64"]},
+                    "part_grant": "fresh-grant",
+                })
+            }
+            "/parts/1" | "/parts/2" => {
+                assert!(!authorized);
+                assert_eq!(
+                    head.headers["x-fixture-checksum"].to_str().unwrap(),
+                    Base64::encode_string(&Sha256::digest(&data))
+                );
+                let part = path.rsplit('/').next().unwrap().parse().unwrap();
+                if part == 1 {
+                    if let Some(first) = state.failed_put.as_ref() {
+                        assert_eq!(*first, data);
+                    } else {
+                        state.failed_put = Some(data);
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                }
+                state.parts.insert(part, data);
+                return (StatusCode::OK, [("etag", "\"fixture-etag\"")], "").into_response();
+            }
+            "/blobs/multipart/complete" => {
+                assert!(authorized);
+                assert_eq!(body["parts"].as_array().unwrap().len(), 2);
+                assert_eq!(body["parts"][1]["part_number"], 2);
+                assert_eq!(body["parts"][1]["etag"], "\"fixture-etag\"");
+                state.completed += 1;
+                if state.completed == 1 {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                json!({"ok": true})
+            }
+            "/blobs/multipart/abort" => {
+                assert!(authorized);
+                assert_eq!(body["upload_id"], "fixture-upload");
+                state.aborted += 1;
+                json!({"ok": true})
+            }
+            "/submit" => {
+                assert!(authorized);
+                assert_eq!(state.completed, 2);
+                state.envelope = data.to_vec();
+                json!({"ok": true})
+            }
+            "/object" => {
+                assert!(!authorized);
+                return Body::from(
+                    state
+                        .parts
+                        .values()
+                        .flat_map(|part| part.iter().copied())
+                        .collect::<Vec<_>>(),
+                )
+                .into_response();
+            }
+            path if path.ends_with("/presign-download") => {
+                assert!(authorized);
+                assert!(
+                    path.contains(
+                        state.reservation.as_ref().unwrap()["blob_id"]
+                            .as_str()
+                            .unwrap()
+                    )
+                );
+                json!({"download_url": format!("http://{host}/object")})
+            }
+            path if path.starts_with("/manifests/") => {
+                if head.method == Method::PUT {
+                    state.manifest = Some(body);
+                    json!({"ok": true})
+                } else {
+                    state.manifest.clone().unwrap()
+                }
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        Json(result).into_response()
+    }
+
+    #[tokio::test]
+    async fn storage_round_trip_refreshes_grant_retries_the_same_bytes_and_aborts_bad_input() {
+        let state = Arc::new(Mutex::new(Fixture::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = SendClient::new(format!(
+            "http://{}/api/delivery/v1",
+            listener.local_addr().unwrap()
+        ));
+        let app = Router::new().fallback(handle).with_state(state.clone());
+        let relay = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sender = IdentityBundle::generate().unwrap();
+        let recipient = IdentityBundle::generate().unwrap();
+        let recipient_key = recipient.key_hash().unwrap();
+        client.publish_manifest(&recipient, 1).await.unwrap();
+        let profile = client
+            .register_storage_bucket(
+                &sender,
+                &StorageBucketRegistration {
+                    label: "Test bucket".into(),
+                    endpoint: "https://fixture.example".into(),
+                    bucket: "attachments".into(),
+                    region: "auto".into(),
+                    force_path_style: true,
+                    access_key_id: "fixture-access".into(),
+                    secret_access_key: "fixture-secret".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(profile.id, "fixture-bucket");
+        client
+            .set_default_storage_bucket(&sender, Some(&profile.id))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .storage_buckets(&sender)
+                .await
+                .unwrap()
+                .default_id
+                .as_deref(),
+            Some("fixture-bucket")
+        );
+
+        let mut plain = vec![0x17; DEFAULT_BLOB_CHUNK_SIZE];
+        plain.extend_from_slice(b"second part");
+        let sent = client
+            .send_file(
+                &sender,
+                &recipient_key,
+                FileUpload {
+                    filename: "data.bin",
+                    mime_type: "application/octet-stream",
+                    size: plain.len() as u64,
+                    source: plain.as_slice(),
+                    storage_id: Some(&profile.id),
+                },
+            )
+            .await
+            .unwrap();
+        let envelope = state.lock().unwrap().envelope.clone();
+        let opened = open_delivery_envelope(
+            &envelope,
+            &[&recipient.encryption],
+            &recipient.signing.did,
+            None,
+            now_sec(),
+        )
+        .unwrap();
+        assert_eq!(opened.envelope_id, sent.envelope_id);
+        let DeliveryBody::Blob { blob_ref } = opened.payload.body else {
+            panic!("missing blob")
+        };
+        assert_eq!(blob_ref.chunk_count, Some(2));
+        assert!(blob_ref.cipher_sha256.is_some());
+        assert_ne!(blob_ref.cipher_sha256, Some(blob_ref.blob_id.0));
+        let mut downloaded = Vec::new();
+        client
+            .download_blob_to_writer(
+                &recipient,
+                &blob_ref,
+                &opened.doc_id,
+                None,
+                TrustLevel::SelfAsserted,
+                &mut downloaded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(downloaded, plain);
+
+        let error = client
+            .send_file(
+                &sender,
+                &recipient_key,
+                FileUpload {
+                    filename: "truncated.bin",
+                    mime_type: "application/octet-stream",
+                    size: 2,
+                    source: &b"x"[..],
+                    storage_id: Some(&profile.id),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Io(_)));
+        client
+            .set_default_storage_bucket(&sender, None)
+            .await
+            .unwrap();
+        client
+            .disable_storage_bucket(&sender, &profile.id)
+            .await
+            .unwrap();
+        let buckets = client.storage_buckets(&sender).await.unwrap();
+        assert!(buckets.default_id.is_none());
+        assert!(!buckets.buckets[0].active);
+        let state = state.lock().unwrap();
+        assert_eq!(state.aborted, 1);
+        assert!(state.renewed_grant);
+        relay.abort();
+    }
+}
