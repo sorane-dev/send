@@ -311,8 +311,12 @@ func TestOID4VPMyNumberGuardX5ChainPKIXAndMdocSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build signed mDOC DeviceResponse bound to session.BoundNonce
+	// Build signed mDOC DeviceResponse bound to session.BoundNonce + JWE public key thumbprint
 	dsSigner, err := es256FromPrivateKey(dsKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwkTP, err := JWKThumbprintSHA256(session.EphemeralJWEKey.PublicJWK)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,6 +330,7 @@ func TestOID4VPMyNumberGuardX5ChainPKIXAndMdocSession(t *testing.T) {
 		deviceKey,
 		session.ClientID,
 		session.BoundNonce,
+		&jwkTP,
 		session.ExpectedOrigin,
 		now.Add(-time.Hour).Format(time.RFC3339),
 		now.Add(24*time.Hour).Format(time.RFC3339),
@@ -385,7 +390,9 @@ func buildTestMdocDeviceResponse(
 	dsSigner *ES256SigningKey,
 	dsCertDER []byte,
 	deviceKey *ES256SigningKey,
-	clientID, nonce, origin string,
+	clientID, nonce string,
+	jwkThumbprint *string,
+	origin string,
 	validFrom, validUntil string,
 ) []byte {
 	t.Helper()
@@ -454,7 +461,7 @@ func buildTestMdocDeviceResponse(
 	}
 
 	// Sign deviceSignature (detached DeviceAuthentication)
-	transcriptCBOR, err := BuildOID4VPSessionTranscript(clientID, nonce, nil, origin)
+	transcriptCBOR, err := BuildOID4VPSessionTranscript(clientID, nonce, jwkThumbprint, origin)
 	if err != nil {
 		t.Fatal(err)
 	}

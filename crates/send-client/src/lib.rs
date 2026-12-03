@@ -660,15 +660,32 @@ impl SendClient {
         now_epoch_sec: u64,
         now_rfc3339: Option<&str>,
     ) -> Result<Vec<VerifiedMdocDocument>, ClientError> {
+        let is_jwe = serde_json::from_str::<serde_json::Value>(&response.credential_json)
+            .ok()
+            .and_then(|v| {
+                v.get("data")
+                    .and_then(|d| d.get("response"))
+                    .and_then(|r| r.as_str())
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false);
         let cbor = Self::extract_oid4vp_device_response_cbor(
             &response.credential_json,
             session,
             query_id,
         )?;
-        Ok(session.verify_and_consume_with_iaca_roots(
+        let thumbprint = if is_jwe {
+            Some(send_crypto::mdoc::jwk_thumbprint_sha256(
+                &session.ephemeral_jwe_key.public_jwk,
+            )?)
+        } else {
+            None
+        };
+        Ok(session.verify_and_consume_with_iaca_roots_and_thumbprint(
             actual_sender_did,
             &cbor,
             trusted_iaca_roots_der,
+            thumbprint.as_deref(),
             now_epoch_sec,
             now_rfc3339,
         )?)

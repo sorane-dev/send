@@ -150,12 +150,15 @@ flowchart TB
 | `thread:read` | `GET /threads`, `GET /threads/:id` | リレー ＋ クライアント |
 | `thread:post:<kind>` | `POST /threads`, `POST /threads/:id/messages`（指定 `kind` のみ） | リレー ＋ クライアント |
 | `notification:read` | `GET /notifications/subscriptions` | リレー |
+| `oid4vp:request` | 署名付き OpenID4VP 検証セッション・JAR リクエスト生成（DCQL 最小化・個人番号法定ガード） | クライアント / MCP |
+| `oid4vp:verify` | OpenID4VP / ISO 18013-5 (mdoc) 応答復号・`x5chain` IACA 検証・1 回消費・PII 隔離 | クライアント / MCP |
 
 **ルート鍵専用操作（代理セッション・エージェント鍵では常に `403 delegation_forbidden_for_root_operation`）**:
 - `PUT /api/delivery/v1/manifests/:key_hash`（鍵マニフェスト改変・新規エージェント追加）
 - `POST /api/delivery/v1/manifests/:key_hash/succeed`（ルート鍵継承 `KeySuccessionCert`）
 - `POST` / `DELETE /api/delivery/v1/aliases/bind`（公式エイリアスの紐づけ・解除）
 - `POST` / `DELETE /api/delivery/v1/notifications/subscriptions`（通知先 Webhook / Push の書き換え）
+- `GET` / `POST` / `PATCH` / `DELETE /api/delivery/v1/storage/buckets`（利用者別カスタム S3 バケット設定・認証情報の参照/変更）
 - 新規 `AgentDelegationCredential` の発行（`max_delegation_depth == 0` の場合）
 
 ### 3.3 `EndpointManifest`（`sorane.delivery.manifest.v2`）への拡張
@@ -540,12 +543,12 @@ Send の COSE Sign-then-Encrypt ＋ ゼロ知識リレー ＋ S3 Pull ＋ OID4VP
 Android / iOS SDK の Digital Credentials API（`oid4vp.request` / `oid4vp.response`）および厳格な mdoc 検証仕様を、以下の 4 つの安全境界で AI エージェント体系へ統合している。
 
 1. **委任スコープ & 制約の最小化**:
-   - `oid4vp:request` / `oid4vp:verify` スコープ、`constraints.allowed_oid4vp_claims`（許可属性パターン）、`constraints.allow_statutory_individual_number`（既定 `false`、再委任での昇格禁止）を JSON Schema・TS (`protocol/oid4vp-mdoc.ts`)・Rust (`crates/send-crypto/src/delegation.rs`)・Lean 4 で統一強制。
+   - `oid4vp:request` / `oid4vp:verify` スコープ、`constraints.allowed_oid4vp_claims`（許可属性パターン）、`constraints.allow_statutory_individual_number`（既定 `false`、再委任での昇格禁止）を JSON Schema・TS (`protocol/oid4vp-mdoc.ts` / `protocol/agent-oid4vp.ts`)・Rust (`crates/send-crypto/src/delegation.rs`)・Lean 4 で統一強制。
 2. **個人番号（マイナンバー）法定ガード & LLM PII 隔離**:
    - 個人番号系クレームの要求には「署名付き JAR (`openid4vp-v1-signed`)」「4 項目完備の `StatutoryBasis`」「委任 VC の明示許可」「`required_doc_sha256` に拘束された Principal 署名済み `ApprovalAttestation`」のすべてを必須とし、違反時は `statutory_guard_blocked` 監査ログを記録して即遮断する。
    - `send_verify_oid4vp_response` は復号済み mdoc に個人番号が含まれる場合、生値を `0o600` ローカル `pii-vault` に隔離し、LLM へは不透明参照 `vault_ref`（`pii_...`）のみを返す。
 3. **検証鍵・PKIX・リプレイ防御**:
-   - Ephemeral ECDH-ES JWE 秘密鍵は MCP Server 側に隔離し、`send_verify_oid4vp_response` が `node:crypto` の `X509Certificate` による `x5chain` PKIX 検証（信頼 IACA ルート PEM ピン留め）・`bound_nonce` / `SessionTranscript` 検証・過剰属性拒否（`excess_claim_disclosed`）・1 回消費（`oid4vp_session_replay`）を一貫強制する。
+   - Ephemeral ECDH-ES JWE 秘密鍵は MCP Server 側に隔離し、`send_verify_oid4vp_response` が `protocol/oid4vp-mdoc.ts::verifyX5chainAndExtractLeafP256Jwk` による `x5chain` PKIX 検証（BasicConstraints / KeyUsage / 信頼 IACA ルート PEM ピン留め）・`bound_nonce` / `SessionTranscript` 検証・過剰属性拒否（`excess_claim_disclosed`）・1 回消費（`oid4vp_session_replay`）を一貫強制する。
    - Holder 側エージェントが `oid4vp.request` を開封した場合は `oid4vp_triage` を自動付与し、OS クレデンシャルの自律提示を行わず Android / iOS ウォレットへエスカレーションする（[`skills/sorane-send-oid4vp-verifier/SKILL.md`](../../skills/sorane-send-oid4vp-verifier/SKILL.md)）。
 4. **モバイル（Android / iOS）↔ エージェント HITL 連携（UniFFI）**:
    - [`crates/send-crypto-ffi/src/lib.rs`](../../crates/send-crypto-ffi/src/lib.rs) に `build_and_sign_manifest_with_agents` / `issue_agent_delegation_json` / `verify_agent_delegation_json` / `issue_approval_attestation_json` / `verify_approval_attestation_json` を公開し、Kotlin (`AgentDelegationBridge.kt`)・Swift (`AgentDelegationBridge.swift`) から生体認証ゲート付きで委任発行および HITL 承認署名を実行可能にした。

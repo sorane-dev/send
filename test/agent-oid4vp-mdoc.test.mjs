@@ -47,7 +47,7 @@ import {
   saveAgentProfile,
   verifyProfileAuditChain,
 } from '../mcp/profile-store.js';
-import { createSendMcpHandler } from '../mcp/server.js';
+import { createSendMcpHandler, verifyX5ChainWithIacaPems } from '../mcp/server.js';
 
 function createTempDir() {
   return mkdtempSync(join(tmpdir(), 'sorane-send-oid4vp-test-'));
@@ -871,6 +871,195 @@ test('Holder-side send_open_envelope attaches oid4vp_triage and escalates to mob
     assert.equal(body.oid4vp_triage.policy_valid, true);
     assert.equal(body.oid4vp_triage.escalation_required, true);
     assert.equal(body.oid4vp_triage.action_hint, 'escalate_to_mobile_digital_credentials_api');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, and unified x5chain CA check', async () => {
+  const dir = createTempDir();
+  try {
+    await runSendCli(['principal', 'init', '--name', 'corp-root', '--relay', 'https://relay.test'], dir);
+    await runSendCli(['agent', 'init', '--profile', 'blob-bot', '--relay', 'https://relay.test'], dir);
+    await runSendCli(
+      [
+        'delegate', 'grant',
+        '--principal', 'corp-root',
+        '--agent-profile', 'blob-bot',
+        '--label', 'Blob Attachment Bot',
+        '--scopes', 'blob:upload,blob:download,envelope:draft',
+      ],
+      dir,
+    );
+
+    const blobStore = new Map();
+    const mockFetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('/challenge')) {
+        return new Response(JSON.stringify({ nonce: 'n-blob', expires_at: Math.floor(Date.now() / 1000) + 60 }), { status: 200 });
+      }
+      if (s.endsWith('/auth/session')) {
+        return new Response(
+          JSON.stringify({ token: 'tok-blob', delegation_digest: 'd', scopes: ['blob:upload', 'blob:download'], expires_in_ms: 300_000 }),
+          { status: 200 },
+        );
+      }
+      if (s.endsWith('/blobs/presign-upload')) {
+        return new Response(JSON.stringify({ error: 's3_presign_not_configured' }), { status: 501 });
+      }
+      if (s.includes('/blobs/') && s.endsWith('/presign-download')) {
+        return new Response(JSON.stringify({ error: 's3_presign_not_configured' }), { status: 501 });
+      }
+      const m = s.match(/\/blobs\/([a-f0-9]{64})$/);
+      if (m) {
+        const authHdr = init?.headers?.authorization ?? init?.headers?.Authorization;
+        assert.equal(authHdr, 'Bearer tok-blob');
+        if (init?.method === 'PUT') {
+          blobStore.set(m[1], new Uint8Array(init.body));
+          return new Response(JSON.stringify({ ok: true, blob_id: m[1] }), { status: 200 });
+        }
+        const stored = blobStore.get(m[1]);
+        if (!stored) return new Response('not found', { status: 404 });
+        return new Response(stored, { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const mcp = createSendMcpHandler({ profileName: 'blob-bot', baseDir: dir, fetchImpl: mockFetch });
+
+    // 1. tools/list exposes send_upload_blob and send_download_blob when granted
+    const listResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const toolNames = listResp.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('send_upload_blob'));
+    assert.ok(toolNames.includes('send_download_blob'));
+
+    // 2. Upload multi-chunk file via send_upload_blob
+    const inputPath = join(dir, 'report.bin');
+    const outputPath = join(dir, 'downloaded.bin');
+    const payloadBytes = new Uint8Array(20_000);
+    for (let i = 0; i < payloadBytes.length; i++) payloadBytes[i] = (i * 31 + 17) & 0xff;
+    writeFileSync(inputPath, payloadBytes);
+
+    const upResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'send_upload_blob',
+        arguments: {
+          file_path: inputPath,
+          doc_id: 'doc-blob-e2e',
+          mime_type: 'application/pdf',
+          chunk_size: 4096,
+        },
+      },
+    });
+    assert.equal(upResp.error, undefined);
+    assert.equal(upResp.result.isError, undefined);
+    const up = JSON.parse(upResp.result.content[0].text);
+    assert.equal(up.blob_ref.chunk_count, 5);
+    assert.equal(up.blob_ref.size, 20_000);
+    assert.equal(up.upload_mode, 'fallback');
+    assert.ok(blobStore.has(up.blob_ref.blob_id));
+
+    // 3. Attach blob_ref to draft via send_create_draft
+    const peer = await generateSigningKeyPair();
+    const draftResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'send_create_draft',
+        arguments: {
+          recipient_did: peer.did,
+          doc_id: 'doc-blob-e2e',
+          kind: 'document',
+          filename: 'report.bin',
+          blob_ref: up.blob_ref,
+        },
+      },
+    });
+    assert.equal(draftResp.error, undefined);
+    assert.equal(draftResp.result.isError, undefined);
+
+    // 4. Download & verify chunked AEAD blob via send_download_blob
+    const dlResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'send_download_blob',
+        arguments: {
+          blob_ref: up.blob_ref,
+          doc_id: 'doc-blob-e2e',
+          output_path: outputPath,
+        },
+      },
+    });
+    assert.equal(dlResp.error, undefined);
+    assert.equal(dlResp.result.isError, undefined);
+    const dl = JSON.parse(dlResp.result.content[0].text);
+    assert.equal(dl.ok, true);
+    assert.equal(dl.size_bytes, 20_000);
+    assert.deepEqual(new Uint8Array(readFileSync(outputPath)), payloadBytes);
+
+    // 5. External blob_url is quarantined for unknown/self_asserted senders & SSRF-blocked for private IPs
+    const quarantinedResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'send_download_blob',
+        arguments: {
+          blob_ref: { ...up.blob_ref, blob_url: 'https://cdn.example.jp/blob.bin' },
+          doc_id: 'doc-blob-e2e',
+          output_path: join(dir, 'blocked.bin'),
+        },
+      },
+    });
+    assert.equal(quarantinedResp.result.isError, true);
+    assert.match(quarantinedResp.result.content[0].text, /external_blob_url_quarantined/);
+
+    const ssrfBlobResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'send_download_blob',
+        arguments: {
+          blob_ref: { ...up.blob_ref, blob_url: 'https://169.254.169.254/latest/meta-data' },
+          doc_id: 'doc-blob-e2e',
+          sender_trust_level: 'vc_attested',
+          output_path: join(dir, 'blocked2.bin'),
+        },
+      },
+    });
+    assert.equal(ssrfBlobResp.result.isError, true);
+    assert.match(ssrfBlobResp.result.content[0].text, /ssrf_blocked_blob_url/);
+
+    // 6. send_resolve_recipient blocks SSRF custom relay_url
+    const ssrfRelayResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'send_resolve_recipient',
+        arguments: {
+          alias_or_key_hash: 'local:victim',
+          relay_url: 'http://127.0.0.1:8080/api/delivery/v1',
+        },
+      },
+    });
+    assert.equal(ssrfRelayResp.result.isError, true);
+    assert.match(ssrfRelayResp.result.content[0].text, /ssrf_blocked_relay_url/);
+
+    // 7. Unified verifyX5ChainWithIacaPems enforces CA BasicConstraints (non-CA leaf cert cannot act as root)
+    const pki = generateTestIacaAndDsCerts(dir);
+    const nonCaLeafPem = new X509Certificate(Buffer.from(pki.dsCertDer)).toString();
+    await assert.rejects(
+      () => verifyX5ChainWithIacaPems([pki.dsCertDer], [nonCaLeafPem]),
+      /x5chain_untrusted_root/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

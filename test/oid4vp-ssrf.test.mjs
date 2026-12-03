@@ -15,6 +15,7 @@ import {
   encryptJweCompactEcdhEs,
   generateEphemeralP256JweKey,
   isIndividualNumberClaim,
+  jwkThumbprintSha256,
   validateDcqlPolicy,
   verifyAndConsumeOid4vpSessionWithIacaRoots,
   verifyX5chainAndExtractLeafP256Jwk,
@@ -270,14 +271,15 @@ test('OID4VP JWE + x5chain PKIX + mDOC DeviceResponse + one-time Verifier sessio
   );
   const issuerAuth = new CborTag(18, [prot, new Map([[33, dsDer]]), msoTagged, issuerSig]);
 
+  const jwkThumbprint = await jwkThumbprintSha256(session.ephemeral_jwe_key.publicJwk);
   const transcript = await buildOid4vpSessionTranscript(
     session.client_id,
     session.bound_nonce,
-    null,
+    jwkThumbprint,
     session.expected_origin,
   );
   const devNs = new CborTag(24, encodeMdocCbor(new Map()));
-  const transcriptVal = [null, null, ['OpenID4VPHandover', new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encodeMdocCbor([session.client_id, session.bound_nonce, null, session.expected_origin]))))]];
+  const transcriptVal = [null, null, ['OpenID4VPHandover', new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encodeMdocCbor([session.client_id, session.bound_nonce, jwkThumbprint, session.expected_origin]))))]];
   void transcript;
   const devAuthBytes = encodeMdocCbor(
     new CborTag(24, encodeMdocCbor(['DeviceAuthentication', transcriptVal, 'org.iso.18013.5.1.jp.MyNumberCard', devNs])),

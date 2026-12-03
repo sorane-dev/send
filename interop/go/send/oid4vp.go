@@ -976,6 +976,16 @@ func ExtractDeviceResponseCBOR(credentialJSON string, jweKey *EphemeralP256JWEKe
 	return extractVPToken(root.Data)
 }
 
+// JWKThumbprintSHA256 computes the RFC 7638 SHA-256 JWK thumbprint (base64url) for an EC P-256 public JWK.
+func JWKThumbprintSHA256(jwk PublicJWK) (string, error) {
+	if jwk.Kty != "EC" || jwk.Crv != "P-256" || jwk.X == "" || jwk.Y == "" {
+		return "", errors.New("send: expected EC P-256 public JWK for thumbprint")
+	}
+	canon := fmt.Sprintf(`{"crv":"P-256","kty":"EC","x":%q,"y":%q}`, jwk.X, jwk.Y)
+	sum := sha256.Sum256([]byte(canon))
+	return b64url.EncodeToString(sum[:]), nil
+}
+
 // VerifyAndConsumeWithIACARoots performs full Verifier-side OID4VP verification:
 // single-use consumption, expiry, holder DID binding, JWE decryption, x5chain PKIX validation
 // against trustedRoots, and strict mDOC + minimal-claim verification.
@@ -997,6 +1007,14 @@ func (s *OID4VPVerifierSession) VerifyAndConsumeWithIACARoots(
 	if actualSenderDID != s.ExpectedHolderDID {
 		return nil, errors.New("send: OID4VP sender DID does not match expected_holder_did")
 	}
+	var envelope struct {
+		Data struct {
+			Response string `json:"response"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(credentialJSON), &envelope)
+	isJWE := strings.TrimSpace(envelope.Data.Response) != ""
+
 	cborBytes, err := ExtractDeviceResponseCBOR(credentialJSON, s.EphemeralJWEKey, queryID)
 	if err != nil {
 		return nil, err
@@ -1012,7 +1030,15 @@ func (s *OID4VPVerifierSession) VerifyAndConsumeWithIACARoots(
 	if err != nil {
 		return nil, err
 	}
-	transcript, err := BuildOID4VPSessionTranscript(s.ClientID, s.BoundNonce, nil, s.ExpectedOrigin)
+	var thumbprint *string
+	if isJWE {
+		tp, err := JWKThumbprintSHA256(s.EphemeralJWEKey.PublicJWK)
+		if err != nil {
+			return nil, err
+		}
+		thumbprint = &tp
+	}
+	transcript, err := BuildOID4VPSessionTranscript(s.ClientID, s.BoundNonce, thumbprint, s.ExpectedOrigin)
 	if err != nil {
 		return nil, err
 	}

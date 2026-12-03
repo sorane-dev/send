@@ -118,6 +118,7 @@ export async function grantAgentDelegationInManifest(params: {
   requireHumanCountersignFor?: DelegationScope[];
   allowedRecipients?: string[];
   allowedPayloadKinds?: string[];
+  allowedOid4vpClaims?: string[];
   signingKeyId?: string;
   agentEncryptionKey?: ManifestEncryptionKey;
   nowMs?: number;
@@ -220,6 +221,10 @@ export async function grantAgentDelegationInManifest(params: {
   if (params.allowedPayloadKinds && params.allowedPayloadKinds.length > 0) {
     const cleaned = params.allowedPayloadKinds.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length > 0) constraints.allowed_payload_kinds = cleaned;
+  }
+  if (params.allowedOid4vpClaims && params.allowedOid4vpClaims.length > 0) {
+    const cleaned = params.allowedOid4vpClaims.map((s) => s.trim()).filter(Boolean);
+    if (cleaned.length > 0) constraints.allowed_oid4vp_claims = cleaned;
   }
 
   const delegationVc = await issueAgentDelegationCredential({

@@ -217,11 +217,14 @@ type KeySuccessionCert struct {
 }
 
 type SubmissionPolicy struct {
-	MinTrustLevel            string   `json:"min_trust_level,omitempty"`
-	PowDifficulty            *int     `json:"pow_difficulty,omitempty"`
-	QuarantineUnknownSenders *bool    `json:"quarantine_unknown_senders,omitempty"`
-	RequireOID4VP            *bool    `json:"require_oid4vp,omitempty"`
-	AcceptedVCTypes          []string `json:"accepted_vc_types,omitempty"`
+	MinTrustLevel                    string   `json:"min_trust_level,omitempty"`
+	PowDifficulty                    *int     `json:"pow_difficulty,omitempty"`
+	QuarantineUnknownSenders         *bool    `json:"quarantine_unknown_senders,omitempty"`
+	RequireOID4VP                    *bool    `json:"require_oid4vp,omitempty"`
+	AcceptedVCTypes                  []string `json:"accepted_vc_types,omitempty"`
+	AllowDelegatedAgents             *bool    `json:"allow_delegated_agents,omitempty"`
+	RequireHumanCountersignForAgents *bool    `json:"require_human_countersign_for_agents,omitempty"`
+	BlockedAgentPayloadKinds         []string `json:"blocked_agent_payload_kinds,omitempty"`
 }
 
 type EndpointManifest struct {

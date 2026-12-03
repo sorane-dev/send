@@ -1055,6 +1055,15 @@ export async function extractDeviceResponseCbor(
   return base64UrlDecode(b64);
 }
 
+export async function jwkThumbprintSha256(jwk: JsonWebKey): Promise<string> {
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
+    throw new Error('Expected EC P-256 public JWK for thumbprint');
+  }
+  const canonical = JSON.stringify({ crv: 'P-256', kty: 'EC', x: jwk.x, y: jwk.y });
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(new TextEncoder().encode(canonical))));
+  return base64UrlEncode(digest);
+}
+
 export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
   session: Oid4vpVerifierSession,
   params: {
@@ -1080,6 +1089,9 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
     throw new Error('OID4VP response sender DID does not match expected_holder_did');
   }
 
+  const parsedRoot = JSON.parse(params.credentialJson) as { data?: { response?: unknown } };
+  const isJweEncrypted = typeof parsedRoot?.data?.response === 'string';
+
   const cbor = await extractDeviceResponseCbor(
     params.credentialJson,
     session.ephemeral_jwe_key.privateJwk,
@@ -1094,10 +1106,13 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
     params.trustedIacaRootsDer,
     nowSec,
   );
+  const jwkThumbprint = isJweEncrypted
+    ? await jwkThumbprintSha256(session.ephemeral_jwe_key.publicJwk)
+    : null;
   const transcript = await buildOid4vpSessionTranscript(
     session.client_id,
     session.bound_nonce,
-    null,
+    jwkThumbprint,
     session.expected_origin,
   );
   return verifyMdocDeviceResponseStrict(cbor, transcript, leafJwk, {
