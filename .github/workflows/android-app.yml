@@ -14,16 +14,19 @@ jobs:
   android-apk:
     name: Build SendApp APK & Test send-core
     permissions:
-      contents: write
+      contents: read
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
+          cache: 'gradle'
+          cache-dependency-path: 'sdk/android/**/*.gradle.kts'
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -68,14 +71,26 @@ jobs:
           path: sdk/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
 
+  publish-prerelease:
+    name: Publish Android Pre-release
+    if: startsWith(github.ref, 'refs/tags/android-v')
+    needs: android-apk
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: send-app-debug-apk
+          path: release-apk
       - name: Publish GitHub Pre-release on android-v* tag
-        if: startsWith(github.ref, 'refs/tags/android-v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           gh release create "${TAG}" \
-            sdk/android/app/build/outputs/apk/debug/app-debug.apk \
+            release-apk/app-debug.apk \
             --prerelease \
             --title "Sorane Send Android (${TAG})" \
             --notes "Debug APK for on-device Multipaz Wallet / OpenID4VP interoperability testing."

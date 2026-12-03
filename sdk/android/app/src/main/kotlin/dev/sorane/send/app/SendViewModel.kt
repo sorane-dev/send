@@ -434,8 +434,8 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             val keyHash = input.lowercase()
             if (keyHash == identity.keyHash) return identity.did to keyHash
             val manifestJson = client.getManifestJson(keyHash)
-            val did = Json.parseToJsonElement(manifestJson).jsonObject["did"]?.jsonPrimitive?.content
-                ?: throw IllegalStateException("Manifest missing did")
+            val did = Json.parseToJsonElement(manifestJson).jsonObject["subject_did"]?.jsonPrimitive?.content
+                ?: throw IllegalStateException("Manifest missing subject_did")
             return did to keyHash
         }
         if (input.startsWith("web:")) {

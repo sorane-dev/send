@@ -595,7 +595,15 @@ public final class SendClient: @unchecked Sendable {
                         completed.append(["part_number": part, "etag": etag])
                         break
                     } catch {
-                        if attempt == 2 || Task.isCancelled { throw error }
+                        let retryable: Bool
+                        if Task.isCancelled {
+                            retryable = false
+                        } else if case let SendClientError.relayStatus(status: code, body: _) = error {
+                            retryable = code == 403 || code == 429 || code >= 500
+                        } else {
+                            retryable = error is URLError
+                        }
+                        if !retryable || attempt == 2 { throw error }
                         try await Task.sleep(for: .milliseconds(200 << attempt))
                     }
                 }
@@ -687,6 +695,7 @@ public final class SendClient: @unchecked Sendable {
         }
 
         let downloadUrlStr: String
+        var downloadAuthHeaders: [String: String] = [:]
         if blobRef.hostingMode == "sender_hosted" {
             guard let raw = blobRef.blobUrl else {
                 throw SendClientError.malformedResponse("sender_hosted ref missing blob_url")
@@ -705,31 +714,46 @@ public final class SendClient: @unchecked Sendable {
                 req.setValue(v, forHTTPHeaderField: k)
             }
             let (data, response) = try await session.data(for: req)
-            try ensureSuccess(response: response, data: data)
-            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let dlUrl = obj["download_url"] as? String
-            else {
-                throw SendClientError.malformedResponse("Missing download_url")
+            if let http = response as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 501 {
+                downloadAuthHeaders = try await authHeaders(for: recipient)
+                downloadUrlStr = "\(relayBase)/blobs/\(blobRef.blobId)"
+            } else {
+                try ensureSuccess(response: response, data: data)
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let dlUrl = obj["download_url"] as? String
+                else {
+                    throw SendClientError.malformedResponse("Missing download_url")
+                }
+                downloadUrlStr = dlUrl
             }
-            downloadUrlStr = dlUrl
         }
 
         guard let dlUrl = URL(string: downloadUrlStr) else {
             throw SendClientError.unsafeURL("Invalid blob download URL")
         }
+        var downloadReq = URLRequest(url: dlUrl)
+        for (k, v) in downloadAuthHeaders {
+            downloadReq.setValue(v, forHTTPHeaderField: k)
+        }
+
         if blobRef.chunkSize == nil, blobRef.chunkCount == nil, blobRef.cipherSha256 == nil {
             guard blobRef.size <= 64 * 1024 * 1024,
                   let key = decodeBase64UrlUnpadded(blobRef.blobKey), key.count == 32,
                   let iv = decodeBase64UrlUnpadded(blobRef.blobIv), iv.count == 12 else {
                 throw SendClientError.malformedResponse("Invalid single-shot blob")
             }
-            let (bytes, response) = try await session.bytes(for: URLRequest(url: dlUrl), delegate: BlobNoRedirect())
-            try ensureSuccess(response: response, data: Data())
             let expected = Int(blobRef.size) + 16
+            let (response, chunks, cleanup) = try await openBlobStream(for: downloadReq)
+            defer { cleanup() }
+            try ensureSuccess(response: response, data: Data())
             var encrypted = Data()
-            for try await byte in bytes {
-                guard encrypted.count < expected else { throw SendClientError.malformedResponse("Unexpected trailing blob bytes") }
-                encrypted.append(byte)
+            encrypted.reserveCapacity(expected)
+            for try await chunk in chunks {
+                try Task.checkCancellation()
+                guard encrypted.count + chunk.count <= expected else {
+                    throw SendClientError.malformedResponse("Unexpected trailing blob bytes")
+                }
+                encrypted.append(chunk)
             }
             guard encrypted.count == expected,
                   SHA256.hash(data: encrypted).map({ String(format: "%02x", $0) }).joined() == blobRef.blobId else {
@@ -753,28 +777,69 @@ public final class SendClient: @unchecked Sendable {
         }
         let blobRefJson = String(decoding: try encoder.encode(blobRef), as: UTF8.self)
         let dec = try ChunkDecryptorSession.fromBlobRefJson(blobRefJson: blobRefJson, docId: docId)
-        let (bytes, response) = try await session.bytes(for: URLRequest(url: dlUrl), delegate: BlobNoRedirect())
+        let (response, chunks, cleanup) = try await openBlobStream(for: downloadReq)
+        defer { cleanup() }
         try ensureSuccess(response: response, data: Data())
-        var source = bytes.makeAsyncIterator()
+        var streamIterator = chunks.makeAsyncIterator()
+        var pending = Data()
+        var pendingOffset = 0
         var remaining = blobRef.size
         for _ in 0..<count {
             try Task.checkCancellation()
             let partSize = min(remaining, chunkSize)
+            let needed = Int(partSize + 16)
             var encrypted = Data()
-            encrypted.reserveCapacity(Int(partSize + 16))
-            for _ in 0..<(partSize + 16) {
-                guard let byte = try await source.next() else {
-                    throw SendClientError.malformedResponse("Truncated blob")
+            encrypted.reserveCapacity(needed)
+            while encrypted.count < needed {
+                if pendingOffset < pending.count {
+                    let take = min(needed - encrypted.count, pending.count - pendingOffset)
+                    let start = pending.startIndex + pendingOffset
+                    encrypted.append(pending[start..<(start + take)])
+                    pendingOffset += take
+                    if pendingOffset == pending.count {
+                        pending.removeAll(keepingCapacity: true)
+                        pendingOffset = 0
+                    }
+                } else {
+                    guard let nextChunk = try await streamIterator.next() else {
+                        throw SendClientError.malformedResponse("Truncated blob")
+                    }
+                    pending = nextChunk
+                    pendingOffset = 0
                 }
-                encrypted.append(byte)
             }
             try write(dec.decryptChunk(encChunk: encrypted))
             remaining -= partSize
         }
-        guard try await source.next() == nil else {
+        if pendingOffset < pending.count {
             throw SendClientError.malformedResponse("Unexpected trailing blob bytes")
         }
+        while let extra = try await streamIterator.next() {
+            if !extra.isEmpty {
+                throw SendClientError.malformedResponse("Unexpected trailing blob bytes")
+            }
+        }
         try dec.finish()
+    }
+
+    private func openBlobStream(
+        for request: URLRequest
+    ) async throws -> (URLResponse, AsyncThrowingStream<Data, Error>, () -> Void) {
+        let (stream, continuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: Error.self)
+        let delegate = BlobStreamDelegate(dataContinuation: continuation)
+        let streamSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
+        let task = streamSession.dataTask(with: request)
+        continuation.onTermination = { _ in
+            task.cancel()
+        }
+        task.resume()
+        do {
+            let response = try await delegate.waitForResponse()
+            return (response, stream, { streamSession.invalidateAndCancel() })
+        } catch {
+            streamSession.invalidateAndCancel()
+            throw error
+        }
     }
 
     // MARK: - Helpers
@@ -831,5 +896,84 @@ private final class BlobNoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+private final class BlobStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<URLResponse, Error>?
+    private var pendingResponse: Result<URLResponse, Error>?
+    private var responseDelivered = false
+    private let dataContinuation: AsyncThrowingStream<Data, Error>.Continuation
+
+    init(dataContinuation: AsyncThrowingStream<Data, Error>.Continuation) {
+        self.dataContinuation = dataContinuation
+    }
+
+    func waitForResponse() async throws -> URLResponse {
+        try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            if let result = pendingResponse {
+                pendingResponse = nil
+                lock.unlock()
+                cont.resume(with: result)
+            } else {
+                responseContinuation = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    private func deliverResponse(_ result: Result<URLResponse, Error>) {
+        lock.lock()
+        guard !responseDelivered else {
+            lock.unlock()
+            return
+        }
+        responseDelivered = true
+        if let cont = responseContinuation {
+            responseContinuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        } else {
+            pendingResponse = result
+            lock.unlock()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        deliverResponse(.success(response))
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !data.isEmpty {
+            dataContinuation.yield(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            deliverResponse(.failure(error))
+            dataContinuation.finish(throwing: error)
+        } else {
+            deliverResponse(.failure(SendClientError.malformedResponse("Missing HTTP response")))
+            dataContinuation.finish()
+        }
     }
 }

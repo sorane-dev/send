@@ -1,5 +1,6 @@
 package dev.sorane.send
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -33,10 +34,10 @@ import java.util.Base64
 
 @Serializable
 data class StatutoryBasisDto(
-    val lawName: String,
+    @SerialName("law_name") val lawName: String,
     val provision: String,
     val purpose: String,
-    val authorizedVerifierId: String,
+    @SerialName("authorized_verifier_id") val authorizedVerifierId: String,
 ) {
     internal fun toFfi(): StatutoryBasisRecord = StatutoryBasisRecord(
         lawName = lawName,
@@ -49,7 +50,7 @@ data class StatutoryBasisDto(
 @Serializable
 data class DcqlClaimDto(
     val namespace: String,
-    val claimName: String,
+    @SerialName("claim_name") val claimName: String,
 ) {
     internal fun toFfi(): DcqlClaimRecord = DcqlClaimRecord(
         namespace = namespace,
@@ -61,17 +62,17 @@ data class DcqlClaimDto(
 data class Oid4vpRequestPayload(
     val protocol: String = "openid4vp-v1-signed",
     val nonce: String,
-    val clientId: String,
-    val dcqlQueryJson: String,
-    val signedRequestJwt: String? = null,
-    val ephemeralPublicJwkJson: String? = null,
-    val statutoryBasis: StatutoryBasisDto? = null,
+    @SerialName("client_id") val clientId: String,
+    @SerialName("dcql_query_json") val dcqlQueryJson: String,
+    @SerialName("signed_request_jwt") val signedRequestJwt: String? = null,
+    @SerialName("ephemeral_public_jwk_json") val ephemeralPublicJwkJson: String? = null,
+    @SerialName("statutory_basis") val statutoryBasis: StatutoryBasisDto? = null,
 )
 
 @Serializable
 data class Oid4vpResponsePayload(
     val protocol: String,
-    val credentialJson: String,
+    @SerialName("credential_json") val credentialJson: String,
 )
 
 /**

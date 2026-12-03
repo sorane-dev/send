@@ -95,4 +95,20 @@ final class PortraitVaultCipherTests: XCTestCase {
         )
         XCTAssertThrowsError(try PortraitVaultCipher.parse(Data([1, 2, 3])))
     }
+
+    func testParsesAndOpensNonZeroStartIndexSlice() throws {
+        let sealed = try PortraitVaultCipher.seal(
+            credentialId: credentialId,
+            prf: prf,
+            photos: [.myNumberCard: Data([9, 8, 7])]
+        )
+        var padded = Data([0xAA, 0xBB, 0xCC])
+        padded.append(sealed)
+        let sliced = padded.dropFirst(3)
+        XCTAssertEqual(sliced.startIndex, 3)
+
+        let env = try PortraitVaultCipher.parse(sliced)
+        let opened = try PortraitVaultCipher.open(envelope: env, prf: prf)
+        XCTAssertEqual(opened[.myNumberCard], Data([9, 8, 7]))
+    }
 }
