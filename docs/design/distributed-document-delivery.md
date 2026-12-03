@@ -21,8 +21,14 @@ Key succession requires authorization from the old and new keys. An omitted
 `signing_keys` field represents an empty list in the signed canonical form.
 
 Identity and relay placement are separate. Human-readable names, organization
-and tenant-scoped aliases, and external credentials can assist discovery.
-[Alias resolution and trust](did-name-resolution.md)
+and tenant-scoped aliases, and external credentials can assist discovery
+([Alias resolution and trust](did-name-resolution.md)). Across applications,
+uniform `did:jwk` identities operate in three lifecycle tiers—**Public / Anchor
+DID** (intake entry point & trust anchor), **Pairwise Relationship DID**
+(persistent 1-to-1 anti-spam capability bucket), and **Thread / Ephemeral DID**
+(per-case / per-collection channel)—and establish channels via **2 primitives
+(`Invite` / `Knock`) × 3 axes** synchronized in a Passkey PRF-encrypted
+`ContactVault` ([DID management, pairwise anti-spam, and social graph](did-management-and-social-graph.md)).
 
 ## Envelopes and cryptographic agility
 
@@ -84,11 +90,12 @@ storage relay for the envelope of a relay-hosted multipart transfer.
 | Layer | Contract |
 | --- | --- |
 | Core | Manifest discovery, challenge and session authentication, submission, inbox, acknowledgement, and blob access |
+| Social Graph | 3-tier `did:jwk` lifecycle, `Invite` / `Knock` × 3-axis establishment, Pairwise anti-spam, `ContactVault` 5-state sync lattice |
 | A, directory | Public and tenant-scoped resolution, TOFU, and identity binding |
 | B, realtime | Inbox streaming, webhook and push notifications, and ephemeral WebRTC signaling |
 | C, evidence and workflow | Submission, relay delivery and recipient receipt credentials, and thread state transitions |
 | D, identity authorization | OID4VP presentation verification and adapter-specific submission policy. External systems supply issuance and some Pull authorization decisions. |
-| E, delegated agents | Scoped sessions, human countersignatures, principal revocation and audit logs |
+| E, delegated agents & proxies | Scoped sessions (`channel:establish` integrated), human countersignatures, principal revocation and audit logs |
 
 Challenge proofs are single use. Large signatures can be exchanged for a
 short-lived session token through `/auth/session`. The standard receive path

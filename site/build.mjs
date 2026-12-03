@@ -37,7 +37,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
     <nav aria-label="${ja ? 'メインメニュー' : 'Main navigation'}">
       ${nav('/app/', ja ? 'Web クライアント' : 'Web app')}
       ${nav('/developers/', ja ? '開発者ガイド' : 'Developer guide')}
-      ${nav('/developers/phase4/', ja ? 'Phase 4 統合ガイド' : 'Integration guide')}
+      ${nav('/developers/phase4/', ja ? '統合ガイド' : 'Integration guide')}
       ${nav('/developers/reference/', ja ? 'API リファレンス' : 'API reference')}
       <a href="${ja ? current : '/ja' + current}" lang="${ja ? 'en' : 'ja'}" hreflang="${ja ? 'en' : 'ja'}">${ja ? 'English' : '日本語'}</a>
       <a href="${repository}">GitHub</a>
@@ -48,6 +48,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
     <small>Sorane Send</small>
     <nav aria-label="${ja ? '関連資料' : 'Related documentation'}">
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
+      <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
       <a href="${repository}/blob/main/docs/formal/delivery/README${ja ? '-ja' : ''}.md">${ja ? 'Lean 4 形式検証' : 'Lean 4 models'}</a>
       <a href="${repository}#origin-and-license">${ja ? 'ライセンス' : 'License'}</a>
     </nav>
@@ -57,38 +58,39 @@ function page(title, description, content, current = '/', locale = 'ja') {
 `;
 }
 
-const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は分散文書配信の暗号アジリティーを検証する working prototype です。', `
+const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は暗号アジリティーと 3 層 DID・Social Graph に基づく分散文書配信の working prototype です。', `
   <main id="main">
     <section class="hero"><div class="shell hero-inner">
       <div>
         <h1>暗号化した文書を、<br>宛先へ。</h1>
-        <p class="intro">Sorane Send は、分散文書配信の暗号アジリティー（crypto agility）を検証する working prototype です。署名付き Manifest と COSE 封筒を使い、X-Wing を優先する鍵選択や実装間の相互運用を試せます。</p>
+        <p class="intro">Sorane Send は、暗号アジリティー（X-Wing 優先 / P-256 フォールバック）と 3 層 <code>did:jwk</code>・2 プリミティブ（<code>Invite</code> / <code>Knock</code>）× 3 軸の Social Graph により、個人連絡・電子申請・マイナンバー収集・匿名相談・代理手続きまでを単一プロトコルで扱う分散文書配信の working prototype です。</p>
         <p>本番品質には達していません。公開デモでは合成データとテスト鍵を使ってください。<a href="${validationStatus}">検証範囲</a></p>
         <div class="actions">
           <a class="button" href="/developers/">開発者ガイド</a>
-          <a class="button secondary" href="/developers/phase4/">Phase 4 統合ガイド</a>
+          <a class="button secondary" href="/developers/phase4/">統合ガイド</a>
           <a class="button secondary" href="${repository}">GitHub</a>
         </div>
       </div>
       <figure class="flow">
-        <figcaption>文書・データが届くまで</figcaption>
+        <figcaption>チャネル確立から送達まで</figcaption>
         <ol>
-          <li><strong>送信側</strong><span>宛先の鍵で COSE 暗号化。大容量の添付は S3 に直接 PUT</span></li>
-          <li class="relay"><strong>Send リレー</strong><span>暗号化した封筒を預かり、着信通知と受領証跡を処理</span></li>
-          <li><strong>受信側</strong><span>手元の鍵で復号し、受領証明 VC を返却</span></li>
+          <li><strong>3 層 DID とチャネル確立</strong><span>公開 Anchor から <code>Invite</code> / <code>Knock</code> で非公開の Pairwise / Thread DID へ昇格</span></li>
+          <li><strong>送信側（COSE + S3）</strong><span>宛先の X-Wing 鍵で COSE 暗号化。大容量添付はチャンク AEAD で S3 に直接 PUT</span></li>
+          <li class="relay"><strong>Send リレー</strong><span>暗号化封筒と Push/Pull 認可・着信通知・受領証跡 VC を中継</span></li>
+          <li><strong>受信側</strong><span>手元の鍵で検証・復号し、<code>ContactVault</code> 同期と受領証明 VC を処理</span></li>
         </ol>
       </figure>
     </div></section>
     <section class="section"><div class="shell">
-      <h2>アプリに分散配信を組み込む</h2>
+      <h2>新しい仕様の柱</h2>
       <div class="columns">
-        <article><h3>Core + Optional Profiles</h3><p>最小構成の COSE 配送・S3 Presign から始め、Directory・WebSocket/WebRTC・eDelivery VC・OID4VP を必要な層だけ組み込めます。</p></article>
-        <article><h3>ストリーミング添付</h3><p>マルチパート送信では一度だけ読み取りながら暗号化し、署名付き URL を使って S3 に直接送ります。受信側はチャンクと全体のハッシュを検証して保存します。</p></article>
-        <article><h3>Push / Pull 両対応 &amp; OID4VP</h3><p>決まった窓口への Push と、送信者 S3 から本人確認（OID4VP）後に渡す Pull 配布の両方を同一プロトコルで扱えます。</p></article>
+        <article><h3>3 層 DID &amp; Social Graph</h3><p>Public Anchor・Pairwise・Thread の 3 層 <code>did:jwk</code> と <code>Invite</code> / <code>Knock</code> × 3 軸モデルでスパム対策と多用途ワークフローを統一。5 状態 Lattice 同期の <code>ContactVault</code> を備えます。</p></article>
+        <article><h3>Core + Optional Profiles（A–E）</h3><p>COSE・3 段階 S3 転送（Push / Pull）の Core に加え、Directory・Realtime/WebRTC・3 層証跡 VC・OID4VCI/OID4VP・代理委任と HITL 監査（Profile E）を段階導入できます。</p></article>
+        <article><h3>形式検証と 5 スタック実装</h3><p>Lean 4（11 モジュール・<code>SocialGraph.lean</code> 25 定理含む）で主要不変条件を検証し、TypeScript・Rust・Go・Android・iOS・Web PWA・MCP/Skills で実装しています。</p></article>
       </div>
     </div></section>
     <section class="section endpoint"><div class="shell">
-      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a> · <a href="/developers/phase4/">他プロジェクト向け Phase 4 統合ガイド</a></p></div>
+      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a> · <a href="/developers/phase4/">外部プロジェクト向け統合ガイド</a></p></div>
       <p><a href="/developers/reference/">API リファレンス</a></p>
     </div></section>
   </main>`, '/');
@@ -97,7 +99,7 @@ const guide = page('開発者ガイド | Sorane Send', '合成データで Soran
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>開発者ガイド</h1>
-      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。他プロジェクトでの組み込み評価（Web・モバイル・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP）は <a href="/developers/phase4/">Phase 4 統合ガイド</a> を参照してください。</p>
+      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。外部プロジェクトでの組み込み評価（3 層 DID・Social Graph・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP・Profile E 委任）は <a href="/developers/phase4/">統合ガイド</a> を参照してください。</p>
     </header>
     <div class="doc">
       ${evaluationNotice}
@@ -124,8 +126,8 @@ npm start</code></pre>
       <section>
         <h2>アプリから接続する</h2>
         <p>公開評価用リレーのベース URL は <code>https://send.sorane.dev${base}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
-        <p>Inbox・Blob 取得や受領確認では鍵の所有証明（<code>GET /challenge</code> → <code>COSE_Sign1</code> 署名、大容量 PQC 署名は <code>POST /auth/session</code> で短命 Bearer トークン交換）が必要です。</p>
-        <p><a href="/developers/phase4/">Phase 4 統合ガイド（他プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a></p>
+        <p>Inbox・Blob 取得や受領確認では鍵の所有証明（<code>GET /challenge</code> → <code>COSE_Sign1</code> 署名、大容量 PQC 署名や Profile E 委任セッションは <code>POST /auth/session</code> で短命 Bearer トークン交換）が必要です。</p>
+        <p><a href="/developers/phase4/">統合ガイド（外部プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a></p>
       </section>
       <section>
         <h2>リレーを運用する</h2>
@@ -135,29 +137,41 @@ npm start</code></pre>
     </div>
   </main>`, '/developers/');
 
-const phase4Guide = page('Phase 4 統合ガイド | Sorane Send', 'Sorane Send の配信、通知、受領証、本人確認を外部システムに組み込むためのガイド。', `
+const phase4Guide = page('統合ガイド | Sorane Send', 'Sorane Send の 3 層 DID・Social Graph・配信・通知・受領証・本人確認・代理委任を外部システムに組み込むためのガイド。', `
   <main id="main" class="shell">
     <header class="doc-head">
-      <h1>Phase 4 統合ガイド（他プロジェクト向け実装仕様）</h1>
-      <p>Web / モバイル / 業務システム / ウォレットなど他プロジェクトが Sorane Send をクライアント・ゲートウェイとして実装するためのプロトコル契約と実装の範囲を説明します。以下の API は TypeScript リレーを基準とします。S3 署名 URL、外部通知、本人確認の利用可否は配備設定に依存します。</p>
-      <p><a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="/developers/spec/delivery-relay-v1.openapi.json">Relay OpenAPI 3.1</a> · <a href="${repository}/blob/main/docs/formal/delivery/README.md">Lean 4 形式検証スイート</a></p>
+      <h1>統合ガイド（外部プロジェクト向け実装仕様）</h1>
+      <p>Web / モバイル / 業務システム / ウォレット / AI エージェントが Sorane Send をクライアント・ゲートウェイとして実装するためのプロトコル契約と実装の範囲を説明します。以下の API は TypeScript リレーを基準とします。S3 署名 URL、外部通知、本人確認の利用可否は配備設定に依存します。</p>
+      <p><a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="/developers/spec/delivery-relay-v1.openapi.json">Relay OpenAPI 3.1</a> · <a href="${repository}/blob/main/docs/design/did-management-and-social-graph-ja.md">DID・Social Graph 設計</a> · <a href="${repository}/blob/main/docs/formal/delivery/README-ja.md">Lean 4 形式検証スイート</a></p>
     </header>
     <div class="doc">
       ${evaluationNotice}
       <section>
-        <h2>1. Core と Optional Profiles（段階導入の指針）</h2>
-        <p>外部プロジェクトはまず <strong>Core</strong> のみ実装して相互運用でき、要件に応じて Profile A〜D を独立に追加できます。</p>
+        <h2>1. Core・Social Graph・Optional Profiles（段階導入の指針）</h2>
+        <p>外部プロジェクトはまず <strong>Core</strong> のみ実装して相互運用でき、要件に応じて <strong>Social Graph</strong> および <strong>Profile A〜E</strong> を独立に追加できます。</p>
         <table>
           <thead><tr><th>層</th><th>対象機能</th><th>主なエンドポイント / ペイロード</th></tr></thead>
           <tbody>
             <tr><td><strong>Core（必須）</strong></td><td>鍵ベース DID（<code>did:jwk</code>）・署名付き Manifest・COSE Sign-then-Encrypt（PQC X-Wing / 512 KiB ワンショット）・Inbox・S3 Presign/Multipart Blob（Push / Pull）</td><td><code>/challenge</code>, <code>/auth/session</code>, <code>/manifests/*</code>, <code>/submit</code>, <code>/inbox</code>, <code>/inbox/ack</code>, <code>/blobs/*</code></td></tr>
+            <tr><td><strong>Social Graph</strong></td><td>3 層 DID（Public Anchor / Pairwise / Thread）・<code>Invite</code> / <code>Knock</code> × 3 軸確立・Pairwise スパム対策・<code>ContactVault</code> 5 状態同期 Lattice・通知秘匿ティア</td><td><code>ChannelInvitation</code>, <code>channel.knock</code>, <code>channel.accept</code>, <code>channel.invite-upgrade</code>, <code>EndorsementAttestation</code></td></tr>
             <tr><td><strong>Profile A: Directory</strong></td><td>公開・テナント限定 Blind エイリアス解決・OIDC/VC バインディング・TOFU Vault</td><td><code>/aliases/bind</code>, <code>/aliases/resolve</code>（旧 <code>/accounts/*</code> は非推奨）</td></tr>
             <tr><td><strong>Profile B: Realtime &amp; Signaling</strong></td><td>DO WebSocket Hibernation 生バイナリ COSE・SSE フォールバック・Web Push / CloudEvents Webhook・WebRTC シグナリング</td><td><code>/inbox/stream</code>, <code>/inbox/ephemeral</code>, <code>/notifications/subscriptions</code>, <code>webrtc.*</code></td></tr>
             <tr><td><strong>Profile C: eDelivery &amp; Workflow</strong></td><td>3 層送達証跡 VC（受付・引渡・受領）および審査ステータス遷移を伴う行政・業務スレッド専用 API</td><td><code>/receipts/:envelope_id</code>, <code>/threads*</code></td></tr>
             <tr><td><strong>Profile D: Identity Authz</strong></td><td>OID4VCI（VC 交付）および OID4VP（本人確認済みユーザー限定の Pull データアクセス・Push 窓口書込認可）</td><td><code>oid4vci.*</code>, <code>oid4vp.*</code>, <code>submission_policy.require_oid4vp</code>, <code>x-delivery-oid4vp</code></td></tr>
-            <tr><td><strong>Profile E: Agent Delegation &amp; Audit</strong></td><td>AI エージェント代理権限 VC（スコープ縮小・Manifest <code>seq++</code> 即時失効）・Passkey HITL 承認副署・<code>ActorClaim</code>・改ざん検知監査チェーン v2・MCP/CLI/Skills</td><td><code>/auth/session</code> (delegated), <code>AgentDelegationCredential</code>, <code>ApprovalAttestation</code>, <code>agent.approval.*</code></td></tr>
+            <tr><td><strong>Profile E: Agent Delegation &amp; Audit</strong></td><td>AI・士業・家族向け代理委任 VC（<code>channel:establish</code> 統合・スコープ縮小・Manifest <code>seq++</code> 即時失効）・Passkey HITL 承認副署・<code>ActorClaim</code>・改ざん検知監査チェーン v2・MCP/CLI/Skills</td><td><code>/auth/session</code> (delegated), <code>AgentDelegationCredential</code>, <code>ApprovalAttestation</code>, <code>agent.approval.*</code></td></tr>
           </tbody>
         </table>
+      </section>
+
+      <section>
+        <h2>1.5 3 層 DID と 2 プリミティブ × 3 軸の Social Graph</h2>
+        <p>すべての識別子に <code>did:jwk</code> を共通利用しつつ、公開範囲とライフサイクルを <strong>Public / Anchor DID</strong>（公開入口・信頼アンカー）、<strong>Pairwise Relationship DID</strong>（継続 1 対 1・スパム対策ケイパビリティー）、<strong>Thread / Ephemeral DID</strong>（案件・収集単位）の 3 層に分けて運用します。</p>
+        <ul>
+          <li><strong>軸 1 — 確立プリミティブ</strong>: 有効期限・使用回数付きの <code>Invite</code>（<code>max_uses &gt; 1</code> の掲示 QR 等は <code>channel.invite-upgrade</code> で応答者ごとの Pairwise DID へ昇格）と、公開 Anchor の <code>submission_policy</code> を通過して専用チャネルへ昇格する <code>Knock</code> の 2 プリミティブに集約します。</li>
+          <li><strong>軸 2 — 信頼ブートストラップ</strong>: OOB、Anchor 署名、第三者紹介（<code>EndorsementAttestation</code>・<code>vc_attested</code> への格上げ禁止）、Profile E 代理委任（<code>channel:establish</code> + <code>allowed_target_anchors</code> + <code>role: "principal"</code> 鍵の必須バインド）、OID4VP / 属性 VC を直交に組み合わせます。</li>
+          <li><strong>軸 3 — 運用パラメータ &amp; <code>ContactVault</code></strong>: <code>kind</code>（<code>relationship</code> | <code>thread</code>）、<code>key_scope</code>（<code>personal</code> | <code>org_duty</code> | <code>role_restricted</code>）、<code>privacy_tier</code>（<code>standard</code> | <code>high</code>、高秘匿では Push エンドポイント共有禁止）で制御し、端末間は 5 状態 Join-Semilattice（<code>revoked &gt; archived &gt; active &gt; pending_verification &gt; invited</code>）と直交 LWW ミュートで収束させます。</li>
+        </ul>
+        <p><a href="${repository}/blob/main/docs/design/did-management-and-social-graph-ja.md">DID 管理・Pairwise スパム対策・Social Graph 設計書を読む</a></p>
       </section>
 
       <section>
@@ -237,7 +251,7 @@ await downloadBlobToWritable(relays, opened.payload.blob_ref, opened.docId, dest
       </section>
 
       <section>
-        <h2>5. OID4VCI / OID4VP 本人確認＆認可フロー（Profile D — Phase 4 中核）</h2>
+        <h2>5. OID4VCI / OID4VP 本人確認＆認可フロー（Profile D）</h2>
         <p>デジタル認証アプリ・g-Biz ID・属性 VC 等と組み合わせ、<strong>本人確認済みの相手だけにデータアクセスや S3 書き込みを認可</strong>します。</p>
 
         <h3>5.1 OID4VCI（VC 交付）</h3>
@@ -325,7 +339,7 @@ const reference = page('API リファレンス | Sorane Send', 'Sorane Send の 
       <h1>API リファレンス</h1>
       ${evaluationNotice}
       <p>公開評価用リレーのベース URL <code>https://send.sorane.dev${base}</code> · ローカルリレー <code>${localBase}</code></p>
-      <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a> · <a href="/developers/phase4/">Phase 4 統合ガイド</a></p>
+      <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a> · <a href="/developers/phase4/">統合ガイド</a></p>
       <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。COSE ワンショット上限は生バイナリ <code>512 KiB</code>（JSON <code>sdd1:</code> 文字列 <code>700 KiB</code>）、S3 Presigned PUT は最大 <code>5 GiB</code>（<code>10 MiB</code> 以上は Multipart + チャンク AEAD 推奨）、フォールバック <code>PUT /blobs/:id</code> は <code>25 MiB</code> までです。超過時は <code>413</code>、保存枠超過時は <code>507</code>、通知購読数上限（8 件）超過時は <code>429</code> が返ります。</p>
     </header>
     <div class="doc ref-grid">
@@ -360,31 +374,33 @@ const androidPrivacy = page('プライバシーポリシー | soraneSend', 'sora
   </main>`, '/android/privacy/');
 
 const english = (title, description, content, path = '/') => page(title, description, content, path, 'en');
-const noticeEn = `<p><strong>Working prototype for cryptographic agility.</strong> Use synthetic documents and test keys. Production readiness has not been established. <a href="${validationStatus}">Validation status</a></p>`;
+const noticeEn = `<p><strong>Working prototype for cryptographic agility and decentralized document delivery.</strong> Use synthetic documents and test keys. Production readiness has not been established. <a href="${validationStatus}">Validation status</a></p>`;
 const protocolDesign = `${repository}/blob/main/docs/design/distributed-document-delivery.md`;
+const socialGraphDesign = `${repository}/blob/main/docs/design/did-management-and-social-graph.md`;
 const storageDesign = `${repository}/blob/main/docs/design/custom-s3-storage.md`;
-const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a></p>`;
+const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a> · <a href="${socialGraphDesign}">DID &amp; Social Graph</a></p>`;
 
-const homeEn = english('Sorane Send — Cryptographic agility for document delivery',
-  'A working prototype for cryptographic agility in distributed document delivery.', `
+const homeEn = english('Sorane Send — Cryptographic agility & capability-based document delivery',
+  'A working prototype for cryptographic agility, 3-tier did:jwk Social Graph, and distributed document delivery.', `
   <main id="main">
     <section class="hero"><div class="shell hero-inner">
       <div>
-        <h1>Test cryptographic agility in document delivery</h1>
-        <p class="intro">Sorane Send explores how distributed clients choose recipient keys, exchange encrypted documents, and verify delivery evidence across implementations. It uses signed manifests and COSE envelopes with X-Wing as the preferred key encapsulation mechanism.</p>
+        <h1>Cryptographic agility &amp; capability-based document delivery</h1>
+        <p class="intro">Sorane Send pairs post-quantum-first COSE envelopes (X-Wing preferred, P-256 fallback) with a 3-tier <code>did:jwk</code> model and a 2-primitive (<code>Invite</code> / <code>Knock</code>) × 3-axis Social Graph—unifying interpersonal messaging, e-applications, sensitive collection, anonymous intake, and delegated proxy workflows.</p>
         ${noticeEn}
-        <div class="actions"><a class="button" href="/developers/">Run the local demo</a><a class="button secondary" href="/app/">Open the Web app</a></div>
+        <div class="actions"><a class="button" href="/developers/">Run the local demo</a><a class="button secondary" href="/developers/phase4/">Integration guide</a><a class="button secondary" href="/app/">Open the Web app</a></div>
       </div>
-      <figure class="flow"><figcaption>Delivery path</figcaption><ol>
-        <li><strong>Sender</strong><span>Verifies the recipient manifest and seals the document.</span></li>
-        <li class="relay"><strong>Relay</strong><span>Queues the envelope and authorizes access to offloaded ciphertext.</span></li>
-        <li><strong>Recipient</strong><span>Verifies the sender, decrypts the document, and can acknowledge receipt.</span></li>
+      <figure class="flow"><figcaption>From channel establishment to receipt</figcaption><ol>
+        <li><strong>3-tier DID &amp; channel</strong><span>Upgrade from a Public Anchor via <code>Invite</code> or <code>Knock</code> to a private Pairwise or Thread DID.</span></li>
+        <li><strong>Sender (COSE + S3)</strong><span>Verifies the recipient manifest, seals with X-Wing, and streams large blobs to S3.</span></li>
+        <li class="relay"><strong>Relay</strong><span>Queues envelopes, enforces Push/Pull authz, and issues delivery receipt VCs.</span></li>
+        <li><strong>Recipient</strong><span>Verifies sender &amp; hashes, decrypts locally, syncs <code>ContactVault</code>, and acknowledges receipt.</span></li>
       </ol></figure>
     </div></section>
-    <section class="section"><div class="shell"><h2>What to evaluate</h2><div class="columns">
-      <article><h3>Algorithm selection</h3><p>Test X-Wing and classical recipient keys, or try the experimental signature algorithms exposed by TypeScript.</p></article>
-      <article><h3>Streaming attachments</h3><p>Encrypt each part once, upload directly to private S3-compatible storage, and verify both hashes before saving.</p></article>
-      <article><h3>Cross-client delivery</h3><p>Use the Web, Android, and Swift apps or the TypeScript, Go, and Rust SDKs.</p></article>
+    <section class="section"><div class="shell"><h2>Architectural pillars</h2><div class="columns">
+      <article><h3>3-tier DID &amp; Social Graph</h3><p>Public Anchor, Pairwise, and Thread <code>did:jwk</code> tiers with <code>Invite</code> / <code>Knock</code> × 3 axes, capability-based anti-spam, and a 5-state sync lattice in <code>ContactVault</code>.</p></article>
+      <article><h3>Core + Optional Profiles (A–E)</h3><p>Start with COSE envelopes and streaming S3 (Push/Pull), then layer Directory, Realtime/WebRTC, 3-layer eDelivery VCs, OID4VCI/OID4VP, and Profile E delegation &amp; HITL audit.</p></article>
+      <article><h3>Formal models &amp; 5-stack SDKs</h3><p>11 Lean 4 modules (including 25 zero-<code>sorry</code> theorems in <code>SocialGraph.lean</code>) paired with TypeScript, Rust, Go, Android, iOS, Web PWA, and MCP/Skills.</p></article>
     </div></div></section>
   </main>`);
 
@@ -398,18 +414,42 @@ npm ci
 npm run build
 npm start</code></pre><p>The relay listens on <code>${localBase}</code>. Run <code>npm run dev:worker</code> to evaluate the Cloudflare adapter locally.</p></section>
       <section><h2>Deliver a test document</h2><pre><code>node examples/quickstart.mjs</code></pre><p>The example registers and verifies a manifest, seals a document, opens it as the recipient, and acknowledges delivery.</p></section>
-      <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>https://send.sorane.dev${base}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures can use short-lived sessions.</p>
-      <p>See the <a href="/developers/phase4/">integration guide</a> for storage, authorization, notifications, and receipts.</p></section>
+      <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>https://send.sorane.dev${base}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures and delegated agent sessions use <code>POST /auth/session</code>.</p>
+      <p>See the <a href="/developers/phase4/">integration guide</a> for the 3-tier DID Social Graph, storage, authorization, notifications, receipts, and Profile E delegation.</p></section>
       <section><h2>Choose an adapter</h2><p>Worker, Node, Firebase, and Rust adapters expose different optional capabilities. Evaluate per-account S3 with Node or Cloudflare Workers. Firebase direct upload keeps the bytes in memory.</p><p><a href="${repository}#local-development">Configuration and SDKs</a></p></section>
     </div>
   </main>`, '/developers/');
 
 const phase4En = english('Integration Guide | Sorane Send', 'Integrate an evaluation client or relay with Sorane Send.', `
   <main id="main" class="shell">
-    <header class="doc-head"><h1>Integration Guide</h1><p>Phase 4 contracts for Web, native, and service clients.</p>${noticeEn}${schemasEn}</header>
+    <header class="doc-head"><h1>Integration Guide</h1><p>Protocol contracts for Web, mobile, service, wallet, and AI agent clients.</p>${noticeEn}${schemasEn}</header>
     <div class="doc">
-      <section><h2>Identity and envelope delivery</h2><p>Resolve the recipient, verify the signed manifest and trust binding, and select the preferred supported encryption algorithm. Use X-Wing when available and wrap only to keys of the selected algorithm. Bind the document and recipient in the COSE envelope.</p><p>Submit with <code>application/cose</code> and <code>x-delivery-recipient-bucket</code>, or use the JSON COSE wrapper. The relay verifies the envelope ID. Authenticate inbox and acknowledgement operations with a challenge proof or a scoped session.</p></section>
-      <section><h2>Streaming files and per-account storage</h2><p>The automatic TypeScript client attempts an inline envelope within the 512 KiB binary budget, can offload eligible files through a single signed PUT, and uses multipart for large streams or a selected storage profile. Multipart reserves a random <code>blob_id</code>, encrypts each part once, and places <code>cipher_sha256</code> and <code>plain_sha256</code> in the signed <code>blob_ref</code>. Submit through the relay that issued the reservation.</p>
+      <section><h2>1. Core, Social Graph &amp; Optional Profiles (A–E)</h2>
+      <p>Clients interoperate starting from <strong>Core</strong> and adopt <strong>Social Graph</strong> and <strong>Profiles A–E</strong> independently:</p>
+      <table>
+        <thead><tr><th>Layer</th><th>Capabilities</th><th>Key endpoints / constructs</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Core</strong></td><td><code>did:jwk</code>, signed <code>EndpointManifest</code>, COSE Sign-then-Encrypt (X-Wing preferred), Inbox, Push/Pull S3 Presign &amp; Multipart</td><td><code>/challenge</code>, <code>/auth/session</code>, <code>/manifests/*</code>, <code>/submit</code>, <code>/inbox</code>, <code>/inbox/ack</code>, <code>/blobs/*</code></td></tr>
+          <tr><td><strong>Social Graph</strong></td><td>3-tier DIDs (Public Anchor / Pairwise / Thread), <code>Invite</code> / <code>Knock</code> × 3 axes, Pairwise anti-spam, <code>ContactVault</code> 5-state sync lattice</td><td><code>ChannelInvitation</code>, <code>channel.knock</code>, <code>channel.accept</code>, <code>channel.invite-upgrade</code>, <code>EndorsementAttestation</code></td></tr>
+          <tr><td><strong>Profile A: Directory</strong></td><td>Public &amp; tenant-scoped blind alias resolution, OIDC/VC binding, TOFU vault</td><td><code>/aliases/bind</code>, <code>/aliases/resolve</code></td></tr>
+          <tr><td><strong>Profile B: Realtime</strong></td><td>Binary COSE WebSocket (DO Hibernation), SSE fallback, Web Push / CloudEvents webhooks, WebRTC signaling</td><td><code>/inbox/stream</code>, <code>/inbox/ephemeral</code>, <code>/notifications/subscriptions</code>, <code>webrtc.*</code></td></tr>
+          <tr><td><strong>Profile C: eDelivery</strong></td><td>3-layer receipt VCs (submission, relay delivery, recipient verification) &amp; review threads</td><td><code>/receipts/:envelope_id</code>, <code>/threads*</code></td></tr>
+          <tr><td><strong>Profile D: Identity Authz</strong></td><td>OID4VCI issuance &amp; OID4VP (SD-JWT VC / ISO 18013-5 mdoc) for Pull datasets &amp; Push intake</td><td><code>oid4vci.*</code>, <code>oid4vp.*</code>, <code>submission_policy.require_oid4vp</code>, <code>x-delivery-oid4vp</code></td></tr>
+          <tr><td><strong>Profile E: Delegation &amp; Audit</strong></td><td>Scoped <code>AgentDelegationCredential</code> (including <code>channel:establish</code>), <code>seq++</code> revocation, Passkey HITL <code>ApprovalAttestation</code>, audit chain v2</td><td><code>/auth/session</code> (delegated), <code>agent.approval.*</code>, CLI / MCP / Skills</td></tr>
+        </tbody>
+      </table></section>
+
+      <section><h2>2. Three-tier DID &amp; 2-primitive × 3-axis Social Graph</h2>
+      <p>Use uniform <code>did:jwk</code> across three lifecycle tiers: <strong>Public / Anchor DID</strong> (intake entry point &amp; trust anchor), <strong>Pairwise Relationship DID</strong> (persistent 1-to-1 capability bucket), and <strong>Thread / Ephemeral DID</strong> (per-case / per-collection channel).</p>
+      <ul>
+        <li><strong>Axis 1 — Establishment Primitive</strong>: bounded <code>Invite</code> (<code>ChannelInvitation</code> with expiry and <code>max_uses</code>; <code>max_uses &gt; 1</code> upgrades each responder onto a distinct Pairwise DID via <code>channel.invite-upgrade</code>) or <code>Knock</code> (public Anchor <code>submission_policy</code> → authenticated channel upgrade).</li>
+        <li><strong>Axis 2 — Trust Bootstrap</strong>: OOB, Anchor signature, third-party <code>EndorsementAttestation</code> (never escalates to <code>vc_attested</code>), unified Profile E delegation proof (<code>channel:establish</code> + <code>allowed_target_anchors</code> + mandatory active <code>role: "principal"</code> key), or OID4VP / attribute VC.</li>
+        <li><strong>Axis 3 — Operational Parameters &amp; <code>ContactVault</code></strong>: <code>kind</code> (<code>relationship</code> | <code>thread</code>), <code>key_scope</code> (<code>personal</code> | <code>org_duty</code> | <code>role_restricted</code>), and <code>privacy_tier</code> (<code>standard</code> | <code>high</code>; shared Push forbidden on <code>high</code>). Multi-device vault sync uses a 5-state Join-Semilattice (<code>revoked &gt; archived &gt; active &gt; pending_verification &gt; invited</code>) plus orthogonal LWW mute.</li>
+      </ul>
+      <p><a href="${socialGraphDesign}">Read the DID Management &amp; Social Graph design</a></p></section>
+
+      <section><h2>3. Identity and envelope delivery (Core)</h2><p>Resolve the recipient, verify the signed manifest and trust binding, and select the preferred supported encryption algorithm. Use X-Wing when available and wrap only to keys of the selected algorithm. Bind the document and recipient in the COSE envelope.</p><p>Submit with <code>application/cose</code> and <code>x-delivery-recipient-bucket</code>, or use the JSON COSE wrapper. The relay verifies the envelope ID. Authenticate inbox and acknowledgement operations with a challenge proof or a scoped session.</p></section>
+      <section><h2>4. Streaming files and per-account storage</h2><p>The automatic TypeScript client attempts an inline envelope within the 512 KiB binary budget, can offload eligible files through a single signed PUT, and uses multipart for large streams or a selected storage profile. Multipart reserves a random <code>blob_id</code>, encrypts each part once, and places <code>cipher_sha256</code> and <code>plain_sha256</code> in the signed <code>blob_ref</code>. Submit through the relay that issued the reservation.</p>
       <p>With per-account storage enabled, the shared plaintext limit is 10 MB and the default custom limit is 5 GB. Operators can enable 10 GB for a bucket they have verified. Browser access requires CORS support and an exposed <code>ETag</code>. <a href="${storageDesign}">Setup and validation scope</a></p>
       <pre><code>await sealAndDeliverDocumentAuto({
   senderPrivateJwk, senderPublicJwk, recipientManifest, docId,
@@ -421,11 +461,11 @@ await downloadBlobToWritable(relays, opened.payload.blob_ref, opened.docId, dest
   auth: recipientAuth,
 });</code></pre>
       <p>Stage writer output until verification succeeds. For sender-hosted Pull, apply trust and quarantine policy before contacting the HTTPS URL. Validate the destination and both hashes.</p></section>
-      <section><h2>Realtime, evidence, and identity</h2><ul>
+      <section><h2>5. Realtime, evidence, identity, and delegation</h2><ul>
       <li>Authenticate inbox streaming with the adapter's supported transport. Browser WebSocket clients send the proof in the initial frame. Keep tokens out of query strings.</li>
       <li>Use the relay's configured notification allowlist. Relay delivery and submission receipts attest to relay actions. A recipient receipt attests to recipient verification.</li>
       <li>Configure trusted issuers before evaluating OID4VP. Test nonce, holder binding, replay prevention, and policy rejection with test credentials. Issuance and some Pull decisions stay with external components.</li>
-      <li>Agent sessions require explicit delegated scopes and the latest principal manifest. Apply a countersignature when the grant requires human approval.</li>
+      <li>Agent and proxy sessions require explicit delegated scopes and the latest principal manifest. Apply a Passkey HITL countersignature when the grant requires human approval, and keep an active <code>role: "principal"</code> key bound on proxy-established channels.</li>
       </ul><p><a href="${protocolDesign}">Protocol profiles and adapter boundaries</a></p></section>
     </div>
   </main>`, '/developers/phase4/');
