@@ -50,9 +50,9 @@ typedef void (*UniffiRustFutureContinuationCallback)(uint64_t, int8_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_FREE
-typedef void (*UniffiForeignFutureFree)(uint64_t
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK
+typedef void (*UniffiForeignFutureDroppedCallback)(uint64_t
     );
 
 #endif
@@ -62,198 +62,190 @@ typedef void (*UniffiCallbackInterfaceFree)(uint64_t
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE
-typedef struct UniffiForeignFuture {
-    uint64_t handle;
-    UniffiForeignFutureFree _Nonnull free;
-} UniffiForeignFuture;
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CLONE
+typedef uint64_t (*UniffiCallbackInterfaceClone)(uint64_t
+    );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U8
-typedef struct UniffiForeignFutureStructU8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_DROPPED_CALLBACK_STRUCT
+typedef struct UniffiForeignFutureDroppedCallbackStruct {
+    uint64_t handle;
+    UniffiForeignFutureDroppedCallback _Nonnull free;
+} UniffiForeignFutureDroppedCallbackStruct;
+
+#endif
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U8
+typedef struct UniffiForeignFutureResultU8 {
     uint8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU8;
+} UniffiForeignFutureResultU8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U8
-typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureStructU8
+typedef void (*UniffiForeignFutureCompleteU8)(uint64_t, UniffiForeignFutureResultU8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I8
-typedef struct UniffiForeignFutureStructI8 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I8
+typedef struct UniffiForeignFutureResultI8 {
     int8_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI8;
+} UniffiForeignFutureResultI8;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I8
-typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureStructI8
+typedef void (*UniffiForeignFutureCompleteI8)(uint64_t, UniffiForeignFutureResultI8
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U16
-typedef struct UniffiForeignFutureStructU16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U16
+typedef struct UniffiForeignFutureResultU16 {
     uint16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU16;
+} UniffiForeignFutureResultU16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U16
-typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureStructU16
+typedef void (*UniffiForeignFutureCompleteU16)(uint64_t, UniffiForeignFutureResultU16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I16
-typedef struct UniffiForeignFutureStructI16 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I16
+typedef struct UniffiForeignFutureResultI16 {
     int16_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI16;
+} UniffiForeignFutureResultI16;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I16
-typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureStructI16
+typedef void (*UniffiForeignFutureCompleteI16)(uint64_t, UniffiForeignFutureResultI16
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U32
-typedef struct UniffiForeignFutureStructU32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U32
+typedef struct UniffiForeignFutureResultU32 {
     uint32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU32;
+} UniffiForeignFutureResultU32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U32
-typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureStructU32
+typedef void (*UniffiForeignFutureCompleteU32)(uint64_t, UniffiForeignFutureResultU32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I32
-typedef struct UniffiForeignFutureStructI32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I32
+typedef struct UniffiForeignFutureResultI32 {
     int32_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI32;
+} UniffiForeignFutureResultI32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I32
-typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureStructI32
+typedef void (*UniffiForeignFutureCompleteI32)(uint64_t, UniffiForeignFutureResultI32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_U64
-typedef struct UniffiForeignFutureStructU64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_U64
+typedef struct UniffiForeignFutureResultU64 {
     uint64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructU64;
+} UniffiForeignFutureResultU64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_U64
-typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureStructU64
+typedef void (*UniffiForeignFutureCompleteU64)(uint64_t, UniffiForeignFutureResultU64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_I64
-typedef struct UniffiForeignFutureStructI64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_I64
+typedef struct UniffiForeignFutureResultI64 {
     int64_t returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructI64;
+} UniffiForeignFutureResultI64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_I64
-typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureStructI64
+typedef void (*UniffiForeignFutureCompleteI64)(uint64_t, UniffiForeignFutureResultI64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F32
-typedef struct UniffiForeignFutureStructF32 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F32
+typedef struct UniffiForeignFutureResultF32 {
     float returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF32;
+} UniffiForeignFutureResultF32;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F32
-typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureStructF32
+typedef void (*UniffiForeignFutureCompleteF32)(uint64_t, UniffiForeignFutureResultF32
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_F64
-typedef struct UniffiForeignFutureStructF64 {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_F64
+typedef struct UniffiForeignFutureResultF64 {
     double returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructF64;
+} UniffiForeignFutureResultF64;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_F64
-typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureStructF64
+typedef void (*UniffiForeignFutureCompleteF64)(uint64_t, UniffiForeignFutureResultF64
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_POINTER
-typedef struct UniffiForeignFutureStructPointer {
-    void*_Nonnull returnValue;
-    RustCallStatus callStatus;
-} UniffiForeignFutureStructPointer;
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_POINTER
-typedef void (*UniffiForeignFutureCompletePointer)(uint64_t, UniffiForeignFutureStructPointer
-    );
-
-#endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_RUST_BUFFER
-typedef struct UniffiForeignFutureStructRustBuffer {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_RUST_BUFFER
+typedef struct UniffiForeignFutureResultRustBuffer {
     RustBuffer returnValue;
     RustCallStatus callStatus;
-} UniffiForeignFutureStructRustBuffer;
+} UniffiForeignFutureResultRustBuffer;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_RUST_BUFFER
-typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureStructRustBuffer
+typedef void (*UniffiForeignFutureCompleteRustBuffer)(uint64_t, UniffiForeignFutureResultRustBuffer
     );
 
 #endif
-#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-#define UNIFFI_FFIDEF_FOREIGN_FUTURE_STRUCT_VOID
-typedef struct UniffiForeignFutureStructVoid {
+#ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+#define UNIFFI_FFIDEF_FOREIGN_FUTURE_RESULT_VOID
+typedef struct UniffiForeignFutureResultVoid {
     RustCallStatus callStatus;
-} UniffiForeignFutureStructVoid;
+} UniffiForeignFutureResultVoid;
 
 #endif
 #ifndef UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FOREIGN_FUTURE_COMPLETE_VOID
-typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStructVoid
+typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureResultVoid
     );
 
 #endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_PASSPORT_TRANSPORT_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_PASSPORT_TRANSPORT_METHOD0
-typedef void (*UniffiCallbackInterfacePassportTransportMethod0)(uint64_t, RustBuffer, RustBuffer* _Nonnull,
+typedef void (*UniffiCallbackInterfacePassportTransportMethod0)(uint64_t, RustBuffer, RustBuffer* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
 
@@ -261,64 +253,65 @@ typedef void (*UniffiCallbackInterfacePassportTransportMethod0)(uint64_t, RustBu
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_PASSPORT_TRANSPORT
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_PASSPORT_TRANSPORT
 typedef struct UniffiVTableCallbackInterfacePassportTransport {
-    UniffiCallbackInterfacePassportTransportMethod0 _Nonnull transceive;
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfacePassportTransportMethod0 _Nonnull transceive;
 } UniffiVTableCallbackInterfacePassportTransport;
 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKDECRYPTORSESSION
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKDECRYPTORSESSION
-void*_Nonnull uniffi_send_crypto_ffi_fn_clone_chunkdecryptorsession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_send_crypto_ffi_fn_clone_chunkdecryptorsession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FREE_CHUNKDECRYPTORSESSION
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FREE_CHUNKDECRYPTORSESSION
-void uniffi_send_crypto_ffi_fn_free_chunkdecryptorsession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_send_crypto_ffi_fn_free_chunkdecryptorsession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CONSTRUCTOR_CHUNKDECRYPTORSESSION_FROM_BLOB_REF_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CONSTRUCTOR_CHUNKDECRYPTORSESSION_FROM_BLOB_REF_JSON
-void*_Nonnull uniffi_send_crypto_ffi_fn_constructor_chunkdecryptorsession_from_blob_ref_json(RustBuffer blob_ref_json, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_send_crypto_ffi_fn_constructor_chunkdecryptorsession_from_blob_ref_json(RustBuffer blob_ref_json, RustBuffer doc_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKDECRYPTORSESSION_DECRYPT_CHUNK
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKDECRYPTORSESSION_DECRYPT_CHUNK
-RustBuffer uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_decrypt_chunk(void*_Nonnull ptr, RustBuffer enc_chunk, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_decrypt_chunk(uint64_t ptr, RustBuffer enc_chunk, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKDECRYPTORSESSION_FINISH
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKDECRYPTORSESSION_FINISH
-void uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_finish(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_send_crypto_ffi_fn_method_chunkdecryptorsession_finish(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKENCRYPTORSESSION
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKENCRYPTORSESSION
-void*_Nonnull uniffi_send_crypto_ffi_fn_clone_chunkencryptorsession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_send_crypto_ffi_fn_clone_chunkencryptorsession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FREE_CHUNKENCRYPTORSESSION
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FREE_CHUNKENCRYPTORSESSION
-void uniffi_send_crypto_ffi_fn_free_chunkencryptorsession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+void uniffi_send_crypto_ffi_fn_free_chunkencryptorsession(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CONSTRUCTOR_CHUNKENCRYPTORSESSION_NEW
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CONSTRUCTOR_CHUNKENCRYPTORSESSION_NEW
-void*_Nonnull uniffi_send_crypto_ffi_fn_constructor_chunkencryptorsession_new(RustBuffer doc_id, uint64_t chunk_size, RustCallStatus *_Nonnull out_status
+uint64_t uniffi_send_crypto_ffi_fn_constructor_chunkencryptorsession_new(RustBuffer doc_id, uint64_t chunk_size, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_ENCRYPT_CHUNK
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_ENCRYPT_CHUNK
-RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_encrypt_chunk(void*_Nonnull ptr, RustBuffer plain_chunk, int8_t is_last, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_encrypt_chunk(uint64_t ptr, RustBuffer plain_chunk, int8_t is_last, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_FINISH
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_FINISH
-RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(void*_Nonnull ptr, RustBuffer filename, RustBuffer mime_type, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(uint64_t ptr, RustBuffer filename, RustBuffer mime_type, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_INIT_CALLBACK_VTABLE_PASSPORTTRANSPORT
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_INIT_CALLBACK_VTABLE_PASSPORTTRANSPORT
-void uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(UniffiVTableCallbackInterfacePassportTransport* _Nonnull vtable
+void uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(const UniffiVTableCallbackInterfacePassportTransport* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ASSEMBLE_COSE_SIGN1
@@ -344,6 +337,11 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(RustBuffe
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_BUILD_STRICT_DCQL_QUERY
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_BUILD_STRICT_DCQL_QUERY
 RustBuffer uniffi_send_crypto_ffi_fn_func_build_strict_dcql_query(RustBuffer query_id, RustBuffer doc_type, RustBuffer claims, RustBuffer statutory_basis, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_COMPUTE_JWK_THUMBPRINT_SHA256
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_COMPUTE_JWK_THUMBPRINT_SHA256
+RustBuffer uniffi_send_crypto_ffi_fn_func_compute_jwk_thumbprint_sha256(RustBuffer public_jwk_json, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_CREATE_OID4VP_VERIFIER_SESSION_JSON
@@ -377,11 +375,6 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_generate_identity_json(RustCallStatus 
 RustBuffer uniffi_send_crypto_ffi_fn_func_inspect_identity(RustBuffer identity_json, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
-RustBuffer uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(RustBuffer cbor, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ISSUE_AGENT_DELEGATION_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ISSUE_AGENT_DELEGATION_JSON
 RustBuffer uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(RustBuffer principal_identity_json, RustBuffer subject_json, uint64_t valid_from_ms, uint64_t valid_until_ms, RustCallStatus *_Nonnull out_status
@@ -412,16 +405,6 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_open_envelope(RustBuffer cose_bytes, R
 RustBuffer uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(int64_t alg, RustBuffer kid, RustBuffer external_aad, RustBuffer payload, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
-RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_dg1(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
-RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_evidence(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SEAL_ENVELOPE
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SEAL_ENVELOPE
 RustBuffer uniffi_send_crypto_ffi_fn_func_seal_envelope(RustBuffer sender_identity_json, RustBuffer recipient_manifest_json, RustBuffer doc_id, RustBuffer content_type, RustBuffer payload_json, RustBuffer doc_sha256, uint64_t now_sec, RustCallStatus *_Nonnull out_status
@@ -430,6 +413,11 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_seal_envelope(RustBuffer sender_identi
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SIGN_CHALLENGE
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SIGN_CHALLENGE
 RustBuffer uniffi_send_crypto_ffi_fn_func_sign_challenge(RustBuffer identity_json, RustBuffer nonce, RustBuffer bucket, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SIGN_OID4VP_REQUEST_JWT_FFI
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SIGN_OID4VP_REQUEST_JWT_FFI
+RustBuffer uniffi_send_crypto_ffi_fn_func_sign_oid4vp_request_jwt_ffi(RustBuffer identity_json, RustBuffer client_id, RustBuffer nonce, RustBuffer dcql_query_json, RustBuffer ephemeral_public_jwk_json, RustBuffer statutory_basis, uint64_t iat, uint64_t exp, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_VALIDATE_OID4VP_DCQL_POLICY
@@ -487,9 +475,29 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(Rus
 RustBuffer uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(RustBuffer session_json, RustBuffer actual_sender_did, RustBuffer device_response_cbor, RustBuffer issuer_public_jwk_json, uint64_t now_sec, RustBuffer now_rfc3339, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_VERIFY_OID4VP_VERIFIER_SESSION_RESPONSE_WITH_ENCRYPTION
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_VERIFY_OID4VP_VERIFIER_SESSION_RESPONSE_WITH_ENCRYPTION
+RustBuffer uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response_with_encryption(RustBuffer session_json, RustBuffer actual_sender_did, RustBuffer device_response_cbor, RustBuffer issuer_public_jwk_json, uint64_t now_sec, RustBuffer now_rfc3339, int8_t is_jwe_encrypted, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_VERIFY_WELL_KNOWN_DESCRIPTOR_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_VERIFY_WELL_KNOWN_DESCRIPTOR_JSON
 void uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(RustBuffer desc_json, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
+RustBuffer uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(RustBuffer cbor, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
+RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_dg1(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
+RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_evidence(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUSTBUFFER_ALLOC
@@ -712,26 +720,6 @@ void ffi_send_crypto_ffi_rust_future_free_f64(uint64_t handle
 double ffi_send_crypto_ffi_rust_future_complete_f64(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_POLL_POINTER
-#define UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_POLL_POINTER
-void ffi_send_crypto_ffi_rust_future_poll_pointer(uint64_t handle, UniffiRustFutureContinuationCallback _Nonnull callback, uint64_t callback_data
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_CANCEL_POINTER
-#define UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_CANCEL_POINTER
-void ffi_send_crypto_ffi_rust_future_cancel_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_FREE_POINTER
-#define UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_FREE_POINTER
-void ffi_send_crypto_ffi_rust_future_free_pointer(uint64_t handle
-);
-#endif
-#ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_COMPLETE_POINTER
-#define UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_COMPLETE_POINTER
-void*_Nonnull ffi_send_crypto_ffi_rust_future_complete_pointer(uint64_t handle, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_POLL_RUST_BUFFER
 #define UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_RUST_FUTURE_POLL_RUST_BUFFER
 void ffi_send_crypto_ffi_rust_future_poll_rust_buffer(uint64_t handle, UniffiRustFutureContinuationCallback _Nonnull callback, uint64_t callback_data
@@ -802,6 +790,12 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_build_strict_dcql_query(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_COMPUTE_JWK_THUMBPRINT_SHA256
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_COMPUTE_JWK_THUMBPRINT_SHA256
+uint16_t uniffi_send_crypto_ffi_checksum_func_compute_jwk_thumbprint_sha256(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_CREATE_OID4VP_VERIFIER_SESSION_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_CREATE_OID4VP_VERIFIER_SESSION_JSON
 uint16_t uniffi_send_crypto_ffi_checksum_func_create_oid4vp_verifier_session_json(void
@@ -836,12 +830,6 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_generate_identity_json(void
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_IDENTITY
 uint16_t uniffi_send_crypto_ffi_checksum_func_inspect_identity(void
     
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
-uint16_t uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(void
-
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_ISSUE_AGENT_DELEGATION_JSON
@@ -880,18 +868,6 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
-uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_dg1(void
-
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
-#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
-uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_evidence(void
-
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SEAL_ENVELOPE
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SEAL_ENVELOPE
 uint16_t uniffi_send_crypto_ffi_checksum_func_seal_envelope(void
@@ -901,6 +877,12 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_seal_envelope(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SIGN_CHALLENGE
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SIGN_CHALLENGE
 uint16_t uniffi_send_crypto_ffi_checksum_func_sign_challenge(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SIGN_OID4VP_REQUEST_JWT_FFI
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SIGN_OID4VP_REQUEST_JWT_FFI
+uint16_t uniffi_send_crypto_ffi_checksum_func_sign_oid4vp_request_jwt_ffi(void
     
 );
 #endif
@@ -970,9 +952,33 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_res
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_VERIFY_OID4VP_VERIFIER_SESSION_RESPONSE_WITH_ENCRYPTION
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_VERIFY_OID4VP_VERIFIER_SESSION_RESPONSE_WITH_ENCRYPTION
+uint16_t uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_VERIFY_WELL_KNOWN_DESCRIPTOR_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_VERIFY_WELL_KNOWN_DESCRIPTOR_JSON
 uint16_t uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
+uint16_t uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
+uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_dg1(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
+uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_evidence(void
     
 );
 #endif
@@ -1015,7 +1021,7 @@ uint16_t uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new(v
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_METHOD_PASSPORTTRANSPORT_TRANSCEIVE
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_METHOD_PASSPORTTRANSPORT_TRANSCEIVE
 uint16_t uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive(void
-
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_UNIFFI_CONTRACT_VERSION

@@ -31,8 +31,8 @@ pub struct EncryptedVaultEnvelope {
 
 fn pbkdf2_hmac_sha256(passphrase: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     // Single 32-byte block (block index = 1) suffices for SHA-256 -> AES-256 key.
-    let base_mac =
-        <HmacSha256 as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+    let base_mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(passphrase)
+        .expect("HMAC accepts any key length");
     let mut mac = base_mac.clone();
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());

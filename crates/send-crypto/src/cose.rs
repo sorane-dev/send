@@ -11,8 +11,8 @@ use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use hkdf::Hkdf;
-use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::ml_kem_768;
+use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem768};
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -161,10 +161,10 @@ pub enum EncryptionPrivateKey {
 impl EncryptionPrivateKey {
     pub fn generate_xwing(id: impl Into<String>) -> Self {
         let id = id.into();
-        let (dk, ek) = MlKem768::generate(&mut OsRng);
+        let (dk, ek) = MlKem768::generate_keypair();
         let sk_x = X25519StaticSecret::random();
         let pk_x = X25519PublicKey::from(&sk_x);
-        let ek_bytes = ek.as_bytes();
+        let ek_bytes = ek.to_bytes();
         let mut pub_combined = Vec::with_capacity(XWING_EK_MLKEM_LEN + 32);
         pub_combined.extend_from_slice(ek_bytes.as_slice());
         pub_combined.extend_from_slice(pk_x.as_bytes());
@@ -176,7 +176,7 @@ impl EncryptionPrivateKey {
         Self::XWing {
             id,
             public_jwk,
-            dk_mlkem: dk.as_bytes().as_slice().to_vec(),
+            dk_mlkem: dk.to_bytes().as_slice().to_vec(),
             sk_x25519: sk_x.to_bytes(),
             pk_x25519: *pk_x.as_bytes(),
         }
@@ -244,14 +244,12 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Value, [u8; 32]), CoseEr
                     "invalid X-Wing public key length".into(),
                 ));
             }
-            let ek_arr: ml_kem::Encoded<<MlKem768 as KemCore>::EncapsulationKey> = raw
-                [..XWING_EK_MLKEM_LEN]
+            let ek_arr: ml_kem::Key<ml_kem_768::EncapsulationKey> = raw[..XWING_EK_MLKEM_LEN]
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
-            let ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_arr);
-            let (ct_m, ss_m) = ek
-                .encapsulate(&mut OsRng)
-                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek =
+                ml_kem_768::EncapsulationKey::new(&ek_arr).map_err(|_| CoseError::CryptoFailed)?;
+            let (ct_m, ss_m) = ek.encapsulate();
 
             let pk_x_bytes: [u8; 32] = raw[XWING_EK_MLKEM_LEN..]
                 .try_into()
@@ -337,15 +335,15 @@ fn decapsulate_with_key(
             if ct.len() != XWING_CT_MLKEM_LEN + 32 {
                 return Err(CoseError::CryptoFailed);
             }
-            let dk_arr: ml_kem::Encoded<<MlKem768 as KemCore>::DecapsulationKey> = dk_mlkem
+            let seed: ml_kem::Seed = dk_mlkem
                 .as_slice()
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
-            let dk = <MlKem768 as KemCore>::DecapsulationKey::from_bytes(&dk_arr);
-            let ct_m: ml_kem::Ciphertext<MlKem768> = ct[..XWING_CT_MLKEM_LEN]
+            let dk = ml_kem_768::DecapsulationKey::from_seed(seed);
+            let ct_m: ml_kem_768::Ciphertext = ct[..XWING_CT_MLKEM_LEN]
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
-            let ss_m = dk.decapsulate(&ct_m).map_err(|_| CoseError::CryptoFailed)?;
+            let ss_m = dk.decapsulate(&ct_m);
 
             let ct_x_bytes: [u8; 32] = ct[XWING_CT_MLKEM_LEN..]
                 .try_into()
