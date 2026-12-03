@@ -1000,6 +1000,14 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
         id: &'a str,
         alg: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        actor_type: Option<send_types::ActorType>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        actor_did: Option<&'a DidJwk>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_label: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scopes: Option<&'a [send_types::DelegationScope]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
         #[serde(rename = "publicKeyJwk")]
         public_key_jwk: send_types::CanonicalPublicJwk<'a>,
@@ -1041,6 +1049,10 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
         .map(|sk| CanonicalSignKey {
             id: &sk.id,
             alg: &sk.alg,
+            actor_type: sk.actor_type,
+            actor_did: sk.actor_did.as_ref(),
+            agent_label: sk.agent_label.as_deref(),
+            scopes: sk.scopes.as_deref(),
             expires_at: sk.expires_at,
             public_key_jwk: sk.public_key_jwk.as_canonical(),
         })

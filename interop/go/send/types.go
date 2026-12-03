@@ -200,6 +200,10 @@ type ManifestEncryptionKey struct {
 type ManifestSigningKey struct {
 	ID           string          `json:"id"`
 	Alg          string          `json:"alg"`
+	ActorType    string          `json:"actor_type,omitempty"`
+	ActorDID     string          `json:"actor_did,omitempty"`
+	AgentLabel   string          `json:"agent_label,omitempty"`
+	Scopes       []string        `json:"scopes,omitempty"`
 	ExpiresAt    *int64          `json:"expires_at,omitempty"`
 	PublicKeyJWK json.RawMessage `json:"publicKeyJwk"`
 }
@@ -292,6 +296,10 @@ func CanonicalManifestPayloadBytes(m *EndpointManifest) ([]byte, error) {
 			canonSignKeys = append(canonSignKeys, ManifestSigningKey{
 				ID:           sk.ID,
 				Alg:          sk.Alg,
+				ActorType:    sk.ActorType,
+				ActorDID:     sk.ActorDID,
+				AgentLabel:   sk.AgentLabel,
+				Scopes:       sk.Scopes,
 				ExpiresAt:    sk.ExpiresAt,
 				PublicKeyJWK: canon,
 			})
