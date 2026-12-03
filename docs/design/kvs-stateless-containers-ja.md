@@ -54,9 +54,8 @@ KVS・Immutable 化とあわせて解消すべき現行実装の課題を整理�
   - `oid4vp_nonces` が `purge_expired` で削除されず無限増加する。
   - `Mutex<Connection>` で Tokio ワーカー上で同期ロックしている。`axum::serve` に Graceful Shutdown がない。
   - TS 版との機能差：Threads API 未実装、`/storage/buckets` が `501` スタブ、`DELETE /blobs/{blob_id}` 未実装、発行者付き OID4VP 検証未実装。
-- **既存 Firestore アダプタ（[`deploy/firebase/firestore-delivery-store.ts`](../../deploy/firebase/firestore-delivery-store.ts)）**:
-  - `putManifest` / `consumeChallenge` / `putEnvelopes` / `appendMessage` / `reserveBlob` / `ackRecipient` が `runTransaction` を使わず非原子的。
-  - `StorageRecordStore` 未接続、フォールバック Blob バイト列がインメモリ `Map`、`participants array-contains` 依存。
+- **旧 Firebase Functions アダプタ（廃止済み）**:
+  - 旧 `deploy/firebase/firestore-delivery-store.ts` / `firebase.json` は `runTransaction` を使わず非原子的（TOCTOU 競合）であり、フォールバック Blob をプロセス内 `Map` に保持していたため廃止され、Cloud Run 向けステートレス KVS ドライバ（[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts) / [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)）へ一本化された。
 
 ---
 
@@ -73,9 +72,9 @@ KVS・Immutable 化とあわせて解消すべき現行実装の課題を整理�
 5. **リアルタイム通信（Profile B）の明確な境界**:
    - マルチインスタンス環境での正規の着信通知は **Web Push / CloudEvents Webhook + `GET /inbox` ポーリング** とする。
    - `GET /inbox/stream`（SSE / WebSocket）および `POST /inbox/ephemeral` は、Pub/Sub バックエンド未設定時は「同一インスタンス接続中クライアントへのベストエフォート配信」と明示し、クラスタ横断のリアルタイム／WebRTC シグナリングが必要な配備のみオプションの Pub/Sub（Valkey / Redis 等）を有効化する。
-6. **コンテナイメージの最小化**:
-   - Node コンテナは Node 22 LTS 固定・ゼロランタイム依存（`firebase-admin` 等のクラウド SDK は必要なターゲットのみ分離、または REST API 直接実装でゼロ依存を維持）。
-   - Rust コンテナは静的リンクバイナリ + `rustls` + distroless / scratch 非 root イメージとする。
+6. **ダイジェスト固定された最小コンテナイメージ**:
+   - Node コンテナ（[`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)）: `@sha256:` ダイジェスト固定の `node:25-alpine`（`USER node`、ランタイム npm 依存ゼロ、`package.json` の Node 22+ 基準に準拠）。
+   - Rust コンテナ（[`deploy/rust/Dockerfile`](../../deploy/rust/Dockerfile)）: `@sha256:` ダイジェスト固定の `debian:bookworm-slim`（`USER send`・`rustls`・`ca-certificates`）。distroless / scratch 静的ビルドは TEE 配備時の任意強化プロファイルとして位置づける。
 
 ---
 
@@ -187,16 +186,16 @@ DynamoDB（1 アイテム 400 KB 上限）や OCI NoSQL（512 KB 上限）でも
 ## 6. クラウド別展開設計（優先順位順）
 
 ### 6.1 Phase 1（リファレンス実装）: Google Cloud
-- **Compute**: Cloud Run（`min-instances=0`、`--read-only`、Node 22 + Rust distroless 双方で検証）。
+- **Compute**: Cloud Run（`min-instances=0`、`--read-only`、Node `node:25-alpine` + Rust `debian:bookworm-slim` 双方で検証・`@sha256:` ダイジェスト配備）。
 - **KVS**: **Cloud Firestore（Native Mode）** — 単一コレクション `sdd_kv` を使用。
   - ドキュメント ID: `${encodeKey(pk)}__${encodeKey(sk)}`（Firestore のドキュメント ID 制約 `/` 禁止・1500 byte 制限を満たすよう base64url 化、長大キーはハッシュ接尾辞）。
   - フィールド: `{ pk: string, sk: string, rev: int64, val: string, expireAt?: Timestamp }`。
-  - **必要な複合インデックスは `(pk ASC, sk ASC)` の 1 本のみ**。
+  - **複合インデックスは 2 本**（[`deploy/gcp/firestore.indexes.json`](../../deploy/gcp/firestore.indexes.json)：`(pk ASC, sk ASC)` および `(pk ASC, sk DESC)`）。
   - **TTL ポリシー**: `sdd_kv` コレクションの `expireAt` フィールドに 1 つだけ設定。
   - **原子的操作**: `put_if_absent` / `compare_and_swap` / `get_and_delete` / `atomic_add_bounded` をすべて Firestore `runTransaction`（REST API の場合は `beginTransaction` → `lookup`/`commit`）で厳密に実行。
   - **Rust からの接続**: 重い gRPC クレートを避ける場合、Firestore REST API v1 + GCP メタデータサーバー（`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`）で軽量実装できる（ローカル検証は Firestore Emulator で共通テスト）。
 - **Object Storage**: **Google Cloud Storage（GCS）** — S3 互換 XML API + HMAC キーにより既存の SigV4 Presign / Multipart 実装をそのまま利用。バケット Lifecycle で未完了 Multipart 7 日中止・`envelopes/` 30 日削除を設定。
-- **Secrets / Maintenance**: Secret Manager（`RELAY_SIGNING_KEY_JWK`, `S3_CUSTOM_STORAGE_KEY`, `MAINTENANCE_AUTH_TOKEN`）＋ Cloud Scheduler → `POST /internal/maintenance/storage`（OIDC IAM 認証）。
+- **Secrets / Maintenance**: Secret Manager（`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `MAINTENANCE_AUTH_TOKEN`, 任意で `RELAY_SIGNING_KEY_JWK`）＋ Cloud Scheduler → `POST /internal/maintenance/storage`（OIDC IAM 認証 `--oidc-service-account-email`）。
 
 ### 6.2 Phase 2: AWS
 - **Compute**: ECS Fargate / App Runner / Lambda Web Adapter。
@@ -241,7 +240,7 @@ COSE E2EE により文書内容と Blob 暗号文はクラウド事業者から�
 | **3. Blind Directory / OID4VP 検証器** | ホスト側での検証バイパス、または `vp_token` 内属性クレームのメモリ・ログ抜き取り | 検証コードの完全性をハードウェア測定値で保証し、クラウド事業者（主権クラウド要件含む）からのメモリ隔離を実現 |
 
 ### 7.2 なぜ Rust 版（`send-relay-bin`）を対象とするか
-- **極小 TCB**: Node.js（V8 + libuv + OpenSSL）に比べ、Rust 静的バイナリ + `rustls` + distroless/scratch は攻撃面と測定対象（イメージダイジェスト）を最小化できる。
+- **極小 TCB**: Node.js（V8 + libuv + OpenSSL）に比べ、Rust バイナリ + `rustls` + 最小非 root イメージ（標準 `debian:bookworm-slim`、TEE 向け任意 distroless/scratch）は攻撃面と測定対象（イメージダイジェスト）を最小化できる。
 - **決定論的メモリゼロ化**: `zeroize` クレートにより、`S3_CUSTOM_STORAGE_KEY`・復号後 S3 シークレット・`relaySigningKey`・OID4VP 検証中クレームをスコープ終了時に確実にゼロクリアできる（GC 言語では残留を制御できない）。
 - **既存保証スタックとの統合**: 本リポジトリの **Lean 4 形式検証 → SLSA Build Level 3 → CycloneDX SBOM/CBOM → PQC (X-Wing) COSE** に **TEE Remote Attestation** を繋ぐことで、仕様・ビルド・実行環境・通信を一貫検証できる。
 
@@ -250,14 +249,14 @@ TEE 専用に別コードベースを分岐させず、Immutable な Rust コン
 
 1. **ベースライン強化（通常・TEE 共通）**:
    - 秘密鍵・S3 資格情報・トークン型に `Zeroize` / `ZeroizeOnDrop` を適用。
-   - 非 root・Read-Only Root FS・distroless/scratch の再現可能ビルド（SLSA L3 でダイジェスト署名）。
+   - 非 root・Read-Only Root FS・ダイジェスト固定イメージの再現可能ビルド（SLSA L3 でダイジェスト署名）。
    - リクエストログ・エラー応答への秘密・PII・`vp_token` 非出力を強制。
 2. **TEE 鍵解放フック（`TEE_KEY_PROVIDER`）**:
    - Google 先行対象として **Confidential Space / Confidential GKE（AMD SEV-SNP / Intel TDX）** を想定。
    - 起動時に TEE アテステーショントークン（OIDC）を Workload Identity Pool へ提示し、コンテナイメージダイジェスト・非デバッグモード条件を満たす場合のみ Cloud KMS から `S3_CUSTOM_STORAGE_KEY` および暗号化済み `relaySigningKey` をアンラップする。
    - 環境変数へ生秘密を置かず、TEE メモリ内にのみ復号鍵を保持する。
 3. **Remote Attestation 公開エンドポイント（拡張提案）**:
-   - `GET /api/delivery/v1/attestation?nonce=<hex>`（TEE 有効時のみ提供）で、ハードウェア Quote（SEV-SNP / TDX）と `report_data = SHA-256("sorane.relay.attestation.v1" || relay_issuer_did || nonce)` を返却する。
+   - `GET /api/delivery/v1/attestation?nonce=<hex>`（TEE 有効時のみ提供）で、ハードウェア Quote（SEV-SNP / TDX）と `report_data = SHA-256("sorane.relay.attestation.v1:" || relay_issuer_did || ":" || nonce)`（`nonce` は `:` を含まない base64url/hex。[`crates/send-relay-core/src/tee.rs`](../../crates/send-relay-core/src/tee.rs) および [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) と完全一致）を返却する。
    - クライアントは Quote の署名チェーン（AMD/Intel ルート証明書）・イメージダイジェスト（SLSA 来歴と照合）・`relay_issuer_did` の一致を検証した上で、そのリレーの受領証 VC とカスタム S3 登録を信頼できる。
 4. **TLS 終端の留意点**:
    - Cloud Run 等のマネージド LB 配下では LB で TLS が終端されるため、TEE が守るのは「鍵・検証ロジック・メモリ内クレーム」であり、HTTP ヘッダ／メタデータは LB を通過する。通信メタデータまで TEE 内に閉じ込めたい高要件テナント向けには、Confidential VM / Confidential GKE（または AWS Nitro Enclaves）上で `rustls` が直接 TLS 終端する配備プロファイルを別途用意する。
@@ -266,17 +265,17 @@ TEE 専用に別コードベースを分岐させず、Immutable な Rust コン
 
 ## 8. 実装状況と検証結果
 
-全フェーズ（Phase 0〜3・Lean 4 形式検証・Google Cloud 無料枠デプロイキット）を実装済み。
+全フェーズ（Phase 0〜3・Rust ↔ TS リレーフルパリティ・Lean 4 形式検証・Google Cloud 無料枠デプロイキット）を実装済み。
 
-### Phase 0: コアのステートレス化と既存バグ修正（TS + Rust）— 完了（PR #23）
+### Phase 0: コアのステートレス化と Rust / TS パリティ完了
 - TS コア（[`worker/delivery-relay.ts`](../../worker/delivery-relay.ts), [`worker/vc-verifier.ts`](../../worker/vc-verifier.ts)）のセッション・`jti`・レート制限をストア注入可能に拡張。
-- Rust コア（[`crates/send-relay-core/`](../../crates/send-relay-core/src/store.rs), [`crates/send-relay-bin/`](../../crates/send-relay-bin/src/router.rs)）へ Threads・Custom Storage・`DELETE /blobs/{blob_id}`・委任セッションのストア永続化・`zeroize`・Graceful Shutdown を実装し、SQLite 版の `blob_data` 消し忘れ・`oid4vp_nonces` TTL 漏れを修正。
+- Rust コア（[`crates/send-relay-core/`](../../crates/send-relay-core/src/store.rs), [`crates/send-relay-bin/`](../../crates/send-relay-bin/src/router.rs)）へ Threads・サーバー側 S3 Multipart・利用者別 `/storage/buckets` CRUD・実 SD-JWT OID4VP 検証・`/accounts/*`・CORS・フォールバック Blob SHA-256 検証・`DELETE /blobs/{blob_id}`・委任セッション永続化・`zeroize`・Graceful Shutdown を実装し、TS リレーおよび OpenAPI と完全パリティを達成。SQLite 版の `blob_data` 消し忘れ・`oid4vp_nonces` TTL 漏れも修正済み。
 - Node コンテナの `X-Forwarded-Proto`・Graceful Shutdown・Inbox 256 件 / Thread 200 件上限を実装。
 
 ### Phase 1: Google Cloud リファレンス実装（Node + Rust + Firestore + GCS）— 完了（PR #23, #26）
 - TS / Rust それぞれに共通 `KvBackend` と `KvRelayStore`（[`worker/kvs-store.ts`](../../worker/kvs-store.ts), [`crates/send-relay-core/src/kvs.rs`](../../crates/send-relay-core/src/kvs.rs)）を実装。
-- Firestore ドライバ（[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts), [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)）と `ObjectStore`（[`crates/send-relay-bin/src/s3_object_store.rs`](../../crates/send-relay-bin/src/s3_object_store.rs)）を実装。
-- `POST /internal/maintenance/storage` エンドポイント、[`deploy/gcp/firestore.indexes.json`](../../deploy/gcp/firestore.indexes.json)、無料枠 Cloud Run 一括配備スクリプト（[`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh), [`deploy/gcp/README.md`](../../deploy/gcp/README.md)）を追加。
+- Firestore ドライバ（[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts), [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)）と `ObjectStore`（[`crates/send-relay-bin/src/s3_object_store.rs`](../../crates/send-relay-bin/src/s3_object_store.rs)）を実装し、旧 `deploy/firebase/` アダプタを廃止。
+- `POST /internal/maintenance/storage` エンドポイント、[`deploy/gcp/firestore.indexes.json`](../../deploy/gcp/firestore.indexes.json)（ASC / DESC 2 インデックス）、無料枠 Cloud Run 一括配備スクリプト（[`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh) — OIDC Scheduler 認証・ダイジェスト固定配備・`RATE_LIMIT_PER_MIN=120` 既定値、[`deploy/gcp/README.md`](../../deploy/gcp/README.md)）を追加。
 - **Node ↔ Rust 相互運用テスト**: [`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs) で Firestore REST + 模擬 S3 上の双方向読み書きを自動検証。
 
 ### Phase 2: Rust Confidential Computing 拡張（Google 先行）— 完了（PR #23, #25）
@@ -290,5 +289,5 @@ TEE 専用に別コードベースを分岐させず、Immutable な Rust コン
 
 ### 検証結果（自動テスト・Lean 4 形式検証）— 完了
 - **適合・相互運用テスト**: [`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs), [`test/kvs-aws-dynamodb-and-tee.test.mjs`](../../test/kvs-aws-dynamodb-and-tee.test.mjs), [`test/kvs-multicloud-sakura-oci-azure.test.mjs`](../../test/kvs-multicloud-sakura-oci-azure.test.mjs) および Rust 各ドライバのインプロセスモックサーバテストで、全 5 クラウドの契約適合と Node ↔ Rust 双方向相互運用を検証済み。
-- **形式検証（Lean 4）**: [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) にて Read-time TTL / ネイティブ TTL GC 等価性・CAS 単調性および並行ロストアップデート防止・`get_and_delete` 一回消費・境界カウンタ・Claim Check 参照整合性と復元・バケット別 CC 重複排除・TEE `report_data` 結合の **11 定理を `sorry` ゼロで機械証明**し、GitHub Actions（`delivery-formal.yml`）へ組み込み済み。
+- **形式検証（Lean 4）**: [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) にて Read-time TTL / ネイティブ TTL GC 等価性・CAS 単調性および並行ロストアップデート防止・`get_and_delete` 一回消費・境界カウンタ・Claim Check 参照整合性と復元・バケット別 CC 重複排除・区切り文字認識 `Digest32` / オブジェクトキー単射性 / TEE `report_data` 結合の **12 定理を `sorry`/`axiom` ゼロで機械証明**し、GitHub Actions（`delivery-formal.yml`）へ組み込み済み。
 

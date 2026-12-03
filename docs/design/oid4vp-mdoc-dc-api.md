@@ -48,15 +48,16 @@ SessionTranscript = [
 | **Android** (`sdk/android`) | 実装済み (`GetDigitalCredentialOption`) | 実装済み (`send-crypto-ffi`) | サンプルアプリ (`sdk/android/app`) に Verifier 送信・IACA PEM 設定・検証 UI を実装済み |
 | **iOS** (`sdk/ios`) | スタブ (`IosDigitalCredentialPresenter`) | 実装済み (`send-crypto-ffi`) | `IdentityDocumentServices` には Apple 審査の Entitlement が必要。未承認環境では `unsupportedPlatform` を返す（`openid4vp://` / `haip-vp://` フォールバック未実装）。macOS での XCFramework 再生成時に `verifyOid4vpVerifierSessionResponseWithEncryption` へ同期が必要 |
 | **Web PWA** (`site/app`) | 未実装 | — | `navigator.credentials.get({ digital: ... })` および `oid4vp.*` ペイロード処理は未実装 |
-| **Relay** (`worker/`, `crates/send-relay-bin`) | — | — | `oid4vp.request` / `oid4vp.response` は E2EE 封筒内部のためリレーは素通り。`worker/vc-verifier.ts` の Push ゲートは SD-JWT / JWT-VC 専用（`mdoc` 未対応） |
+| **Relay** (`worker/`, `crates/send-relay-bin`) | — | 実装済み（SD-JWT Push ゲート） | `oid4vp.request` / `oid4vp.response` は E2EE 封筒内部のためリレーは素通り。TS（`worker/vc-verifier.ts`）および Rust（`crates/send-relay-bin/src/router.rs`）双方で `submission_policy.require_oid4vp` に対する SD-JWT / JWT-VC（`kb+jwt` ホルダー鍵結合・nonce・`aud`・`iss` JWKS）検証を実装済み（`mdoc` はクライアント/MCP 側で検証） |
 
-## 4. Multipaz Wallet（Android）との相互運用テスト手順と注意点
+## 4. 検証不変条件と Multipaz Wallet（Android）相互運用テスト手順
 
-1. **Origin と `client_id` の一致**:
+1. **Detached Payload 強制と `alg == -7` 検証**:
+   - ISO 18013-5 `DeviceSigned.deviceAuth.deviceSignature` の `COSE_Sign1` は、必ず `payload`（要素 `[2]`）が CBOR `null`（detached）であり、保護ヘッダの `alg == -7`（ES256）であることを TS / Rust / Go 全 3 言語で強制検証し、`SessionTranscript` に束縛された `DeviceAuthenticationBytes` のみを受理する。
+2. **JAR（`signed_request_jwt`）と `origin` / `client_id` の一致**:
+   - `openid4vp-v1-signed` では `signed_request_jwt` の署名検証と内包 `dcql_query` の一致検証を行う。
    - Android の `CredentialManager` は、呼び出し元 Send アプリの署名証明書から導出した `android:apk-key-hash:<base64url(sha256)>` を `origin` として Wallet に渡す。
    - `openid4vp-v1-unsigned` で検証する場合、Verifier 側の `expected_origin` および `client_id` を Holder 側 Send アプリの `android:apk-key-hash:...`（サンプルアプリの Identity タブで確認可能）に一致させる必要がある。
-2. **Signed Request (`openid4vp-v1-signed`) の制限**:
-   - `sign_oid4vp_request_jwt` は現在 `jwk` ヘッダ付きの自己署名 JWT を生成する（`x5c` 証明書チェーンや `expected_origins` は未付与）。信頼済み Reader CA による PKIX 検証を要求する Wallet に対しては `openid4vp-v1-unsigned` を使用する。
 3. **テスト手順（Android 実機）**:
    1. 実機に Multipaz Wallet APK と `cargo ndk` でネイティブライブラリを同梱した Sorane Send App をインストールし、Multipaz Wallet にテスト用 mDL / EU PID をプロビジョニングする。
    2. Send App の **Identity** タブに Multipaz のテスト IACA ルート証明書（PEM）を保存し、`Publish Manifest` を実行する。

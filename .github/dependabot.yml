@@ -43,3 +43,17 @@ updates:
     commit-message:
       prefix: "chore(go)"
 
+  - package-ecosystem: gradle
+    directory: /sdk/android
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(android)"
+
+  - package-ecosystem: swift
+    directory: /sdk/ios/SendKit
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(ios)"
+

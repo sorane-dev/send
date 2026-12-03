@@ -425,7 +425,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       group: '@sorane-dev',
       name: 'send-protocol-ts',
       version,
-      description: 'TypeScript/WebCrypto Delivery v2 client protocol (COSE Sign-then-Encrypt, X-Wing/P-256 KEM, SLH-DSA/FN-DSA/ES256, chunked AEAD, Passkey PRF vault, alias normalization)',
+      description: 'TypeScript/WebCrypto Delivery v2 client protocol (COSE Sign-then-Encrypt, X-Wing/P-256 KEM, SLH-DSA/FN-DSA/ES256, chunked AEAD, Passkey PRF vault, OID4VP mDOC/X.509, Social Graph, Profile E delegation, alias normalization)',
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [
@@ -435,6 +435,10 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/delivery-receipt.ts' },
           { location: 'protocol/alias-resolver.ts' },
           { location: 'protocol/findability.ts' },
+          { location: 'protocol/oid4vp-mdoc.ts' },
+          { location: 'protocol/social-graph.ts' },
+          { location: 'protocol/agent-delegation.ts' },
+          { location: 'protocol/agent-oid4vp.ts' },
         ],
       },
       properties: [{ name: 'send:runtime', value: 'typescript-webcrypto' }],
@@ -465,7 +469,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       name: 'send-crypto',
       version,
       purl: `pkg:cargo/send-crypto@${version}`,
-      description: 'Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4)',
+      description: 'Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, encrypted vault)',
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [
@@ -473,6 +477,11 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'crates/send-crypto/src/chunked.rs' },
           { location: 'crates/send-crypto/src/receipt.rs' },
           { location: 'crates/send-crypto/src/sigv4.rs' },
+          { location: 'crates/send-crypto/src/mdoc.rs' },
+          { location: 'crates/send-crypto/src/x509.rs' },
+          { location: 'crates/send-crypto/src/social_graph.rs' },
+          { location: 'crates/send-crypto/src/delegation.rs' },
+          { location: 'crates/send-crypto/src/vault.rs' },
         ],
       },
       properties: [
@@ -481,12 +490,31 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       ],
     },
     {
+      type: 'library',
+      'bom-ref': `pkg:cargo/send-crypto-ffi@${version}`,
+      name: 'send-crypto-ffi',
+      version,
+      purl: `pkg:cargo/send-crypto-ffi@${version}`,
+      description: 'UniFFI mobile cryptography bindings for iOS (Swift) and Android (Kotlin), exposing send-crypto plus ICAO 9303 NFC passport PACE/BAC reader',
+      licenses: [{ expression: 'MIT OR Apache-2.0' }],
+      evidence: {
+        occurrences: [
+          { location: 'crates/send-crypto-ffi/src/lib.rs' },
+          { location: 'crates/send-crypto-ffi/src/passport.rs' },
+        ],
+      },
+      properties: [
+        { name: 'send:ecosystem', value: 'cargo' },
+        { name: 'send:runtime', value: 'rust-uniffi' },
+      ],
+    },
+    {
       type: 'application',
       'bom-ref': `pkg:cargo/send-relay-bin@${version}`,
       name: 'send-relay-bin',
       version,
       purl: `pkg:cargo/send-relay-bin@${version}`,
-      description: 'Rust Axum relay server (COSE verification, HMAC-SHA256 webhooks, S3 SigV4, WebSocket/SSE)',
+      description: 'Rust Axum relay server (COSE verification, HMAC-SHA256 webhooks, S3 SigV4, OID4VP SD-JWT verification, WebSocket/SSE)',
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [{ location: 'crates/send-relay-bin/src/router.rs' }],
@@ -694,12 +722,16 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         occurrences: [
           { location: 'protocol/delivery-verify.ts', symbol: 'SIGNING_ALG_ES256' },
           { location: 'protocol/delivery-receipt.ts', symbol: 'signCoseSign1WithP256' },
+          { location: 'protocol/oid4vp-mdoc.ts', symbol: 'verifyMdocDeviceResponse' },
+          { location: 'protocol/social-graph.ts', symbol: 'signChannelInvitation' },
           { location: 'worker/delivery-relay.ts', symbol: 'ECDSA' },
           { location: 'worker/notification-dispatcher.ts', symbol: 'buildVapidAuthorization' },
           { location: 'worker/vc-verifier.ts', symbol: 'ES256' },
           { location: 'worker/oidc-provider.ts', symbol: 'ES256' },
           { location: 'crates/send-crypto/src/cose.rs', symbol: 'Es256SigningKeyPair' },
           { location: 'crates/send-crypto/src/receipt.rs', symbol: 'issue_receipt_credential' },
+          { location: 'crates/send-crypto/src/mdoc.rs', symbol: 'verify_mdoc_device_response' },
+          { location: 'crates/send-crypto/src/x509.rs', symbol: 'verify_x5chain_to_iaca' },
         ],
       },
       properties: [
@@ -1178,8 +1210,11 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       },
       evidence: {
         occurrences: [
+          { location: 'protocol/oid4vp-mdoc.ts' },
           { location: 'worker/vc-verifier.ts' },
           { location: 'worker/oidc-provider.ts' },
+          { location: 'crates/send-crypto/src/mdoc.rs' },
+          { location: 'crates/send-crypto/src/x509.rs' },
           { location: 'crates/send-relay-core/src/directory.rs' },
         ],
       },
@@ -1384,6 +1419,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'module:ts-protocol',
         'module:ts-worker',
         `pkg:cargo/send-crypto@${version}`,
+        `pkg:cargo/send-crypto-ffi@${version}`,
         `pkg:cargo/send-relay-bin@${version}`,
         `pkg:cargo/send-client@${version}`,
         'crypto:proto:cose-sign-then-encrypt-v2',
@@ -1479,6 +1515,16 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'crypto:proto:chunked-streaming-aead-v1',
         'crypto:proto:w3c-vc-cose-receipt-v2',
         'crypto:proto:aws-sigv4',
+      ],
+    },
+    {
+      ref: `pkg:cargo/send-crypto-ffi@${version}`,
+      dependsOn: [
+        `pkg:cargo/send-crypto@${version}`,
+        'crypto:proto:icao-9303-passport-access',
+      ],
+      provides: [
+        'crypto:proto:icao-9303-passport-access',
       ],
     },
     {
@@ -1821,9 +1867,19 @@ function walkSourceFiles(dir, result = []) {
     const full = join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) {
-      if (entry === 'node_modules' || entry === 'target' || entry === 'vendor' || entry === '.git') continue;
+      if (
+        entry === 'node_modules' ||
+        entry === 'target' ||
+        entry === 'vendor' ||
+        entry === '.git' ||
+        entry === 'build' ||
+        entry === '.build' ||
+        entry === '.gradle' ||
+        entry === 'Generated' ||
+        entry === 'DerivedData'
+      ) continue;
       walkSourceFiles(full, result);
-    } else if (/\.(ts|mts|js|mjs|rs)$/.test(entry)) {
+    } else if (/\.(ts|mts|js|mjs|rs|go|kt|swift)$/.test(entry)) {
       result.push(full);
     }
   }
@@ -1835,18 +1891,31 @@ export function checkCryptoAndSlsaHygiene(rootDir = REPO_ROOT) {
 
   // 1. Scan first-party source code for prohibited weak crypto primitives
   const prohibitedPatterns = [
-    { name: 'MD5', re: /\b(?:createHash\s*\(\s*['"]md5['"]\)|md5::Md5|Md5::new|['"]MD5['"])/i },
-    { name: 'SHA-1 (first-party)', re: /\b(?:subtle\.digest\s*\(\s*['"]SHA-1['"]|createHash\s*\(\s*['"]sha1['"]\)|sha1::Sha1|Sha1::new)/i },
+    { name: 'MD5', re: /\b(?:createHash\s*\(\s*['"]md5['"]\)|md5::Md5|Md5::new|['"]MD5['"]|crypto\/md5|Insecure\.MD5|CC_MD5|MessageDigest\.getInstance\s*\(\s*["']MD5["']\s*\))/i },
+    { name: 'SHA-1 (first-party)', re: /\b(?:subtle\.digest\s*\(\s*['"]SHA-1['"]|createHash\s*\(\s*['"]sha1['"]\)|sha1::Sha1|Sha1::new|crypto\/sha1|Insecure\.SHA1|CC_SHA1|MessageDigest\.getInstance\s*\(\s*["']SHA-?1["']\s*\))/i },
     { name: 'RC4', re: /\b(?:rc4|arcfour)\b/i },
-    { name: 'DES/3DES', re: /\b(?:des-ede3|3des|des-cbc|des-ecb)\b/i },
-    { name: 'AES-ECB', re: /\b(?:aes-(?:128|192|256)-ecb|AES-ECB)\b/i },
+    { name: 'DES/3DES', re: /\b(?:des-ede3|3des|des-cbc|des-ecb|DESede)\b/i },
+    { name: 'AES-ECB', re: /\b(?:aes-(?:128|192|256)-ecb|AES-ECB|AES\/ECB)\b/i },
   ];
 
-  const sourceDirs = ['protocol', 'worker', 'crates', 'deploy', 'site'].map((d) => join(rootDir, d));
+  // Exclude scripts/generate-bom.mjs itself (it defines the regexes above and RFC 4122 UUIDv5 non-security serial number).
+  const excludedRelPaths = new Set(['scripts/generate-bom.mjs']);
+  const sourceDirs = [
+    'protocol',
+    'worker',
+    'crates',
+    'deploy',
+    'site',
+    'mcp',
+    'interop/go',
+    'sdk',
+    'scripts',
+  ].map((d) => join(rootDir, d));
   for (const dir of sourceDirs) {
     for (const file of walkSourceFiles(dir)) {
+      const rel = relative(rootDir, file).replaceAll('\\', '/');
+      if (excludedRelPaths.has(rel)) continue;
       const content = readFileSync(file, 'utf8');
-      const rel = relative(rootDir, file);
       for (const pat of prohibitedPatterns) {
         if (pat.re.test(content)) {
           errors.push(`Prohibited weak cryptographic primitive (${pat.name}) detected in ${rel}`);

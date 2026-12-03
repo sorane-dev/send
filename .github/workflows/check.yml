@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run bom:check
       - run: npm run test:coverage
       - run: npm run build:site
@@ -89,7 +89,7 @@ jobs:
           cache-dependency-path: interop/go/go.sum
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: npm ci && npm run build
+      - run: npm ci --ignore-scripts && npm run build
       - run: cargo build --locked -p send-relay-bin -p send-client
       - working-directory: interop/go
         run: go vet ./...
