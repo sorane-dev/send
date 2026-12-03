@@ -5,8 +5,10 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use send_relay_core::store::{
     AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta, BlobOutcome,
-    DEFAULT_DELIVERY_TTL_MS, DeliveryReceiptRecord, MAX_SUBS_PER_BUCKET, NotificationSubscription,
-    PurgeStats, RelayStore, StoreError, StoredEnvelope,
+    DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord, DeliveryThreadMessage,
+    DeliveryThreadRecord, DeliveryThreadStatus, MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES,
+    MAX_THREAD_PARTICIPANTS, NotificationSubscription, PurgeStats, RelayStore, StoreError,
+    StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use send_types::{
     AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
@@ -42,11 +44,17 @@ impl SqliteRelayStore {
                 bucket TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS delegated_sessions (
+                token TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS envelopes (
-                envelope_id TEXT PRIMARY KEY,
+                envelope_id TEXT NOT NULL,
                 recipient_bucket TEXT NOT NULL,
                 cose_bytes BLOB NOT NULL,
-                received_at INTEGER NOT NULL
+                received_at INTEGER NOT NULL,
+                PRIMARY KEY (recipient_bucket, envelope_id)
             );
             CREATE INDEX IF NOT EXISTS idx_envelopes_bucket_cursor ON envelopes(recipient_bucket, received_at, envelope_id);
             CREATE TABLE IF NOT EXISTS blob_meta (
@@ -73,11 +81,31 @@ impl SqliteRelayStore {
                 record_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS oid4vp_nonces (
-                nonce TEXT PRIMARY KEY
+                nonce TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL DEFAULT 9223372036854775807
             );
             CREATE TABLE IF NOT EXISTS blob_data (
                 blob_id TEXT PRIMARY KEY,
                 data BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS delivery_threads (
+                thread_id TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS delivery_thread_messages (
+                message_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (thread_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_delivery_thread_messages_time
+                ON delivery_thread_messages(thread_id, created_at);
+            CREATE TABLE IF NOT EXISTS sys_keys (
+                name TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
             );
             ",
         )
@@ -224,6 +252,63 @@ impl RelayStore for SqliteRelayStore {
         Ok(Some((did, bucket)))
     }
 
+    async fn put_delegated_session(
+        &self,
+        token: &str,
+        record: DelegatedSessionRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO delegated_sessions (token, record_json, expires_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(token) DO UPDATE SET record_json = excluded.record_json, expires_at = excluded.expires_at",
+            params![token, json, record.expires_at_ms as i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_delegated_session(
+        &self,
+        token: &str,
+        now_ms: u64,
+    ) -> Result<Option<DelegatedSessionRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT record_json, expires_at FROM delegated_sessions WHERE token = ?1",
+                params![token],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some((json, exp)) = row else {
+            return Ok(None);
+        };
+        if (exp as u64) <= now_ms {
+            conn.execute(
+                "DELETE FROM delegated_sessions WHERE token = ?1",
+                params![token],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            return Ok(None);
+        }
+        serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+
+    async fn delete_delegated_session(&self, token: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM delegated_sessions WHERE token = ?1",
+            params![token],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
     async fn put_envelopes(
         &self,
         recipient_bucket: &KeyHash,
@@ -238,8 +323,8 @@ impl RelayStore for SqliteRelayStore {
             let id_hex = id.0.to_hex();
             let exists: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM envelopes WHERE envelope_id = ?1",
-                    params![id_hex],
+                    "SELECT 1 FROM envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2",
+                    params![bucket_hex, id_hex],
                     |r| r.get(0),
                 )
                 .optional()
@@ -455,6 +540,11 @@ impl RelayStore for SqliteRelayStore {
                 params![blob_hex],
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM blob_data WHERE blob_id = ?1",
+                params![blob_hex],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
             return Ok(BlobAckOutcome::Deleted);
         }
         let mut recs: Vec<KeyHash> = serde_json::from_str(&rec_json).unwrap_or_default();
@@ -466,6 +556,11 @@ impl RelayStore for SqliteRelayStore {
         if recs.is_empty() {
             conn.execute(
                 "DELETE FROM blob_meta WHERE blob_id = ?1",
+                params![blob_hex],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM blob_data WHERE blob_id = ?1",
                 params![blob_hex],
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -481,12 +576,18 @@ impl RelayStore for SqliteRelayStore {
 
     async fn delete_blob(&self, blob_id: &BlobId) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
+        let blob_hex = blob_id.0.to_hex();
         let changed = conn
             .execute(
                 "DELETE FROM blob_meta WHERE blob_id = ?1",
-                params![blob_id.0.to_hex()],
+                params![blob_hex],
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM blob_data WHERE blob_id = ?1",
+            params![blob_hex],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(changed > 0)
     }
 
@@ -710,11 +811,277 @@ impl RelayStore for SqliteRelayStore {
         let conn = self.conn.lock().unwrap();
         let changed = conn
             .execute(
-                "INSERT OR IGNORE INTO oid4vp_nonces (nonce) VALUES (?1)",
-                params![nonce],
+                "INSERT OR IGNORE INTO oid4vp_nonces (nonce, expires_at) VALUES (?1, ?2)",
+                params![nonce, i64::MAX],
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(changed > 0)
+    }
+
+    async fn record_oid4vp_nonce_with_ttl(
+        &self,
+        nonce: &str,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM oid4vp_nonces WHERE nonce = ?1 AND expires_at <= ?2",
+            params![nonce, now_ms as i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO oid4vp_nonces (nonce, expires_at) VALUES (?1, ?2)",
+                params![nonce, expires_at_ms.min(i64::MAX as u64) as i64],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    async fn create_thread(
+        &self,
+        mut record: DeliveryThreadRecord,
+        initial_message: Option<DeliveryThreadMessage>,
+    ) -> Result<ThreadCreateOutcome, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM delivery_threads WHERE thread_id = ?1",
+                params![record.thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if exists.is_some() {
+            return Ok(ThreadCreateOutcome::Duplicate);
+        }
+        let mut uniq = Vec::new();
+        for p in record.participants {
+            if !uniq.contains(&p) {
+                uniq.push(p);
+            }
+        }
+        if uniq.len() > MAX_THREAD_PARTICIPANTS {
+            return Ok(ThreadCreateOutcome::Full);
+        }
+        record.participants = uniq;
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let status_str = serde_json::to_string(&record.status)
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .trim_matches('"')
+            .to_owned();
+        tx.execute(
+            "INSERT INTO delivery_threads (thread_id, record_json, status, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![record.thread_id, json, status_str, record.updated_at as i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if let Some(msg) = initial_message {
+            let msg_json =
+                serde_json::to_string(&msg).map_err(|e| StoreError::Internal(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO delivery_thread_messages (message_id, thread_id, record_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![msg.message_id, msg.thread_id, msg_json, msg.created_at as i64],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(ThreadCreateOutcome::Created)
+    }
+
+    async fn get_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<DeliveryThreadRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM delivery_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        json.map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
+            .transpose()
+    }
+
+    async fn append_thread_message(
+        &self,
+        message: DeliveryThreadMessage,
+        next_status: DeliveryThreadStatus,
+        invite_bucket: Option<KeyHash>,
+    ) -> Result<ThreadAppendOutcome, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM delivery_threads WHERE thread_id = ?1",
+                params![message.thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let Some(thread_json) = row else {
+            return Ok(ThreadAppendOutcome::NotFound);
+        };
+        let mut thread: DeliveryThreadRecord =
+            serde_json::from_str(&thread_json).map_err(|e| StoreError::Internal(e.to_string()))?;
+        if !thread.participants.contains(&message.sender_bucket) {
+            return Ok(ThreadAppendOutcome::Forbidden);
+        }
+        let has_msg: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM delivery_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+                params![message.thread_id, message.message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        if has_msg.is_some() {
+            return Ok(ThreadAppendOutcome::Appended {
+                thread,
+                duplicate: true,
+            });
+        }
+        let msg_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM delivery_thread_messages WHERE thread_id = ?1",
+                params![message.thread_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let adds_participant = invite_bucket
+            .as_ref()
+            .is_some_and(|b| !thread.participants.contains(b));
+        if (msg_count as usize) >= MAX_THREAD_MESSAGES
+            || (adds_participant && thread.participants.len() >= MAX_THREAD_PARTICIPANTS)
+        {
+            return Ok(ThreadAppendOutcome::Full);
+        }
+        if let Some(b) = invite_bucket
+            && adds_participant
+        {
+            thread.participants.push(b);
+        }
+        thread.status = next_status;
+        thread.updated_at = message.created_at;
+        let msg_json =
+            serde_json::to_string(&message).map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO delivery_thread_messages (message_id, thread_id, record_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![message.message_id, message.thread_id, msg_json, message.created_at as i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let updated_json =
+            serde_json::to_string(&thread).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let status_str = serde_json::to_string(&thread.status)
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            .trim_matches('"')
+            .to_owned();
+        tx.execute(
+            "UPDATE delivery_threads SET record_json = ?1, status = ?2, updated_at = ?3 WHERE thread_id = ?4",
+            params![updated_json, status_str, thread.updated_at as i64, thread.thread_id],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(ThreadAppendOutcome::Appended {
+            thread,
+            duplicate: false,
+        })
+    }
+
+    async fn list_thread_messages(
+        &self,
+        thread_id: &str,
+        since_ms: u64,
+    ) -> Result<Vec<DeliveryThreadMessage>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_json FROM delivery_thread_messages
+                 WHERE thread_id = ?1 AND created_at >= ?2 ORDER BY created_at ASC, message_id ASC",
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![thread_id, since_ms as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let s = row.map_err(|e| StoreError::Internal(e.to_string()))?;
+            out.push(serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    async fn list_threads_for_participant(
+        &self,
+        bucket: &KeyHash,
+        status: Option<DeliveryThreadStatus>,
+    ) -> Result<Vec<DeliveryThreadRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let jsons: Vec<String> = if let Some(st) = status {
+            let status_str = serde_json::to_string(&st)
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+                .trim_matches('"')
+                .to_owned();
+            let mut stmt = conn
+                .prepare("SELECT record_json FROM delivery_threads WHERE status = ?1 ORDER BY updated_at DESC")
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![status_str], |r| r.get::<_, String>(0))
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT record_json FROM delivery_threads ORDER BY updated_at DESC")
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+        };
+        let mut out = Vec::new();
+        for s in jsons {
+            let rec: DeliveryThreadRecord =
+                serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string()))?;
+            if rec.participants.contains(bucket) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_or_init_relay_signing_key(
+        &self,
+        key_json_if_absent: &str,
+    ) -> Result<String, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sys_keys (name, value_json) VALUES ('receipt-signing-key', ?1)",
+            params![key_json_if_absent],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let val: String = conn
+            .query_row(
+                "SELECT value_json FROM sys_keys WHERE name = 'receipt-signing-key'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(val)
     }
 
     async fn put_blob_bytes(&self, blob_id: &BlobId, data: Vec<u8>) -> Result<(), StoreError> {
@@ -756,7 +1123,17 @@ impl RelayStore for SqliteRelayStore {
                 "DELETE FROM sessions WHERE expires_at <= ?1",
                 params![now_i64],
             )
+            .map_err(|e| StoreError::Internal(e.to_string()))?
+            + tx.execute(
+                "DELETE FROM delegated_sessions WHERE expires_at <= ?1",
+                params![now_i64],
+            )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM oid4vp_nonces WHERE expires_at <= ?1",
+            params![now_i64],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
         let env_cutoff = now_ms.saturating_sub(DEFAULT_DELIVERY_TTL_MS) as i64;
         let envelopes = tx
             .execute(
@@ -783,5 +1160,145 @@ impl RelayStore for SqliteRelayStore {
             envelopes,
             blobs,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use send_crypto::cose::Es256SigningKeyPair;
+    use send_relay_core::store::{
+        DelegatedSessionRecord, DeliveryThreadMessage, DeliveryThreadMessageKind,
+        DeliveryThreadRecord, DeliveryThreadStatus, ThreadAppendOutcome, ThreadCreateOutcome,
+    };
+    use send_types::{BlobId, DelegationScope, Digest32, EnvelopeId, KeyHash};
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn sqlite_store_blob_cleanup_threads_delegated_sessions_and_sys_keys() {
+        let store = SqliteRelayStore::open(":memory:").unwrap();
+        let owner = KeyHash(Digest32::from_bytes([0x11; 32]));
+        let recip = KeyHash(Digest32::from_bytes([0x22; 32]));
+        let blob_id = BlobId(Digest32::from_bytes([0x33; 32]));
+
+        // Blob upload -> recipient ack -> blob_data deleted
+        let out = store
+            .reserve_blob(&blob_id, &owner, 4, 1024, &[recip], Some(9_000_000_000_000))
+            .await
+            .unwrap();
+        assert!(matches!(out, BlobOutcome::Stored));
+        store
+            .put_blob_bytes(&blob_id, b"data".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_blob_bytes(&blob_id).await.unwrap().as_deref(),
+            Some(b"data".as_slice())
+        );
+        let ack = store.ack_blob_recipient(&blob_id, &recip).await.unwrap();
+        assert!(matches!(ack, BlobAckOutcome::Deleted));
+        assert_eq!(store.get_blob_bytes(&blob_id).await.unwrap(), None);
+
+        // Per-bucket CC envelope dedup: same EnvelopeId accepted in two distinct buckets
+        let env_id = EnvelopeId(Digest32::from_bytes([0x44; 32]));
+        let (acc1, dup1) = store
+            .put_envelopes(&owner, vec![(env_id, b"env".to_vec())], 1000)
+            .await
+            .unwrap();
+        assert_eq!(acc1, vec![env_id]);
+        assert!(dup1.is_empty());
+        let (acc2, dup2) = store
+            .put_envelopes(&recip, vec![(env_id, b"env".to_vec())], 1000)
+            .await
+            .unwrap();
+        assert_eq!(acc2, vec![env_id]);
+        assert!(dup2.is_empty());
+
+        // Threads CRUD + list
+        let thr = DeliveryThreadRecord {
+            thread_id: "thr_sql_01".into(),
+            procedure: "proc".into(),
+            participants: vec![owner, recip],
+            status: DeliveryThreadStatus::Submitted,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        assert_eq!(
+            store.create_thread(thr, None).await.unwrap(),
+            ThreadCreateOutcome::Created
+        );
+        let append = store
+            .append_thread_message(
+                DeliveryThreadMessage {
+                    message_id: "m1".into(),
+                    thread_id: "thr_sql_01".into(),
+                    sender_bucket: recip,
+                    kind: DeliveryThreadMessageKind::Acceptance,
+                    envelope: "sdd1:ok".into(),
+                    created_at: 2000,
+                },
+                DeliveryThreadStatus::Accepted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            append,
+            ThreadAppendOutcome::Appended {
+                duplicate: false,
+                ..
+            }
+        ));
+        let listed = store
+            .list_threads_for_participant(&owner, Some(DeliveryThreadStatus::Accepted))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            store
+                .list_thread_messages("thr_sql_01", 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Delegated session persistence + purge
+        let kp = Es256SigningKeyPair::generate().unwrap();
+        let rec = DelegatedSessionRecord {
+            did: kp.did.clone(),
+            bucket: owner,
+            actor_did: kp.did.clone(),
+            actor_bucket: recip,
+            signing_key_id: "k1".into(),
+            delegation_digest: Digest32::from_bytes([0x55; 32]),
+            scopes: HashSet::from([DelegationScope::InboxRead]),
+            expires_at_ms: 5000,
+        };
+        store
+            .put_delegated_session("sdd_del_tok", rec)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_delegated_session("sdd_del_tok", 4000)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let purged = store.purge_expired(6000).await.unwrap();
+        assert!(purged.sessions >= 1);
+
+        // Persistent relay signing key (idempotent init)
+        let k1 = store
+            .get_or_init_relay_signing_key("{\"k\":\"1\"}")
+            .await
+            .unwrap();
+        let k2 = store
+            .get_or_init_relay_signing_key("{\"k\":\"2\"}")
+            .await
+            .unwrap();
+        assert_eq!(k1, "{\"k\":\"1\"}");
+        assert_eq!(k2, "{\"k\":\"1\"}");
     }
 }

@@ -111,6 +111,97 @@ impl Es256SigningKeyPair {
         let sig: Signature = sk.sign(msg);
         Ok(sig.to_bytes().to_vec())
     }
+
+    /// Loads an ES256 signing key pair from raw JSON or base64url-encoded JSON.
+    /// Accepts either a flat P-256 private JWK (`{kty, crv, x, y, d}`) or the TypeScript
+    /// `RelaySigningKeyPair` wrapper (`{did, publicJwk, privateJwk}`).
+    pub fn from_private_jwk_json(raw: &str) -> Result<Self, CoseError> {
+        let trimmed = raw.trim();
+        let decoded_bytes = if trimmed.starts_with('{') {
+            trimmed.as_bytes().to_vec()
+        } else {
+            Base64UrlUnpadded::decode_vec(trimmed).map_err(|_| CoseError::CryptoFailed)?
+        };
+        let val: serde_json::Value =
+            serde_json::from_slice(&decoded_bytes).map_err(|_| CoseError::CryptoFailed)?;
+        let jwk = val.get("privateJwk").unwrap_or(&val);
+        let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+        let crv = jwk.get("crv").and_then(|v| v.as_str()).unwrap_or("");
+        let d_b64 = jwk
+            .get("d")
+            .and_then(|v| v.as_str())
+            .ok_or(CoseError::CryptoFailed)?;
+        if kty != "EC" || crv != "P-256" {
+            return Err(CoseError::CryptoFailed);
+        }
+        let mut d_vec =
+            Base64UrlUnpadded::decode_vec(d_b64).map_err(|_| CoseError::CryptoFailed)?;
+        if d_vec.len() != 32 {
+            d_vec.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        let mut secret_bytes = [0u8; 32];
+        secret_bytes.copy_from_slice(&d_vec);
+        d_vec.zeroize();
+
+        let sk = SigningKey::from_slice(&secret_bytes).map_err(|_| CoseError::CryptoFailed)?;
+        let vk = VerifyingKey::from(&sk);
+        let point = vk.to_sec1_point(false);
+        let x =
+            Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let y =
+            Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
+        if let Some(given_x) = jwk.get("x").and_then(|v| v.as_str())
+            && given_x != x
+        {
+            secret_bytes.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        if let Some(given_y) = jwk.get("y").and_then(|v| v.as_str())
+            && given_y != y
+        {
+            secret_bytes.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        let public_jwk = PublicJwk::Ec {
+            crv: "P-256".into(),
+            x,
+            y,
+            kid: None,
+        };
+        let did = DidJwk::from_public_jwk(&public_jwk)?;
+        Ok(Self {
+            did,
+            public_jwk,
+            secret_bytes,
+        })
+    }
+
+    /// Exports the key pair in the TypeScript-compatible `RelaySigningKeyPair` JSON format.
+    pub fn to_relay_signing_key_json(&self) -> Result<String, CoseError> {
+        let PublicJwk::Ec { x, y, .. } = &self.public_jwk else {
+            return Err(CoseError::CryptoFailed);
+        };
+        let mut d = Base64UrlUnpadded::encode_string(&self.secret_bytes);
+        let payload = serde_json::json!({
+            "did": self.did.as_str(),
+            "publicJwk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": x,
+                "y": y,
+            },
+            "privateJwk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": x,
+                "y": y,
+                "d": d,
+            }
+        });
+        d.zeroize();
+        serde_json::to_string(&payload).map_err(|_| CoseError::CryptoFailed)
+    }
 }
 
 pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {

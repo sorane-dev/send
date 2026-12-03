@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pub mod directory;
+pub mod kvs;
 pub mod ssrf;
 pub mod store;
 pub mod stream;
+pub mod tee;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_crypto::cose::{key_hash_from_did, verify_cose_sign1};
