@@ -145,5 +145,7 @@ internal fun SavedPortraitDialog(activity: ComponentActivity, store: PasskeyPort
 internal fun portraitOperationMessage(error: Exception, operation: String, payload: String = "identity document data"): String = when (error) {
     is PasskeyPortraitStore.PromptCancelledException -> "Cancelled the ${operation} operation."
     is PasskeyPortraitStore.PrfUnavailableException -> "A PRF-capable passkey is required."
+    is PasskeyPortraitStore.ImportNotEligibleException ->
+        "Local My Number Card saving is only for users whose device or card does not support カード代替電磁的記録. Confirm eligibility or use Android My Number Card."
     else -> "Could not ${operation} ${payload}. Check your passkey and app settings."
 }

@@ -39,6 +39,9 @@ public final class PhysicalCardData: @unchecked Sendable {
     public let sex: String?
     public let nationality: String?
     public let expiryDate: String?
+    /// For My Number Card reads: true when the 4-digit input-support PIN (EF0011) is active,
+    /// false when it is disabled/blocked (e.g. face-auth My Number Card), or nil if not probed/unknown.
+    public let myNumberInputPinAvailable: Bool?
     public internal(set) var portraitData: Data?
     internal var passportEvidence: Data?
 
@@ -52,6 +55,7 @@ public final class PhysicalCardData: @unchecked Sendable {
         sex: String? = nil,
         nationality: String? = nil,
         expiryDate: String? = nil,
+        myNumberInputPinAvailable: Bool? = nil,
         portraitData: Data? = nil,
         passportEvidence: Data? = nil
     ) {
@@ -62,6 +66,7 @@ public final class PhysicalCardData: @unchecked Sendable {
         self.sex = sex
         self.nationality = nationality
         self.expiryDate = expiryDate
+        self.myNumberInputPinAvailable = myNumberInputPinAvailable
         self.portraitData = portraitData
         self.passportEvidence = passportEvidence
     }
@@ -219,6 +224,7 @@ public func readJapaneseCard(
         throw PhysicalCardReadError(reason: .invalidAccessCode)
     }
 
+    var myNumberInputPinAvailable: Bool? = nil
     var rawBytes: Data
     switch kind {
     case .myNumberCard:
@@ -228,8 +234,12 @@ public func readJapaneseCard(
         } else {
             try card.selectFile(0x0011)
             try card.verifyPin(pin!)
+            myNumberInputPinAvailable = true
         }
         rawBytes = try card.readBinary(shortFileId: 2)
+        if includePortrait {
+            myNumberInputPinAvailable = try probeMyNumberInputPinAvailability(card: card)
+        }
 
     case .drivingLicence:
         let df1 = licenceAid(1)
@@ -255,7 +265,7 @@ public func readJapaneseCard(
     defer { rawBytes.resetBytes(in: 0..<rawBytes.count) }
     let attributes: PhysicalCardData = switch kind {
     case .myNumberCard:
-        try parseMyNumberAttributes(rawBytes)
+        try parseMyNumberAttributes(rawBytes, myNumberInputPinAvailable: myNumberInputPinAvailable)
     case .drivingLicence:
         try parseDrivingLicenceAttributes(rawBytes)
     case .passport:
@@ -278,6 +288,43 @@ public func readJapaneseCard(
     }
 
     return JapaneseCardReadResult(attributes: attributes, portraitData: portrait)
+}
+
+/// Read-only ISO 7816-4 status check of EF0011 (4-digit input-support PIN) inside the already-selected
+/// My Number Card input-support application. Sends an empty VERIFY (00 20 00 80) which never decrements
+/// the retry counter. Returns false when disabled/blocked (e.g. face-auth My Number Card), true when active,
+/// or nil if undetermined.
+private func probeMyNumberInputPinAvailability(card: CardTransport) throws -> Bool? {
+    let selectSw: Int
+    do {
+        let res = try card.exchange(Data([0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x11]))
+        selectSw = try statusWord(of: res)
+    } catch let err as PhysicalCardReadError where err.reason == .invalidCardData {
+        return nil
+    }
+    switch selectSw {
+    case statusOK:
+        break
+    case 0x6A82, 0x6983, 0x6984:
+        return false
+    default:
+        return nil
+    }
+
+    let statusSw: Int
+    do {
+        let res = try card.exchange(Data([0x00, 0x20, 0x00, 0x80]))
+        statusSw = try statusWord(of: res)
+    } catch let err as PhysicalCardReadError where err.reason == .invalidCardData {
+        return nil
+    }
+    if statusSw == 0x63C0 || statusSw == 0x6983 || statusSw == 0x6984 {
+        return false
+    }
+    if statusSw == statusOK || ((statusSw & 0xFFF0) == 0x63C0 && (statusSw & 0x0F) > 0) {
+        return true
+    }
+    return nil
 }
 
 private func licenceAid(_ file: UInt8) -> Data {
@@ -394,7 +441,10 @@ func readTlv(
     }
 }
 
-func parseMyNumberAttributes(_ rawData: Data) throws -> PhysicalCardData {
+func parseMyNumberAttributes(
+    _ rawData: Data,
+    myNumberInputPinAvailable: Bool? = nil
+) throws -> PhysicalCardData {
     let data = rawData.startIndex == 0 ? rawData : Data(rawData)
     var name: String?
     var birth: String?
@@ -448,7 +498,8 @@ func parseMyNumberAttributes(_ rawData: Data) throws -> PhysicalCardData {
         name: validName,
         dateOfBirth: validBirth,
         address: address,
-        sex: sex
+        sex: sex,
+        myNumberInputPinAvailable: myNumberInputPinAvailable
     )
 }
 

@@ -30,6 +30,7 @@ class PhysicalCardTest {
         assertEquals(address, result.address)
         assertEquals("1980-03-01", result.dateOfBirth)
         assertEquals("M", result.sex)
+        assertEquals(true, result.myNumberInputPinAvailable)
         card.assertComplete()
     }
 
@@ -60,6 +61,8 @@ class PhysicalCardTest {
             myNumberSelect to success(),
             verify(codeB, 0x95) to success(),
             apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            selectFile(0x11) to success(),
+            verifyStatus() to apdu(0x63, 0xc3),
             myNumberFrontSelect to success(),
             selectFile(0x12) to success(),
             verify(codeB) to success(),
@@ -68,6 +71,58 @@ class PhysicalCardTest {
         )
         val result = readJapaneseCard(PhysicalCardKind.MY_NUMBER_CARD, codeB, card, true, null)
         assertEquals("山田 太郎", result.attributes.name)
+        assertEquals(true, result.attributes.myNumberInputPinAvailable)
+        assertArrayEquals(photo, result.portrait)
+        card.assertComplete()
+    }
+
+    @Test
+    fun myNumberDetectsDisabledOrFaceAuthPinWithoutFailingRead() {
+        val codeB = "55030120301234"
+        val attributes = tlv(0xff20,
+            tlv(0xdf22, "山田 花子".encodeToByteArray()) + tlv(0xdf24, "19800301".encodeToByteArray()),
+        )
+        val photo = apdu(0xff, 0x4f, 0xff, 0x51)
+        val front = tlv(0xff20, tlv(0xdf27, photo))
+        val card = ScriptedCard(
+            myNumberSelect to success(),
+            verify(codeB, 0x95) to success(),
+            apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            selectFile(0x11) to success(),
+            verifyStatus() to apdu(0x63, 0xc0),
+            myNumberFrontSelect to success(),
+            selectFile(0x12) to success(),
+            verify(codeB) to success(),
+            selectFile(2) to success(),
+            readBinary to success(front),
+        )
+        val result = readJapaneseCard(PhysicalCardKind.MY_NUMBER_CARD, codeB, card, true, null)
+        assertEquals(false, result.attributes.myNumberInputPinAvailable)
+        assertArrayEquals(photo, result.portrait)
+        card.assertComplete()
+    }
+
+    @Test
+    fun myNumberTreatsUnexpectedPinProbeStatusAsUnknownWithoutFailingRead() {
+        val codeB = "55030120301234"
+        val attributes = tlv(0xff20,
+            tlv(0xdf22, "山田 花子".encodeToByteArray()) + tlv(0xdf24, "19800301".encodeToByteArray()),
+        )
+        val photo = apdu(0xff, 0x4f, 0xff, 0x51)
+        val front = tlv(0xff20, tlv(0xdf27, photo))
+        val card = ScriptedCard(
+            myNumberSelect to success(),
+            verify(codeB, 0x95) to success(),
+            apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            selectFile(0x11) to apdu(0x6f, 0x00),
+            myNumberFrontSelect to success(),
+            selectFile(0x12) to success(),
+            verify(codeB) to success(),
+            selectFile(2) to success(),
+            readBinary to success(front),
+        )
+        val result = readJapaneseCard(PhysicalCardKind.MY_NUMBER_CARD, codeB, card, true, null)
+        assertEquals(null, result.attributes.myNumberInputPinAvailable)
         assertArrayEquals(photo, result.portrait)
         card.assertComplete()
     }
@@ -212,6 +267,7 @@ class PhysicalCardTest {
         fun success(data: ByteArray = byteArrayOf()) = data + apdu(0x90, 0)
         fun selectFile(id: Int) = apdu(0, 0xa4, 2, 0x0c, 2, 0, id)
         fun verify(pin: String, reference: Int = 0x80) = apdu(0, 0x20, 0, reference, pin.length) + pin.encodeToByteArray()
+        fun verifyStatus(reference: Int = 0x80) = apdu(0, 0x20, 0, reference)
         fun licencePin1Script() = arrayOf(
             licenceSelect to success(),
             selectMf to success(),

@@ -6,8 +6,10 @@ import android.graphics.Bitmap
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
@@ -15,6 +17,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -38,7 +42,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.sorane.send.android.CardImportEligibilityReason
+import dev.sorane.send.android.CardSubstituteDeviceSupport
 import dev.sorane.send.android.PhysicalCardData
+import dev.sorane.send.android.PhysicalCardImportPolicy
 import dev.sorane.send.android.PhysicalCardKind
 import dev.sorane.send.android.PhysicalCardReadException
 import dev.sorane.send.android.PhysicalCardReadException.Reason
@@ -84,13 +91,19 @@ internal fun PhysicalCardPanel(activity: ComponentActivity) {
                 }
             }
         },
-        onSave = { kind, portrait ->
+        onSave = { cardData, portrait, attestedUnavailable ->
             open = false
             saving = true
             notice = null
             scope.launch {
                 try {
-                    store.save(activity, kind, portrait)
+                    store.save(
+                        activity = activity,
+                        kind = cardData.kind,
+                        portrait = portrait,
+                        cardData = cardData,
+                        userAttestedCardSubstituteUnavailable = attestedUnavailable,
+                    )
                     notice = "Portrait encrypted and saved."
                 } catch (error: CancellationException) {
                     throw error
@@ -109,10 +122,11 @@ internal fun PhysicalCardPanel(activity: ComponentActivity) {
 private fun PhysicalCardDialog(
     activity: ComponentActivity,
     onDismiss: () -> Unit,
-    onSave: (PhysicalCardKind, Bitmap) -> Unit,
+    onSave: (PhysicalCardData, Bitmap, Boolean) -> Unit,
     onSavePassport: (PhysicalCardData) -> Unit,
 ) {
     val reader = remember(activity) { PhysicalCardReader(activity) }
+    val deviceSupport = remember(activity) { PhysicalCardImportPolicy.detectAndroidDeviceSupport(activity) }
     val scope = rememberCoroutineScope()
     var kind by remember { mutableStateOf(PhysicalCardKind.MY_NUMBER_CARD) }
     var accessCode by remember { mutableStateOf("") }
@@ -120,6 +134,7 @@ private fun PhysicalCardDialog(
     var collectPassportEvidence by remember { mutableStateOf(true) }
     var licencePin2 by remember { mutableStateOf("") }
     var licenceWithoutPin by remember { mutableStateOf(false) }
+    var myNumberAttestedUnavailable by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<PhysicalCardData?>(null) }
     var failure by remember { mutableStateOf<PhysicalCardReadException?>(null) }
     var availability by remember { mutableStateOf(reader.availability) }
@@ -131,6 +146,7 @@ private fun PhysicalCardDialog(
                 job?.cancel()
                 accessCode = ""
                 licencePin2 = ""
+                myNumberAttestedUnavailable = false
                 result?.clearPassportEvidence()
                 result = null
                 failure = null
@@ -166,12 +182,23 @@ private fun PhysicalCardDialog(
                                     accessCode = ""
                                     licencePin2 = ""
                                     includePortrait = false
+                                    myNumberAttestedUnavailable = false
                                     failure = null
                                     licenceWithoutPin = false
                                     kind = option
                                 }
                             },
                             label = { Text(option.displayName()) },
+                        )
+                    }
+                    if (kind == PhysicalCardKind.MY_NUMBER_CARD && !reading) {
+                        Text(
+                            text = if (deviceSupport == CardSubstituteDeviceSupport.UNSUPPORTED) {
+                                "This device does not support Android My Number Card attribute credentials (カード代替電磁的記録), such as limited-function devices (機能限定版). Local My Number Card import is enabled."
+                            } else {
+                                "Use Android My Number Card (カード代替電磁的記録) when available. Local My Number Card saving is for devices or cards that do not support it (e.g. limited-function mode, unsupported models, under 15, face-auth cards, or cards without a signing certificate)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     if (kind == PhysicalCardKind.PASSPORT && availability == null && !reading) {
@@ -285,12 +312,64 @@ private fun PhysicalCardDialog(
                         }
                     }
                 } else {
-                    result?.let { CardAttributes(it, includePortrait) }
-                    if (result?.hasPassportEvidence == true) {
+                    val scanned = checkNotNull(result)
+                    CardAttributes(scanned, includePortrait)
+                    if (scanned.hasPassportEvidence) {
                         Text("You can save passport data including the portrait and issuer signature. This replaces any saved passport.")
                     }
-                    if (result?.portrait != null) {
+                    if (scanned.portrait != null) {
                         Text("One portrait is stored per document type. Saving another replaces the previous one.")
+                        if (scanned.kind == PhysicalCardKind.MY_NUMBER_CARD) {
+                            val decision = PhysicalCardImportPolicy.evaluate(
+                                kind = scanned.kind,
+                                deviceSupport = deviceSupport,
+                                cardData = scanned,
+                                userAttestedUnavailable = myNumberAttestedUnavailable,
+                            )
+                            when (decision.reason) {
+                                CardImportEligibilityReason.DEVICE_UNSUPPORTED -> {
+                                    Text(
+                                        "Local saving is enabled because this device does not support Android My Number Card attribute credentials (カード代替電磁的記録).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                CardImportEligibilityReason.CARD_HOLDER_UNDER_15 -> {
+                                    Text(
+                                        "Local saving is enabled because card holders under 15 cannot add カード代替電磁的記録.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                CardImportEligibilityReason.FACE_AUTH_OR_PIN_DISABLED_CARD -> {
+                                    Text(
+                                        "Local saving is enabled because this card's 4-digit PIN is disabled or locked (e.g. face-auth My Number Card).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                CardImportEligibilityReason.REQUIRES_ATTESTATION,
+                                CardImportEligibilityReason.USER_ATTESTED_UNAVAILABLE -> {
+                                    Text(
+                                        "This device may support Android My Number Card (カード代替電磁的記録). Prefer the OS wallet when supported. Only save locally if your device or card cannot use カード代替電磁的記録.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { myNumberAttestedUnavailable = !myNumberAttestedUnavailable },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(
+                                            checked = myNumberAttestedUnavailable,
+                                            onCheckedChange = { myNumberAttestedUnavailable = it },
+                                        )
+                                        Text(
+                                            "My device or card cannot use カード代替電磁的記録 (e.g. limited-function mode, unsupported model, or no signing certificate).",
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                                CardImportEligibilityReason.ALWAYS_ALLOWED_DOCUMENT -> Unit
+                            }
+                        }
                     }
                 }
             }
@@ -301,7 +380,16 @@ private fun PhysicalCardDialog(
             if (selected?.hasPassportEvidence == true) {
                 Button(onClick = { onSavePassport(selected) }) { Text("Encrypt and save passport data") }
             } else if (selected != null && portrait != null) {
-                Button(onClick = { onSave(selected.kind, portrait) }) { Text("Encrypt and save") }
+                val saveDecision = PhysicalCardImportPolicy.evaluate(
+                    kind = selected.kind,
+                    deviceSupport = deviceSupport,
+                    cardData = selected,
+                    userAttestedUnavailable = myNumberAttestedUnavailable,
+                )
+                Button(
+                    enabled = saveDecision.allowed,
+                    onClick = { onSave(selected, portrait, myNumberAttestedUnavailable) },
+                ) { Text("Encrypt and save") }
             } else if (selected == null && availability == null && !blocked) {
                 val input = if (licenceWithoutPin) null else accessCode
                 val pin2 = licencePin2.takeIf { kind == PhysicalCardKind.DRIVING_LICENCE && includePortrait && !licenceWithoutPin }
@@ -310,6 +398,7 @@ private fun PhysicalCardDialog(
                     onClick = {
                         accessCode = ""
                         licencePin2 = ""
+                        myNumberAttestedUnavailable = false
                         failure = null
                         val readJob = scope.launch(start = CoroutineStart.LAZY) {
                             try {

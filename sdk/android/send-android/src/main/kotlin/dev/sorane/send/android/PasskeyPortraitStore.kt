@@ -35,13 +35,36 @@ import java.util.Base64
 
 /** Local vault for two card photos and one passport record. */
 class PasskeyPortraitStore(context: Context) {
+    private val appContext = context.applicationContext
     private val file = File(context.noBackupFilesDir, "physical-card-portraits.v1")
 
     class PrfUnavailableException : Exception()
     class PromptCancelledException : Exception()
+    class ImportNotEligibleException(val decision: CardImportDecision) : Exception(decision.reason.name)
 
-    suspend fun save(activity: Activity, kind: PhysicalCardKind, portrait: Bitmap) {
+    fun checkImportEligibility(
+        kind: PhysicalCardKind,
+        cardData: PhysicalCardData? = null,
+        userAttestedCardSubstituteUnavailable: Boolean = false,
+    ): CardImportDecision = PhysicalCardImportPolicy.evaluate(
+        kind = kind,
+        deviceSupport = PhysicalCardImportPolicy.detectAndroidDeviceSupport(appContext),
+        cardData = cardData,
+        userAttestedUnavailable = userAttestedCardSubstituteUnavailable,
+    )
+
+    suspend fun save(
+        activity: Activity,
+        kind: PhysicalCardKind,
+        portrait: Bitmap,
+        cardData: PhysicalCardData? = null,
+        userAttestedCardSubstituteUnavailable: Boolean = false,
+    ) {
         require(kind != PhysicalCardKind.PASSPORT)
+        val decision = checkImportEligibility(kind, cardData, userAttestedCardSubstituteUnavailable)
+        if (!decision.allowed) {
+            throw ImportNotEligibleException(decision)
+        }
         accessVault(activity, create = true) { credential, prf, photos ->
             val encoded = PortraitBuffer()
             try {
