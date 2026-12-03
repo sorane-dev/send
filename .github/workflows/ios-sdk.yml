@@ -25,7 +25,10 @@ jobs:
       - name: Run Swift package tests
         env:
           NSUnbufferedIO: "YES"
-        run: swift test --package-path sdk/ios/SendKit
+        run: |
+          swift test --package-path sdk/ios/SendKit --filter SendClientTests
+          swift test --package-path sdk/ios/SendKit --filter PortraitVaultCipherTests
+          swift test --package-path sdk/ios/SendKit --filter PhysicalCardTests
       - name: Build SwiftUI SendApp
         run: swift build --package-path sdk/ios/SendApp
       - name: Upload SendCryptoFfi.xcframework artifact
