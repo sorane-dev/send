@@ -61,7 +61,8 @@ public enum PortraitVaultCipher {
         }
     }
 
-    public static func parse(_ bytes: Data) throws -> Envelope {
+    public static func parse(_ rawBytes: Data) throws -> Envelope {
+        let bytes = rawBytes.startIndex == 0 ? rawBytes : Data(rawBytes)
         guard (1...maxFileBytes).contains(bytes.count), bytes.count >= 6 else {
             throw PortraitVaultError.invalidEnvelope
         }
@@ -128,8 +129,8 @@ public enum PortraitVaultCipher {
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
 
         let idBytes = Data(credentialId.utf8)
-        let salt = randomBytes(count: saltBytes)
-        let nonce = randomBytes(count: nonceBytes)
+        let salt = try randomBytes(count: saltBytes)
+        let nonce = try randomBytes(count: nonceBytes)
 
         var header = Data()
         appendUInt32BE(magic, to: &header)
@@ -159,7 +160,7 @@ public enum PortraitVaultCipher {
         let key = deriveAes256Key(prf: prf, salt: envelope.salt)
         let gcmNonce = try AES.GCM.Nonce(data: envelope.nonce)
         let header = envelope.bytes.prefix(envelope.headerSize)
-        let body = envelope.bytes.suffix(from: envelope.headerSize)
+        let body = envelope.bytes.dropFirst(envelope.headerSize)
         guard body.count >= tagBytes else {
             throw PortraitVaultError.invalidEnvelope
         }
@@ -222,10 +223,13 @@ public enum PortraitVaultCipher {
         kind == .passport ? maxPassportBytes : maxPhotoBytes
     }
 
-    private static func randomBytes(count: Int) -> Data {
+    private static func randomBytes(count: Int) throws -> Data {
         var bytes = [UInt8](repeating: 0, count: count)
         #if canImport(Security)
-        _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        guard status == errSecSuccess else {
+            throw PortraitVaultError.unsupportedPlatform
+        }
         #else
         for i in 0..<count { bytes[i] = UInt8.random(in: 0...255) }
         #endif
@@ -233,14 +237,16 @@ public enum PortraitVaultCipher {
     }
 
     private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
-        (UInt32(data[offset]) << 24) |
-        (UInt32(data[offset + 1]) << 16) |
-        (UInt32(data[offset + 2]) << 8) |
-        UInt32(data[offset + 3])
+        let base = data.startIndex + offset
+        return (UInt32(data[base]) << 24) |
+        (UInt32(data[base + 1]) << 16) |
+        (UInt32(data[base + 2]) << 8) |
+        UInt32(data[base + 3])
     }
 
     private static func readUInt16BE(_ data: Data, at offset: Int) -> UInt16 {
-        (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+        let base = data.startIndex + offset
+        return (UInt16(data[base]) << 8) | UInt16(data[base + 1])
     }
 
     private static func appendUInt32BE(_ value: UInt32, to data: inout Data) {

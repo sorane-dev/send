@@ -483,5 +483,90 @@ final class SendClientTests: XCTestCase {
             docSha256Hex: docSha,
             delegationDigestHex: issued.delegationDigest
         )
+
+        let minimalAct = ActorClaim(
+            actorType: "ai_agent",
+            actorDid: agent.did,
+            onBehalfOf: principal.did,
+            signingKeyId: "#agent-ios-bot",
+            delegationDigest: issued.delegationDigest,
+            runtime: ActorRuntimeMeta(client: "send-ios", taskId: "task-1")
+        )
+        let encodedAct = try JSONEncoder().encode(minimalAct)
+        XCTAssertEqual(try JSONDecoder().decode(ActorClaim.self, from: encodedAct), minimalAct)
+    }
+
+    func testOid4vpThumbprintSignJwtAndPemGuard() throws {
+        let eph = try Oid4vpDcApiBridge.createEphemeralJweKey(kid: "eph-ios-1")
+        let thumbprint = try Oid4vpDcApiBridge.computeJwkThumbprint(publicJwkJson: eph.publicJwkJson)
+        XCTAssertEqual(thumbprint.count, 43)
+
+        let signer = try SendIdentity.generate()
+        let dcql = try Oid4vpDcApiBridge.buildMinimalDcqlQuery(
+            queryId: "mdl",
+            docType: "org.iso.18013.5.1.mDL",
+            claims: [DcqlClaimDto(namespace: "org.iso.18013.5.1", claimName: "family_name")]
+        )
+        let jwt = try Oid4vpDcApiBridge.signRequestJwt(
+            identity: signer,
+            clientId: "https://verifier.example.com",
+            nonce: "nonce-ios-1",
+            dcqlQueryJson: dcql,
+            ephemeralPublicJwkJson: eph.publicJwkJson
+        )
+        XCTAssertEqual(jwt.split(separator: ".").count, 3)
+
+        let unencryptedCred = """
+        {"protocol":"openid4vp-v1-unsigned","data":{"vp_token":{"mdl":"AQID"}}}
+        """
+        let extracted = try Oid4vpDcApiBridge.extractDeviceResponseCborWithEncryptionInfo(
+            credentialJson: unencryptedCred,
+            jweKeyJson: eph.keyJson,
+            queryId: "mdl"
+        )
+        XCTAssertFalse(extracted.isEncrypted)
+        XCTAssertEqual(extracted.cbor, Data([1, 2, 3]))
+
+        #if canImport(Security)
+        XCTAssertThrowsError(try X5ChainVerifier.parseX509Pem("not a pem"))
+        #endif
+    }
+
+    func testDownloadBlobStreamPresignFallbackAndRedirectBlock() async throws {
+        let identity = try SendIdentity.generate()
+        let docId = "doc_ios_fallback"
+        let encryptor = ChunkEncryptorSession(docId: docId, chunkSize: 4)
+        let c0 = try encryptor.encryptChunk(plainChunk: Data("abcd".utf8), isLast: false)
+        let c1 = try encryptor.encryptChunk(plainChunk: Data("ef".utf8), isLast: true)
+        let blobRefJson = try encryptor.finish(filename: "data.bin", mimeType: "application/octet-stream")
+        let blobRef = try JSONDecoder().decode(BlobRef.self, from: Data(blobRefJson.utf8))
+        let combined = Data(c0 + c1)
+
+        MockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix("/challenge") {
+                let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (res, Data("{\"nonce\":\"n-ios-fb\"}".utf8))
+            }
+            if path.hasSuffix("/presign-download") {
+                let res = HTTPURLResponse(url: req.url!, statusCode: 501, httpVersion: nil, headerFields: nil)!
+                return (res, Data("{\"error\":\"not_configured\"}".utf8))
+            }
+            if path.hasSuffix("/blobs/\(blobRef.blobId)") {
+                XCTAssertNotNil(req.value(forHTTPHeaderField: "x-delivery-did"))
+                let res = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (res, combined)
+            }
+            let res = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (res, Data())
+        }
+
+        let client = SendClient(relayBase: "https://relay.example.com/api/delivery/v1", session: makeMockSession())
+        let plain = try await client.downloadBlobFromRef(
+            recipient: identity,
+            blobRef: blobRef,
+            docId: docId
+        )
+        XCTAssertEqual(String(data: plain, encoding: .utf8), "abcdef")
     }
 }

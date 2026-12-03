@@ -263,4 +263,169 @@ class SendClientTest {
             X5ChainVerifier.verifyAndExtractLeafP256Jwk(emptyList(), emptyList())
         }
     }
+
+    @Test
+    fun oid4vpModelsSerializeInSnakeCaseForCrossSdkInterop() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val basis = StatutoryBasisDto(
+            lawName = "MyNumberAct",
+            provision = "Art9",
+            purpose = "Tax",
+            authorizedVerifierId = "jp:gov:nta",
+        )
+        val req = Oid4vpRequestPayload(
+            protocol = "openid4vp-v1-signed",
+            nonce = "n-1",
+            clientId = "https://verifier.example.com",
+            dcqlQueryJson = """{"credentials":[]}""",
+            signedRequestJwt = "a.b.c",
+            ephemeralPublicJwkJson = """{"kty":"EC"}""",
+            statutoryBasis = basis,
+        )
+        val reqEncoded = json.encodeToString(Oid4vpRequestPayload.serializer(), req)
+        assertTrue(reqEncoded.contains("\"client_id\""))
+        assertTrue(reqEncoded.contains("\"dcql_query_json\""))
+        assertTrue(reqEncoded.contains("\"signed_request_jwt\""))
+        assertTrue(reqEncoded.contains("\"ephemeral_public_jwk_json\""))
+        assertTrue(reqEncoded.contains("\"statutory_basis\""))
+        assertTrue(reqEncoded.contains("\"law_name\""))
+        assertTrue(reqEncoded.contains("\"authorized_verifier_id\""))
+        assertEquals(req, json.decodeFromString(Oid4vpRequestPayload.serializer(), reqEncoded))
+
+        val resp = Oid4vpResponsePayload(protocol = "openid4vp-v1-signed", credentialJson = """{"data":{}}""")
+        val respEncoded = json.encodeToString(Oid4vpResponsePayload.serializer(), resp)
+        assertTrue(respEncoded.contains("\"credential_json\""))
+        assertEquals(resp, json.decodeFromString(Oid4vpResponsePayload.serializer(), respEncoded))
+
+        val claim = DcqlClaimDto(namespace = "org.iso.18013.5.1", claimName = "family_name")
+        val claimEncoded = json.encodeToString(DcqlClaimDto.serializer(), claim)
+        assertTrue(claimEncoded.contains("\"claim_name\""))
+        assertEquals(claim, json.decodeFromString(DcqlClaimDto.serializer(), claimEncoded))
+    }
+
+    @Test
+    fun downloadBlobQuarantineRedirectBlockAndPresignFallback() = runTest {
+        val client = SendClient(server.url("/").toString())
+        val identity = SendIdentity.generate()
+        val docId = "android-blob-sec"
+        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 8uL)
+        val encChunk = cipher.encryptChunk("hello!".encodeToByteArray(), true)
+        val blobRef = kotlinx.serialization.json.Json.decodeFromString<BlobRef>(
+            cipher.finish("hello.txt", "text/plain"),
+        )
+        cipher.close()
+
+        // 1. Quarantine must fail with ZERO network calls
+        val beforeCount = server.requestCount
+        assertFailsWith<QuarantinedException> {
+            client.downloadBlobTo(
+                recipient = identity,
+                blobRef = blobRef,
+                docId = docId,
+                destination = java.io.ByteArrayOutputStream(),
+                policy = PullPolicy(quarantineUnknownSenders = true, minTrustLevel = TrustLevel.TOFU),
+                senderTrust = TrustLevel.UNKNOWN,
+            )
+        }
+        assertEquals(beforeCount, server.requestCount)
+
+        // 2. 302 redirect on download URL must NOT be followed
+        server.enqueue(MockResponse().setBody("""{"nonce":"n-redir"}"""))
+        server.enqueue(MockResponse().setBody("""{"download_url":"${server.url("/redirect")}"}"""))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", server.url("/secret").toString()),
+        )
+        val redirectErr = assertFailsWith<RelayStatusException> {
+            client.downloadBlobTo(identity, blobRef, docId, java.io.ByteArrayOutputStream())
+        }
+        assertEquals(302, redirectErr.status)
+
+        // 3. 501 on /presign-download falls back to authenticated GET /blobs/{blob_id}
+        server.enqueue(MockResponse().setBody("""{"nonce":"n-presign"}"""))
+        server.enqueue(MockResponse().setResponseCode(501).setBody("""{"error":"not_configured"}"""))
+        server.enqueue(MockResponse().setBody("""{"nonce":"n-direct"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(encChunk)))
+        val out = java.io.ByteArrayOutputStream()
+        client.downloadBlobTo(identity, blobRef, docId, out)
+        assertEquals("hello!", out.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
+    fun profileEAgentDelegationAndHitlApprovalRoundtrip() {
+        val principal = SendIdentity.generate()
+        val agent = SendIdentity.generate()
+        val recipient = SendIdentity.generate()
+        val nowMs = 1_760_000_000_000UL
+
+        val subjectJson = """
+            {
+              "id": "${agent.did}",
+              "principal_did": "${principal.did}",
+              "signing_key_id": "#agent-android-bot",
+              "actor_type": "ai_agent",
+              "agent_label": "Android Delegated Agent",
+              "scopes": ["oid4vp:request", "oid4vp:verify", "envelope:send"],
+              "constraints": {
+                "allowed_oid4vp_claims": ["org.iso.18013.5.1:age_over_20"],
+                "allow_statutory_individual_number": false,
+                "require_human_countersign_for": ["envelope:send"]
+              },
+              "min_manifest_seq": 2
+            }
+        """.trimIndent()
+
+        val issued = AgentDelegationBridge.issueDelegation(
+            principalIdentityJson = principal.identityJson,
+            subjectJson = subjectJson,
+            validFromMs = nowMs - 1000UL,
+            validUntilMs = nowMs + 3_600_000UL,
+        )
+        val verified = AgentDelegationBridge.verifyDelegation(
+            delegationVcJson = issued.delegationVcJson,
+            nowMs = nowMs,
+            expectedPrincipalDid = principal.did,
+            expectedActorDid = agent.did,
+            expectedSigningKeyId = "#agent-android-bot",
+        )
+        assertEquals(issued.delegationDigest, verified.delegationDigest)
+        assertTrue(verified.scopes.contains("oid4vp:request"))
+
+        val docSha = "a".repeat(64)
+        val approvalReq = AgentApprovalRequestDto(
+            requestId = "req-android-1",
+            draftId = "draft-android-1",
+            agentDid = agent.did,
+            recipientDid = recipient.did,
+            docSha256 = docSha,
+            delegationDigest = issued.delegationDigest,
+            agentLabel = "Android Delegated Agent",
+            requestedAt = 1_760_000_000L,
+        )
+        val approvalJson = AgentDelegationBridge.issueHitlApproval(
+            principalIdentityJson = principal.identityJson,
+            request = approvalReq,
+            approvedAtSec = 1_760_000_000UL,
+        )
+        AgentDelegationBridge.verifyHitlApproval(
+            approvalJson = approvalJson,
+            principalDid = principal.did,
+            recipientDid = recipient.did,
+            docSha256Hex = docSha,
+            delegationDigestHex = issued.delegationDigest,
+        )
+
+        val act = ActorClaimDto(
+            actorType = "ai_agent",
+            actorDid = agent.did,
+            onBehalfOf = principal.did,
+            signingKeyId = "#agent-android-bot",
+            delegationDigest = issued.delegationDigest,
+            runtime = ActorRuntimeMetaDto(client = "send-android", taskId = "task-1"),
+        )
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val encoded = json.encodeToString(ActorClaimDto.serializer(), act)
+        assertEquals(act, json.decodeFromString(ActorClaimDto.serializer(), encoded))
+    }
 }

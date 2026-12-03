@@ -112,13 +112,32 @@ public struct ApprovalAttestation: Codable, Equatable, Sendable {
     }
 }
 
+public struct ActorRuntimeMeta: Codable, Equatable, Sendable {
+    public let client: String?
+    public let skill: String?
+    public let taskId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case client
+        case skill
+        case taskId = "task_id"
+    }
+
+    public init(client: String? = nil, skill: String? = nil, taskId: String? = nil) {
+        self.client = client
+        self.skill = skill
+        self.taskId = taskId
+    }
+}
+
 public struct ActorClaim: Codable, Equatable, Sendable {
     public let actorType: String
     public let actorDid: String
     public let onBehalfOf: String
     public let signingKeyId: String
     public let delegationDigest: String
-    public let delegationVc: AnyCodableValue
+    public let delegationVc: AnyCodableValue?
+    public let runtime: ActorRuntimeMeta?
     public let humanApproval: ApprovalAttestation?
 
     enum CodingKeys: String, CodingKey {
@@ -128,6 +147,7 @@ public struct ActorClaim: Codable, Equatable, Sendable {
         case signingKeyId = "signing_key_id"
         case delegationDigest = "delegation_digest"
         case delegationVc = "delegation_vc"
+        case runtime
         case humanApproval = "human_approval"
     }
 
@@ -137,7 +157,8 @@ public struct ActorClaim: Codable, Equatable, Sendable {
         onBehalfOf: String,
         signingKeyId: String,
         delegationDigest: String,
-        delegationVc: AnyCodableValue,
+        delegationVc: AnyCodableValue? = nil,
+        runtime: ActorRuntimeMeta? = nil,
         humanApproval: ApprovalAttestation? = nil
     ) {
         self.actorType = actorType
@@ -146,41 +167,66 @@ public struct ActorClaim: Codable, Equatable, Sendable {
         self.signingKeyId = signingKeyId
         self.delegationDigest = delegationDigest
         self.delegationVc = delegationVc
+        self.runtime = runtime
         self.humanApproval = humanApproval
     }
 }
 
 public struct AgentApprovalRequest: Codable, Equatable, Sendable {
-    public let draftId: String
+    public let kind: String?
+    public let requestId: String?
+    public let draftId: String?
+    public let agentDid: String?
     public let recipientDid: String
+    public let recipientLabel: String?
     public let docSha256: String
     public let delegationDigest: String
     public let agentLabel: String?
     public let summary: String?
+    public let requestedAt: UInt64?
+    public let replyToDid: String?
 
     enum CodingKeys: String, CodingKey {
+        case kind
+        case requestId = "request_id"
         case draftId = "draft_id"
+        case agentDid = "agent_did"
         case recipientDid = "recipient_did"
+        case recipientLabel = "recipient_label"
         case docSha256 = "doc_sha256"
         case delegationDigest = "delegation_digest"
         case agentLabel = "agent_label"
         case summary
+        case requestedAt = "requested_at"
+        case replyToDid = "reply_to_did"
     }
 
     public init(
-        draftId: String,
+        kind: String? = "agent.approval.request",
+        requestId: String? = nil,
+        draftId: String? = nil,
+        agentDid: String? = nil,
         recipientDid: String,
+        recipientLabel: String? = nil,
         docSha256: String,
         delegationDigest: String,
         agentLabel: String? = nil,
-        summary: String? = nil
+        summary: String? = nil,
+        requestedAt: UInt64? = nil,
+        replyToDid: String? = nil
     ) {
+        self.kind = kind
+        self.requestId = requestId
         self.draftId = draftId
+        self.agentDid = agentDid
         self.recipientDid = recipientDid
+        self.recipientLabel = recipientLabel
         self.docSha256 = docSha256
         self.delegationDigest = delegationDigest
         self.agentLabel = agentLabel
         self.summary = summary
+        self.requestedAt = requestedAt
+        self.replyToDid = replyToDid
     }
 }
 

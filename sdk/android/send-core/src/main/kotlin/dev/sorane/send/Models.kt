@@ -63,24 +63,38 @@ data class ApprovalAttestationDto(
 )
 
 @Serializable
+data class ActorRuntimeMetaDto(
+    val client: String? = null,
+    val skill: String? = null,
+    @SerialName("task_id") val taskId: String? = null,
+)
+
+@Serializable
 data class ActorClaimDto(
     @SerialName("actor_type") val actorType: String,
     @SerialName("actor_did") val actorDid: String,
     @SerialName("on_behalf_of") val onBehalfOf: String,
     @SerialName("signing_key_id") val signingKeyId: String,
     @SerialName("delegation_digest") val delegationDigest: String,
-    @SerialName("delegation_vc") val delegationVc: JsonElement,
+    @SerialName("delegation_vc") val delegationVc: JsonElement? = null,
+    val runtime: ActorRuntimeMetaDto? = null,
     @SerialName("human_approval") val humanApproval: ApprovalAttestationDto? = null,
 )
 
 @Serializable
 data class AgentApprovalRequestDto(
-    @SerialName("draft_id") val draftId: String,
+    val kind: String = "agent.approval.request",
+    @SerialName("request_id") val requestId: String? = null,
+    @SerialName("draft_id") val draftId: String? = null,
+    @SerialName("agent_did") val agentDid: String? = null,
     @SerialName("recipient_did") val recipientDid: String,
+    @SerialName("recipient_label") val recipientLabel: String? = null,
     @SerialName("doc_sha256") val docSha256: String,
     @SerialName("delegation_digest") val delegationDigest: String,
     @SerialName("agent_label") val agentLabel: String? = null,
     val summary: String? = null,
+    @SerialName("requested_at") val requestedAt: Long? = null,
+    @SerialName("reply_to_did") val replyToDid: String? = null,
 )
 
 @Serializable

@@ -623,6 +623,7 @@ class SendClient(
         }
 
         val isSenderHosted = (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) == BlobHostingMode.SENDER_HOSTED
+        var downloadAuthHeaders: Map<String, String> = emptyMap()
         val downloadUrl = when (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) {
             BlobHostingMode.SENDER_HOSTED -> {
                 val raw = blobRef.blobUrl
@@ -636,27 +637,44 @@ class SendClient(
                     .url("$relayBase/blobs/${blobRef.blobId}/presign-download")
                     .get()
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                val presignStr = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val presignResult = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
+                    if (resp.code == 404 || resp.code == 501) {
+                        null
+                    } else if (!resp.isSuccessful) {
                         throw RelayStatusException(resp.code, text)
+                    } else {
+                        text
                     }
-                    text
                 }
-                val presignObj = json.parseToJsonElement(presignStr).jsonObject
-                presignObj["download_url"]?.jsonPrimitive?.content
-                    ?: throw SendException("Missing download_url")
+                if (presignResult == null) {
+                    downloadAuthHeaders = authHeaders(recipient)
+                    "$relayBase/blobs/${blobRef.blobId}"
+                } else {
+                    val presignObj = json.parseToJsonElement(presignResult).jsonObject
+                    presignObj["download_url"]?.jsonPrimitive?.content
+                        ?: throw SendException("Missing download_url")
+                }
             }
         }
 
-        val dlClient = if (isSenderHosted) {
-            httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
-        } else {
-            httpClient
+        val dlClientBuilder = httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+        if (isSenderHosted) {
+            dlClientBuilder.dns(SsrfGuard.createSafeDns())
         }
+        val dlClient = dlClientBuilder.build()
+
+        fun buildDownloadRequest(): Request {
+            val builder = Request.Builder().url(downloadUrl).get()
+            downloadAuthHeaders.forEach { (k, v) -> builder.header(k, v) }
+            return builder.build()
+        }
+
         if (blobRef.chunkSize == null && blobRef.chunkCount == null && blobRef.cipherSha256 == null) {
             require(blobRef.size in 0L..(64 * 1024 * 1024L)) { "Invalid single-shot blob size" }
-            dlClient.newCall(Request.Builder().url(downloadUrl).get().build()).execute().use { response ->
+            dlClient.newCall(buildDownloadRequest()).execute().use { response ->
                 if (!response.isSuccessful) throw RelayStatusException(response.code, "")
                 val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
                 val encrypted = ByteArray(blobRef.size.toInt() + 16)
@@ -680,7 +698,7 @@ class SendClient(
         if (count > Int.MAX_VALUE.toLong() || blobRef.chunkCount != count) throw SendException("Invalid chunk count")
         val blobRefJson = json.encodeToString(blobRef)
         ChunkDecryptorSession.fromBlobRefJson(blobRefJson, docId).use { dec ->
-            dlClient.newCall(Request.Builder().url(downloadUrl).get().build()).execute().use { response ->
+            dlClient.newCall(buildDownloadRequest()).execute().use { response ->
                 if (!response.isSuccessful) throw RelayStatusException(response.code, "")
                 val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
                 var remaining = blobRef.size

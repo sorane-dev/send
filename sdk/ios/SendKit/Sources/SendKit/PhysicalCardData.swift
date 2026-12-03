@@ -170,10 +170,18 @@ extension CardTransport {
             let low = UInt8(offset & 0xFF)
             var cmd = Data([0x00, 0xB0, high, low, 0x00])
             var response = try exchange(cmd)
+            defer {
+                if !response.isEmpty {
+                    response.resetBytes(in: response.startIndex..<response.endIndex)
+                }
+            }
             var requested = 256
             if (try statusWord(of: response) >> 8) == 0x6C, let le = response.last {
                 cmd[4] = le
                 requested = le == 0 ? 256 : Int(le)
+                if !response.isEmpty {
+                    response.resetBytes(in: response.startIndex..<response.endIndex)
+                }
                 response = try exchange(cmd)
             }
             let sw = try statusWord(of: response)
@@ -319,8 +327,21 @@ private func extractPortrait(from data: Data, photoTag: Int, maxSize: Int) throw
     return result
 }
 
+private func isValidGregorianDate(year: Int, month: Int, day: Int) -> Bool {
+    guard (1...12).contains(month), (1...31).contains(day) else { return false }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    var comps = DateComponents()
+    comps.year = year
+    comps.month = month
+    comps.day = day
+    guard let date = calendar.date(from: comps) else { return false }
+    let roundtrip = calendar.dateComponents([.year, .month, .day], from: date)
+    return roundtrip.year == year && roundtrip.month == month && roundtrip.day == day
+}
+
 func readTlv(
-    _ data: Data,
+    _ rawData: Data,
     start: Int,
     end: Int,
     berTags: Bool,
@@ -330,6 +351,7 @@ func readTlv(
     if depth > 4 {
         throw PhysicalCardReadError(reason: .invalidCardData)
     }
+    let data = rawData.startIndex == 0 ? rawData : Data(rawData)
     var pos = start
     while pos < end {
         let first = Int(data[pos])
@@ -372,7 +394,8 @@ func readTlv(
     }
 }
 
-func parseMyNumberAttributes(_ data: Data) throws -> PhysicalCardData {
+func parseMyNumberAttributes(_ rawData: Data) throws -> PhysicalCardData {
+    let data = rawData.startIndex == 0 ? rawData : Data(rawData)
     var name: String?
     var birth: String?
     var address: String?
@@ -395,12 +418,13 @@ func parseMyNumberAttributes(_ data: Data) throws -> PhysicalCardData {
             if to - from >= 8,
                let raw = String(data: data.subdata(in: from..<(from + 8)), encoding: .ascii),
                raw.count == 8,
-               raw.allSatisfy({ $0 >= "0" && $0 <= "9" })
+               raw.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+               let y = Int(raw.prefix(4)),
+               let m = Int(raw.dropFirst(4).prefix(2)),
+               let d = Int(raw.dropFirst(6).prefix(2)),
+               isValidGregorianDate(year: y, month: m, day: d)
             {
-                let y = raw.prefix(4)
-                let m = raw.dropFirst(4).prefix(2)
-                let d = raw.dropFirst(6).prefix(2)
-                birth = "\(y)-\(m)-\(d)"
+                birth = String(format: "%04d-%02d-%02d", y, m, d)
             }
         case 0xDF25:
             if from < to {
@@ -433,6 +457,11 @@ private func licenceText(_ data: Data, from: Int, to: Int) throws -> String {
         throw PhysicalCardReadError(reason: .invalidCardData)
     }
     var euc = Data()
+    defer {
+        if !euc.isEmpty {
+            euc.resetBytes(in: 0..<euc.count)
+        }
+    }
     var i = from
     while i < to {
         let row = data[i]
@@ -473,10 +502,13 @@ private func licenceDate(_ data: Data, from: Int, to: Int) -> String? {
     case "5": yearBase = 2018
     default: return nil
     }
-    return String(format: "%04d-%02d-%02d", yearBase + yy, mm, dd)
+    let year = yearBase + yy
+    guard isValidGregorianDate(year: year, month: mm, day: dd) else { return nil }
+    return String(format: "%04d-%02d-%02d", year, mm, dd)
 }
 
-func parseDrivingLicenceAttributes(_ data: Data) throws -> PhysicalCardData {
+func parseDrivingLicenceAttributes(_ rawData: Data) throws -> PhysicalCardData {
+    let data = rawData.startIndex == 0 ? rawData : Data(rawData)
     var name: String?
     var birth: String?
     var address: String?

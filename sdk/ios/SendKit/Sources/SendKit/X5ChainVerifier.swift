@@ -14,6 +14,29 @@ public enum X5ChainVerifier {
         return cert
     }
 
+    public static func parseX509Pem(_ pem: String) throws -> [SecCertificate] {
+        let beginMarker = "-----BEGIN CERTIFICATE-----"
+        let endMarker = "-----END CERTIFICATE-----"
+        var certs: [SecCertificate] = []
+        var searchStart = pem.startIndex
+        while let beginRange = pem.range(of: beginMarker, range: searchStart..<pem.endIndex),
+              let endRange = pem.range(of: endMarker, range: beginRange.upperBound..<pem.endIndex)
+        {
+            let body = pem[beginRange.upperBound..<endRange.lowerBound]
+                .components(separatedBy: .whitespacesAndNewlines)
+                .joined()
+            guard let der = Data(base64Encoded: body) else {
+                throw SendClientError.malformedResponse("Invalid base64 in PEM X.509 certificate")
+            }
+            certs.append(try parseX509Der(der))
+            searchStart = endRange.upperBound
+        }
+        guard !certs.isEmpty else {
+            throw SendClientError.malformedResponse("No PEM CERTIFICATE blocks found")
+        }
+        return certs
+    }
+
     /// Validates `certChainDer` (leaf DS certificate first) against `trustedIacaRoots`
     /// using Apple Security `SecTrust` PKIX evaluation and returns the verified leaf P-256 public JWK JSON.
     public static func verifyAndExtractLeafP256Jwk(

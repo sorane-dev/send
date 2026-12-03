@@ -169,4 +169,27 @@ final class PhysicalCardTests: XCTestCase {
         XCTAssertEqual(mock.commands[0], Data([0x00, 0xA4, 0x00, 0x0C, 0x02, 0x3F, 0x00]))
         XCTAssertEqual(mock.commands[1], Data([0x00, 0xA4, 0x02, 0x0C, 0x02, 0x01, 0x1C]))
     }
+
+    func testRejectsInvalidCalendarDatesAndHandlesSlicedData() throws {
+        // Invalid calendar date 2025-02-31 in MyNumber 0xDF24 must be rejected
+        let invalidDobTlv = Data([
+            0xDF, 0x22, 0x04, 0x54, 0x65, 0x73, 0x74, // "Test"
+            0xDF, 0x24, 0x08, 0x32, 0x30, 0x32, 0x35, 0x30, 0x32, 0x33, 0x31 // "20250231"
+        ])
+        XCTAssertThrowsError(try parseMyNumberAttributes(invalidDobTlv)) { err in
+            XCTAssertEqual((err as? PhysicalCardReadError)?.reason, .invalidCardData)
+        }
+
+        // Valid TLV passed as a non-zero startIndex Data slice must parse without crashing
+        let validTlv = Data([
+            0x00, 0x00, // prefix bytes to force non-zero startIndex slice
+            0xDF, 0x22, 0x04, 0x54, 0x65, 0x73, 0x74, // "Test"
+            0xDF, 0x24, 0x08, 0x31, 0x39, 0x39, 0x30, 0x30, 0x31, 0x31, 0x35 // "19900115"
+        ])
+        let sliced = validTlv.dropFirst(2)
+        XCTAssertEqual(sliced.startIndex, 2)
+        let parsed = try parseMyNumberAttributes(sliced)
+        XCTAssertEqual(parsed.name, "Test")
+        XCTAssertEqual(parsed.dateOfBirth, "1990-01-15")
+    }
 }

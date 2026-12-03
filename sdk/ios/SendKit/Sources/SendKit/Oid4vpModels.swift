@@ -247,11 +247,58 @@ public enum Oid4vpDcApiBridge {
         return (proto, data)
     }
 
+    public static func computeJwkThumbprint(publicJwkJson: String) throws -> String {
+        do {
+            return try computeJwkThumbprintSha256(publicJwkJson: publicJwkJson)
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
+    public static func signRequestJwt(
+        identity: SendIdentity,
+        clientId: String,
+        nonce: String,
+        dcqlQueryJson: String,
+        ephemeralPublicJwkJson: String,
+        statutoryBasis: StatutoryBasisDto? = nil,
+        iat: UInt64 = UInt64(Date().timeIntervalSince1970),
+        exp: UInt64? = nil
+    ) throws -> String {
+        let resolvedExp = exp ?? (iat + 300)
+        do {
+            return try signOid4vpRequestJwtFfi(
+                identityJson: identity.identityJson,
+                clientId: clientId,
+                nonce: nonce,
+                dcqlQueryJson: dcqlQueryJson,
+                ephemeralPublicJwkJson: ephemeralPublicJwkJson,
+                statutoryBasis: statutoryBasis?.toFfi(),
+                iat: iat,
+                exp: resolvedExp
+            )
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
     public static func extractDeviceResponseCbor(
         credentialJson: String,
         jweKeyJson: String?,
         queryId: String = "mdl"
     ) throws -> Data {
+        try extractDeviceResponseCborWithEncryptionInfo(
+            credentialJson: credentialJson,
+            jweKeyJson: jweKeyJson,
+            queryId: queryId
+        ).cbor
+    }
+
+    public static func extractDeviceResponseCborWithEncryptionInfo(
+        credentialJson: String,
+        jweKeyJson: String?,
+        queryId: String = "mdl"
+    ) throws -> (cbor: Data, isEncrypted: Bool) {
         let (_, data) = try parseCredentialJson(credentialJson)
         if let jwe = data["response"] as? String, let jweKeyJson {
             let decrypted: Data
@@ -268,26 +315,26 @@ public enum Oid4vpDcApiBridge {
                 if let arr = vpToken[queryId] as? [String], let first = arr.first,
                    let decoded = decodeBase64Url(first)
                 {
-                    return decoded
+                    return (decoded, true)
                 } else if let str = vpToken[queryId] as? String,
                           let decoded = decodeBase64Url(str)
                 {
-                    return decoded
+                    return (decoded, true)
                 } else {
                     throw SendClientError.malformedResponse("Decrypted JWE missing vp_token entry for '\(queryId)'")
                 }
             } else {
-                return decrypted
+                return (decrypted, true)
             }
         } else if let vpToken = data["vp_token"] as? [String: Any] {
             if let arr = vpToken[queryId] as? [String], let first = arr.first,
                let decoded = decodeBase64Url(first)
             {
-                return decoded
+                return (decoded, false)
             } else if let str = vpToken[queryId] as? String,
                       let decoded = decodeBase64Url(str)
             {
-                return decoded
+                return (decoded, false)
             } else {
                 throw SendClientError.malformedResponse("Missing vp_token entry for query '\(queryId)'")
             }
@@ -301,7 +348,8 @@ public enum Oid4vpDcApiBridge {
     /// 1. Decrypts JWE (if encrypted) into `DeviceResponse` CBOR.
     /// 2. Extracts `x5chain` and validates PKIX chain against `trustedIacaRoots`.
     /// 3. Consumes one-time `sessionJson` verifying `actualSenderDid == expectedHolderDid`,
-    ///    `expectedOrigin`, `bound_nonce`, `DeviceAuth`, `validityInfo`, and `allowedClaims`.
+    ///    `expectedOrigin`, `bound_nonce`, `DeviceAuth` (including RFC 7638 JWE thumbprint for `dc_api.jwt`),
+    ///    `validityInfo`, and `allowedClaims`.
     public static func verifySessionResponseWithIacaRoots(
         sessionJson: String,
         actualSenderDid: String,
@@ -312,7 +360,7 @@ public enum Oid4vpDcApiBridge {
         nowEpochSec: UInt64 = UInt64(Date().timeIntervalSince1970),
         nowRfc3339: String = ISO8601DateFormatter().string(from: Date())
     ) throws -> VerifiedSessionResult {
-        let cbor = try extractDeviceResponseCbor(
+        let (cbor, isEncrypted) = try extractDeviceResponseCborWithEncryptionInfo(
             credentialJson: credentialJson,
             jweKeyJson: jweKeyJson,
             queryId: queryId
@@ -331,13 +379,14 @@ public enum Oid4vpDcApiBridge {
             trustedIacaRoots: trustedIacaRoots
         )
         do {
-            return try verifyOid4vpVerifierSessionResponse(
+            return try verifyOid4vpVerifierSessionResponseWithEncryption(
                 sessionJson: sessionJson,
                 actualSenderDid: actualSenderDid,
                 deviceResponseCbor: cbor,
                 issuerPublicJwkJson: verifiedLeafJwk,
                 nowSec: nowEpochSec,
-                nowRfc3339: nowRfc3339
+                nowRfc3339: nowRfc3339,
+                isJweEncrypted: isEncrypted
             )
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
@@ -354,7 +403,8 @@ public enum Oid4vpDcApiBridge {
         issuerPublicJwkJson: String,
         queryId: String = "mdl",
         nowRfc3339: String? = nil,
-        allowedClaims: [DcqlClaimDto]? = nil
+        allowedClaims: [DcqlClaimDto]? = nil,
+        jwkThumbprint: String? = nil
     ) throws -> [VerifiedMdocInfo] {
         let deviceResponseCbor = try extractDeviceResponseCbor(
             credentialJson: credentialJson,
@@ -366,7 +416,7 @@ public enum Oid4vpDcApiBridge {
             let transcript = try buildOid4vpMdocTranscript(
                 clientId: clientId,
                 nonce: nonce,
-                jwkThumbprint: nil,
+                jwkThumbprint: jwkThumbprint,
                 origin: origin
             )
             return try verifyMdocDeviceResponseStrict(
