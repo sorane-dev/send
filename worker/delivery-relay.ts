@@ -42,6 +42,7 @@ import {
   parseTrustedIssuersEnv,
   verifyAliasVcAttestation,
   verifyTenantBearerJwt,
+  type TenantJwtReplayCache,
   type TrustedIssuerJwksMap,
 } from './vc-verifier.js';
 import { isAllowedNotificationEndpoint } from './https-endpoint.js';
@@ -429,7 +430,7 @@ const MAX_CHALLENGE_NONCE_CHARS = 256;
 const MAX_CHALLENGE_SIG_CHARS = 32768;
 const MAX_AUTH_SESSIONS_PER_STORE = 10_000;
 
-interface AuthSessionRecord {
+export interface AuthSessionRecord {
   did: string;
   bucket: string;
   expiresAt: number;
@@ -439,6 +440,12 @@ interface AuthSessionRecord {
   signingKeyId?: string;
   delegationDigest?: string;
   scopes?: Set<DelegationScope>;
+}
+
+export interface AuthSessionStore {
+  put(token: string, record: AuthSessionRecord, nowMs: number): Promise<void>;
+  get(token: string, nowMs: number): Promise<AuthSessionRecord | null>;
+  delete(token: string): Promise<void>;
 }
 
 type VerifiedKeyChallenge =
@@ -491,6 +498,34 @@ function getAuthSessionMap(store: DeliveryRelayStore): Map<string, AuthSessionRe
   return map;
 }
 
+function createFallbackSessionStore(store: DeliveryRelayStore): AuthSessionStore {
+  return {
+    async put(token, record, nowMs) {
+      const sessions = getAuthSessionMap(store);
+      for (const [k, v] of sessions.entries()) {
+        if (v.expiresAt <= nowMs) sessions.delete(k);
+      }
+      if (sessions.size >= MAX_AUTH_SESSIONS_PER_STORE) {
+        const oldestKey = sessions.keys().next().value;
+        if (oldestKey) sessions.delete(oldestKey);
+      }
+      sessions.set(token, record);
+    },
+    async get(token, nowMs) {
+      const sessions = getAuthSessionMap(store);
+      const sess = sessions.get(token);
+      if (!sess || sess.expiresAt <= nowMs) {
+        if (sess) sessions.delete(token);
+        return null;
+      }
+      return sess;
+    },
+    async delete(token) {
+      getAuthSessionMap(store).delete(token);
+    },
+  };
+}
+
 export async function verifyChallengeCredentials(
   did: string,
   nonce: string,
@@ -539,6 +574,7 @@ async function verifyKeyChallenge(
   request: Request,
   store: DeliveryRelayStore,
   nowMs: number,
+  sessionStore?: AuthSessionStore,
 ): Promise<VerifiedKeyChallenge> {
   const authHeader = request.headers.get('authorization') ?? '';
   const queryToken = new URL(request.url).searchParams.get('access_token') ?? '';
@@ -548,10 +584,10 @@ async function verifyKeyChallenge(
       ? queryToken.trim()
       : '';
   if (bearerToken) {
-    const sessions = getAuthSessionMap(store);
-    const sess = sessions.get(bearerToken);
+    const activeSessions = sessionStore ?? createFallbackSessionStore(store);
+    const sess = await activeSessions.get(bearerToken, nowMs);
     if (!sess || sess.expiresAt <= nowMs) {
-      if (sess) sessions.delete(bearerToken);
+      if (sess) await activeSessions.delete(bearerToken);
       return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
     }
     if (sess.delegated && sess.actorDid && sess.actorBucket && sess.signingKeyId && sess.delegationDigest && sess.scopes) {
@@ -565,7 +601,7 @@ async function verifyKeyChallenge(
         || (subkey.actor_did && subkey.actor_did !== sess.actorDid)
         || (subkey.expires_at !== undefined && subkey.expires_at <= nowSec)
       ) {
-        sessions.delete(bearerToken);
+        await activeSessions.delete(bearerToken);
         return { ok: false, response: jsonResponse({ error: 'delegation_revoked' }, 401) };
       }
       return {
@@ -833,6 +869,8 @@ export interface DeliveryRelayOptions {
   threadStore?: DeliveryThreadStore;
   notificationStore?: DeliveryNotificationStore;
   receiptStore?: DeliveryReceiptStore;
+  sessionStore?: AuthSessionStore;
+  tenantJwtReplayCache?: TenantJwtReplayCache;
   streamHub?: NotificationStreamHub;
   vapid?: VapidConfig;
   relaySigningKey?: RelaySigningKeyPair;
@@ -867,6 +905,27 @@ export interface DeliveryRelayOptions {
   }) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
+export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  const decoded = trimmed.startsWith('{')
+    ? trimmed
+    : new TextDecoder().decode(base64UrlDecodeBytes(trimmed));
+  const parsed = JSON.parse(decoded) as Record<string, unknown>;
+  if (
+    parsed.kty !== 'EC'
+    || parsed.crv !== 'P-256'
+    || typeof parsed.x !== 'string'
+    || typeof parsed.y !== 'string'
+    || typeof parsed.d !== 'string'
+  ) {
+    throw new Error('RELAY_SIGNING_KEY_JWK must be a P-256 private JWK with x, y, and d');
+  }
+  const publicJwk: P256PublicJwk = { kty: 'EC', crv: 'P-256', x: parsed.x, y: parsed.y };
+  const privateJwk: ReceiptSigningPrivateJwk = { ...publicJwk, d: parsed.d };
+  return { did: didJwkFromPublicJwk(publicJwk), publicJwk, privateJwk };
+}
+
 export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> | undefined {
   if (!raw || !raw.trim()) return undefined;
   try {
@@ -896,6 +955,9 @@ export function deliveryRelayOptionsFromEnv(
     | 'threadStore'
     | 'notificationStore'
     | 'receiptStore'
+    | 'sessionStore'
+    | 'tenantJwtReplayCache'
+    | 'relaySigningKey'
     | 'getRelaySigningKey'
     | 'onWebSocketUpgrade'
     | 'onEphemeralCose'
@@ -916,12 +978,18 @@ export function deliveryRelayOptionsFromEnv(
   const oidcAudienceRaw = typeof env.GOOGLE_OAUTH_CLIENT_ID === 'string' && env.GOOGLE_OAUTH_CLIENT_ID.trim()
     ? env.GOOGLE_OAUTH_CLIENT_ID.trim()
     : undefined;
+  const relaySigningKey = extra.relaySigningKey ?? parseRelaySigningKeyEnv(
+    typeof env.RELAY_SIGNING_KEY_JWK === 'string' ? env.RELAY_SIGNING_KEY_JWK : undefined,
+  );
   const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
     ...(extra.receiptStore ? { receiptStore: extra.receiptStore } : {}),
+    ...(extra.sessionStore ? { sessionStore: extra.sessionStore } : {}),
+    ...(extra.tenantJwtReplayCache ? { tenantJwtReplayCache: extra.tenantJwtReplayCache } : {}),
+    ...(relaySigningKey ? { relaySigningKey } : {}),
     ...(extra.getRelaySigningKey ? { getRelaySigningKey: extra.getRelaySigningKey } : {}),
     notificationHosts: new Set(
       typeof env.DELIVERY_NOTIFICATION_HOSTS === 'string'
@@ -959,6 +1027,7 @@ export async function dispatchDeliveryRelay(
   }
 
   const blobStore = options.blobStore ?? defaultBlobStore;
+  const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
@@ -1073,7 +1142,7 @@ export async function dispatchDeliveryRelay(
   if (url.pathname === '/api/delivery/v1/storage/buckets' &&
       ['GET', 'POST', 'PATCH', 'DELETE'].includes(request.method)) {
     if (!customStorage) return jsonResponse({ error: 'custom_storage_not_configured' }, 501);
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const rootErr = requireRootAuth(auth);
     if (rootErr) return rootErr;
@@ -1106,7 +1175,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/presign-upload' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
@@ -1190,7 +1259,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/multipart/initiate' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
@@ -1371,7 +1440,7 @@ export async function dispatchDeliveryRelay(
       }
       actor = upload.owner;
     } else {
-      const auth = await verifyKeyChallenge(request, store, nowMs);
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:upload');
       if (scopeErr) return scopeErr;
@@ -1439,7 +1508,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/multipart/complete' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
@@ -1538,7 +1607,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/multipart/abort' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
@@ -1588,7 +1657,7 @@ export async function dispatchDeliveryRelay(
   const presignDownloadMatch = url.pathname.match(/^\/api\/delivery\/v1\/blobs\/([a-f0-9]{64})\/presign-download$/);
   if (presignDownloadMatch && request.method === 'GET') {
     const blobId = presignDownloadMatch[1];
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:download');
     if (scopeErr) return scopeErr;
@@ -1636,7 +1705,7 @@ export async function dispatchDeliveryRelay(
     const blobId = blobMatch[1];
     if (request.method === 'PUT') {
       // Uploads are signed like every other relay write, so each blob has an owner (plus optional authorized recipients).
-      const auth = await verifyKeyChallenge(request, store, nowMs);
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:upload');
       if (scopeErr) return scopeErr;
@@ -1675,7 +1744,7 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ ok: true, blob_id: blobId, status: outcome }, outcome === 'stored' ? 201 : 200);
     }
     if (request.method === 'GET') {
-      const auth = await verifyKeyChallenge(request, store, nowMs);
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:download');
       if (scopeErr) return scopeErr;
@@ -1702,7 +1771,7 @@ export async function dispatchDeliveryRelay(
       });
     }
     if (request.method === 'DELETE') {
-      const auth = await verifyKeyChallenge(request, store, nowMs);
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:upload', 'inbox:ack');
       if (scopeErr) return scopeErr;
@@ -1751,15 +1820,6 @@ export async function dispatchDeliveryRelay(
     const sig = typeof body.sig === 'string' ? body.sig : '';
     if (!did || !nonce || !sig) {
       return jsonResponse({ error: 'invalid_session_request' }, 400);
-    }
-
-    const sessions = getAuthSessionMap(store);
-    for (const [k, v] of sessions.entries()) {
-      if (v.expiresAt <= nowMs) sessions.delete(k);
-    }
-    if (sessions.size >= MAX_AUTH_SESSIONS_PER_STORE) {
-      const oldestKey = sessions.keys().next().value;
-      if (oldestKey) sessions.delete(oldestKey);
     }
 
     // Profile E: Delegated AI agent scoped session exchange
@@ -1852,7 +1912,7 @@ export async function dispatchDeliveryRelay(
 
       const token = `sdd_sess_${randomNonceHex()}${randomNonceHex()}`;
       const sessionTtlMs = Math.min(CHALLENGE_TTL_MS, Math.max(1_000, vcCheck.validUntilMs - nowMs));
-      sessions.set(token, {
+      await sessionStore.put(token, {
         did,
         bucket: principalBucket,
         expiresAt: nowMs + sessionTtlMs,
@@ -1862,7 +1922,7 @@ export async function dispatchDeliveryRelay(
         signingKeyId,
         delegationDigest: vcCheck.digest,
         scopes: new Set(effectiveScopes),
-      });
+      }, nowMs);
       return jsonResponse({
         ok: true,
         token,
@@ -1882,11 +1942,11 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
 
     const token = `sdd_sess_${randomNonceHex()}${randomNonceHex()}`;
-    sessions.set(token, {
+    await sessionStore.put(token, {
       did: auth.did,
       bucket: auth.bucket,
       expiresAt: nowMs + CHALLENGE_TTL_MS,
-    });
+    }, nowMs);
     return jsonResponse({
       ok: true,
       token,
@@ -2494,7 +2554,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/aliases/bind' && request.method === 'DELETE') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const rootErr = requireRootAuth(auth);
     if (rootErr) return rootErr;
@@ -2556,6 +2616,7 @@ export async function dispatchDeliveryRelay(
             trustedIssuerJwks: options.trustedIssuerJwks,
             fetchImpl: options.issuerFetch,
             nowSec,
+            replayCache: options.tenantJwtReplayCache,
           });
           if (tenantJwt) {
             authorized = true;
@@ -2578,7 +2639,7 @@ export async function dispatchDeliveryRelay(
           }
         }
       } else if (hasKeyChallenge) {
-        const auth = await verifyKeyChallenge(request, store, nowMs);
+        const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
         if (!auth.ok) return auth.response;
         if (binding && auth.did === binding.did) {
           authorized = true;
@@ -2622,7 +2683,7 @@ export async function dispatchDeliveryRelay(
     let senderActorBucket: string | undefined;
     let senderDelegationDigest: string | undefined;
     if (request.headers.get('x-delivery-did') || request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')) {
-      const senderAuth = await verifyKeyChallenge(request, store, nowMs);
+      const senderAuth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!senderAuth.ok) return senderAuth.response;
       const scopeErr = requireDelegatedScope(senderAuth, 'envelope:send');
       if (scopeErr) return scopeErr;
@@ -2774,7 +2835,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/inbox' && request.method === 'GET') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'inbox:read');
     if (scopeErr) return scopeErr;
@@ -2810,7 +2871,7 @@ export async function dispatchDeliveryRelay(
 
     let authResult: { did: string; bucket: string } | null = null;
     if (hasAuthAttempt || !isWebSocket) {
-      const auth = await verifyKeyChallenge(request, store, nowMs);
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'inbox:read');
       if (scopeErr) return scopeErr;
@@ -2851,7 +2912,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/inbox/ephemeral' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'envelope:send');
     if (scopeErr) return scopeErr;
@@ -2878,7 +2939,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/inbox/ack' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'inbox:ack');
     if (scopeErr) return scopeErr;
@@ -3034,7 +3095,7 @@ export async function dispatchDeliveryRelay(
 
   const receiptMatch = url.pathname.match(/^\/api\/delivery\/v1\/receipts\/([a-f0-9]{64})$/);
   if (receiptMatch && request.method === 'GET') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'inbox:read');
     if (scopeErr) return scopeErr;
@@ -3051,7 +3112,7 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/notifications/subscriptions') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     if (request.method === 'GET') {
       const scopeErr = requireDelegatedScope(auth, 'notification:read');
@@ -3125,7 +3186,7 @@ export async function dispatchDeliveryRelay(
   const threadResponse = await handleDeliveryThreadRoutes(
     request,
     url,
-    () => verifyKeyChallenge(request, store, nowMs),
+    () => verifyKeyChallenge(request, store, nowMs, sessionStore),
     options.threadStore ?? defaultThreadStore,
     nowMs,
     jsonResponse,

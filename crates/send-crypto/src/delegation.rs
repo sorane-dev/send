@@ -3,15 +3,23 @@
 //! ApprovalAttestation, and Tamper-Evident Audit Log Hash Chain (OrgOpenAuditEntry v2).
 
 use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
-use base64ct::{Base64UrlUnpadded, Encoding};
-use send_types::{
-    ActorType, AgentDelegationCredential, AgentDelegationSubject, ApprovalAttestation,
-    DelegationScope, DidJwk, Digest32, EnvelopeId, OrgOpenAuditAction, OrgOpenAuditEntryV2,
-    ReceiptProof,
+use crate::mdoc::{
+    DcqlClaimSpec, StatutoryBasis, VerifiedMdocDocument, is_individual_number_claim,
+    validate_dcql_policy,
 };
+use base64ct::{Base64UrlUnpadded, Encoding};
+use rand_core::{OsRng, RngCore};
+use send_types::{
+    ActorRuntimeMeta, ActorType, AgentDelegationCredential, AgentDelegationSubject,
+    ApprovalAttestation, DelegationConstraints, DelegationScope, DeliveryPayload, DidJwk, Digest32,
+    EndpointManifest, EnvelopeId, ManifestSigningKey, OrgOpenAuditAction, OrgOpenAuditEntryV2,
+    ReceiptProof, SubmissionPolicy,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
 
 pub const GENESIS_AUDIT_HASH: Digest32 = Digest32::from_bytes([0u8; 32]);
 const MAX_REDELEGATION_CHAIN_LENGTH: u32 = 5;
@@ -262,6 +270,8 @@ pub struct VerifiedDelegation {
     pub actor_type: ActorType,
     pub agent_label: String,
     pub scopes: Vec<DelegationScope>,
+    pub constraints: Option<DelegationConstraints>,
+    pub min_manifest_seq: Option<u64>,
     pub digest: Digest32,
     pub valid_from_ms: u64,
     pub valid_until_ms: u64,
@@ -517,6 +527,8 @@ fn verify_delegation_inner(
         actor_type: subj.actor_type,
         agent_label: subj.agent_label.clone(),
         scopes: compute_effective_scopes(None, &subj.scopes),
+        constraints: subj.constraints.clone(),
+        min_manifest_seq: subj.min_manifest_seq,
         digest,
         valid_from_ms,
         valid_until_ms,
@@ -684,6 +696,436 @@ pub fn verify_audit_chain_v2(
         expected_prev = compute_audit_entry_hash(entry).map_err(|e| (idx, e))?;
     }
     Ok(expected_prev)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifiedActor {
+    Principal {
+        principal_did: DidJwk,
+        signing_key_id: String,
+    },
+    DelegatedAgent {
+        principal_did: DidJwk,
+        actor_did: DidJwk,
+        actor_type: ActorType,
+        agent_label: String,
+        signing_key_id: String,
+        delegation_digest: Digest32,
+        effective_scopes: Vec<DelegationScope>,
+        human_approved: bool,
+        runtime: Option<ActorRuntimeMeta>,
+    },
+}
+
+/// End-to-end Profile E actor verification matching `protocol/agent-delegation.ts::verifyDelegatedActorForEnvelope`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_delegated_actor_for_envelope(
+    sender_did: &DidJwk,
+    recipient_did: &DidJwk,
+    recipient_aliases: &[&str],
+    sign1_kid: &str,
+    subkey: &ManifestSigningKey,
+    payload: &DeliveryPayload,
+    doc_sha256: Option<&str>,
+    sender_manifest: &EndpointManifest,
+    recipient_submission_policy: Option<&SubmissionPolicy>,
+    required_action: Option<DelegationScope>,
+    now_sec: u64,
+    now_ms: Option<u64>,
+) -> Result<VerifiedActor, CoseError> {
+    let subkey_actor_type = subkey.actor_type.unwrap_or(ActorType::Principal);
+    if subkey_actor_type == ActorType::Principal && payload.act.is_none() {
+        return Ok(VerifiedActor::Principal {
+            principal_did: sender_did.clone(),
+            signing_key_id: subkey.id.clone(),
+        });
+    }
+
+    if let Some(policy) = recipient_submission_policy {
+        if policy.allow_delegated_agents == Some(false) {
+            return Err(CoseError::Manifest(
+                "recipient submission_policy disallows delegated AI agent submissions".into(),
+            ));
+        }
+        if policy
+            .blocked_agent_payload_kinds
+            .iter()
+            .any(|k| k == &payload.kind)
+        {
+            return Err(CoseError::Manifest(format!(
+                "payload kind '{}' is blocked for delegated agents by recipient policy",
+                payload.kind
+            )));
+        }
+    }
+
+    let act = payload.act.as_ref().ok_or_else(|| {
+        CoseError::Manifest(format!(
+            "delegated agent subkey {} requires payload.act ActorClaim",
+            subkey.id
+        ))
+    })?;
+
+    if &act.on_behalf_of != sender_did {
+        return Err(CoseError::Manifest(
+            "ActorClaim on_behalf_of mismatch".into(),
+        ));
+    }
+    if let Some(ref expected_actor_did) = subkey.actor_did
+        && &act.actor_did != expected_actor_did
+    {
+        return Err(CoseError::Manifest("ActorClaim actor_did mismatch".into()));
+    }
+    let expected_full_kid = format!("{sender_did}{}", act.signing_key_id);
+    if act.signing_key_id != subkey.id && expected_full_kid != sign1_kid {
+        return Err(CoseError::Manifest(
+            "ActorClaim signing_key_id mismatch".into(),
+        ));
+    }
+    let delegation_vc = act.delegation_vc.as_ref().ok_or_else(|| {
+        CoseError::Manifest(
+            "ActorClaim must include delegation_vc for end-to-end verification".into(),
+        )
+    })?;
+
+    let effective_now_ms = now_ms.unwrap_or_else(|| now_sec.saturating_mul(1_000));
+    let verified = verify_delegation_credential(
+        delegation_vc,
+        effective_now_ms,
+        Some(sender_did),
+        Some(&act.actor_did),
+        Some(&subkey.id),
+    )?;
+    if verified.digest != act.delegation_digest {
+        return Err(CoseError::Manifest(
+            "ActorClaim delegation_digest mismatch".into(),
+        ));
+    }
+    if let Some(min_seq) = verified.min_manifest_seq
+        && sender_manifest.seq < min_seq
+    {
+        return Err(CoseError::Manifest(
+            "sender manifest seq is older than delegation min_manifest_seq".into(),
+        ));
+    }
+
+    let manifest_scopes = subkey.scopes.as_deref().filter(|s| !s.is_empty());
+    let effective_scopes = compute_effective_scopes(manifest_scopes, &verified.scopes);
+    let action_scope = required_action.unwrap_or(DelegationScope::EnvelopeSend);
+    if !effective_scopes.contains(&action_scope) {
+        return Err(CoseError::Manifest(format!(
+            "delegated agent lacks required scope: {action_scope:?}"
+        )));
+    }
+
+    if let Some(ref constraints) = verified.constraints {
+        if !matches_allowed_recipient(
+            recipient_did.as_str(),
+            recipient_aliases,
+            &constraints.allowed_recipients,
+        ) {
+            return Err(CoseError::Manifest(
+                "recipient is not permitted by AgentDelegationCredential constraints".into(),
+            ));
+        }
+        if !constraints.allowed_payload_kinds.is_empty()
+            && !constraints
+                .allowed_payload_kinds
+                .iter()
+                .any(|k| k == &payload.kind)
+        {
+            return Err(CoseError::Manifest(format!(
+                "payload kind '{}' is not permitted by AgentDelegationCredential constraints",
+                payload.kind
+            )));
+        }
+    }
+
+    let requires_approval = recipient_submission_policy
+        .and_then(|p| p.require_human_countersign_for_agents)
+        .unwrap_or(false)
+        || verified
+            .constraints
+            .as_ref()
+            .is_some_and(|c| c.require_human_countersign_for.contains(&action_scope));
+
+    let mut human_approved = false;
+    if let Some(ref approval) = act.human_approval {
+        let doc_digest = match doc_sha256 {
+            Some(hex_str) if !hex_str.is_empty() => Some(Digest32::from_str(hex_str)?),
+            _ => None,
+        };
+        verify_approval_attestation(
+            approval,
+            sender_did,
+            recipient_did,
+            doc_digest.as_ref(),
+            &verified.digest,
+        )?;
+        human_approved = true;
+    }
+    if requires_approval && !human_approved {
+        return Err(CoseError::Manifest(format!(
+            "human ApprovalAttestation countersignature required for {action_scope:?}"
+        )));
+    }
+
+    Ok(VerifiedActor::DelegatedAgent {
+        principal_did: sender_did.clone(),
+        actor_did: verified.actor_did,
+        actor_type: verified.actor_type,
+        agent_label: verified.agent_label,
+        signing_key_id: subkey.id.clone(),
+        delegation_digest: verified.digest,
+        effective_scopes,
+        human_approved,
+        runtime: act.runtime.clone(),
+    })
+}
+
+fn matches_allowed_claim_pattern(claim: &DcqlClaimSpec, patterns: &[String]) -> bool {
+    let full = format!("{}:{}", claim.namespace, claim.claim_name);
+    for raw in patterns {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p == full {
+            return true;
+        }
+        if let Some(prefix) = p.strip_suffix('*')
+            && p.ends_with(":*")
+            && full.starts_with(prefix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates a DCQL query against base OID4VP/My Number policy AND delegated AI agent constraints
+/// (Profile E × Profile D, matching `protocol/agent-oid4vp.ts::validateAgentOid4vpDcqlPolicy`).
+pub fn validate_agent_oid4vp_dcql_policy(
+    dcql_json: &str,
+    is_signed_request: bool,
+    statutory_basis: Option<&StatutoryBasis>,
+    enforce_agent_constraints: Option<&DelegationConstraints>,
+) -> Result<Vec<DcqlClaimSpec>, CoseError> {
+    let claims = validate_dcql_policy(dcql_json, is_signed_request, statutory_basis)?;
+    for spec in &claims {
+        if spec.namespace == "*" || spec.claim_name == "*" {
+            return Err(CoseError::Malformed(
+                "wildcard claims are forbidden in dcql_query".into(),
+            ));
+        }
+        if is_individual_number_claim(&spec.claim_name)
+            && let Some(c) = enforce_agent_constraints
+            && c.allow_statutory_individual_number != Some(true)
+        {
+            return Err(CoseError::Malformed(
+                "statutory_guard_blocked: agent delegation does not permit individual_number requests"
+                    .into(),
+            ));
+        }
+        if let Some(c) = enforce_agent_constraints
+            && !c.allowed_oid4vp_claims.is_empty()
+            && !matches_allowed_claim_pattern(spec, &c.allowed_oid4vp_claims)
+        {
+            return Err(CoseError::Malformed(format!(
+                "claim_not_permitted_by_delegation: {}:{}",
+                spec.namespace, spec.claim_name
+            )));
+        }
+    }
+    Ok(claims)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct IsolatedPiiRecord {
+    pub vault_ref: String,
+    pub namespace: String,
+    pub claim_name: String,
+    pub doc_type: String,
+    pub value: Value,
+    pub isolated_at: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RedactedMdocDocument {
+    pub doc_type: String,
+    pub claims: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+    pub redacted_claim_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RedactedMdocResult {
+    pub redacted_documents: Vec<RedactedMdocDocument>,
+    pub isolated_pii: Vec<IsolatedPiiRecord>,
+}
+
+/// Isolates statutory Individual Number (My Number) claims so raw values NEVER enter LLM context
+/// (matching `protocol/agent-oid4vp.ts::redactSensitiveMdocClaimsForLlm`).
+pub fn redact_sensitive_mdoc_claims_for_llm(
+    documents: &[VerifiedMdocDocument],
+    now_sec: u64,
+) -> RedactedMdocResult {
+    let mut isolated_pii = Vec::new();
+    let mut redacted_documents = Vec::with_capacity(documents.len());
+    for doc in documents {
+        let mut safe_claims: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        let mut redacted_claim_count = 0usize;
+        for (ns, ns_claims) in &doc.claims {
+            let mut safe_ns: BTreeMap<String, Value> = BTreeMap::new();
+            for (claim_name, val) in ns_claims {
+                if is_individual_number_claim(claim_name) {
+                    let mut rnd = [0u8; 12];
+                    OsRng.fill_bytes(&mut rnd);
+                    let vault_ref = format!("pii_{}", hex::encode(rnd));
+                    isolated_pii.push(IsolatedPiiRecord {
+                        vault_ref: vault_ref.clone(),
+                        namespace: ns.clone(),
+                        claim_name: claim_name.clone(),
+                        doc_type: doc.doc_type.clone(),
+                        value: val.clone(),
+                        isolated_at: now_sec,
+                    });
+                    safe_ns.insert(
+                        claim_name.clone(),
+                        serde_json::json!({
+                            "redacted": true,
+                            "reason": "statutory_pii_isolated_from_llm",
+                            "vault_ref": vault_ref,
+                        }),
+                    );
+                    redacted_claim_count += 1;
+                } else {
+                    safe_ns.insert(claim_name.clone(), val.clone());
+                }
+            }
+            safe_claims.insert(ns.clone(), safe_ns);
+        }
+        redacted_documents.push(RedactedMdocDocument {
+            doc_type: doc.doc_type.clone(),
+            claims: safe_claims,
+            valid_from: doc.valid_from.clone(),
+            valid_until: doc.valid_until.clone(),
+            redacted_claim_count,
+        });
+    }
+    RedactedMdocResult {
+        redacted_documents,
+        isolated_pii,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Oid4vpHolderTriageResult {
+    pub policy_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+    pub protocol: String,
+    pub client_id: String,
+    pub is_signed_request: bool,
+    pub requested_claims: Vec<DcqlClaimSpec>,
+    pub requests_individual_number: bool,
+    pub has_statutory_basis: bool,
+    pub escalation_required: bool,
+    pub action_hint: String,
+}
+
+/// Holder-side incoming `oid4vp.request` triage matching `protocol/agent-oid4vp.ts::triageIncomingOid4vpRequest`.
+pub fn triage_incoming_oid4vp_request(payload_json: &str) -> Oid4vpHolderTriageResult {
+    let parsed: Value = match serde_json::from_str(payload_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return Oid4vpHolderTriageResult {
+                policy_valid: false,
+                rejection_reason: Some(format!("invalid_json: {e}")),
+                protocol: String::new(),
+                client_id: String::new(),
+                is_signed_request: false,
+                requested_claims: Vec::new(),
+                requests_individual_number: false,
+                has_statutory_basis: false,
+                escalation_required: true,
+                action_hint: "reject_policy_violation".into(),
+            };
+        }
+    };
+    let protocol = parsed
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("openid4vp-v1-unsigned")
+        .to_string();
+    let client_id = parsed
+        .get("client_id")
+        .or_else(|| parsed.get("clientId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let signed_jwt = parsed
+        .get("signed_request_jwt")
+        .or_else(|| parsed.get("signedRequestJwt"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let is_signed_request = protocol == "openid4vp-v1-signed" && signed_jwt.is_some();
+    let dcql_json = match parsed
+        .get("dcql_query_json")
+        .or_else(|| parsed.get("dcqlQueryJson"))
+    {
+        Some(Value::String(s)) => s.clone(),
+        _ => match parsed.get("dcql_query") {
+            Some(v) => v.to_string(),
+            None => String::new(),
+        },
+    };
+    let statutory_basis: Option<StatutoryBasis> = parsed
+        .get("statutory_basis")
+        .or_else(|| parsed.get("statutoryBasis"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let has_statutory_basis = statutory_basis.is_some();
+
+    match validate_agent_oid4vp_dcql_policy(
+        &dcql_json,
+        is_signed_request,
+        statutory_basis.as_ref(),
+        None,
+    ) {
+        Ok(claims) => {
+            let requests_individual_number = claims
+                .iter()
+                .any(|c| is_individual_number_claim(&c.claim_name));
+            Oid4vpHolderTriageResult {
+                policy_valid: true,
+                rejection_reason: None,
+                protocol,
+                client_id,
+                is_signed_request,
+                requested_claims: claims,
+                requests_individual_number,
+                has_statutory_basis,
+                escalation_required: true,
+                action_hint: "escalate_to_mobile_digital_credentials_api".into(),
+            }
+        }
+        Err(e) => Oid4vpHolderTriageResult {
+            policy_valid: false,
+            rejection_reason: Some(e.to_string()),
+            protocol,
+            client_id,
+            is_signed_request,
+            requested_claims: Vec::new(),
+            requests_individual_number: dcql_json.contains("individual_number")
+                || dcql_json.contains("my_number"),
+            has_statutory_basis,
+            escalation_required: true,
+            action_hint: "reject_policy_violation".into(),
+        },
+    }
 }
 
 #[cfg(test)]

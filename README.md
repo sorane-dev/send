@@ -93,9 +93,9 @@ optional profiles independently:
 
 | Stack | Path | Scope |
 | :--- | :--- | :--- |
-| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/firebase`](deploy/firebase) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, Cloudflare Worker/DO/R2, Firebase adapters |
-| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite relay, `send-client` CLI, `send-crypto` (including `social_graph`, `delegation`, `mdoc`), UniFFI bindings |
-| **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph |
+| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/firebase`](deploy/firebase) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, Firestore KVS, Cloudflare Worker/DO/R2, Firebase adapters |
+| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & Firestore KVS relay (with TEE foundation), `send-client` CLI, `send-crypto` (including `social_graph`, `delegation`, `mdoc`), UniFFI bindings |
+| **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph, Profile E delegation |
 | **Android / Kotlin SDK & App** | [`sdk/android/`](sdk/android) | Kotlin/Coroutines SDK, Compose app, NFC physical ID/passport reader, Passkey PRF vault, OID4VP/DC API, Social Graph, Profile E HITL |
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
 | **Web PWA** | [`site/app/`](site/app/index.html) | Static browser client built to `dist/app/` with Passkey PRF vault, S3 bucket management, and HITL delegation modal |
@@ -251,6 +251,7 @@ assumed the full inbox would be returned in one response.
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
 - [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)
 - [DID and name resolution design](docs/design/did-name-resolution.md)
+- [KVS backend, immutable containers, and Confidential Computing design](docs/design/kvs-stateless-containers.md)
 - [Custom S3 storage and streaming transfers](docs/design/custom-s3-storage.md)
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](docs/design/oid4vp-mdoc-dc-api.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)

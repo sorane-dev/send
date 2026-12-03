@@ -54,9 +54,9 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 
 | 実装 | パス | 範囲 |
 | :--- | :--- | :--- |
-| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/firebase`](../deploy/firebase) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・Cloudflare Worker/DO/R2・Firebase アダプター |
-| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite リレー、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` 含む）、UniFFI バインディング |
-| **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph |
+| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/firebase`](../deploy/firebase) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・Firestore KVS・Cloudflare Worker/DO/R2・Firebase アダプター |
+| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite & Firestore KVS リレー（TEE 基盤含む）、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` 含む）、UniFFI バインディング |
+| **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph、Profile E 代理委任 |
 | **Android / Kotlin SDK・アプリ** | [`sdk/android/`](../sdk/android) | Kotlin/Coroutines SDK、Compose アプリ、NFC IC 書類/旅券読取、Passkey PRF Vault、OID4VP/DC API、Social Graph、Profile E HITL |
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
 | **Web PWA** | [`site/app/`](../site/app/index.html) | `dist/app/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル） |
@@ -76,6 +76,7 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 - [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)
 - [DID 管理モデル・Pairwise Spam 対策・Social Graph 設計書](design/did-management-and-social-graph-ja.md)
 - [DID 名前解決設計書](design/did-name-resolution-ja.md)
+- [KVS バックエンド・Immutable コンテナ・Confidential Computing](design/kvs-stateless-containers-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API（英語）](design/oid4vp-mdoc-dc-api.md)
 - [エージェント委任・CLI・MCP・Skills 設計書](design/agent-delegation-and-mcp-ja.md)

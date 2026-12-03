@@ -1,0 +1,28 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "sdd_kv",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "pk", "order": "ASCENDING" },
+        { "fieldPath": "sk", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "sdd_kv",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "pk", "order": "ASCENDING" },
+        { "fieldPath": "sk", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "sdd_kv",
+      "fieldPath": "expireAt",
+      "ttl": true,
+      "indexes": []
+    }
+  ]
+}

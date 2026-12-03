@@ -111,6 +111,97 @@ impl Es256SigningKeyPair {
         let sig: Signature = sk.sign(msg);
         Ok(sig.to_bytes().to_vec())
     }
+
+    /// Loads an ES256 signing key pair from raw JSON or base64url-encoded JSON.
+    /// Accepts either a flat P-256 private JWK (`{kty, crv, x, y, d}`) or the TypeScript
+    /// `RelaySigningKeyPair` wrapper (`{did, publicJwk, privateJwk}`).
+    pub fn from_private_jwk_json(raw: &str) -> Result<Self, CoseError> {
+        let trimmed = raw.trim();
+        let decoded_bytes = if trimmed.starts_with('{') {
+            trimmed.as_bytes().to_vec()
+        } else {
+            Base64UrlUnpadded::decode_vec(trimmed).map_err(|_| CoseError::CryptoFailed)?
+        };
+        let val: serde_json::Value =
+            serde_json::from_slice(&decoded_bytes).map_err(|_| CoseError::CryptoFailed)?;
+        let jwk = val.get("privateJwk").unwrap_or(&val);
+        let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+        let crv = jwk.get("crv").and_then(|v| v.as_str()).unwrap_or("");
+        let d_b64 = jwk
+            .get("d")
+            .and_then(|v| v.as_str())
+            .ok_or(CoseError::CryptoFailed)?;
+        if kty != "EC" || crv != "P-256" {
+            return Err(CoseError::CryptoFailed);
+        }
+        let mut d_vec =
+            Base64UrlUnpadded::decode_vec(d_b64).map_err(|_| CoseError::CryptoFailed)?;
+        if d_vec.len() != 32 {
+            d_vec.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        let mut secret_bytes = [0u8; 32];
+        secret_bytes.copy_from_slice(&d_vec);
+        d_vec.zeroize();
+
+        let sk = SigningKey::from_slice(&secret_bytes).map_err(|_| CoseError::CryptoFailed)?;
+        let vk = VerifyingKey::from(&sk);
+        let point = vk.to_sec1_point(false);
+        let x =
+            Base64UrlUnpadded::encode_string(point.x().ok_or(CoseError::CryptoFailed)?.as_slice());
+        let y =
+            Base64UrlUnpadded::encode_string(point.y().ok_or(CoseError::CryptoFailed)?.as_slice());
+        if let Some(given_x) = jwk.get("x").and_then(|v| v.as_str())
+            && given_x != x
+        {
+            secret_bytes.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        if let Some(given_y) = jwk.get("y").and_then(|v| v.as_str())
+            && given_y != y
+        {
+            secret_bytes.zeroize();
+            return Err(CoseError::CryptoFailed);
+        }
+        let public_jwk = PublicJwk::Ec {
+            crv: "P-256".into(),
+            x,
+            y,
+            kid: None,
+        };
+        let did = DidJwk::from_public_jwk(&public_jwk)?;
+        Ok(Self {
+            did,
+            public_jwk,
+            secret_bytes,
+        })
+    }
+
+    /// Exports the key pair in the TypeScript-compatible `RelaySigningKeyPair` JSON format.
+    pub fn to_relay_signing_key_json(&self) -> Result<String, CoseError> {
+        let PublicJwk::Ec { x, y, .. } = &self.public_jwk else {
+            return Err(CoseError::CryptoFailed);
+        };
+        let mut d = Base64UrlUnpadded::encode_string(&self.secret_bytes);
+        let payload = serde_json::json!({
+            "did": self.did.as_str(),
+            "publicJwk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": x,
+                "y": y,
+            },
+            "privateJwk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": x,
+                "y": y,
+                "d": d,
+            }
+        });
+        d.zeroize();
+        serde_json::to_string(&payload).map_err(|_| CoseError::CryptoFailed)
+    }
 }
 
 pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
@@ -543,8 +634,73 @@ fn build_external_aad(
     Ok(encode_cbor(&Value::Array(fields))?)
 }
 
+/// Delegated signing context for sealing a delivery envelope on behalf of a Principal (Profile E).
+pub struct DelegatedSigner<'a> {
+    pub principal_did: &'a DidJwk,
+    pub signing_key: &'a Es256SigningKeyPair,
+    /// Manifest signing subkey id (e.g. `"#agent-1"` or full `"did:jwk:...#agent-1"`).
+    pub signing_key_id: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn seal_delivery_envelope_with_signer(
+    signer: &DelegatedSigner<'_>,
+    recipient_manifest: &EndpointManifest,
+    doc_id: &str,
+    content_type: &str,
+    payload: &DeliveryPayload,
+    doc_sha256: Option<&str>,
+    now_sec: u64,
+) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
+    let full_kid = if signer
+        .signing_key_id
+        .starts_with(signer.principal_did.as_str())
+    {
+        signer.signing_key_id.to_string()
+    } else {
+        format!("{}{}", signer.principal_did, signer.signing_key_id)
+    };
+    seal_delivery_envelope_inner(
+        signer.principal_did,
+        signer.signing_key,
+        &full_kid,
+        recipient_manifest,
+        doc_id,
+        content_type,
+        payload,
+        doc_sha256,
+        now_sec,
+    )
+}
+
 pub fn seal_delivery_envelope(
     sender: &Es256SigningKeyPair,
+    recipient_manifest: &EndpointManifest,
+    doc_id: &str,
+    content_type: &str,
+    payload: &DeliveryPayload,
+    doc_sha256: Option<&str>,
+    now_sec: u64,
+) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
+    let root_kid = format!("{}#root", sender.did);
+    seal_delivery_envelope_inner(
+        &sender.did,
+        sender,
+        &root_kid,
+        recipient_manifest,
+        doc_id,
+        content_type,
+        payload,
+        doc_sha256,
+        now_sec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_delivery_envelope_inner(
+    sender_did: &DidJwk,
+    signing_key: &Es256SigningKeyPair,
+    kid: &str,
     recipient_manifest: &EndpointManifest,
     doc_id: &str,
     content_type: &str,
@@ -555,7 +711,7 @@ pub fn seal_delivery_envelope(
     verify_signed_manifest(recipient_manifest, now_sec)?;
 
     let external_aad = build_external_aad(
-        &sender.did,
+        sender_did,
         &recipient_manifest.subject_did,
         doc_id,
         content_type,
@@ -576,14 +732,14 @@ pub fn seal_delivery_envelope(
         serde_json::to_vec(&wire).map_err(|e| CoseError::Malformed(e.to_string()))?;
     let sign1_bytes = sign_cose_sign1(
         &payload_json,
-        sender,
-        &format!("{}#root", sender.did),
+        signing_key,
+        kid,
         &external_aad,
         vec![
             (Value::Text("iat".into()), Value::Integer(now_sec.into())),
             (
                 Value::Text("sender_did".into()),
-                Value::Text(sender.did.as_str().into()),
+                Value::Text(sender_did.as_str().into()),
             ),
         ],
     )?;
@@ -685,7 +841,7 @@ pub fn seal_delivery_envelope(
                 (Value::Integer(5.into()), Value::Bytes(enc_iv.to_vec())),
                 (
                     Value::Text("sender_did".into()),
-                    Value::Text(sender.did.as_str().into()),
+                    Value::Text(sender_did.as_str().into()),
                 ),
                 (
                     Value::Text("recipient_did".into()),
@@ -776,6 +932,66 @@ pub struct OpenedEnvelope {
     pub payload: DeliveryPayload,
 }
 
+/// Options for opening an envelope with sender manifest subkey & Profile E actor verification.
+pub struct OpenEnvelopeOptions<'a> {
+    pub sender_manifest: Option<&'a EndpointManifest>,
+    pub recipient_aliases: &'a [&'a str],
+    pub recipient_submission_policy: Option<&'a send_types::SubmissionPolicy>,
+    pub required_action: Option<send_types::DelegationScope>,
+    pub doc_sha256: Option<&'a str>,
+    pub now_sec: u64,
+    pub now_ms: Option<u64>,
+}
+
+impl<'a> OpenEnvelopeOptions<'a> {
+    pub fn new(now_sec: u64) -> Self {
+        Self {
+            sender_manifest: None,
+            recipient_aliases: &[],
+            recipient_submission_policy: None,
+            required_action: None,
+            doc_sha256: None,
+            now_sec,
+            now_ms: None,
+        }
+    }
+}
+
+pub struct OpenedEnvelopeWithActor {
+    pub envelope: OpenedEnvelope,
+    pub actor: crate::delegation::VerifiedActor,
+}
+
+fn extract_cose_sign1_kid(cose_bytes: &[u8]) -> Result<Option<String>, CoseError> {
+    let val = decode_cbor_exact(cose_bytes)?;
+    let Value::Tag(COSE_SIGN1_TAG, inner) = val else {
+        return Err(CoseError::Malformed("expected COSE_Sign1 tag 18".into()));
+    };
+    let Value::Array(arr) = *inner else {
+        return Err(CoseError::Malformed("expected COSE_Sign1 array".into()));
+    };
+    if arr.len() != 4 {
+        return Err(CoseError::Malformed(
+            "COSE_Sign1 must have 4 elements".into(),
+        ));
+    }
+    let Value::Bytes(protected_bytes) = &arr[0] else {
+        return Err(CoseError::Malformed("invalid protected header".into()));
+    };
+    let Value::Map(pmap) = decode_cbor_exact(protected_bytes)? else {
+        return Err(CoseError::Malformed("protected header must be map".into()));
+    };
+    let kid = pmap
+        .iter()
+        .find(|(k, _)| k == &Value::Integer(4.into()))
+        .and_then(|(_, v)| match v {
+            Value::Bytes(b) => String::from_utf8(b.clone()).ok(),
+            Value::Text(s) => Some(s.clone()),
+            _ => None,
+        });
+    Ok(kid)
+}
+
 pub fn open_delivery_envelope(
     cose_bytes: &[u8],
     recipient_keys: &[&EncryptionPrivateKey],
@@ -783,6 +999,26 @@ pub fn open_delivery_envelope(
     doc_sha256: Option<&str>,
     now_sec: u64,
 ) -> Result<OpenedEnvelope, CoseError> {
+    let mut opts = OpenEnvelopeOptions::new(now_sec);
+    opts.doc_sha256 = doc_sha256;
+    Ok(open_delivery_envelope_with_manifest(
+        cose_bytes,
+        recipient_keys,
+        expected_recipient_did,
+        &opts,
+    )?
+    .envelope)
+}
+
+pub fn open_delivery_envelope_with_manifest(
+    cose_bytes: &[u8],
+    recipient_keys: &[&EncryptionPrivateKey],
+    expected_recipient_did: &DidJwk,
+    opts: &OpenEnvelopeOptions<'_>,
+) -> Result<OpenedEnvelopeWithActor, CoseError> {
+    let now_sec = opts.now_sec;
+    let doc_sha256 = opts.doc_sha256;
+
     let hash: [u8; 32] = Sha256::digest(cose_bytes).into();
     let envelope_id = EnvelopeId(Digest32::from_bytes(hash));
 
@@ -958,7 +1194,39 @@ pub fn open_delivery_envelope(
     cek.zeroize();
 
     let sign1_bytes = decompress_envelope_payload(&compressed)?;
-    let sender_pub = sender_did.decode_public_jwk()?;
+    let sign1_kid = extract_cose_sign1_kid(&sign1_bytes)?;
+    let root_kid = format!("{sender_did}#root");
+    let (sender_pub, matched_subkey) = match sign1_kid.as_deref() {
+        None => (sender_did.decode_public_jwk()?, None),
+        Some(k) if k == root_kid || k == "#root" => (sender_did.decode_public_jwk()?, None),
+        Some(k) => {
+            let manifest = opts.sender_manifest.ok_or_else(|| {
+                CoseError::Manifest(format!(
+                    "sender manifest required to verify operational subkey {k}"
+                ))
+            })?;
+            verify_signed_manifest(manifest, now_sec)?;
+            if manifest.subject_did != sender_did {
+                return Err(CoseError::Manifest(
+                    "sender manifest subject_did mismatch".into(),
+                ));
+            }
+            let subkey = manifest
+                .signing_keys
+                .iter()
+                .find(|sk| sk.id == k || format!("{sender_did}{}", sk.id) == k)
+                .ok_or_else(|| {
+                    CoseError::Manifest(format!("revoked or unknown sender signing subkey: {k}"))
+                })?;
+            if let Some(exp) = subkey.expires_at
+                && exp <= now_sec
+            {
+                return Err(CoseError::Expired);
+            }
+            (subkey.public_key_jwk.clone(), Some(subkey))
+        }
+    };
+
     let verified = verify_cose_sign1(&sign1_bytes, &sender_pub, &external_aad)?;
     let inner_sender = verified
         .unprotected
@@ -997,13 +1265,43 @@ pub fn open_delivery_envelope(
         return Err(CoseError::Expired);
     }
 
-    Ok(OpenedEnvelope {
-        envelope_id,
-        sender_did,
-        recipient_did,
-        doc_id,
-        content_type,
-        payload,
+    let actor = if let (Some(subkey), Some(manifest)) = (matched_subkey, opts.sender_manifest) {
+        let blob_sha_hex = match &payload.body {
+            send_types::DeliveryBody::Blob { blob_ref } => Some(blob_ref.plain_sha256.0.to_hex()),
+            _ => None,
+        };
+        let effective_doc_sha = doc_sha256.or(blob_sha_hex.as_deref());
+        crate::delegation::verify_delegated_actor_for_envelope(
+            &sender_did,
+            &recipient_did,
+            opts.recipient_aliases,
+            sign1_kid.as_deref().unwrap_or(&subkey.id),
+            subkey,
+            &payload,
+            effective_doc_sha,
+            manifest,
+            opts.recipient_submission_policy,
+            opts.required_action,
+            now_sec,
+            opts.now_ms,
+        )?
+    } else {
+        crate::delegation::VerifiedActor::Principal {
+            principal_did: sender_did.clone(),
+            signing_key_id: sign1_kid.unwrap_or(root_kid),
+        }
+    };
+
+    Ok(OpenedEnvelopeWithActor {
+        envelope: OpenedEnvelope {
+            envelope_id,
+            sender_did,
+            recipient_did,
+            doc_id,
+            content_type,
+            payload,
+        },
+        actor,
     })
 }
 
@@ -1483,5 +1781,221 @@ mod tests {
         let mut same = cert;
         same.new_did = same.old_did.clone();
         assert!(verify_key_succession(&same).is_err());
+    }
+
+    #[test]
+    fn delegated_agent_envelope_roundtrip_hitl_and_revocation() {
+        use crate::delegation::{
+            VerifiedActor, compute_delegation_digest, issue_approval_attestation,
+            issue_delegation_credential,
+        };
+        use send_types::{
+            ActorClaim, ActorType, AgentDelegationSubject, DelegationConstraints, DelegationScope,
+            ManifestSigningKey, SubmissionPolicy,
+        };
+
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let agent = Es256SigningKeyPair::generate().unwrap();
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+        let rec_xwing = EncryptionPrivateKey::generate_xwing("#enc-xwing");
+        let now = 1_800_000_000u64;
+        let now_ms = now * 1_000;
+
+        let make_manifest = |owner: &Es256SigningKeyPair,
+                             seq: u64,
+                             enc_keys: Vec<ManifestEncryptionKey>,
+                             signing_keys: Vec<ManifestSigningKey>| {
+            sign_manifest(
+                EndpointManifest {
+                    schema: "sorane.delivery.manifest.v2".into(),
+                    subject_did: owner.did.clone(),
+                    seq,
+                    updated_at: now,
+                    expires_at: now + 86_400,
+                    encryption_keys: enc_keys,
+                    signing_keys,
+                    successor: None,
+                    submission_policy: None,
+                    relays: vec![RelayEndpoint {
+                        priority: 1,
+                        url: "https://relay.example.jp/api/delivery/v1".into(),
+                        provider: "govcloud".into(),
+                    }],
+                    proof: None,
+                },
+                owner,
+            )
+            .unwrap()
+        };
+
+        let rec_manifest = make_manifest(
+            &recipient,
+            1,
+            vec![ManifestEncryptionKey {
+                id: rec_xwing.id().into(),
+                alg: rec_xwing.alg_name().into(),
+                status: None,
+                decrypt_only_until: None,
+                holder_label: None,
+                role: None,
+                public_key_jwk: rec_xwing.public_jwk().clone(),
+            }],
+            vec![],
+        );
+
+        let principal_xwing = EncryptionPrivateKey::generate_xwing("#sender-enc");
+        let principal_enc_entry = ManifestEncryptionKey {
+            id: principal_xwing.id().into(),
+            alg: principal_xwing.alg_name().into(),
+            status: None,
+            decrypt_only_until: None,
+            holder_label: None,
+            role: None,
+            public_key_jwk: principal_xwing.public_jwk().clone(),
+        };
+
+        let sender_manifest = make_manifest(
+            &principal,
+            2,
+            vec![principal_enc_entry.clone()],
+            vec![ManifestSigningKey {
+                id: "#agent-1".into(),
+                alg: "ES256".into(),
+                actor_type: Some(ActorType::AiAgent),
+                actor_did: Some(agent.did.clone()),
+                agent_label: Some("filing-bot".into()),
+                scopes: Some(vec![DelegationScope::EnvelopeSend]),
+                expires_at: Some(now + 3600),
+                public_key_jwk: agent.public_jwk.clone(),
+            }],
+        );
+
+        let vc = issue_delegation_credential(
+            &principal,
+            AgentDelegationSubject {
+                id: agent.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-1".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "filing-bot".into(),
+                scopes: vec![DelegationScope::EnvelopeSend],
+                constraints: Some(DelegationConstraints {
+                    require_human_countersign_for: vec![DelegationScope::EnvelopeSend],
+                    ..Default::default()
+                }),
+                min_manifest_seq: Some(2),
+                parent_delegation: None,
+            },
+            None,
+            now_ms - 10_000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        let digest = compute_delegation_digest(&vc).unwrap();
+        let signer = DelegatedSigner {
+            principal_did: &principal.did,
+            signing_key: &agent,
+            signing_key_id: "#agent-1",
+        };
+
+        // 1. Missing HITL countersignature must be rejected
+        let payload_no_hitl = DeliveryPayload {
+            kind: "text".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: "draft submission".into(),
+            },
+            expires_at: None,
+            act: Some(ActorClaim {
+                actor_type: ActorType::AiAgent,
+                actor_did: agent.did.clone(),
+                on_behalf_of: principal.did.clone(),
+                signing_key_id: "#agent-1".into(),
+                delegation_digest: digest,
+                delegation_vc: Some(vc.clone()),
+                runtime: None,
+                human_approval: None,
+            }),
+        };
+        let (_, cose_no_hitl) = seal_delivery_envelope_with_signer(
+            &signer,
+            &rec_manifest,
+            "doc-hitl",
+            "application/json",
+            &payload_no_hitl,
+            None,
+            now,
+        )
+        .unwrap();
+        let mut opts = OpenEnvelopeOptions::new(now);
+        opts.sender_manifest = Some(&sender_manifest);
+        opts.required_action = Some(DelegationScope::EnvelopeSend);
+        assert!(
+            open_delivery_envelope_with_manifest(
+                &cose_no_hitl,
+                &[&rec_xwing],
+                &recipient.did,
+                &opts
+            )
+            .is_err()
+        );
+
+        // 2. With valid Principal HITL ApprovalAttestation -> VerifiedActor::DelegatedAgent
+        let doc_sha = Digest32::from_bytes([0xab; 32]);
+        let doc_sha_hex = doc_sha.to_hex();
+        let approval =
+            issue_approval_attestation(&principal, recipient.did.clone(), doc_sha, digest, now_ms)
+                .unwrap();
+        let mut payload_ok = payload_no_hitl;
+        payload_ok.act.as_mut().unwrap().human_approval = Some(approval);
+        let (_, cose_ok) = seal_delivery_envelope_with_signer(
+            &signer,
+            &rec_manifest,
+            "doc-hitl",
+            "application/json",
+            &payload_ok,
+            Some(&doc_sha_hex),
+            now,
+        )
+        .unwrap();
+        opts.doc_sha256 = Some(&doc_sha_hex);
+        let opened =
+            open_delivery_envelope_with_manifest(&cose_ok, &[&rec_xwing], &recipient.did, &opts)
+                .unwrap();
+        assert_eq!(opened.envelope.sender_did, principal.did);
+        match opened.actor {
+            VerifiedActor::DelegatedAgent {
+                principal_did,
+                actor_did,
+                human_approved,
+                ..
+            } => {
+                assert_eq!(principal_did, principal.did);
+                assert_eq!(actor_did, agent.did);
+                assert!(human_approved);
+            }
+            other => panic!("expected DelegatedAgent, got {other:?}"),
+        }
+
+        // 3. Recipient submission_policy blocking delegated agents must reject
+        let block_policy = SubmissionPolicy {
+            allow_delegated_agents: Some(false),
+            ..Default::default()
+        };
+        opts.recipient_submission_policy = Some(&block_policy);
+        assert!(
+            open_delivery_envelope_with_manifest(&cose_ok, &[&rec_xwing], &recipient.did, &opts)
+                .is_err()
+        );
+
+        // 4. Revoking subkey from sender_manifest immediately rejects
+        let revoked_manifest = make_manifest(&principal, 3, vec![principal_enc_entry], vec![]);
+        opts.recipient_submission_policy = None;
+        opts.sender_manifest = Some(&revoked_manifest);
+        assert!(
+            open_delivery_envelope_with_manifest(&cose_ok, &[&rec_xwing], &recipient.did, &opts)
+                .is_err()
+        );
     }
 }

@@ -30,6 +30,8 @@ In addition to Core COSE envelopes, TOFU (`tofu.go`), SSRF guards (`ssrf.go`),
   orthogonal LWW mute ([design](../../docs/design/did-management-and-social-graph.md)).
 - **OID4VP Pull/Push verification (`oid4vp.go`)**: replay-protected nonce,
   audience, holder key binding, and policy checks.
+- **Profile E delegation & audit (`delegation.go`)**: `AgentDelegationCredential`,
+  delegated session & approval verification, JAR signing, and audit chain parity.
 
 ## Cryptography & Dependencies
 

@@ -737,7 +737,7 @@ const TENANT_JWT_REPLAY_CACHE_MAX = 10_000;
 
 /** Remembers used jti values until their token expires. `claim` returns false when the key was already used. */
 export interface TenantJwtReplayCache {
-  claim(key: string, expiresAtSec: number, nowSec: number): boolean;
+  claim(key: string, expiresAtSec: number, nowSec: number): boolean | Promise<boolean>;
 }
 
 // Per isolate: a token replayed to another isolate within its (at most 5-minute) lifetime is not caught.
@@ -831,7 +831,7 @@ export async function verifyTenantBearerJwt(input: {
     if (!sigOk) return null;
     // Only signed tokens reach the cache, so nobody but the issuer can fill it.
     const cache = input.replayCache ?? defaultTenantJwtReplayCache;
-    if (!cache.claim(`${normalizedIss}\n${claims.jti as string}`, exp + TENANT_JWT_CLOCK_SKEW_SEC, nowSec)) return null;
+    if (!await cache.claim(`${normalizedIss}\n${claims.jti as string}`, exp + TENANT_JWT_CLOCK_SKEW_SEC, nowSec)) return null;
     return {
       issuer: normalizedIss,
       sub: typeof claims.sub === 'string' ? claims.sub : undefined,
