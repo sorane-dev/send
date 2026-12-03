@@ -1,0 +1,295 @@
+use clap::Parser;
+use log::{error, info, warn};
+use simplelog::{CombinedLogger, TermLogger};
+use std::path::PathBuf;
+
+use passauf::session::{
+    self, AccessKey, Authentication, ChipAuthentication, ReadOptions, SessionError,
+};
+use passauf::smartcard_abstractions::ReaderInterface;
+use passauf::types::MRZ;
+
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct CliArgs {
+    /// Write the document's files out (path optional, defaults to the current directory)
+    ///
+    /// Was --dump, which is kept working but no longer advertised: "dumping a passport"
+    /// describes the same act rather less kindly than it deserves.
+    #[arg(
+        long = "export",
+        alias = "dump",
+        value_name = "PATH",
+        default_missing_value = ".",
+        value_parser = clap::value_parser!(PathBuf),
+        num_args = 0..=1
+    )]
+    dump_path: Option<PathBuf>,
+
+    /// Path of the reader to use.
+    #[arg(short = 'p', long, value_name = "PATH")]
+    reader: Option<String>,
+
+    /// Reader backend interface to use.
+    #[arg(short = 'i', long, value_name = "proxmark/pcsc", ignore_case = true, default_value_t = ReaderInterface::PCSC)]
+    backend: ReaderInterface,
+
+    /// Date of birth, YYMMDD (Requires DoE and Doc Number, mutually exclusive with CAN)
+    #[arg(
+        short = 'b',
+        long = "dob",
+        value_name = "YYMMDD",
+        required_unless_present_any = ["card_access_number", "mrz_lines"]
+    )]
+    date_of_birth: Option<String>,
+
+    /// Date of document expiry, YYMMDD (Requires DoB and Doc Number, mutually exclusive with CAN)
+    #[arg(
+        short = 'e',
+        long = "doe",
+        value_name = "YYMMDD",
+        required_unless_present_any = ["card_access_number", "mrz_lines"]
+    )]
+    date_of_expiry: Option<String>,
+
+    /// Document number (Requires DoB and DoE, mutually exclusive with CAN)
+    #[arg(
+        short = 'n',
+        long = "num",
+        required_unless_present_any = ["card_access_number", "mrz_lines"]
+    )]
+    document_number: Option<String>,
+
+    /// The machine readable zone, which supplies DoB, DoE and Doc Number by itself.
+    ///
+    /// Pass one line per flag, or one flag holding every line, so pasting works.
+    #[arg(
+        short = 'm',
+        long = "mrz",
+        value_name = "LINE",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["document_number", "date_of_birth", "date_of_expiry", "card_access_number"]
+    )]
+    mrz_lines: Vec<String>,
+
+    /// Card Access Number (PACE-only, mutually exclusive with DoB, DoE and Doc Number)
+    #[arg(short = 'c', long = "can", required_unless_present_any=["date_of_birth", "date_of_expiry", "document_number", "mrz_lines"])]
+    card_access_number: Option<String>,
+
+    /// Log level (trace/debug/info/warn/error)
+    #[arg(long = "level", ignore_case = true, default_value_t = simplelog::LevelFilter::Info)]
+    log_level: simplelog::LevelFilter,
+}
+
+impl CliArgs {
+    /// Turn the flags into the one thing that unlocks the document.
+    ///
+    /// clap has already enforced that exactly one of a CAN, an MRZ, or all three of the
+    /// fields an MRZ would have supplied is present, which is what makes the unwraps here
+    /// safe. Only the MRZ can still fail, by not being one.
+    fn access_key(&self) -> Option<AccessKey> {
+        if let Some(card_access_number) = &self.card_access_number {
+            return Some(AccessKey::Can(card_access_number.clone()));
+        }
+
+        if !self.mrz_lines.is_empty() {
+            // Splitting on newlines lets one flag carry a pasted MRZ, and costs nothing
+            // when each line arrived in its own flag.
+            let lines: Vec<String> = self
+                .mrz_lines
+                .iter()
+                .flat_map(|value| value.lines())
+                .map(|line| line.to_string())
+                .collect();
+            let mrz = match MRZ::from_recognized_lines(&lines) {
+                Ok(mrz) => mrz,
+                Err(failure) => {
+                    error!("<red>{}</>", failure);
+                    return None;
+                }
+            };
+            return Some(AccessKey::Mrz {
+                document_number: mrz.document_number().clone(),
+                date_of_birth: mrz.date_of_birth().clone(),
+                date_of_expiry: mrz.date_of_expiry().clone(),
+            });
+        }
+
+        return Some(AccessKey::Mrz {
+            document_number: self.document_number.clone().unwrap(),
+            date_of_birth: self.date_of_birth.clone().unwrap(),
+            date_of_expiry: self.date_of_expiry.clone().unwrap(),
+        });
+    }
+}
+
+/// Summarize what the hash check established, once every file has been read.
+fn print_integrity_summary(integrity: &session::Integrity) {
+    if !integrity.security_object_read {
+        return;
+    }
+
+    if integrity.checked.is_empty() {
+        warn!("No data group hashes could be checked against EF.SOD.");
+    } else if integrity.mismatched.is_empty() && !integrity.uncovered.is_empty() {
+        warn!(
+            "{} data group hashes match EF.SOD, but EF.SOD has no hash for {}, so nothing \
+             vouches for {}.",
+            integrity.checked.len(),
+            integrity
+                .uncovered
+                .iter()
+                .map(|number| format!("DG{}", number))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if integrity.uncovered.len() == 1 {
+                "it"
+            } else {
+                "them"
+            }
+        );
+    } else if integrity.mismatched.is_empty() {
+        info!(
+            "<green>All {} data group hashes match EF.SOD.</>",
+            integrity.checked.len()
+        );
+        info!(
+            "<d>Note: EF.SOD's own signature is not verified, so this shows the document is \
+             internally consistent, not that it is genuine.</>"
+        );
+    } else {
+        error!(
+            "<red>{} of {} data groups do NOT match EF.SOD</> (DG{}). The document has been \
+             altered, was read incorrectly, or its issuer made a mistake.",
+            integrity.mismatched.len(),
+            integrity.checked.len(),
+            integrity
+                .mismatched
+                .iter()
+                .map(|number| number.to_string())
+                .collect::<Vec<_>>()
+                .join(", DG")
+        );
+    }
+
+    if !integrity.unchecked.is_empty() {
+        info!(
+            "<d>Not checked, as they were not read: {}.</>",
+            integrity
+                .unchecked
+                .iter()
+                .map(|number| format!("DG{}", number))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
+/// List the cryptography the document uses, gathered from across its files.
+#[cfg(feature = "pace")]
+fn print_cryptography(read: &session::DocumentRead) {
+    let entries = passauf::inventory::cryptography(read);
+    if entries.is_empty() {
+        return;
+    }
+    info!("");
+    info!("Cryptography, as the document describes itself:");
+    for entry in entries.iter() {
+        info!(
+            "  <yellow>{}</>: {} <d>({})</>",
+            passauf::helpers::for_terminal(&entry.mechanism),
+            // Descriptions quote the names in the document's certificates.
+            passauf::helpers::for_terminal(&entry.description),
+            passauf::helpers::for_terminal(&entry.source)
+        );
+    }
+    info!("<d>Read, not verified: a forged document can describe itself however it likes.</>");
+}
+
+fn main() {
+    let args = CliArgs::parse();
+
+    CombinedLogger::init(vec![TermLogger::new(
+        args.log_level,
+        simplelog::Config::default(),
+        simplelog::TerminalMode::Mixed,
+        simplelog::ColorChoice::Auto,
+    )])
+    .unwrap();
+
+    // A CAN is only usable through PACE, so without it there is no point
+    // touching a reader at all. Say so before the user goes looking for a card.
+    if args.card_access_number.is_some() && !cfg!(feature = "pace") {
+        error!("<red>--can needs PACE, but this build of passauf has no PACE support</> (the `pace` feature was disabled at compile time).");
+        error!("Rebuild with the `pace` feature, which is enabled by default, or authenticate with --num, --dob and --doe instead.");
+        std::process::exit(1);
+    }
+
+    let access_key = match args.access_key() {
+        Some(access_key) => access_key,
+        // access_key has already said what was wrong with it.
+        None => std::process::exit(1),
+    };
+    let options = ReadOptions {
+        file_prefix: session::file_prefix_for(&access_key),
+        access_key,
+        // Without --export the large files aren't worth the wait, since there is
+        // nowhere for their contents to go.
+        read_binary_files: args.dump_path.is_some(),
+        dump_path: args.dump_path.clone(),
+        print: true,
+        require_pace: false,
+    };
+
+    // Connect to given reader
+    let mut interface = args
+        .backend
+        .connect(&args.reader)
+        .expect("Couldn't find given interface.");
+
+    // Select a nearby eMRTD
+    let mut smartcard = interface
+        .select()
+        .expect("Couldn't select an eMRTD in range.");
+
+    let result = match session::read_document(&mut smartcard, &options, &mut |_| {}) {
+        Ok(result) => result,
+        Err(error) => {
+            error!("<red>{}</>", error);
+            // exit runs no destructors, and the reader still needs releasing: a
+            // Proxmark is told its session is over when its interface is dropped,
+            // and stays in it otherwise. So both go by hand, card first, since it
+            // borrows the interface.
+            drop(smartcard);
+            drop(interface);
+            std::process::exit(match error {
+                SessionError::NoFileList => 2,
+                _ => 1,
+            });
+        }
+    };
+
+    match &result.authentication {
+        Some(Authentication::Pace { algorithm }) => {
+            info!("<d>Authenticated with PACE ({})</>", algorithm)
+        }
+        Some(Authentication::Bac) => info!("<d>Authenticated with BAC</>"),
+        // Only reachable for a read rebuilt from files, which the CLI does not do.
+        None => {}
+    }
+    match &result.chip_authentication {
+        ChipAuthentication::Passed { source, curve } => info!(
+            "<green>Chip Authentication passed</> against the {} key on {}.",
+            source, curve
+        ),
+        ChipAuthentication::Failed => error!("<red>Chip Authentication failed.</>"),
+        // Both of these already said their piece as warnings while reading.
+        ChipAuthentication::NoKeyAvailable | ChipAuthentication::NotAttempted => {}
+    }
+
+    print_integrity_summary(&result.integrity);
+    #[cfg(feature = "pace")]
+    print_cryptography(&result);
+
+    drop(smartcard);
+}

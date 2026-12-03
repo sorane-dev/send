@@ -6,18 +6,44 @@ plugins {
 
 android {
     namespace = "dev.sorane.send.app"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
-        applicationId = "dev.sorane.send.app"
+        applicationId = "dev.sorane.send"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        targetSdk = 36
+        versionCode = providers.gradleProperty("sendVersionCode").orNull?.toInt() ?: 1
+        versionName = providers.gradleProperty("sendVersionName").orNull ?: "0.1.0-beta.1"
+        ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+
+    val uploadKey = providers.environmentVariable("SEND_ANDROID_UPLOAD_KEYSTORE").orNull
+    if (uploadKey != null) {
+        val passwordFile = providers.environmentVariable("SEND_ANDROID_UPLOAD_PASSWORD_FILE").get()
+        signingConfigs.create("playUpload") {
+            storeFile = file(uploadKey)
+            storeType = "PKCS12"
+            storePassword = providers.fileContents(layout.projectDirectory.file(passwordFile)).asText.get().trim()
+            keyAlias = "soranesend-upload"
+            keyPassword = storePassword
+        }
+        buildTypes.named("release") {
+            signingConfig = signingConfigs.getByName("playUpload")
+        }
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    buildTypes.named("debug") {
+        buildConfigField("String", "RELAY_URL", "\"http://10.0.2.2:8080/api/delivery/v1\"")
+        manifestPlaceholders["cleartextTraffic"] = "true"
+    }
+    buildTypes.named("release") {
+        buildConfigField("String", "RELAY_URL", "\"https://send.sorane.dev/api/delivery/v1\"")
+        manifestPlaceholders["cleartextTraffic"] = "false"
     }
 
     compileOptions {

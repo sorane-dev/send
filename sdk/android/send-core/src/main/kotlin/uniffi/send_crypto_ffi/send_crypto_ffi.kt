@@ -654,6 +654,33 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfacePassportTransportMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`command`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("transceive", "uniffiFree")
+internal open class UniffiVTableCallbackInterfacePassportTransport(
+    @JvmField internal var `transceive`: UniffiCallbackInterfacePassportTransportMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `transceive`: UniffiCallbackInterfacePassportTransportMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfacePassportTransport(`transceive`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePassportTransport) {
+        `transceive` = other.`transceive`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
+}
+
+
+
+
+
+
+
+
 
 
 
@@ -800,6 +827,7 @@ internal interface UniffiLib : Library {
             .also { lib: UniffiLib ->
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
+                uniffiCallbackInterfacePassportTransport.register(lib)
                 }
         }
         
@@ -829,6 +857,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(`vtable`: UniffiVTableCallbackInterfacePassportTransport,
+    ): Unit
     fun uniffi_send_crypto_ffi_fn_func_assemble_cose_sign1(`protectedBytes`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,`rawSignature`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest(`identityJson`: RustBuffer.ByValue,`seq`: Long,`relaysJson`: RustBuffer.ByValue,`nowSec`: Long,`ttlSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -851,6 +881,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_inspect_identity(`identityJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(`cbor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(`principalIdentityJson`: RustBuffer.ByValue,`subjectJson`: RustBuffer.ByValue,`validFromMs`: Long,`validUntilMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_issue_approval_attestation_json(`principalIdentityJson`: RustBuffer.ByValue,`recipientDid`: RustBuffer.ByValue,`docSha256Hex`: RustBuffer.ByValue,`delegationDigestHex`: RustBuffer.ByValue,`approvedAtSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -862,6 +894,10 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_fn_func_open_envelope(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(`alg`: Long,`kid`: RustBuffer.ByValue,`externalAad`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_read_passport_dg1(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_read_passport_evidence(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1025,6 +1061,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_inspect_identity(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json(
@@ -1036,6 +1074,10 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_checksum_func_open_envelope(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_read_passport_dg1(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_read_passport_evidence(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_seal_envelope(
     ): Short
@@ -1076,6 +1118,8 @@ internal interface UniffiLib : Library {
     fun uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_blob_ref_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive(
     ): Short
     fun ffi_send_crypto_ffi_uniffi_contract_version(
     ): Int
@@ -1127,6 +1171,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 18336.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 12353.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 35060.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1143,6 +1190,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 25157.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_read_passport_dg1() != 61548.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() != 9072.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 49205.toShort()) {
@@ -1203,6 +1256,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 8689.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() != 38155.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2213,6 +2269,85 @@ public object FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer<OpenedE
 
 
 
+data class PassportDg1 (
+    var `name`: kotlin.String,
+    var `birthDate`: kotlin.String,
+    var `expiryDate`: kotlin.String,
+    var `sex`: kotlin.String?,
+    var `nationality`: kotlin.String?
+) {
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePassportDg1: FfiConverterRustBuffer<PassportDg1> {
+    override fun read(buf: ByteBuffer): PassportDg1 {
+        return PassportDg1(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PassportDg1) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`birthDate`) +
+            FfiConverterString.allocationSize(value.`expiryDate`) +
+            FfiConverterOptionalString.allocationSize(value.`sex`) +
+            FfiConverterOptionalString.allocationSize(value.`nationality`)
+    )
+
+    override fun write(value: PassportDg1, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`birthDate`, buf)
+            FfiConverterString.write(value.`expiryDate`, buf)
+            FfiConverterOptionalString.write(value.`sex`, buf)
+            FfiConverterOptionalString.write(value.`nationality`, buf)
+    }
+}
+
+
+
+data class PassportEvidence (
+    var `attributes`: PassportDg1,
+    /**
+     * Original ICAO files in a versioned local CBOR container.
+     */
+    var `cbor`: kotlin.ByteArray
+) {
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePassportEvidence: FfiConverterRustBuffer<PassportEvidence> {
+    override fun read(buf: ByteBuffer): PassportEvidence {
+        return PassportEvidence(
+            FfiConverterTypePassportDg1.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PassportEvidence) = (
+            FfiConverterTypePassportDg1.allocationSize(value.`attributes`) +
+            FfiConverterByteArray.allocationSize(value.`cbor`)
+    )
+
+    override fun write(value: PassportEvidence, buf: ByteBuffer) {
+            FfiConverterTypePassportDg1.write(value.`attributes`, buf)
+            FfiConverterByteArray.write(value.`cbor`, buf)
+    }
+}
+
+
+
 data class SealedEnvelope (
     var `envelopeId`: kotlin.String, 
     var `coseBytes`: kotlin.ByteArray
@@ -2515,6 +2650,173 @@ public object FfiConverterTypeCryptoFfiError : FfiConverterRustBuffer<CryptoFfiE
 
 
 
+
+sealed class PassportReadException: kotlin.Exception() {
+
+    class InvalidData(
+        ) : PassportReadException() {
+        override val message
+            get() = ""
+    }
+
+    class UnsupportedPace(
+        ) : PassportReadException() {
+        override val message
+            get() = ""
+    }
+
+    class AccessFailed(
+        ) : PassportReadException() {
+        override val message
+            get() = ""
+    }
+
+
+    companion object ErrorHandler : UniffiRustCallStatusErrorHandler<PassportReadException> {
+        override fun lift(error_buf: RustBuffer.ByValue): PassportReadException = FfiConverterTypePassportReadError.lift(error_buf)
+    }
+
+
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePassportReadError : FfiConverterRustBuffer<PassportReadException> {
+    override fun read(buf: ByteBuffer): PassportReadException {
+
+
+        return when(buf.getInt()) {
+            1 -> PassportReadException.InvalidData()
+            2 -> PassportReadException.UnsupportedPace()
+            3 -> PassportReadException.AccessFailed()
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: PassportReadException): ULong {
+        return when(value) {
+            is PassportReadException.InvalidData -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is PassportReadException.UnsupportedPace -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is PassportReadException.AccessFailed -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: PassportReadException, buf: ByteBuffer) {
+        when(value) {
+            is PassportReadException.InvalidData -> {
+                buf.putInt(1)
+                Unit
+            }
+            is PassportReadException.UnsupportedPace -> {
+                buf.putInt(2)
+                Unit
+            }
+            is PassportReadException.AccessFailed -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+
+}
+
+
+
+
+
+public interface PassportTransport {
+
+    fun `transceive`(`command`: kotlin.ByteArray): kotlin.ByteArray?
+
+    companion object
+}
+
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+internal const val IDX_CALLBACK_FREE = 0
+// Callback return codes
+internal const val UNIFFI_CALLBACK_SUCCESS = 0
+internal const val UNIFFI_CALLBACK_ERROR = 1
+internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
+
+/**
+ * @suppress
+ */
+public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
+    internal val handleMap = UniffiHandleMap<CallbackInterface>()
+
+    internal fun drop(handle: Long) {
+        handleMap.remove(handle)
+    }
+
+    override fun lift(value: Long): CallbackInterface {
+        return handleMap.get(value)
+    }
+
+    override fun read(buf: ByteBuffer) = lift(buf.getLong())
+
+    override fun lower(value: CallbackInterface) = handleMap.insert(value)
+
+    override fun allocationSize(value: CallbackInterface) = 8UL
+
+    override fun write(value: CallbackInterface, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfacePassportTransport {
+    internal object `transceive`: UniffiCallbackInterfacePassportTransportMethod0 {
+        override fun callback(`uniffiHandle`: Long,`command`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePassportTransport.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`transceive`(
+                    FfiConverterByteArray.lift(`command`),
+                )
+            }
+            val writeReturn = { value: kotlin.ByteArray? -> uniffiOutReturn.setValue(FfiConverterOptionalByteArray.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypePassportTransport.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfacePassportTransport.UniffiByValue(
+        `transceive`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypePassportTransport: FfiConverterCallbackInterface<PassportTransport>()
+
+
+
+
 /**
  * @suppress
  */
@@ -2540,6 +2842,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteArray?> {
+    override fun read(buf: ByteBuffer): kotlin.ByteArray? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterByteArray.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ByteArray?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterByteArray.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ByteArray?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterByteArray.write(value, buf)
         }
     }
 }
@@ -2864,6 +3198,16 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(PassportReadException::class) fun `inspectPassportEvidence`(`cbor`: kotlin.ByteArray): PassportDg1 {
+            return FfiConverterTypePassportDg1.lift(
+    uniffiRustCallWithError(PassportReadException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(
+        FfiConverterByteArray.lower(`cbor`),_status)
+}
+    )
+    }
+
+
         /**
          * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
          */
@@ -2933,6 +3277,26 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     )
     }
     
+
+    @Throws(PassportReadException::class) fun `readPassportDg1`(`mrzLine2`: kotlin.String, `transport`: PassportTransport, `maxTransceiveLength`: kotlin.UInt): PassportDg1 {
+            return FfiConverterTypePassportDg1.lift(
+    uniffiRustCallWithError(PassportReadException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_read_passport_dg1(
+        FfiConverterString.lower(`mrzLine2`),FfiConverterTypePassportTransport.lower(`transport`),FfiConverterUInt.lower(`maxTransceiveLength`),_status)
+}
+    )
+    }
+
+
+    @Throws(PassportReadException::class) fun `readPassportEvidence`(`mrzLine2`: kotlin.String, `transport`: PassportTransport, `maxTransceiveLength`: kotlin.UInt): PassportEvidence {
+            return FfiConverterTypePassportEvidence.lift(
+    uniffiRustCallWithError(PassportReadException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
+        FfiConverterString.lower(`mrzLine2`),FfiConverterTypePassportTransport.lower(`transport`),FfiConverterUInt.lower(`maxTransceiveLength`),_status)
+}
+    )
+    }
+
 
     @Throws(CryptoFfiException::class) fun `sealEnvelope`(`senderIdentityJson`: kotlin.String, `recipientManifestJson`: kotlin.String, `docId`: kotlin.String, `contentType`: kotlin.String, `payloadJson`: kotlin.String, `docSha256`: kotlin.String?, `nowSec`: kotlin.ULong): SealedEnvelope {
             return FfiConverterTypeSealedEnvelope.lift(

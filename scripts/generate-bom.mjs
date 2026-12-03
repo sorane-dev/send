@@ -985,7 +985,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:sha-1-websocket-rfc6455',
       name: 'SHA-1 (RFC 6455 WebSocket Handshake Only)',
-      description: 'Non-security SHA-1 hash mandated solely by RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.',
+      description: 'Non-security SHA-1 used by the RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.',
       cryptoProperties: {
         assetType: 'algorithm',
         oid: '1.3.14.3.2.26',
@@ -1010,10 +1010,60 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         { name: 'send:first-party-prohibited', value: 'true' },
       ],
     },
+    ...[
+      ['sha-1', 'SHA-1', 'hash', ['digest'], {}],
+      ['tdes-cbc', 'Two-key Triple DES-CBC', 'block-cipher', ['encrypt', 'decrypt'], { mode: 'cbc' }],
+      ['retail-mac', 'ISO 9797-1 Retail MAC', 'mac', ['tag', 'verify'], {}],
+      ['aes-cbc', 'AES-CBC (128/192/256)', 'block-cipher', ['encrypt', 'decrypt'], { mode: 'cbc' }],
+      ['aes-cmac', 'AES-CMAC (128/192/256)', 'mac', ['tag', 'verify'], {}],
+      ['dh', 'PACE DH (RFC 5114 groups)', 'key-agree', ['keygen', 'keyderive'], {}],
+      ['ecdh', 'PACE ECDH (NIST and Brainpool curves)', 'key-agree', ['keygen', 'keyderive'], {}],
+    ].map(([id, name, primitive, cryptoFunctions, properties]) => ({
+      type: 'cryptographic-asset',
+      'bom-ref': `crypto:alg:passport-${id}`,
+      name,
+      description: 'ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive,
+          cryptoFunctions,
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          ...properties,
+        },
+      },
+      evidence: { occurrences: [{ location: 'crates/vendor/passauf/src' }] },
+    })),
   ];
 
   // Cryptographic Protocols (CycloneDX 1.6 cryptographic-asset / protocol)
   const protocols = [
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:proto:icao-9303-passport-access',
+      name: 'ICAO 9303 Passport BAC / PACE and Secure Messaging',
+      description: 'MRZ-based access to DG1 on an NFC passport chip. BAC is available when EF.CardAccess is absent.',
+      cryptoProperties: {
+        assetType: 'protocol',
+        protocolProperties: {
+          type: 'other',
+          cryptoRefArray: [
+            'crypto:alg:passport-sha-1',
+            'crypto:alg:sha-256',
+            'crypto:alg:passport-tdes-cbc',
+            'crypto:alg:passport-retail-mac',
+            'crypto:alg:passport-aes-cbc',
+            'crypto:alg:passport-aes-cmac',
+            'crypto:alg:passport-dh',
+            'crypto:alg:passport-ecdh',
+          ],
+        },
+      },
+      evidence: {
+        occurrences: [{ location: 'crates/send-crypto-ffi/src/passport.rs', symbol: 'read_passport_dg1' }],
+      },
+    },
     {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:proto:cose-sign-then-encrypt-v2',
@@ -1328,6 +1378,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'crypto:proto:w3c-vc-cose-receipt-v2',
         'crypto:proto:oid4vp-sd-jwt-oidc',
         'crypto:proto:webauthn-prf-vault-v1',
+        'crypto:proto:icao-9303-passport-access',
         'crypto:proto:aws-sigv4',
         'crypto:proto:tls-1.3',
       ],

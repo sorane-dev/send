@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>soraneSend</title>
+  <rect x="16" y="16" width="992" height="992" rx="224" fill="#1E50B5"/>
+  <rect x="144" y="262" width="736" height="500" rx="113" fill="#fff"/>
+  <path d="M230 356 468 471Q512 496 556 471L794 356" fill="none" stroke="#D9E4F8" stroke-width="52" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="512" cy="469" r="82" fill="#1E50B5"/>
+  <path d="M470 515h84l18 100q5 22-19 22h-82q-24 0-19-22Z" fill="#1E50B5"/>
+</svg>

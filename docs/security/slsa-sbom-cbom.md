@@ -105,6 +105,8 @@ npm run bom:check
 | **RSASSA-PKCS1-v1_5-SHA256 (RS256)** | `signature` | `1.2.840.113549.1.1.11` | **0** | TS のみ | 外部 OIDC IdP / VC Issuer 検証専用（鍵生成・署名には不使用） |
 | **SHA-1** (RFC 6455 限定) | `hash` | `1.3.14.3.2.26` | **0** | 推移依存のみ | `tungstenite` / `ws` 内の WebSocket `Sec-WebSocket-Accept` ハンドシェイク限定。第一者コードでの使用は CI で禁止 |
 
+Androidの旅券読取にはICAO Doc 9303 Part 11で定められた暗号方式を使用する。RustのpassaufがMRZから鍵を導出し、PACEまたはBACで確立したセッション上でDG1を読む。CBOMは旅券互換用のSHA-1、2鍵Triple DES-CBC、Retail MAC、AES-CBC、AES-CMAC、DH、ECDHを記録する。
+
 ### 3.2 暗号移行・改善トラッキング項目
 1. **PQC 署名の Rust パリティ**: 現在 `SLH-DSA-SHA2-128f` と `FN-DSA-512` は TypeScript（`protocol/vendor/`）のみ対応。Rust `send-crypto` への FIPS 205 (`slh-dsa`) / FIPS 204 (`ml-dsa`) 実装追加時は本 CBOM の `send:rust-parity` を更新する。
 2. **弱暗号回帰ガード**: `scripts/generate-bom.mjs --check` は第一者ソース全体から `MD5` / `SHA-1` / `RC4` / `DES` / `3DES` / `AES-ECB` の混入を自動検知して CI を失敗させる。

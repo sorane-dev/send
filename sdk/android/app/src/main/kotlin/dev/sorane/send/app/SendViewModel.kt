@@ -36,7 +36,7 @@ data class SendUiState(
     val errorMessage: String? = null,
 ) {
     companion object {
-        const val DEFAULT_RELAY_URL = "http://10.0.2.2:8080/api/delivery/v1"
+        const val DEFAULT_RELAY_URL = BuildConfig.RELAY_URL
     }
 }
 
@@ -51,7 +51,8 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<SendUiState> = _uiState.asStateFlow()
 
     init {
-        val savedRelay = prefs.getString(KEY_RELAY_URL, SendUiState.DEFAULT_RELAY_URL)
+        val savedRelay = prefs.getString(KEY_RELAY_URL, null)
+            ?.takeIf { BuildConfig.DEBUG || it.startsWith("https://", ignoreCase = true) }
             ?: SendUiState.DEFAULT_RELAY_URL
         val savedSeq = prefs.getLong(KEY_MANIFEST_SEQ, 0L)
         client = SendClient(savedRelay)
@@ -73,6 +74,10 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     fun updateRelayUrl(newUrl: String) {
         val trimmed = newUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return
+        if (!BuildConfig.DEBUG && !trimmed.startsWith("https://", ignoreCase = true)) {
+            _uiState.update { it.copy(errorMessage = "リレーには HTTPS の URL を指定してください。") }
+            return
+        }
         prefs.edit().putString(KEY_RELAY_URL, trimmed).apply()
         client = SendClient(trimmed)
         _uiState.update {

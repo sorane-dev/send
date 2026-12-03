@@ -21,3 +21,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 base64ct = { workspace = true }
 thiserror = { workspace = true }
+# The library-only PACE/BAC stack. Disable APDU, MRZ and session-key logging at compile time.
+passauf = { path = "../vendor/passauf", default-features = false, features = ["pace"] }
+log = { version = "0.4", features = ["max_level_off"] }

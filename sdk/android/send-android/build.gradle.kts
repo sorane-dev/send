@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "dev.sorane.send.android"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 26
@@ -24,7 +24,9 @@ android {
 
 dependencies {
     api(project(":send-core"))
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+    implementation("io.github.michaldvorak-gemalto:jp2-android:1.0.5")
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.credentials:credentials:1.5.0")

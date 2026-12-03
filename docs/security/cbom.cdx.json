@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:79a16e1c-31ce-5ea8-bd30-b97686755498",
+  "serialNumber": "urn:uuid:2fc42682-d81f-5f49-ae84-c9084acc0e3e",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -518,6 +518,182 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-aes-cbc",
+      "name": "AES-CBC (128/192/256)",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "block-cipher",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "mode": "cbc"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-aes-cmac",
+      "name": "AES-CMAC (128/192/256)",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "cryptoFunctions": [
+            "tag",
+            "verify"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-dh",
+      "name": "PACE DH (RFC 5114 groups)",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-ecdh",
+      "name": "PACE ECDH (NIST and Brainpool curves)",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-retail-mac",
+      "name": "ISO 9797-1 Retail MAC",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "cryptoFunctions": [
+            "tag",
+            "verify"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-sha-1",
+      "name": "SHA-1",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:passport-tdes-cbc",
+      "name": "Two-key Triple DES-CBC",
+      "description": "ICAO Doc 9303 Part 11 passport chip access and secure messaging via passauf.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "block-cipher",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt"
+          ],
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "mode": "cbc"
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/vendor/passauf/src"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:pbkdf2-hmac-sha256",
       "name": "PBKDF2-HMAC-SHA256",
       "description": "RFC 8018 PBKDF2 with HMAC-SHA256 (310,000 iterations, 128-bit random salt). Fallback passphrase KDF for PWA local vault wrapping when WebAuthn PRF is unavailable.",
@@ -614,7 +790,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:sha-1-websocket-rfc6455",
       "name": "SHA-1 (RFC 6455 WebSocket Handshake Only)",
-      "description": "Non-security SHA-1 hash mandated solely by RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.",
+      "description": "Non-security SHA-1 used by the RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.",
       "cryptoProperties": {
         "assetType": "algorithm",
         "oid": "1.3.14.3.2.26",
@@ -1179,6 +1355,36 @@
           },
           {
             "location": "docs/design/distributed-document-delivery.md"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:proto:icao-9303-passport-access",
+      "name": "ICAO 9303 Passport BAC / PACE and Secure Messaging",
+      "description": "MRZ-based access to DG1 on an NFC passport chip. BAC is available when EF.CardAccess is absent.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "cryptoRefArray": [
+            "crypto:alg:passport-sha-1",
+            "crypto:alg:sha-256",
+            "crypto:alg:passport-tdes-cbc",
+            "crypto:alg:passport-retail-mac",
+            "crypto:alg:passport-aes-cbc",
+            "crypto:alg:passport-aes-cmac",
+            "crypto:alg:passport-dh",
+            "crypto:alg:passport-ecdh"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-crypto-ffi/src/passport.rs",
+            "symbol": "read_passport_dg1"
           }
         ]
       }
@@ -1782,6 +1988,7 @@
         "crypto:proto:aws-sigv4",
         "crypto:proto:chunked-streaming-aead-v1",
         "crypto:proto:cose-sign-then-encrypt-v2",
+        "crypto:proto:icao-9303-passport-access",
         "crypto:proto:oid4vp-sd-jwt-oidc",
         "crypto:proto:tls-1.3",
         "crypto:proto:w3c-vc-cose-receipt-v2",

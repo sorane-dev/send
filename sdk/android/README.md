@@ -8,6 +8,54 @@ Kotlin-first SDK for Sorane Send (`:send-core` + `:send-android`) backed by a mi
 - **`sdk/android/send-core`**: Kotlin/JVM library implementing HTTP transport (OkHttp), Coroutines API (`SendClient`), SSRF guard (`SsrfGuard`), and `TofuVault`.
 - **`sdk/android/send-android`**: Android Library module integrating `EncryptedSharedPreferences` / Android Keystore (`AndroidSendStorage`) and JNA `.aar`.
 
+## Reading physical identity documents
+
+On an NFC-enabled Android device, open **本人情報 → ICカード・パスポートを読む**, select the document, and enter the access information shown below. Tap **読み取りを開始** and hold the document against the phone's NFC antenna until the result appears.
+
+| Document | Access information | Fields shown |
+| --- | --- | --- |
+| Physical My Number Card | Four-digit 券面事項入力補助用暗証番号 | Name, date of birth, address and sex |
+| Japanese IC driving licence | Four-digit 暗証番号1, or the explicit option for a licence issued without PINs | Name, date of birth, address and expiry from the common file (DF1/EF01) |
+| TD3 electronic passport | The 44 characters of the lower MRZ line on the photo page, including every `<` | Name, date of birth, expiry, sex and nationality from DG1. Dates use the MRZ's YYMMDD format. |
+
+The driving-licence option supports the standalone Japanese IC licence. It shows `?` for external glyphs and reads the common file at issue. Changes recorded in separate files and driving-licence data on a マイナ免許証 are outside this reader's scope. [National Police Agency IC licence specification](https://www.npa.go.jp/laws/notification/koutuu/menkyo/menkyo20240719_145.pdf)
+
+To read the face image together with the basic fields in one NFC session, select **顔写真も読み取る**.
+
+- **Physical My Number Card** uses a single entry of 照合番号B (14 digits). Combine the birth date as a two-digit Japanese era year plus month and day, the four-digit Gregorian card-expiry year, and the four-digit printed security code. The app uses this code for both the text data and the card-front image. It does not request the 12-digit personal number. [Digital Agency card access controls](https://www.digital.go.jp/assets/contents/node/basic_page/field_ref_resources/3f10dd8b-8c2a-4585-9cdc-674ad2112731/643944ee/20251010_policies_mynumber_private-business_outline_01.pdf#page=5)
+- **Japanese IC driving licence** uses the two four-digit PINs for the text and photo reads. For a card issued without PINs, select the existing no-PIN option. The reader confirms the card's public PIN setting before using either default code. [National Police Agency IC licence specification](https://www.npa.go.jp/laws/notification/koutuu/menkyo/menkyo20240719_145.pdf)
+
+Portraits use JPEG 2000 and are decoded locally with JP2ForAndroid. Card access attempts are limited to one submission per key during each foreground NFC read. [JP2ForAndroid](https://github.com/ThalesGroup/JP2ForAndroid)
+
+For passports the reader uses MRZ-based PACE when supported and BAC for legacy chips without EF.CardAccess. The Android NFC transport calls the Rust reader via UniFFI, using the MIT-licensed passauf library for PACE, BAC, and secure messaging. The reader checks DG1 access fields against the printed MRZ and enables BAC only when the chip explicitly reports EF.CardAccess absent. This build supports PACE GM and IM on passauf-supported domain parameters. The source snapshot and its build changes are recorded in crates/vendor/passauf/SORANE.md. License notices for passauf and its added Rust dependencies are bundled with the app. [ICAO Doc 9303](https://www.icao.int/publications/doc-series/doc-9303) · [Pinned passauf source](https://github.com/aveao/passauf/tree/7aef94fc8c9d2929c834586db61c98088aed3a1c)
+
+The app displays results in a screenshot-protected dialog and clears them on dismissal or when the activity moves to the background. The dialog omits document numbers. Reading the chip does not verify the issuer's signature, establish the holder's identity, or produce a verifiable credential.
+
+### Saving a face image with a passkey
+
+After reading a card with a face image, tap **暗号化して保存**. On first use, create and verify a PRF-capable passkey when prompted. The app keeps one image per document type. **保存したIC書類データ** opens or deletes the saved images after passkey verification.
+
+The Android app evaluates a photo-specific WebAuthn PRF input and derives an AES-256-GCM key using HKDF-SHA-256. Each write uses a fresh KDF salt and GCM nonce. The app persists only the encrypted images, envelope parameters and passkey credential ID in its private no-backup directory. It does not persist PRF output, keys, PINs or other card attributes, or transmit images to the relay. Losing access to the passkey prevents recovery of the saved images. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
+
+The passkey RP ID is `send.sorane.dev`. In the site build environment set `SEND_ANDROID_SIGNING_CERT_SHA256` to the colon-delimited SHA-256 fingerprint of the certificate signing the distributed APK. Multiple trusted fingerprints can be listed with commas. Then `npm run build:site` generates `dist/.well-known/assetlinks.json` for `dev.sorane.send`. For Play-distributed builds, use the app signing certificate from Play. Use only trusted signing keys on the production domain. After deploying, check that the association URL returns HTTP 200 and JSON. Photo saving requires both the association and a credential provider that returns a 32-byte PRF result. [Android Digital Asset Links prerequisites](https://developer.android.com/identity/credential-manager/prerequisites)
+
+### Saving passport chip data
+
+With **保存用の旅券データも読む** selected, the reader collects the original DG1, DG2,
+EF.SOD, and the other LDS1 groups listed by EF.SOD, including DG14 and DG15 when
+present. DG3 and DG4 have separate biometric access requirements and are excluded.
+It checks each acquired data group's digest against EF.SOD. Issuer validation
+requires verifying the CMS signature and building a trusted CSCA certificate
+chain. The reader retains the original bytes for that purpose.
+
+Tap **旅券データを暗号化して保存** to store one passport in the same passkey-protected
+local vault. The encrypted payload preserves a versioned CBOR map with `version`,
+`sod` and `data_groups` keyed by integer DG number. Open or delete the record from
+**保存したIC書類データ**. Previously saved portrait records remain readable.
+The passport record stores chip evidence for future credential issuance. The
+APTITUDE PhotoID mdoc profile requires an issuer-signed Mobile Security Object
+and a wallet device key binding. [APTITUDE DTC profile](https://aptitude-consortium.github.io/aptitude-eudi-wallet-specs/v202609.8/rulebook/wp3/dtc-rulebook/)
+
 ## Regenerating Kotlin UniFFI Bindings
 
 ```bash
@@ -42,3 +90,74 @@ cargo test -p send-crypto-ffi
 cargo build -p send-crypto-ffi
 cd sdk/android && gradle :send-core:test
 ```
+
+Run the physical document tests with `gradle :send-android:testDebugUnitTest`. These exercise scripted card responses on the JVM. Reading the three physical document types requires NFC-capable Android hardware.
+
+## Google Play beta
+
+The Play listing name is **soraneSend**, the package is `dev.sorane.send`, and the default listing language is Japanese (`ja-JP`). Select Japan as the country for closed testing and use email lists or Google Groups for invited testers. Internal testing does not enforce country restrictions. [Google Play testing tracks](https://support.google.com/googleplay/android-developer/answer/9845334)
+
+The release App Bundle targets Android 16 (API 36), supports ARM64, ARMv7 and x86-64 and uses the HTTPS production relay by default. Build the three Rust libraries as shown above, then supply the paths to the dedicated PKCS#12 upload key and its password file. Keep both outside source control. The key alias is `soranesend-upload`.
+
+```bash
+export SEND_ANDROID_UPLOAD_KEYSTORE=/absolute/path/to/soranesend-upload.p12
+export SEND_ANDROID_UPLOAD_PASSWORD_FILE=/absolute/path/to/upload-password
+gradle :send-android:testDebugUnitTest :app:bundleRelease \
+  -PsendVersionCode=10 -PsendVersionName=0.1.0-beta.10
+bundletool dump config --bundle=app/build/outputs/bundle/release/app-release.aab
+```
+
+The signed bundle is `app/build/outputs/bundle/release/app-release.aab`. Increase the version code for each subsequent Play upload. Check for `PAGE_ALIGNMENT_16K` in BundleConfig and 16 KB ELF load alignment for all 64-bit shared libraries. [Android 16 target requirement](https://developer.android.com/google/play/requirements/target-sdk) · [16 KB page sizes](https://developer.android.com/guide/practices/page-sizes)
+
+The privacy policy is generated at `/android/privacy/` by the site build. Use `https://send.sorane.dev/android/privacy/` in Play Console once it is publicly reachable. For Play-installed builds, use the **Play app signing certificate** SHA-256 fingerprint in `SEND_ANDROID_SIGNING_CERT_SHA256`. The upload certificate signs the App Bundle before it is sent to Play. Once the association endpoint is deployed, check real passkey enrollment, encrypted portrait save and reopen on a Play-installed build.
+
+### Internal releases from GitHub Actions
+
+Run [Android internal release](../../.github/workflows/android-play-release.yml)
+on `main`. Enter the next unused Android version code and the release name.
+Enable **Publish** to publish to the existing internal testing track. With
+**Publish** cleared, the workflow tests, signs, and validates the AAB without
+sending it to Play.
+
+```bash
+gh workflow run android-play-release.yml --ref main \
+  -f version_code=11 -f version_name=0.1.0-beta.11 -f publish=true
+```
+
+Set up the `play-internal` GitHub environment once:
+
+| Setting | Value |
+| --- | --- |
+| Secret `PLAY_UPLOAD_KEYSTORE_BASE64` | Base64 of the registered Play upload PKCS#12 |
+| Secret `PLAY_UPLOAD_KEYSTORE_PASSWORD` | Password for the upload keystore |
+| Variable `PLAY_WORKLOAD_IDENTITY_PROVIDER` | Full Google Cloud Workload Identity Provider resource name |
+| Variable `PLAY_SERVICE_ACCOUNT` | Email of the service account dedicated to publishing Send internal releases |
+
+Enable the Google Play Developer API and IAM Service Account Credentials API
+in the Google Cloud project used for releases. Configure a GitHub OIDC Workload
+Identity Provider constrained to the immutable GitHub repository ID
+`1480345737`, the `main` ref, this workflow, and the `play-internal` environment.
+Grant the mapped identity `roles/iam.workloadIdentityUser` on the release
+service account. In Play Console, grant that service account **View app
+information** and **Release apps to testing tracks** for `dev.sorane.send`.
+[Google Play API setup](https://developers.google.com/android-publisher/getting_started) ·
+[GitHub Actions federation](https://github.com/google-github-actions/auth#indirect-wif)
+
+The workflow checks the manifest and signature and retains the SHA-256
+checksum and source commit as a run artifact. The signed AAB stays on the
+runner for upload to Play. The publish step resolves the
+existing internal track, checks the digest reported by Play, and reports
+distribution only when Play returns the published state. If Play has accepted
+an edit but is still processing the release, check its status before retrying.
+
+### Japanese listing draft
+
+The [brand PNG](branding/sorane-send-512.png), [editable logo](branding/sorane-send.svg), and Android launcher drawable have the same rounded blue tile and transparent corners as Sorane Docs. Use the [full-square Play icon](branding/play-icon-512.png) for the store listing. Google Play applies its own corner radius to that listing asset.
+
+**Short description**
+
+暗号化した文書の送受信と、IC書類の端末内読み取り。
+
+**Full description**
+
+soraneSend は、文書やメッセージを暗号化して指定した宛先へ送るアプリです。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。

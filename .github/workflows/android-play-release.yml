@@ -1,0 +1,163 @@
+name: Android internal release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Android versionCode (greater than the latest Play release)'
+        required: true
+        type: string
+      version_name:
+        description: 'Android versionName (for example 0.1.0-beta.11)'
+        required: true
+        type: string
+      publish:
+        description: 'Publish the signed bundle to the existing internal testing track'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: android-play-internal-dev-sorane-send
+  cancel-in-progress: false
+
+jobs:
+  internal-release:
+    if: github.repository == 'sorane-dev/send' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: play-internal
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SEND_VERSION_CODE: ${{ inputs.version_code }}
+      SEND_VERSION_NAME: ${{ inputs.version_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the release inputs
+        env:
+          SEND_PUBLISH: ${{ inputs.publish }}
+          SEND_PLAY_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          SEND_PLAY_SERVICE_ACCOUNT: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SEND_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( SEND_VERSION_CODE > 2100000000 )); then
+            echo "::error::versionCode must be a positive integer at most 2100000000."
+            exit 1
+          fi
+          [[ "$SEND_VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ && ${#SEND_VERSION_NAME} -le 50 ]] || {
+            echo "::error::versionName must be a release version such as 0.1.0-beta.11."
+            exit 1
+          }
+          if [[ "$SEND_PUBLISH" == true && ( -z "$SEND_PLAY_WORKLOAD_IDENTITY_PROVIDER" || -z "$SEND_PLAY_SERVICE_ACCOUNT" ) ]]; then
+            echo "::error::Set PLAY_WORKLOAD_IDENTITY_PROVIDER and PLAY_SERVICE_ACCOUNT in play-internal before publishing."
+            exit 1
+          fi
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Install Android and release build tools
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+          mkdir -p "$RUNNER_TEMP/send-tools"
+          cd "$RUNNER_TEMP/send-tools"
+          curl --fail --silent --show-error --location --output gradle.zip \
+            https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
+          echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip' | sha256sum --check
+          unzip -q gradle.zip
+          echo "$PWD/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+
+          curl --fail --silent --show-error --location --output bundletool.jar \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  bundletool.jar' | sha256sum --check
+
+      - name: Test Rust and Kotlin and build Android native libraries
+        run: |
+          set -euo pipefail
+          cargo test --locked -p send-crypto-ffi
+          cargo build --locked -p send-crypto-ffi
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o sdk/android/send-android/src/main/jniLibs \
+            build --release --locked -p send-crypto-ffi
+          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest
+
+      - name: Sign and validate the release bundle
+        env:
+          SEND_UPLOAD_KEY_BASE64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_BASE64 }}
+          SEND_UPLOAD_KEY_PASSWORD: ${{ secrets.PLAY_UPLOAD_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SEND_UPLOAD_KEY_BASE64" || -z "$SEND_UPLOAD_KEY_PASSWORD" ]]; then
+            echo "::error::Configure the Play upload keystore and password in play-internal."
+            exit 1
+          fi
+          umask 077
+          signing_dir="$(mktemp -d)"
+          trap 'rm -rf "$signing_dir"' EXIT
+          export SEND_ANDROID_UPLOAD_KEYSTORE="$signing_dir/upload.p12"
+          export SEND_ANDROID_UPLOAD_PASSWORD_FILE="$signing_dir/password"
+          printf '%s' "$SEND_UPLOAD_KEY_BASE64" | base64 --decode > "$SEND_ANDROID_UPLOAD_KEYSTORE"
+          printf '%s' "$SEND_UPLOAD_KEY_PASSWORD" > "$SEND_ANDROID_UPLOAD_PASSWORD_FILE"
+          unset SEND_UPLOAD_KEY_BASE64 SEND_UPLOAD_KEY_PASSWORD
+          gradle --no-daemon -p sdk/android :app:bundleRelease \
+            "-PsendVersionCode=$SEND_VERSION_CODE" "-PsendVersionName=$SEND_VERSION_NAME"
+
+          mkdir -p play-release
+          cp sdk/android/app/build/outputs/bundle/release/app-release.aab play-release/soraneSend.aab
+          bundletool() { java -jar "$RUNNER_TEMP/send-tools/bundletool.jar" "$@"; }
+          bundle='--bundle=play-release/soraneSend.aab'
+          bundletool validate "$bundle" > /dev/null
+          [[ "$(bundletool dump manifest "$bundle" --xpath='/manifest/@package')" == dev.sorane.send ]]
+          [[ "$(bundletool dump manifest "$bundle" --xpath='/manifest/@android:versionCode')" == "$SEND_VERSION_CODE" ]]
+          [[ "$(bundletool dump manifest "$bundle" --xpath='/manifest/@android:versionName')" == "$SEND_VERSION_NAME" ]]
+          bundletool dump config "$bundle" | grep -F PAGE_ALIGNMENT_16K
+          jarsigner -J-Duser.language=en -verify play-release/soraneSend.aab > "$RUNNER_TEMP/send-signature.txt"
+          grep -F 'jar verified.' "$RUNNER_TEMP/send-signature.txt"
+          (
+            cd play-release
+            sha256sum soraneSend.aab > SHA256SUMS.txt
+            git rev-parse HEAD > SOURCE-COMMIT
+          )
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soraneSend-release-metadata-${{ inputs.version_code }}
+          path: |
+            play-release/SHA256SUMS.txt
+            play-release/SOURCE-COMMIT
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Authenticate to the Google Play Developer API
+        if: inputs.publish
+        id: play-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Publish to existing internal testers
+        if: inputs.publish
+        env:
+          SEND_PLAY_ACCESS_TOKEN: ${{ steps.play-auth.outputs.access_token }}
+        run: bash scripts/publish-android-internal.sh play-release/soraneSend.aab "$SEND_VERSION_CODE" "$SEND_VERSION_NAME"

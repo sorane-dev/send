@@ -251,6 +251,21 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStr
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_PASSPORT_TRANSPORT_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_PASSPORT_TRANSPORT_METHOD0
+typedef void (*UniffiCallbackInterfacePassportTransportMethod0)(uint64_t, RustBuffer, RustBuffer* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_PASSPORT_TRANSPORT
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_PASSPORT_TRANSPORT
+typedef struct UniffiVTableCallbackInterfacePassportTransport {
+    UniffiCallbackInterfacePassportTransportMethod0 _Nonnull transceive;
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+} UniffiVTableCallbackInterfacePassportTransport;
+
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKDECRYPTORSESSION
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_CLONE_CHUNKDECRYPTORSESSION
 void*_Nonnull uniffi_send_crypto_ffi_fn_clone_chunkdecryptorsession(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
@@ -299,6 +314,11 @@ RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_encrypt_chunk(
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_FINISH
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_METHOD_CHUNKENCRYPTORSESSION_FINISH
 RustBuffer uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(void*_Nonnull ptr, RustBuffer filename, RustBuffer mime_type, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_INIT_CALLBACK_VTABLE_PASSPORTTRANSPORT
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_INIT_CALLBACK_VTABLE_PASSPORTTRANSPORT
+void uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(UniffiVTableCallbackInterfacePassportTransport* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ASSEMBLE_COSE_SIGN1
@@ -357,6 +377,11 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_generate_identity_json(RustCallStatus 
 RustBuffer uniffi_send_crypto_ffi_fn_func_inspect_identity(RustBuffer identity_json, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_INSPECT_PASSPORT_EVIDENCE
+RustBuffer uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(RustBuffer cbor, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ISSUE_AGENT_DELEGATION_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_ISSUE_AGENT_DELEGATION_JSON
 RustBuffer uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(RustBuffer principal_identity_json, RustBuffer subject_json, uint64_t valid_from_ms, uint64_t valid_until_ms, RustCallStatus *_Nonnull out_status
@@ -385,6 +410,16 @@ RustBuffer uniffi_send_crypto_ffi_fn_func_open_envelope(RustBuffer cose_bytes, R
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_PREPARE_COSE_SIGN1_TBS
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_PREPARE_COSE_SIGN1_TBS
 RustBuffer uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(int64_t alg, RustBuffer kid, RustBuffer external_aad, RustBuffer payload, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_DG1
+RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_dg1(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_READ_PASSPORT_EVIDENCE
+RustBuffer uniffi_send_crypto_ffi_fn_func_read_passport_evidence(RustBuffer mrz_line2, uint64_t transport, uint32_t max_transceive_length, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_FN_FUNC_SEAL_ENVELOPE
@@ -803,6 +838,12 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_inspect_identity(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_INSPECT_PASSPORT_EVIDENCE
+uint16_t uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_ISSUE_AGENT_DELEGATION_JSON
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_ISSUE_AGENT_DELEGATION_JSON
 uint16_t uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json(void
@@ -837,6 +878,18 @@ uint16_t uniffi_send_crypto_ffi_checksum_func_open_envelope(void
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_PREPARE_COSE_SIGN1_TBS
 uint16_t uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_DG1
+uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_dg1(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_READ_PASSPORT_EVIDENCE
+uint16_t uniffi_send_crypto_ffi_checksum_func_read_passport_evidence(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_FUNC_SEAL_ENVELOPE
@@ -957,6 +1010,12 @@ uint16_t uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_
 #define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_CONSTRUCTOR_CHUNKENCRYPTORSESSION_NEW
 uint16_t uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_METHOD_PASSPORTTRANSPORT_TRANSCEIVE
+#define UNIFFI_FFIDEF_UNIFFI_SEND_CRYPTO_FFI_CHECKSUM_METHOD_PASSPORTTRANSPORT_TRANSCEIVE
+uint16_t uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_SEND_CRYPTO_FFI_UNIFFI_CONTRACT_VERSION

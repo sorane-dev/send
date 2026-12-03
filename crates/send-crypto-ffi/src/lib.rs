@@ -35,6 +35,8 @@ use thiserror::Error;
 
 uniffi::setup_scaffolding!();
 
+mod passport;
+
 #[derive(Debug, Error, uniffi::Error)]
 pub enum CryptoFfiError {
     #[error("crypto error: {msg}")]

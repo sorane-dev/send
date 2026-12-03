@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <path android:fillColor="@color/sorane_brand_blue"
+        android:pathData="M240,16H784A224,224 0,0 1,1008 240V784A224,224 0,0 1,784 1008H240A224,224 0,0 1,16 784V240A224,224 0,0 1,240 16Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M257,262H767A113,113 0,0 1,880 375V649A113,113 0,0 1,767 762H257A113,113 0,0 1,144 649V375A113,113 0,0 1,257 262Z" />
+    <path android:strokeColor="#D9E4F8" android:strokeWidth="52"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M230,356 468,471Q512,496 556,471L794,356" />
+    <path android:fillColor="@color/sorane_brand_blue"
+        android:pathData="M594,469a82,82 0,1 1,-164 0a82,82 0,1 1,164 0ZM470,515h84l18,100q5,22 -19,22h-82q-24,0 -19,-22Z" />
+</vector>
