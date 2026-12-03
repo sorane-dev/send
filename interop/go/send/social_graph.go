@@ -96,8 +96,8 @@ type AnchorAttestation struct {
 }
 
 type EndorsementAttestation struct {
-	EndorserDID       string `json:"endorser_did"`
 	EndorserChannelID string `json:"endorser_channel_id"`
+	EndorserDID       string `json:"endorser_did"`
 	Proof             string `json:"proof"`
 }
 
@@ -113,8 +113,7 @@ type ChannelInvitation struct {
 	RequiresVerifiedAnchor bool                    `json:"requires_verified_anchor"`
 	AnchorAttestation      *AnchorAttestation      `json:"anchor_attestation,omitempty"`
 	RequiresEndorsement    bool                    `json:"requires_endorsement"`
-	EndorserChannelID      string                  `json:"endorser_channel_id,omitempty"`
-	EndorsementAttestation *EndorsementAttestation `json:"endorsement_attestation,omitempty"`
+	Endorsement            *EndorsementAttestation `json:"endorsement,omitempty"`
 	RequireOID4VP          bool                    `json:"require_oid4vp,omitempty"`
 	AcceptedVCTypes        []string                `json:"accepted_vc_types,omitempty"`
 	Proof                  string                  `json:"proof"`
@@ -122,14 +121,14 @@ type ChannelInvitation struct {
 
 // ChannelInviteUpgradeResponse upgrades a multi-use (max_uses > 1) rendezvous invite to a distinct Pairwise channel.
 type ChannelInviteUpgradeResponse struct {
-	Schema              string           `json:"schema"`
-	InviteNonce         string           `json:"invite_nonce"`
-	InviterChannelDID   string           `json:"inviter_channel_did"`
-	UpgradedChannelDID  string           `json:"upgraded_channel_did"`
-	UpgradedManifest    EndpointManifest `json:"upgraded_manifest"`
-	ResponderChannelDID string           `json:"responder_channel_did"`
-	IssuedAt            int64            `json:"issued_at"`
-	Proof               string           `json:"proof"`
+	Schema             string           `json:"schema"`
+	InviteNonce        string           `json:"invite_nonce"`
+	InviterChannelDID  string           `json:"inviter_channel_did"`
+	UpgradedChannelDID string           `json:"upgraded_channel_did"`
+	UpgradedManifest   EndpointManifest `json:"upgraded_manifest"`
+	BoundResponderDID  string           `json:"bound_responder_did"`
+	IssuedAt           int64            `json:"issued_at"`
+	Proof              string           `json:"proof"`
 }
 
 type ChannelKnockRequest struct {
@@ -191,6 +190,7 @@ var (
 	ErrKnockSessionMismatch          = errors.New("social_graph: knock session or initiator mismatch")
 	ErrDelegationRejected            = errors.New("social_graph: delegation credential rejected")
 	ErrMissingPrincipalEncKey        = errors.New("social_graph: proxy channel manifest missing active role=\"principal\" encryption key")
+	ErrPrincipalEncKeyUnbound        = errors.New("social_graph: proxy role=\"principal\" encryption key is not bound to principal_did")
 	ErrDelegateForbiddenRootOp       = errors.New("social_graph: delegate cannot perform root-only channel op")
 	ErrDuplicateActiveBucket         = errors.New("social_graph: pairwise bucket already bound to another active channel")
 )
@@ -204,157 +204,97 @@ func randomHex16() (string, error) {
 }
 
 func canonicalInviteBytes(inv *ChannelInvitation) ([]byte, error) {
-	type payload struct {
-		Schema                 string      `json:"schema"`
-		InviteNonce            string      `json:"invite_nonce"`
-		InviterChannelDID      string      `json:"inviter_channel_did"`
-		InviterManifestSeq     int64       `json:"inviter_manifest_seq"`
-		InviterManifestProof   string      `json:"inviter_manifest_proof"`
-		Kind                   ChannelKind `json:"kind"`
-		PrivacyTier            PrivacyTier `json:"privacy_tier"`
-		ExpiresAt              int64       `json:"expires_at"`
-		MaxUses                int         `json:"max_uses"`
-		RequiresVerifiedAnchor bool        `json:"requires_verified_anchor"`
-		RequiresEndorsement    bool        `json:"requires_endorsement"`
-		EndorserChannelID      string      `json:"endorser_channel_id"`
-		RequireOID4VP          bool        `json:"require_oid4vp"`
-		AcceptedVCTypes        []string    `json:"accepted_vc_types"`
-	}
 	vcTypes := inv.AcceptedVCTypes
 	if vcTypes == nil {
 		vcTypes = []string{}
 	}
-	return json.Marshal(payload{
-		Schema:                 inv.Schema,
-		InviteNonce:            inv.InviteNonce,
-		InviterChannelDID:      inv.InviterChannelDID,
-		InviterManifestSeq:     inv.InviterManifest.Seq,
-		InviterManifestProof:   inv.InviterManifest.Proof,
-		Kind:                   inv.Kind,
-		PrivacyTier:            inv.PrivacyTier,
-		ExpiresAt:              inv.ExpiresAt,
-		MaxUses:                inv.MaxUses,
-		RequiresVerifiedAnchor: inv.RequiresVerifiedAnchor,
-		RequiresEndorsement:    inv.RequiresEndorsement,
-		EndorserChannelID:      inv.EndorserChannelID,
-		RequireOID4VP:          inv.RequireOID4VP,
-		AcceptedVCTypes:        vcTypes,
+	return CanonicalJSONBytes(map[string]any{
+		"schema":                   inv.Schema,
+		"invite_nonce":             inv.InviteNonce,
+		"inviter_channel_did":      inv.InviterChannelDID,
+		"inviter_manifest_seq":     inv.InviterManifest.Seq,
+		"inviter_manifest_proof":   inv.InviterManifest.Proof,
+		"kind":                     inv.Kind,
+		"privacy_tier":             inv.PrivacyTier,
+		"expires_at":               inv.ExpiresAt,
+		"max_uses":                 inv.MaxUses,
+		"requires_verified_anchor": inv.RequiresVerifiedAnchor,
+		"requires_endorsement":     inv.RequiresEndorsement,
+		"require_oid4vp":           inv.RequireOID4VP,
+		"accepted_vc_types":        vcTypes,
 	})
 }
 
 func canonicalAnchorBindingBytes(inv *ChannelInvitation, anchorDID string) ([]byte, error) {
-	type payload struct {
-		Schema            string `json:"schema"`
-		AnchorDID         string `json:"anchor_did"`
-		InviteNonce       string `json:"invite_nonce"`
-		InviterChannelDID string `json:"inviter_channel_did"`
-		ExpiresAt         int64  `json:"expires_at"`
-		MaxUses           int    `json:"max_uses"`
-	}
-	return json.Marshal(payload{
-		Schema:            "sorane.delivery.channel.invite.anchor.v1",
-		AnchorDID:         anchorDID,
-		InviteNonce:       inv.InviteNonce,
-		InviterChannelDID: inv.InviterChannelDID,
-		ExpiresAt:         inv.ExpiresAt,
-		MaxUses:           inv.MaxUses,
+	return CanonicalJSONBytes(map[string]any{
+		"schema":              "sorane.delivery.channel.invite.anchor.v1",
+		"anchor_did":          anchorDID,
+		"invite_nonce":        inv.InviteNonce,
+		"inviter_channel_did": inv.InviterChannelDID,
+		"expires_at":          inv.ExpiresAt,
+		"max_uses":            inv.MaxUses,
 	})
 }
 
-func canonicalEndorsementBindingBytes(inv *ChannelInvitation, endorserDID, endorserChannelID string) ([]byte, error) {
-	type payload struct {
-		Schema            string `json:"schema"`
-		EndorserDID       string `json:"endorser_did"`
-		EndorserChannelID string `json:"endorser_channel_id"`
-		InviteNonce       string `json:"invite_nonce"`
-		InviterChannelDID string `json:"inviter_channel_did"`
-		ExpiresAt         int64  `json:"expires_at"`
-	}
-	return json.Marshal(payload{
-		Schema:            "sorane.delivery.channel.invite.endorsement.v1",
-		EndorserDID:       endorserDID,
-		EndorserChannelID: endorserChannelID,
-		InviteNonce:       inv.InviteNonce,
-		InviterChannelDID: inv.InviterChannelDID,
-		ExpiresAt:         inv.ExpiresAt,
+func canonicalEndorsementBindingBytes(inv *ChannelInvitation, endorserChannelID, endorserDID string) ([]byte, error) {
+	return CanonicalJSONBytes(map[string]any{
+		"schema":              "sorane.delivery.channel.invite.endorsement.v1",
+		"endorser_channel_id": endorserChannelID,
+		"endorser_did":        endorserDID,
+		"invite_nonce":        inv.InviteNonce,
+		"inviter_channel_did": inv.InviterChannelDID,
+		"expires_at":          inv.ExpiresAt,
 	})
 }
 
 func canonicalMultiUseUpgradeBytes(upg *ChannelInviteUpgradeResponse) ([]byte, error) {
-	type payload struct {
-		Schema                string `json:"schema"`
-		InviteNonce           string `json:"invite_nonce"`
-		InviterChannelDID     string `json:"inviter_channel_did"`
-		UpgradedChannelDID    string `json:"upgraded_channel_did"`
-		UpgradedManifestProof string `json:"upgraded_manifest_proof"`
-		ResponderChannelDID   string `json:"responder_channel_did"`
-		IssuedAt              int64  `json:"issued_at"`
-	}
-	return json.Marshal(payload{
-		Schema:                upg.Schema,
-		InviteNonce:           upg.InviteNonce,
-		InviterChannelDID:     upg.InviterChannelDID,
-		UpgradedChannelDID:    upg.UpgradedChannelDID,
-		UpgradedManifestProof: upg.UpgradedManifest.Proof,
-		ResponderChannelDID:   upg.ResponderChannelDID,
-		IssuedAt:              upg.IssuedAt,
+	return CanonicalJSONBytes(map[string]any{
+		"schema":                  upg.Schema,
+		"invite_nonce":            upg.InviteNonce,
+		"inviter_channel_did":     upg.InviterChannelDID,
+		"upgraded_channel_did":    upg.UpgradedChannelDID,
+		"upgraded_manifest_proof": upg.UpgradedManifest.Proof,
+		"bound_responder_did":     upg.BoundResponderDID,
+		"issued_at":               upg.IssuedAt,
 	})
 }
 
 func canonicalKnockBytes(req *ChannelKnockRequest) ([]byte, error) {
-	type payload struct {
-		Schema                 string `json:"schema"`
-		KnockID                string `json:"knock_id"`
-		InitiatorDID           string `json:"initiator_did"`
-		InitiatorChannelDID    string `json:"initiator_channel_did"`
-		InitiatorManifestProof string `json:"initiator_manifest_proof"`
-		TargetAnchorDID        string `json:"target_anchor_did"`
-		IsSensitive            bool   `json:"is_sensitive"`
-		CreatedAt              int64  `json:"created_at"`
-		DelegationProof        string `json:"delegation_proof"`
-	}
-	delProof := ""
+	var delProof any = nil
 	if req.DelegationVC != nil {
 		delProof = req.DelegationVC.Proof.ProofValue
 	}
-	return json.Marshal(payload{
-		Schema:                 req.Schema,
-		KnockID:                req.KnockID,
-		InitiatorDID:           req.InitiatorDID,
-		InitiatorChannelDID:    req.InitiatorChannelDID,
-		InitiatorManifestProof: req.InitiatorManifest.Proof,
-		TargetAnchorDID:        req.TargetAnchorDID,
-		IsSensitive:            req.IsSensitive,
-		CreatedAt:              req.CreatedAt,
-		DelegationProof:        delProof,
+	return CanonicalJSONBytes(map[string]any{
+		"schema":                   req.Schema,
+		"knock_id":                 req.KnockID,
+		"initiator_did":            req.InitiatorDID,
+		"initiator_channel_did":    req.InitiatorChannelDID,
+		"initiator_manifest_proof": req.InitiatorManifest.Proof,
+		"target_anchor_did":        req.TargetAnchorDID,
+		"is_sensitive":             req.IsSensitive,
+		"created_at":               req.CreatedAt,
+		"delegation_proof":         delProof,
 	})
 }
 
 func canonicalUpgradeBytes(resp *ChannelKnockUpgradeResponse) ([]byte, error) {
-	type payload struct {
-		Schema                 string `json:"schema"`
-		KnockID                string `json:"knock_id"`
-		ResponderDID           string `json:"responder_did"`
-		ResponderChannelDID    string `json:"responder_channel_did"`
-		ResponderManifestProof string `json:"responder_manifest_proof"`
-		BoundInitiatorDID      string `json:"bound_initiator_did"`
-		IssuedAt               int64  `json:"issued_at"`
-	}
-	return json.Marshal(payload{
-		Schema:                 resp.Schema,
-		KnockID:                resp.KnockID,
-		ResponderDID:           resp.ResponderDID,
-		ResponderChannelDID:    resp.ResponderChannelDID,
-		ResponderManifestProof: resp.ResponderManifest.Proof,
-		BoundInitiatorDID:      resp.BoundInitiatorDID,
-		IssuedAt:               resp.IssuedAt,
+	return CanonicalJSONBytes(map[string]any{
+		"schema":                   resp.Schema,
+		"knock_id":                 resp.KnockID,
+		"responder_did":            resp.ResponderDID,
+		"responder_channel_did":    resp.ResponderChannelDID,
+		"responder_manifest_proof": resp.ResponderManifest.Proof,
+		"bound_initiator_did":      resp.BoundInitiatorDID,
+		"issued_at":                resp.IssuedAt,
 	})
 }
 
 type CreatedInvitation struct {
-	Invitation ChannelInvitation
-	SigningKey *ES256SigningKey
-	Bucket     string
+	Invitation     ChannelInvitation
+	SigningKey     *ES256SigningKey
+	EncryptionKey  *EncryptionKey
+	EncryptionKeys map[string]*EncryptionKey
+	Bucket         string
 }
 
 func CreateChannelInvitation(
@@ -380,7 +320,11 @@ func CreateChannelInvitation(
 	if err != nil {
 		return nil, err
 	}
-	var encKeys []ManifestEncryptionKey
+	var (
+		encKeys     []ManifestEncryptionKey
+		primaryEnc  *EncryptionKey
+		encPrivKeys = make(map[string]*EncryptionKey)
+	)
 	if len(encryptionKeyRoles) > 0 {
 		encKeys = make([]ManifestEncryptionKey, 0, len(encryptionKeyRoles))
 		for _, spec := range encryptionKeyRoles {
@@ -388,6 +332,10 @@ func CreateChannelInvitation(
 			if err != nil {
 				return nil, err
 			}
+			if primaryEnc == nil {
+				primaryEnc = ek
+			}
+			encPrivKeys[ek.ID] = ek
 			mk, err := ek.ManifestEntry()
 			if err != nil {
 				return nil, err
@@ -401,6 +349,8 @@ func CreateChannelInvitation(
 		if err != nil {
 			return nil, err
 		}
+		primaryEnc = ek
+		encPrivKeys[ek.ID] = ek
 		mk, err := ek.ManifestEntry()
 		if err != nil {
 			return nil, err
@@ -439,7 +389,6 @@ func CreateChannelInvitation(
 		MaxUses:                maxUses,
 		RequiresVerifiedAnchor: anchorSigner != nil,
 		RequiresEndorsement:    endorserSigner != nil && endorserChannelID != "",
-		EndorserChannelID:      endorserChannelID,
 	}
 	if anchorSigner != nil {
 		ab, err := canonicalAnchorBindingBytes(&inv, anchorSigner.DID)
@@ -457,7 +406,7 @@ func CreateChannelInvitation(
 		}
 	}
 	if endorserSigner != nil && endorserChannelID != "" {
-		eb, err := canonicalEndorsementBindingBytes(&inv, endorserSigner.DID, endorserChannelID)
+		eb, err := canonicalEndorsementBindingBytes(&inv, endorserChannelID, endorserSigner.DID)
 		if err != nil {
 			return nil, err
 		}
@@ -465,9 +414,9 @@ func CreateChannelInvitation(
 		if err != nil {
 			return nil, err
 		}
-		inv.EndorsementAttestation = &EndorsementAttestation{
-			EndorserDID:       endorserSigner.DID,
+		inv.Endorsement = &EndorsementAttestation{
 			EndorserChannelID: endorserChannelID,
+			EndorserDID:       endorserSigner.DID,
 			Proof:             b64url.EncodeToString(sig),
 		}
 	}
@@ -480,7 +429,13 @@ func CreateChannelInvitation(
 		return nil, err
 	}
 	inv.Proof = b64url.EncodeToString(sig)
-	return &CreatedInvitation{Invitation: inv, SigningKey: signKey, Bucket: bucket}, nil
+	return &CreatedInvitation{
+		Invitation:     inv,
+		SigningKey:     signKey,
+		EncryptionKey:  primaryEnc,
+		EncryptionKeys: encPrivKeys,
+		Bucket:         bucket,
+	}, nil
 }
 
 func VerifyChannelInvitation(
@@ -490,6 +445,9 @@ func VerifyChannelInvitation(
 	anchorTrust SocialTrustLevel,
 	graph *ContactGraphStore,
 ) error {
+	if inv == nil {
+		return fmt.Errorf("social_graph: nil invitation")
+	}
 	if nowSec > inv.ExpiresAt {
 		return ErrInviteExpired
 	}
@@ -549,27 +507,24 @@ func VerifyChannelInvitation(
 		}
 	}
 	if inv.RequiresEndorsement {
-		if inv.EndorsementAttestation == nil || inv.EndorserChannelID == "" {
-			return ErrEndorserAttestationInvalid
-		}
-		if inv.EndorsementAttestation.EndorserChannelID != inv.EndorserChannelID {
+		if inv.Endorsement == nil || inv.Endorsement.EndorserChannelID == "" || inv.Endorsement.EndorserDID == "" {
 			return ErrEndorserAttestationInvalid
 		}
 		if graph == nil {
 			return ErrInactiveEndorserChannel
 		}
-		introducer, ok := graph.GetChannel(inv.EndorserChannelID)
+		introducer, ok := graph.GetChannel(inv.Endorsement.EndorserChannelID)
 		if !ok || introducer.Status != ChannelStatusActive {
 			return ErrInactiveEndorserChannel
 		}
-		if introducer.PeerDID != "" && introducer.PeerDID != inv.EndorsementAttestation.EndorserDID {
+		if introducer.PeerDID == "" || introducer.PeerDID != inv.Endorsement.EndorserDID {
 			return ErrEndorserAttestationInvalid
 		}
-		ePub, err := PublicJWKFromDidJWK(inv.EndorsementAttestation.EndorserDID)
+		ePub, err := PublicJWKFromDidJWK(inv.Endorsement.EndorserDID)
 		if err != nil {
 			return ErrEndorserAttestationInvalid
 		}
-		eSig, err := b64url.DecodeString(inv.EndorsementAttestation.Proof)
+		eSig, err := b64url.DecodeString(inv.Endorsement.Proof)
 		if err != nil {
 			return ErrEndorserAttestationInvalid
 		}
@@ -577,7 +532,7 @@ func VerifyChannelInvitation(
 		if err != nil {
 			return ErrEndorserAttestationInvalid
 		}
-		eExp, err := canonicalEndorsementBindingBytes(inv, inv.EndorsementAttestation.EndorserDID, inv.EndorserChannelID)
+		eExp, err := canonicalEndorsementBindingBytes(inv, inv.Endorsement.EndorserChannelID, inv.Endorsement.EndorserDID)
 		if err != nil || !bytes.Equal(ev.Payload, eExp) {
 			return ErrEndorserAttestationInvalid
 		}
@@ -590,20 +545,20 @@ func CreateMultiUseInviteUpgrade(
 	inviterRendezvousKey *ES256SigningKey,
 	upgradedChannelDID string,
 	upgradedManifest EndpointManifest,
-	responderChannelDID string,
+	boundResponderDID string,
 	nowSec int64,
 ) (*ChannelInviteUpgradeResponse, error) {
 	if upgradedChannelDID == inv.InviterChannelDID {
 		return nil, ErrMultiUseUpgradeSameChannel
 	}
 	upg := &ChannelInviteUpgradeResponse{
-		Schema:              "sorane.delivery.channel.invite-upgrade.v1",
-		InviteNonce:         inv.InviteNonce,
-		InviterChannelDID:   inv.InviterChannelDID,
-		UpgradedChannelDID:  upgradedChannelDID,
-		UpgradedManifest:    upgradedManifest,
-		ResponderChannelDID: responderChannelDID,
-		IssuedAt:            nowSec,
+		Schema:             "sorane.delivery.channel.invite-upgrade.v1",
+		InviteNonce:        inv.InviteNonce,
+		InviterChannelDID:  inv.InviterChannelDID,
+		UpgradedChannelDID: upgradedChannelDID,
+		UpgradedManifest:   upgradedManifest,
+		BoundResponderDID:  boundResponderDID,
+		IssuedAt:           nowSec,
 	}
 	raw, err := canonicalMultiUseUpgradeBytes(upg)
 	if err != nil {
@@ -618,11 +573,32 @@ func CreateMultiUseInviteUpgrade(
 }
 
 func VerifyMultiUseInviteUpgrade(inv *ChannelInvitation, upg *ChannelInviteUpgradeResponse, nowSec int64) error {
+	return VerifyMultiUseInviteUpgradeForResponder(inv, upg, "", nowSec)
+}
+
+func VerifyMultiUseInviteUpgradeForResponder(
+	inv *ChannelInvitation,
+	upg *ChannelInviteUpgradeResponse,
+	expectedResponderDID string,
+	nowSec int64,
+) error {
+	if inv == nil || upg == nil {
+		return ErrMultiUseUpgradeMismatch
+	}
+	if upg.Schema != "sorane.delivery.channel.invite-upgrade.v1" {
+		return ErrMultiUseUpgradeMismatch
+	}
 	if upg.InviteNonce != inv.InviteNonce || upg.InviterChannelDID != inv.InviterChannelDID {
 		return ErrMultiUseUpgradeMismatch
 	}
 	if upg.UpgradedChannelDID == inv.InviterChannelDID {
 		return ErrMultiUseUpgradeSameChannel
+	}
+	if upg.BoundResponderDID == "" {
+		return ErrMultiUseUpgradeMismatch
+	}
+	if expectedResponderDID != "" && upg.BoundResponderDID != expectedResponderDID {
+		return ErrMultiUseUpgradeMismatch
 	}
 	if upg.UpgradedManifest.SubjectDID != upg.UpgradedChannelDID {
 		return fmt.Errorf("social_graph: upgraded manifest subject_did mismatch")
@@ -680,13 +656,28 @@ func IssueProxyChannelDelegationVC(
 	)
 }
 
+func canonicalJWKFingerprint(raw json.RawMessage) (string, error) {
+	var parsed PublicJWK
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		if canon, err := parsed.CanonicalJSON(); err == nil {
+			return string(canon), nil
+		}
+	}
+	canon, err := canonicalizeJSONBytes(raw)
+	if err != nil {
+		return "", err
+	}
+	return string(canon), nil
+}
+
 func VerifyProxyChannelDelegation(
 	vc *AgentDelegationCredential,
 	actorDID, targetAnchor string,
 	initiatorManifest *EndpointManifest,
 	nowSec int64,
+	principalManifest ...*EndpointManifest,
 ) error {
-	if vc == nil {
+	if vc == nil || initiatorManifest == nil {
 		return ErrDelegationRejected
 	}
 	verified, err := VerifyDelegationCredential(vc, nowSec*1000, "", actorDID, "")
@@ -699,16 +690,68 @@ func VerifyProxyChannelDelegation(
 	if verified.Constraints == nil || !slices.Contains(verified.Constraints.AllowedTargetAnchors, targetAnchor) {
 		return ErrDelegationRejected
 	}
-	hasActivePrincipalKey := false
+	activePrincipalKeys := make([]ManifestEncryptionKey, 0, len(initiatorManifest.EncryptionKeys))
 	for _, k := range initiatorManifest.EncryptionKeys {
 		if k.Role == "principal" && k.Status != "retiring" {
-			hasActivePrincipalKey = true
-			break
+			activePrincipalKeys = append(activePrincipalKeys, k)
 		}
 	}
-	if !hasActivePrincipalKey {
+	if len(activePrincipalKeys) == 0 {
 		return ErrMissingPrincipalEncKey
 	}
+
+	requiredEncKeyID := vc.CredentialSubject.EncryptionKeyID
+	if requiredEncKeyID != "" {
+		matchedKeyID := false
+		for _, k := range activePrincipalKeys {
+			if k.ID == requiredEncKeyID || verified.PrincipalDID+k.ID == requiredEncKeyID {
+				matchedKeyID = true
+				break
+			}
+		}
+		if !matchedKeyID {
+			return ErrPrincipalEncKeyUnbound
+		}
+	}
+
+	if len(principalManifest) > 0 && principalManifest[0] != nil {
+		pm := principalManifest[0]
+		if pm.SubjectDID != verified.PrincipalDID {
+			return ErrPrincipalEncKeyUnbound
+		}
+		if err := VerifySignedManifest(pm, nowSec); err != nil {
+			return fmt.Errorf("%w: %v", ErrPrincipalEncKeyUnbound, err)
+		}
+		principalFingerprints := make(map[string]struct{}, len(pm.EncryptionKeys))
+		for _, pk := range pm.EncryptionKeys {
+			if pk.Status == "retiring" {
+				continue
+			}
+			fp, err := canonicalJWKFingerprint(pk.PublicKeyJWK)
+			if err != nil {
+				continue
+			}
+			principalFingerprints[fp] = struct{}{}
+		}
+		boundToPrincipal := false
+		for _, k := range activePrincipalKeys {
+			if requiredEncKeyID != "" && k.ID != requiredEncKeyID && verified.PrincipalDID+k.ID != requiredEncKeyID {
+				continue
+			}
+			fp, err := canonicalJWKFingerprint(k.PublicKeyJWK)
+			if err != nil {
+				continue
+			}
+			if _, ok := principalFingerprints[fp]; ok {
+				boundToPrincipal = true
+				break
+			}
+		}
+		if !boundToPrincipal {
+			return ErrPrincipalEncKeyUnbound
+		}
+	}
+
 	return nil
 }
 
@@ -783,6 +826,7 @@ func VerifyKnockUpgrade(
 	targetTrust SocialTrustLevel,
 	policyPassed bool,
 	nowSec int64,
+	principalManifest ...*EndpointManifest,
 ) error {
 	if !policyPassed {
 		return fmt.Errorf("social_graph: submission policy rejected")
@@ -841,7 +885,7 @@ func VerifyKnockUpgrade(
 		return fmt.Errorf("social_graph: upgrade payload mismatch")
 	}
 	if req.DelegationVC != nil {
-		return VerifyProxyChannelDelegation(req.DelegationVC, req.InitiatorDID, req.TargetAnchorDID, &req.InitiatorManifest, nowSec)
+		return VerifyProxyChannelDelegation(req.DelegationVC, req.InitiatorDID, req.TargetAnchorDID, &req.InitiatorManifest, nowSec, principalManifest...)
 	}
 	return nil
 }
@@ -985,11 +1029,18 @@ func (s *ContactGraphStore) RevokeChannel(channelID string, actor ChannelActor, 
 	return nil
 }
 
-func (s *ContactGraphStore) MergeFrom(remote *ContactGraphStore) {
+func (s *ContactGraphStore) MergeFrom(remote *ContactGraphStore) error {
+	if remote == nil {
+		return nil
+	}
+	next := make(map[string]ChannelEntry, len(s.channels)+len(remote.channels))
+	for cid, ch := range s.channels {
+		next[cid] = ch
+	}
 	for cid, rch := range remote.channels {
-		local, ok := s.channels[cid]
+		local, ok := next[cid]
 		if !ok {
-			s.channels[cid] = rch
+			next[cid] = rch
 			continue
 		}
 		mergedStatus := ChannelStatusJoin(local.Status, rch.Status)
@@ -1014,6 +1065,21 @@ func (s *ContactGraphStore) MergeFrom(remote *ContactGraphStore) {
 		winner.Mute = mergedMute
 		winner.UpdatedAt = mergedUpdated
 		winner.RevokedAt = mergedRevoked
-		s.channels[cid] = winner
+		next[cid] = winner
 	}
+
+	// Enforce pairwise active-bucket disjointness atomically before mutating s.channels.
+	activeBuckets := make(map[string]string, len(next))
+	for cid, ch := range next {
+		if !CanAcceptDelivery(ch.Status) {
+			continue
+		}
+		if prevCID, exists := activeBuckets[ch.Bucket]; exists && prevCID != cid {
+			return ErrDuplicateActiveBucket
+		}
+		activeBuckets[ch.Bucket] = cid
+	}
+
+	s.channels = next
+	return nil
 }

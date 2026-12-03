@@ -54,11 +54,17 @@ func ComputeDelegationDigest(vc *AgentDelegationCredential) (string, error) {
 	return SHA256Hex(canon), nil
 }
 
-// ComputeEffectiveScopes returns the intersection of manifestScopes (when non-empty) and vcScopes.
+// ComputeEffectiveScopes returns the intersection of manifestScopes and vcScopes.
+// A nil manifestScopes slice means unrestricted by the manifest (returns deduplicated vcScopes);
+// a non-nil empty manifestScopes slice ([]string{}) explicitly grants zero scopes (deny all).
 func ComputeEffectiveScopes(manifestScopes, vcScopes []string) []string {
-	if len(manifestScopes) == 0 {
-		out := make([]string, len(vcScopes))
-		copy(out, vcScopes)
+	if manifestScopes == nil {
+		out := make([]string, 0, len(vcScopes))
+		for _, s := range vcScopes {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+		}
 		return out
 	}
 	out := make([]string, 0, len(vcScopes))
@@ -287,17 +293,17 @@ func verifyDelegationInner(
 		// 3. Constraints attenuation
 		pc := parent.Constraints
 		cc := sub.Constraints
+		parentMaxDepth := 0
+		if pc != nil && pc.MaxDelegationDepth != nil {
+			parentMaxDepth = *pc.MaxDelegationDepth
+		}
+		if parentMaxDepth < 1 {
+			return nil, errors.New("send: redelegation depth exceeded")
+		}
+		if cc != nil && cc.MaxDelegationDepth != nil && *cc.MaxDelegationDepth >= parentMaxDepth {
+			return nil, errors.New("send: redelegation max_delegation_depth must strictly decrease")
+		}
 		if pc != nil {
-			parentMaxDepth := 1
-			if pc.MaxDelegationDepth != nil {
-				parentMaxDepth = *pc.MaxDelegationDepth
-			}
-			if parentMaxDepth < 1 {
-				return nil, errors.New("send: redelegation depth exceeded")
-			}
-			if cc != nil && cc.MaxDelegationDepth != nil && *cc.MaxDelegationDepth >= parentMaxDepth {
-				return nil, errors.New("send: redelegation max_delegation_depth must strictly decrease")
-			}
 			if pc.MaxEnvelopeBytes != nil {
 				if cc == nil || cc.MaxEnvelopeBytes == nil || *cc.MaxEnvelopeBytes > *pc.MaxEnvelopeBytes {
 					return nil, errors.New("send: redelegation max_envelope_bytes escalation")
@@ -388,7 +394,7 @@ func verifyDelegationInner(
 func unsignedApprovalMap(a *ApprovalAttestation) map[string]any {
 	return map[string]any{
 		"schema":            a.Schema,
-		"approved_by":       a.ApprovedBy,
+		"approved_by_did":   a.ApprovedByDID,
 		"recipient_did":     a.RecipientDID,
 		"doc_sha256":        a.DocSHA256,
 		"delegation_digest": a.DelegationDigest,
@@ -396,11 +402,12 @@ func unsignedApprovalMap(a *ApprovalAttestation) map[string]any {
 	}
 }
 
-// IssueApprovalAttestation signs a Principal HITL countersignature bound to recipient, doc_sha256, and delegation_digest.
+// IssueApprovalAttestation signs a Principal HITL countersignature bound to recipient, doc_sha256,
+// delegation_digest, and Unix timestamp (seconds) in JSON Schema / TS format.
 func IssueApprovalAttestation(
 	principal *ES256SigningKey,
 	recipientDID, docSHA256, delegationDigest string,
-	approvedAtMs int64,
+	approvedAtSec int64,
 ) (*ApprovalAttestation, error) {
 	if principal == nil {
 		return nil, errors.New("send: nil principal key")
@@ -411,13 +418,19 @@ func IssueApprovalAttestation(
 	if err := ValidateDigest32(delegationDigest); err != nil {
 		return nil, fmt.Errorf("send: invalid delegation_digest: %w", err)
 	}
+	if approvedAtSec == 0 {
+		approvedAtSec = time.Now().Unix()
+	}
+	if approvedAtSec < 0 {
+		return nil, errors.New("send: invalid approved_at timestamp")
+	}
 	att := &ApprovalAttestation{
 		Schema:           ApprovalSchemaV1,
-		ApprovedBy:       principal.DID,
+		ApprovedByDID:    principal.DID,
 		RecipientDID:     recipientDID,
 		DocSHA256:        docSHA256,
 		DelegationDigest: delegationDigest,
-		ApprovedAt:       approvedAtMs,
+		ApprovedAt:       approvedAtSec,
 	}
 	payload, err := CanonicalJSONBytes(unsignedApprovalMap(att))
 	if err != nil {
@@ -428,12 +441,7 @@ func IssueApprovalAttestation(
 	if err != nil {
 		return nil, err
 	}
-	att.Proof = ReceiptProof{
-		Type:               "CoseSign1Proof2024",
-		VerificationMethod: kid,
-		Created:            formatRFC3339Ms(approvedAtMs),
-		ProofValue:         b64url.EncodeToString(sig),
-	}
+	att.Proof = b64url.EncodeToString(sig)
 	return att, nil
 }
 
@@ -442,29 +450,59 @@ func VerifyApprovalAttestation(
 	att *ApprovalAttestation,
 	expectedPrincipalDID, expectedRecipientDID, expectedDocSHA256, expectedDelegationDigest string,
 ) error {
+	return VerifyApprovalAttestationAt(att, expectedPrincipalDID, expectedRecipientDID, expectedDocSHA256, expectedDelegationDigest, 0, 0)
+}
+
+// VerifyApprovalAttestationAt verifies a Principal HITL ApprovalAttestation against expected bindings
+// and (when nowSec > 0) enforces timestamp freshness (not more than 300s in the future and at most maxAgeSec old, default 86400s).
+func VerifyApprovalAttestationAt(
+	att *ApprovalAttestation,
+	expectedPrincipalDID, expectedRecipientDID, expectedDocSHA256, expectedDelegationDigest string,
+	nowSec, maxAgeSec int64,
+) error {
 	if att == nil {
 		return errors.New("send: missing human approval attestation")
 	}
 	if att.Schema != ApprovalSchemaV1 {
 		return errors.New("send: unexpected approval attestation schema")
 	}
-	if att.ApprovedBy != expectedPrincipalDID {
-		return errors.New("send: approval approved_by mismatch")
+	if att.ApprovedByDID != expectedPrincipalDID {
+		return errors.New("send: approval approved_by_did mismatch")
 	}
 	if att.RecipientDID != expectedRecipientDID {
 		return errors.New("send: approval recipient_did mismatch")
 	}
-	if att.DocSHA256 != expectedDocSHA256 {
+	if err := ValidateDigest32(att.DocSHA256); err != nil {
+		return errors.New("send: invalid approval doc_sha256")
+	}
+	if expectedDocSHA256 == "" || att.DocSHA256 != expectedDocSHA256 {
 		return errors.New("send: approval doc_sha256 mismatch")
 	}
 	if att.DelegationDigest != expectedDelegationDigest {
 		return errors.New("send: approval delegation_digest mismatch")
 	}
-	pub, err := PublicJWKFromDidJWK(att.ApprovedBy)
+	if att.ApprovedAt <= 0 {
+		return errors.New("send: invalid approval approved_at timestamp")
+	}
+	if nowSec > 0 {
+		if maxAgeSec <= 0 {
+			maxAgeSec = 86_400
+		}
+		if att.ApprovedAt > nowSec+300 {
+			return errors.New("send: approval timestamp is in the future")
+		}
+		if nowSec-att.ApprovedAt > maxAgeSec {
+			return ErrExpired
+		}
+	}
+	if att.Proof == "" {
+		return ErrInvalidSignature
+	}
+	pub, err := PublicJWKFromDidJWK(att.ApprovedByDID)
 	if err != nil {
 		return err
 	}
-	sigBytes, err := b64url.DecodeString(att.Proof.ProofValue)
+	sigBytes, err := b64url.DecodeString(att.Proof)
 	if err != nil {
 		return ErrInvalidSignature
 	}
@@ -488,8 +526,6 @@ func unsignedAuditV2Map(e *OrgOpenAuditEntryV2) map[string]any {
 		"seq":              e.Seq,
 		"prev_entry_hash":  e.PrevEntryHash,
 		"action":           e.Action,
-		"envelope_id":      e.EnvelopeID,
-		"doc_id":           e.DocID,
 		"recipient_did":    e.RecipientDID,
 		"opened_by_did":    e.OpenedByDID,
 		"opened_by_kid":    e.OpenedByKID,
@@ -497,11 +533,20 @@ func unsignedAuditV2Map(e *OrgOpenAuditEntryV2) map[string]any {
 		"actor_type":       e.ActorType,
 		"opened_at":        e.OpenedAt,
 	}
+	if e.EnvelopeID != "" {
+		m["envelope_id"] = e.EnvelopeID
+	}
+	if e.DocID != "" {
+		m["doc_id"] = e.DocID
+	}
 	if e.DelegationDigest != "" {
 		m["delegation_digest"] = e.DelegationDigest
 	}
 	if e.TaskID != "" {
 		m["task_id"] = e.TaskID
+	}
+	if e.Detail != "" {
+		m["detail"] = e.Detail
 	}
 	return m
 }
@@ -518,26 +563,50 @@ func ComputeAuditEntryHash(entry *OrgOpenAuditEntryV2) (string, error) {
 	return SHA256Hex(canon), nil
 }
 
-// CreateAuditEntryV2 creates and COSE_Sign1-signs a tamper-evident OrgOpenAuditEntryV2.
+// SignAuditEntryV2 populates canonical metadata and COSE_Sign1-signs an OrgOpenAuditEntryV2.
+func SignAuditEntryV2(signer *ES256SigningKey, entry OrgOpenAuditEntryV2) (*OrgOpenAuditEntryV2, error) {
+	if signer == nil {
+		return nil, errors.New("send: nil audit signer")
+	}
+	if entry.Seq < 1 {
+		return nil, errors.New("send: audit seq must be >= 1")
+	}
+	if entry.PrevEntryHash == "" {
+		entry.PrevEntryHash = GenesisAuditHash
+	}
+	if err := ValidateDigest32(entry.PrevEntryHash); err != nil {
+		return nil, fmt.Errorf("send: invalid prev_entry_hash: %w", err)
+	}
+	if entry.OpenedByKID == "" {
+		entry.OpenedByKID = signer.DID + "#root"
+	}
+	if entry.OpenedAt == 0 {
+		entry.OpenedAt = time.Now().Unix()
+	}
+	entry.Schema = AuditSchemaV2
+	entry.OpenedByDID = signer.DID
+	entry.Proof = ""
+	payload, err := CanonicalJSONBytes(unsignedAuditV2Map(&entry))
+	if err != nil {
+		return nil, err
+	}
+	sig, err := SignCOSE1(payload, signer, entry.OpenedByKID, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	entry.Proof = b64url.EncodeToString(sig)
+	return &entry, nil
+}
+
+// CreateAuditEntryV2 creates and COSE_Sign1-signs a tamper-evident OrgOpenAuditEntryV2
+// with openedAtSec in Unix seconds and base64url COSE_Sign1 string proof.
 func CreateAuditEntryV2(
 	signer *ES256SigningKey,
 	seq int64,
 	prevEntryHash, action, envelopeID, docID, recipientDID, openedByKID, onBehalfOfDID, actorType, delegationDigest, taskID string,
-	openedAtMs int64,
+	openedAtSec int64,
 ) (*OrgOpenAuditEntryV2, error) {
-	if signer == nil {
-		return nil, errors.New("send: nil audit signer")
-	}
-	if seq < 1 {
-		return nil, errors.New("send: audit seq must be >= 1")
-	}
-	if err := ValidateDigest32(prevEntryHash); err != nil {
-		return nil, fmt.Errorf("send: invalid prev_entry_hash: %w", err)
-	}
-	if openedByKID == "" {
-		openedByKID = signer.DID + "#root"
-	}
-	entry := &OrgOpenAuditEntryV2{
+	return SignAuditEntryV2(signer, OrgOpenAuditEntryV2{
 		Schema:           AuditSchemaV2,
 		Seq:              seq,
 		PrevEntryHash:    prevEntryHash,
@@ -545,29 +614,13 @@ func CreateAuditEntryV2(
 		EnvelopeID:       envelopeID,
 		DocID:            docID,
 		RecipientDID:     recipientDID,
-		OpenedByDID:      signer.DID,
 		OpenedByKID:      openedByKID,
 		OnBehalfOfDID:    onBehalfOfDID,
 		ActorType:        actorType,
 		DelegationDigest: delegationDigest,
 		TaskID:           taskID,
-		OpenedAt:         openedAtMs,
-	}
-	payload, err := CanonicalJSONBytes(unsignedAuditV2Map(entry))
-	if err != nil {
-		return nil, err
-	}
-	sig, err := SignCOSE1(payload, signer, openedByKID, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	entry.Proof = ReceiptProof{
-		Type:               "CoseSign1Proof2024",
-		VerificationMethod: openedByKID,
-		Created:            formatRFC3339Ms(openedAtMs),
-		ProofValue:         b64url.EncodeToString(sig),
-	}
-	return entry, nil
+		OpenedAt:         openedAtSec,
+	})
 }
 
 // VerifyAuditEntryV2 verifies the COSE_Sign1 signature on a single OrgOpenAuditEntryV2.
@@ -575,11 +628,20 @@ func VerifyAuditEntryV2(entry *OrgOpenAuditEntryV2) error {
 	if entry == nil || entry.Schema != AuditSchemaV2 {
 		return errors.New("send: invalid audit entry v2 schema")
 	}
+	if entry.Seq < 1 {
+		return errors.New("send: audit seq must be >= 1")
+	}
+	if err := ValidateDigest32(entry.PrevEntryHash); err != nil {
+		return fmt.Errorf("send: invalid prev_entry_hash: %w", err)
+	}
+	if entry.Proof == "" {
+		return ErrInvalidSignature
+	}
 	pub, err := PublicJWKFromDidJWK(entry.OpenedByDID)
 	if err != nil {
 		return err
 	}
-	sigBytes, err := b64url.DecodeString(entry.Proof.ProofValue)
+	sigBytes, err := b64url.DecodeString(entry.Proof)
 	if err != nil {
 		return ErrInvalidSignature
 	}
@@ -637,22 +699,51 @@ func VerifyDelegatedActorForEnvelope(
 	requiredAction string,
 	nowSec, nowMs int64,
 ) (*VerifiedActor, error) {
+	return verifyDelegatedActorForEnvelopeWithSize(
+		senderDID,
+		recipientDID,
+		recipientAliases,
+		sign1Kid,
+		subkey,
+		payloadRaw,
+		docSHA256,
+		0,
+		senderManifest,
+		recipientPolicy,
+		requiredAction,
+		nowSec,
+		nowMs,
+	)
+}
+
+func verifyDelegatedActorForEnvelopeWithSize(
+	senderDID, recipientDID string,
+	recipientAliases []string,
+	sign1Kid string,
+	subkey *ManifestSigningKey,
+	payloadRaw json.RawMessage,
+	docSHA256 string,
+	envelopeBytesLen int64,
+	senderManifest *EndpointManifest,
+	recipientPolicy *SubmissionPolicy,
+	requiredAction string,
+	nowSec, nowMs int64,
+) (*VerifiedActor, error) {
 	if subkey == nil {
 		return nil, errors.New("send: nil subkey")
 	}
-	var payloadWrap struct {
-		Kind      string      `json:"kind"`
-		DocSHA256 string      `json:"doc_sha256"`
-		BlobRef   *BlobRef    `json:"blob_ref"`
-		Act       *ActorClaim `json:"act"`
+	var payload DeliveryPayload
+	_ = json.Unmarshal(payloadRaw, &payload)
+	var extraDocSHA struct {
+		DocSHA256 string `json:"doc_sha256"`
 	}
-	_ = json.Unmarshal(payloadRaw, &payloadWrap)
+	_ = json.Unmarshal(payloadRaw, &extraDocSHA)
 
 	subkeyActorType := subkey.ActorType
 	if subkeyActorType == "" {
 		subkeyActorType = ActorTypePrincipal
 	}
-	if subkeyActorType == ActorTypePrincipal && payloadWrap.Act == nil {
+	if subkeyActorType == ActorTypePrincipal && payload.Act == nil {
 		return &VerifiedActor{
 			Kind:         ActorTypePrincipal,
 			PrincipalDID: senderDID,
@@ -660,16 +751,22 @@ func VerifyDelegatedActorForEnvelope(
 		}, nil
 	}
 
+	payloadKind := strings.TrimSpace(payload.Kind)
 	if recipientPolicy != nil {
 		if recipientPolicy.AllowDelegatedAgents != nil && !*recipientPolicy.AllowDelegatedAgents {
 			return nil, errors.New("send: recipient submission_policy disallows delegated AI agent submissions")
 		}
-		if payloadWrap.Kind != "" && slices.Contains(recipientPolicy.BlockedAgentPayloadKinds, payloadWrap.Kind) {
-			return nil, fmt.Errorf("send: payload kind %q is blocked for delegated agents by recipient policy", payloadWrap.Kind)
+		if len(recipientPolicy.BlockedAgentPayloadKinds) > 0 {
+			if payloadKind == "" {
+				return nil, errors.New("send: delegated agent payload missing required kind under blocked_agent_payload_kinds policy")
+			}
+			if slices.Contains(recipientPolicy.BlockedAgentPayloadKinds, payloadKind) {
+				return nil, fmt.Errorf("send: payload kind %q is blocked for delegated agents by recipient policy", payloadKind)
+			}
 		}
 	}
 
-	act := payloadWrap.Act
+	act := payload.Act
 	if act == nil {
 		return nil, fmt.Errorf("send: delegated agent subkey %s requires payload.act ActorClaim", subkey.ID)
 	}
@@ -713,8 +810,14 @@ func VerifyDelegatedActorForEnvelope(
 		if !MatchesAllowedRecipient(recipientDID, recipientAliases, verified.Constraints.AllowedRecipients) {
 			return nil, errors.New("send: recipient not in delegation allowed_recipients")
 		}
-		if len(verified.Constraints.AllowedPayloadKinds) > 0 && !slices.Contains(verified.Constraints.AllowedPayloadKinds, payloadWrap.Kind) {
-			return nil, fmt.Errorf("send: payload kind %q not in delegation allowed_payload_kinds", payloadWrap.Kind)
+		if len(verified.Constraints.AllowedPayloadKinds) > 0 && (payloadKind == "" || !slices.Contains(verified.Constraints.AllowedPayloadKinds, payloadKind)) {
+			return nil, fmt.Errorf("send: payload kind %q not in delegation allowed_payload_kinds", payloadKind)
+		}
+		if verified.Constraints.MaxEnvelopeBytes != nil && envelopeBytesLen > 0 && envelopeBytesLen > *verified.Constraints.MaxEnvelopeBytes {
+			return nil, fmt.Errorf("send: envelope size %d exceeds delegated max_envelope_bytes %d", envelopeBytesLen, *verified.Constraints.MaxEnvelopeBytes)
+		}
+		if verified.Constraints.MaxBlobBytes != nil && payload.BlobRef != nil && payload.BlobRef.Size > *verified.Constraints.MaxBlobBytes {
+			return nil, fmt.Errorf("send: blob size %d exceeds delegated max_blob_bytes %d", payload.BlobRef.Size, *verified.Constraints.MaxBlobBytes)
 		}
 	}
 
@@ -723,10 +826,10 @@ func VerifyDelegatedActorForEnvelope(
 
 	effectiveDocSHA := docSHA256
 	if effectiveDocSHA == "" {
-		effectiveDocSHA = payloadWrap.DocSHA256
+		effectiveDocSHA = extraDocSHA.DocSHA256
 	}
-	if effectiveDocSHA == "" && payloadWrap.BlobRef != nil {
-		effectiveDocSHA = payloadWrap.BlobRef.PlainSHA256
+	if effectiveDocSHA == "" && payload.BlobRef != nil {
+		effectiveDocSHA = payload.BlobRef.PlainSHA256
 	}
 
 	humanApproved := false
@@ -734,7 +837,7 @@ func VerifyDelegatedActorForEnvelope(
 		if effectiveDocSHA == "" {
 			return nil, errors.New("send: human approval requires doc_sha256 binding")
 		}
-		if err := VerifyApprovalAttestation(act.HumanApproval, senderDID, recipientDID, effectiveDocSHA, verified.Digest); err != nil {
+		if err := VerifyApprovalAttestationAt(act.HumanApproval, senderDID, recipientDID, effectiveDocSHA, verified.Digest, nowSec, 86_400); err != nil {
 			return nil, err
 		}
 		humanApproved = true
@@ -756,9 +859,33 @@ func VerifyDelegatedActorForEnvelope(
 	}, nil
 }
 
+func matchesAllowedOID4VPClaimPattern(c DCQLClaimSpec, patterns []string) bool {
+	full := c.Namespace + ":" + c.ClaimName
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" || p == "*" {
+			continue
+		}
+		if p == full {
+			return true
+		}
+		if strings.HasSuffix(p, ":*") && len(p) > 2 {
+			prefix := strings.TrimSuffix(p, "*")
+			if strings.HasPrefix(full, prefix) {
+				return true
+			}
+			continue
+		}
+		if !strings.Contains(p, "*") && p == c.ClaimName {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateAgentOID4VPDCQLPolicy enforces Profile D x E DCQL claim guards for delegated agents:
-// blocks Individual Number unless allow_statutory_individual_number=true + signed + valid statutoryBasis,
-// and restricts requested claims to constraints.AllowedOID4VPClaims when set.
+// rejects wildcards, blocks Individual Number unless allow_statutory_individual_number=true + signed + valid statutoryBasis,
+// and restricts requested claims to constraints.AllowedOID4VPClaims when non-nil (non-nil empty slice denies all claims).
 func ValidateAgentOID4VPDCQLPolicy(
 	dcqlJSON string,
 	isSignedRequest bool,
@@ -775,13 +902,15 @@ func ValidateAgentOID4VPDCQLPolicy(
 		allowedClaims = constraints.AllowedOID4VPClaims
 	}
 	for _, c := range claims {
-		if IsIndividualNumberClaim(c.ClaimName) && !allowMyNum {
+		if strings.Contains(c.Namespace, "*") || strings.Contains(c.ClaimName, "*") {
+			return nil, errors.New("send: wildcard claims are forbidden in dcql_query")
+		}
+		if (IsIndividualNumberClaim(c.Namespace) || IsIndividualNumberClaim(c.ClaimName)) && !allowMyNum {
 			return nil, errors.New("send: delegated agent lacks allow_statutory_individual_number constraint")
 		}
-		if len(allowedClaims) > 0 {
-			full := c.Namespace + ":" + c.ClaimName
-			if !slices.Contains(allowedClaims, c.ClaimName) && !slices.Contains(allowedClaims, full) {
-				return nil, fmt.Errorf("send: claim %q exceeds delegation allowed_oid4vp_claims", full)
+		if allowedClaims != nil {
+			if !matchesAllowedOID4VPClaimPattern(c, allowedClaims) {
+				return nil, fmt.Errorf("send: claim %q exceeds delegation allowed_oid4vp_claims", c.Namespace+":"+c.ClaimName)
 			}
 		}
 	}
@@ -856,7 +985,7 @@ func TriageIncomingOID4VPRequest(payloadJSON string) OID4VPHolderTriageResult {
 			PolicyError:               err.Error(),
 		}
 	}
-	isSigned := req.Protocol == "openid4vp-v1-signed" && req.SignedRequestJWT != ""
+	isSigned := req.Protocol == "openid4vp-v1-signed" && strings.TrimSpace(req.SignedRequestJWT) != ""
 	claims, err := ValidateDCQLPolicy(req.DCQLQueryJSON, isSigned, req.StatutoryBasis)
 	if err != nil {
 		return OID4VPHolderTriageResult{
@@ -867,7 +996,7 @@ func TriageIncomingOID4VPRequest(payloadJSON string) OID4VPHolderTriageResult {
 	}
 	hasMyNum := false
 	for _, c := range claims {
-		if IsIndividualNumberClaim(c.ClaimName) {
+		if IsIndividualNumberClaim(c.Namespace) || IsIndividualNumberClaim(c.ClaimName) {
 			hasMyNum = true
 			break
 		}
@@ -878,4 +1007,88 @@ func TriageIncomingOID4VPRequest(payloadJSON string) OID4VPHolderTriageResult {
 		PolicyValid:               true,
 		RequestedClaims:           claims,
 	}
+}
+
+// TriageIncomingOID4VPRequestStrict performs cryptographically verified holder-side triage:
+// when protocol is "openid4vp-v1-signed", verifies the ES256 JAR JWT signature, exp, iss == client_id,
+// nonce binding, and validates the embedded dcql_query inside the signed JAR against DCQL policy.
+func TriageIncomingOID4VPRequestStrict(payloadJSON, expectedSignerDID string, nowSec int64) OID4VPHolderTriageResult {
+	var req OID4VPRequestPayload
+	if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
+		return OID4VPHolderTriageResult{
+			RequiresHumanWalletAction: true,
+			PolicyValid:               false,
+			PolicyError:               err.Error(),
+		}
+	}
+	if req.Protocol == "openid4vp-v1-signed" {
+		if strings.TrimSpace(req.SignedRequestJWT) == "" {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               "send: signed OID4VP request missing signed_request_jwt",
+			}
+		}
+		jarClaims, err := VerifyOID4VPRequestJWT(req.SignedRequestJWT, expectedSignerDID, nowSec)
+		if err != nil {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               err.Error(),
+			}
+		}
+		if req.ClientID != "" && jarClaims["client_id"] != req.ClientID {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               "send: JAR client_id does not match request client_id",
+			}
+		}
+		if req.Nonce != "" && jarClaims["nonce"] != req.Nonce {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               "send: JAR nonce does not match request nonce",
+			}
+		}
+		jarDCQLBytes, err := marshalJSONNoEscape(jarClaims["dcql_query"])
+		if err != nil {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               err.Error(),
+			}
+		}
+		var jarBasis *StatutoryBasis
+		if rawBasis, ok := jarClaims["statutory_basis"]; ok && rawBasis != nil {
+			if bBytes, err := marshalJSONNoEscape(rawBasis); err == nil {
+				var sb StatutoryBasis
+				if err := json.Unmarshal(bBytes, &sb); err == nil {
+					jarBasis = &sb
+				}
+			}
+		}
+		claims, err := ValidateDCQLPolicy(string(jarDCQLBytes), true, jarBasis)
+		if err != nil {
+			return OID4VPHolderTriageResult{
+				RequiresHumanWalletAction: true,
+				PolicyValid:               false,
+				PolicyError:               err.Error(),
+			}
+		}
+		hasMyNum := false
+		for _, c := range claims {
+			if IsIndividualNumberClaim(c.Namespace) || IsIndividualNumberClaim(c.ClaimName) {
+				hasMyNum = true
+				break
+			}
+		}
+		return OID4VPHolderTriageResult{
+			RequiresHumanWalletAction: true,
+			HasIndividualNumber:       hasMyNum,
+			PolicyValid:               true,
+			RequestedClaims:           claims,
+		}
+	}
+	return TriageIncomingOID4VPRequest(payloadJSON)
 }

@@ -875,3 +875,387 @@ process.stdout.write(JSON.stringify({ ok: true }));
 		t.Fatalf("verify 3-layer recipient receipt: %v", err)
 	}
 }
+
+func TestCrossLang_TS_Go_SocialGraphDelegationAuditCallIDAndJAR(t *testing.T) {
+	root := repoRoot(t)
+	const nowSec int64 = 1_800_000_000
+	relays := []send.RelayEndpoint{{Priority: 1, URL: "https://send.sorane.dev/api/delivery/v1", Provider: "cloudflare"}}
+
+	// Go-created artifacts
+	principal, _ := send.GenerateES256SigningKey()
+	recipient, _ := send.GenerateES256SigningKey()
+	recEnc, _ := send.GenerateXWingEncryptionKey("#enc-rec")
+	recEncEntry, _ := recEnc.ManifestEntry()
+	recManifest, err := send.SignManifest(send.EndpointManifest{
+		Schema:         send.ManifestSchemaV2,
+		SubjectDID:     recipient.DID,
+		Seq:            1,
+		UpdatedAt:      nowSec,
+		ExpiresAt:      nowSec + 86400,
+		EncryptionKeys: []send.ManifestEncryptionKey{recEncEntry},
+		Relays:         relays,
+	}, recipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Go -> TS call_id AAD-bound envelope
+	goCallSealed, err := send.SealDeliveryEnvelope(send.SealEnvelopeRequest{
+		Sender:            principal,
+		RecipientManifest: recManifest,
+		DocID:             "doc-call-interop",
+		ContentType:       "application/json",
+		Payload: send.DeliveryPayload{
+			Kind:   "webrtc.offer",
+			Text:   "v=0",
+			CallID: "call-interop-42",
+		},
+		NowSec: nowSec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Go -> TS ApprovalAttestation & OrgOpenAuditEntryV2
+	docSHA := strings.Repeat("a", 64)
+	delDigest := strings.Repeat("b", 64)
+	goApproval, err := send.IssueApprovalAttestation(principal, recipient.DID, docSHA, delDigest, nowSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goAudit, err := send.SignAuditEntryV2(principal, send.OrgOpenAuditEntryV2{
+		Seq:              1,
+		PrevEntryHash:    send.GenesisAuditHash,
+		Action:           "open",
+		EnvelopeID:       goCallSealed.EnvelopeID,
+		DocID:            "doc-call-interop",
+		RecipientDID:     recipient.DID,
+		OnBehalfOfDID:    principal.DID,
+		ActorType:        send.ActorTypePrincipal,
+		DelegationDigest: delDigest,
+		TaskID:           "task-interop",
+		Detail:           "opened & verified <ok>",
+		OpenedAt:         nowSec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Go -> TS Social Graph: Anchor+Endorsement Invite, Multi-use Upgrade, Knock+Upgrade
+	anchor, _ := send.GenerateES256SigningKey()
+	endorser, _ := send.GenerateES256SigningKey()
+	goInvite, err := send.CreateChannelInvitation(
+		relays, send.ChannelKindRelationship, send.PrivacyTierStandard, 600, 10, nowSec,
+		anchor, "corp:jp:8000012010038", endorser, "ch-endorse-1", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goPairwise, err := send.CreateChannelInvitation(relays, send.ChannelKindRelationship, send.PrivacyTierStandard, 600, 1, nowSec, nil, "", nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goInviteUpgrade, err := send.CreateMultiUseInviteUpgrade(
+		&goInvite.Invitation, goInvite.SigningKey,
+		goPairwise.SigningKey.DID, goPairwise.Invitation.InviterManifest,
+		recipient.DID, nowSec,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goKnockReq, err := send.CreateKnockRequest(principal, goPairwise.SigningKey.DID, goPairwise.Invitation.InviterManifest, recipient.DID, true, nowSec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goKnockResp, err := send.CreateKnockUpgradeResponse(goKnockReq.KnockID, recipient, recManifest.SubjectDID, *recManifest, principal.DID, nowSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Go -> TS OID4VP JAR JWT
+	dcql, err := send.BuildStrictDCQLQuery("q1", "org.iso.18013.5.1.mDL", []send.DCQLClaimSpec{
+		{Namespace: "org.iso.18013.5.1", ClaimName: "family_name"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goJAR, err := send.SignOID4VPRequestJWT(principal, "https://verifier.example", "nonce-interop-1", dcql, "", nil, nil, nowSec, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import {
+  generateSigningKeyPair,
+  openDeliveryEnvelope,
+  sealDeliveryEnvelope,
+} from './protocol/delivery-envelope.js';
+import {
+  issueApprovalAttestation,
+  verifyApprovalAttestation,
+  createAuditEntryV2,
+  verifyAuditEntryV2,
+} from './protocol/agent-delegation.js';
+import {
+  createChannelInvitation,
+  verifyChannelInvitation,
+  createMultiUseInviteUpgrade,
+  verifyMultiUseInviteUpgrade,
+  createChannelKnockRequest,
+  createKnockUpgradeResponse,
+  verifyKnockUpgrade,
+} from './protocol/social-graph.js';
+import {
+  signOid4vpRequestJwt,
+  verifyOid4vpRequestJwt,
+} from './protocol/agent-oid4vp.js';
+
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const now = input.now;
+
+// 1. Verify Go call_id AAD-bound envelope in TS
+const openedCall = await openDeliveryEnvelope(input.go_call_sealed, {
+  recipientPrivateJwk: input.rec_enc_priv,
+  recipientDid: input.rec_did,
+  callId: 'call-interop-42',
+  now,
+});
+assert.equal(openedCall.payload.call_id, 'call-interop-42');
+await assert.rejects(() => openDeliveryEnvelope(input.go_call_sealed, {
+  recipientPrivateJwk: input.rec_enc_priv,
+  recipientDid: input.rec_did,
+  callId: 'wrong-call',
+  now,
+}));
+
+// 2. Verify Go ApprovalAttestation and OrgOpenAuditEntryV2 in TS
+const appRes = await verifyApprovalAttestation(input.go_approval, {
+  principalDid: input.principal_did,
+  recipientDid: input.rec_did,
+  docSha256: input.doc_sha256,
+  delegationDigest: input.del_digest,
+  nowSec: now,
+});
+assert.equal(appRes.valid, true, 'TS rejected Go ApprovalAttestation: ' + appRes.reason);
+const auditOk = await verifyAuditEntryV2(input.go_audit);
+assert.equal(auditOk, true, 'TS rejected Go OrgOpenAuditEntryV2');
+
+// 3. Verify Go Social Graph artifacts in TS
+const mockGraph = {
+  getChannel(id) {
+    if (id !== 'ch-endorse-1') return null;
+    return {
+      channel_id: 'ch-endorse-1',
+      status: 'active',
+      peer_identity: { did: input.endorser_did, bucket: '0'.repeat(64) },
+    };
+  },
+  hasActiveChannel(id) { return id === 'ch-endorse-1'; },
+};
+const invRes = await verifyChannelInvitation(input.go_invite, {
+  nowSec: now,
+  usedCount: 0,
+  anchorTrust: 'vc_attested',
+  contactGraph: mockGraph,
+});
+assert.equal(invRes.ok, true, 'TS rejected Go ChannelInvitation: ' + invRes.reason);
+
+const upgRes = await verifyMultiUseInviteUpgrade(input.go_invite, input.go_invite_upgrade, input.rec_did, now);
+assert.equal(upgRes.ok, true, 'TS rejected Go ChannelInviteUpgradeResponse: ' + upgRes.reason);
+
+const knockRes = await verifyKnockUpgrade(input.go_knock_req, input.go_knock_resp, {
+  targetTrust: 'vc_attested',
+  policyPassed: true,
+  nowSec: now,
+});
+assert.equal(knockRes.ok, true, 'TS rejected Go Knock+Upgrade: ' + knockRes.reason);
+
+// 4. Verify Go OID4VP JAR in TS
+const jarVer = await verifyOid4vpRequestJwt(input.go_jar, {
+  expectedClientId: 'https://verifier.example',
+  expectedNonce: 'nonce-interop-1',
+  expectedSignerPublicJwk: input.principal_pub,
+  nowSec: now + 10,
+});
+assert.equal(jarVer.clientId, 'https://verifier.example');
+
+// === Reverse direction: TS -> Go ===
+const tsSigner = await generateSigningKeyPair('ES256');
+const tsAnchor = await generateSigningKeyPair('ES256');
+const tsEndorser = await generateSigningKeyPair('ES256');
+const tsSealedCall = await sealDeliveryEnvelope({
+  senderPrivateJwk: tsSigner.privateJwk,
+  senderPublicJwk: tsSigner.publicJwk,
+  recipientManifest: input.rec_manifest,
+  docId: 'doc-ts-call',
+  contentType: 'application/json',
+  payload: { kind: 'webrtc.answer', text: 'v=0', call_id: 'call-ts-99' },
+  callId: 'call-ts-99',
+  now,
+});
+const tsApproval = await issueApprovalAttestation({
+  principalPrivateJwk: tsSigner.privateJwk,
+  principalPublicJwk: tsSigner.publicJwk,
+  recipientDid: input.rec_did,
+  docSha256: input.doc_sha256,
+  delegationDigest: input.del_digest,
+  approvedAt: now,
+});
+const tsAudit = await createAuditEntryV2({
+  seq: 1,
+  action: 'open',
+  envelopeId: tsSealedCall.envelopeId,
+  docId: 'doc-ts-call',
+  recipientDid: input.rec_did,
+  openedByPrivateJwk: tsSigner.privateJwk,
+  openedByPublicJwk: tsSigner.publicJwk,
+  openedByKid: tsSigner.did + '#root',
+  onBehalfOfDid: tsSigner.did,
+  actorType: 'principal',
+  detail: 'ts->go & <verified>',
+  openedAt: now,
+});
+const relays = [{ priority: 1, url: 'https://send.sorane.dev/api/delivery/v1', provider: 'cloudflare' }];
+const tsInv = await createChannelInvitation({
+  relays,
+  kind: 'relationship',
+  privacyTier: 'standard',
+  ttlSeconds: 600,
+  maxUses: 5,
+  nowSec: now,
+  anchorSigner: { anchorDid: tsAnchor.did, anchorPrivateJwk: tsAnchor.privateJwk, anchorAlias: 'corp:jp:8000012010038' },
+  endorserSigner: { endorserChannelId: 'ch-ts-endorse', endorserDid: tsEndorser.did, endorserPrivateJwk: tsEndorser.privateJwk },
+});
+const tsPair = await createChannelInvitation({ relays, nowSec: now });
+const tsInvUpg = await createMultiUseInviteUpgrade({
+  invitation: tsInv.invitation,
+  inviterRendezvousIdentity: tsInv.identity,
+  upgradedChannelIdentity: tsPair.identity,
+  boundResponderDid: input.rec_did,
+  nowSec: now,
+});
+const tsKnockReq = await createChannelKnockRequest({
+  initiatorDid: tsSigner.did,
+  initiatorPrivateJwk: tsSigner.privateJwk,
+  initiatorChannelIdentity: tsPair.identity,
+  targetAnchorDid: tsAnchor.did,
+  isSensitive: true,
+  nowSec: now,
+});
+const tsKnockResp = await createKnockUpgradeResponse({
+  knockId: tsKnockReq.knock_id,
+  responderDid: tsAnchor.did,
+  responderPrivateJwk: tsAnchor.privateJwk,
+  responderChannelIdentity: tsInv.identity,
+  boundInitiatorDid: tsSigner.did,
+  nowSec: now,
+});
+const tsJar = await signOid4vpRequestJwt({
+  signerPrivateJwk: tsSigner.privateJwk,
+  signerPublicJwk: tsSigner.publicJwk,
+  clientId: 'https://ts-verifier.example',
+  nonce: 'ts-nonce-99',
+  dcqlQueryJson: input.dcql,
+  ephemeralPublicJwk: tsSigner.publicJwk,
+  iatSec: now,
+  expSec: now + 300,
+});
+
+process.stdout.write(JSON.stringify({
+  ts_signer_did: tsSigner.did,
+  ts_endorser_did: tsEndorser.did,
+  ts_sealed_call: tsSealedCall.envelope,
+  ts_approval: tsApproval,
+  ts_audit: tsAudit,
+  ts_invite: tsInv.invitation,
+  ts_invite_upgrade: tsInvUpg,
+  ts_knock_req: tsKnockReq,
+  ts_knock_resp: tsKnockResp,
+  ts_jar: tsJar,
+}));
+`
+	var out struct {
+		TSSignerDID     string                           `json:"ts_signer_did"`
+		TSEndorserDID   string                           `json:"ts_endorser_did"`
+		TSSealedCall    string                           `json:"ts_sealed_call"`
+		TSApproval      send.ApprovalAttestation         `json:"ts_approval"`
+		TSAudit         send.OrgOpenAuditEntryV2         `json:"ts_audit"`
+		TSInvite        send.ChannelInvitation           `json:"ts_invite"`
+		TSInviteUpgrade send.ChannelInviteUpgradeResponse `json:"ts_invite_upgrade"`
+		TSKnockReq      send.ChannelKnockRequest         `json:"ts_knock_req"`
+		TSKnockResp     send.ChannelKnockUpgradeResponse `json:"ts_knock_resp"`
+		TSJAR           string                           `json:"ts_jar"`
+	}
+	runNodeScript(t, root, script, map[string]any{
+		"now":               nowSec,
+		"principal_did":     principal.DID,
+		"principal_pub":     principal.PublicJWK,
+		"rec_did":           recipient.DID,
+		"rec_enc_priv":      recEnc.PrivateJWKMap(),
+		"rec_manifest":      recManifest,
+		"doc_sha256":        docSHA,
+		"del_digest":        delDigest,
+		"endorser_did":      endorser.DID,
+		"go_call_sealed":    goCallSealed.Envelope,
+		"go_approval":       goApproval,
+		"go_audit":          goAudit,
+		"go_invite":         goInvite.Invitation,
+		"go_invite_upgrade": goInviteUpgrade,
+		"go_knock_req":      goKnockReq,
+		"go_knock_resp":     goKnockResp,
+		"go_jar":            goJAR,
+		"dcql":              dcql,
+	}, &out)
+
+	// Verify TS -> Go call_id envelope
+	openedTSCall, err := send.OpenDeliveryEnvelopeString(out.TSSealedCall, send.OpenEnvelopeOptions{
+		RecipientKeys: []*send.EncryptionKey{recEnc},
+		RecipientDID:  recipient.DID,
+		CallID:        "call-ts-99",
+		NowSec:        nowSec,
+	})
+	if err != nil {
+		t.Fatalf("Go failed to open TS call_id envelope: %v", err)
+	}
+	var tsPayload send.DeliveryPayload
+	if err := json.Unmarshal(openedTSCall.PayloadRaw, &tsPayload); err != nil || tsPayload.CallID != "call-ts-99" {
+		t.Fatalf("unexpected TS call_id payload: %+v err=%v", tsPayload, err)
+	}
+
+	// Verify TS -> Go ApprovalAttestation & OrgOpenAuditEntryV2
+	if err := send.VerifyApprovalAttestationAt(&out.TSApproval, out.TSSignerDID, recipient.DID, docSHA, delDigest, nowSec, 86400); err != nil {
+		t.Fatalf("Go rejected TS ApprovalAttestation: %v", err)
+	}
+	if err := send.VerifyAuditEntryV2(&out.TSAudit); err != nil {
+		t.Fatalf("Go rejected TS OrgOpenAuditEntryV2: %v", err)
+	}
+
+	// Verify TS -> Go Social Graph artifacts
+	goGraph := send.NewContactGraphStore()
+	_ = goGraph.AddChannel(send.ChannelEntry{
+		ChannelID: "ch-ts-endorse", ContactID: "c-ts", DID: recipient.DID, Bucket: strings.Repeat("1", 64),
+		PeerDID: out.TSEndorserDID, Kind: send.ChannelKindRelationship, Establishment: send.EstablishmentInvite,
+		Status: send.ChannelStatusActive, PrivacyTier: send.PrivacyTierStandard, KeyScope: send.KeyScope{Kind: "personal"},
+		CreatedAt: nowSec, UpdatedAt: nowSec,
+	})
+	if err := send.VerifyChannelInvitation(&out.TSInvite, nowSec, 0, send.SocialTrustVcAttested, goGraph); err != nil {
+		t.Fatalf("Go rejected TS ChannelInvitation: %v", err)
+	}
+	if err := send.VerifyMultiUseInviteUpgradeForResponder(&out.TSInvite, &out.TSInviteUpgrade, recipient.DID, nowSec); err != nil {
+		t.Fatalf("Go rejected TS ChannelInviteUpgradeResponse: %v", err)
+	}
+	if err := send.VerifyKnockUpgrade(&out.TSKnockReq, &out.TSKnockResp, send.SocialTrustVcAttested, true, nowSec); err != nil {
+		t.Fatalf("Go rejected TS Knock+Upgrade: %v", err)
+	}
+
+	// Verify TS -> Go OID4VP JAR
+	jarClaims, err := send.VerifyOID4VPRequestJWT(out.TSJAR, out.TSSignerDID, nowSec+10)
+	if err != nil {
+		t.Fatalf("Go rejected TS OID4VP JAR: %v", err)
+	}
+	if jarClaims["iss"] != "https://ts-verifier.example" || jarClaims["nonce"] != "ts-nonce-99" {
+		t.Fatalf("unexpected TS JAR claims: %+v", jarClaims)
+	}
+}

@@ -19,6 +19,7 @@ const (
 	VaultSchemaV1           = "sorane.send.vault.v1"
 	DefaultPBKDF2Iterations = 600_000
 	minPBKDF2Iterations     = 100_000
+	maxPBKDF2Iterations     = 2_000_000
 )
 
 var (
@@ -56,13 +57,13 @@ func EncryptVaultBytes(plaintext []byte, passphrase string) (*EncryptedVaultEnve
 	return EncryptVaultBytesWithIterations(plaintext, passphrase, DefaultPBKDF2Iterations)
 }
 
-// EncryptVaultBytesWithIterations encrypts plaintext with an explicit iteration count (>= 100,000).
+// EncryptVaultBytesWithIterations encrypts plaintext with an explicit iteration count (100,000..=2,000,000).
 func EncryptVaultBytesWithIterations(plaintext []byte, passphrase string, iterations int) (*EncryptedVaultEnvelope, error) {
 	if passphrase == "" {
 		return nil, errors.New("send: vault passphrase must not be empty")
 	}
-	if iterations < minPBKDF2Iterations {
-		return nil, fmt.Errorf("send: PBKDF2 iterations must be at least %d", minPBKDF2Iterations)
+	if iterations < minPBKDF2Iterations || iterations > maxPBKDF2Iterations {
+		return nil, fmt.Errorf("send: PBKDF2 iterations must be in [%d, %d]", minPBKDF2Iterations, maxPBKDF2Iterations)
 	}
 	salt := make([]byte, 32)
 	if _, err := rand.Read(salt); err != nil {
@@ -109,8 +110,8 @@ func DecryptVaultBytes(env *EncryptedVaultEnvelope, passphrase string) ([]byte, 
 	if env.KDF != "PBKDF2-HMAC-SHA256" {
 		return nil, fmt.Errorf("send: unsupported vault kdf %q", env.KDF)
 	}
-	if env.Iterations < minPBKDF2Iterations {
-		return nil, fmt.Errorf("send: vault iterations %d below minimum %d", env.Iterations, minPBKDF2Iterations)
+	if env.Iterations < minPBKDF2Iterations || env.Iterations > maxPBKDF2Iterations {
+		return nil, fmt.Errorf("send: vault iterations %d outside allowed range [%d, %d]", env.Iterations, minPBKDF2Iterations, maxPBKDF2Iterations)
 	}
 	salt, err := base64.RawURLEncoding.DecodeString(env.Salt)
 	if err != nil || len(salt) < 16 {
