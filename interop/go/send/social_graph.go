@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 type ChannelKind string
@@ -33,16 +34,22 @@ const (
 	PrivacyTierHigh     PrivacyTier = "high"
 )
 
+// ChannelStatus is a monotonic 5-state lifecycle (muted is tracked orthogonally via LWW MuteState).
 type ChannelStatus string
 
 const (
 	ChannelStatusInvited             ChannelStatus = "invited"
 	ChannelStatusPendingVerification ChannelStatus = "pending_verification"
 	ChannelStatusActive              ChannelStatus = "active"
-	ChannelStatusMuted               ChannelStatus = "muted"
 	ChannelStatusArchived            ChannelStatus = "archived"
 	ChannelStatusRevoked             ChannelStatus = "revoked"
 )
+
+// MuteState is an orthogonal Last-Write-Wins mute flag decoupled from monotonic ChannelStatus.
+type MuteState struct {
+	Muted     bool  `json:"muted"`
+	UpdatedAt int64 `json:"updated_at"`
+}
 
 type SocialTrustLevel string
 
@@ -51,6 +58,8 @@ const (
 	SocialTrustIdpVerified  SocialTrustLevel = "idp_verified"
 	SocialTrustVcAttested   SocialTrustLevel = "vc_attested"
 )
+
+const DelegationScopeChannelEstablish = "channel:establish"
 
 type KeyScope struct {
 	Kind         string   `json:"kind"` // "personal" | "org_duty" | "role_restricted"
@@ -78,52 +87,93 @@ type ScopedEncryptionKey struct {
 	Retiring bool   `json:"retiring,omitempty"`
 }
 
+type EncryptionKeyRoleSpec struct {
+	ID   string
+	Role string
+}
+
 type AnchorAttestation struct {
 	AnchorDID   string `json:"anchor_did"`
 	AnchorAlias string `json:"anchor_alias,omitempty"`
 	Proof       string `json:"proof"`
 }
 
-type ChannelInvitation struct {
-	Schema                 string             `json:"schema"`
-	InviteNonce            string             `json:"invite_nonce"`
-	InviterChannelDID      string             `json:"inviter_channel_did"`
-	InviterManifest        EndpointManifest   `json:"inviter_manifest"`
-	Kind                   ChannelKind        `json:"kind"`
-	PrivacyTier            PrivacyTier        `json:"privacy_tier"`
-	ExpiresAt              int64              `json:"expires_at"`
-	MaxUses                int                `json:"max_uses"`
-	RequiresVerifiedAnchor bool               `json:"requires_verified_anchor"`
-	AnchorAttestation      *AnchorAttestation `json:"anchor_attestation,omitempty"`
-	RequiresEndorsement    bool               `json:"requires_endorsement"`
-	EndorserChannelID      string             `json:"endorser_channel_id,omitempty"`
-	RequireOID4VP          bool               `json:"require_oid4vp,omitempty"`
-	AcceptedVCTypes        []string           `json:"accepted_vc_types,omitempty"`
-	Proof                  string             `json:"proof"`
+type EndorsementAttestation struct {
+	EndorserDID       string `json:"endorser_did"`
+	EndorserChannelID string `json:"endorser_channel_id"`
+	Proof             string `json:"proof"`
 }
 
-type ChannelDelegationGrant struct {
-	Schema                string `json:"schema"`
-	PrincipalDID          string `json:"principal_did"`
-	ActorDID              string `json:"actor_did"`
-	AllowedTargetAnchor   string `json:"allowed_target_anchor"`
-	AllowChannelEstablish bool   `json:"allow_channel_establish"`
-	ValidFrom             int64  `json:"valid_from"`
-	ValidUntil            int64  `json:"valid_until"`
-	Proof                 string `json:"proof"`
+type ChannelInvitation struct {
+	Schema                 string                  `json:"schema"`
+	InviteNonce            string                  `json:"invite_nonce"`
+	InviterChannelDID      string                  `json:"inviter_channel_did"`
+	InviterManifest        EndpointManifest        `json:"inviter_manifest"`
+	Kind                   ChannelKind             `json:"kind"`
+	PrivacyTier            PrivacyTier             `json:"privacy_tier"`
+	ExpiresAt              int64                   `json:"expires_at"`
+	MaxUses                int                     `json:"max_uses"`
+	RequiresVerifiedAnchor bool                    `json:"requires_verified_anchor"`
+	AnchorAttestation      *AnchorAttestation      `json:"anchor_attestation,omitempty"`
+	RequiresEndorsement    bool                    `json:"requires_endorsement"`
+	EndorserChannelID      string                  `json:"endorser_channel_id,omitempty"`
+	EndorsementAttestation *EndorsementAttestation `json:"endorsement_attestation,omitempty"`
+	RequireOID4VP          bool                    `json:"require_oid4vp,omitempty"`
+	AcceptedVCTypes        []string                `json:"accepted_vc_types,omitempty"`
+	Proof                  string                  `json:"proof"`
+}
+
+// ChannelInviteUpgradeResponse upgrades a multi-use (max_uses > 1) rendezvous invite to a distinct Pairwise channel.
+type ChannelInviteUpgradeResponse struct {
+	Schema              string           `json:"schema"`
+	InviteNonce         string           `json:"invite_nonce"`
+	InviterChannelDID   string           `json:"inviter_channel_did"`
+	UpgradedChannelDID  string           `json:"upgraded_channel_did"`
+	UpgradedManifest    EndpointManifest `json:"upgraded_manifest"`
+	ResponderChannelDID string           `json:"responder_channel_did"`
+	IssuedAt            int64            `json:"issued_at"`
+	Proof               string           `json:"proof"`
+}
+
+// ProxyDelegationConstraints mirrors Profile E DelegationConstraints (target anchor subset).
+type ProxyDelegationConstraints struct {
+	AllowedTargetAnchors []string `json:"allowed_target_anchors,omitempty"`
+}
+
+// ProxyDelegationSubject mirrors Profile E AgentDelegationSubject.
+type ProxyDelegationSubject struct {
+	ID           string                      `json:"id"`
+	PrincipalDID string                      `json:"principal_did"`
+	SigningKeyID string                      `json:"signing_key_id"`
+	ActorType    string                      `json:"actor_type"`
+	AgentLabel   string                      `json:"agent_label"`
+	Scopes       []string                    `json:"scopes"`
+	Constraints  *ProxyDelegationConstraints `json:"constraints,omitempty"`
+}
+
+// ProxyChannelDelegationVC uses the unified Profile E AgentDelegationCredential wire format.
+type ProxyChannelDelegationVC struct {
+	Context           []string               `json:"@context"`
+	ID                string                 `json:"id,omitempty"`
+	Type              []string               `json:"type"`
+	Issuer            string                 `json:"issuer"`
+	ValidFrom         string                 `json:"validFrom"`
+	ValidUntil        string                 `json:"validUntil"`
+	CredentialSubject ProxyDelegationSubject `json:"credentialSubject"`
+	Proof             ReceiptProof           `json:"proof"`
 }
 
 type ChannelKnockRequest struct {
-	Schema              string                  `json:"schema"`
-	KnockID             string                  `json:"knock_id"`
-	InitiatorDID        string                  `json:"initiator_did"`
-	InitiatorChannelDID string                  `json:"initiator_channel_did"`
-	InitiatorManifest   EndpointManifest        `json:"initiator_manifest"`
-	TargetAnchorDID     string                  `json:"target_anchor_did"`
-	IsSensitive         bool                    `json:"is_sensitive"`
-	CreatedAt           int64                   `json:"created_at"`
-	DelegationGrant     *ChannelDelegationGrant `json:"delegation_grant,omitempty"`
-	Proof               string                  `json:"proof"`
+	Schema              string                    `json:"schema"`
+	KnockID             string                    `json:"knock_id"`
+	InitiatorDID        string                    `json:"initiator_did"`
+	InitiatorChannelDID string                    `json:"initiator_channel_did"`
+	InitiatorManifest   EndpointManifest          `json:"initiator_manifest"`
+	TargetAnchorDID     string                    `json:"target_anchor_did"`
+	IsSensitive         bool                      `json:"is_sensitive"`
+	CreatedAt           int64                     `json:"created_at"`
+	DelegationVC        *ProxyChannelDelegationVC `json:"delegation_vc,omitempty"`
+	Proof               string                    `json:"proof"`
 }
 
 type ChannelKnockUpgradeResponse struct {
@@ -142,9 +192,11 @@ type ChannelEntry struct {
 	ContactID     string                 `json:"contact_id"`
 	DID           string                 `json:"did"`
 	Bucket        string                 `json:"bucket"`
+	PeerDID       string                 `json:"peer_did,omitempty"`
 	Kind          ChannelKind            `json:"kind"`
 	Establishment EstablishmentPrimitive `json:"establishment"`
 	Status        ChannelStatus          `json:"status"`
+	Mute          MuteState              `json:"mute"`
 	PrivacyTier   PrivacyTier            `json:"privacy_tier"`
 	KeyScope      KeyScope               `json:"key_scope"`
 	CreatedAt     int64                  `json:"created_at"`
@@ -158,15 +210,20 @@ type PushBinding struct {
 }
 
 var (
-	ErrInviteExpired           = errors.New("social_graph: invitation expired")
-	ErrInviteMaxUsesExceeded   = errors.New("social_graph: invitation max uses exceeded")
-	ErrUnverifiedAnchorTrust   = errors.New("social_graph: anchor trust must not be self_asserted")
-	ErrInactiveEndorserChannel = errors.New("social_graph: endorser channel is not active")
-	ErrSensitiveKnockUnverified = errors.New("social_graph: sensitive knock rejected for unverified target")
-	ErrKnockSessionMismatch    = errors.New("social_graph: knock session or initiator mismatch")
-	ErrDelegationRejected      = errors.New("social_graph: delegation grant rejected")
-	ErrDelegateForbiddenRootOp = errors.New("social_graph: delegate cannot perform root-only channel op")
-	ErrDuplicateActiveBucket   = errors.New("social_graph: pairwise bucket already bound to another active channel")
+	ErrInviteExpired                = errors.New("social_graph: invitation expired")
+	ErrInviteMaxUsesExceeded        = errors.New("social_graph: invitation max uses exceeded")
+	ErrUnverifiedAnchorTrust        = errors.New("social_graph: anchor trust must not be self_asserted")
+	ErrInactiveEndorserChannel      = errors.New("social_graph: endorser channel is not active")
+	ErrEndorserAttestationInvalid   = errors.New("social_graph: endorsement attestation missing or invalid")
+	ErrMultiUseUpgradeSameChannel   = errors.New("social_graph: multi-use invite upgrade must allocate a distinct pairwise channel")
+	ErrMultiUseUpgradeMismatch      = errors.New("social_graph: multi-use invite upgrade mismatch")
+	ErrSensitiveKnockUnverified     = errors.New("social_graph: sensitive knock rejected for unverified target")
+	ErrResponderTargetAnchorMismatch = errors.New("social_graph: responder_did does not match target_anchor_did")
+	ErrKnockSessionMismatch         = errors.New("social_graph: knock session or initiator mismatch")
+	ErrDelegationRejected           = errors.New("social_graph: delegation credential rejected")
+	ErrMissingPrincipalEncKey       = errors.New("social_graph: proxy channel manifest missing active role=\"principal\" encryption key")
+	ErrDelegateForbiddenRootOp      = errors.New("social_graph: delegate cannot perform root-only channel op")
+	ErrDuplicateActiveBucket        = errors.New("social_graph: pairwise bucket already bound to another active channel")
 )
 
 func randomHex16() (string, error) {
@@ -175,6 +232,18 @@ func randomHex16() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func canonicalSortedJSON(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return nil, err
+	}
+	return json.Marshal(normalized)
 }
 
 func canonicalInviteBytes(inv *ChannelInvitation) ([]byte, error) {
@@ -235,25 +304,59 @@ func canonicalAnchorBindingBytes(inv *ChannelInvitation, anchorDID string) ([]by
 	})
 }
 
-func canonicalDelegationBytes(g *ChannelDelegationGrant) ([]byte, error) {
+func canonicalEndorsementBindingBytes(inv *ChannelInvitation, endorserDID, endorserChannelID string) ([]byte, error) {
 	type payload struct {
-		Schema                string `json:"schema"`
-		PrincipalDID          string `json:"principal_did"`
-		ActorDID              string `json:"actor_did"`
-		AllowedTargetAnchor   string `json:"allowed_target_anchor"`
-		AllowChannelEstablish bool   `json:"allow_channel_establish"`
-		ValidFrom             int64  `json:"valid_from"`
-		ValidUntil            int64  `json:"valid_until"`
+		Schema            string `json:"schema"`
+		EndorserDID       string `json:"endorser_did"`
+		EndorserChannelID string `json:"endorser_channel_id"`
+		InviteNonce       string `json:"invite_nonce"`
+		InviterChannelDID string `json:"inviter_channel_did"`
+		ExpiresAt         int64  `json:"expires_at"`
 	}
 	return json.Marshal(payload{
-		Schema:                g.Schema,
-		PrincipalDID:          g.PrincipalDID,
-		ActorDID:              g.ActorDID,
-		AllowedTargetAnchor:   g.AllowedTargetAnchor,
-		AllowChannelEstablish: g.AllowChannelEstablish,
-		ValidFrom:             g.ValidFrom,
-		ValidUntil:            g.ValidUntil,
+		Schema:            "sorane.delivery.channel.invite.endorsement.v1",
+		EndorserDID:       endorserDID,
+		EndorserChannelID: endorserChannelID,
+		InviteNonce:       inv.InviteNonce,
+		InviterChannelDID: inv.InviterChannelDID,
+		ExpiresAt:         inv.ExpiresAt,
 	})
+}
+
+func canonicalMultiUseUpgradeBytes(upg *ChannelInviteUpgradeResponse) ([]byte, error) {
+	type payload struct {
+		Schema                string `json:"schema"`
+		InviteNonce           string `json:"invite_nonce"`
+		InviterChannelDID     string `json:"inviter_channel_did"`
+		UpgradedChannelDID    string `json:"upgraded_channel_did"`
+		UpgradedManifestProof string `json:"upgraded_manifest_proof"`
+		ResponderChannelDID   string `json:"responder_channel_did"`
+		IssuedAt              int64  `json:"issued_at"`
+	}
+	return json.Marshal(payload{
+		Schema:                upg.Schema,
+		InviteNonce:           upg.InviteNonce,
+		InviterChannelDID:     upg.InviterChannelDID,
+		UpgradedChannelDID:    upg.UpgradedChannelDID,
+		UpgradedManifestProof: upg.UpgradedManifest.Proof,
+		ResponderChannelDID:   upg.ResponderChannelDID,
+		IssuedAt:              upg.IssuedAt,
+	})
+}
+
+func canonicalProxyDelegationVCBytes(vc *ProxyChannelDelegationVC) ([]byte, error) {
+	unsigned := map[string]any{
+		"@context":          vc.Context,
+		"type":              vc.Type,
+		"issuer":            vc.Issuer,
+		"validFrom":         vc.ValidFrom,
+		"validUntil":        vc.ValidUntil,
+		"credentialSubject": vc.CredentialSubject,
+	}
+	if vc.ID != "" {
+		unsigned["id"] = vc.ID
+	}
+	return canonicalSortedJSON(unsigned)
 }
 
 func canonicalKnockBytes(req *ChannelKnockRequest) ([]byte, error) {
@@ -269,8 +372,8 @@ func canonicalKnockBytes(req *ChannelKnockRequest) ([]byte, error) {
 		DelegationProof        string `json:"delegation_proof"`
 	}
 	delProof := ""
-	if req.DelegationGrant != nil {
-		delProof = req.DelegationGrant.Proof
+	if req.DelegationVC != nil {
+		delProof = req.DelegationVC.Proof.ProofValue
 	}
 	return json.Marshal(payload{
 		Schema:                 req.Schema,
@@ -321,7 +424,9 @@ func CreateChannelInvitation(
 	nowSec int64,
 	anchorSigner *ES256SigningKey,
 	anchorAlias string,
+	endorserSigner *ES256SigningKey,
 	endorserChannelID string,
+	encryptionKeyRoles []EncryptionKeyRoleSpec,
 ) (*CreatedInvitation, error) {
 	if maxUses < 1 {
 		maxUses = 1
@@ -333,13 +438,33 @@ func CreateChannelInvitation(
 	if err != nil {
 		return nil, err
 	}
-	encKey, err := GenerateXWingEncryptionKey("#enc-1")
-	if err != nil {
-		return nil, err
-	}
-	mk, err := encKey.ManifestEntry()
-	if err != nil {
-		return nil, err
+	var encKeys []ManifestEncryptionKey
+	if len(encryptionKeyRoles) > 0 {
+		encKeys = make([]ManifestEncryptionKey, 0, len(encryptionKeyRoles))
+		for _, spec := range encryptionKeyRoles {
+			ek, err := GenerateXWingEncryptionKey(spec.ID)
+			if err != nil {
+				return nil, err
+			}
+			mk, err := ek.ManifestEntry()
+			if err != nil {
+				return nil, err
+			}
+			mk.Status = "active"
+			mk.Role = spec.Role
+			encKeys = append(encKeys, mk)
+		}
+	} else {
+		ek, err := GenerateXWingEncryptionKey("#enc-1")
+		if err != nil {
+			return nil, err
+		}
+		mk, err := ek.ManifestEntry()
+		if err != nil {
+			return nil, err
+		}
+		mk.Status = "active"
+		encKeys = []ManifestEncryptionKey{mk}
 	}
 	bucket, err := signKey.KeyHash()
 	if err != nil {
@@ -351,7 +476,7 @@ func CreateChannelInvitation(
 		Seq:            1,
 		UpdatedAt:      nowSec,
 		ExpiresAt:      nowSec + max(ttlSec, 60),
-		EncryptionKeys: []ManifestEncryptionKey{mk},
+		EncryptionKeys: encKeys,
 		Relays:         relays,
 	}, signKey)
 	if err != nil {
@@ -371,7 +496,7 @@ func CreateChannelInvitation(
 		ExpiresAt:              nowSec + ttlSec,
 		MaxUses:                maxUses,
 		RequiresVerifiedAnchor: anchorSigner != nil,
-		RequiresEndorsement:    endorserChannelID != "",
+		RequiresEndorsement:    endorserSigner != nil && endorserChannelID != "",
 		EndorserChannelID:      endorserChannelID,
 	}
 	if anchorSigner != nil {
@@ -387,6 +512,21 @@ func CreateChannelInvitation(
 			AnchorDID:   anchorSigner.DID,
 			AnchorAlias: anchorAlias,
 			Proof:       b64url.EncodeToString(sig),
+		}
+	}
+	if endorserSigner != nil && endorserChannelID != "" {
+		eb, err := canonicalEndorsementBindingBytes(&inv, endorserSigner.DID, endorserChannelID)
+		if err != nil {
+			return nil, err
+		}
+		sig, err := SignCOSE1(eb, endorserSigner, endorserSigner.DID+"#root", nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		inv.EndorsementAttestation = &EndorsementAttestation{
+			EndorserDID:       endorserSigner.DID,
+			EndorserChannelID: endorserChannelID,
+			Proof:             b64url.EncodeToString(sig),
 		}
 	}
 	ib, err := canonicalInviteBytes(&inv)
@@ -467,29 +607,137 @@ func VerifyChannelInvitation(
 		}
 	}
 	if inv.RequiresEndorsement {
-		if graph == nil || inv.EndorserChannelID == "" || !graph.HasActiveChannel(inv.EndorserChannelID) {
+		if inv.EndorsementAttestation == nil || inv.EndorserChannelID == "" {
+			return ErrEndorserAttestationInvalid
+		}
+		if inv.EndorsementAttestation.EndorserChannelID != inv.EndorserChannelID {
+			return ErrEndorserAttestationInvalid
+		}
+		if graph == nil {
 			return ErrInactiveEndorserChannel
+		}
+		introducer, ok := graph.GetChannel(inv.EndorserChannelID)
+		if !ok || introducer.Status != ChannelStatusActive {
+			return ErrInactiveEndorserChannel
+		}
+		if introducer.PeerDID != "" && introducer.PeerDID != inv.EndorsementAttestation.EndorserDID {
+			return ErrEndorserAttestationInvalid
+		}
+		ePub, err := PublicJWKFromDidJWK(inv.EndorsementAttestation.EndorserDID)
+		if err != nil {
+			return ErrEndorserAttestationInvalid
+		}
+		eSig, err := b64url.DecodeString(inv.EndorsementAttestation.Proof)
+		if err != nil {
+			return ErrEndorserAttestationInvalid
+		}
+		ev, err := VerifyCOSE1(eSig, ePub, nil)
+		if err != nil {
+			return ErrEndorserAttestationInvalid
+		}
+		eExp, err := canonicalEndorsementBindingBytes(inv, inv.EndorsementAttestation.EndorserDID, inv.EndorserChannelID)
+		if err != nil || !bytes.Equal(ev.Payload, eExp) {
+			return ErrEndorserAttestationInvalid
 		}
 	}
 	return nil
 }
 
-func CreateChannelDelegationGrant(
-	principal *ES256SigningKey,
-	actorDID, allowedTargetAnchor string,
-	allowEstablish bool,
-	validFrom, validUntil int64,
-) (*ChannelDelegationGrant, error) {
-	g := &ChannelDelegationGrant{
-		Schema:                "sorane.delivery.channel.delegation.v1",
-		PrincipalDID:          principal.DID,
-		ActorDID:              actorDID,
-		AllowedTargetAnchor:   allowedTargetAnchor,
-		AllowChannelEstablish: allowEstablish,
-		ValidFrom:             validFrom,
-		ValidUntil:            validUntil,
+func CreateMultiUseInviteUpgrade(
+	inv *ChannelInvitation,
+	inviterRendezvousKey *ES256SigningKey,
+	upgradedChannelDID string,
+	upgradedManifest EndpointManifest,
+	responderChannelDID string,
+	nowSec int64,
+) (*ChannelInviteUpgradeResponse, error) {
+	if upgradedChannelDID == inv.InviterChannelDID {
+		return nil, ErrMultiUseUpgradeSameChannel
 	}
-	raw, err := canonicalDelegationBytes(g)
+	upg := &ChannelInviteUpgradeResponse{
+		Schema:              "sorane.delivery.channel.invite-upgrade.v1",
+		InviteNonce:         inv.InviteNonce,
+		InviterChannelDID:   inv.InviterChannelDID,
+		UpgradedChannelDID:  upgradedChannelDID,
+		UpgradedManifest:    upgradedManifest,
+		ResponderChannelDID: responderChannelDID,
+		IssuedAt:            nowSec,
+	}
+	raw, err := canonicalMultiUseUpgradeBytes(upg)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := SignCOSE1(raw, inviterRendezvousKey, inviterRendezvousKey.DID+"#root", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	upg.Proof = b64url.EncodeToString(sig)
+	return upg, nil
+}
+
+func VerifyMultiUseInviteUpgrade(inv *ChannelInvitation, upg *ChannelInviteUpgradeResponse, nowSec int64) error {
+	if upg.InviteNonce != inv.InviteNonce || upg.InviterChannelDID != inv.InviterChannelDID {
+		return ErrMultiUseUpgradeMismatch
+	}
+	if upg.UpgradedChannelDID == inv.InviterChannelDID {
+		return ErrMultiUseUpgradeSameChannel
+	}
+	if upg.UpgradedManifest.SubjectDID != upg.UpgradedChannelDID {
+		return fmt.Errorf("social_graph: upgraded manifest subject_did mismatch")
+	}
+	if err := VerifySignedManifest(&upg.UpgradedManifest, nowSec); err != nil {
+		return err
+	}
+	pub, err := PublicJWKFromDidJWK(inv.InviterChannelDID)
+	if err != nil {
+		return err
+	}
+	sig, err := b64url.DecodeString(upg.Proof)
+	if err != nil {
+		return err
+	}
+	v, err := VerifyCOSE1(sig, pub, nil)
+	if err != nil {
+		return err
+	}
+	exp, err := canonicalMultiUseUpgradeBytes(upg)
+	if err != nil || !bytes.Equal(v.Payload, exp) {
+		return fmt.Errorf("social_graph: multi-use invite upgrade payload mismatch")
+	}
+	return nil
+}
+
+func IssueProxyChannelDelegationVC(
+	principal *ES256SigningKey,
+	actorDID string,
+	signingKeyID string,
+	agentLabel string,
+	allowedTargetAnchors []string,
+	scopes []string,
+	validFromSec, validUntilSec int64,
+) (*ProxyChannelDelegationVC, error) {
+	if validUntilSec <= validFromSec {
+		return nil, ErrDelegationRejected
+	}
+	vc := &ProxyChannelDelegationVC{
+		Context:    []string{"https://www.w3.org/ns/credentials/v2"},
+		Type:       []string{"VerifiableCredential", "AgentDelegationCredential"},
+		Issuer:     principal.DID,
+		ValidFrom:  time.Unix(validFromSec, 0).UTC().Format(time.RFC3339),
+		ValidUntil: time.Unix(validUntilSec, 0).UTC().Format(time.RFC3339),
+		CredentialSubject: ProxyDelegationSubject{
+			ID:           actorDID,
+			PrincipalDID: principal.DID,
+			SigningKeyID: signingKeyID,
+			ActorType:    "ai_agent",
+			AgentLabel:   agentLabel,
+			Scopes:       scopes,
+			Constraints: &ProxyDelegationConstraints{
+				AllowedTargetAnchors: allowedTargetAnchors,
+			},
+		},
+	}
+	raw, err := canonicalProxyDelegationVCBytes(vc)
 	if err != nil {
 		return nil, err
 	}
@@ -497,22 +745,49 @@ func CreateChannelDelegationGrant(
 	if err != nil {
 		return nil, err
 	}
-	g.Proof = b64url.EncodeToString(sig)
-	return g, nil
+	vc.Proof = ReceiptProof{
+		Type:               "CoseSign1Proof2024",
+		VerificationMethod: principal.DID + "#root",
+		Created:            time.Unix(validFromSec, 0).UTC().Format(time.RFC3339),
+		ProofValue:         b64url.EncodeToString(sig),
+	}
+	return vc, nil
 }
 
-func VerifyChannelDelegationGrant(g *ChannelDelegationGrant, actorDID, targetAnchor string, nowSec int64) error {
-	if !g.AllowChannelEstablish || g.ActorDID != actorDID || g.AllowedTargetAnchor != targetAnchor {
+func VerifyProxyChannelDelegation(
+	vc *ProxyChannelDelegationVC,
+	actorDID, targetAnchor string,
+	initiatorManifest *EndpointManifest,
+	nowSec int64,
+) error {
+	if vc == nil {
 		return ErrDelegationRejected
 	}
-	if nowSec < g.ValidFrom || nowSec >= g.ValidUntil {
+	if !slices.Contains(vc.CredentialSubject.Scopes, DelegationScopeChannelEstablish) {
 		return ErrDelegationRejected
 	}
-	pub, err := PublicJWKFromDidJWK(g.PrincipalDID)
+	if vc.CredentialSubject.ID != actorDID {
+		return ErrDelegationRejected
+	}
+	if vc.CredentialSubject.Constraints == nil || !slices.Contains(vc.CredentialSubject.Constraints.AllowedTargetAnchors, targetAnchor) {
+		return ErrDelegationRejected
+	}
+	vf, err := time.Parse(time.RFC3339, vc.ValidFrom)
 	if err != nil {
 		return ErrDelegationRejected
 	}
-	sig, err := b64url.DecodeString(g.Proof)
+	vu, err := time.Parse(time.RFC3339, vc.ValidUntil)
+	if err != nil {
+		return ErrDelegationRejected
+	}
+	if nowSec < vf.Unix() || nowSec >= vu.Unix() {
+		return ErrDelegationRejected
+	}
+	pub, err := PublicJWKFromDidJWK(vc.Issuer)
+	if err != nil {
+		return ErrDelegationRejected
+	}
+	sig, err := b64url.DecodeString(vc.Proof.ProofValue)
 	if err != nil {
 		return ErrDelegationRejected
 	}
@@ -520,9 +795,19 @@ func VerifyChannelDelegationGrant(g *ChannelDelegationGrant, actorDID, targetAnc
 	if err != nil {
 		return ErrDelegationRejected
 	}
-	exp, err := canonicalDelegationBytes(g)
+	exp, err := canonicalProxyDelegationVCBytes(vc)
 	if err != nil || !bytes.Equal(v.Payload, exp) {
 		return ErrDelegationRejected
+	}
+	hasActivePrincipalKey := false
+	for _, k := range initiatorManifest.EncryptionKeys {
+		if k.Role == "principal" && k.Status != "retiring" {
+			hasActivePrincipalKey = true
+			break
+		}
+	}
+	if !hasActivePrincipalKey {
+		return ErrMissingPrincipalEncKey
 	}
 	return nil
 }
@@ -534,7 +819,7 @@ func CreateKnockRequest(
 	targetAnchorDID string,
 	isSensitive bool,
 	nowSec int64,
-	grant *ChannelDelegationGrant,
+	delegationVC *ProxyChannelDelegationVC,
 ) (*ChannelKnockRequest, error) {
 	kid, err := randomHex16()
 	if err != nil {
@@ -549,7 +834,7 @@ func CreateKnockRequest(
 		TargetAnchorDID:     targetAnchorDID,
 		IsSensitive:         isSensitive,
 		CreatedAt:           nowSec,
-		DelegationGrant:     grant,
+		DelegationVC:        delegationVC,
 	}
 	raw, err := canonicalKnockBytes(req)
 	if err != nil {
@@ -605,8 +890,23 @@ func VerifyKnockUpgrade(
 	if req.IsSensitive && (targetTrust == "" || targetTrust == SocialTrustSelfAsserted) {
 		return ErrSensitiveKnockUnverified
 	}
+	if resp.ResponderDID != req.TargetAnchorDID {
+		return ErrResponderTargetAnchorMismatch
+	}
 	if req.KnockID != resp.KnockID || req.InitiatorDID != resp.BoundInitiatorDID {
 		return ErrKnockSessionMismatch
+	}
+	if req.InitiatorManifest.SubjectDID != req.InitiatorChannelDID {
+		return fmt.Errorf("social_graph: initiator manifest subject_did mismatch")
+	}
+	if err := VerifySignedManifest(&req.InitiatorManifest, nowSec); err != nil {
+		return err
+	}
+	if resp.ResponderManifest.SubjectDID != resp.ResponderChannelDID {
+		return fmt.Errorf("social_graph: responder manifest subject_did mismatch")
+	}
+	if err := VerifySignedManifest(&resp.ResponderManifest, nowSec); err != nil {
+		return err
 	}
 	initPub, err := PublicJWKFromDidJWK(req.InitiatorDID)
 	if err != nil {
@@ -640,8 +940,8 @@ func VerifyKnockUpgrade(
 	if err != nil || !bytes.Equal(rv.Payload, rExp) {
 		return fmt.Errorf("social_graph: upgrade payload mismatch")
 	}
-	if req.DelegationGrant != nil {
-		return VerifyChannelDelegationGrant(req.DelegationGrant, req.InitiatorDID, req.TargetAnchorDID, nowSec)
+	if req.DelegationVC != nil {
+		return VerifyProxyChannelDelegation(req.DelegationVC, req.InitiatorDID, req.TargetAnchorDID, &req.InitiatorManifest, nowSec)
 	}
 	return nil
 }
@@ -701,12 +1001,10 @@ func ChannelStatusRank(status ChannelStatus) int {
 		return 1
 	case ChannelStatusActive:
 		return 2
-	case ChannelStatusMuted:
-		return 3
 	case ChannelStatusArchived:
-		return 4
+		return 3
 	case ChannelStatusRevoked:
-		return 5
+		return 4
 	default:
 		return 0
 	}
@@ -719,8 +1017,15 @@ func ChannelStatusJoin(a, b ChannelStatus) ChannelStatus {
 	return a
 }
 
+func MuteJoin(a, b MuteState) MuteState {
+	if b.UpdatedAt > a.UpdatedAt {
+		return b
+	}
+	return a
+}
+
 func CanAcceptDelivery(status ChannelStatus) bool {
-	return status == ChannelStatusActive || status == ChannelStatusMuted
+	return status == ChannelStatusActive
 }
 
 type ContactGraphStore struct {
@@ -754,6 +1059,17 @@ func (s *ContactGraphStore) HasActiveChannel(channelID string) bool {
 	return ok && ch.Status == ChannelStatusActive
 }
 
+func (s *ContactGraphStore) SetChannelMuted(channelID string, muted bool, nowMs int64) error {
+	ch, ok := s.channels[channelID]
+	if !ok {
+		return fmt.Errorf("social_graph: channel not found")
+	}
+	ch.Mute = MuteState{Muted: muted, UpdatedAt: nowMs}
+	ch.UpdatedAt = max(ch.UpdatedAt, nowMs)
+	s.channels[channelID] = ch
+	return nil
+}
+
 func (s *ContactGraphStore) RevokeChannel(channelID string, actor ChannelActor, nowMs int64) error {
 	if !AuthorizeChannelRootOp(actor, RootOpRevokePrincipalChannel) {
 		return ErrDelegateForbiddenRootOp
@@ -777,6 +1093,7 @@ func (s *ContactGraphStore) MergeFrom(remote *ContactGraphStore) {
 			continue
 		}
 		mergedStatus := ChannelStatusJoin(local.Status, rch.Status)
+		mergedMute := MuteJoin(local.Mute, rch.Mute)
 		mergedUpdated := max(local.UpdatedAt, rch.UpdatedAt)
 		var mergedRevoked *int64
 		if mergedStatus == ChannelStatusRevoked {
@@ -794,6 +1111,7 @@ func (s *ContactGraphStore) MergeFrom(remote *ContactGraphStore) {
 			winner = rch
 		}
 		winner.Status = mergedStatus
+		winner.Mute = mergedMute
 		winner.UpdatedAt = mergedUpdated
 		winner.RevokedAt = mergedRevoked
 		s.channels[cid] = winner

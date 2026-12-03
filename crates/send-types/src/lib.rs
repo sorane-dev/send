@@ -377,6 +377,10 @@ pub enum EncryptionKeyRole {
     DutyOfficer,
     Escrow,
     AgentDelegate,
+    Principal,
+    Delegate,
+    PiiOfficer,
+    Counselor,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

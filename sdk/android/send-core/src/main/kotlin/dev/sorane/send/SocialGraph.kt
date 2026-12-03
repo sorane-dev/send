@@ -23,21 +23,33 @@ enum class PrivacyTier {
     @SerialName("high") HIGH,
 }
 
+/** Monotonic 5-state channel lifecycle (muted is tracked orthogonally via LWW [MuteState]). */
 @Serializable
 enum class ChannelStatus(val rank: Int) {
     @SerialName("invited") INVITED(0),
     @SerialName("pending_verification") PENDING_VERIFICATION(1),
     @SerialName("active") ACTIVE(2),
-    @SerialName("muted") MUTED(3),
-    @SerialName("archived") ARCHIVED(4),
-    @SerialName("revoked") REVOKED(5);
+    @SerialName("archived") ARCHIVED(3),
+    @SerialName("revoked") REVOKED(4);
 
-    fun canAcceptDelivery(): Boolean = this == ACTIVE || this == MUTED
+    fun canAcceptDelivery(): Boolean = this == ACTIVE
 
     companion object {
         /** Join-Semilattice for multi-device ContactVault sync (Revocation Wins). */
         fun join(a: ChannelStatus, b: ChannelStatus): ChannelStatus =
             if (b.rank > a.rank) b else a
+    }
+}
+
+/** Orthogonal Last-Write-Wins mute state decoupled from monotonic [ChannelStatus]. */
+@Serializable
+data class MuteState(
+    val muted: Boolean = false,
+    @SerialName("updated_at") val updatedAt: Long = 0L,
+) {
+    companion object {
+        fun join(a: MuteState, b: MuteState): MuteState =
+            if (b.updatedAt > a.updatedAt) b else a
     }
 }
 
@@ -82,6 +94,7 @@ data class ScopedEncryptionKey(
 @Serializable
 data class InviteStateRecord(
     @SerialName("invite_nonce") val inviteNonce: String,
+    @SerialName("inviter_channel_did") val inviterChannelDid: String = "",
     @SerialName("expires_at") val expiresAt: Long,
     @SerialName("max_uses") val maxUses: Int = 1,
     @SerialName("used_count") val usedCount: Int = 0,
@@ -90,17 +103,28 @@ data class InviteStateRecord(
     @SerialName("anchor_trust") val anchorTrust: SocialTrustLevel = SocialTrustLevel.SELF_ASSERTED,
     @SerialName("requires_endorsement") val requiresEndorsement: Boolean = false,
     @SerialName("endorser_channel_id") val endorserChannelId: String? = null,
+    @SerialName("endorsement_sig_valid") val endorsementSigValid: Boolean = false,
 )
 
 @Serializable
-data class ChannelDelegationGrantRecord(
+data class MultiUseInviteUpgradeCheck(
+    @SerialName("invite_nonce") val inviteNonce: String,
+    @SerialName("inviter_channel_did") val inviterChannelDid: String,
+    @SerialName("upgraded_channel_did") val upgradedChannelDid: String,
+    @SerialName("inviter_sig_valid") val inviterSigValid: Boolean,
+)
+
+/** Unified Profile E `AgentDelegationCredential` projection for proxy channel establishment. */
+@Serializable
+data class ProxyChannelDelegationRecord(
     @SerialName("principal_did") val principalDid: String,
     @SerialName("actor_did") val actorDid: String,
-    @SerialName("allowed_target_anchor") val allowedTargetAnchor: String,
-    @SerialName("allow_channel_establish") val allowChannelEstablish: Boolean,
+    val scopes: List<String>,
+    @SerialName("allowed_target_anchors") val allowedTargetAnchors: List<String>,
     @SerialName("valid_from") val validFrom: Long,
     @SerialName("valid_until") val validUntil: Long,
     @SerialName("principal_sig_valid") val principalSigValid: Boolean,
+    @SerialName("principal_enc_key_bound") val principalEncKeyBound: Boolean,
 )
 
 @Serializable
@@ -110,12 +134,14 @@ data class KnockUpgradeCheck(
     @SerialName("initiator_did") val initiatorDid: String,
     @SerialName("bound_initiator_did") val boundInitiatorDid: String,
     @SerialName("target_anchor_did") val targetAnchorDid: String,
+    @SerialName("responder_did") val responderDid: String,
     @SerialName("target_trust") val targetTrust: SocialTrustLevel,
     @SerialName("is_sensitive") val isSensitive: Boolean,
     @SerialName("policy_passed") val policyPassed: Boolean,
     @SerialName("initiator_sig_valid") val initiatorSigValid: Boolean,
     @SerialName("responder_sig_valid") val responderSigValid: Boolean,
-    @SerialName("delegation_grant") val delegationGrant: ChannelDelegationGrantRecord? = null,
+    @SerialName("manifests_valid") val manifestsValid: Boolean,
+    @SerialName("delegation_vc") val delegationVc: ProxyChannelDelegationRecord? = null,
 )
 
 @Serializable
@@ -127,6 +153,7 @@ data class ChannelEntry(
     val kind: ChannelKind,
     val establishment: EstablishmentPrimitive,
     val status: ChannelStatus,
+    val mute: MuteState = MuteState(),
     @SerialName("privacy_tier") val privacyTier: PrivacyTier,
     @SerialName("key_scope") val keyScope: KeyScope,
     @SerialName("created_at") val createdAt: Long,
@@ -145,6 +172,8 @@ data class PushBinding(
  * `docs/design/did-management-and-social-graph.md` and `DeliverySpec/SocialGraph.lean`.
  */
 object SocialGraphPolicy {
+    const val SCOPE_CHANNEL_ESTABLISH = "channel:establish"
+
     fun acceptInvite(
         invite: InviteStateRecord,
         graph: ContactGraphStore?,
@@ -158,33 +187,45 @@ object SocialGraphPolicy {
             }
         }
         if (invite.requiresEndorsement) {
+            if (!invite.endorsementSigValid) return null
             val cid = invite.endorserChannelId ?: return null
             if (graph == null || !graph.hasActiveChannel(cid)) return null
         }
         return invite.copy(usedCount = invite.usedCount + 1)
     }
 
+    fun verifyMultiUseInviteUpgrade(
+        invite: InviteStateRecord,
+        upgrade: MultiUseInviteUpgradeCheck,
+    ): Boolean =
+        upgrade.inviteNonce == invite.inviteNonce &&
+            upgrade.inviterChannelDid == invite.inviterChannelDid &&
+            upgrade.upgradedChannelDid != invite.inviterChannelDid &&
+            upgrade.inviterSigValid
+
     fun verifyProxyChannelEstablish(
-        grant: ChannelDelegationGrantRecord,
+        vc: ProxyChannelDelegationRecord,
         actorDid: String,
         targetAnchorDid: String,
         nowSec: Long,
     ): Boolean =
-        grant.principalSigValid &&
-            grant.allowChannelEstablish &&
-            grant.actorDid == actorDid &&
-            grant.allowedTargetAnchor == targetAnchorDid &&
-            nowSec >= grant.validFrom &&
-            nowSec < grant.validUntil
+        vc.principalSigValid &&
+            vc.scopes.contains(SCOPE_CHANNEL_ESTABLISH) &&
+            vc.actorDid == actorDid &&
+            vc.allowedTargetAnchors.contains(targetAnchorDid) &&
+            nowSec >= vc.validFrom &&
+            nowSec < vc.validUntil &&
+            vc.principalEncKeyBound
 
     fun verifyKnockUpgrade(check: KnockUpgradeCheck, nowSec: Long): Boolean {
         if (!check.policyPassed) return false
         if (check.isSensitive && check.targetTrust == SocialTrustLevel.SELF_ASSERTED) return false
+        if (check.responderDid != check.targetAnchorDid) return false
         if (check.knockId != check.responseKnockId) return false
         if (check.initiatorDid != check.boundInitiatorDid) return false
-        if (!check.initiatorSigValid || !check.responderSigValid) return false
-        val grant = check.delegationGrant
-        if (grant != null && !verifyProxyChannelEstablish(grant, check.initiatorDid, check.targetAnchorDid, nowSec)) {
+        if (!check.initiatorSigValid || !check.responderSigValid || !check.manifestsValid) return false
+        val vc = check.delegationVc
+        if (vc != null && !verifyProxyChannelEstablish(vc, check.initiatorDid, check.targetAnchorDid, nowSec)) {
             return false
         }
         return true
@@ -237,6 +278,15 @@ class ContactGraphStore(
 
     fun hasActiveChannel(channelId: String): Boolean = channels[channelId]?.status == ChannelStatus.ACTIVE
 
+    fun setChannelMuted(channelId: String, muted: Boolean, nowMs: Long): Boolean {
+        val ch = channels[channelId] ?: return false
+        channels[channelId] = ch.copy(
+            mute = MuteState(muted = muted, updatedAt = nowMs),
+            updatedAt = maxOf(ch.updatedAt, nowMs),
+        )
+        return true
+    }
+
     fun revokeChannel(channelId: String, actor: ChannelActor, nowMs: Long): Boolean {
         if (!SocialGraphPolicy.authorizeChannelRootOp(actor, ChannelRootOp.REVOKE_PRINCIPAL_CHANNEL)) {
             return false
@@ -253,6 +303,7 @@ class ContactGraphStore(
                 channels[cid] = rch
             } else {
                 val mergedStatus = ChannelStatus.join(local.status, rch.status)
+                val mergedMute = MuteState.join(local.mute, rch.mute)
                 val mergedUpdated = maxOf(local.updatedAt, rch.updatedAt)
                 val mergedRevoked = if (mergedStatus == ChannelStatus.REVOKED) {
                     local.revokedAt ?: rch.revokedAt ?: mergedUpdated
@@ -262,6 +313,7 @@ class ContactGraphStore(
                 val winner = if (rch.updatedAt > local.updatedAt) rch else local
                 channels[cid] = winner.copy(
                     status = mergedStatus,
+                    mute = mergedMute,
                     updatedAt = mergedUpdated,
                     revokedAt = mergedRevoked,
                 )

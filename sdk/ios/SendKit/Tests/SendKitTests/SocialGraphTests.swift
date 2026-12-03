@@ -6,9 +6,10 @@ final class SocialGraphTests: XCTestCase {
     func testInviteKnockDelegationRoleScopePushAndRevocationWins() async throws {
         let now: Int64 = 1_800_000_000
 
-        // 1. Anchor-bound Invite (My Number collection)
+        // 1. Anchor-bound Invite (My Number collection) + multi-use Pairwise upgrade
         let inv = InviteStateRecord(
             inviteNonce: "nonce-1",
+            inviterChannelDid: "did:jwk:rendezvous",
             expiresAt: now + 600,
             maxUses: 1,
             usedCount: 0,
@@ -18,6 +19,7 @@ final class SocialGraphTests: XCTestCase {
         )
         let unverified = InviteStateRecord(
             inviteNonce: "nonce-1",
+            inviterChannelDid: "did:jwk:rendezvous",
             expiresAt: now + 600,
             maxUses: 1,
             usedCount: 0,
@@ -30,15 +32,35 @@ final class SocialGraphTests: XCTestCase {
         XCTAssertNil(SocialGraphPolicy.acceptInvite(accepted, nowSec: now))
         XCTAssertNil(SocialGraphPolicy.acceptInvite(inv, nowSec: now + 601))
 
-        // 2. Proxy Knock + Delegation
-        let grant = ChannelDelegationGrantRecord(
+        XCTAssertFalse(SocialGraphPolicy.verifyMultiUseInviteUpgrade(
+            inv,
+            upgrade: MultiUseInviteUpgradeCheck(
+                inviteNonce: "nonce-1",
+                inviterChannelDid: "did:jwk:rendezvous",
+                upgradedChannelDid: "did:jwk:rendezvous",
+                inviterSigValid: true
+            )
+        ))
+        XCTAssertTrue(SocialGraphPolicy.verifyMultiUseInviteUpgrade(
+            inv,
+            upgrade: MultiUseInviteUpgradeCheck(
+                inviteNonce: "nonce-1",
+                inviterChannelDid: "did:jwk:rendezvous",
+                upgradedChannelDid: "did:jwk:pairwise-1",
+                inviterSigValid: true
+            )
+        ))
+
+        // 2. Proxy Knock + Unified Profile E Delegation + MITM responderDid & principal key guard
+        let vc = ProxyChannelDelegationRecord(
             principalDid: "did:jwk:principal",
             actorDid: "did:jwk:advisor",
-            allowedTargetAnchor: "did:jwk:nta",
-            allowChannelEstablish: true,
+            scopes: [SocialGraphPolicy.scopeChannelEstablish],
+            allowedTargetAnchors: ["did:jwk:nta"],
             validFrom: now - 10,
             validUntil: now + 3600,
-            principalSigValid: true
+            principalSigValid: true,
+            principalEncKeyBound: true
         )
         let validCheck = KnockUpgradeCheck(
             knockId: "k1",
@@ -46,14 +68,60 @@ final class SocialGraphTests: XCTestCase {
             initiatorDid: "did:jwk:advisor",
             boundInitiatorDid: "did:jwk:advisor",
             targetAnchorDid: "did:jwk:nta",
+            responderDid: "did:jwk:nta",
             targetTrust: .vcAttested,
             isSensitive: true,
             policyPassed: true,
             initiatorSigValid: true,
             responderSigValid: true,
-            delegationGrant: grant
+            manifestsValid: true,
+            delegationVc: vc
         )
         XCTAssertTrue(SocialGraphPolicy.verifyKnockUpgrade(validCheck, nowSec: now))
+
+        let mitmCheck = KnockUpgradeCheck(
+            knockId: "k1",
+            responseKnockId: "k1",
+            initiatorDid: "did:jwk:advisor",
+            boundInitiatorDid: "did:jwk:advisor",
+            targetAnchorDid: "did:jwk:nta",
+            responderDid: "did:jwk:mitm",
+            targetTrust: .vcAttested,
+            isSensitive: true,
+            policyPassed: true,
+            initiatorSigValid: true,
+            responderSigValid: true,
+            manifestsValid: true,
+            delegationVc: vc
+        )
+        XCTAssertFalse(SocialGraphPolicy.verifyKnockUpgrade(mitmCheck, nowSec: now))
+
+        let noPrincipalKeyVc = ProxyChannelDelegationRecord(
+            principalDid: "did:jwk:principal",
+            actorDid: "did:jwk:advisor",
+            scopes: [SocialGraphPolicy.scopeChannelEstablish],
+            allowedTargetAnchors: ["did:jwk:nta"],
+            validFrom: now - 10,
+            validUntil: now + 3600,
+            principalSigValid: true,
+            principalEncKeyBound: false
+        )
+        let noPrincipalKeyCheck = KnockUpgradeCheck(
+            knockId: "k1",
+            responseKnockId: "k1",
+            initiatorDid: "did:jwk:advisor",
+            boundInitiatorDid: "did:jwk:advisor",
+            targetAnchorDid: "did:jwk:nta",
+            responderDid: "did:jwk:nta",
+            targetTrust: .vcAttested,
+            isSensitive: true,
+            policyPassed: true,
+            initiatorSigValid: true,
+            responderSigValid: true,
+            manifestsValid: true,
+            delegationVc: noPrincipalKeyVc
+        )
+        XCTAssertFalse(SocialGraphPolicy.verifyKnockUpgrade(noPrincipalKeyCheck, nowSec: now))
 
         // 3. Role-restricted keys & delegate retirement
         let keys = [
@@ -70,7 +138,7 @@ final class SocialGraphTests: XCTestCase {
             ["#principal"]
         )
 
-        // 4. Push privacy tier isolation, blast-radius revocation & Revocation-Wins sync
+        // 4. Push privacy tier isolation, endorsement sig, reversible LWW mute & Revocation-Wins sync
         let chA = ChannelEntry(
             channelId: "ch-a", contactId: "c-a", did: "did:jwk:a", bucket: "bucket-a",
             kind: .relationship, establishment: .invite, status: .active,
@@ -88,6 +156,34 @@ final class SocialGraphTests: XCTestCase {
         let dev1 = ContactGraphStore()
         try await dev1.addChannel(chA)
         try await dev1.addChannel(chB)
+
+        // Endorsement requires valid signature AND active introducer
+        let badEndorsement = InviteStateRecord(
+            inviteNonce: "nonce-end",
+            expiresAt: now + 600,
+            requiresEndorsement: true,
+            endorserChannelId: "ch-a",
+            endorsementSigValid: false
+        )
+        XCTAssertNil(SocialGraphPolicy.acceptInvite(badEndorsement, hasActiveEndorser: { $0 == "ch-a" }, nowSec: now))
+        let goodEndorsement = InviteStateRecord(
+            inviteNonce: "nonce-end",
+            expiresAt: now + 600,
+            requiresEndorsement: true,
+            endorserChannelId: "ch-a",
+            endorsementSigValid: true
+        )
+        XCTAssertNotNil(SocialGraphPolicy.acceptInvite(goodEndorsement, hasActiveEndorser: { $0 == "ch-a" }, nowSec: now))
+
+        // Reversible LWW mute toggle on active channel
+        await dev1.setChannelMuted("ch-b", muted: true, nowMs: now + 5)
+        var unmutedB = chB
+        unmutedB.mute = MuteState(muted: false, updatedAt: now + 20)
+        unmutedB.updatedAt = now + 20
+        await dev1.merge(remoteChannels: [unmutedB])
+        let afterMute = await dev1.getChannel("ch-b")
+        XCTAssertEqual(afterMute?.status, .active)
+        XCTAssertEqual(afterMute?.mute.muted, false)
 
         let delRevoked = await dev1.revokeChannel("ch-a", actor: .delegate(principalDid: "did:jwk:p", actorDid: "did:jwk:d"), nowMs: now + 10)
         XCTAssertFalse(delRevoked)
