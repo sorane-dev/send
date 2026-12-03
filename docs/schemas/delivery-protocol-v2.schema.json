@@ -27,8 +27,50 @@
     },
     "CoseAlgId": {
       "type": "integer",
-      "enum": [-7, 3, -29, -65537, -65538, -65539],
-      "description": "-7: ES256, 3: A256GCM, -29: ECDH-ES+HKDF-256, -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512"
+      "enum": [-7, 3, 24, -29, -65537, -65538, -65539, -65540, -65541],
+      "description": "-7: ES256, 3: A256GCM, 24: ChaCha20-Poly1305, -29: ECDH-ES+HKDF-256, -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512, -65540: Camellia-256-GCM, -65541: AES256GCM+Camellia256GCM"
+    },
+    "AeadAlg": {
+      "type": "string",
+      "enum": ["AES-256-GCM", "Camellia-256-GCM", "ChaCha20-Poly1305", "AES256GCM+Camellia256GCM"]
+    },
+    "HashAlg": {
+      "type": "string",
+      "enum": ["sha-256", "sha3-256"]
+    },
+    "KdfAlg": {
+      "type": "string",
+      "enum": ["hkdf-sha256", "hkdf-sha3-256", "kmac256"]
+    },
+    "TaggedDigest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "value"],
+      "properties": {
+        "alg": { "$ref": "#/$defs/HashAlg" },
+        "value": { "$ref": "#/$defs/KeyHash" }
+      }
+    },
+    "CryptoCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "aead": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/AeadAlg" }
+        },
+        "hash": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/HashAlg" }
+        },
+        "kdf": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/KdfAlg" }
+        }
+      }
     },
     "RelayProvider": {
       "type": "string",
@@ -472,6 +514,7 @@
         },
         "successor": { "$ref": "#/$defs/KeySuccessionCert" },
         "submission_policy": { "$ref": "#/$defs/SubmissionPolicy" },
+        "crypto_capabilities": { "$ref": "#/$defs/CryptoCapabilities" },
         "relays": {
           "type": "array",
           "items": { "$ref": "#/$defs/RelayEndpoint" }

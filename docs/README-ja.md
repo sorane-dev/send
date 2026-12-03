@@ -8,6 +8,7 @@ Sorane Send は、分散文書配信の暗号アジリティーを検証する w
 
 - [英語の開発手順・検証済みの範囲](../README.md#validation-status)
 - [文書配信プロトコル](design/distributed-document-delivery-ja.md)
+- [全層暗号アジリティーと予行演習（Fire Drill）](design/crypto-agility-and-fire-drill-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
 - [DID 名前解決](design/did-name-resolution-ja.md)
 - [DID 管理モデル・Pairwise Spam 対策・Social Graph](design/did-management-and-social-graph-ja.md)

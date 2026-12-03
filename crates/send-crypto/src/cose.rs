@@ -959,6 +959,18 @@ pub fn open_delivery_envelope_with_manifest(
         Value::Bytes(b) => b,
         _ => return Err(CoseError::Malformed("invalid protected header".into())),
     };
+    let enc_prot_map = match decode_cbor_exact(&enc_protected)? {
+        Value::Map(m) => m,
+        _ => return Err(CoseError::Malformed("invalid protected header map".into())),
+    };
+    let enc_alg_id = enc_prot_map
+        .iter()
+        .find(|(k, _)| k == &Value::Integer(1.into()))
+        .and_then(|(_, v)| v.as_integer())
+        .and_then(|i| i64::try_from(i).ok())
+        .ok_or_else(|| CoseError::Malformed("missing COSE_Encrypt alg".into()))?;
+    let aead_alg = crate::agility::AeadAlg::from_cose_alg_id(enc_alg_id)
+        .ok_or_else(|| CoseError::UnsupportedAlg(format!("COSE_Encrypt alg {enc_alg_id}")))?;
 
     let get_text = |key: &str| -> Result<String, CoseError> {
         enc_unprotected
@@ -1015,6 +1027,20 @@ pub fn open_delivery_envelope_with_manifest(
         else {
             continue;
         };
+        let kdf_alg = match r_pmap
+            .iter()
+            .find(|(k, _)| {
+                matches!(k, Value::Integer(i) if i128::from(*i) == i128::from(crate::agility::COSE_HEADER_KDF_ALG))
+            })
+            .and_then(|(_, v)| v.as_integer())
+            .and_then(|i| i64::try_from(i).ok())
+        {
+            Some(id) => match crate::agility::KdfAlg::from_cose_kdf_id(id) {
+                Some(k) => k,
+                None => continue,
+            },
+            None => crate::agility::KdfAlg::HkdfSha256,
+        };
         let recip_kid = r_pmap
             .iter()
             .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -1036,6 +1062,10 @@ pub fn open_delivery_envelope_with_manifest(
             continue;
         };
 
+        let kek_info = encode_cbor(&Value::Array(vec![
+            Value::Text("sorane.delivery.kek.v2".into()),
+            Value::Bytes(r_prot.clone()),
+        ]))?;
         for priv_key in recipient_keys {
             if let Some(rkid) = recip_kid.as_deref()
                 && !priv_key.id().is_empty()
@@ -1044,18 +1074,12 @@ pub fn open_delivery_envelope_with_manifest(
                 continue;
             }
             if let Ok(mut ss) = decapsulate_with_key(priv_key, alg, kem_key_header)
-                && let Ok(mut kek) = derive_kek(&ss, &r_prot)
+                && let Ok(mut kek) = kdf_alg.derive_32(&ss, &[0u8; 32], &kek_info)
             {
                 ss.zeroize();
-                if let Ok(kek_cipher) = Aes256Gcm::new_from_slice(&kek)
-                    && wrap_iv.len() == 12
-                    && let Ok(plain_cek) = kek_cipher.decrypt(
-                        Nonce::from_slice(wrap_iv),
-                        Payload {
-                            msg: &wrapped_cek,
-                            aad: &r_prot,
-                        },
-                    )
+                if let Ok(wrap_iv_arr) = <[u8; 12]>::try_from(wrap_iv)
+                    && let Ok(plain_cek) =
+                        aead_alg.decrypt(&kek, &wrap_iv_arr, &wrapped_cek, &r_prot)
                     && let Ok(arr32) = <[u8; 32]>::try_from(plain_cek)
                 {
                     kek.zeroize();
@@ -1083,19 +1107,12 @@ pub fn open_delivery_envelope_with_manifest(
         Value::Bytes(enc_protected),
         Value::Bytes(external_aad.clone()),
     ]))?;
-    if enc_iv.len() != 12 {
+    let Ok(enc_iv_arr) = <[u8; 12]>::try_from(enc_iv.as_slice()) else {
         cek.zeroize();
         return Err(CoseError::Malformed("invalid IV length".into()));
-    }
-    let cipher = Aes256Gcm::new_from_slice(&cek).map_err(|_| CoseError::CryptoFailed)?;
-    let compressed = cipher
-        .decrypt(
-            Nonce::from_slice(&enc_iv),
-            Payload {
-                msg: &ciphertext,
-                aad: &enc_aad,
-            },
-        )
+    };
+    let compressed = aead_alg
+        .decrypt(&cek, &enc_iv_arr, &ciphertext, &enc_aad)
         .map_err(|_| {
             cek.zeroize();
             CoseError::CryptoFailed

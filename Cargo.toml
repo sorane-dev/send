@@ -25,9 +25,13 @@ sha2 = "0.11"
 hmac = "0.13"
 hkdf = "0.13"
 aes-gcm = "0.10"
+camellia = "0.2"
+chacha20poly1305 = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 ml-kem = { version = "0.3", features = ["getrandom"] }
+slh-dsa = "0.2.0-rc.5"
+fn-dsa = "0.4"
 sha3 = "0.12"
 ciborium = "0.2"
 flate2 = "1"
