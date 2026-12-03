@@ -41,7 +41,6 @@ jobs:
 
       - name: Validate the release inputs
         env:
-          SEND_PUBLISH: ${{ inputs.publish }}
           SEND_PLAY_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.PLAY_WORKLOAD_IDENTITY_PROVIDER }}
           SEND_PLAY_SERVICE_ACCOUNT: ${{ vars.PLAY_SERVICE_ACCOUNT }}
         run: |
@@ -54,8 +53,8 @@ jobs:
             echo "::error::versionName must be a release version such as 0.1.0-beta.11."
             exit 1
           }
-          if [[ "$SEND_PUBLISH" == true && ( -z "$SEND_PLAY_WORKLOAD_IDENTITY_PROVIDER" || -z "$SEND_PLAY_SERVICE_ACCOUNT" ) ]]; then
-            echo "::error::Set PLAY_WORKLOAD_IDENTITY_PROVIDER and PLAY_SERVICE_ACCOUNT in play-internal before publishing."
+          if [[ -z "$SEND_PLAY_WORKLOAD_IDENTITY_PROVIDER" || -z "$SEND_PLAY_SERVICE_ACCOUNT" ]]; then
+            echo "::error::Set PLAY_WORKLOAD_IDENTITY_PROVIDER and PLAY_SERVICE_ACCOUNT in play-internal."
             exit 1
           fi
 
@@ -145,7 +144,6 @@ jobs:
           retention-days: 14
 
       - name: Authenticate to the Google Play Developer API
-        if: inputs.publish
         id: play-auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
@@ -155,6 +153,33 @@ jobs:
           access_token_scopes: https://www.googleapis.com/auth/androidpublisher
           create_credentials_file: false
           export_environment_variables: false
+
+      - name: Verify read access to the internal Play track
+        if: '!inputs.publish'
+        env:
+          SEND_PLAY_ACCESS_TOKEN: ${{ steps.play-auth.outputs.access_token }}
+        run: |
+          set -euo pipefail
+          base='https://androidpublisher.googleapis.com/androidpublisher/v3/applications/dev.sorane.send/tracks'
+          for track in internal qa; do
+            status="$(curl --silent --show-error --connect-timeout 15 --max-time 60 \
+              --header "Authorization: Bearer $SEND_PLAY_ACCESS_TOKEN" \
+              --output "$RUNNER_TEMP/send-play-releases.json" --write-out '%{http_code}' "$base/$track/releases")"
+            case "$status" in
+              200)
+                echo "Google Play read access verified for the $track track."
+                exit 0
+                ;;
+              400|404) continue ;;
+              *)
+                jq -r '.error.message // empty' "$RUNNER_TEMP/send-play-releases.json" >&2
+                echo "::error::Google Play release verification returned HTTP $status."
+                exit 1
+                ;;
+            esac
+          done
+          echo "::error::No internal testing track found for dev.sorane.send."
+          exit 1
 
       - name: Publish to existing internal testers
         if: inputs.publish

@@ -116,8 +116,8 @@ The privacy policy is generated at `/android/privacy/` by the site build. Use `h
 Run [Android internal release](../../.github/workflows/android-play-release.yml)
 on `main`. Enter the next unused Android version code and the release name.
 Enable **Publish** to publish to the existing internal testing track. With
-**Publish** cleared, the workflow tests, signs, and validates the AAB without
-sending it to Play.
+**Publish** cleared, the workflow tests, signs, and validates the AAB and checks
+read access to the internal track without uploading or publishing a release.
 
 ```bash
 gh workflow run android-play-release.yml --ref main \

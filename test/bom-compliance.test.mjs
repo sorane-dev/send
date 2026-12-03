@@ -53,6 +53,11 @@ test('SBOM covers npm, Cargo workspace & crates, vendored PQC bundles, and diges
     'all external Cargo crates must carry SHA-256 checksums',
   );
 
+  const passauf = byRef.get('pkg:cargo/passauf@0.4.0');
+  assert.match(passauf?.hashes?.[0]?.content, /^[0-9a-f]{64}$/);
+  assert.deepEqual(passauf.licenses, [{ expression: 'MIT' }]);
+  assert.ok(passauf.properties.some((p) => p.name === 'send:vendored-source' && p.value === 'crates/vendor/passauf'));
+
   // Vendored PQC bundles present with live SHA-256 hashes
   for (const ref of ['vendor:noble-xwing', 'vendor:noble-slh-dsa', 'vendor:noble-fn-dsa']) {
     const comp = byRef.get(ref);

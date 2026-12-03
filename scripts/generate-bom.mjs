@@ -265,6 +265,19 @@ function parseCargoLock(rootDir) {
     if (pkg.checksum) {
       component.hashes = [{ alg: 'SHA-256', content: pkg.checksum }];
     }
+    if (pkg.name === 'passauf' && !pkg.source) {
+      const sourcePath = 'crates/vendor/passauf';
+      const sourceDir = join(rootDir, sourcePath);
+      const sourceFiles = readdirSync(sourceDir, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(sourceDir, join(entry.parentPath, entry.name)).replaceAll('\\', '/'))
+        .filter((path) => path === 'Cargo.toml' || path === 'LICENSE' || path.startsWith('src/'))
+        .sort();
+      const sourceManifest = sourceFiles.map((path) => [path, sha256File(join(sourceDir, path))]);
+      component.hashes = [{ alg: 'SHA-256', content: createHash('sha256').update(JSON.stringify(sourceManifest)).digest('hex') }];
+      component.licenses = [{ expression: 'MIT' }];
+      component.properties.push({ name: 'send:vendored-source', value: sourcePath });
+    }
     if (pkg.source && pkg.source.startsWith('registry+')) {
       component.externalReferences = [
         { type: 'distribution', url: pkg.source.slice('registry+'.length) },
