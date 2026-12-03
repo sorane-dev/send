@@ -17,12 +17,12 @@ import (
 const DefaultBlobChunkSize int64 = 5 * 1024 * 1024 // 5 MiB
 
 var (
-	ErrChunkAEADFailed       = errors.New("chunked: AEAD encryption/decryption failed")
-	ErrChunkExtra            = errors.New("chunked: unexpected extra chunk")
-	ErrChunkTruncated        = errors.New("chunked: truncated blob stream")
-	ErrChunkBlobIDMismatch   = errors.New("chunked: encrypted blob_id mismatch")
+	ErrChunkAEADFailed        = errors.New("chunked: AEAD encryption/decryption failed")
+	ErrChunkExtra             = errors.New("chunked: unexpected extra chunk")
+	ErrChunkTruncated         = errors.New("chunked: truncated blob stream")
+	ErrChunkBlobIDMismatch    = errors.New("chunked: encrypted blob_id mismatch")
 	ErrChunkPlainHashMismatch = errors.New("chunked: decrypted plain_sha256 mismatch")
-	ErrChunkInvalidMaterial  = errors.New("chunked: invalid key, nonce, or metadata")
+	ErrChunkInvalidMaterial   = errors.New("chunked: invalid key, nonce, or metadata")
 )
 
 // DeriveChunkIV constructs the 12-byte GCM IV: noncePrefix (8 bytes) || chunkIndex (4 bytes BE).

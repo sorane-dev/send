@@ -474,7 +474,7 @@ func TestReceiptCredentialAndKeySuccession(t *testing.T) {
 	vc, err := send.IssueReceiptCredential(
 		"SubmissionReceiptCredential",
 		map[string]any{
-			"envelope_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"envelope_id":  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"submitted_at": 1700000000000,
 		},
 		issuer,

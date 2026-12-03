@@ -966,9 +966,47 @@ function parseIpv4Literal(host: string): number[] | null {
   return nums;
 }
 
+function isBlockedIpv6Literal(v6Raw: string): boolean {
+  const v6 = v6Raw.toLowerCase();
+  if (
+    v6 === '::' ||
+    v6 === '::1' ||
+    v6.startsWith('fc') ||
+    v6.startsWith('fd') ||
+    v6.startsWith('fe8') ||
+    v6.startsWith('fe9') ||
+    v6.startsWith('fea') ||
+    v6.startsWith('feb') ||
+    v6.startsWith('ff')
+  ) {
+    return true;
+  }
+  if (v6.startsWith('::ffff:')) {
+    const tail = v6.slice('::ffff:'.length);
+    const ipv4 = parseIpv4Literal(tail);
+    if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
+    // Hex-encoded IPv4-mapped IPv6 (e.g. ::ffff:7f00:1) — conservatively block
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if the given IPv4 or IPv6 literal belongs to loopback, private, CGNAT,
+ * link-local, ULA, multicast, or reserved ranges.
+ */
+export function isBlockedIpAddress(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, '');
+  const ipv4 = parseIpv4Literal(clean);
+  if (ipv4) return isPrivateOrLoopbackIpv4(ipv4);
+  if (clean.includes(':')) return isBlockedIpv6Literal(clean);
+  return false;
+}
+
 /**
  * Validates that a remote URL (Pull `blob_url` or notification endpoint) is HTTPS
- * and does not point to localhost, loopback, private networks, or cloud metadata IPs.
+ * on the default port (443) and does not point to localhost, internal domains,
+ * loopback, private networks, CGNAT, ULA, or cloud metadata IPs.
  */
 export function validateSafeHttpsUrl(rawUrl: string): URL {
   let parsed: URL;
@@ -983,31 +1021,69 @@ export function validateSafeHttpsUrl(rawUrl: string): URL {
   if (parsed.username || parsed.password) {
     throw new Error('URL must not contain embedded credentials');
   }
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.localhost')) {
-    throw new Error(`Unsafe loopback hostname: ${host}`);
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error(`Non-default HTTPS port is not allowed: ${parsed.port}`);
+  }
+  const host = parsed.hostname.replace(/\.+$/g, '').toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    throw new Error(`Unsafe internal/loopback hostname: ${host}`);
   }
   const ipv4 = parseIpv4Literal(host);
   if (ipv4 && isPrivateOrLoopbackIpv4(ipv4)) {
     throw new Error(`Unsafe private/loopback IPv4 address: ${host}`);
   }
   if (host.startsWith('[') && host.endsWith(']')) {
-    const v6 = host.slice(1, -1).toLowerCase();
-    if (
-      v6 === '::' ||
-      v6 === '::1' ||
-      v6.startsWith('fc') ||
-      v6.startsWith('fd') ||
-      v6.startsWith('fe8') ||
-      v6.startsWith('fe9') ||
-      v6.startsWith('fea') ||
-      v6.startsWith('feb') ||
-      v6.startsWith('::ffff:')
-    ) {
+    const v6 = host.slice(1, -1);
+    if (isBlockedIpv6Literal(v6)) {
       throw new Error(`Unsafe private/loopback IPv6 address: ${host}`);
     }
   }
   return parsed;
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
+
+/**
+ * Validates an outbound HTTPS URL both statically and via DNS resolution, rejecting
+ * any domain that resolves to a private, loopback, CGNAT, ULA, or link-local IP.
+ * In Node.js runtimes uses `node:dns/promises` automatically when `dnsLookup` is omitted.
+ */
+export async function validateSafeHttpsUrlWithDns(
+  rawUrl: string,
+  options: { dnsLookup?: DnsLookupFn } = {},
+): Promise<{ url: URL; addresses: string[] }> {
+  const url = validateSafeHttpsUrl(rawUrl);
+  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/g, '');
+
+  let lookupFn = options.dnsLookup;
+  if (!lookupFn) {
+    try {
+      const dnsMod = await import('node:dns/promises');
+      lookupFn = async (h: string) => dnsMod.lookup(h, { all: true });
+    } catch {
+      // Browser environment without node:dns — static checks already enforced above.
+      return { url, addresses: [] };
+    }
+  }
+
+  const records = await lookupFn(host);
+  if (!records || records.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for ${host}`);
+  }
+  const addresses: string[] = [];
+  for (const rec of records) {
+    if (isBlockedIpAddress(rec.address)) {
+      throw new Error(`Resolved private or loopback IP rejected: ${rec.address}`);
+    }
+    addresses.push(rec.address);
+  }
+  return { url, addresses };
 }
 
 export async function downloadEncryptedBlobFromRelays(
