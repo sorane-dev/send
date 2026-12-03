@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! ICAO TD3 passport reads over a platform-owned NFC connection.
+
+use ciborium::Value;
+use passauf::{
+    helpers::{get_tlv_tag, get_tlv_value_bytes, parse_tlv},
+    icao9303::{calculate_check_digit, do_bac_authentication},
+    iso7816::{
+        ApduCommand, apdu_read_binary, apdu_read_binary_at_offset, apdu_select_file_by_ef,
+        apdu_select_file_by_name,
+    },
+    pace::{do_pace_authentication, oids::Mapping, password::Password, select_pace_info},
+    secure_messaging::{SecureMessaging, SmAlgorithm},
+    smartcard_abstractions::{CallbackSmartcard, Smartcard},
+    types::{DATA_GROUPS, DataGroupEnum, ParsedDataGroup, pace_infos},
+};
+
+const LDS_AID: [u8; 7] = [0xa0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01];
+const SW_OK: u16 = 0x9000;
+const SW_FILE_NOT_FOUND: u16 = 0x6a82;
+const MAX_CARD_ACCESS: usize = 4096;
+const DG1_LENGTH: usize = 93;
+const MAX_SOD: usize = 32 * 1024;
+const MAX_DG: usize = 512 * 1024;
+const MAX_EVIDENCE: usize = 2 * 1024 * 1024;
+
+#[uniffi::export(callback_interface)]
+pub trait PassportTransport: Send + Sync {
+    fn transceive(&self, command: Vec<u8>) -> Option<Vec<u8>>;
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum PassportReadError {
+    #[error("Invalid MRZ or DG1")]
+    InvalidData,
+    #[error("The document advertises no supported PACE suite")]
+    UnsupportedPace,
+    #[error("Passport access failed")]
+    AccessFailed,
+}
+
+#[derive(uniffi::Record)]
+pub struct PassportDg1 {
+    pub name: String,
+    pub birth_date: String,
+    pub expiry_date: String,
+    pub sex: Option<String>,
+    pub nationality: Option<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PassportEvidence {
+    pub attributes: PassportDg1,
+    /// Original ICAO files in a versioned local CBOR container.
+    pub cbor: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq)]
+struct MrzKey {
+    number: String,
+    birth: String,
+    expiry: String,
+}
+
+impl MrzKey {
+    fn parse(line: &str) -> Result<Self, PassportReadError> {
+        let line = line.trim();
+        if line.len() != 44 || !line.bytes().all(valid_mrz_char) {
+            return Err(PassportReadError::InvalidData);
+        }
+        let number = &line[..9];
+        let birth = &line[13..19];
+        let expiry = &line[21..27];
+        let bytes = line.as_bytes();
+        let check =
+            |data: &str, digit: u8| calculate_check_digit(&data.to_owned()) == char::from(digit);
+        if number.trim_end_matches('<').is_empty()
+            || !valid_date(birth)
+            || !valid_date(expiry)
+            || !check(number, bytes[9])
+            || !check(birth, bytes[19])
+            || !check(expiry, bytes[27])
+            || !check(
+                &[&line[..10], &line[13..20], &line[21..43]].concat(),
+                bytes[43],
+            )
+        {
+            return Err(PassportReadError::InvalidData);
+        }
+
+        Ok(Self {
+            number: number.trim_end_matches('<').into(),
+            birth: birth.into(),
+            expiry: expiry.into(),
+        })
+    }
+}
+
+fn valid_mrz_char(value: u8) -> bool {
+    value.is_ascii_uppercase() || value.is_ascii_digit() || value == b'<'
+}
+
+fn valid_date(value: &str) -> bool {
+    value.as_bytes().iter().all(u8::is_ascii_digit)
+        && ("01"..="12").contains(&&value[2..4])
+        && ("01"..="31").contains(&&value[4..6])
+}
+
+#[uniffi::export]
+pub fn read_passport_dg1(
+    mrz_line2: String,
+    transport: Box<dyn PassportTransport>,
+    max_transceive_length: u32,
+) -> Result<PassportDg1, PassportReadError> {
+    Ok(read_passport(mrz_line2, transport, max_transceive_length, false)?.attributes)
+}
+
+#[uniffi::export]
+pub fn read_passport_evidence(
+    mrz_line2: String,
+    transport: Box<dyn PassportTransport>,
+    max_transceive_length: u32,
+) -> Result<PassportEvidence, PassportReadError> {
+    read_passport(mrz_line2, transport, max_transceive_length, true)
+}
+
+fn read_passport(
+    mrz_line2: String,
+    transport: Box<dyn PassportTransport>,
+    max_transceive_length: u32,
+    collect_evidence: bool,
+) -> Result<PassportEvidence, PassportReadError> {
+    let key = MrzKey::parse(&mrz_line2)?;
+    let mut card = Box::new(CallbackSmartcard::new(|command: &[u8]| {
+        if command.len() > max_transceive_length as usize {
+            return None;
+        }
+        transport.transceive(command.to_vec())
+    }));
+    read_document(&mut card, &key, collect_evidence)
+}
+
+fn read_document(
+    card: &mut Box<impl Smartcard>,
+    key: &MrzKey,
+    collect_evidence: bool,
+) -> Result<PassportEvidence, PassportReadError> {
+    let mut select_app = apdu_select_file_by_name(LDS_AID.to_vec());
+    let mut select_mf = ApduCommand {
+        cla: 0,
+        ins: 0xa4,
+        p1: 0,
+        p2: 0x0c,
+        data: vec![0x3f, 0x00],
+        max_resp_len: 0,
+    };
+    // Some chips already expose MF and reject explicit selection.
+    match select_mf
+        .exchange(card, false)
+        .map_err(|_| PassportReadError::AccessFailed)?
+        .1
+    {
+        SW_OK | 0x6700 | SW_FILE_NOT_FOUND | 0x6a86 | 0x6d00 => {}
+        _ => return Err(PassportReadError::AccessFailed),
+    }
+
+    let card_access = &DATA_GROUPS[DataGroupEnum::EFCardAccess as usize];
+    let (_, status) = apdu_select_file_by_ef(card_access.file_id)
+        .exchange(card, false)
+        .map_err(|_| PassportReadError::AccessFailed)?;
+    let mut session = match status {
+        // BAC is for legacy documents only. A refused or failed PACE never reaches this branch.
+        SW_FILE_NOT_FOUND => {
+            select_app
+                .exchange(card, true)
+                .map_err(|_| PassportReadError::AccessFailed)?;
+            do_bac_authentication(card, &key.number, &key.birth, &key.expiry)
+                .map_err(|_| PassportReadError::AccessFailed)?
+                .ok_or(PassportReadError::AccessFailed)?
+        }
+        SW_OK => {
+            let bytes = read_selected_file(card, None, 0x31, MAX_CARD_ACCESS)?;
+            let Some(ParsedDataGroup::EFCardAccess(parsed)) =
+                (card_access.parser)(&bytes, card_access, false)
+            else {
+                return Err(PassportReadError::InvalidData);
+            };
+            let mut suites = pace_infos(&parsed.security_infos);
+            // CAM requires DG14 for its chip authentication check. This reader only reads DG1.
+            suites.retain(|suite| {
+                suite.version == 2 && suite.algorithm.mapping != Mapping::ChipAuthentication
+            });
+            suites.sort_by_key(|suite| {
+                std::cmp::Reverse(match suite.algorithm.cipher {
+                    SmAlgorithm::Aes256 => 256,
+                    SmAlgorithm::Aes192 => 192,
+                    SmAlgorithm::Aes128 => 128,
+                    SmAlgorithm::Tdes => 0,
+                })
+            });
+            let suite =
+                select_pace_info(&suites).map_err(|_| PassportReadError::UnsupportedPace)?;
+            let password = Password::Mrz {
+                document_number: key.number.clone(),
+                date_of_birth: key.birth.clone(),
+                date_of_expiry: key.expiry.clone(),
+            };
+            let (mut session, _) = do_pace_authentication(card, &suite, &password)
+                .map_err(|_| PassportReadError::AccessFailed)?;
+            select_app
+                .secure_exchange(card, true, Some(&mut session))
+                .map_err(|_| PassportReadError::AccessFailed)?;
+            session
+        }
+        _ => return Err(PassportReadError::AccessFailed),
+    };
+
+    apdu_select_file_by_ef(0x0101)
+        .secure_exchange(card, true, Some(&mut session))
+        .map_err(|_| PassportReadError::AccessFailed)?;
+    let dg1 = read_selected_file(card, Some(&mut session), 0x61, DG1_LENGTH)?;
+    let attributes = parse_dg1(&dg1, key)?;
+    let cbor = if collect_evidence {
+        read_evidence(card, &mut session, dg1)?
+    } else {
+        Vec::new()
+    };
+    Ok(PassportEvidence { attributes, cbor })
+}
+
+fn read_evidence(
+    card: &mut Box<impl Smartcard>,
+    session: &mut SecureMessaging,
+    dg1: Vec<u8>,
+) -> Result<Vec<u8>, PassportReadError> {
+    let sod_info = &DATA_GROUPS[DataGroupEnum::EFSod as usize];
+    let sod = read_secure_file(card, session, sod_info.file_id, sod_info.tag, MAX_SOD)?;
+    encode_evidence(dg1, sod, |info| {
+        read_secure_file(card, session, info.file_id, info.tag, MAX_DG)
+    })
+}
+
+fn encode_evidence(
+    dg1: Vec<u8>,
+    sod: Vec<u8>,
+    mut read_group: impl FnMut(&passauf::types::DataGroup) -> Result<Vec<u8>, PassportReadError>,
+) -> Result<Vec<u8>, PassportReadError> {
+    let sod_info = &DATA_GROUPS[DataGroupEnum::EFSod as usize];
+    let Some(ParsedDataGroup::EFSOD(security)) = (sod_info.parser)(&sod, sod_info, false) else {
+        return Err(PassportReadError::InvalidData);
+    };
+    let mut groups = std::collections::BTreeMap::new();
+    for hash in security.data_group_hashes {
+        let number =
+            u8::try_from(hash.data_group_number).map_err(|_| PassportReadError::InvalidData)?;
+        if !(1..=16).contains(&number) || groups.insert(number, hash.hash).is_some() {
+            return Err(PassportReadError::InvalidData);
+        }
+    }
+    if groups.remove(&1).as_deref() != Some(&security.hash_algorithm.hash(&dg1))
+        || !groups.contains_key(&2)
+    {
+        return Err(PassportReadError::InvalidData);
+    }
+    let mut entries = vec![(Value::from(1), Value::Bytes(dg1))];
+    let mut total = DG1_LENGTH + sod.len();
+    for (number, expected) in groups {
+        // DG3 and DG4 have separate biometric access requirements.
+        if matches!(number, 3 | 4) {
+            continue;
+        }
+        let info = &DATA_GROUPS[DataGroupEnum::EFDg1 as usize + usize::from(number - 1)];
+        let raw = read_group(info)?;
+        if security.hash_algorithm.hash(&raw) != expected {
+            return Err(PassportReadError::InvalidData);
+        }
+        total += raw.len();
+        if total > MAX_EVIDENCE - 512 {
+            return Err(PassportReadError::InvalidData);
+        }
+        entries.push((Value::from(number), Value::Bytes(raw)));
+    }
+    let evidence = Value::Map(vec![
+        (Value::from("version"), Value::from(1)),
+        (Value::from("sod"), Value::Bytes(sod)),
+        (Value::from("data_groups"), Value::Map(entries)),
+    ]);
+    let mut cbor = Vec::new();
+    ciborium::into_writer(&evidence, &mut cbor).map_err(|_| PassportReadError::InvalidData)?;
+    Ok(cbor)
+}
+
+fn read_secure_file(
+    card: &mut Box<impl Smartcard>,
+    session: &mut SecureMessaging,
+    fid: u16,
+    tag: u8,
+    limit: usize,
+) -> Result<Vec<u8>, PassportReadError> {
+    apdu_select_file_by_ef(fid)
+        .secure_exchange(card, true, Some(session))
+        .map_err(|_| PassportReadError::AccessFailed)?;
+    read_selected_file(card, Some(session), tag, limit)
+}
+
+#[uniffi::export]
+pub fn inspect_passport_evidence(cbor: Vec<u8>) -> Result<PassportDg1, PassportReadError> {
+    if cbor.len() > MAX_EVIDENCE {
+        return Err(PassportReadError::InvalidData);
+    }
+    let invalid = PassportReadError::InvalidData;
+    let mut input = cbor.as_slice();
+    let parsed: Value = ciborium::de::from_reader_with_recursion_limit(&mut input, 12)
+        .map_err(|_| PassportReadError::InvalidData)?;
+    let fields = parsed.as_map().ok_or(PassportReadError::InvalidData)?;
+    let get = |key: &str| {
+        fields
+            .iter()
+            .find_map(|(k, v)| (k.as_text() == Some(key)).then_some(v))
+    };
+    if !input.is_empty() || get("version").and_then(Value::as_integer).map(i128::from) != Some(1) {
+        return Err(invalid);
+    }
+    let dg1 = get("data_groups")
+        .and_then(Value::as_map)
+        .and_then(|groups| {
+            groups
+                .iter()
+                .find_map(|(k, v)| (k.as_integer().map(i128::from) == Some(1)).then_some(v))
+        })
+        .and_then(Value::as_bytes)
+        .ok_or(PassportReadError::InvalidData)?;
+    let (_, line2) = dg1_mrz(dg1)?.split_at(44);
+    parse_dg1(dg1, &MrzKey::parse(line2)?)
+}
+
+fn read_selected_file(
+    card: &mut Box<impl Smartcard>,
+    mut session: Option<&mut SecureMessaging>,
+    tag: u8,
+    limit: usize,
+) -> Result<Vec<u8>, PassportReadError> {
+    let mut bytes = Vec::new();
+    let mut length = None;
+    while length != Some(bytes.len()) {
+        // First read enough for a BER header, then avoid reads past EOF.
+        let offset = bytes.len();
+        let mut count = length.map_or(2, |size| size - offset).min(125);
+        let mut command = if offset >= 0x8000 {
+            apdu_read_binary_at_offset(offset, (count + 2) as u16)
+        } else {
+            count = count.min(0x8000 - offset);
+            apdu_read_binary(offset as u16, count as u16)
+        };
+        let (chunk, _) = command
+            .secure_exchange(card, true, session.as_deref_mut())
+            .map_err(|_| PassportReadError::AccessFailed)?;
+        let chunk = if offset >= 0x8000 {
+            let object = parse_tlv(&chunk)
+                .filter(|object| get_tlv_tag(object) == 0x53)
+                .ok_or(PassportReadError::InvalidData)?;
+            get_tlv_value_bytes(&object)
+        } else {
+            chunk
+        };
+        if chunk.is_empty() || chunk.len() > count {
+            return Err(PassportReadError::InvalidData);
+        }
+        bytes.extend_from_slice(&chunk);
+        if bytes.first() != Some(&tag) {
+            return Err(PassportReadError::InvalidData);
+        }
+        if length.is_none() {
+            length = file_length(&bytes)?;
+        }
+        if length.is_some_and(|size| size < bytes.len() || size > limit) {
+            return Err(PassportReadError::InvalidData);
+        }
+    }
+    Ok(bytes)
+}
+
+fn file_length(bytes: &[u8]) -> Result<Option<usize>, PassportReadError> {
+    Ok(match bytes {
+        [_, length @ 0..=0x7f, ..] => Some(2 + usize::from(*length)),
+        [_, 0x81, length, ..] => Some(3 + usize::from(*length)),
+        [_, 0x82, high, low, ..] => Some(4 + usize::from(u16::from_be_bytes([*high, *low]))),
+        [_, 0x83, high, mid, low, ..] => {
+            Some(5 + usize::from(*high) * 65536 + usize::from(*mid) * 256 + usize::from(*low))
+        }
+        [_, 0x81..=0x83, ..] | [_] => None,
+        _ => return Err(PassportReadError::InvalidData),
+    })
+}
+
+fn dg1_mrz(dg1: &[u8]) -> Result<&str, PassportReadError> {
+    dg1.strip_prefix(&[0x61, 91, 0x5f, 0x1f, 88])
+        .filter(|data| data.len() == 88 && data.iter().copied().all(valid_mrz_char))
+        .and_then(|data| std::str::from_utf8(data).ok())
+        .ok_or(PassportReadError::InvalidData)
+}
+
+fn parse_dg1(dg1: &[u8], key: &MrzKey) -> Result<PassportDg1, PassportReadError> {
+    let (line1, line2) = dg1_mrz(dg1)?.split_at(44);
+    if !line1.starts_with('P') || MrzKey::parse(line2)? != *key {
+        return Err(PassportReadError::InvalidData);
+    }
+    let name = line1[5..]
+        .split('<')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if name.is_empty() {
+        return Err(PassportReadError::InvalidData);
+    }
+    let nationality = line2[10..13].trim_matches('<');
+    Ok(PassportDg1 {
+        name,
+        birth_date: key.birth.clone(),
+        expiry_date: key.expiry.clone(),
+        sex: match &line2[20..21] {
+            "M" | "F" => Some(line2[20..21].into()),
+            _ => None,
+        },
+        nationality: (!nationality.is_empty()).then(|| nationality.into()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use passauf::{
+        icao9303::{calculate_initial_ssc_bac, tdes_dec, tdes_enc},
+        secure_messaging::{kdf, padding_method_2_pad, retail_mac},
+    };
+    use std::{collections::VecDeque, sync::Mutex};
+
+    const MRZ: &str = "L898902C36UTO7408122F1204159ZE184226B<<<<<10";
+    const MF: &[u8] = &[0x00, 0xa4, 0, 0x0c, 2, 0x3f, 0x00];
+    const CARD_ACCESS: &[u8] = &[0x00, 0xa4, 2, 0x0c, 2, 0x01, 0x1c];
+    const PACE_INFO: &[u8] = &[
+        0x30, 18, 6, 10, 4, 0, 0x7f, 0, 7, 2, 2, 4, 2, 2, 2, 1, 2, 2, 1, 13,
+    ];
+
+    fn dg1(line2: &str) -> Vec<u8> {
+        let line1 = format!("{:<44}", "P<UTOERIKSSON<<ANNA<MARIA").replace(' ', "<");
+        [
+            &[0x61, 91, 0x5f, 0x1f, 88],
+            line1.as_bytes(),
+            line2.as_bytes(),
+        ]
+        .concat()
+    }
+
+    fn response(data: &[u8], status: u16) -> Vec<u8> {
+        [data, &status.to_be_bytes()].concat()
+    }
+
+    struct ScriptedCard(Mutex<VecDeque<(Vec<u8>, Vec<u8>)>>);
+
+    impl PassportTransport for ScriptedCard {
+        fn transceive(&self, command: Vec<u8>) -> Option<Vec<u8>> {
+            let (expected, response) = self.0.lock().unwrap().pop_front().expect("unexpected APDU");
+            assert_eq!(command, expected);
+            Some(response)
+        }
+    }
+
+    impl Drop for ScriptedCard {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert!(self.0.get_mut().unwrap().is_empty(), "unconsumed APDUs");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_pace_never_attempts_bac_and_prefers_aes256() {
+        let mut strong = PACE_INFO.to_vec();
+        strong[13] = 4; // ECDH-GM AES-256.
+        let entries = [PACE_INFO, &strong].concat();
+        let mse = [
+            0, 0x22, 0xc1, 0xa4, 18, 0x80, 10, 4, 0, 0x7f, 0, 7, 2, 2, 4, 2, 4, 0x83, 1, 1, 0x84,
+            1, 13,
+        ];
+        let card = ScriptedCard(Mutex::new(VecDeque::from([
+            (MF.to_vec(), response(&[], SW_OK)),
+            (CARD_ACCESS.to_vec(), response(&[], SW_OK)),
+            (vec![0, 0xb0, 0, 0, 2], response(&[0x31, 40], SW_OK)),
+            (vec![0, 0xb0, 0, 2, 40], response(&entries, SW_OK)),
+            (mse.to_vec(), response(&[], 0x6300)),
+        ])));
+        assert!(matches!(
+            read_passport_dg1(MRZ.into(), Box::new(card), 261),
+            Err(PassportReadError::AccessFailed)
+        ));
+    }
+
+    #[test]
+    fn refused_card_access_is_not_a_legacy_document() {
+        let card = ScriptedCard(Mutex::new(VecDeque::from([
+            (MF.to_vec(), response(&[], 0x6d00)),
+            (CARD_ACCESS.to_vec(), response(&[], 0x6982)),
+        ])));
+        assert!(matches!(
+            read_passport_dg1(MRZ.into(), Box::new(card), 261),
+            Err(PassportReadError::AccessFailed)
+        ));
+    }
+
+    #[test]
+    fn checks_the_printed_and_authenticated_chip_mrz() {
+        let invalid = format!("{}0", &MRZ[..43]);
+        let invalid = invalid.replace("740812", "740810");
+        let card = ScriptedCard(Mutex::default());
+        assert!(matches!(
+            read_passport_dg1(invalid, Box::new(card), 261),
+            Err(PassportReadError::InvalidData)
+        ));
+        let key = MrzKey::parse(MRZ).unwrap();
+        let mut wrong_key = MrzKey::parse(MRZ).unwrap();
+        wrong_key.birth = "740813".into();
+        assert!(matches!(
+            parse_dg1(&dg1(MRZ), &wrong_key),
+            Err(PassportReadError::InvalidData)
+        ));
+        assert_eq!(
+            parse_dg1(&dg1(MRZ), &key).unwrap().nationality.as_deref(),
+            Some("UTO")
+        );
+    }
+
+    #[test]
+    fn passport_evidence_preserves_the_original_files_and_checks_group_hashes() {
+        use passauf::{helpers::encode_ber, icao9303::DocumentHashAlgorithm::Sha256};
+
+        let dg1 = dg1(MRZ);
+        let dg2 = vec![0x75, 1, 0];
+        let dg14 = vec![0x6e, 1, 0];
+        let mut hashes = Vec::new();
+        for (number, body) in [(1, dg1.as_slice()), (2, &dg2), (3, &[][..]), (14, &dg14)] {
+            hashes.extend(encode_ber(
+                &[0x30],
+                &[
+                    encode_ber(&[2], &[number]),
+                    encode_ber(&[4], &Sha256.hash(body)),
+                ]
+                .concat(),
+            ));
+        }
+        let security = encode_ber(
+            &[0x30],
+            &[
+                vec![2, 1, 0],
+                encode_ber(
+                    &[0x30],
+                    &encode_ber(&[6], &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1]),
+                ),
+                encode_ber(&[0x30], &hashes),
+            ]
+            .concat(),
+        );
+        let content = encode_ber(
+            &[0x30],
+            &[
+                encode_ber(&[6], &[0x67, 0x81, 8, 1, 1, 1]),
+                encode_ber(&[0xa0], &encode_ber(&[4], &security)),
+            ]
+            .concat(),
+        );
+        let signed = encode_ber(&[0x30], &[vec![2, 1, 3, 0x31, 0], content].concat());
+        let sod = encode_ber(
+            &[0x77],
+            &encode_ber(
+                &[0x30],
+                &[
+                    encode_ber(&[6], &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2]),
+                    encode_ber(&[0xa0], &signed),
+                ]
+                .concat(),
+            ),
+        );
+        let evidence = encode_evidence(dg1.clone(), sod.clone(), |info| {
+            Ok(match info.dg_num {
+                2 => dg2.clone(),
+                14 => dg14.clone(),
+                _ => panic!("unexpected data group"),
+            })
+        })
+        .unwrap();
+        let values: Value = ciborium::from_reader(evidence.as_slice()).unwrap();
+        let fields = values.as_map().unwrap();
+        assert_eq!(fields[1].1.as_bytes(), Some(&sod));
+        let groups = fields[2].1.as_map().unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|(_, v)| v.as_bytes().unwrap())
+                .collect::<Vec<_>>(),
+            [&dg1, &dg2, &dg14]
+        );
+        assert_eq!(
+            inspect_passport_evidence(evidence).unwrap().name,
+            "ERIKSSON ANNA MARIA"
+        );
+        assert!(matches!(
+            encode_evidence(dg1, sod, |_| Ok(vec![0x75, 1, 1])),
+            Err(PassportReadError::InvalidData)
+        ));
+    }
+
+    #[test]
+    fn legacy_bac_reads_only_authenticated_dg1() {
+        // ICAO 9303-11 Appendix D document keys and challenge for the sample MRZ.
+        const BAC_MRZ: &str = "L898902C<3UTO6908061F9406236ZE184226B<<<<<14";
+        const K_ENC: [u8; 16] = [
+            0xab, 0x94, 0xfd, 0xec, 0xf2, 0x67, 0x4f, 0xdf, 0xb9, 0xb3, 0x91, 0xf8, 0x5d, 0x7f,
+            0x76, 0xf2,
+        ];
+        const K_MAC: [u8; 16] = [
+            0x79, 0x62, 0xd9, 0xec, 0xe0, 0x3d, 0x1a, 0xcd, 0x4c, 0x76, 0x08, 0x9d, 0xce, 0x13,
+            0x15, 0x43,
+        ];
+        const RND_IC: [u8; 8] = [0x46, 0x08, 0xf9, 0x19, 0x88, 0x70, 0x22, 0x12];
+        for corrupt_mac in [false, true] {
+            let mut exchanges = 0;
+            let mut session = None;
+            let mut command_session = None;
+            let mut card = Box::new(CallbackSmartcard::new(|command: &[u8]| {
+                let answer = match exchanges {
+                    0 => {
+                        assert_eq!(command, MF);
+                        response(&[], SW_OK)
+                    }
+                    1 => {
+                        assert_eq!(command, CARD_ACCESS);
+                        response(&[], SW_FILE_NOT_FOUND)
+                    }
+                    2 => {
+                        assert_eq!(command, [&[0, 0xa4, 4, 0x0c, 7][..], &LDS_AID].concat());
+                        response(&[], SW_OK)
+                    }
+                    3 => {
+                        assert_eq!(command, [0, 0x84, 0, 0, 8]);
+                        response(&RND_IC, SW_OK)
+                    }
+                    4 => {
+                        assert_eq!(&command[..5], &[0, 0x82, 0, 0, 40]);
+                        let data = tdes_dec(&K_ENC, &command[5..37]);
+                        assert_eq!(&data[8..16], &RND_IC);
+                        assert_eq!(
+                            &command[37..45],
+                            retail_mac(&K_MAC, &padding_method_2_pad(&command[5..37], 8))
+                        );
+                        let k_ic = [9; 16];
+                        let rnd_ifd = &data[..8];
+                        let seed: Vec<_> =
+                            data[16..].iter().zip(k_ic).map(|(a, b)| a ^ b).collect();
+                        let new_session = || {
+                            SecureMessaging::new_bac(
+                                kdf(SmAlgorithm::Tdes, &seed, 1),
+                                kdf(SmAlgorithm::Tdes, &seed, 2),
+                                calculate_initial_ssc_bac(&RND_IC, rnd_ifd),
+                            )
+                        };
+                        session = Some(new_session());
+                        command_session = Some(new_session());
+                        let encrypted = tdes_enc(&K_ENC, &[&RND_IC[..], rnd_ifd, &k_ic].concat());
+                        let mac = retail_mac(&K_MAC, &padding_method_2_pad(&encrypted, 8));
+                        response(&[encrypted, mac].concat(), SW_OK)
+                    }
+                    5..=7 => {
+                        let (expected, data) = match exchanges {
+                            5 => (apdu_select_file_by_ef(0x0101), vec![]),
+                            6 => (apdu_read_binary(0, 2), dg1(BAC_MRZ)[..2].to_vec()),
+                            _ => (apdu_read_binary(2, 91), dg1(BAC_MRZ)[2..].to_vec()),
+                        };
+                        let command_session = command_session.as_mut().unwrap();
+                        assert_eq!(command, expected.secure_serialize(command_session));
+                        command_session.bump_ssc();
+                        let sm = session.as_mut().unwrap();
+                        sm.bump_ssc();
+                        sm.bump_ssc();
+                        let mut body = Vec::new();
+                        if !data.is_empty() {
+                            let encrypted = sm.encrypt(&sm.pad(&data));
+                            body.extend_from_slice(&[0x87, encrypted.len() as u8 + 1, 1]);
+                            body.extend(encrypted);
+                        }
+                        body.extend_from_slice(&[0x99, 2, 0x90, 0]);
+                        let mut mac = sm.mac(&sm.pad(&[sm.ssc(), &body].concat()));
+                        if corrupt_mac && exchanges == 7 {
+                            mac[0] ^= 1;
+                        }
+                        body.extend_from_slice(&[0x8e, 8]);
+                        body.extend(mac);
+                        response(&body, SW_OK)
+                    }
+                    _ => panic!("unexpected APDU"),
+                };
+                exchanges += 1;
+                Some(answer)
+            }));
+            let result = read_document(&mut card, &MrzKey::parse(BAC_MRZ).unwrap(), false)
+                .map(|read| read.attributes);
+            drop(card);
+            assert_eq!(exchanges, 8);
+            if corrupt_mac {
+                assert!(matches!(result, Err(PassportReadError::AccessFailed)));
+            } else {
+                let dg1 = result.unwrap();
+                assert_eq!(dg1.name, "ERIKSSON ANNA MARIA");
+                assert_eq!(dg1.birth_date, "690806");
+                assert_eq!(dg1.expiry_date, "940623");
+            }
+        }
+    }
+}

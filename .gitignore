@@ -14,5 +14,6 @@
 /bom-out/
 /sdk/ios/SendKit/SendCryptoFfi.xcframework/
 /sdk/android/.gradle/
+/sdk/android/.kotlin/
 /sdk/android/**/build/
 /sdk/android/send-android/src/main/jniLibs/

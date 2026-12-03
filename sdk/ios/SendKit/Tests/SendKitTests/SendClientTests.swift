@@ -63,6 +63,24 @@ final class SendClientTests: XCTestCase {
         XCTAssertEqual(restored, alice)
     }
 
+    func testDeliveryPayloadDecodesOptionalActorClaim() throws {
+        let act = ActorClaim(
+            actorType: "agent",
+            actorDid: "did:example:agent",
+            onBehalfOf: "did:example:sender",
+            signingKeyId: "did:example:agent#key",
+            delegationDigest: "digest",
+            delegationVc: .string("credential")
+        )
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let withActor = DeliveryPayload(kind: "message", body: .text("hello"), act: act)
+        let withoutActor = DeliveryPayload(kind: "message", body: .text("hello"))
+
+        XCTAssertEqual(try decoder.decode(DeliveryPayload.self, from: encoder.encode(withActor)).act, act)
+        XCTAssertNil(try decoder.decode(DeliveryPayload.self, from: encoder.encode(withoutActor)).act)
+    }
+
     func testSsrfGuardRejectsUnsafeUrls() throws {
         XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("http://example.com/a"))
         XCTAssertThrowsError(try SsrfGuard.validateHttpsUrl("https://user:pass@example.com/a"))

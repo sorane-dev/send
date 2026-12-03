@@ -54,21 +54,23 @@ object SsrfGuard {
      * OkHttp [Dns] wrapper that validates every resolved IP before socket connect
      * to mitigate DNS rebinding TOCTOU gaps.
      */
-    fun createSafeDns(delegate: Dns = Dns.SYSTEM): Dns = Dns { hostname ->
-        val cleanHost = hostname.trimEnd('.').lowercase()
-        if (isBlockedHostname(cleanHost)) {
-            throw UnknownHostException("Blocked internal hostname: $hostname")
-        }
-        val addrs = delegate.lookup(hostname)
-        if (addrs.isEmpty()) {
-            throw UnknownHostException("No addresses resolved for: $hostname")
-        }
-        for (addr in addrs) {
-            if (isBlockedAddress(addr)) {
-                throw UnknownHostException("Blocked non-public IP ${addr.hostAddress} for $hostname")
+    fun createSafeDns(delegate: Dns = Dns.SYSTEM): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val cleanHost = hostname.trimEnd('.').lowercase()
+            if (isBlockedHostname(cleanHost)) {
+                throw UnknownHostException("Blocked internal hostname: $hostname")
             }
+            val addrs = delegate.lookup(hostname)
+            if (addrs.isEmpty()) {
+                throw UnknownHostException("No addresses resolved for: $hostname")
+            }
+            for (addr in addrs) {
+                if (isBlockedAddress(addr)) {
+                    throw UnknownHostException("Blocked non-public IP ${addr.hostAddress} for $hostname")
+                }
+            }
+            return addrs
         }
-        addrs
     }
 
     internal fun isBlockedHostname(host: String): Boolean =

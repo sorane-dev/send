@@ -1236,6 +1236,168 @@ public func FfiConverterTypeOpenedEnvelopeInfo_lower(_ value: OpenedEnvelopeInfo
 }
 
 
+public struct PassportDg1 {
+    public var name: String
+    public var birthDate: String
+    public var expiryDate: String
+    public var sex: String?
+    public var nationality: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, birthDate: String, expiryDate: String, sex: String?, nationality: String?) {
+        self.name = name
+        self.birthDate = birthDate
+        self.expiryDate = expiryDate
+        self.sex = sex
+        self.nationality = nationality
+    }
+}
+
+
+
+extension PassportDg1: Equatable, Hashable {
+    public static func ==(lhs: PassportDg1, rhs: PassportDg1) -> Bool {
+        if lhs.name != rhs.name {
+            return false
+        }
+        if lhs.birthDate != rhs.birthDate {
+            return false
+        }
+        if lhs.expiryDate != rhs.expiryDate {
+            return false
+        }
+        if lhs.sex != rhs.sex {
+            return false
+        }
+        if lhs.nationality != rhs.nationality {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(name)
+        hasher.combine(birthDate)
+        hasher.combine(expiryDate)
+        hasher.combine(sex)
+        hasher.combine(nationality)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePassportDg1: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PassportDg1 {
+        return
+            try PassportDg1(
+                name: FfiConverterString.read(from: &buf),
+                birthDate: FfiConverterString.read(from: &buf),
+                expiryDate: FfiConverterString.read(from: &buf),
+                sex: FfiConverterOptionString.read(from: &buf),
+                nationality: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PassportDg1, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.birthDate, into: &buf)
+        FfiConverterString.write(value.expiryDate, into: &buf)
+        FfiConverterOptionString.write(value.sex, into: &buf)
+        FfiConverterOptionString.write(value.nationality, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePassportDg1_lift(_ buf: RustBuffer) throws -> PassportDg1 {
+    return try FfiConverterTypePassportDg1.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePassportDg1_lower(_ value: PassportDg1) -> RustBuffer {
+    return FfiConverterTypePassportDg1.lower(value)
+}
+
+
+public struct PassportEvidence {
+    public var attributes: PassportDg1
+    /**
+     * Original ICAO files in a versioned local CBOR container.
+     */
+    public var cbor: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(attributes: PassportDg1,
+        /**
+         * Original ICAO files in a versioned local CBOR container.
+         */cbor: Data) {
+        self.attributes = attributes
+        self.cbor = cbor
+    }
+}
+
+
+
+extension PassportEvidence: Equatable, Hashable {
+    public static func ==(lhs: PassportEvidence, rhs: PassportEvidence) -> Bool {
+        if lhs.attributes != rhs.attributes {
+            return false
+        }
+        if lhs.cbor != rhs.cbor {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(attributes)
+        hasher.combine(cbor)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePassportEvidence: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PassportEvidence {
+        return
+            try PassportEvidence(
+                attributes: FfiConverterTypePassportDg1.read(from: &buf),
+                cbor: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PassportEvidence, into buf: inout [UInt8]) {
+        FfiConverterTypePassportDg1.write(value.attributes, into: &buf)
+        FfiConverterData.write(value.cbor, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePassportEvidence_lift(_ buf: RustBuffer) throws -> PassportEvidence {
+    return try FfiConverterTypePassportEvidence.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePassportEvidence_lower(_ value: PassportEvidence) -> RustBuffer {
+    return FfiConverterTypePassportEvidence.lower(value)
+}
+
+
 public struct SealedEnvelope {
     public var envelopeId: String
     public var coseBytes: Data
@@ -1720,6 +1882,174 @@ extension CryptoFfiError: Foundation.LocalizedError {
     }
 }
 
+
+public enum PassportReadError {
+
+
+
+    case InvalidData
+    case UnsupportedPace
+    case AccessFailed
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePassportReadError: FfiConverterRustBuffer {
+    typealias SwiftType = PassportReadError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PassportReadError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+
+
+
+        case 1: return .InvalidData
+        case 2: return .UnsupportedPace
+        case 3: return .AccessFailed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PassportReadError, into buf: inout [UInt8]) {
+        switch value {
+
+
+
+
+
+        case .InvalidData:
+            writeInt(&buf, Int32(1))
+
+
+        case .UnsupportedPace:
+            writeInt(&buf, Int32(2))
+
+
+        case .AccessFailed:
+            writeInt(&buf, Int32(3))
+
+        }
+    }
+}
+
+
+extension PassportReadError: Equatable, Hashable {}
+
+extension PassportReadError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
+public protocol PassportTransport : AnyObject {
+
+    func transceive(command: Data)  -> Data?
+
+}
+
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfacePassportTransport {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfacePassportTransport = UniffiVTableCallbackInterfacePassportTransport(
+        transceive: { (
+            uniffiHandle: UInt64,
+            command: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Data? in
+                guard let uniffiObj = try? FfiConverterCallbackInterfacePassportTransport.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.transceive(
+                     command: try FfiConverterData.lift(command)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionData.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfacePassportTransport.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface PassportTransport: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitPassportTransport() {
+    uniffi_send_crypto_ffi_fn_init_callback_vtable_passporttransport(&UniffiCallbackInterfacePassportTransport.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfacePassportTransport {
+    fileprivate static var handleMap = UniffiHandleMap<PassportTransport>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfacePassportTransport : FfiConverter {
+    typealias SwiftType = PassportTransport
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -1739,6 +2069,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2026,6 +2380,13 @@ public func inspectIdentity(identityJson: String)throws  -> IdentityInfo {
     )
 })
 }
+public func inspectPassportEvidence(cbor: Data)throws  -> PassportDg1 {
+    return try  FfiConverterTypePassportDg1.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
+    uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(
+        FfiConverterData.lower(cbor),$0
+    )
+})
+}
 /**
  * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
  */
@@ -2091,6 +2452,24 @@ public func prepareCoseSign1Tbs(alg: Int64, kid: String, externalAad: Data, payl
         FfiConverterString.lower(kid),
         FfiConverterData.lower(externalAad),
         FfiConverterData.lower(payload),$0
+    )
+})
+}
+public func readPassportDg1(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportDg1 {
+    return try  FfiConverterTypePassportDg1.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
+    uniffi_send_crypto_ffi_fn_func_read_passport_dg1(
+        FfiConverterString.lower(mrzLine2),
+        FfiConverterCallbackInterfacePassportTransport.lower(transport),
+        FfiConverterUInt32.lower(maxTransceiveLength),$0
+    )
+})
+}
+public func readPassportEvidence(mrzLine2: String, transport: PassportTransport, maxTransceiveLength: UInt32)throws  -> PassportEvidence {
+    return try  FfiConverterTypePassportEvidence.lift(try rustCallWithError(FfiConverterTypePassportReadError.lift) {
+    uniffi_send_crypto_ffi_fn_func_read_passport_evidence(
+        FfiConverterString.lower(mrzLine2),
+        FfiConverterCallbackInterfacePassportTransport.lower(transport),
+        FfiConverterUInt32.lower(maxTransceiveLength),$0
     )
 })
 }
@@ -2270,6 +2649,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 18336) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 12353) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 35060) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2286,6 +2668,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 25157) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_read_passport_dg1() != 61548) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_read_passport_evidence() != 9072) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 49205) {
@@ -2348,7 +2736,11 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 8689) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() != 38155) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
+    uniffiCallbackInitPassportTransport()
     return InitializationResult.ok
 }()
 

@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">Sorane Send</string>
+    <string name="app_name">soraneSend</string>
+    <string name="asset_statements" translatable="false">[{\"include\":\"https://send.sorane.dev/.well-known/assetlinks.json\"}]</string>
 </resources>

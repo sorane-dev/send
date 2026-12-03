@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 const root = new URL('../', import.meta.url);
@@ -330,6 +330,24 @@ const notFound = page('ページが見つかりません | Sorane Send', '指定
     <p><a href="/">トップに戻る</a></p>
   </main>`);
 
+const androidPrivacy = page('プライバシーポリシー | soraneSend', 'soraneSend Android 版のデータの取り扱い。', `
+  <main id="main" class="shell">
+    <header class="doc-head">
+      <h1>soraneSend プライバシーポリシー</h1>
+      <p>Sorane が提供する Android アプリ soraneSend のデータの取り扱いを説明します。</p>
+    </header>
+    <div class="doc">
+      <h2>IC書類の読み取りと保存</h2>
+      <p>利用者が開始したときだけ、NFC で本人確認書類の IC チップを読み取ります。書類に応じて、氏名、生年月日、住所、性別、国籍、有効期限、顔写真を画面に表示します。カード情報と照合に用いた入力はリレーへ送信しません。個人番号（マイナンバー）のファイルは読み取りません。</p>
+      <p>旅券の保存用読み取りでは、顔写真、旅券番号、発行者の電子署名など、旅券のICチップに記録されたデータを取得します。指紋と虹彩のデータグループは対象外です。利用者が保存を選んだカードの顔写真と旅券データは、パスキーのPRFに基づく鍵で暗号化して端末内に保存します。保存済みデータはアプリ内で削除できます。アプリのデータを消去した場合も削除されます。パスキーの管理や同期には、利用者が選んだ認証情報プロバイダーの取り扱いが適用されます。</p>
+      <h2>文書配信</h2>
+      <p>文書・メッセージ・受領通知を送信すると、暗号化データと配信に必要な識別子・通信情報が、設定したリレーと宛先のシステムに送られます。標準リレーは受領確認時に配信データを削除し、受領確認がない配信データは標準で30日間保持します。宛先のリレーや利用者が設定した別のリレーには、その運営者の取り扱いが適用されます。</p>
+      <p>公開を選んだ暗号鍵・宛先情報や、登録した別名と表示名は、宛先の検索に利用されます。標準リレーへの接続には、サービス運用のため通信メタデータが記録される場合があります。</p>
+      <h2>お問い合わせ</h2>
+      <p>プライバシーや公開情報の削除に関するお問い合わせは、<a href="${repository}/issues/new">soraneSend の問い合わせ窓口</a>へお寄せください。投稿欄は公開されています。顔写真、書類番号、暗証番号、文書本文などは投稿しないでください。</p>
+    </div>
+  </main>`);
+
 async function output(path, write) {
   const target = new URL('dist/' + path, root);
   await mkdir(new URL(dirname(path) + '/', new URL('dist/', root)), { recursive: true });
@@ -339,14 +357,27 @@ async function output(path, write) {
 const appFiles = await readdir(new URL('site/app/', root));
 const protocolFiles = (await readdir(new URL('protocol/', root))).filter((f) => f.endsWith('.js'));
 const vendorFiles = (await readdir(new URL('protocol/vendor/', root))).filter((f) => f.endsWith('.mjs'));
+const signerConfig = process.env.SEND_ANDROID_SIGNING_CERT_SHA256?.trim();
+const androidSigners = signerConfig ? [...new Set(signerConfig.split(',').map((value) => value.trim().toUpperCase()))] : [];
+if (androidSigners.some((value) => !/^[A-F0-9]{2}(?::[A-F0-9]{2}){31}$/.test(value))) {
+  throw new Error('SEND_ANDROID_SIGNING_CERT_SHA256 must list comma-separated SHA-256 certificate fingerprints');
+}
+
+const assetLinksPath = '.well-known/assetlinks.json';
+const assetLinks = androidSigners.length ? output(assetLinksPath, (target) => writeFile(target, JSON.stringify([{
+  relation: ['delegate_permission/common.get_login_creds'],
+  target: { namespace: 'android_app', package_name: 'dev.sorane.send', sha256_cert_fingerprints: androidSigners },
+}], null, 2) + '\n')) : rm(new URL('dist/' + assetLinksPath, root), { force: true });
 
 await Promise.all([
+  assetLinks,
   ...Object.entries({
     'index.html': home,
     'developers/index.html': guide,
     'developers/phase4/index.html': phase4Guide,
     'developers/reference/index.html': reference,
     '404.html': notFound,
+    'android/privacy/index.html': androidPrivacy,
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       '/\n' +
@@ -356,6 +387,8 @@ await Promise.all([
       '/404.html\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/developers/*\n' +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/android/privacy/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/assets/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +

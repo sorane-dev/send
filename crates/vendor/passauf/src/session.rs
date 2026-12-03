@@ -1,0 +1,2190 @@
+///! Reading a document from end to end.
+///
+/// [`read_document`] runs the whole flow against an already-selected card:
+/// read EF.CardAccess, authenticate with PACE or BAC, select the LDS1 applet,
+/// then read and check every file the document says it has. It reports what it
+/// found rather than printing it, so a caller that isn't a terminal can do
+/// something else with the result.
+use simplelog::{error, info, warn};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::iso7816;
+use crate::secure_messaging::SecureMessaging;
+use crate::smartcard_abstractions::Smartcard;
+use crate::types::{self, DataGroupEnum, ParsedDataGroup};
+use crate::{helpers, icao9303};
+
+/// What the reader knows about the document, which is what unlocks it.
+///
+/// Both are printed on the document itself: the MRZ fields in the machine
+/// readable zone, the CAN usually somewhere on the front.
+#[derive(Debug, Clone)]
+pub enum AccessKey {
+    /// The three MRZ fields. BAC accepts only this, PACE accepts it too.
+    Mrz {
+        document_number: String,
+        /// YYMMDD
+        date_of_birth: String,
+        /// YYMMDD
+        date_of_expiry: String,
+    },
+    /// The Card Access Number. PACE only, there is no BAC fallback for it.
+    Can(String),
+}
+
+impl AccessKey {
+    #[cfg(feature = "pace")]
+    fn to_pace_password(&self) -> crate::pace::password::Password {
+        return match self {
+            AccessKey::Mrz {
+                document_number,
+                date_of_birth,
+                date_of_expiry,
+            } => crate::pace::password::Password::Mrz {
+                document_number: document_number.clone(),
+                date_of_birth: date_of_birth.clone(),
+                date_of_expiry: date_of_expiry.clone(),
+            },
+            AccessKey::Can(card_access_number) => {
+                crate::pace::password::Password::Can(card_access_number.clone())
+            }
+        };
+    }
+}
+
+/// How much to read, and what to do with it.
+#[derive(Debug, Clone)]
+pub struct ReadOptions {
+    pub access_key: AccessKey,
+    /// Read the data groups that hold images (DG2/3/4 and DG5) as well.
+    /// These are much larger than the rest, so a read that only wants the
+    /// printed details is considerably quicker without them.
+    pub read_binary_files: bool,
+    /// Where to write each file's contents, if anywhere. Data groups holding
+    /// images write those out next to the raw file.
+    pub dump_path: Option<PathBuf>,
+    /// Prefixed to every dumped filename, to keep documents apart.
+    pub file_prefix: String,
+    /// Have the parsers print what they found, which is the CLI's output.
+    pub print: bool,
+    /// When the document offers PACE and PACE fails, stop with
+    /// [`SessionError::PaceFailed`] instead of falling back to BAC. Off by default,
+    /// since BAC is what a reader without PACE would do anyway; a caller that wants to
+    /// know a document refused PACE, rather than find it in the warnings, turns it on.
+    pub require_pace: bool,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        return ReadOptions {
+            access_key: AccessKey::Can(String::new()),
+            read_binary_files: false,
+            dump_path: None,
+            file_prefix: "document".to_string(),
+            print: false,
+            require_pace: false,
+        };
+    }
+}
+
+/// Where a read has got to, for a caller that wants to say so.
+#[derive(Debug, Clone)]
+pub enum Progress {
+    /// Reading EF.CardAccess to find out what the document offers.
+    ReadingCardAccess,
+    /// Running PACE or BAC.
+    Authenticating,
+    /// A session is up. The string names how it was established.
+    Authenticated(String),
+    /// Reading one file, named as the document names it.
+    ReadingFile(&'static str),
+    /// Holding the data groups against EF.SOD.
+    Checking,
+    Done,
+}
+
+impl fmt::Display for Progress {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        return match self {
+            Progress::ReadingCardAccess => write!(f, "Reading EF.CardAccess"),
+            Progress::Authenticating => write!(f, "Authenticating"),
+            Progress::Authenticated(method) => write!(f, "Authenticated with {}", method),
+            Progress::ReadingFile(name) => write!(f, "Reading {}", name),
+            Progress::Checking => write!(f, "Checking data group hashes"),
+            Progress::Done => write!(f, "Done"),
+        };
+    }
+}
+
+/// A read that could not be started or could not get far enough to be useful.
+///
+/// Anything that only affects part of a document is reported in
+/// [`DocumentRead`] instead, since the rest of the read is still worth having.
+#[derive(Debug)]
+pub enum SessionError {
+    /// Neither PACE nor BAC established a session. Nearly always a wrong
+    /// document number, date of birth, date of expiry or CAN.
+    AuthenticationFailed(String),
+    /// A CAN was given for a document that does not offer PACE. A CAN cannot be
+    /// used with BAC, which wants the MRZ fields instead.
+    CanNeedsPace,
+    /// A CAN was given but this build has no PACE support.
+    PaceUnavailable,
+    /// The CAN given is not all digits, so it was not tried.
+    InvalidCan,
+    /// EF.COM did not come back, so there is no list of what to read.
+    NoFileList,
+    /// The document stopped answering part way through, almost always because it
+    /// moved out of the reader's field. Worth trying again unchanged.
+    CardLost,
+    /// The document refused a step the read cannot go on without, with this status.
+    UnexpectedStatus(u16),
+    /// The document offers PACE, PACE failed, and [`ReadOptions::require_pace`] was set,
+    /// so BAC was not tried.
+    PaceFailed(String),
+    /// A response under secure messaging failed authentication. Either the radio link
+    /// garbled it or something between reader and document altered it; either way the
+    /// session is over.
+    SecureMessaging(iso7816::SmError),
+}
+
+impl From<iso7816::ExchangeError> for SessionError {
+    fn from(error: iso7816::ExchangeError) -> Self {
+        return match error {
+            iso7816::ExchangeError::NoResponse => SessionError::CardLost,
+            iso7816::ExchangeError::UnexpectedStatus(status_code) => {
+                SessionError::UnexpectedStatus(status_code)
+            }
+            iso7816::ExchangeError::SecureMessaging(error) => SessionError::SecureMessaging(error),
+        };
+    }
+}
+
+impl SessionError {
+    /// A short, stable name for what went wrong.
+    ///
+    /// The app decides what to offer from this rather than from the sentence below:
+    /// wrong details and a document that slipped are both "could not read it", but one
+    /// of them is worth trying again unchanged and the other is not.
+    pub fn kind(&self) -> &'static str {
+        return match self {
+            SessionError::AuthenticationFailed(_) => "authentication",
+            SessionError::CanNeedsPace => "canNeedsPace",
+            SessionError::PaceUnavailable => "paceUnavailable",
+            SessionError::InvalidCan => "invalidCan",
+            SessionError::NoFileList => "noFileList",
+            SessionError::CardLost => "cardLost",
+            SessionError::UnexpectedStatus(_) => "unexpectedStatus",
+            SessionError::PaceFailed(_) => "paceFailed",
+            SessionError::SecureMessaging(_) => "secureMessaging",
+        };
+    }
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        return match self {
+            SessionError::AuthenticationFailed(detail) => {
+                write!(f, "Could not authenticate with the document: {}", detail)
+            }
+            SessionError::CanNeedsPace => write!(
+                f,
+                "This document does not offer PACE, and a CAN cannot be used with BAC, which \
+                 needs the document number, date of birth and date of expiry instead."
+            ),
+            SessionError::PaceUnavailable => write!(
+                f,
+                "A CAN needs PACE, which was disabled at compile time in this build."
+            ),
+            SessionError::InvalidCan => write!(
+                f,
+                "A CAN is the digits 0 to 9 and nothing else, so that one was not tried on \
+                 the document."
+            ),
+            SessionError::NoFileList => write!(
+                f,
+                "Could not read EF.COM, so there is no list of the document's data groups."
+            ),
+            SessionError::CardLost => write!(
+                f,
+                "The document stopped responding part way through, most likely because it \
+                 moved out of the reader's field."
+            ),
+            SessionError::UnexpectedStatus(status_code) => write!(
+                f,
+                "The document refused a step the read cannot go on without (status {:04X}, {}).",
+                status_code,
+                iso7816::status_text(*status_code)
+            ),
+            SessionError::PaceFailed(detail) => write!(
+                f,
+                "The document offers PACE and PACE failed, so the read stopped instead of \
+                 falling back to BAC: {}",
+                detail
+            ),
+            SessionError::SecureMessaging(error) => write!(
+                f,
+                "A response from the document could not be authenticated ({}), so the read \
+                 stopped. Holding the document still and trying again usually helps; if it \
+                 keeps happening, something may be interfering with the connection.",
+                error
+            ),
+        };
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// How the secure messaging session was established.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Authentication {
+    /// PACE, with the variant the document and we agreed on.
+    Pace {
+        algorithm: String,
+    },
+    Bac,
+}
+
+impl fmt::Display for Authentication {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        return match self {
+            Authentication::Pace { algorithm } => write!(f, "PACE ({})", algorithm),
+            Authentication::Bac => write!(f, "BAC"),
+        };
+    }
+}
+
+/// What Chip Authentication Mapping established, when PACE ran it.
+///
+/// A pass proves the chip holds the private key for the Chip Authentication key
+/// it published. It does not prove that key belongs to a genuine document:
+/// ICAO 9303 p11 section 4.4.3.5.2 requires Passive Authentication alongside
+/// CAM for that, and EF.SOD's signature is not verified here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChipAuthentication {
+    /// The document did not offer CAM, or PACE was not used at all.
+    NotAttempted,
+    /// The chip proved it holds the private key for the key published in
+    /// `source`, over `curve`.
+    Passed { source: String, curve: String },
+    /// CAM ran, but no key the document published matches the chip's mapping
+    /// key. The chip may not be genuine.
+    Failed,
+    /// CAM ran, but neither EF.CardSecurity nor DG14 could be read, so there
+    /// was nothing to check against.
+    NoKeyAvailable,
+}
+
+impl ChipAuthentication {
+    /// Of two outcomes from two key sources, the one that says more.
+    ///
+    /// A key that was checked and did not match says more than "there was no
+    /// key to check", which in turn says more than not having looked. A pass
+    /// beats all of them: one matching key is the whole check, and a document
+    /// that publishes a key in EF.CardSecurity but not DG14 (or the reverse) is
+    /// perfectly normal.
+    pub fn strongest(self, other: ChipAuthentication) -> ChipAuthentication {
+        fn rank(outcome: &ChipAuthentication) -> u8 {
+            return match outcome {
+                ChipAuthentication::NotAttempted => 0,
+                ChipAuthentication::NoKeyAvailable => 1,
+                ChipAuthentication::Failed => 2,
+                ChipAuthentication::Passed { .. } => 3,
+            };
+        }
+        return if rank(&other) > rank(&self) {
+            other
+        } else {
+            self
+        };
+    }
+}
+
+/// What holding a file's contents against EF.SOD established.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HashCheck {
+    /// EF.SOD was not read, so nothing could be checked.
+    NoSecurityObject,
+    /// EF.SOD records no hash for this file. EF.COM, EF.CardAccess and
+    /// EF.CardSecurity are not covered by it at all.
+    NotCovered,
+    Matches,
+    Mismatch {
+        expected: Vec<u8>,
+        actual: Vec<u8>,
+    },
+}
+
+/// One file, as far as we got with it.
+#[derive(Debug)]
+pub struct FileRead {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub file_id: u16,
+    /// The file's contents, or None when the document does not have it. A
+    /// missing optional data group is normal.
+    pub data: Option<Vec<u8>>,
+    /// The parsed contents, when there is a parser for this file and it
+    /// understood what it got.
+    pub parsed: Option<ParsedDataGroup>,
+    pub hash: HashCheck,
+    /// Everything written to disk for this file, when dumping was asked for.
+    pub dumped: Vec<PathBuf>,
+}
+
+impl FileRead {
+    /// Whether the document actually had this file.
+    pub fn present(&self) -> bool {
+        return self.data.is_some();
+    }
+}
+
+/// What the data group hashes in EF.SOD established across the document.
+#[derive(Debug, Default)]
+pub struct Integrity {
+    /// Whether EF.SOD was read at all. Without it nothing below means anything.
+    pub security_object_read: bool,
+    /// The digest EF.SOD names, e.g. "SHA-256".
+    pub hash_algorithm: Option<String>,
+    /// Data groups whose contents were held against EF.SOD.
+    pub checked: Vec<u64>,
+    /// Of those, the ones that did not match.
+    pub mismatched: Vec<u64>,
+    /// Data groups EF.SOD covers that were never read, so nothing was checked.
+    pub unchecked: Vec<u64>,
+    /// Data groups that were read but that EF.SOD has no hash for. ICAO 9303 p10 has
+    /// EF.SOD cover every data group a document holds, so nothing vouches for these,
+    /// and adding a data group without touching EF.SOD looks exactly like this.
+    pub uncovered: Vec<u64>,
+    /// Data groups EF.SOD covers that EF.COM does not list. EF.COM is not
+    /// signed, so this is what removing a data group would look like to a
+    /// reader that trusts it.
+    pub missing_from_ef_com: Vec<u64>,
+}
+
+impl Integrity {
+    /// Whether every data group that was read matched EF.SOD.
+    ///
+    /// This is internal consistency, not authenticity: EF.SOD's own signature
+    /// is not verified, so a document rewritten wholesale still passes. See
+    /// the note in android/README.md about certificate chains.
+    pub fn consistent(&self) -> bool {
+        return self.security_object_read
+            && !self.checked.is_empty()
+            && self.mismatched.is_empty()
+            && self.uncovered.is_empty();
+    }
+
+    /// File one data group's hash check under the right list.
+    fn record(&mut self, dg_info: &types::DataGroup, hash: &HashCheck, warnings: &mut Vec<String>) {
+        let number = u64::from(dg_info.dg_num);
+        match hash {
+            HashCheck::Matches => self.checked.push(number),
+            HashCheck::Mismatch { .. } => {
+                self.checked.push(number);
+                self.mismatched.push(number);
+            }
+            HashCheck::NotCovered => {
+                self.uncovered.push(number);
+                let warning = format!(
+                    "{} was read, but EF.SOD has no hash for it, so nothing vouches for its \
+                     contents. EF.SOD is meant to cover every data group a document holds.",
+                    dg_info.name
+                );
+                warn!("{}", warning);
+                warnings.push(warning);
+            }
+            HashCheck::NoSecurityObject => {}
+        }
+    }
+}
+
+/// Whether EF.CardAccess says what the signed files say it does.
+///
+/// EF.CardAccess is the one SecurityInfos file nothing signs, yet it is what PACE
+/// is chosen from. ICAO 9303 p11 section 9.2.11 has DG14 and EF.CardSecurity
+/// repeat its entries, and section 4.2 requires a reader to check it against one
+/// of them. Neither signature is verified here (that is Passive Authentication),
+/// so a match shows the files agree, not that they are genuine.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum CardAccessCheck {
+    /// There was no EF.CardAccess, or this build cannot parse one.
+    #[default]
+    NotApplicable,
+    /// Neither DG14 nor EF.CardSecurity was there to check it against.
+    NoSignedCopy,
+    /// Every entry is repeated in `sources`, and no PACE option is missing.
+    Matches {
+        sources: Vec<String>,
+        /// Entries left out of the comparison because the standard keeps them out
+        /// of every file a reader like this can open. See [`never_signed_for_us`].
+        exempt: Vec<String>,
+    },
+    Differs {
+        sources: Vec<String>,
+        exempt: Vec<String>,
+        /// Entries EF.CardAccess has that none of `sources` repeats.
+        unconfirmed: Vec<String>,
+        /// PACE entries a signed file has that EF.CardAccess leaves out, which is
+        /// what stripping an option from EF.CardAccess would look like.
+        missing_from_card_access: Vec<String>,
+    },
+}
+
+/// Everything one read of a document produced.
+#[derive(Debug)]
+pub struct DocumentRead {
+    /// How the session was established, or None when there was no session: a read
+    /// rebuilt from files has no chip behind it and nothing to have authenticated with.
+    pub authentication: Option<Authentication>,
+    pub chip_authentication: ChipAuthentication,
+    /// Every file that was attempted, in the order they were read.
+    pub files: Vec<FileRead>,
+    pub integrity: Integrity,
+    pub card_access_check: CardAccessCheck,
+    /// Things worth telling the user that aren't tied to one file.
+    pub warnings: Vec<String>,
+}
+
+impl DocumentRead {
+    /// One file by the name the document uses, e.g. "EF.DG1".
+    pub fn file(&self, name: &str) -> Option<&FileRead> {
+        return self.files.iter().find(|file| file.name == name);
+    }
+
+    /// The MRZ from DG1, when it was read.
+    pub fn mrz(&self) -> Option<&types::MRZ> {
+        return match self.file("EF.DG1")?.parsed.as_ref()? {
+            ParsedDataGroup::EFDG1(dg1) => Some(&dg1.mrz),
+            _ => None,
+        };
+    }
+}
+
+/// Read a document from a card that has already been selected.
+///
+/// `progress` is called as the read moves along, for a caller that wants to say
+/// what is happening; pass `&mut |_| {}` to ignore it.
+/// PACE was offered and did not work. With [`ReadOptions::require_pace`] the read stops
+/// here; otherwise it goes on with BAC, and the caller finds the reason among the warnings
+/// rather than only in the log, since the session it gets is not the one the document
+/// offered first.
+#[cfg(feature = "pace")]
+fn pace_failed<T>(
+    detail: String,
+    options: &ReadOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Option<T>, SessionError> {
+    // A CAN only works through PACE, so there is nothing to fall back to, and
+    // saying the document lacks PACE would be wrong: it offered PACE and the
+    // attempt failed.
+    if options.require_pace || matches!(options.access_key, AccessKey::Can(_)) {
+        return Err(SessionError::PaceFailed(detail));
+    }
+    let warning = format!(
+        "PACE failed ({}), so the session was set up with BAC instead.",
+        detail
+    );
+    warn!("{}", warning);
+    warnings.push(warning);
+    return Ok(None);
+}
+
+pub fn read_document<S>(
+    smartcard: &mut Box<S>,
+    options: &ReadOptions,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<DocumentRead, SessionError>
+where
+    S: Smartcard + ?Sized,
+{
+    let mut files: Vec<FileRead> = vec![];
+    let mut warnings: Vec<String> = vec![];
+
+    // A CAN is only usable through PACE, so a build without it can't get
+    // anywhere. Say so before touching the card.
+    if matches!(options.access_key, AccessKey::Can(_)) && !cfg!(feature = "pace") {
+        return Err(SessionError::PaceUnavailable);
+    }
+
+    // A CAN is digits. Anything else cannot be the one printed on the document, and
+    // trying it would spend one of the chip's PACE attempts for nothing.
+    if let AccessKey::Can(ref card_access_number) = options.access_key {
+        if card_access_number.is_empty()
+            || !card_access_number
+                .chars()
+                .all(|character| character.is_ascii_digit())
+        {
+            return Err(SessionError::InvalidCan);
+        }
+    }
+
+    // Read EF.CardAccess. Only PACE has any use for what's in it.
+    progress(Progress::ReadingCardAccess);
+    let card_access = read_one_file(
+        smartcard,
+        data_group(DataGroupEnum::EFCardAccess),
+        options,
+        None,
+    )?;
+
+    // A document can carry EF.CardAccess without offering PACE in it, so this
+    // has to come from the parsed SecurityInfos rather than from the file
+    // merely being readable.
+    #[cfg(feature = "pace")]
+    let parsed_card_access = match card_access.parsed {
+        Some(ParsedDataGroup::EFCardAccess(ref parsed)) => Some(parsed.clone()),
+        _ => None,
+    };
+    #[cfg(feature = "pace")]
+    let pace_available = parsed_card_access
+        .as_ref()
+        .map_or(false, |card_access| card_access.supports_pace());
+    // Without the feature there is no parser for EF.CardAccess, so we cannot
+    // tell what the document offers, only that we cannot use it.
+    #[cfg(not(feature = "pace"))]
+    let pace_available = false;
+
+    let card_access_present = card_access.present();
+    files.push(card_access);
+
+    if !pace_available {
+        // Both arms compile either way, so this stays one readable block.
+        let warning = if !cfg!(feature = "pace") && card_access_present {
+            // EF.CardAccess exists purely to carry PACE parameters, so a
+            // document that has one almost certainly supports PACE. Blaming the
+            // document here would send the user looking in the wrong place.
+            "This build of passauf has no PACE support, but this eMRTD has an EF.CardAccess, \
+             so it almost certainly does support PACE. Falling back to BAC, which will fail \
+             outright if this document is PACE-only."
+        } else {
+            "PACE isn't available on this eMRTD, authenticating with BAC."
+        };
+        warn!("{}", warning);
+        warnings.push(warning.to_string());
+    }
+
+    // Read the rest of the files under the master file, which need no session.
+    for dg_info in types::DATA_GROUPS.iter() {
+        if dg_info.name == "EF.CardAccess"
+            // EF.CardSecurity needs PACE, so it is read further down.
+            || dg_info.name == "EF.CardSecurity"
+            || dg_info.in_lds1
+            || (dg_info.pace_only && !pace_available)
+        {
+            continue;
+        }
+        progress(Progress::ReadingFile(dg_info.name));
+        files.push(read_one_file(smartcard, dg_info, options, None)?);
+    }
+
+    // Authenticate, preferring PACE when the document offers a variant we can
+    // run, and falling back to BAC otherwise.
+    //
+    // PACE runs here, before the eMRTD applet is selected, which is the order
+    // ICAO 9303 p11 Appendix J gives and which leaves the master file selected
+    // so EF.CardSecurity can be read afterwards. BAC is the other way round: it
+    // authenticates against the applet, so that path selects it first.
+    progress(Progress::Authenticating);
+
+    #[cfg(feature = "pace")]
+    let pace_result = match (pace_available, &parsed_card_access) {
+        (true, Some(parsed_card_access)) => {
+            let pace_password = options.access_key.to_pace_password();
+            match crate::pace::select_pace_info(parsed_card_access.pace_infos().as_slice()) {
+                Ok(pace_info) => {
+                    let algorithm = pace_info.algorithm.to_string();
+                    match crate::pace::do_pace_authentication(smartcard, &pace_info, &pace_password)
+                    {
+                        Ok((sm, pending)) => Some((sm, pending, algorithm)),
+                        // BAC would only find the same card not answering.
+                        Err(crate::pace::PaceError::Exchange(error)) => return Err(error.into()),
+                        // The chip refused the password. BAC derives its key from the
+                        // same details, so falling back would only spend a second
+                        // attempt on a key already known to be wrong.
+                        Err(crate::pace::PaceError::AuthenticationFailed) => {
+                            return Err(SessionError::AuthenticationFailed(
+                                "the document refused the key derived from the details given"
+                                    .to_string(),
+                            ))
+                        }
+                        Err(error) => pace_failed(error.to_string(), options, &mut warnings)?,
+                    }
+                }
+                Err(error) => pace_failed(error.to_string(), options, &mut warnings)?,
+            }
+        }
+        _ => None,
+    };
+    #[cfg(not(feature = "pace"))]
+    let pace_result: Option<(SecureMessaging, Option<()>, String)> = None;
+
+    #[cfg_attr(not(feature = "pace"), allow(unused_mut))]
+    let mut chip_authentication = ChipAuthentication::NotAttempted;
+    // Chip Authentication Mapping hands back a check that can only be completed
+    // once DG14 has been read, which needs secure messaging to be up first.
+    #[cfg(feature = "pace")]
+    let mut pending_chip_authentication: Option<crate::pace::PendingChipAuthentication> = None;
+
+    let (mut sm, authentication) = match pace_result {
+        Some((mut sm, pending, algorithm)) => {
+            // Still at the master file, and secure messaging is up, so this is
+            // the one moment EF.CardSecurity can be read. It is where ICAO 9303
+            // p11 Appendix I takes the PACE-CAM key from, and a document can
+            // publish a key here that DG14 never mentions. It is read after any
+            // PACE, not only CAM, since it lists the document's cryptography and
+            // is a signed copy of EF.CardAccess. A document without one answers
+            // "not found" under secure messaging, which leaves the session up.
+            #[cfg(feature = "pace")]
+            {
+                progress(Progress::ReadingFile("EF.CardSecurity"));
+                let card_security = read_one_file(
+                    smartcard,
+                    data_group(DataGroupEnum::EFCardSecurity),
+                    options,
+                    Some(&mut sm),
+                )?;
+
+                if let Some(pending) = pending {
+                    chip_authentication = match card_security.parsed {
+                        Some(ParsedDataGroup::EFCardSecurity(ref parsed)) => {
+                            verify_chip_authentication(
+                                &pending,
+                                &parsed.chip_authentication_public_keys(),
+                                "EF.CardSecurity",
+                            )
+                        }
+                        _ => ChipAuthentication::NoKeyAvailable,
+                    };
+
+                    // Not settled yet, so DG14 gets a turn once we are inside LDS1.
+                    if !matches!(chip_authentication, ChipAuthentication::Passed { .. }) {
+                        pending_chip_authentication = Some(pending);
+                    }
+                }
+
+                files.push(card_security);
+            }
+            #[cfg(not(feature = "pace"))]
+            let _ = pending;
+
+            // Selecting the applet now happens over secure messaging.
+            info!("Selecting eMRTD LDS1 applet");
+            let mut select = iso7816::apdu_select_file_by_name(icao9303::AID_MRTD_LDS1.to_vec());
+            select.secure_exchange(smartcard, true, Some(&mut sm))?;
+            (sm, Authentication::Pace { algorithm })
+        }
+        None => {
+            let (document_number, date_of_birth, date_of_expiry) = match &options.access_key {
+                AccessKey::Mrz {
+                    document_number,
+                    date_of_birth,
+                    date_of_expiry,
+                } => (document_number, date_of_birth, date_of_expiry),
+                // A CAN is only ever usable through PACE, so there is nothing
+                // to fall back to.
+                AccessKey::Can(_) => return Err(SessionError::CanNeedsPace),
+            };
+            if pace_available {
+                warn!("Falling back to BAC.");
+            }
+            // BAC authenticates against the applet, so it has to be selected
+            // first, and plainly.
+            info!("Selecting eMRTD LDS1 applet");
+            let mut select = iso7816::apdu_select_file_by_name(icao9303::AID_MRTD_LDS1.to_vec());
+            select.exchange(smartcard, true)?;
+            let sm = match icao9303::do_bac_authentication(
+                smartcard,
+                document_number,
+                date_of_birth,
+                date_of_expiry,
+            )? {
+                Some(sm) => sm,
+                // The document derived a different key from the one we did. It cannot
+                // say which of the three fields was wrong, only that the result did
+                // not match.
+                None => {
+                    return Err(SessionError::AuthenticationFailed(
+                        "the document refused the key derived from the details given".to_string(),
+                    ))
+                }
+            };
+            (sm, Authentication::Bac)
+        }
+    };
+
+    progress(Progress::Authenticated(authentication.to_string()));
+
+    // Read EF.COM, which lists the data groups the document says it has.
+    progress(Progress::ReadingFile("EF.COM"));
+    let ef_com_read = read_one_file(
+        smartcard,
+        data_group(DataGroupEnum::EFCom),
+        options,
+        Some(&mut sm),
+    )?;
+    let ef_com = match ef_com_read.parsed {
+        Some(ParsedDataGroup::EFCom(ref ef_com)) => ef_com.clone(),
+        _ => return Err(SessionError::NoFileList),
+    };
+    files.push(ef_com_read);
+
+    // Read EF.SOD, which records a hash of every data group. It is not itself
+    // listed in EF.COM's tag list, so it has to be asked for by name.
+    progress(Progress::ReadingFile("EF.SOD"));
+    let ef_sod_read = read_one_file(
+        smartcard,
+        data_group(DataGroupEnum::EFSod),
+        options,
+        Some(&mut sm),
+    )?;
+    let security_object = match ef_sod_read.parsed {
+        Some(ParsedDataGroup::EFSOD(ref security_object)) => Some(security_object.clone()),
+        _ => {
+            warn!("Could not read EF.SOD, so data group hashes cannot be checked.");
+            warnings.push("Could not read EF.SOD, so data group hashes cannot be checked.".into());
+            None
+        }
+    };
+    files.push(ef_sod_read);
+
+    let mut integrity = Integrity {
+        security_object_read: security_object.is_some(),
+        hash_algorithm: security_object
+            .as_ref()
+            .map(|security_object| security_object.hash_algorithm.to_string()),
+        ..Default::default()
+    };
+
+    if security_object.is_some() {
+        mark_files_read_before_the_security_object(&mut files);
+    }
+
+    // EF.SOD covers the data groups but not EF.COM, so the two can disagree
+    // about which are present. Saying so is worthwhile: EF.COM is what the read
+    // loop below trusts.
+    if let Some(ref security_object) = security_object {
+        integrity.missing_from_ef_com = data_groups_missing_from_ef_com(&ef_com, security_object);
+        for data_group_number in integrity.missing_from_ef_com.iter() {
+            let warning = format!(
+                "EF.SOD covers DG{} but EF.COM does not list it, so it will not be read. \
+                 EF.COM is not covered by EF.SOD, so an entry removed from it cannot be \
+                 detected by EF.SOD's signature.",
+                data_group_number
+            );
+            warn!("{}", warning);
+            warnings.push(warning);
+        }
+    }
+
+    // Read everything under the LDS1 applet that EF.COM says is there.
+    for dg_info in types::DATA_GROUPS.iter() {
+        if dg_info.name == "EF.COM"
+            || dg_info.name == "EF.SOD"
+            || !dg_info.in_lds1
+            || dg_info.pace_only
+            || (dg_info.is_binary && !options.read_binary_files)
+            || !ef_com.data_group_tag_list.contains(&dg_info.tag)
+        {
+            continue;
+        }
+
+        progress(Progress::ReadingFile(dg_info.name));
+        let mut file = read_one_file(smartcard, dg_info, options, Some(&mut sm))?;
+
+        // Hash what was actually read and hold it against EF.SOD.
+        if let (Some(ref security_object), Some(ref file_data)) = (&security_object, &file.data) {
+            file.hash = check_data_group_hash(security_object, dg_info, file_data);
+            integrity.record(dg_info, &file.hash, &mut warnings);
+        }
+
+        // DG14 carries the chip's static Chip Authentication key, which is what
+        // a pending PACE-CAM check has been waiting for.
+        #[cfg(feature = "pace")]
+        if let Some(pending) = pending_chip_authentication.take() {
+            match file.parsed {
+                // A DG14 that EF.SOD does not vouch for proves nothing about the chip:
+                // a forged chip could publish its own key there and pass. That covers a
+                // DG14 that does not match, one EF.SOD has no hash for, and any DG14
+                // at all when EF.SOD could not be read.
+                Some(ParsedDataGroup::EFDG14(_)) if file.hash != HashCheck::Matches => {
+                    let reason = match file.hash {
+                        HashCheck::Mismatch { .. } => "DG14 does not match its hash in EF.SOD",
+                        HashCheck::NotCovered => "EF.SOD has no hash for DG14",
+                        _ => "EF.SOD could not be read to check DG14 against",
+                    };
+                    let warning = format!(
+                        "{}, so its Chip Authentication key was not used and the chip's \
+                         genuineness is unverified.",
+                        reason
+                    );
+                    warn!("{}", warning);
+                    warnings.push(warning);
+                    chip_authentication =
+                        chip_authentication.strongest(ChipAuthentication::NoKeyAvailable);
+                }
+                Some(ParsedDataGroup::EFDG14(ref dg14)) => {
+                    chip_authentication =
+                        chip_authentication.strongest(verify_chip_authentication(
+                            &pending,
+                            &dg14.chip_authentication_public_keys(),
+                            "DG14",
+                        ));
+                }
+                // Not DG14, so keep waiting.
+                _ => pending_chip_authentication = Some(pending),
+            }
+        }
+
+        files.push(file);
+    }
+
+    #[cfg(feature = "pace")]
+    if pending_chip_authentication.is_some() {
+        let warning = "Chip Authentication Mapping was used, but the document has no readable \
+                       DG14 to check it against, so the chip's genuineness is unverified."
+            .to_string();
+        warn!("{}", warning);
+        warnings.push(warning);
+        chip_authentication = chip_authentication.strongest(ChipAuthentication::NoKeyAvailable);
+    }
+
+    // Said once, here, whichever file the failure came from. A key in EF.CardSecurity
+    // that did not match stays a failure when DG14 then turns out to be missing or
+    // not vouched for, and those paths only warn that the chip is unverified, which
+    // is a weaker thing to be told than that a check was made and failed.
+    #[cfg(feature = "pace")]
+    if chip_authentication == ChipAuthentication::Failed {
+        let warning = "Chip Authentication FAILED: no key checked from EF.CardSecurity or DG14 \
+                       matches the chip's mapping key. The chip may not be genuine."
+            .to_string();
+        warn!("{}", warning);
+        warnings.push(warning);
+    }
+
+    // Anything EF.SOD covers that we never read stays unchecked.
+    progress(Progress::Checking);
+    if let Some(ref security_object) = security_object {
+        integrity.unchecked = security_object
+            .data_group_hashes
+            .iter()
+            .filter(|data_group_hash| {
+                !integrity
+                    .checked
+                    .contains(&data_group_hash.data_group_number)
+            })
+            .map(|data_group_hash| data_group_hash.data_group_number)
+            .collect();
+    }
+
+    let card_access_check = check_card_access(&files, &mut warnings);
+
+    progress(Progress::Done);
+    return Ok(DocumentRead {
+        authentication: Some(authentication),
+        chip_authentication,
+        files,
+        integrity,
+        card_access_check,
+        warnings,
+    });
+}
+
+/// Rebuild a read from files this app wrote out earlier.
+///
+/// Files are matched to data groups by name: a dump is written as `<prefix>-EF_DG1.bin`,
+/// so the part after the last dash says which file it is. Anything unrecognised is
+/// ignored rather than guessed at.
+///
+/// **Nothing about a session is reported, because there was none.** These are bytes off
+/// a disk, and how a chip was authenticated months ago on someone else's phone says
+/// nothing about the archive in front of you now. Remembering that in the file and
+/// replaying it later would be asserting something that was true once.
+///
+/// What *can* still be checked is checked, and means exactly what it always did: the
+/// data groups are hashed and held against the EF.SOD sitting beside them. That is a
+/// property of the archive itself and needs no document present. It shows the set is
+/// internally consistent — the same thing it shows after a live read, and no more.
+pub fn read_from_files(files: &[(String, Vec<u8>)], dump_path: Option<&Path>) -> DocumentRead {
+    let mut reads: Vec<FileRead> = vec![];
+    let mut warnings: Vec<String> = vec![];
+
+    for dg_info in types::DATA_GROUPS.iter() {
+        let wanted = dump_name(dg_info.name);
+        let data = files
+            .iter()
+            .find(|(name, _)| file_stem_names(name) == wanted)
+            .map(|(_, bytes)| bytes.clone());
+        if data.is_none() {
+            continue;
+        }
+
+        let parsed = data
+            .as_ref()
+            .and_then(|bytes| (dg_info.parser)(bytes, dg_info, false));
+
+        // The pictures a data group carries are not sitting in it ready to look at;
+        // they come out of it, and everything downstream — the portrait, a file's image
+        // strip — is a list of paths to ones that have been pulled out. So the same
+        // dumpers run here as after a live read, writing beside the files they came
+        // from and under the same names, which is what the archive already held.
+        let mut dumped = vec![];
+        if let (Some(dump_path), Some(file_data)) = (dump_path, &data) {
+            let source = files
+                .iter()
+                .find(|(name, _)| file_stem_names(name) == wanted)
+                .map(|(name, _)| name.as_str())
+                .unwrap_or(dg_info.name);
+            let base = Path::new(source)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dump_name(dg_info.name));
+            match (dg_info.dumper)(file_data, &parsed, dump_path, &base) {
+                Ok(paths) => dumped = paths,
+                Err(error) => warn!("Could not write {} out again: {}", dg_info.name, error),
+            }
+        }
+
+        reads.push(FileRead {
+            name: dg_info.name,
+            description: dg_info.description,
+            file_id: dg_info.file_id,
+            data,
+            parsed,
+            hash: HashCheck::NoSecurityObject,
+            dumped,
+        });
+    }
+
+    if reads.is_empty() {
+        warnings.push("No data groups were recognised in that file.".to_string());
+    }
+
+    let security_object = reads.iter().find_map(|file| match file.parsed {
+        Some(ParsedDataGroup::EFSOD(ref security_object)) => Some(security_object.clone()),
+        _ => None,
+    });
+
+    let mut integrity = Integrity {
+        security_object_read: security_object.is_some(),
+        hash_algorithm: security_object
+            .as_ref()
+            .map(|security_object| security_object.hash_algorithm.to_string()),
+        ..Default::default()
+    };
+
+    if security_object.is_some() {
+        // EF.COM, EF.CardAccess and EF.SOD itself are not covered by EF.SOD, and saying
+        // "no security object" about them when there plainly is one reads as a failure
+        // rather than as the nothing it is. The live path does the same.
+        mark_files_read_before_the_security_object(&mut reads);
+    }
+
+    if let Some(ref security_object) = security_object {
+        for file in reads.iter_mut() {
+            let dg_info = types::DATA_GROUPS
+                .iter()
+                .find(|candidate| candidate.name == file.name);
+            let (dg_info, file_data) = match (dg_info, &file.data) {
+                (Some(dg_info), Some(file_data)) => (dg_info, file_data),
+                _ => continue,
+            };
+            if !dg_info.in_lds1 || dg_info.name == "EF.COM" || dg_info.name == "EF.SOD" {
+                continue;
+            }
+            file.hash = check_data_group_hash(security_object, dg_info, file_data);
+            integrity.record(dg_info, &file.hash, &mut warnings);
+        }
+
+        integrity.unchecked = security_object
+            .data_group_hashes
+            .iter()
+            .filter(|data_group_hash| {
+                !integrity
+                    .checked
+                    .contains(&data_group_hash.data_group_number)
+            })
+            .map(|data_group_hash| data_group_hash.data_group_number)
+            .collect();
+    } else {
+        warnings.push(
+            "There is no EF.SOD in that file, so the data groups cannot be checked against \
+             anything."
+                .to_string(),
+        );
+    }
+
+    let card_access_check = check_card_access(&reads, &mut warnings);
+
+    return DocumentRead {
+        authentication: None,
+        chip_authentication: ChipAuthentication::NotAttempted,
+        files: reads,
+        integrity,
+        card_access_check,
+        warnings,
+    };
+}
+
+/// The data group a dumped file is named after, e.g. "EF_DG1" from "L898902C3-EF_DG1.bin".
+///
+/// Taken from after the last dash rather than by searching for a name inside the string,
+/// because "EF_DG1" is a prefix of "EF_DG11" and the wrong one would win.
+/// The name a file is dumped under: its own name with the characters a filename
+/// cannot carry swapped out. The dot would read as an extension, and the slash in
+/// EF.ATR/INFO as a directory that does not exist, so that dump failed outright.
+fn dump_name(name: &str) -> String {
+    return name.replace(['.', '/'], "_");
+}
+
+fn file_stem_names(filename: &str) -> String {
+    let stem = filename.rsplit('/').next().unwrap_or(filename);
+    let stem = stem.split('.').next().unwrap_or(stem);
+    return stem.rsplit('-').next().unwrap_or(stem).to_string();
+}
+
+/// The entry in [`types::DATA_GROUPS`] for a known file.
+fn data_group(file: DataGroupEnum) -> &'static types::DataGroup {
+    return &types::DATA_GROUPS[file as usize];
+}
+
+/// Select, read, parse and (if asked) dump one file.
+///
+/// A file the document does not have is a FileRead with no data. An error means the
+/// exchange failed, and the rest of the read would fail the same way.
+fn read_one_file<S>(
+    smartcard: &mut Box<S>,
+    dg_info: &'static types::DataGroup,
+    options: &ReadOptions,
+    sm: Option<&mut SecureMessaging>,
+) -> Result<FileRead, iso7816::ExchangeError>
+where
+    S: Smartcard + ?Sized,
+{
+    let data = iso7816::select_and_read_file(smartcard, dg_info, sm)?;
+    let mut parsed = None;
+    let mut dumped = vec![];
+
+    if let Some(ref file_data) = data {
+        parsed = (dg_info.parser)(file_data, dg_info, options.print);
+
+        if let Some(ref dump_path) = options.dump_path {
+            let filename = dump_name(&format!("{}-{}", options.file_prefix, dg_info.name));
+            match (dg_info.dumper)(file_data, &parsed, dump_path, &filename) {
+                Ok(paths) => dumped = paths,
+                Err(error) => warn!("Could not write {} out: {}", dg_info.name, error),
+            }
+        }
+    }
+
+    return Ok(FileRead {
+        name: dg_info.name,
+        description: dg_info.description,
+        file_id: dg_info.file_id,
+        data,
+        parsed,
+        hash: HashCheck::NoSecurityObject,
+        dumped,
+    });
+}
+
+/// Hold EF.CardAccess against the signed files that repeat it, and warn about
+/// anything that does not line up.
+///
+/// DG14 only counts when it matches EF.SOD: one that does not is not the file the
+/// issuer signed, and agreeing with it would prove nothing.
+#[cfg(feature = "pace")]
+fn check_card_access(files: &[FileRead], warnings: &mut Vec<String>) -> CardAccessCheck {
+    let card_access = files.iter().find_map(|file| match file.parsed {
+        Some(ParsedDataGroup::EFCardAccess(ref parsed)) => Some(parsed),
+        _ => None,
+    });
+    let card_access = match card_access {
+        Some(card_access) => card_access,
+        None => return CardAccessCheck::NotApplicable,
+    };
+
+    let mut signed: Vec<(&str, &[types::SecurityInfo])> = vec![];
+    for file in files.iter() {
+        match file.parsed {
+            // Only a DG14 that EF.SOD vouches for: one that does not match, that EF.SOD
+            // has no hash for, or that there was no EF.SOD to check is anyone's file.
+            Some(ParsedDataGroup::EFDG14(ref dg14)) if file.hash == HashCheck::Matches => {
+                signed.push(("DG14", &dg14.security_infos))
+            }
+            Some(ParsedDataGroup::EFCardSecurity(ref card_security)) => {
+                signed.push(("EF.CardSecurity", &card_security.security_infos))
+            }
+            _ => {}
+        }
+    }
+
+    let check = compare_card_access(&card_access.security_infos, &signed);
+    match &check {
+        CardAccessCheck::NoSignedCopy if card_access.supports_pace() => {
+            let warning = "Neither DG14 nor EF.CardSecurity could be used to check EF.CardAccess, \
+                           so the PACE options it lists are unconfirmed. ICAO 9303 requires DG14 \
+                           on a document that offers PACE."
+                .to_string();
+            warn!("{}", warning);
+            warnings.push(warning);
+        }
+        CardAccessCheck::Differs {
+            sources,
+            unconfirmed,
+            missing_from_card_access,
+            ..
+        } => {
+            for entry in unconfirmed.iter() {
+                let warning = format!(
+                    "EF.CardAccess lists {}, but {} does not. EF.CardAccess is the only one of \
+                     these files that is not signed, so this entry is unconfirmed.",
+                    entry,
+                    sources.join(" or ")
+                );
+                warn!("{}", warning);
+                warnings.push(warning);
+            }
+            for entry in missing_from_card_access.iter() {
+                let warning = format!(
+                    "EF.CardAccess leaves out {}, which a file meant to be signed lists. EF.CardAccess is not \
+                     signed, so this is what removing a PACE option from it would look like, \
+                     though it can also be the issuer's mistake.",
+                    entry
+                );
+                warn!("{}", warning);
+                warnings.push(warning);
+            }
+        }
+        _ => {}
+    }
+    return check;
+}
+
+#[cfg(not(feature = "pace"))]
+fn check_card_access(_files: &[FileRead], _warnings: &mut Vec<String>) -> CardAccessCheck {
+    return CardAccessCheck::NotApplicable;
+}
+
+/// Whether an EF.CardAccess entry is one no signed file we can read will repeat.
+///
+/// TR-03110 Part 3 A.1.2.2 has EF.CardSecurity repeat "all SecurityInfos
+/// contained in CardAccess except PrivilegedTerminalInfo". That entry's signed
+/// copy is in EF.ChipSecurity, which only authenticated privileged terminals may
+/// read, and German documents leave it out of DG14 as well. Calling it
+/// unconfirmed would flag every compliant eID card and residence permit.
+#[cfg(feature = "pace")]
+fn never_signed_for_us(entry: &types::SecurityInfo) -> bool {
+    return matches!(
+        entry.content,
+        types::SecurityInfoContent::PrivilegedTerminal(_)
+    );
+}
+
+/// Compare EF.CardAccess's entries with those of the signed files.
+///
+/// Entries are compared by their encoding. DER allows one encoding per value, and
+/// the standard has the signed files carry a copy of each entry, so anything
+/// short of identical bytes is a difference worth reporting.
+///
+/// Both directions are checked, but only PACE entries count in the second: DG14
+/// legitimately carries Chip and Terminal Authentication entries that EF.CardAccess
+/// has no reason to, whereas a PACE option missing from EF.CardAccess is one a
+/// reader would never be offered.
+#[cfg(feature = "pace")]
+fn compare_card_access(
+    card_access: &[types::SecurityInfo],
+    signed: &[(&str, &[types::SecurityInfo])],
+) -> CardAccessCheck {
+    use crate::dg_parsers::security_infos::describe_security_info;
+    use crate::types::SecurityInfoContent;
+
+    if signed.is_empty() {
+        return CardAccessCheck::NoSignedCopy;
+    }
+    let sources: Vec<String> = signed.iter().map(|(name, _)| name.to_string()).collect();
+    let describe = |entry: &types::SecurityInfo| {
+        let (label, value) = describe_security_info(entry);
+        format!("{} ({})", label, value)
+    };
+
+    let exempt: Vec<String> = card_access
+        .iter()
+        .filter(|entry| never_signed_for_us(entry))
+        .map(describe)
+        .collect();
+    let unconfirmed: Vec<String> = card_access
+        .iter()
+        .filter(|entry| !never_signed_for_us(entry))
+        .filter(|entry| {
+            !signed
+                .iter()
+                .any(|(_, infos)| infos.iter().any(|signed| signed.der == entry.der))
+        })
+        .map(describe)
+        .collect();
+
+    let mut missing_seen: Vec<&[u8]> = vec![];
+    let mut missing_from_card_access: Vec<String> = vec![];
+    for (_, infos) in signed.iter() {
+        for entry in infos.iter() {
+            let is_pace = matches!(
+                entry.content,
+                SecurityInfoContent::Pace(_) | SecurityInfoContent::PaceDomainParameters(_)
+            );
+            if !is_pace
+                || card_access.iter().any(|unsigned| unsigned.der == entry.der)
+                || missing_seen.contains(&entry.der.as_slice())
+            {
+                continue;
+            }
+            missing_seen.push(&entry.der);
+            missing_from_card_access.push(describe(entry));
+        }
+    }
+
+    if unconfirmed.is_empty() && missing_from_card_access.is_empty() {
+        return CardAccessCheck::Matches { sources, exempt };
+    }
+    return CardAccessCheck::Differs {
+        sources,
+        exempt,
+        unconfirmed,
+        missing_from_card_access,
+    };
+}
+
+/// Complete a PACE-CAM check against the keys a file offers.
+///
+/// A pass proves the chip holds the private key for the Chip Authentication key
+/// it presented. It does not prove that key belongs to a genuine document:
+/// ICAO 9303 p11 section 4.4.3.5.2 requires Passive Authentication alongside
+/// CAM for that, and while EF.SOD's hashes are checked, its signature is not.
+#[cfg(feature = "pace")]
+fn verify_chip_authentication(
+    pending: &crate::pace::PendingChipAuthentication,
+    keys: &[types::ef_cardaccess::ChipAuthenticationPublicKeyInfo],
+    source: &str,
+) -> ChipAuthentication {
+    if keys.is_empty() {
+        simplelog::debug!("{} offers no chip authentication public key.", source);
+        return ChipAuthentication::NoKeyAvailable;
+    }
+
+    // A chip may hold several keys, so simply try each. Filtering by the
+    // domain parameter ID first would be wrong: a chip is free to spell its
+    // curve out as explicit domain parameters instead of naming a standardized
+    // one, and then there is no ID to compare. verify() validates the point
+    // against the curve PACE ran over anyway, so a key that belongs to some
+    // other curve is rejected there.
+    for key_info in keys.iter() {
+        if pending.verify(&key_info.public_key) {
+            info!(
+                "<green>Chip Authentication passed</> (the chip holds the private key for its \
+                 {} key on {}).",
+                source,
+                pending.curve()
+            );
+            info!(
+                "<d>Note: without Passive Authentication that key itself is unverified, so this \
+                 does not prove the document is genuine.</>"
+            );
+            return ChipAuthentication::Passed {
+                source: source.to_string(),
+                curve: pending.curve().to_string(),
+            };
+        }
+    }
+
+    simplelog::debug!(
+        "No key in {} matches the chip's mapping key ({} tried).",
+        source,
+        keys.len()
+    );
+    return ChipAuthentication::Failed;
+}
+
+/// Hold one data group's contents against the hash EF.SOD records for it.
+fn check_data_group_hash(
+    security_object: &types::EFSOD,
+    dg_info: &types::DataGroup,
+    file_data: &[u8],
+) -> HashCheck {
+    let expected = match security_object
+        .data_group_hashes
+        .iter()
+        .find(|data_group_hash| data_group_hash.data_group_number == u64::from(dg_info.dg_num))
+    {
+        Some(expected) => expected,
+        // EF.SOD says nothing about this data group, which is not an error in
+        // itself but does mean nothing was checked.
+        None => return HashCheck::NotCovered,
+    };
+
+    // The hash covers the file exactly as read, outer tag included.
+    let actual = security_object.hash_algorithm.hash(file_data);
+    if actual == expected.hash {
+        info!(
+            "<green>{} matches its {} hash in EF.SOD.</>",
+            dg_info.name, security_object.hash_algorithm
+        );
+        return HashCheck::Matches;
+    }
+
+    error!(
+        "<red>{} does NOT match its hash in EF.SOD.</> Expected {}, got {}.",
+        dg_info.name,
+        hex(&expected.hash),
+        hex(&actual)
+    );
+    return HashCheck::Mismatch {
+        expected: expected.hash.clone(),
+        actual,
+    };
+}
+
+/// Correct the reason the files read before EF.SOD went unchecked.
+///
+/// EF.CardAccess, EF.DIR, EF.COM and EF.SOD itself are all read before there is
+/// a security object to hold anything against, so each one is left saying it
+/// was not checked because EF.SOD was not read. Once EF.SOD *has* been read,
+/// that reads as a contradiction next to the data groups reporting matches.
+/// None of them is a data group, and EF.SOD records no hash for any of them, so
+/// the honest reason is that it does not cover them.
+fn mark_files_read_before_the_security_object(files: &mut [FileRead]) {
+    for file in files.iter_mut() {
+        if file.hash == HashCheck::NoSecurityObject {
+            file.hash = HashCheck::NotCovered;
+        }
+    }
+}
+
+/// Report where EF.COM's file list and EF.SOD's hash list disagree.
+///
+/// EF.SOD is signed and EF.COM is not, so EF.COM listing fewer data groups than
+/// EF.SOD covers is the interesting direction: it is what removing a data group
+/// from a document would look like to a reader that trusts EF.COM.
+fn data_groups_missing_from_ef_com(
+    ef_com: &types::EFCom,
+    security_object: &types::EFSOD,
+) -> Vec<u64> {
+    let mut missing: Vec<u64> = vec![];
+    for data_group_hash in security_object.data_group_hashes.iter() {
+        let dg_info = types::DATA_GROUPS.iter().find(|dg_info| {
+            dg_info.in_lds1 && u64::from(dg_info.dg_num) == data_group_hash.data_group_number
+        });
+        match dg_info {
+            Some(dg_info) if !ef_com.data_group_tag_list.contains(&dg_info.tag) => {
+                missing.push(data_group_hash.data_group_number)
+            }
+            _ => continue,
+        }
+    }
+    return missing;
+}
+
+/// Render bytes as lowercase hex, for the places a digest has to be shown.
+pub fn hex(data: &[u8]) -> String {
+    return data.iter().map(|byte| format!("{:02x}", byte)).collect();
+}
+
+/// A filename component that keeps one document's dump apart from another's.
+///
+/// The document number is the obvious choice; a CAN read has none to hand, so
+/// the clock stands in.
+pub fn file_prefix_for(access_key: &AccessKey) -> String {
+    return match access_key {
+        AccessKey::Mrz {
+            document_number, ..
+        } => document_number.clone(),
+        AccessKey::Can(_) => helpers::unix_time().to_string(),
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::icao9303::DocumentHashAlgorithm;
+    use crate::types::parsed_data_groups::DataGroupHash;
+
+    /// A card whose EF.CardAccess offers PACE (ECDH-GM, AES-128, P-256) and which refuses
+    /// MSE:Set AT with 6A80. Every other file is missing, and GET CHALLENGE, the first
+    /// step of BAC, is refused too, so a read can only end in an error. Returns the card
+    /// and a flag that says whether BAC was tried.
+    #[cfg(feature = "pace")]
+    fn card_refusing_pace() -> (Box<dyn Smartcard>, std::rc::Rc<std::cell::Cell<bool>>) {
+        return card_failing_pace(false);
+    }
+
+    /// A PACE document that either refuses MSE:Set AT (a protocol failure) or,
+    /// with `wrong_password`, accepts it and then answers the first GENERAL
+    /// AUTHENTICATE with 6300, which is how a chip refuses the password.
+    #[cfg(feature = "pace")]
+    fn card_failing_pace(
+        wrong_password: bool,
+    ) -> (Box<dyn Smartcard>, std::rc::Rc<std::cell::Cell<bool>>) {
+        const CARD_ACCESS: [u8; 22] = [
+            0x31, 0x14, 0x30, 0x12, 0x06, 0x0A, 0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04,
+            0x02, 0x02, 0x02, 0x01, 0x02, 0x02, 0x01, 0x0C,
+        ];
+        let bac_tried = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = bac_tried.clone();
+        let mut selected_card_access = false;
+        let card = crate::smartcard_abstractions::CallbackSmartcard::new(move |apdu: &[u8]| {
+            let ok = [0x90, 0x00];
+            return Some(match apdu[1] {
+                // SELECT: by file ID only EF.CardAccess exists; the applet by name does.
+                0xA4 if apdu[2] == 0x02 && apdu.len() >= 7 => {
+                    selected_card_access = apdu[5..7] == [0x01, 0x1C];
+                    if selected_card_access {
+                        ok.to_vec()
+                    } else {
+                        vec![0x6A, 0x82]
+                    }
+                }
+                0xA4 => ok.to_vec(),
+                0xB0 if selected_card_access => {
+                    let offset = usize::from(u16::from_be_bytes([apdu[2], apdu[3]]));
+                    let wanted = match apdu.last() {
+                        Some(0) | None => 256,
+                        Some(n) => *n as usize,
+                    };
+                    let end = (offset + wanted).min(CARD_ACCESS.len());
+                    [&CARD_ACCESS[offset.min(end)..end], &ok[..]].concat()
+                }
+                0xB0 => vec![0x6A, 0x82],
+                // MSE:Set AT, the first step of PACE.
+                0x22 if wrong_password => ok.to_vec(),
+                0x22 => vec![0x6A, 0x80],
+                // GENERAL AUTHENTICATE.
+                0x86 => vec![0x63, 0x00],
+                // GET CHALLENGE, the first step of BAC.
+                0x84 => {
+                    flag.set(true);
+                    vec![0x69, 0x82]
+                }
+                _ => vec![0x6D, 0x00],
+            });
+        });
+        return (Box::new(card), bac_tried);
+    }
+
+    #[cfg(feature = "pace")]
+    fn mrz_options(require_pace: bool) -> ReadOptions {
+        return ReadOptions {
+            access_key: AccessKey::Mrz {
+                document_number: "L898902C3".to_string(),
+                date_of_birth: "740812".to_string(),
+                date_of_expiry: "120415".to_string(),
+            },
+            require_pace,
+            ..Default::default()
+        };
+    }
+
+    /// Every file's dump name is a plain filename, with no directory in it.
+    #[test]
+    fn dump_names_have_no_path_separators() {
+        assert_eq!(dump_name("EF.ATR/INFO"), "EF_ATR_INFO");
+        for dg_info in types::DATA_GROUPS.iter() {
+            let name = dump_name(dg_info.name);
+            assert!(
+                !name.contains(['/', '.']),
+                "{} dumps as {}",
+                dg_info.name,
+                name
+            );
+            assert_eq!(file_stem_names(&format!("L898902C3-{}.bin", name)), name);
+        }
+    }
+
+    #[test]
+    fn the_pace_failed_message_reads_as_one_sentence() {
+        assert_eq!(
+            SessionError::PaceFailed("the chip said no".to_string()).to_string(),
+            "The document offers PACE and PACE failed, so the read stopped instead of \
+             falling back to BAC: the chip said no"
+        );
+    }
+
+    /// A CAN that is not all ASCII digits is refused before anything is sent.
+    #[test]
+    fn a_can_that_is_not_digits_never_reaches_the_card() {
+        for can in ["", "12345a", "١٢٣٤٥٦", "123 456"] {
+            let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+            let counter = sent.clone();
+            let mut card = Box::new(crate::smartcard_abstractions::CallbackSmartcard::new(
+                move |_: &[u8]| {
+                    counter.set(counter.get() + 1);
+                    None
+                },
+            ));
+            let options = ReadOptions {
+                access_key: AccessKey::Can(can.to_string()),
+                ..Default::default()
+            };
+            let result = read_document(&mut card, &options, &mut |_| {});
+            if cfg!(feature = "pace") {
+                assert!(matches!(result, Err(SessionError::InvalidCan)), "{:?}", can);
+            }
+            assert_eq!(sent.get(), 0, "{:?} was sent to the card", can);
+        }
+    }
+
+    /// By default a refused PACE is followed by BAC, as before.
+    #[cfg(feature = "pace")]
+    #[test]
+    fn a_refused_pace_falls_back_to_bac_by_default() {
+        let (mut card, bac_tried) = card_refusing_pace();
+        let result = read_document(&mut card, &mrz_options(false), &mut |_| {});
+        assert!(result.is_err());
+        assert!(!matches!(result, Err(SessionError::PaceFailed(_))));
+        assert!(bac_tried.get(), "BAC was not tried after PACE failed");
+    }
+
+    /// A refused password ends the read: BAC would use a key derived from the
+    /// same details and only spend a second attempt.
+    #[cfg(feature = "pace")]
+    #[test]
+    fn a_refused_pace_password_does_not_fall_back_to_bac() {
+        let (mut card, bac_tried) = card_failing_pace(true);
+        let result = read_document(&mut card, &mrz_options(false), &mut |_| {});
+        assert!(
+            matches!(result, Err(SessionError::AuthenticationFailed(_))),
+            "expected AuthenticationFailed, got {:?}",
+            result.err()
+        );
+        assert!(
+            !bac_tried.get(),
+            "BAC was tried after the password was refused"
+        );
+    }
+
+    /// A wrong CAN is reported as a failed authentication, not as a document
+    /// without PACE.
+    #[cfg(feature = "pace")]
+    #[test]
+    fn a_refused_can_is_reported_as_an_authentication_failure() {
+        let (mut card, _) = card_failing_pace(true);
+        let options = ReadOptions {
+            access_key: AccessKey::Can("123456".to_string()),
+            ..Default::default()
+        };
+        let result = read_document(&mut card, &options, &mut |_| {});
+        assert!(
+            matches!(result, Err(SessionError::AuthenticationFailed(_))),
+            "expected AuthenticationFailed, got {:?}",
+            result.err()
+        );
+    }
+
+    /// A CAN on a document whose PACE fails for another reason is reported as
+    /// a PACE failure, since the document does offer PACE.
+    #[cfg(feature = "pace")]
+    #[test]
+    fn a_can_whose_pace_fails_is_not_blamed_on_the_document() {
+        let (mut card, _) = card_refusing_pace();
+        let options = ReadOptions {
+            access_key: AccessKey::Can("123456".to_string()),
+            ..Default::default()
+        };
+        let result = read_document(&mut card, &options, &mut |_| {});
+        assert!(
+            matches!(result, Err(SessionError::PaceFailed(_))),
+            "expected PaceFailed, got {:?}",
+            result.err()
+        );
+    }
+
+    /// With require_pace, a refused PACE ends the read, and BAC is never started.
+    #[cfg(feature = "pace")]
+    #[test]
+    fn a_refused_pace_stops_the_read_when_pace_is_required() {
+        let (mut card, bac_tried) = card_refusing_pace();
+        let result = read_document(&mut card, &mrz_options(true), &mut |_| {});
+        assert!(
+            matches!(result, Err(SessionError::PaceFailed(_))),
+            "expected PaceFailed, got {:?}",
+            result.err()
+        );
+        assert!(!bac_tried.get(), "BAC was tried although PACE was required");
+    }
+
+    fn security_object(
+        hash_algorithm: DocumentHashAlgorithm,
+        hashes: Vec<(u64, Vec<u8>)>,
+    ) -> types::EFSOD {
+        return types::EFSOD {
+            hash_algorithm,
+            data_group_hashes: hashes
+                .into_iter()
+                .map(|(data_group_number, hash)| DataGroupHash {
+                    data_group_number,
+                    hash,
+                })
+                .collect(),
+            #[cfg(feature = "pace")]
+            signer: Default::default(),
+        };
+    }
+
+    fn named_data_group(name: &str) -> &'static types::DataGroup {
+        return types::DATA_GROUPS
+            .iter()
+            .find(|dg_info| dg_info.name == name)
+            .unwrap();
+    }
+
+    /// A data group whose contents hash to the value EF.SOD records passes.
+    #[test]
+    fn matching_hash_passes() {
+        let contents = b"a data group, as read off the chip";
+        let expected = DocumentHashAlgorithm::Sha256.hash(contents);
+        let sod = security_object(DocumentHashAlgorithm::Sha256, vec![(1, expected)]);
+
+        assert_eq!(
+            check_data_group_hash(&sod, named_data_group("EF.DG1"), contents),
+            HashCheck::Matches
+        );
+    }
+
+    /// A single altered byte has to be caught, which is the whole point.
+    #[test]
+    fn altered_contents_fail() {
+        let contents = b"a data group, as read off the chip";
+        let expected = DocumentHashAlgorithm::Sha256.hash(contents);
+        let sod = security_object(DocumentHashAlgorithm::Sha256, vec![(1, expected.clone())]);
+
+        let mut tampered = contents.to_vec();
+        tampered[0] ^= 0x01;
+        assert_eq!(
+            check_data_group_hash(&sod, named_data_group("EF.DG1"), &tampered),
+            HashCheck::Mismatch {
+                expected,
+                actual: DocumentHashAlgorithm::Sha256.hash(&tampered),
+            }
+        );
+    }
+
+    /// A data group EF.SOD says nothing about is reported as unchecked rather
+    /// than as a pass, so it cannot be counted as verified.
+    #[test]
+    fn a_data_group_absent_from_the_security_object_is_unchecked() {
+        let sod = security_object(DocumentHashAlgorithm::Sha256, vec![(1, vec![0u8; 32])]);
+        assert_eq!(
+            check_data_group_hash(&sod, named_data_group("EF.DG2"), b"anything"),
+            HashCheck::NotCovered
+        );
+    }
+
+    /// A data group EF.SOD does not cover is said out loud, and the read is not
+    /// called consistent while one is there.
+    #[test]
+    fn an_uncovered_data_group_is_not_consistent() {
+        let mut integrity = Integrity {
+            security_object_read: true,
+            ..Default::default()
+        };
+        let mut warnings = vec![];
+        integrity.record(
+            named_data_group("EF.DG1"),
+            &HashCheck::Matches,
+            &mut warnings,
+        );
+        assert!(integrity.consistent());
+        integrity.record(
+            named_data_group("EF.DG11"),
+            &HashCheck::NotCovered,
+            &mut warnings,
+        );
+        assert_eq!(integrity.uncovered, vec![11]);
+        assert!(!integrity.consistent());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("EF.DG11"), "{}", warnings[0]);
+    }
+
+    /// The hash algorithm comes from EF.SOD, so an older SHA-1 document works
+    /// the same way.
+    #[test]
+    fn honours_the_algorithm_the_document_names() {
+        let contents = b"a data group";
+        let sod = security_object(
+            DocumentHashAlgorithm::Sha1,
+            vec![(1, DocumentHashAlgorithm::Sha1.hash(contents))],
+        );
+        assert_eq!(
+            check_data_group_hash(&sod, named_data_group("EF.DG1"), contents),
+            HashCheck::Matches
+        );
+
+        // The same contents under the wrong algorithm must not pass.
+        let wrong = security_object(
+            DocumentHashAlgorithm::Sha256,
+            vec![(1, DocumentHashAlgorithm::Sha1.hash(contents))],
+        );
+        assert!(matches!(
+            check_data_group_hash(&wrong, named_data_group("EF.DG1"), contents),
+            HashCheck::Mismatch { .. }
+        ));
+    }
+
+    /// The files read before EF.SOD must not go on claiming it was never read,
+    /// which sits badly next to the data groups underneath them reporting
+    /// matches against it.
+    #[test]
+    fn files_read_before_the_security_object_are_reported_as_uncovered() {
+        fn file(name: &'static str, hash: HashCheck) -> FileRead {
+            return FileRead {
+                name,
+                description: "",
+                file_id: 0,
+                data: Some(vec![]),
+                parsed: None,
+                hash,
+                dumped: vec![],
+            };
+        }
+
+        let mut files = vec![
+            file("EF.CardAccess", HashCheck::NoSecurityObject),
+            file("EF.COM", HashCheck::NoSecurityObject),
+            file("EF.DG1", HashCheck::Matches),
+            file(
+                "EF.DG2",
+                HashCheck::Mismatch {
+                    expected: vec![1],
+                    actual: vec![2],
+                },
+            ),
+        ];
+        mark_files_read_before_the_security_object(&mut files);
+
+        assert_eq!(files[0].hash, HashCheck::NotCovered);
+        assert_eq!(files[1].hash, HashCheck::NotCovered);
+        // A real outcome is never overwritten.
+        assert_eq!(files[2].hash, HashCheck::Matches);
+        assert!(matches!(files[3].hash, HashCheck::Mismatch { .. }));
+    }
+
+    /// A document can publish its Chip Authentication key in EF.CardSecurity,
+    /// in DG14, or in both, so the two sources have to be combined rather than
+    /// the second overwriting the first.
+    #[test]
+    fn keeps_the_more_informative_chip_authentication_outcome() {
+        let passed = ChipAuthentication::Passed {
+            source: "DG14".to_string(),
+            curve: "brainpoolP256r1".to_string(),
+        };
+
+        // A match anywhere is the whole check, so nothing later can undo it.
+        assert_eq!(passed.clone().strongest(ChipAuthentication::Failed), passed);
+        assert_eq!(
+            ChipAuthentication::NoKeyAvailable.strongest(passed.clone()),
+            passed
+        );
+
+        // A key that was checked and did not match says more than the other
+        // source having had no key to offer.
+        assert_eq!(
+            ChipAuthentication::Failed.strongest(ChipAuthentication::NoKeyAvailable),
+            ChipAuthentication::Failed
+        );
+        assert_eq!(
+            ChipAuthentication::NotAttempted.strongest(ChipAuthentication::NoKeyAvailable),
+            ChipAuthentication::NoKeyAvailable
+        );
+    }
+
+    /// A document that stops answering ends the read with an error a caller can act
+    /// on, instead of a panic only catch_unwind would stop.
+    #[test]
+    fn a_card_that_stops_answering_is_reported_as_lost() {
+        let mut smartcard: Box<dyn Smartcard> = Box::new(
+            crate::smartcard_abstractions::CallbackSmartcard::new(|_| None),
+        );
+        let options = ReadOptions {
+            access_key: AccessKey::Mrz {
+                document_number: "L898902C3".to_string(),
+                date_of_birth: "740812".to_string(),
+                date_of_expiry: "120415".to_string(),
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            read_document(&mut smartcard, &options, &mut |_| {}),
+            Err(SessionError::CardLost)
+        ));
+    }
+
+    /// EF.COM is not covered by EF.SOD's signature, so a data group dropped
+    /// from its list would otherwise go unnoticed.
+    #[test]
+    fn spots_data_groups_missing_from_ef_com() {
+        let sod = security_object(
+            DocumentHashAlgorithm::Sha256,
+            vec![(1, vec![0u8; 32]), (2, vec![0u8; 32])],
+        );
+        // EF.COM lists only DG1 (tag 0x61), while EF.SOD covers DG1 and DG2.
+        let ef_com = types::EFCom {
+            lds_version: None,
+            unicode_version: None,
+            data_group_tag_list: vec![0x61],
+        };
+        assert_eq!(data_groups_missing_from_ef_com(&ef_com, &sod), vec![2]);
+
+        // With both listed, nothing is missing.
+        let ef_com = types::EFCom {
+            lds_version: None,
+            unicode_version: None,
+            data_group_tag_list: vec![0x61, 0x75],
+        };
+        assert!(data_groups_missing_from_ef_com(&ef_com, &sod).is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod import_tests {
+    use super::*;
+    use crate::helpers::encode_ber;
+    use sha2::Digest;
+
+    fn ber(tag: u8, body: &[u8]) -> Vec<u8> {
+        return encode_ber(&[tag], &body.to_vec());
+    }
+
+    /// The smallest EF.SOD that names a hash algorithm and one data group hash.
+    pub(crate) fn sod_over(hashes: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut entries = vec![];
+        for (number, hash) in hashes {
+            entries.extend(ber(
+                0x30,
+                &[ber(0x02, &[*number]), ber(0x04, hash)].concat(),
+            ));
+        }
+        let lds = ber(
+            0x30,
+            &[
+                ber(0x02, &[0x00]),
+                // SHA-256
+                ber(
+                    0x30,
+                    &ber(
+                        0x06,
+                        &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+                    ),
+                ),
+                ber(0x30, &entries),
+            ]
+            .concat(),
+        );
+        let encap = ber(
+            0x30,
+            &[
+                ber(0x06, &crate::dg_parsers::cms::OID_LDS_SECURITY_OBJECT),
+                ber(0xA0, &ber(0x04, &lds)),
+            ]
+            .concat(),
+        );
+        let signed = ber(0x30, &[ber(0x02, &[0x03]), ber(0x31, &[]), encap].concat());
+        let content = ber(
+            0x30,
+            &[
+                ber(
+                    0x06,
+                    &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02],
+                ),
+                ber(0xA0, &signed),
+            ]
+            .concat(),
+        );
+        return ber(0x77, &content);
+    }
+
+    /// A read off a disk checks its data groups against the security object beside them,
+    /// exactly as a read off a chip does. That check is about the files, so it survives
+    /// being carried around in an archive; the session it was first read over does not.
+    #[test]
+    fn an_imported_read_is_checked_against_its_own_security_object() {
+        let dg1 = b"\x61\x0BP<UTOTEST".to_vec();
+        let digest = sha2::Sha256::digest(&dg1).to_vec();
+        let files = vec![
+            ("X-EF_DG1.bin".to_string(), dg1),
+            ("X-EF_SOD.bin".to_string(), sod_over(&[(1, digest)])),
+        ];
+
+        let read = read_from_files(&files, None);
+
+        assert!(
+            read.integrity.security_object_read,
+            "the security object beside the files was not found"
+        );
+        assert_eq!(read.integrity.hash_algorithm, Some("SHA-256".to_string()));
+        assert_eq!(read.integrity.checked, vec![1]);
+        assert!(read.integrity.mismatched.is_empty());
+        assert!(matches!(
+            read.file("EF.DG1").unwrap().hash,
+            HashCheck::Matches
+        ));
+        // Nothing about a session, because there was none.
+        assert!(read.authentication.is_none());
+    }
+
+    /// The app hands over absolute paths out of its own cache, and the directories on
+    /// the way there carry dots and dashes of their own.
+    #[test]
+    fn finds_the_data_group_in_a_real_path() {
+        assert_eq!(file_stem_names("X-EF_DG1.bin"), "EF_DG1");
+        assert_eq!(
+            file_stem_names(
+                "/data/user/0/zone.ave.passauf/cache/documents/1754-imported/L898902C3-EF_SOD.bin"
+            ),
+            "EF_SOD"
+        );
+        // A document number with a dash in it must not take the name with it.
+        assert_eq!(file_stem_names("/tmp/AB-12-EF_DG11.bin"), "EF_DG11");
+        // And EF_DG1 must not answer for EF_DG11.
+        assert_ne!(file_stem_names("/tmp/X-EF_DG11.bin"), "EF_DG1");
+    }
+
+    /// EF.SOD does not cover itself or EF.COM, and calling that "no security object"
+    /// when one is right there reads as a failure rather than as the nothing it is.
+    #[test]
+    fn files_the_security_object_does_not_cover_say_so() {
+        let dg1 = b"\x61\x0BP<UTOTEST".to_vec();
+        let digest = sha2::Sha256::digest(&dg1).to_vec();
+        let files = vec![
+            ("X-EF_DG1.bin".to_string(), dg1),
+            ("X-EF_SOD.bin".to_string(), sod_over(&[(1, digest)])),
+        ];
+        let read = read_from_files(&files, None);
+        assert_eq!(read.file("EF.SOD").unwrap().hash, HashCheck::NotCovered);
+        assert_eq!(read.file("EF.DG1").unwrap().hash, HashCheck::Matches);
+    }
+
+    /// An archive someone edited has to fail the same way a tampered chip would.
+    #[test]
+    fn an_altered_data_group_still_fails() {
+        let digest = sha2::Sha256::digest(b"\x61\x0BP<UTOTEST".to_vec()).to_vec();
+        let files = vec![
+            ("X-EF_DG1.bin".to_string(), b"\x61\x0BP<UTOELSE".to_vec()),
+            ("X-EF_SOD.bin".to_string(), sod_over(&[(1, digest)])),
+        ];
+
+        let read = read_from_files(&files, None);
+        assert_eq!(read.integrity.mismatched, vec![1]);
+    }
+}
+
+#[cfg(all(test, feature = "pace"))]
+mod card_access_tests {
+    use super::*;
+    use crate::dg_parsers::security_infos::parse_security_infos;
+    use iso7816_tlv::ber;
+
+    fn hex(text: &str) -> Vec<u8> {
+        let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        return (0..cleaned.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).unwrap())
+            .collect();
+    }
+
+    /// Parse entries given as hex, one per SecurityInfo.
+    fn infos(entries: &[&str]) -> Vec<types::SecurityInfo> {
+        let tlvs: Vec<ber::Tlv> = entries
+            .iter()
+            .map(|entry| ber::Tlv::parse(&hex(entry)).0.unwrap())
+            .collect();
+        return parse_security_infos(&tlvs);
+    }
+
+    // The two PACEInfos off a Reiseausweis für Ausländer, both BrainpoolP256r1.
+    const PACE_GM: &str = "3012 060A 04007F00070202040202 020102 02010D";
+    const PACE_CAM: &str = "3012 060A 04007F00070202040602 020102 02010D";
+    // A ChipAuthenticationInfo, which DG14 carries and EF.CardAccess need not.
+    const CA_INFO: &str = "3012 060A 04007F00070202030202 020101 02010D";
+
+    #[test]
+    fn matches_when_dg14_repeats_everything() {
+        let card_access = infos(&[PACE_GM, PACE_CAM]);
+        let dg14 = infos(&[PACE_GM, PACE_CAM, CA_INFO]);
+        assert_eq!(
+            compare_card_access(&card_access, &[("DG14", &dg14)]),
+            CardAccessCheck::Matches {
+                sources: vec!["DG14".to_string()],
+                exempt: vec![],
+            }
+        );
+    }
+
+    /// The downgrade case: a PACE option the signed file lists has been taken
+    /// out of EF.CardAccess.
+    #[test]
+    fn notices_a_pace_option_missing_from_card_access() {
+        let card_access = infos(&[PACE_GM]);
+        let dg14 = infos(&[PACE_GM, PACE_CAM, CA_INFO]);
+        match compare_card_access(&card_access, &[("DG14", &dg14)]) {
+            CardAccessCheck::Differs {
+                unconfirmed,
+                missing_from_card_access,
+                ..
+            } => {
+                assert!(unconfirmed.is_empty());
+                // Only the PACE entry; DG14's Chip Authentication entry is its own business.
+                assert_eq!(missing_from_card_access.len(), 1);
+                assert!(missing_from_card_access[0].contains("id-PACE-ECDH-CAM-AES-CBC-CMAC-128"));
+            }
+            other => panic!("Expected a difference, got {:?}", other),
+        }
+    }
+
+    /// An entry only EF.CardAccess has cannot be confirmed by anything.
+    #[test]
+    fn notices_an_entry_no_signed_file_repeats() {
+        let card_access = infos(&[PACE_GM, PACE_CAM]);
+        let dg14 = infos(&[PACE_GM]);
+        match compare_card_access(&card_access, &[("DG14", &dg14)]) {
+            CardAccessCheck::Differs { unconfirmed, .. } => {
+                assert_eq!(unconfirmed.len(), 1);
+                assert!(unconfirmed[0].contains("CAM"));
+            }
+            other => panic!("Expected a difference, got {:?}", other),
+        }
+    }
+
+    /// Same protocol, different parameter: not the same entry.
+    #[test]
+    fn compares_whole_entries_not_just_protocols() {
+        let card_access = infos(&["3012 060A 04007F00070202040202 020102 02010C"]);
+        let dg14 = infos(&[PACE_GM]);
+        assert!(matches!(
+            compare_card_access(&card_access, &[("DG14", &dg14)]),
+            CardAccessCheck::Differs { .. }
+        ));
+    }
+
+    /// Either signed file is enough to confirm an entry, as section 4.2 allows.
+    #[test]
+    fn either_signed_file_confirms_an_entry() {
+        let card_access = infos(&[PACE_GM, PACE_CAM]);
+        let dg14 = infos(&[PACE_GM]);
+        let card_security = infos(&[PACE_CAM]);
+        assert_eq!(
+            compare_card_access(
+                &card_access,
+                &[("DG14", &dg14), ("EF.CardSecurity", &card_security)]
+            ),
+            CardAccessCheck::Matches {
+                sources: vec!["DG14".to_string(), "EF.CardSecurity".to_string()],
+                exempt: vec![],
+            }
+        );
+    }
+
+    /// TR-03110 keeps PrivilegedTerminalInfo out of every file a reader without
+    /// privileged access can open, so its absence is expected, as on a German
+    /// residence permit. It is reported as exempt rather than unconfirmed.
+    #[test]
+    fn does_not_expect_privileged_terminal_info_to_be_repeated() {
+        const PRIVILEGED_TERMINAL: &str =
+            "3020 0608 04007F0007020208 3114 3012 060A 04007F00070202030202 020102 020102";
+        let card_access = infos(&[PACE_GM, PRIVILEGED_TERMINAL]);
+        let card_security = infos(&[PACE_GM, CA_INFO]);
+        match compare_card_access(&card_access, &[("EF.CardSecurity", &card_security)]) {
+            CardAccessCheck::Matches { exempt, .. } => {
+                assert_eq!(exempt.len(), 1);
+                assert!(exempt[0].starts_with("Privileged terminal (id-PT)"));
+            }
+            other => panic!("Expected a match, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn says_so_when_there_is_nothing_to_compare_with() {
+        assert_eq!(
+            compare_card_access(&infos(&[PACE_GM]), &[]),
+            CardAccessCheck::NoSignedCopy
+        );
+    }
+
+    fn file(name: &'static str, data: Vec<u8>, hash: HashCheck) -> FileRead {
+        let dg_info = types::DATA_GROUPS
+            .iter()
+            .find(|dg_info| dg_info.name == name)
+            .unwrap();
+        return FileRead {
+            name,
+            description: dg_info.description,
+            file_id: dg_info.file_id,
+            parsed: (dg_info.parser)(&data, dg_info, false),
+            data: Some(data),
+            hash,
+            dumped: vec![],
+        };
+    }
+
+    /// A DG14 that does not match EF.SOD is not what the issuer signed, so
+    /// agreeing with it would prove nothing.
+    #[test]
+    fn ignores_a_dg14_that_does_not_match_ef_sod() {
+        let card_access = hex(&format!("3114 {}", PACE_GM));
+        let dg14 = hex(&format!("6E16 3114 {}", PACE_GM));
+        let mut warnings = vec![];
+
+        let files = vec![
+            file("EF.CardAccess", card_access.clone(), HashCheck::NotCovered),
+            file("EF.DG14", dg14.clone(), HashCheck::Matches),
+        ];
+        assert!(matches!(
+            check_card_access(&files, &mut warnings),
+            CardAccessCheck::Matches { .. }
+        ));
+        assert!(warnings.is_empty());
+
+        let files = vec![
+            file("EF.CardAccess", card_access, HashCheck::NotCovered),
+            file(
+                "EF.DG14",
+                dg14,
+                HashCheck::Mismatch {
+                    expected: vec![1],
+                    actual: vec![2],
+                },
+            ),
+        ];
+        assert_eq!(
+            check_card_access(&files, &mut warnings),
+            CardAccessCheck::NoSignedCopy
+        );
+        // And the reader is told, since the document offers PACE.
+        assert_eq!(warnings.len(), 1);
+    }
+
+    /// Nor does one that EF.SOD has no hash for, or one with no EF.SOD to check:
+    /// only a DG14 that matches is the issuer's.
+    #[test]
+    fn ignores_a_dg14_that_ef_sod_does_not_vouch_for() {
+        for hash in [HashCheck::NotCovered, HashCheck::NoSecurityObject] {
+            let files = vec![
+                file(
+                    "EF.CardAccess",
+                    hex(&format!("3114 {}", PACE_GM)),
+                    HashCheck::NotCovered,
+                ),
+                file(
+                    "EF.DG14",
+                    hex(&format!("6E16 3114 {}", PACE_GM)),
+                    hash.clone(),
+                ),
+            ];
+            let mut warnings = vec![];
+            assert_eq!(
+                check_card_access(&files, &mut warnings),
+                CardAccessCheck::NoSignedCopy,
+                "{:?}",
+                hash
+            );
+        }
+    }
+}

@@ -1,6 +1,7 @@
 package dev.sorane.send.app
 
 import android.net.Uri
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
@@ -43,6 +44,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,7 +69,7 @@ import dev.sorane.send.InboxItem
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SendAppScreen(viewModel: SendViewModel) {
+fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
     val state by viewModel.uiState.collectAsState()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -82,11 +85,11 @@ fun SendAppScreen(viewModel: SendViewModel) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Sorane Send") },
+                title = { Text("soraneSend") },
                 actions = {
                     if (selectedTab == 0) {
                         IconButton(onClick = { viewModel.refreshInbox() }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Refresh inbox")
+                            Icon(Icons.Default.Refresh, contentDescription = "受信トレイを更新")
                         }
                     }
                 },
@@ -99,19 +102,19 @@ fun SendAppScreen(viewModel: SendViewModel) {
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.Inbox, contentDescription = null) },
-                    label = { Text("Inbox") },
+                    label = { Text("受信") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null) },
-                    label = { Text("Send") },
+                    label = { Text("送信") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.Key, contentDescription = null) },
-                    label = { Text("Identity") },
+                    label = { Text("本人情報") },
                 )
             }
         },
@@ -142,6 +145,7 @@ fun SendAppScreen(viewModel: SendViewModel) {
                 )
                 2 -> IdentityTab(
                     state = state,
+                    activity = activity,
                     onUpdateRelay = { viewModel.updateRelayUrl(it) },
                     onPublishManifest = { viewModel.publishManifest() },
                     onBindAlias = { alias, name -> viewModel.bindAlias(alias, name) },
@@ -167,12 +171,12 @@ private fun InboxTab(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("No messages in inbox", style = MaterialTheme.typography.titleMedium)
+            Text("受信したメッセージはありません", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             Button(onClick = onRefresh) {
                 Icon(Icons.Default.Refresh, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Fetch Inbox")
+                Text("受信トレイを更新")
             }
         }
         return
@@ -221,7 +225,7 @@ private fun InboxTab(
                     ) {
                         if (item.payload.kind == "oid4vp.request" && payloadBody is DeliveryBody.Text) {
                             Button(onClick = { onPresentOid4vp(item.senderDid, payloadBody.text) }) {
-                                Text("Present Credential")
+                                Text("デジタル資格情報を提示")
                             }
                         }
                         if (isAcked) {
@@ -232,11 +236,11 @@ private fun InboxTab(
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("Acked", style = MaterialTheme.typography.labelLarge)
+                                Text("受領済み", style = MaterialTheme.typography.labelLarge)
                             }
                         } else {
                             OutlinedButton(onClick = { onAck(item.envelopeId) }) {
-                                Text("Acknowledge (VC)")
+                                Text("受領通知を送る")
                             }
                         }
                     }
@@ -273,13 +277,13 @@ private fun SendTab(
         OutlinedTextField(
             value = recipient,
             onValueChange = { recipient = it },
-            label = { Text("Recipient (KeyHash, alias, or web:domain)") },
+            label = { Text("宛先（鍵ハッシュ・別名・web:ドメイン）") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
 
         if (state.tofuEntries.isNotEmpty()) {
-            Text("Pinned TOFU Contacts", style = MaterialTheme.typography.labelMedium)
+            Text("登録済みの宛先", style = MaterialTheme.typography.labelMedium)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -298,7 +302,7 @@ private fun SendTab(
         OutlinedTextField(
             value = messageText,
             onValueChange = { messageText = it },
-            label = { Text("Encrypted Message (X-Wing + COSE)") },
+            label = { Text("暗号化するメッセージ") },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(160.dp),
@@ -315,7 +319,7 @@ private fun SendTab(
             ) {
                 Icon(Icons.Default.AttachFile, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Send File")
+                Text("ファイルを送る")
             }
             Button(
                 onClick = {
@@ -327,7 +331,7 @@ private fun SendTab(
             ) {
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("Send Text")
+                Text("メッセージを送る")
             }
         }
     }
@@ -336,6 +340,7 @@ private fun SendTab(
 @Composable
 private fun IdentityTab(
     state: SendUiState,
+    activity: ComponentActivity,
     onUpdateRelay: (String) -> Unit,
     onPublishManifest: () -> Unit,
     onBindAlias: (String, String?) -> Unit,
@@ -357,7 +362,7 @@ private fun IdentityTab(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Cryptographic Identity (ES256 + X-Wing)", style = MaterialTheme.typography.titleSmall)
+                Text("暗号鍵（ES256 + X-Wing）", style = MaterialTheme.typography.titleSmall)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "KeyHash: ${state.keyHash}",
@@ -386,7 +391,7 @@ private fun IdentityTab(
         OutlinedTextField(
             value = relayInput,
             onValueChange = { relayInput = it },
-            label = { Text("Relay Base URL") },
+            label = { Text("リレーの URL") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
@@ -395,31 +400,39 @@ private fun IdentityTab(
                 onClick = { onUpdateRelay(relayInput) },
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Save Relay")
+                Text("リレーを保存")
             }
             Button(
                 onClick = onPublishManifest,
                 enabled = !state.isLoading,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Publish Manifest")
+                Text("宛先情報を公開")
             }
         }
 
         HorizontalDivider()
 
-        Text("Bind Directory Alias", style = MaterialTheme.typography.titleSmall)
+        PhysicalCardPanel(activity)
+        val uriHandler = LocalUriHandler.current
+        TextButton(onClick = { uriHandler.openUri("https://send.sorane.dev/android/privacy/") }) {
+            Text("プライバシーポリシー")
+        }
+
+        HorizontalDivider()
+
+        Text("宛先検索用の別名", style = MaterialTheme.typography.titleSmall)
         OutlinedTextField(
             value = aliasInput,
             onValueChange = { aliasInput = it },
-            label = { Text("Alias (e.g. alice)") },
+            label = { Text("別名（例 alice）") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
         OutlinedTextField(
             value = displayNameInput,
             onValueChange = { displayNameInput = it },
-            label = { Text("Display Name (optional)") },
+            label = { Text("表示名（任意）") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
@@ -428,7 +441,7 @@ private fun IdentityTab(
             enabled = aliasInput.isNotBlank() && !state.isLoading,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Bind Alias")
+            Text("別名を登録")
         }
     }
 }

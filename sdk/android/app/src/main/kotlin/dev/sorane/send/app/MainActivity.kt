@@ -14,7 +14,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 val vm: SendViewModel = viewModel()
-                SendAppScreen(vm)
+                SendAppScreen(vm, this@MainActivity)
             }
         }
     }

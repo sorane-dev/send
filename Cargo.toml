@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/vendor/passauf"]
 members = [
   "crates/send-types",
   "crates/send-crypto",
