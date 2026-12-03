@@ -28,7 +28,11 @@ jobs:
         run: |
           swift test --package-path sdk/ios/SendKit --filter SendClientTests
           swift test --package-path sdk/ios/SendKit --filter PortraitVaultCipherTests
-          swift test --package-path sdk/ios/SendKit --filter PhysicalCardTests
+          if ! swift test --package-path sdk/ios/SendKit --filter PhysicalCardTests; then
+            TEST_BUNDLE="$(swift build --package-path sdk/ios/SendKit --show-bin-path)/SendKitPackageTests.xctest"
+            xcrun lldb -b -o "run -XCTest SendKitTests.PhysicalCardTests $TEST_BUNDLE" -o "bt" -- "$(xcrun --find xctest)" || true
+            exit 1
+          fi
       - name: Build SwiftUI SendApp
         run: swift build --package-path sdk/ios/SendApp
       - name: Upload SendCryptoFfi.xcframework artifact
