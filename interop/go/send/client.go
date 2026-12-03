@@ -714,3 +714,310 @@ func (c *Client) DownloadBlob(ctx context.Context, authKey *ES256SigningKey, blo
 	}
 	return body, nil
 }
+
+// PublishSignedManifest registers a pre-signed EndpointManifest at PUT /manifests/:key_hash.
+func (c *Client) PublishSignedManifest(ctx context.Context, manifest *EndpointManifest) error {
+	if manifest == nil {
+		return errors.New("send: nil manifest")
+	}
+	bucket, err := KeyHashFromDid(manifest.SubjectDID)
+	if err != nil {
+		return err
+	}
+	body, err := marshalJSONNoEscape(manifest)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.RelayBase+"/manifests/"+bucket, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("content-type", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	return readJSONResponse(resp, nil)
+}
+
+// SubmitKeySuccession submits a dual-signed KeySuccessionCert to POST /manifests/:old_key_hash/succeed.
+func (c *Client) SubmitKeySuccession(ctx context.Context, oldRoot *ES256SigningKey, cert *KeySuccessionCert) (map[string]any, error) {
+	if oldRoot == nil || cert == nil {
+		return nil, errors.New("send: oldRoot and cert are required")
+	}
+	oldBucket, err := oldRoot.KeyHash()
+	if err != nil {
+		return nil, err
+	}
+	headers, err := c.BuildChallengeHeaders(ctx, oldRoot)
+	if err != nil {
+		return nil, err
+	}
+	body, err := marshalJSONNoEscape(cert)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.RelayBase+"/manifests/"+oldBucket+"/succeed", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = headers
+	req.Header.Set("content-type", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := readJSONResponse(resp, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ExchangeDelegatedSession exchanges an AgentDelegationCredential + agent challenge signature
+// for a short-lived scoped Bearer token at POST /auth/session (Profile E).
+func (c *Client) ExchangeDelegatedSession(
+	ctx context.Context,
+	agent *ES256SigningKey,
+	principalDID string,
+	delegationVC *AgentDelegationCredential,
+	requestedScopes []string,
+) (*DelegatedSessionInfo, error) {
+	if agent == nil || delegationVC == nil {
+		return nil, errors.New("send: agent key and delegation VC are required")
+	}
+	bucket, err := KeyHashFromDid(principalDID)
+	if err != nil {
+		return nil, err
+	}
+	actorBucket, err := agent.KeyHash()
+	if err != nil {
+		return nil, err
+	}
+	chURL := fmt.Sprintf("%s/challenge?recipient_bucket=%s", c.RelayBase, url.QueryEscape(bucket))
+	chReq, err := http.NewRequestWithContext(ctx, http.MethodGet, chURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	chResp, err := c.httpClient().Do(chReq)
+	if err != nil {
+		return nil, err
+	}
+	var ch struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := readJSONResponse(chResp, &ch); err != nil {
+		return nil, err
+	}
+	if ch.Nonce == "" {
+		return nil, errors.New("send: relay returned empty challenge nonce")
+	}
+	payload := []byte(ch.Nonce + ":" + bucket + ":" + actorBucket)
+	kid := principalDID + delegationVC.CredentialSubject.SigningKeyID
+	sig, err := SignCOSE1(payload, agent, kid, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	reqObj := map[string]any{
+		"did":            principalDID,
+		"actor_did":      agent.DID,
+		"signing_key_id": delegationVC.CredentialSubject.SigningKeyID,
+		"nonce":          ch.Nonce,
+		"sig":            b64url.EncodeToString(sig),
+		"delegation_vc":  delegationVC,
+	}
+	if len(requestedScopes) > 0 {
+		reqObj["requested_scopes"] = requestedScopes
+	}
+	reqBody, err := marshalJSONNoEscape(reqObj)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.RelayBase+"/auth/session", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("content-type", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var info DelegatedSessionInfo
+	if err := readJSONResponse(resp, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// FetchInboxWithToken fetches and decrypts Principal's inbox using a scoped delegated Bearer token.
+func (c *Client) FetchInboxWithToken(
+	ctx context.Context,
+	accessToken, principalDID string,
+	sinceMs int64,
+	keys ...*EncryptionKey,
+) ([]InboxItem, error) {
+	var (
+		cursor string
+		seen   = make(map[string]struct{})
+		out    []InboxItem
+		nowSec = time.Now().Unix()
+	)
+	for {
+		u, err := url.Parse(c.RelayBase + "/inbox")
+		if err != nil {
+			return nil, err
+		}
+		q := u.Query()
+		if sinceMs > 0 {
+			q.Set("since", strconv.FormatInt(sinceMs, 10))
+		}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		u.RawQuery = q.Encode()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("authorization", "Bearer "+accessToken)
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Items []struct {
+				EnvelopeID string `json:"envelope_id"`
+				Envelope   string `json:"envelope"`
+				ReceivedAt int64  `json:"received_at"`
+			} `json:"items"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := readJSONResponse(resp, &page); err != nil {
+			return nil, err
+		}
+		for _, it := range page.Items {
+			opened, err := OpenDeliveryEnvelopeString(it.Envelope, OpenEnvelopeOptions{
+				RecipientKeys: keys,
+				RecipientDID:  principalDID,
+				NowSec:        nowSec,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("send: failed to open envelope %s: %w", it.EnvelopeID, err)
+			}
+			out = append(out, InboxItem{
+				EnvelopeID:  opened.EnvelopeID,
+				SenderDID:   opened.SenderDID,
+				DocID:       opened.DocID,
+				ContentType: opened.ContentType,
+				IssuedAt:    opened.IssuedAt,
+				ReceivedAt:  it.ReceivedAt,
+				PayloadRaw:  opened.PayloadRaw,
+			})
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		if len(page.NextCursor) > maxCursorLen || len(seen) >= maxInboxPages {
+			return nil, errors.New("send: invalid or excessive inbox pagination")
+		}
+		if _, dup := seen[page.NextCursor]; dup {
+			return nil, errors.New("send: duplicate inbox pagination cursor")
+		}
+		seen[page.NextCursor] = struct{}{}
+		cursor = page.NextCursor
+	}
+	return out, nil
+}
+
+// SubmitEnvelopeWithToken submits raw COSE_Encrypt bytes using a delegated Bearer token.
+func (c *Client) SubmitEnvelopeWithToken(
+	ctx context.Context,
+	relayBase, recipientBucket string,
+	coseBytes []byte,
+	accessToken string,
+) (*SendResult, error) {
+	if err := ValidateDigest32(recipientBucket); err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(relayBase, "/")
+	if base == "" {
+		base = c.RelayBase
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/submit", bytes.NewReader(coseBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("content-type", "application/cose")
+	req.Header.Set("x-delivery-recipient-bucket", recipientBucket)
+	req.Header.Set("authorization", "Bearer "+accessToken)
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		SubmissionReceipt *DeliveryReceiptCredential `json:"submission_receipt"`
+	}
+	if err := readJSONResponse(resp, &raw); err != nil {
+		return nil, err
+	}
+	return &SendResult{
+		EnvelopeID:        SHA256Hex(coseBytes),
+		SubmissionReceipt: raw.SubmissionReceipt,
+	}, nil
+}
+
+// AckEnvelopeAsAgent ACKs an envelope using a delegated Bearer token and an agent-signed RecipientReceiptCredential.
+func (c *Client) AckEnvelopeAsAgent(
+	ctx context.Context,
+	accessToken string,
+	agent *ES256SigningKey,
+	principalDID, delegationDigest, envelopeID string,
+) (*AckResult, error) {
+	if agent == nil {
+		return nil, errors.New("send: nil agent key")
+	}
+	vc, err := IssueReceiptCredential(
+		"RecipientReceiptCredential",
+		map[string]any{
+			"id":                 principalDID,
+			"envelope_id":        envelopeID,
+			"recipient_did":      principalDID,
+			"acted_on_behalf_of": principalDID,
+			"actor_did":          agent.DID,
+			"actor_type":         ActorTypeAiAgent,
+			"delegation_digest":  delegationDigest,
+			"receipt_level":      "agent_accepted",
+		},
+		agent,
+		time.Now().UTC().Format(time.RFC3339),
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+	body, err := marshalJSONNoEscape(map[string]any{
+		"envelope_ids": []string{envelopeID},
+		"recipient_receipts": map[string]*DeliveryReceiptCredential{
+			envelopeID: vc,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.RelayBase+"/inbox/ack", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("authorization", "Bearer "+accessToken)
+	req.Header.Set("content-type", "application/json")
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var out AckResult
+	if err := readJSONResponse(resp, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

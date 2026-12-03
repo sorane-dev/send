@@ -1019,13 +1019,17 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 }
 
 type OpenEnvelopeOptions struct {
-	RecipientKeys     []*EncryptionKey
-	RecipientDID      string
-	ExpectedSenderDID string
-	SenderManifest    *EndpointManifest
-	DocSHA256         string
-	CallID            string
-	NowSec            int64 // Optional; defaults to time.Now().Unix()
+	RecipientKeys             []*EncryptionKey
+	RecipientDID              string
+	ExpectedSenderDID         string
+	SenderManifest            *EndpointManifest
+	RecipientAliases          []string
+	RecipientSubmissionPolicy *SubmissionPolicy
+	RequiredAgentAction       string
+	DocSHA256                 string
+	CallID                    string
+	NowSec                    int64 // Optional; defaults to time.Now().Unix()
+	NowMs                     int64 // Optional; defaults to NowSec*1000
 }
 
 type OpenedEnvelope struct {
@@ -1036,6 +1040,7 @@ type OpenedEnvelope struct {
 	ContentType string
 	IssuedAt    int64
 	PayloadRaw  json.RawMessage
+	Actor       *VerifiedActor
 }
 
 // OpenDeliveryEnvelopeString opens a "sdd1:<base64url>" delivery envelope string.
@@ -1266,7 +1271,10 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 	if err != nil {
 		return nil, err
 	}
-	var senderPub PublicJWK
+	var (
+		senderPub PublicJWK
+		matched   *ManifestSigningKey
+	)
 	if sign1Kid == "" || sign1Kid == senderDID+"#root" {
 		senderPub, err = PublicJWKFromDidJWK(senderDID)
 		if err != nil {
@@ -1282,7 +1290,6 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		if opts.SenderManifest.SubjectDID != senderDID {
 			return nil, fmt.Errorf("%w: sender manifest subject_did mismatch", ErrInvalidSignature)
 		}
-		var matched *ManifestSigningKey
 		for i := range opts.SenderManifest.SigningKeys {
 			sk := &opts.SenderManifest.SigningKeys[i]
 			if sk.ID == sign1Kid || senderDID+sk.ID == sign1Kid {
@@ -1338,6 +1345,41 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		}
 	}
 
+	var verifiedActor *VerifiedActor
+	if matched != nil && opts.SenderManifest != nil {
+		kid := sign1Kid
+		if kid == "" {
+			kid = matched.ID
+		}
+		verifiedActor, err = VerifyDelegatedActorForEnvelope(
+			senderDID,
+			recipientDID,
+			opts.RecipientAliases,
+			kid,
+			matched,
+			json.RawMessage(verified.Payload),
+			opts.DocSHA256,
+			opts.SenderManifest,
+			opts.RecipientSubmissionPolicy,
+			opts.RequiredAgentAction,
+			nowSec,
+			opts.NowMs,
+		)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		kid := sign1Kid
+		if kid == "" {
+			kid = senderDID + "#root"
+		}
+		verifiedActor = &VerifiedActor{
+			Kind:         ActorTypePrincipal,
+			PrincipalDID: senderDID,
+			SigningKeyID: kid,
+		}
+	}
+
 	return &OpenedEnvelope{
 		EnvelopeID:  envelopeID,
 		SenderDID:   senderDID,
@@ -1346,5 +1388,6 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		ContentType: contentType,
 		IssuedAt:    issuedAt,
 		PayloadRaw:  json.RawMessage(verified.Payload),
+		Actor:       verifiedActor,
 	}, nil
 }

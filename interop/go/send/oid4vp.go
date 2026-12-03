@@ -1050,3 +1050,130 @@ func (s *OID4VPVerifierSession) VerifyAndConsumeWithIACARoots(
 		s.AllowedClaims,
 	)
 }
+
+// SignOID4VPRequestJWT signs an OpenID4VP 1.0 JAR (RFC 9101) Request Object with ES256 (`typ: "oauth-authz-req+jwt"`).
+func SignOID4VPRequestJWT(
+	signer *ES256SigningKey,
+	clientID, nonce, dcqlQueryJSON, responseURI string,
+	ephemeralJWK *PublicJWK,
+	statutory *StatutoryBasis,
+	nowSec, ttlSec int64,
+) (string, error) {
+	if signer == nil || signer.PrivateKey == nil {
+		return "", errors.New("send: nil JAR signing key")
+	}
+	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(nonce) == "" {
+		return "", errors.New("send: client_id and nonce are required")
+	}
+	var dcqlObj any
+	if err := json.Unmarshal([]byte(dcqlQueryJSON), &dcqlObj); err != nil {
+		return "", fmt.Errorf("send: invalid dcql_query_json: %w", err)
+	}
+	if nowSec == 0 {
+		nowSec = time.Now().Unix()
+	}
+	if ttlSec <= 0 {
+		ttlSec = 300
+	}
+
+	header := map[string]any{
+		"alg": "ES256",
+		"typ": "oauth-authz-req+jwt",
+		"kid": signer.DID + "#root",
+		"jwk": signer.PublicJWK,
+	}
+	claims := map[string]any{
+		"iss":           signer.DID,
+		"client_id":     clientID,
+		"response_type": "vp_token",
+		"response_mode": "dc_api.jwt",
+		"nonce":         nonce,
+		"dcql_query":    dcqlObj,
+		"iat":           nowSec,
+		"exp":           nowSec + ttlSec,
+	}
+	if responseURI != "" {
+		claims["response_uri"] = responseURI
+	}
+	if ephemeralJWK != nil {
+		claims["client_metadata"] = map[string]any{
+			"jwks": map[string]any{
+				"keys": []PublicJWK{*ephemeralJWK},
+			},
+			"encrypted_response_enc_values_supported": []string{"A256GCM", "A128GCM"},
+		}
+	}
+	if statutory != nil {
+		if err := statutory.Validate(); err != nil {
+			return "", err
+		}
+		claims["statutory_basis"] = statutory
+	}
+
+	hdrBytes, err := marshalJSONNoEscape(header)
+	if err != nil {
+		return "", err
+	}
+	payloadBytes, err := marshalJSONNoEscape(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payloadBytes)
+	digest := sha256.Sum256([]byte(signingInput))
+	r, s, err := ecdsa.Sign(rand.Reader, signer.PrivateKey, digest[:])
+	if err != nil {
+		return "", err
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// VerifyOID4VPRequestJWT verifies an ES256 JAR (`oauth-authz-req+jwt`) against expectedSignerDID and returns parsed claims.
+func VerifyOID4VPRequestJWT(jwtCompact, expectedSignerDID string, nowSec int64) (map[string]any, error) {
+	parts := strings.Split(jwtCompact, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("send: expected 3-part compact JWS")
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("send: invalid JWS header encoding")
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return nil, err
+	}
+	if hdr.Alg != "ES256" || hdr.Typ != "oauth-authz-req+jwt" {
+		return nil, fmt.Errorf("send: unexpected JAR header alg=%q typ=%q", hdr.Alg, hdr.Typ)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(sigBytes) != 64 {
+		return nil, ErrInvalidSignature
+	}
+	pubJWK, err := PublicJWKFromDidJWK(expectedSignerDID)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyES256(pubJWK, []byte(parts[0]+"."+parts[1]), sigBytes); err != nil {
+		return nil, err
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("send: invalid JWS payload encoding")
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, err
+	}
+	if nowSec == 0 {
+		nowSec = time.Now().Unix()
+	}
+	if exp, ok := claims["exp"].(float64); ok && int64(exp) <= nowSec {
+		return nil, ErrExpired
+	}
+	return claims, nil
+}

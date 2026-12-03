@@ -393,3 +393,135 @@ type DeliveryReceiptCredential struct {
 	Evidence          map[string]any `json:"evidence,omitempty"`
 	Proof             ReceiptProof   `json:"proof"`
 }
+
+const (
+	AuditSchemaV2    = "sorane.delivery.audit.v2"
+	ApprovalSchemaV1 = "sorane.delivery.approval.v1"
+	GenesisAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+	ActorTypePrincipal  = "principal"
+	ActorTypeAiAgent    = "ai_agent"
+	ActorTypeServiceBot = "service_bot"
+
+	DelegationScopeInboxRead                      = "inbox:read"
+	DelegationScopeInboxAck                       = "inbox:ack"
+	DelegationScopeBlobDownload                   = "blob:download"
+	DelegationScopeBlobUpload                     = "blob:upload"
+	DelegationScopeEnvelopeDraft                  = "envelope:draft"
+	DelegationScopeEnvelopeSend                   = "envelope:send"
+	DelegationScopeThreadRead                     = "thread:read"
+	DelegationScopeThreadPostSubmission           = "thread:post:submission"
+	DelegationScopeThreadPostValidationReport     = "thread:post:validation_report"
+	DelegationScopeThreadPostClarificationRequest = "thread:post:clarification_request"
+	DelegationScopeThreadPostHandoff              = "thread:post:handoff"
+	DelegationScopeThreadPostAcceptance           = "thread:post:acceptance"
+	DelegationScopeNotificationRead               = "notification:read"
+	DelegationScopeOID4VPRequest                  = "oid4vp:request"
+	DelegationScopeOID4VPVerify                   = "oid4vp:verify"
+	DelegationScopeChannelEstablish               = "channel:establish"
+)
+
+type DelegationConstraints struct {
+	AllowedRecipients              []string `json:"allowed_recipients,omitempty"`
+	AllowedTargetAnchors           []string `json:"allowed_target_anchors,omitempty"`
+	AllowedPayloadKinds            []string `json:"allowed_payload_kinds,omitempty"`
+	MaxEnvelopeBytes               *int64   `json:"max_envelope_bytes,omitempty"`
+	MaxBlobBytes                   *int64   `json:"max_blob_bytes,omitempty"`
+	RequireHumanCountersignFor     []string `json:"require_human_countersign_for,omitempty"`
+	MaxDelegationDepth             *int     `json:"max_delegation_depth,omitempty"`
+	AllowStatutoryIndividualNumber *bool    `json:"allow_statutory_individual_number,omitempty"`
+	AllowedOID4VPClaims            []string `json:"allowed_oid4vp_claims,omitempty"`
+}
+
+type AgentDelegationSubject struct {
+	ID               string                     `json:"id"`
+	PrincipalDID     string                     `json:"principal_did"`
+	SigningKeyID     string                     `json:"signing_key_id"`
+	EncryptionKeyID  string                     `json:"encryption_key_id,omitempty"`
+	ActorType        string                     `json:"actor_type"`
+	AgentLabel       string                     `json:"agent_label"`
+	Scopes           []string                   `json:"scopes"`
+	Constraints      *DelegationConstraints     `json:"constraints,omitempty"`
+	MinManifestSeq   *int64                     `json:"min_manifest_seq,omitempty"`
+	ParentDelegation *AgentDelegationCredential `json:"parent_delegation,omitempty"`
+}
+
+type AgentDelegationCredential struct {
+	Context           []string               `json:"@context"`
+	ID                string                 `json:"id,omitempty"`
+	Type              []string               `json:"type"`
+	Issuer            string                 `json:"issuer"`
+	ValidFrom         string                 `json:"validFrom"`
+	ValidUntil        string                 `json:"validUntil"`
+	CredentialSubject AgentDelegationSubject `json:"credentialSubject"`
+	Proof             ReceiptProof           `json:"proof"`
+}
+
+type ApprovalAttestation struct {
+	Schema           string       `json:"schema"`
+	ApprovedBy       string       `json:"approved_by"`
+	RecipientDID     string       `json:"recipient_did"`
+	DocSHA256        string       `json:"doc_sha256"`
+	DelegationDigest string       `json:"delegation_digest"`
+	ApprovedAt       int64        `json:"approved_at"`
+	Proof            ReceiptProof `json:"proof"`
+}
+
+type ActorRuntimeMeta struct {
+	Protocol string `json:"protocol,omitempty"`
+	Client   string `json:"client,omitempty"`
+	Skill    string `json:"skill,omitempty"`
+	TaskID   string `json:"task_id,omitempty"`
+}
+
+type ActorClaim struct {
+	ActorType        string                     `json:"actor_type"`
+	ActorDID         string                     `json:"actor_did"`
+	OnBehalfOf       string                     `json:"on_behalf_of"`
+	SigningKeyID     string                     `json:"signing_key_id"`
+	DelegationDigest string                     `json:"delegation_digest"`
+	DelegationVC     *AgentDelegationCredential `json:"delegation_vc,omitempty"`
+	Runtime          *ActorRuntimeMeta          `json:"runtime,omitempty"`
+	HumanApproval    *ApprovalAttestation       `json:"human_approval,omitempty"`
+}
+
+type OrgOpenAuditEntryV2 struct {
+	Schema           string       `json:"schema"`
+	Seq              int64        `json:"seq"`
+	PrevEntryHash    string       `json:"prev_entry_hash"`
+	Action           string       `json:"action"`
+	EnvelopeID       string       `json:"envelope_id"`
+	DocID            string       `json:"doc_id"`
+	RecipientDID     string       `json:"recipient_did"`
+	OpenedByDID      string       `json:"opened_by_did"`
+	OpenedByKID      string       `json:"opened_by_kid"`
+	OnBehalfOfDID    string       `json:"on_behalf_of_did"`
+	ActorType        string       `json:"actor_type"`
+	DelegationDigest string       `json:"delegation_digest,omitempty"`
+	TaskID           string       `json:"task_id,omitempty"`
+	OpenedAt         int64        `json:"opened_at"`
+	Proof            ReceiptProof `json:"proof"`
+}
+
+type DelegatedSessionInfo struct {
+	Token            string   `json:"token"`
+	ExpiresAt        int64    `json:"expires_at"`
+	PrincipalDID     string   `json:"principal_did,omitempty"`
+	ActorDID         string   `json:"actor_did,omitempty"`
+	SigningKeyID     string   `json:"signing_key_id,omitempty"`
+	Scopes           []string `json:"scopes,omitempty"`
+	DelegationDigest string   `json:"delegation_digest,omitempty"`
+}
+
+type VerifiedActor struct {
+	Kind             string // "principal" | "delegated_agent"
+	PrincipalDID     string
+	ActorDID         string
+	ActorType        string
+	AgentLabel       string
+	SigningKeyID     string
+	DelegationDigest string
+	EffectiveScopes  []string
+	HumanApproved    bool
+	Runtime          *ActorRuntimeMeta
+}
