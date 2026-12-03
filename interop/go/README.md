@@ -17,6 +17,20 @@ a temporary destination and publish the file after the method succeeds.
 `DisableStorageBucket` manage per-account buckets on Node and Cloudflare
 Worker relays. [Storage specification](../../docs/design/custom-s3-storage.md)
 
+## Protocol Coverage
+
+In addition to Core COSE envelopes, TOFU (`tofu.go`), SSRF guards (`ssrf.go`),
+3-layer delivery receipts (`receipt.go`), and streaming S3 multipart transfers
+(`chunked.go`, `storage.go`), the Go SDK implements:
+
+- **3-tier DID & Social Graph (`social_graph.go`)**: `Invite` / `Knock` × 3-axis
+  channel establishment, multi-use invite Pairwise upgrade, COSE-signed
+  `EndorsementAttestation`, Profile E `channel:establish` proxy validation,
+  role-scoped encryption key routing, and `ContactVault` 5-state sync lattice +
+  orthogonal LWW mute ([design](../../docs/design/did-management-and-social-graph.md)).
+- **OID4VP Pull/Push verification (`oid4vp.go`)**: replay-protected nonce,
+  audience, holder key binding, and policy checks.
+
 ## Cryptography & Dependencies
 
 All cryptographic primitives use **Go 1.24 standard library packages only** (zero

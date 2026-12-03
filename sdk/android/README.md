@@ -20,9 +20,9 @@ and `disableStorageBucket`. [Storage specification](../../docs/design/custom-s3-
 
 ## Architecture
 
-- **`crates/send-crypto-ffi`**: Thin UniFFI wrapper over `send-crypto` and `send-types` (pure Rust, no network/DB dependencies).
-- **`sdk/android/send-core`**: Kotlin/JVM library implementing HTTP transport (OkHttp), Coroutines API (`SendClient`), SSRF guard (`SsrfGuard`), and `TofuVault`.
-- **`sdk/android/send-android`**: Android Library module integrating `EncryptedSharedPreferences` / Android Keystore (`AndroidSendStorage`) and JNA `.aar`.
+- **`crates/send-crypto-ffi`**: Thin UniFFI wrapper over `send-crypto` and `send-types` (pure Rust, no network/DB dependencies) exposing COSE/X-Wing, chunked AES-256-GCM, OID4VP/mdoc verification, and Profile E delegation/HITL crypto.
+- **`sdk/android/send-core`**: Kotlin/JVM library implementing HTTP transport (OkHttp), Coroutines API (`SendClient`), 3-tier DID & 2-primitive (`Invite` / `Knock`) × 3-axis Social Graph (`SocialGraph`, `ContactVault` 5-state sync lattice), Profile E delegation & HITL approval (`AgentDelegationBridge`), OID4VP/PKIX (`Oid4vpModels`, `X5ChainVerifier`), SSRF guard (`SsrfGuard`), and `TofuVault`.
+- **`sdk/android/send-android`**: Android Library module integrating `EncryptedSharedPreferences` / Android Keystore (`AndroidSendStorage`), NFC physical ID/passport reading, Passkey PRF vault, and JNA `.aar`.
 
 ## Reading physical identity documents
 

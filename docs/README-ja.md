@@ -2,17 +2,83 @@
 
 [English](../README.md) · **日本語**
 
-Sorane Send は、分散文書配信の暗号アジリティーを検証する working prototype です。本番品質には達していません。公開デモや評価環境には合成データとテスト鍵を使ってください。
+**Sorane Send は、暗号アジリティー（crypto agility）とケイパビリティーベースの分散文書配信を検証する working prototype です。** 本番品質には達していません。公開デモ・クライアント・リレーの評価には合成データとテスト鍵を使ってください。
 
-署名付き Manifest と COSE 封筒を使い、X-Wing を優先する宛先鍵の選択、P-256 へのフォールバック、異なる実装間での送受信を評価します。通常の署名は ES256 で、TypeScript では実験用の SLH-DSA と FN-DSA も扱います。
+[プロジェクトサイト・開発者ガイド（日本語）](https://send.sorane.dev/ja/) · [English site](https://send.sorane.dev) · [文書配信プロトコル設計](design/distributed-document-delivery-ja.md) · [DID 管理・Social Graph 設計](design/did-management-and-social-graph-ja.md)
 
-- [英語の開発手順・検証済みの範囲](../README.md#validation-status)
-- [文書配信プロトコル](design/distributed-document-delivery-ja.md)
+---
+
+## アーキテクチャ概要
+
+Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManifest` を共通基盤として、**識別子**・**チャネル確立**・**暗号トランスポート**・**リレー配置**を疎結合な層に分離しています。
+
+### 1. 暗号アジリティーと 3 段階データプレーン（Core）
+
+- **COSE Sign-then-Encrypt 封筒**: すべてのペイロードを `COSE_Sign1` で署名し、`COSE_Encrypt` で暗号化します。宛先 DID・文書 ID・メタデータを External AAD にバインドし、取り違えを防ぎます。
+- **耐量子優先の鍵選択**: 宛先 Manifest に利用可能な `X-Wing`（ML-KEM-768 + X25519）鍵がある場合は `X-Wing` 鍵のみに CEK をラップして HNDL 耐性を維持し、古典鍵のみの宛先には `P-256`（`ECDH-ES+HKDF-256`）へフォールバックします。既定の署名は `ES256` で、TypeScript 実装では実験的に `SLH-DSA` と `FN-DSA` も検証します（対応アルゴリズムは SDK により異なります）。
+- **3 段階ペイロード配信（Push / Pull 両対応）**: 512 KiB 以下の COSE ワンショット、10 MiB 未満の単発 S3 Presigned PUT、10 MiB 以上（または利用者別 S3 指定時）のストリーミング Multipart + チャンク AEAD を自動切替します。受信者ホスト型（Push）と送信者ホスト型（Pull / `blob_url` + 検疫・二重ハッシュ照合）の両方を扱います。
+
+### 2. 3 層 `did:jwk` モデルと一般化 Social Graph（2 プリミティブ × 3 軸）
+
+新しい DID メソッドを増やさず、また公開窓口への無差別スパムを構造的に防ぐため、単一の `did:jwk` を公開範囲とライフサイクルで 3 層に分類し、あらゆるチャネル確立を **2 プリミティブ × 3 軸**に集約しています（[詳細設計](design/did-management-and-social-graph-ja.md)）。
+
+| 層 | 役割 | 公開ディレクトリー | ライフサイクル |
+| :--- | :--- | :--- | :--- |
+| **1. Public / Anchor DID** | 受付入口・信頼アンカー（`corp:jp:*` / `web:*` / `github:*` / DNS TXT） | **公開** | 長期運用（`KeySuccessionCert`） |
+| **2. Pairwise Relationship DID** | 継続的な 1 対 1 チャネル兼スパム対策ケイパビリティーバケット | **非公開** | 相手単位でローカル `revoked` |
+| **3. Thread / Ephemeral DID** | 案件・手続き単位の時限チャネル（電子申請・マイナンバー収集・匿名相談） | **非公開** | 完了時に `archived` / 破棄 |
+
+- **Pairwise ケイパビリティーによるスパム対策と `ContactVault`**: 非公開の 256-bit バケットを相手ごとに発行するため、名簿クロール型のスパムを防ぎ、漏えい時は当該チャネルだけを `revoked` にして影響範囲を局所化できます。端末間同期には Passkey WebAuthn PRF 暗号化 Vault を用い、**5 状態 Join-Semilattice**（`revoked > archived > active > pending_verification > invited`、失効が常に勝利）と直交する LWW ミュート、通知秘匿レベル（`standard` 共有 Push / `high` バケット分離）を備えます。
+- **2 プリミティブ（`Invite` / `Knock`）× 3 軸**:
+  1. **確立プリミティブ**: **`Invite`**（使用回数・期限付き `ChannelInvitation`。`max_uses > 1` の避難所・イベント QR 等は `channel.invite-upgrade` で応答者ごとの Pairwise DID へ昇格）または **`Knock`**（公開 Anchor の `submission_policy` を通過し、認証付きで専用チャネルへ昇格）。
+  2. **信頼ブートストラップ（直交ガード）**: OOB / なし、Anchor 署名、第三者紹介（`EndorsementAttestation`・信頼格上げ禁止）、**代理委任証明**（Profile E `AgentDelegationCredential` に `channel:establish` と `allowed_target_anchors` を統合）、OID4VP / 属性 VC。
+  3. **運用パラメータ**: `kind`（`relationship` | `thread`）、`key_scope`（`personal` | `org_duty` | `role_restricted`）、`privacy_tier`（`standard` | `high`）。
+
+この単一モデルにより、個人チャット、避難所・イベント掲示 QR、住民からの電子申請、**組織起点のマイナンバー収集**（`Invite` + Anchor 署名 + OID4VP + `role_restricted: ["pii_officer"]`）、B2B 取引、匿名相談・内部通報、士業・家族・AI による代理申請（`role: "principal"` 鍵の必須バインドと非対称ルーティング）を統一的に扱います。
+
+### 3. Core + Optional Profiles（A〜E）
+
+リレー API（`/api/delivery/v1`）は **Core** のみから相互運用でき、必要なプロファイルを独立して追加できます。
+
+| 層 | 機能 | 主なエンドポイント・要素 |
+| :--- | :--- | :--- |
+| **Core（必須）** | `did:jwk`、署名付き `EndpointManifest`、COSE 封筒、Inbox、Push/Pull S3 Presign & チャンク AEAD Multipart | `/challenge`, `/auth/session`, `/manifests/*`, `/submit`, `/inbox`, `/inbox/ack`, `/blobs/*` |
+| **Social Graph** | 3 層 DID、`Invite` / `Knock` 確立、`ContactVault` 5 状態同期 Lattice、Pairwise スパム対策、ロール限定鍵 | `ChannelInvitation`, `channel.knock`, `channel.accept`, `channel.invite-upgrade`, `EndorsementAttestation` |
+| **Profile A: Directory** | 公開・テナント限定 Blind エイリアス解決、OIDC/VC バインディング、TOFU Vault | `/aliases/bind`, `/aliases/resolve` |
+| **Profile B: Realtime & Signaling** | 生バイナリ COSE WebSocket（DO Hibernation）、SSE フォールバック、Web Push / CloudEvents Webhook、WebRTC シグナリング | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` |
+| **Profile C: eDelivery & Workflow** | 3 層送達証跡 VC（受付・引渡・受領）と審査ステータス遷移を伴う業務スレッド | `/receipts/:envelope_id`, `/threads*` |
+| **Profile D: Identity Authz** | OID4VCI（VC 交付）と OID4VP（SD-JWT VC / ISO 18013-5 mdoc による Pull 認可・Push 窓口書込制限） | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp`, `x-delivery-oid4vp` |
+| **Profile E: Agent Delegation & Audit** | スコープ縮小付き `AgentDelegationCredential`（`channel:establish` 統合）、`seq++` 即時失効、Passkey HITL `ApprovalAttestation`、改ざん検知監査チェーン v2 | `/auth/session`（委任セッション）, `agent.approval.*`, CLI / MCP / Skills |
+
+### 4. クロススタック実装
+
+| 実装 | パス | 範囲 |
+| :--- | :--- | :--- |
+| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/firebase`](../deploy/firebase) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・Cloudflare Worker/DO/R2・Firebase アダプター |
+| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite リレー、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` 含む）、UniFFI バインディング |
+| **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph |
+| **Android / Kotlin SDK・アプリ** | [`sdk/android/`](../sdk/android) | Kotlin/Coroutines SDK、Compose アプリ、NFC IC 書類/旅券読取、Passkey PRF Vault、OID4VP/DC API、Social Graph、Profile E HITL |
+| **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
+| **Web PWA** | [`site/app/`](../site/app/index.html) | `dist/app/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル） |
+| **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー、委任管理 CLI、7 種の運用 Skill |
+| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 11 モジュール（`SocialGraph.lean` の 25 定理を含む zero-`sorry` 証明） |
+
+---
+
+## 検証済みの範囲
+
+- Lean 4 により 11 モジュールで主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・Dolev-Yao 攻撃者耐性・チャンク AEAD・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理）をモデル上で機械検証しています。
+- 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
+- 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
+
+## 設計書・仕様一覧
+
+- [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)
+- [DID 管理モデル・Pairwise Spam 対策・Social Graph 設計書](design/did-management-and-social-graph-ja.md)
+- [DID 名前解決設計書](design/did-name-resolution-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
-- [DID 名前解決](design/did-name-resolution-ja.md)
-- [DID 管理モデル・Pairwise Spam 対策・Social Graph](design/did-management-and-social-graph-ja.md)
-- [エージェント委任と MCP](design/agent-delegation-and-mcp-ja.md)
-- [Lean モデル](formal/delivery/README-ja.md)
-- [SBOM・CBOM・来歴証明](security/slsa-sbom-cbom-ja.md)
-
-模擬 S3 では TypeScript・Go・Rust 間の 6 MiB 転送を照合しました。実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧、独立したセキュリティーレビューは今後の検証対象です。
+- [OID4VP / ISO 18013-5 mdoc & Digital Credentials API（英語）](design/oid4vp-mdoc-dc-api.md)
+- [エージェント委任・CLI・MCP・Skills 設計書](design/agent-delegation-and-mcp-ja.md)
+- [Relay OpenAPI 3.1](schemas/delivery-relay-v1.openapi.json) · [Protocol JSON Schema](schemas/delivery-protocol-v2.schema.json)
+- [Lean 4 形式検証スイート](formal/delivery/README-ja.md)
+- [SBOM・CBOM・SLSA 来歴証明](security/slsa-sbom-cbom-ja.md)
