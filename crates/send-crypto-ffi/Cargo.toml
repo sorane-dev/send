@@ -15,7 +15,7 @@ path = "src/bin/uniffi-bindgen.rs"
 [dependencies]
 send-types = { version = "0.1.0", path = "../send-types" }
 send-crypto = { version = "0.1.0", path = "../send-crypto" }
-uniffi = { version = "0.28", features = ["cli"] }
+uniffi = { version = "0.33", features = ["cli"] }
 ciborium = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
