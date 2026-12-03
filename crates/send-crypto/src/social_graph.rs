@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! DID Management Model, Pairwise Anti-Spam, Social Graph (2-primitive x 3-axis),
-//! and Delegation integration.
+//! and unified Profile E Delegation integration.
 //! Matches:
 //!   - `docs/design/did-management-and-social-graph.md`
 //!   - `docs/formal/delivery/DeliverySpec/SocialGraph.lean`
@@ -9,10 +9,12 @@ use crate::cose::{
     CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did, sign_cose_sign1,
     sign_manifest, verify_cose_sign1, verify_signed_manifest,
 };
+use crate::delegation::verify_delegation_credential;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
 use send_types::{
-    DidJwk, EndpointManifest, KeyHash, ManifestEncryptionKey, RelayEndpoint, TrustLevel,
+    AgentDelegationCredential, DelegationScope, DidJwk, EncryptionKeyRole, EncryptionKeyStatus,
+    EndpointManifest, KeyHash, ManifestEncryptionKey, RelayEndpoint, TrustLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,24 +34,34 @@ pub enum SocialGraphError {
     MissingAnchorAttestation,
     #[error("anchor trust level must not be self_asserted")]
     UnverifiedAnchorTrust,
+    #[error("missing endorsement attestation")]
+    MissingEndorsementAttestation,
     #[error("endorser channel is not active")]
     InactiveEndorserChannel,
+    #[error("endorser did does not match active introducer channel")]
+    EndorserDidMismatch,
+    #[error("multi-use invite upgrade must allocate a distinct pairwise channel did")]
+    MultiUseUpgradeSameChannel,
+    #[error("multi-use invite upgrade nonce or inviter mismatch")]
+    MultiUseUpgradeMismatch,
     #[error("submission policy rejected")]
     SubmissionPolicyRejected,
     #[error("sensitive knock rejected for unverified target")]
     SensitiveKnockUnverifiedTarget,
+    #[error("responder did does not match target anchor did")]
+    ResponderTargetAnchorMismatch,
     #[error("knock session id mismatch")]
     KnockIdMismatch,
     #[error("initiator did mismatch")]
     InitiatorDidMismatch,
-    #[error("delegation scope missing")]
+    #[error("delegation verification failed: {0}")]
+    DelegationInvalid(String),
+    #[error("delegation scope channel:establish missing")]
     DelegationScopeMissing,
-    #[error("delegation actor mismatch")]
-    DelegationActorMismatch,
-    #[error("delegation target anchor mismatch")]
+    #[error("delegation target anchor not allowed")]
     DelegationTargetAnchorMismatch,
-    #[error("delegation outside validity window")]
-    DelegationOutsideValidityWindow,
+    #[error("proxy channel manifest must bind an active role=\"principal\" encryption key")]
+    MissingPrincipalEncryptionKey,
     #[error("delegate cannot perform root-only channel operation")]
     DelegateForbiddenRootOp,
     #[error("pairwise bucket already bound to another active channel")]
@@ -87,15 +99,22 @@ pub enum PrivacyTier {
     High,
 }
 
+/// Monotonic 5-state channel lifecycle (`MuteState` is tracked orthogonally via LWW).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelStatus {
     Invited,
     PendingVerification,
     Active,
-    Muted,
     Archived,
     Revoked,
+}
+
+/// Orthogonal Last-Write-Wins mute state decoupled from monotonic `ChannelStatus`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct MuteState {
+    pub muted: bool,
+    pub updated_at: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -141,6 +160,13 @@ pub struct AnchorAttestation {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EndorsementAttestation {
+    pub endorser_did: DidJwk,
+    pub endorser_channel_id: String,
+    pub proof: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ChannelInvitation {
     pub schema: String,
     pub invite_nonce: String,
@@ -157,21 +183,24 @@ pub struct ChannelInvitation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endorser_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endorsement_attestation: Option<EndorsementAttestation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_oid4vp: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_vc_types: Vec<String>,
     pub proof: String,
 }
 
+/// Per-responder Pairwise upgrade returned when accepting a multi-use (`max_uses > 1`) invite.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct ChannelDelegationGrant {
+pub struct ChannelInviteUpgradeResponse {
     pub schema: String,
-    pub principal_did: DidJwk,
-    pub actor_did: DidJwk,
-    pub allowed_target_anchor: DidJwk,
-    pub allow_channel_establish: bool,
-    pub valid_from: u64,
-    pub valid_until: u64,
+    pub invite_nonce: String,
+    pub inviter_channel_did: DidJwk,
+    pub upgraded_channel_did: DidJwk,
+    pub upgraded_manifest: EndpointManifest,
+    pub responder_channel_did: DidJwk,
+    pub issued_at: u64,
     pub proof: String,
 }
 
@@ -186,7 +215,7 @@ pub struct ChannelKnockRequest {
     pub is_sensitive: bool,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation_grant: Option<ChannelDelegationGrant>,
+    pub delegation_vc: Option<AgentDelegationCredential>,
     pub proof: String,
 }
 
@@ -216,9 +245,13 @@ pub struct ChannelEntry {
     pub contact_id: String,
     pub did: DidJwk,
     pub bucket: KeyHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_did: Option<DidJwk>,
     pub kind: ChannelKind,
     pub establishment: EstablishmentPrimitive,
     pub status: ChannelStatus,
+    #[serde(default)]
+    pub mute: MuteState,
     pub privacy_tier: PrivacyTier,
     pub key_scope: KeyScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +309,37 @@ fn canonical_anchor_binding_bytes(
     serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
 }
 
+fn canonical_endorsement_binding_bytes(
+    inv: &ChannelInvitation,
+    endorser_did: &DidJwk,
+    endorser_channel_id: &str,
+) -> Result<Vec<u8>, SocialGraphError> {
+    let payload = serde_json::json!({
+        "schema": "sorane.delivery.channel.invite.endorsement.v1",
+        "endorser_did": endorser_did.as_str(),
+        "endorser_channel_id": endorser_channel_id,
+        "invite_nonce": inv.invite_nonce,
+        "inviter_channel_did": inv.inviter_channel_did.as_str(),
+        "expires_at": inv.expires_at,
+    });
+    serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
+}
+
+fn canonical_multi_use_upgrade_bytes(
+    upg: &ChannelInviteUpgradeResponse,
+) -> Result<Vec<u8>, SocialGraphError> {
+    let payload = serde_json::json!({
+        "schema": upg.schema,
+        "invite_nonce": upg.invite_nonce,
+        "inviter_channel_did": upg.inviter_channel_did.as_str(),
+        "upgraded_channel_did": upg.upgraded_channel_did.as_str(),
+        "upgraded_manifest_proof": upg.upgraded_manifest.proof,
+        "responder_channel_did": upg.responder_channel_did.as_str(),
+        "issued_at": upg.issued_at,
+    });
+    serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
+}
+
 fn canonical_knock_bytes(req: &ChannelKnockRequest) -> Result<Vec<u8>, SocialGraphError> {
     let payload = serde_json::json!({
         "schema": req.schema,
@@ -286,7 +350,7 @@ fn canonical_knock_bytes(req: &ChannelKnockRequest) -> Result<Vec<u8>, SocialGra
         "target_anchor_did": req.target_anchor_did.as_str(),
         "is_sensitive": req.is_sensitive,
         "created_at": req.created_at,
-        "delegation_proof": req.delegation_grant.as_ref().map(|g| g.proof.as_str()),
+        "delegation_proof": req.delegation_vc.as_ref().map(|vc| vc.proof.proof_value.as_str()),
     });
     serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
 }
@@ -306,19 +370,6 @@ fn canonical_upgrade_bytes(
     serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
 }
 
-fn canonical_delegation_bytes(grant: &ChannelDelegationGrant) -> Result<Vec<u8>, SocialGraphError> {
-    let payload = serde_json::json!({
-        "schema": grant.schema,
-        "principal_did": grant.principal_did.as_str(),
-        "actor_did": grant.actor_did.as_str(),
-        "allowed_target_anchor": grant.allowed_target_anchor.as_str(),
-        "allow_channel_establish": grant.allow_channel_establish,
-        "valid_from": grant.valid_from,
-        "valid_until": grant.valid_until,
-    });
-    serde_json::to_vec(&payload).map_err(|e| SocialGraphError::Crypto(e.to_string()))
-}
-
 pub struct CreatedInvitation {
     pub invitation: ChannelInvitation,
     pub signing_key: Es256SigningKeyPair,
@@ -334,11 +385,41 @@ pub fn create_channel_invitation(
     max_uses: u32,
     now_sec: u64,
     anchor_signer: Option<(&Es256SigningKeyPair, Option<String>)>,
-    endorser_channel_id: Option<String>,
+    endorser_signer: Option<(&Es256SigningKeyPair, String)>,
+    encryption_key_roles: Option<&[(&str, EncryptionKeyRole)]>,
 ) -> Result<CreatedInvitation, SocialGraphError> {
     let signing_key = Es256SigningKeyPair::generate()?;
-    let enc_key = EncryptionPrivateKey::generate_xwing("#enc-1");
     let bucket = key_hash_from_did(&signing_key.did)?;
+
+    let encryption_keys: Vec<ManifestEncryptionKey> = match encryption_key_roles {
+        Some(specs) if !specs.is_empty() => specs
+            .iter()
+            .map(|(kid, role)| {
+                let enc_key = EncryptionPrivateKey::generate_xwing(*kid);
+                ManifestEncryptionKey {
+                    id: enc_key.id().to_string(),
+                    alg: enc_key.alg_name().to_string(),
+                    status: Some(EncryptionKeyStatus::Active),
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: Some(*role),
+                    public_key_jwk: enc_key.public_jwk().clone(),
+                }
+            })
+            .collect(),
+        _ => {
+            let enc_key = EncryptionPrivateKey::generate_xwing("#enc-1");
+            vec![ManifestEncryptionKey {
+                id: enc_key.id().to_string(),
+                alg: enc_key.alg_name().to_string(),
+                status: Some(EncryptionKeyStatus::Active),
+                decrypt_only_until: None,
+                holder_label: None,
+                role: None,
+                public_key_jwk: enc_key.public_jwk().clone(),
+            }]
+        }
+    };
 
     let unsigned_manifest = EndpointManifest {
         schema: "sorane.delivery.manifest.v2".into(),
@@ -346,15 +427,7 @@ pub fn create_channel_invitation(
         seq: 1,
         updated_at: now_sec,
         expires_at: now_sec + ttl_seconds.max(60),
-        encryption_keys: vec![ManifestEncryptionKey {
-            id: enc_key.id().to_string(),
-            alg: enc_key.alg_name().to_string(),
-            status: None,
-            decrypt_only_until: None,
-            holder_label: None,
-            role: None,
-            public_key_jwk: enc_key.public_jwk().clone(),
-        }],
+        encryption_keys,
         signing_keys: Vec::new(),
         successor: None,
         submission_policy: None,
@@ -363,6 +436,7 @@ pub fn create_channel_invitation(
     };
     let manifest = sign_manifest(unsigned_manifest, &signing_key)?;
 
+    let endorser_channel_id = endorser_signer.as_ref().map(|(_, cid)| cid.clone());
     let mut inv = ChannelInvitation {
         schema: "sorane.delivery.channel.invite.v1".into(),
         invite_nonce: random_hex(16),
@@ -374,8 +448,9 @@ pub fn create_channel_invitation(
         max_uses: max_uses.max(1),
         requires_verified_anchor: anchor_signer.is_some(),
         anchor_attestation: None,
-        requires_endorsement: endorser_channel_id.is_some(),
-        endorser_channel_id,
+        requires_endorsement: endorser_signer.is_some(),
+        endorser_channel_id: endorser_channel_id.clone(),
+        endorsement_attestation: None,
         require_oid4vp: None,
         accepted_vc_types: Vec::new(),
         proof: String::new(),
@@ -393,6 +468,22 @@ pub fn create_channel_invitation(
         inv.anchor_attestation = Some(AnchorAttestation {
             anchor_did: anchor_kp.did.clone(),
             anchor_alias: alias,
+            proof: Base64UrlUnpadded::encode_string(&sig),
+        });
+    }
+
+    if let Some((endorser_kp, cid)) = endorser_signer {
+        let eb = canonical_endorsement_binding_bytes(&inv, &endorser_kp.did, &cid)?;
+        let sig = sign_cose_sign1(
+            &eb,
+            endorser_kp,
+            &format!("{}#root", endorser_kp.did.as_str()),
+            &[],
+            Vec::new(),
+        )?;
+        inv.endorsement_attestation = Some(EndorsementAttestation {
+            endorser_did: endorser_kp.did.clone(),
+            endorser_channel_id: cid,
             proof: Base64UrlUnpadded::encode_string(&sig),
         });
     }
@@ -473,80 +564,155 @@ pub fn verify_channel_invitation(
     }
 
     if inv.requires_endorsement {
-        let ok = inv
+        let att = inv
+            .endorsement_attestation
+            .as_ref()
+            .ok_or(SocialGraphError::MissingEndorsementAttestation)?;
+        let cid = inv
             .endorser_channel_id
             .as_deref()
-            .zip(graph)
-            .is_some_and(|(cid, g)| g.has_active_channel(cid));
-        if !ok {
+            .ok_or(SocialGraphError::InactiveEndorserChannel)?;
+        if att.endorser_channel_id != cid {
             return Err(SocialGraphError::InactiveEndorserChannel);
+        }
+        let introducer = graph
+            .and_then(|g| g.get_channel(cid))
+            .filter(|ch| ch.status == ChannelStatus::Active)
+            .ok_or(SocialGraphError::InactiveEndorserChannel)?;
+        if let Some(peer_did) = &introducer.peer_did
+            && peer_did != &att.endorser_did
+        {
+            return Err(SocialGraphError::EndorserDidMismatch);
+        }
+        let end_pub = att
+            .endorser_did
+            .decode_public_jwk()
+            .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+        let end_sig = Base64UrlUnpadded::decode_vec(&att.proof)
+            .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+        let verified_end = verify_cose_sign1(&end_sig, &end_pub, &[])
+            .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+        if verified_end.payload != canonical_endorsement_binding_bytes(inv, &att.endorser_did, cid)?
+        {
+            return Err(SocialGraphError::InvalidSignature(
+                "endorsement payload mismatch".into(),
+            ));
         }
     }
 
     Ok(())
 }
 
-pub fn create_channel_delegation_grant(
-    principal: &Es256SigningKeyPair,
-    actor_did: DidJwk,
-    allowed_target_anchor: DidJwk,
-    allow_channel_establish: bool,
-    valid_from: u64,
-    valid_until: u64,
-) -> Result<ChannelDelegationGrant, SocialGraphError> {
-    let mut grant = ChannelDelegationGrant {
-        schema: "sorane.delivery.channel.delegation.v1".into(),
-        principal_did: principal.did.clone(),
-        actor_did,
-        allowed_target_anchor,
-        allow_channel_establish,
-        valid_from,
-        valid_until,
+pub fn create_multi_use_invite_upgrade(
+    inv: &ChannelInvitation,
+    inviter_rendezvous_key: &Es256SigningKeyPair,
+    upgraded_channel_did: DidJwk,
+    upgraded_manifest: EndpointManifest,
+    responder_channel_did: DidJwk,
+    now_sec: u64,
+) -> Result<ChannelInviteUpgradeResponse, SocialGraphError> {
+    if upgraded_channel_did == inv.inviter_channel_did {
+        return Err(SocialGraphError::MultiUseUpgradeSameChannel);
+    }
+    let mut upg = ChannelInviteUpgradeResponse {
+        schema: "sorane.delivery.channel.invite-upgrade.v1".into(),
+        invite_nonce: inv.invite_nonce.clone(),
+        inviter_channel_did: inv.inviter_channel_did.clone(),
+        upgraded_channel_did,
+        upgraded_manifest,
+        responder_channel_did,
+        issued_at: now_sec,
         proof: String::new(),
     };
-    let bytes = canonical_delegation_bytes(&grant)?;
+    let bytes = canonical_multi_use_upgrade_bytes(&upg)?;
     let sig = sign_cose_sign1(
         &bytes,
-        principal,
-        &format!("{}#root", principal.did.as_str()),
+        inviter_rendezvous_key,
+        &format!("{}#root", inviter_rendezvous_key.did.as_str()),
         &[],
         Vec::new(),
     )?;
-    grant.proof = Base64UrlUnpadded::encode_string(&sig);
-    Ok(grant)
+    upg.proof = Base64UrlUnpadded::encode_string(&sig);
+    Ok(upg)
 }
 
-pub fn verify_channel_delegation_grant(
-    grant: &ChannelDelegationGrant,
-    actor_did: &DidJwk,
-    target_anchor_did: &DidJwk,
+pub fn verify_multi_use_invite_upgrade(
+    inv: &ChannelInvitation,
+    upg: &ChannelInviteUpgradeResponse,
     now_sec: u64,
 ) -> Result<(), SocialGraphError> {
-    if !grant.allow_channel_establish {
-        return Err(SocialGraphError::DelegationScopeMissing);
+    if upg.invite_nonce != inv.invite_nonce || upg.inviter_channel_did != inv.inviter_channel_did {
+        return Err(SocialGraphError::MultiUseUpgradeMismatch);
     }
-    if &grant.actor_did != actor_did {
-        return Err(SocialGraphError::DelegationActorMismatch);
+    if upg.upgraded_channel_did == inv.inviter_channel_did {
+        return Err(SocialGraphError::MultiUseUpgradeSameChannel);
     }
-    if &grant.allowed_target_anchor != target_anchor_did {
-        return Err(SocialGraphError::DelegationTargetAnchorMismatch);
-    }
-    if now_sec < grant.valid_from || now_sec >= grant.valid_until {
-        return Err(SocialGraphError::DelegationOutsideValidityWindow);
-    }
-    let pub_jwk = grant
-        .principal_did
-        .decode_public_jwk()
-        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
-    let sig_bytes = Base64UrlUnpadded::decode_vec(&grant.proof)
-        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
-    let verified = verify_cose_sign1(&sig_bytes, &pub_jwk, &[])
-        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
-    if verified.payload != canonical_delegation_bytes(grant)? {
-        return Err(SocialGraphError::InvalidSignature(
-            "delegation payload mismatch".into(),
+    if upg.upgraded_manifest.subject_did != upg.upgraded_channel_did {
+        return Err(SocialGraphError::InvalidManifest(
+            "upgraded manifest subject_did mismatch".into(),
         ));
     }
+    verify_signed_manifest(&upg.upgraded_manifest, now_sec)
+        .map_err(|e| SocialGraphError::InvalidManifest(e.to_string()))?;
+
+    let inviter_pub = inv
+        .inviter_channel_did
+        .decode_public_jwk()
+        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+    let sig_bytes = Base64UrlUnpadded::decode_vec(&upg.proof)
+        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+    let verified = verify_cose_sign1(&sig_bytes, &inviter_pub, &[])
+        .map_err(|e| SocialGraphError::InvalidSignature(e.to_string()))?;
+    if verified.payload != canonical_multi_use_upgrade_bytes(upg)? {
+        return Err(SocialGraphError::InvalidSignature(
+            "multi-use invite upgrade payload mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a unified Profile E `AgentDelegationCredential` for proxy channel establishment.
+pub fn verify_proxy_channel_delegation(
+    vc: &AgentDelegationCredential,
+    actor_did: &DidJwk,
+    target_anchor_did: &DidJwk,
+    initiator_manifest: &EndpointManifest,
+    now_sec: u64,
+) -> Result<(), SocialGraphError> {
+    let verified = verify_delegation_credential(
+        vc,
+        now_sec.saturating_mul(1000),
+        None,
+        Some(actor_did),
+        None,
+    )
+    .map_err(|e| SocialGraphError::DelegationInvalid(e.to_string()))?;
+
+    if !verified.scopes.contains(&DelegationScope::ChannelEstablish) {
+        return Err(SocialGraphError::DelegationScopeMissing);
+    }
+
+    let allowed_anchors = vc
+        .credential_subject
+        .constraints
+        .as_ref()
+        .map(|c| c.allowed_target_anchors.as_slice())
+        .unwrap_or(&[]);
+    if !allowed_anchors
+        .iter()
+        .any(|a| a.as_str() == target_anchor_did.as_str())
+    {
+        return Err(SocialGraphError::DelegationTargetAnchorMismatch);
+    }
+
+    let has_active_principal_key = initiator_manifest.encryption_keys.iter().any(|k| {
+        k.role == Some(EncryptionKeyRole::Principal)
+            && k.status != Some(EncryptionKeyStatus::Retiring)
+    });
+    if !has_active_principal_key {
+        return Err(SocialGraphError::MissingPrincipalEncryptionKey);
+    }
+
     Ok(())
 }
 
@@ -557,7 +723,7 @@ pub fn create_knock_request(
     target_anchor_did: DidJwk,
     is_sensitive: bool,
     now_sec: u64,
-    delegation_grant: Option<ChannelDelegationGrant>,
+    delegation_vc: Option<AgentDelegationCredential>,
 ) -> Result<ChannelKnockRequest, SocialGraphError> {
     let mut req = ChannelKnockRequest {
         schema: "sorane.delivery.channel.knock.v1".into(),
@@ -568,7 +734,7 @@ pub fn create_knock_request(
         target_anchor_did,
         is_sensitive,
         created_at: now_sec,
-        delegation_grant,
+        delegation_vc,
         proof: String::new(),
     };
     let bytes = canonical_knock_bytes(&req)?;
@@ -626,12 +792,29 @@ pub fn verify_knock_upgrade(
     if req.is_sensitive && target_trust == TrustLevel::SelfAsserted {
         return Err(SocialGraphError::SensitiveKnockUnverifiedTarget);
     }
+    if resp.responder_did != req.target_anchor_did {
+        return Err(SocialGraphError::ResponderTargetAnchorMismatch);
+    }
     if req.knock_id != resp.knock_id {
         return Err(SocialGraphError::KnockIdMismatch);
     }
     if req.initiator_did != resp.bound_initiator_did {
         return Err(SocialGraphError::InitiatorDidMismatch);
     }
+    if req.initiator_manifest.subject_did != req.initiator_channel_did {
+        return Err(SocialGraphError::InvalidManifest(
+            "initiator manifest subject_did mismatch".into(),
+        ));
+    }
+    verify_signed_manifest(&req.initiator_manifest, now_sec)
+        .map_err(|e| SocialGraphError::InvalidManifest(e.to_string()))?;
+    if resp.responder_manifest.subject_did != resp.responder_channel_did {
+        return Err(SocialGraphError::InvalidManifest(
+            "responder manifest subject_did mismatch".into(),
+        ));
+    }
+    verify_signed_manifest(&resp.responder_manifest, now_sec)
+        .map_err(|e| SocialGraphError::InvalidManifest(e.to_string()))?;
 
     let init_pub = req
         .initiator_did
@@ -661,11 +844,12 @@ pub fn verify_knock_upgrade(
         ));
     }
 
-    if let Some(grant) = &req.delegation_grant {
-        verify_channel_delegation_grant(
-            grant,
+    if let Some(vc) = &req.delegation_vc {
+        verify_proxy_channel_delegation(
+            vc,
             &req.initiator_did,
             &req.target_anchor_did,
+            &req.initiator_manifest,
             now_sec,
         )?;
     }
@@ -734,9 +918,8 @@ pub fn channel_status_rank(status: ChannelStatus) -> u8 {
         ChannelStatus::Invited => 0,
         ChannelStatus::PendingVerification => 1,
         ChannelStatus::Active => 2,
-        ChannelStatus::Muted => 3,
-        ChannelStatus::Archived => 4,
-        ChannelStatus::Revoked => 5,
+        ChannelStatus::Archived => 3,
+        ChannelStatus::Revoked => 4,
     }
 }
 
@@ -748,8 +931,12 @@ pub fn channel_status_join(a: ChannelStatus, b: ChannelStatus) -> ChannelStatus 
     }
 }
 
+pub fn mute_join(a: MuteState, b: MuteState) -> MuteState {
+    if b.updated_at > a.updated_at { b } else { a }
+}
+
 pub fn can_accept_delivery(status: ChannelStatus) -> bool {
-    matches!(status, ChannelStatus::Active | ChannelStatus::Muted)
+    status == ChannelStatus::Active
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -786,6 +973,24 @@ impl ContactGraphStore {
             .is_some_and(|c| c.status == ChannelStatus::Active)
     }
 
+    pub fn set_channel_muted(
+        &mut self,
+        channel_id: &str,
+        muted: bool,
+        now_ms: u64,
+    ) -> Result<(), SocialGraphError> {
+        let ch = self
+            .channels
+            .get_mut(channel_id)
+            .ok_or(SocialGraphError::NotFound)?;
+        ch.mute = MuteState {
+            muted,
+            updated_at: now_ms,
+        };
+        ch.updated_at = ch.updated_at.max(now_ms);
+        Ok(())
+    }
+
     pub fn revoke_channel(
         &mut self,
         channel_id: &str,
@@ -813,6 +1018,7 @@ impl ContactGraphStore {
                 }
                 Some(local) => {
                     let merged_status = channel_status_join(local.status, rch.status);
+                    let merged_mute = mute_join(local.mute, rch.mute);
                     let merged_updated = local.updated_at.max(rch.updated_at);
                     let merged_revoked = if merged_status == ChannelStatus::Revoked {
                         local.revoked_at.or(rch.revoked_at).or(Some(merged_updated))
@@ -823,6 +1029,7 @@ impl ContactGraphStore {
                         *local = rch.clone();
                     }
                     local.status = merged_status;
+                    local.mute = merged_mute;
                     local.updated_at = merged_updated;
                     local.revoked_at = merged_revoked;
                 }
@@ -834,6 +1041,8 @@ impl ContactGraphStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delegation::issue_delegation_credential;
+    use send_types::{ActorType, AgentDelegationSubject, DelegationConstraints};
 
     fn sample_relays() -> Vec<RelayEndpoint> {
         vec![RelayEndpoint {
@@ -844,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn invite_single_use_expiry_and_anchor_binding() {
+    fn invite_single_use_multi_use_upgrade_expiry_and_anchor_binding() {
         let now = 1_800_000_000;
         let anchor = Es256SigningKeyPair::generate().unwrap();
         let created = create_channel_invitation(
@@ -856,8 +1065,14 @@ mod tests {
             now,
             Some((&anchor, Some("corp:jp:8000012010038".into()))),
             None,
+            Some(&[("#pii-1", EncryptionKeyRole::PiiOfficer)]),
         )
         .unwrap();
+
+        assert_eq!(
+            created.invitation.inviter_manifest.encryption_keys[0].role,
+            Some(EncryptionKeyRole::PiiOfficer)
+        );
 
         assert_eq!(
             verify_channel_invitation(
@@ -899,17 +1114,129 @@ mod tests {
             ),
             Err(SocialGraphError::Expired)
         );
+
+        // Multi-use shelter QR invite -> distinct Pairwise upgrade
+        let multi = create_channel_invitation(
+            sample_relays(),
+            ChannelKind::Relationship,
+            PrivacyTier::Standard,
+            600,
+            50,
+            now,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let pairwise = create_channel_invitation(
+            sample_relays(),
+            ChannelKind::Relationship,
+            PrivacyTier::Standard,
+            600,
+            1,
+            now,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let responder = Es256SigningKeyPair::generate().unwrap();
+
+        assert_eq!(
+            create_multi_use_invite_upgrade(
+                &multi.invitation,
+                &multi.signing_key,
+                multi.signing_key.did.clone(),
+                multi.invitation.inviter_manifest.clone(),
+                responder.did.clone(),
+                now,
+            ),
+            Err(SocialGraphError::MultiUseUpgradeSameChannel)
+        );
+        let upgrade = create_multi_use_invite_upgrade(
+            &multi.invitation,
+            &multi.signing_key,
+            pairwise.signing_key.did.clone(),
+            pairwise.invitation.inviter_manifest.clone(),
+            responder.did.clone(),
+            now,
+        )
+        .unwrap();
+        assert!(verify_multi_use_invite_upgrade(&multi.invitation, &upgrade, now).is_ok());
     }
 
     #[test]
-    fn proxy_knock_delegation_and_role_scoping() {
+    fn endorsement_requires_active_channel_and_valid_signature() {
+        let now = 1_800_000_000;
+        let introducer = Es256SigningKeyPair::generate().unwrap();
+        let forger = Es256SigningKeyPair::generate().unwrap();
+        let my_ch = Es256SigningKeyPair::generate().unwrap();
+
+        let endorsed = create_channel_invitation(
+            sample_relays(),
+            ChannelKind::Relationship,
+            PrivacyTier::Standard,
+            600,
+            1,
+            now,
+            None,
+            Some((&introducer, "ch-intro".into())),
+            None,
+        )
+        .unwrap();
+        let forged = create_channel_invitation(
+            sample_relays(),
+            ChannelKind::Relationship,
+            PrivacyTier::Standard,
+            600,
+            1,
+            now,
+            None,
+            Some((&forger, "ch-intro".into())),
+            None,
+        )
+        .unwrap();
+
+        let mut graph = ContactGraphStore::new();
+        graph
+            .add_channel(ChannelEntry {
+                channel_id: "ch-intro".into(),
+                contact_id: "c-intro".into(),
+                did: my_ch.did.clone(),
+                bucket: key_hash_from_did(&my_ch.did).unwrap(),
+                peer_did: Some(introducer.did.clone()),
+                kind: ChannelKind::Relationship,
+                establishment: EstablishmentPrimitive::Invite,
+                status: ChannelStatus::Active,
+                mute: MuteState::default(),
+                privacy_tier: PrivacyTier::Standard,
+                key_scope: KeyScope::Personal,
+                invite_state: None,
+                created_at: now,
+                updated_at: now,
+                revoked_at: None,
+            })
+            .unwrap();
+
+        assert!(
+            verify_channel_invitation(&endorsed.invitation, now, 0, None, Some(&graph)).is_ok()
+        );
+        assert_eq!(
+            verify_channel_invitation(&forged.invitation, now, 0, None, Some(&graph)),
+            Err(SocialGraphError::EndorserDidMismatch)
+        );
+    }
+
+    #[test]
+    fn proxy_knock_unified_profile_e_delegation_mitm_and_principal_key_binding() {
         let now = 1_800_000_000;
         let principal = Es256SigningKeyPair::generate().unwrap();
         let advisor = Es256SigningKeyPair::generate().unwrap();
         let nta = Es256SigningKeyPair::generate().unwrap();
         let other = Es256SigningKeyPair::generate().unwrap();
+        let mitm = Es256SigningKeyPair::generate().unwrap();
 
-        let adv_chan = create_channel_invitation(
+        let adv_chan_with_principal = create_channel_invitation(
             sample_relays(),
             ChannelKind::Thread,
             PrivacyTier::Standard,
@@ -918,6 +1245,22 @@ mod tests {
             now,
             None,
             None,
+            Some(&[
+                ("#principal", EncryptionKeyRole::Principal),
+                ("#delegate", EncryptionKeyRole::Delegate),
+            ]),
+        )
+        .unwrap();
+        let adv_chan_without_principal = create_channel_invitation(
+            sample_relays(),
+            ChannelKind::Thread,
+            PrivacyTier::Standard,
+            600,
+            1,
+            now,
+            None,
+            None,
+            Some(&[("#delegate", EncryptionKeyRole::Delegate)]),
         )
         .unwrap();
         let nta_chan = create_channel_invitation(
@@ -929,32 +1272,62 @@ mod tests {
             now,
             None,
             None,
+            None,
         )
         .unwrap();
 
-        let grant = create_channel_delegation_grant(
+        let vc = issue_delegation_credential(
             &principal,
-            advisor.did.clone(),
-            nta.did.clone(),
-            true,
-            now - 10,
-            now + 3600,
+            AgentDelegationSubject {
+                id: advisor.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#advisor-1".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "tax-advisor".into(),
+                scopes: vec![DelegationScope::ChannelEstablish],
+                constraints: Some(DelegationConstraints {
+                    allowed_target_anchors: vec![nta.did.to_string()],
+                    ..Default::default()
+                }),
+                min_manifest_seq: None,
+                parent_delegation: None,
+            },
+            None,
+            (now - 10) * 1000,
+            (now + 3600) * 1000,
         )
         .unwrap();
 
         assert_eq!(
-            verify_channel_delegation_grant(&grant, &advisor.did, &other.did, now),
+            verify_proxy_channel_delegation(
+                &vc,
+                &advisor.did,
+                &other.did,
+                &adv_chan_with_principal.invitation.inviter_manifest,
+                now
+            ),
             Err(SocialGraphError::DelegationTargetAnchorMismatch)
+        );
+        assert_eq!(
+            verify_proxy_channel_delegation(
+                &vc,
+                &advisor.did,
+                &nta.did,
+                &adv_chan_without_principal.invitation.inviter_manifest,
+                now
+            ),
+            Err(SocialGraphError::MissingPrincipalEncryptionKey)
         );
 
         let req = create_knock_request(
             &advisor,
-            adv_chan.signing_key.did.clone(),
-            adv_chan.invitation.inviter_manifest.clone(),
+            adv_chan_with_principal.signing_key.did.clone(),
+            adv_chan_with_principal.invitation.inviter_manifest.clone(),
             nta.did.clone(),
             true,
             now,
-            Some(grant),
+            Some(vc),
         )
         .unwrap();
         let resp = create_knock_upgrade_response(
@@ -966,7 +1339,20 @@ mod tests {
             now,
         )
         .unwrap();
+        let mitm_resp = create_knock_upgrade_response(
+            req.knock_id.clone(),
+            &mitm,
+            nta_chan.signing_key.did.clone(),
+            nta_chan.invitation.inviter_manifest.clone(),
+            advisor.did.clone(),
+            now,
+        )
+        .unwrap();
 
+        assert_eq!(
+            verify_knock_upgrade(&req, &mitm_resp, TrustLevel::VcAttested, true, now),
+            Err(SocialGraphError::ResponderTargetAnchorMismatch)
+        );
         assert_eq!(
             verify_knock_upgrade(&req, &resp, TrustLevel::SelfAsserted, true, now),
             Err(SocialGraphError::SensitiveKnockUnverifiedTarget)
@@ -1008,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn revocation_isolation_push_tier_and_sync_lattice() {
+    fn revocation_isolation_push_tier_lww_mute_and_sync_lattice() {
         let now = 1_800_000_000;
         let a = create_channel_invitation(
             sample_relays(),
@@ -1017,6 +1403,7 @@ mod tests {
             600,
             1,
             now,
+            None,
             None,
             None,
         )
@@ -1030,6 +1417,7 @@ mod tests {
             now,
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -1038,9 +1426,11 @@ mod tests {
             contact_id: "c-a".into(),
             did: a.signing_key.did.clone(),
             bucket: a.bucket,
+            peer_did: None,
             kind: ChannelKind::Relationship,
             establishment: EstablishmentPrimitive::Invite,
             status: ChannelStatus::Active,
+            mute: MuteState::default(),
             privacy_tier: PrivacyTier::Standard,
             key_scope: KeyScope::Personal,
             invite_state: None,
@@ -1053,9 +1443,11 @@ mod tests {
             contact_id: "c-b".into(),
             did: b.signing_key.did.clone(),
             bucket: b.bucket,
+            peer_did: None,
             kind: ChannelKind::Thread,
             establishment: EstablishmentPrimitive::Knock,
             status: ChannelStatus::Active,
+            mute: MuteState::default(),
             privacy_tier: PrivacyTier::High,
             key_scope: KeyScope::RoleRestricted {
                 allowed_roles: vec!["counselor".into()],
@@ -1085,6 +1477,16 @@ mod tests {
         dev1.add_channel(ch_a.clone()).unwrap();
         dev1.add_channel(ch_b.clone()).unwrap();
         let mut dev2 = dev1.clone();
+
+        // Reversible LWW mute toggle across devices
+        dev1.set_channel_muted("ch-b", true, now + 5).unwrap();
+        dev2.set_channel_muted("ch-b", false, now + 20).unwrap();
+        dev1.merge_from(&dev2);
+        assert_eq!(
+            dev1.get_channel("ch-b").unwrap().status,
+            ChannelStatus::Active
+        );
+        assert!(!dev1.get_channel("ch-b").unwrap().mute.muted);
 
         // Delegate cannot revoke
         assert_eq!(

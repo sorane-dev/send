@@ -11,14 +11,21 @@ func TestSocialGraphInviteKnockDelegationAndSync(t *testing.T) {
 	now := int64(1800000000)
 	relays := []RelayEndpoint{{Priority: 1, URL: "https://send.sorane.dev/api/delivery/v1", Provider: "cloudflare"}}
 
-	// 1. Anchor-bound Invite (My Number collection)
+	// 1. Anchor-bound Invite (My Number collection) + role-scoped manifest key + multi-use Pairwise upgrade
 	anchor, err := GenerateES256SigningKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	inv, err := CreateChannelInvitation(relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, anchor, "corp:jp:8000012010038", "")
+	inv, err := CreateChannelInvitation(
+		relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now,
+		anchor, "corp:jp:8000012010038", nil, "",
+		[]EncryptionKeyRoleSpec{{ID: "#pii-1", Role: "pii_officer"}},
+	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if inv.Invitation.InviterManifest.EncryptionKeys[0].Role != "pii_officer" {
+		t.Fatalf("expected pii_officer key role, got %q", inv.Invitation.InviterManifest.EncryptionKeys[0].Role)
 	}
 	if err := VerifyChannelInvitation(&inv.Invitation, now, 0, SocialTrustSelfAsserted, nil); !errors.Is(err, ErrUnverifiedAnchorTrust) {
 		t.Fatalf("expected ErrUnverifiedAnchorTrust, got %v", err)
@@ -33,29 +40,99 @@ func TestSocialGraphInviteKnockDelegationAndSync(t *testing.T) {
 		t.Fatalf("expected ErrInviteExpired, got %v", err)
 	}
 
-	// 2. Proxy Knock + Delegation + Role-scoped keys
+	multi, err := CreateChannelInvitation(relays, ChannelKindRelationship, PrivacyTierStandard, 600, 50, now, nil, "", nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairwise, err := CreateChannelInvitation(relays, ChannelKindRelationship, PrivacyTierStandard, 600, 1, now, nil, "", nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responder, _ := GenerateES256SigningKey()
+	if _, err := CreateMultiUseInviteUpgrade(&multi.Invitation, multi.SigningKey, multi.SigningKey.DID, multi.Invitation.InviterManifest, responder.DID, now); !errors.Is(err, ErrMultiUseUpgradeSameChannel) {
+		t.Fatalf("expected ErrMultiUseUpgradeSameChannel, got %v", err)
+	}
+	upg, err := CreateMultiUseInviteUpgrade(&multi.Invitation, multi.SigningKey, pairwise.SigningKey.DID, pairwise.Invitation.InviterManifest, responder.DID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyMultiUseInviteUpgrade(&multi.Invitation, upg, now); err != nil {
+		t.Fatalf("expected valid multi-use upgrade, got %v", err)
+	}
+
+	// 2. Endorsement COSE signature + active introducer peer_did check
+	introducer, _ := GenerateES256SigningKey()
+	forger, _ := GenerateES256SigningKey()
+	myIntroCh, _ := GenerateES256SigningKey()
+	myIntroBucket, _ := myIntroCh.KeyHash()
+	endorsed, err := CreateChannelInvitation(relays, ChannelKindRelationship, PrivacyTierStandard, 600, 1, now, nil, "", introducer, "ch-intro", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged, err := CreateChannelInvitation(relays, ChannelKindRelationship, PrivacyTierStandard, 600, 1, now, nil, "", forger, "ch-intro", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	introGraph := NewContactGraphStore()
+	_ = introGraph.AddChannel(ChannelEntry{
+		ChannelID: "ch-intro", ContactID: "c-intro", DID: myIntroCh.DID, Bucket: myIntroBucket,
+		PeerDID: introducer.DID, Kind: ChannelKindRelationship, Establishment: EstablishmentInvite,
+		Status: ChannelStatusActive, PrivacyTier: PrivacyTierStandard, KeyScope: KeyScope{Kind: "personal"},
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err := VerifyChannelInvitation(&endorsed.Invitation, now, 0, "", introGraph); err != nil {
+		t.Fatalf("expected valid endorsed invite, got %v", err)
+	}
+	if err := VerifyChannelInvitation(&forged.Invitation, now, 0, "", introGraph); !errors.Is(err, ErrEndorserAttestationInvalid) {
+		t.Fatalf("expected ErrEndorserAttestationInvalid for forged endorsement, got %v", err)
+	}
+
+	// 3. Proxy Knock + Unified Profile E Delegation + MITM responder_did & principal key guard
 	principal, _ := GenerateES256SigningKey()
 	advisor, _ := GenerateES256SigningKey()
 	nta, _ := GenerateES256SigningKey()
 	other, _ := GenerateES256SigningKey()
+	mitm, _ := GenerateES256SigningKey()
 
-	advChan, _ := CreateChannelInvitation(relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, nil, "", "")
-	ntaChan, _ := CreateChannelInvitation(relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, nil, "", "")
+	advChan, _ := CreateChannelInvitation(
+		relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, nil, "", nil, "",
+		[]EncryptionKeyRoleSpec{{ID: "#principal", Role: "principal"}, {ID: "#delegate", Role: "delegate"}},
+	)
+	advChanNoPrincipal, _ := CreateChannelInvitation(
+		relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, nil, "", nil, "",
+		[]EncryptionKeyRoleSpec{{ID: "#delegate", Role: "delegate"}},
+	)
+	ntaChan, _ := CreateChannelInvitation(relays, ChannelKindThread, PrivacyTierStandard, 600, 1, now, nil, "", nil, "", nil)
 
-	grant, err := CreateChannelDelegationGrant(principal, advisor.DID, nta.DID, true, now-10, now+3600)
+	vc, err := IssueProxyChannelDelegationVC(
+		principal, advisor.DID, "#advisor-1", "tax-advisor",
+		[]string{nta.DID}, []string{DelegationScopeChannelEstablish},
+		now-10, now+3600,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyChannelDelegationGrant(grant, advisor.DID, other.DID, now); !errors.Is(err, ErrDelegationRejected) {
+	if err := VerifyProxyChannelDelegation(vc, advisor.DID, other.DID, &advChan.Invitation.InviterManifest, now); !errors.Is(err, ErrDelegationRejected) {
 		t.Fatalf("expected wrong target anchor rejection, got %v", err)
 	}
-	req, err := CreateKnockRequest(advisor, advChan.SigningKey.DID, advChan.Invitation.InviterManifest, nta.DID, true, now, grant)
+	if err := VerifyProxyChannelDelegation(vc, advisor.DID, nta.DID, &advChanNoPrincipal.Invitation.InviterManifest, now); !errors.Is(err, ErrMissingPrincipalEncKey) {
+		t.Fatalf("expected ErrMissingPrincipalEncKey, got %v", err)
+	}
+
+	req, err := CreateKnockRequest(advisor, advChan.SigningKey.DID, advChan.Invitation.InviterManifest, nta.DID, true, now, vc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp, err := CreateKnockUpgradeResponse(req.KnockID, nta, ntaChan.SigningKey.DID, ntaChan.Invitation.InviterManifest, advisor.DID, now)
 	if err != nil {
 		t.Fatal(err)
+	}
+	mitmResp, err := CreateKnockUpgradeResponse(req.KnockID, mitm, ntaChan.SigningKey.DID, ntaChan.Invitation.InviterManifest, advisor.DID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyKnockUpgrade(req, mitmResp, SocialTrustVcAttested, true, now); !errors.Is(err, ErrResponderTargetAnchorMismatch) {
+		t.Fatalf("expected ErrResponderTargetAnchorMismatch, got %v", err)
 	}
 	if err := VerifyKnockUpgrade(req, resp, SocialTrustSelfAsserted, true, now); !errors.Is(err, ErrSensitiveKnockUnverified) {
 		t.Fatalf("expected ErrSensitiveKnockUnverified, got %v", err)
@@ -78,7 +155,7 @@ func TestSocialGraphInviteKnockDelegationAndSync(t *testing.T) {
 		t.Fatalf("expected retired delegate excluded, got %+v", after)
 	}
 
-	// 3. Push isolation, blast-radius revocation, delegate root-op guard & Revocation-Wins sync
+	// 4. Push isolation, reversible LWW mute, blast-radius revocation & Revocation-Wins sync
 	chA := ChannelEntry{
 		ChannelID: "ch-a", ContactID: "c-a", DID: advChan.SigningKey.DID, Bucket: advChan.Bucket,
 		Kind: ChannelKindRelationship, Establishment: EstablishmentInvite, Status: ChannelStatusActive,
@@ -102,6 +179,15 @@ func TestSocialGraphInviteKnockDelegationAndSync(t *testing.T) {
 	_ = dev1.AddChannel(chB)
 	dev2 := NewContactGraphStore()
 	dev2.MergeFrom(dev1)
+
+	// Reversible LWW mute toggle across devices
+	_ = dev1.SetChannelMuted("ch-b", true, now+5)
+	_ = dev2.SetChannelMuted("ch-b", false, now+20)
+	dev1.MergeFrom(dev2)
+	gotBMute, _ := dev1.GetChannel("ch-b")
+	if gotBMute.Status != ChannelStatusActive || gotBMute.Mute.Muted {
+		t.Fatalf("expected active unmuted after LWW merge, got %+v", gotBMute)
+	}
 
 	if err := dev1.RevokeChannel("ch-a", ChannelActor{IsDelegate: true, PrincipalDID: principal.DID, ActorDID: advisor.DID}, now+10); !errors.Is(err, ErrDelegateForbiddenRootOp) {
 		t.Fatalf("expected ErrDelegateForbiddenRootOp, got %v", err)

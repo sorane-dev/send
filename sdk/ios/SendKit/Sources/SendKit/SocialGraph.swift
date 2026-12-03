@@ -16,11 +16,11 @@ public enum PrivacyTier: String, Codable, Equatable, Sendable {
     case high
 }
 
+/// Monotonic 5-state channel lifecycle (muted is tracked orthogonally via LWW `MuteState`).
 public enum ChannelStatus: String, Codable, Equatable, CaseIterable, Sendable {
     case invited
     case pendingVerification = "pending_verification"
     case active
-    case muted
     case archived
     case revoked
 
@@ -29,19 +29,38 @@ public enum ChannelStatus: String, Codable, Equatable, CaseIterable, Sendable {
         case .invited: return 0
         case .pendingVerification: return 1
         case .active: return 2
-        case .muted: return 3
-        case .archived: return 4
-        case .revoked: return 5
+        case .archived: return 3
+        case .revoked: return 4
         }
     }
 
     public var canAcceptDelivery: Bool {
-        self == .active || self == .muted
+        self == .active
     }
 
     /// Join-Semilattice for multi-device ContactVault sync (Revocation Wins).
     public static func join(_ a: ChannelStatus, _ b: ChannelStatus) -> ChannelStatus {
         b.rank > a.rank ? b : a
+    }
+}
+
+/// Orthogonal Last-Write-Wins mute state decoupled from monotonic `ChannelStatus`.
+public struct MuteState: Codable, Equatable, Sendable {
+    public var muted: Bool
+    public var updatedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case muted
+        case updatedAt = "updated_at"
+    }
+
+    public init(muted: Bool = false, updatedAt: Int64 = 0) {
+        self.muted = muted
+        self.updatedAt = updatedAt
+    }
+
+    public static func join(_ a: MuteState, _ b: MuteState) -> MuteState {
+        b.updatedAt > a.updatedAt ? b : a
     }
 }
 
@@ -99,6 +118,7 @@ public struct ScopedEncryptionKey: Codable, Equatable, Sendable {
 
 public struct InviteStateRecord: Codable, Equatable, Sendable {
     public let inviteNonce: String
+    public let inviterChannelDid: String
     public let expiresAt: Int64
     public let maxUses: Int
     public var usedCount: Int
@@ -107,9 +127,11 @@ public struct InviteStateRecord: Codable, Equatable, Sendable {
     public let anchorTrust: SocialTrustLevel
     public let requiresEndorsement: Bool
     public let endorserChannelId: String?
+    public let endorsementSigValid: Bool
 
     public init(
         inviteNonce: String,
+        inviterChannelDid: String = "",
         expiresAt: Int64,
         maxUses: Int = 1,
         usedCount: Int = 0,
@@ -117,9 +139,11 @@ public struct InviteStateRecord: Codable, Equatable, Sendable {
         anchorSigValid: Bool = false,
         anchorTrust: SocialTrustLevel = .selfAsserted,
         requiresEndorsement: Bool = false,
-        endorserChannelId: String? = nil
+        endorserChannelId: String? = nil,
+        endorsementSigValid: Bool = false
     ) {
         self.inviteNonce = inviteNonce
+        self.inviterChannelDid = inviterChannelDid
         self.expiresAt = expiresAt
         self.maxUses = maxUses
         self.usedCount = usedCount
@@ -128,34 +152,58 @@ public struct InviteStateRecord: Codable, Equatable, Sendable {
         self.anchorTrust = anchorTrust
         self.requiresEndorsement = requiresEndorsement
         self.endorserChannelId = endorserChannelId
+        self.endorsementSigValid = endorsementSigValid
     }
 }
 
-public struct ChannelDelegationGrantRecord: Codable, Equatable, Sendable {
+public struct MultiUseInviteUpgradeCheck: Codable, Equatable, Sendable {
+    public let inviteNonce: String
+    public let inviterChannelDid: String
+    public let upgradedChannelDid: String
+    public let inviterSigValid: Bool
+
+    public init(
+        inviteNonce: String,
+        inviterChannelDid: String,
+        upgradedChannelDid: String,
+        inviterSigValid: Bool
+    ) {
+        self.inviteNonce = inviteNonce
+        self.inviterChannelDid = inviterChannelDid
+        self.upgradedChannelDid = upgradedChannelDid
+        self.inviterSigValid = inviterSigValid
+    }
+}
+
+/// Unified Profile E `AgentDelegationCredential` projection for proxy channel establishment.
+public struct ProxyChannelDelegationRecord: Codable, Equatable, Sendable {
     public let principalDid: String
     public let actorDid: String
-    public let allowedTargetAnchor: String
-    public let allowChannelEstablish: Bool
+    public let scopes: [String]
+    public let allowedTargetAnchors: [String]
     public let validFrom: Int64
     public let validUntil: Int64
     public let principalSigValid: Bool
+    public let principalEncKeyBound: Bool
 
     public init(
         principalDid: String,
         actorDid: String,
-        allowedTargetAnchor: String,
-        allowChannelEstablish: Bool,
+        scopes: [String],
+        allowedTargetAnchors: [String],
         validFrom: Int64,
         validUntil: Int64,
-        principalSigValid: Bool
+        principalSigValid: Bool,
+        principalEncKeyBound: Bool
     ) {
         self.principalDid = principalDid
         self.actorDid = actorDid
-        self.allowedTargetAnchor = allowedTargetAnchor
-        self.allowChannelEstablish = allowChannelEstablish
+        self.scopes = scopes
+        self.allowedTargetAnchors = allowedTargetAnchors
         self.validFrom = validFrom
         self.validUntil = validUntil
         self.principalSigValid = principalSigValid
+        self.principalEncKeyBound = principalEncKeyBound
     }
 }
 
@@ -165,12 +213,14 @@ public struct KnockUpgradeCheck: Equatable, Sendable {
     public let initiatorDid: String
     public let boundInitiatorDid: String
     public let targetAnchorDid: String
+    public let responderDid: String
     public let targetTrust: SocialTrustLevel
     public let isSensitive: Bool
     public let policyPassed: Bool
     public let initiatorSigValid: Bool
     public let responderSigValid: Bool
-    public let delegationGrant: ChannelDelegationGrantRecord?
+    public let manifestsValid: Bool
+    public let delegationVc: ProxyChannelDelegationRecord?
 
     public init(
         knockId: String,
@@ -178,24 +228,28 @@ public struct KnockUpgradeCheck: Equatable, Sendable {
         initiatorDid: String,
         boundInitiatorDid: String,
         targetAnchorDid: String,
+        responderDid: String,
         targetTrust: SocialTrustLevel,
         isSensitive: Bool,
         policyPassed: Bool,
         initiatorSigValid: Bool,
         responderSigValid: Bool,
-        delegationGrant: ChannelDelegationGrantRecord? = nil
+        manifestsValid: Bool,
+        delegationVc: ProxyChannelDelegationRecord? = nil
     ) {
         self.knockId = knockId
         self.responseKnockId = responseKnockId
         self.initiatorDid = initiatorDid
         self.boundInitiatorDid = boundInitiatorDid
         self.targetAnchorDid = targetAnchorDid
+        self.responderDid = responderDid
         self.targetTrust = targetTrust
         self.isSensitive = isSensitive
         self.policyPassed = policyPassed
         self.initiatorSigValid = initiatorSigValid
         self.responderSigValid = responderSigValid
-        self.delegationGrant = delegationGrant
+        self.manifestsValid = manifestsValid
+        self.delegationVc = delegationVc
     }
 }
 
@@ -207,6 +261,7 @@ public struct ChannelEntry: Codable, Equatable, Sendable {
     public let kind: ChannelKind
     public let establishment: EstablishmentPrimitive
     public var status: ChannelStatus
+    public var mute: MuteState
     public let privacyTier: PrivacyTier
     public let keyScope: KeyScope
     public let createdAt: Int64
@@ -221,6 +276,7 @@ public struct ChannelEntry: Codable, Equatable, Sendable {
         kind: ChannelKind,
         establishment: EstablishmentPrimitive,
         status: ChannelStatus,
+        mute: MuteState = MuteState(),
         privacyTier: PrivacyTier,
         keyScope: KeyScope,
         createdAt: Int64,
@@ -234,6 +290,7 @@ public struct ChannelEntry: Codable, Equatable, Sendable {
         self.kind = kind
         self.establishment = establishment
         self.status = status
+        self.mute = mute
         self.privacyTier = privacyTier
         self.keyScope = keyScope
         self.createdAt = createdAt
@@ -259,6 +316,8 @@ public enum SocialGraphError: Error, Equatable, Sendable {
 /// Pure policy guards matching `docs/design/did-management-and-social-graph.md`
 /// and `DeliverySpec/SocialGraph.lean`.
 public enum SocialGraphPolicy {
+    public static let scopeChannelEstablish = "channel:establish"
+
     public static func acceptInvite(
         _ invite: InviteStateRecord,
         hasActiveEndorser: (String) -> Bool = { _ in false },
@@ -269,37 +328,52 @@ public enum SocialGraphPolicy {
             guard invite.anchorSigValid, invite.anchorTrust != .selfAsserted else { return nil }
         }
         if invite.requiresEndorsement {
-            guard let cid = invite.endorserChannelId, hasActiveEndorser(cid) else { return nil }
+            guard invite.endorsementSigValid,
+                  let cid = invite.endorserChannelId,
+                  hasActiveEndorser(cid) else { return nil }
         }
         var next = invite
         next.usedCount += 1
         return next
     }
 
+    public static func verifyMultiUseInviteUpgrade(
+        _ invite: InviteStateRecord,
+        upgrade: MultiUseInviteUpgradeCheck
+    ) -> Bool {
+        upgrade.inviteNonce == invite.inviteNonce
+            && upgrade.inviterChannelDid == invite.inviterChannelDid
+            && upgrade.upgradedChannelDid != invite.inviterChannelDid
+            && upgrade.inviterSigValid
+    }
+
     public static func verifyProxyChannelEstablish(
-        _ grant: ChannelDelegationGrantRecord,
+        _ vc: ProxyChannelDelegationRecord,
         actorDid: String,
         targetAnchorDid: String,
         nowSec: Int64
     ) -> Bool {
-        grant.principalSigValid
-            && grant.allowChannelEstablish
-            && grant.actorDid == actorDid
-            && grant.allowedTargetAnchor == targetAnchorDid
-            && nowSec >= grant.validFrom
-            && nowSec < grant.validUntil
+        vc.principalSigValid
+            && vc.scopes.contains(scopeChannelEstablish)
+            && vc.actorDid == actorDid
+            && vc.allowedTargetAnchors.contains(targetAnchorDid)
+            && nowSec >= vc.validFrom
+            && nowSec < vc.validUntil
+            && vc.principalEncKeyBound
     }
 
     public static func verifyKnockUpgrade(_ check: KnockUpgradeCheck, nowSec: Int64) -> Bool {
         guard check.policyPassed else { return false }
         if check.isSensitive && check.targetTrust == .selfAsserted { return false }
-        guard check.knockId == check.responseKnockId,
+        guard check.responderDid == check.targetAnchorDid,
+              check.knockId == check.responseKnockId,
               check.initiatorDid == check.boundInitiatorDid,
               check.initiatorSigValid,
-              check.responderSigValid else { return false }
-        if let grant = check.delegationGrant {
+              check.responderSigValid,
+              check.manifestsValid else { return false }
+        if let vc = check.delegationVc {
             guard verifyProxyChannelEstablish(
-                grant,
+                vc,
                 actorDid: check.initiatorDid,
                 targetAnchorDid: check.targetAnchorDid,
                 nowSec: nowSec
@@ -387,6 +461,15 @@ public actor ContactGraphStore {
     }
 
     @discardableResult
+    public func setChannelMuted(_ channelId: String, muted: Bool, nowMs: Int64) -> Bool {
+        guard var ch = channels[channelId] else { return false }
+        ch.mute = MuteState(muted: muted, updatedAt: nowMs)
+        ch.updatedAt = max(ch.updatedAt, nowMs)
+        channels[channelId] = ch
+        return true
+    }
+
+    @discardableResult
     public func revokeChannel(_ channelId: String, actor: ChannelActor, nowMs: Int64) -> Bool {
         guard SocialGraphPolicy.authorizeChannelRootOp(actor: actor, op: .revokePrincipalChannel),
               var ch = channels[channelId] else {
@@ -410,12 +493,14 @@ public actor ContactGraphStore {
                 continue
             }
             let mergedStatus = ChannelStatus.join(local.status, rch.status)
+            let mergedMute = MuteState.join(local.mute, rch.mute)
             let mergedUpdated = max(local.updatedAt, rch.updatedAt)
             let mergedRevoked: Int64? = mergedStatus == .revoked
                 ? (local.revokedAt ?? rch.revokedAt ?? mergedUpdated)
                 : nil
             var winner = rch.updatedAt > local.updatedAt ? rch : local
             winner.status = mergedStatus
+            winner.mute = mergedMute
             winner.updatedAt = mergedUpdated
             winner.revokedAt = mergedRevoked
             channels[rch.channelId] = winner

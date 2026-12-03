@@ -40,6 +40,7 @@ inductive DelegationScope where
   | notificationRead
   | oid4vpRequest
   | oid4vpVerify
+  | channelEstablish
   deriving DecidableEq, Repr
 
 /-- Root-only administrative relay operations that can NEVER be delegated. -/

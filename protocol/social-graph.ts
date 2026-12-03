@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // DID Management Model, Pairwise Anti-Spam, Social Graph (2-primitive x 3-axis),
-// and Delegation integration.
+// and unified Profile E Delegation integration.
 // Matches:
 //   - docs/design/did-management-and-social-graph.md
 //   - docs/formal/delivery/DeliverySpec/SocialGraph.lean
@@ -23,18 +23,28 @@ import {
   type ManifestEncryptionKey,
   type RelayEndpoint,
 } from './delivery-envelope.js';
+import {
+  verifyAgentDelegationCredential,
+  type AgentDelegationCredential,
+} from './agent-delegation.js';
 import type { TrustLevel } from './alias-resolver.js';
 
 export type ChannelKind = 'relationship' | 'thread';
 export type EstablishmentPrimitive = 'invite' | 'knock';
 export type PrivacyTier = 'standard' | 'high';
+
+/** Monotonic 5-state lifecycle (muted is tracked orthogonally via LWW MuteState). */
 export type ChannelStatus =
   | 'invited'
   | 'pending_verification'
   | 'active'
-  | 'muted'
   | 'archived'
   | 'revoked';
+
+export interface MuteState {
+  muted: boolean;
+  updated_at: number; // ms
+}
 
 export type KeyScope =
   | { kind: 'personal' }
@@ -60,6 +70,12 @@ export interface AnchorAttestation {
   proof: string; // base64url(COSE_Sign1 by anchor_did over canonical invite binding)
 }
 
+export interface EndorsementAttestation {
+  endorser_channel_id: string;
+  endorser_did: string;
+  proof: string; // base64url(COSE_Sign1 by endorser_did over canonical endorsement binding)
+}
+
 export interface ChannelInvitation {
   schema: 'sorane.delivery.channel.invite.v1';
   invite_nonce: string;
@@ -72,9 +88,20 @@ export interface ChannelInvitation {
   requires_verified_anchor: boolean;
   anchor_attestation?: AnchorAttestation;
   requires_endorsement: boolean;
-  endorser_channel_id?: string;
+  endorsement?: EndorsementAttestation;
   require_oid4vp?: boolean;
   accepted_vc_types?: string[];
+  proof: string; // base64url(COSE_Sign1 by inviter_channel_did)
+}
+
+export interface ChannelInviteUpgradeResponse {
+  schema: 'sorane.delivery.channel.invite-upgrade.v1';
+  invite_nonce: string;
+  inviter_channel_did: string;
+  upgraded_channel_did: string;
+  upgraded_manifest: EndpointManifest;
+  bound_responder_did: string;
+  issued_at: number; // unix seconds
   proof: string; // base64url(COSE_Sign1 by inviter_channel_did)
 }
 
@@ -87,7 +114,7 @@ export interface ChannelKnockRequest {
   target_anchor_did: string;
   is_sensitive: boolean;
   created_at: number; // unix seconds
-  delegation_grant?: ChannelDelegationGrant;
+  delegation_vc?: AgentDelegationCredential;
   proof: string; // base64url(COSE_Sign1 by initiator_did)
 }
 
@@ -100,17 +127,6 @@ export interface ChannelKnockUpgradeResponse {
   bound_initiator_did: string;
   issued_at: number; // unix seconds
   proof: string; // base64url(COSE_Sign1 by responder_did)
-}
-
-export interface ChannelDelegationGrant {
-  schema: 'sorane.delivery.channel.delegation.v1';
-  principal_did: string;
-  actor_did: string;
-  allowed_target_anchor: string;
-  allow_channel_establish: boolean;
-  valid_from: number; // unix seconds
-  valid_until: number; // unix seconds
-  proof: string; // base64url(COSE_Sign1 by principal_did)
 }
 
 export interface InviteTrackingState {
@@ -126,6 +142,7 @@ export interface LocalChannelIdentity {
   rootPrivateJwk: DeliverySigningPrivateJwk;
   rootPublicJwk: DeliverySigningPublicJwk;
   encPrivateJwk: DeliveryPrivateJwk;
+  encPrivateJwks?: Record<string, DeliveryPrivateJwk>;
   manifest: EndpointManifest;
 }
 
@@ -142,6 +159,7 @@ export interface ChannelRecord {
   kind: ChannelKind;
   establishment: EstablishmentPrimitive;
   status: ChannelStatus;
+  mute?: MuteState;
   privacy_tier: PrivacyTier;
   key_scope: KeyScope;
   owner_principal_did?: string;
@@ -182,7 +200,9 @@ function randomHex(byteLen: number): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function canonicalInviteBytes(inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation'>): Uint8Array {
+function canonicalInviteBytes(
+  inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'>,
+): Uint8Array {
   return enc.encode(
     JSON.stringify({
       schema: inv.schema,
@@ -196,14 +216,16 @@ function canonicalInviteBytes(inv: Omit<ChannelInvitation, 'proof' | 'anchor_att
       max_uses: inv.max_uses,
       requires_verified_anchor: inv.requires_verified_anchor,
       requires_endorsement: inv.requires_endorsement,
-      endorser_channel_id: inv.endorser_channel_id ?? null,
       require_oid4vp: inv.require_oid4vp ?? false,
       accepted_vc_types: inv.accepted_vc_types ?? [],
     }),
   );
 }
 
-function canonicalAnchorBindingBytes(inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation'>, anchorDid: string): Uint8Array {
+function canonicalAnchorBindingBytes(
+  inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'>,
+  anchorDid: string,
+): Uint8Array {
   return enc.encode(
     JSON.stringify({
       schema: 'sorane.delivery.channel.invite.anchor.v1',
@@ -212,6 +234,37 @@ function canonicalAnchorBindingBytes(inv: Omit<ChannelInvitation, 'proof' | 'anc
       inviter_channel_did: inv.inviter_channel_did,
       expires_at: inv.expires_at,
       max_uses: inv.max_uses,
+    }),
+  );
+}
+
+function canonicalEndorsementBindingBytes(
+  inv: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'>,
+  endorserChannelId: string,
+  endorserDid: string,
+): Uint8Array {
+  return enc.encode(
+    JSON.stringify({
+      schema: 'sorane.delivery.channel.invite.endorsement.v1',
+      endorser_channel_id: endorserChannelId,
+      endorser_did: endorserDid,
+      invite_nonce: inv.invite_nonce,
+      inviter_channel_did: inv.inviter_channel_did,
+      expires_at: inv.expires_at,
+    }),
+  );
+}
+
+function canonicalInviteUpgradeBytes(resp: Omit<ChannelInviteUpgradeResponse, 'proof'>): Uint8Array {
+  return enc.encode(
+    JSON.stringify({
+      schema: resp.schema,
+      invite_nonce: resp.invite_nonce,
+      inviter_channel_did: resp.inviter_channel_did,
+      upgraded_channel_did: resp.upgraded_channel_did,
+      upgraded_manifest_proof: resp.upgraded_manifest.proof,
+      bound_responder_did: resp.bound_responder_did,
+      issued_at: resp.issued_at,
     }),
   );
 }
@@ -227,7 +280,7 @@ function canonicalKnockBytes(req: Omit<ChannelKnockRequest, 'proof'>): Uint8Arra
       target_anchor_did: req.target_anchor_did,
       is_sensitive: req.is_sensitive,
       created_at: req.created_at,
-      delegation_proof: req.delegation_grant?.proof ?? null,
+      delegation_proof: req.delegation_vc?.proof.proofValue ?? null,
     }),
   );
 }
@@ -242,20 +295,6 @@ function canonicalKnockUpgradeBytes(resp: Omit<ChannelKnockUpgradeResponse, 'pro
       responder_manifest_proof: resp.responder_manifest.proof,
       bound_initiator_did: resp.bound_initiator_did,
       issued_at: resp.issued_at,
-    }),
-  );
-}
-
-function canonicalDelegationGrantBytes(grant: Omit<ChannelDelegationGrant, 'proof'>): Uint8Array {
-  return enc.encode(
-    JSON.stringify({
-      schema: grant.schema,
-      principal_did: grant.principal_did,
-      actor_did: grant.actor_did,
-      allowed_target_anchor: grant.allowed_target_anchor,
-      allow_channel_establish: grant.allow_channel_establish,
-      valid_from: grant.valid_from,
-      valid_until: grant.valid_until,
     }),
   );
 }
@@ -278,7 +317,11 @@ export async function createChannelInvitation(input: {
     anchorAlias?: string;
   };
   requiresEndorsement?: boolean;
-  endorserChannelId?: string;
+  endorserSigner?: {
+    endorserChannelId: string;
+    endorserDid: string;
+    endorserPrivateJwk: DeliverySigningPrivateJwk;
+  };
   requireOid4vp?: boolean;
   acceptedVcTypes?: string[];
   encryptionKeyRoles?: Array<{ id: string; role?: ManifestEncryptionKey['role'] }>;
@@ -288,20 +331,40 @@ export async function createChannelInvitation(input: {
   const ttlSeconds = Math.max(1, Math.floor(input.ttlSeconds ?? 3600));
 
   const signKp = await generateSigningKeyPair();
-  const encKp = await generateEncryptionKeyPair('#enc-1');
+  const roleSpecs =
+    input.encryptionKeyRoles && input.encryptionKeyRoles.length > 0
+      ? input.encryptionKeyRoles
+      : [{ id: '#enc-1' as string, role: undefined as ManifestEncryptionKey['role'] | undefined }];
+
+  const manifestEncKeys: ManifestEncryptionKey[] = [];
+  const encPrivateJwks: Record<string, DeliveryPrivateJwk> = {};
+  let primaryEncPrivateJwk: DeliveryPrivateJwk | undefined;
+
+  for (const spec of roleSpecs) {
+    const encKp = await generateEncryptionKeyPair(spec.id);
+    if (!primaryEncPrivateJwk) primaryEncPrivateJwk = encKp.privateJwk;
+    encPrivateJwks[encKp.id] = encKp.privateJwk;
+    manifestEncKeys.push({
+      id: encKp.id,
+      alg: encKp.alg,
+      ...(spec.role ? { role: spec.role } : {}),
+      publicKeyJwk: encKp.publicJwk,
+    });
+  }
+
   const did = didJwkFromPublicJwk(signKp.publicJwk);
   const bucket = await keyHashFromDid(did);
 
   const manifest = await createSignedManifest({
     rootPrivateJwk: signKp.privateJwk,
     rootPublicJwk: signKp.publicJwk,
-    encryptionKeys: [{ id: encKp.id, alg: encKp.alg, publicKeyJwk: encKp.publicJwk }],
+    encryptionKeys: manifestEncKeys,
     relays: input.relays,
     seq: 1,
     now: nowSec,
   });
 
-  const base: Omit<ChannelInvitation, 'proof' | 'anchor_attestation'> = {
+  const base: Omit<ChannelInvitation, 'proof' | 'anchor_attestation' | 'endorsement'> = {
     schema: 'sorane.delivery.channel.invite.v1',
     invite_nonce: randomHex(16),
     inviter_channel_did: did,
@@ -311,8 +374,7 @@ export async function createChannelInvitation(input: {
     expires_at: nowSec + ttlSeconds,
     max_uses: maxUses,
     requires_verified_anchor: Boolean(input.requiresVerifiedAnchor ?? Boolean(input.anchorSigner)),
-    requires_endorsement: Boolean(input.requiresEndorsement ?? Boolean(input.endorserChannelId)),
-    ...(input.endorserChannelId ? { endorser_channel_id: input.endorserChannelId } : {}),
+    requires_endorsement: Boolean(input.requiresEndorsement ?? Boolean(input.endorserSigner)),
     ...(input.requireOid4vp !== undefined ? { require_oid4vp: input.requireOid4vp } : {}),
     ...(input.acceptedVcTypes ? { accepted_vc_types: input.acceptedVcTypes } : {}),
   };
@@ -331,6 +393,24 @@ export async function createChannelInvitation(input: {
     };
   }
 
+  let endorsement: EndorsementAttestation | undefined;
+  if (input.endorserSigner) {
+    const endorseSig = await signCoseSign1(
+      canonicalEndorsementBindingBytes(
+        base,
+        input.endorserSigner.endorserChannelId,
+        input.endorserSigner.endorserDid,
+      ),
+      input.endorserSigner.endorserPrivateJwk,
+      { kid: `${input.endorserSigner.endorserDid}#root` },
+    );
+    endorsement = {
+      endorser_channel_id: input.endorserSigner.endorserChannelId,
+      endorser_did: input.endorserSigner.endorserDid,
+      proof: base64UrlEncode(endorseSig),
+    };
+  }
+
   const inviteSig = await signCoseSign1(canonicalInviteBytes(base), signKp.privateJwk, {
     kid: `${did}#root`,
   });
@@ -338,6 +418,7 @@ export async function createChannelInvitation(input: {
   const invitation: ChannelInvitation = {
     ...base,
     ...(anchorAttestation ? { anchor_attestation: anchorAttestation } : {}),
+    ...(endorsement ? { endorsement } : {}),
     proof: base64UrlEncode(inviteSig),
   };
 
@@ -346,7 +427,8 @@ export async function createChannelInvitation(input: {
     bucket,
     rootPrivateJwk: signKp.privateJwk,
     rootPublicJwk: signKp.publicJwk,
-    encPrivateJwk: encKp.privateJwk,
+    encPrivateJwk: primaryEncPrivateJwk!,
+    encPrivateJwks,
     manifest,
   };
 
@@ -363,7 +445,10 @@ export interface InviteVerificationResult {
     | 'missing_anchor_attestation'
     | 'unverified_anchor_trust'
     | 'invalid_anchor_signature'
-    | 'inactive_endorser_channel';
+    | 'missing_endorsement'
+    | 'inactive_endorser_channel'
+    | 'endorser_did_mismatch'
+    | 'invalid_endorsement_signature';
 }
 
 export async function verifyChannelInvitation(
@@ -372,7 +457,7 @@ export async function verifyChannelInvitation(
     nowSec?: number;
     usedCount?: number;
     anchorTrust?: TrustLevel;
-    contactGraph?: Pick<ContactGraphStore, 'hasActiveChannel'>;
+    contactGraph?: Pick<ContactGraphStore, 'getChannel' | 'hasActiveChannel'>;
   } = {},
 ): Promise<InviteVerificationResult> {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
@@ -387,18 +472,18 @@ export async function verifyChannelInvitation(
     return { ok: false, reason: 'max_uses_exceeded' };
   }
 
-  // Verify inviter manifest & subject_did match
+  // Verify inviter manifest & subject_did match at nowSec
   if (invitation.inviter_manifest.subject_did !== invitation.inviter_channel_did) {
     return { ok: false, reason: 'invalid_manifest' };
   }
   try {
-    await verifySignedManifest(invitation.inviter_manifest);
+    await verifySignedManifest(invitation.inviter_manifest, nowSec);
   } catch {
     return { ok: false, reason: 'invalid_manifest' };
   }
 
   // Verify invitation COSE_Sign1 signature
-  const { proof, anchor_attestation, ...base } = invitation;
+  const { proof, anchor_attestation, endorsement, ...base } = invitation;
   try {
     const pubJwk = publicJwkFromDidJwk(invitation.inviter_channel_did);
     const verified = await verifyCoseSign1(base64UrlDecode(proof), pubJwk);
@@ -440,16 +525,113 @@ export async function verifyChannelInvitation(
     }
   }
 
-  // Theorem: endorsement_requires_active_introducer
+  // Theorems: endorsement_requires_active_introducer & endorsement_requires_valid_signature
   if (invitation.requires_endorsement) {
-    if (
-      !invitation.endorser_channel_id ||
-      !options.contactGraph?.hasActiveChannel(invitation.endorser_channel_id)
-    ) {
+    if (!endorsement) {
+      return { ok: false, reason: 'missing_endorsement' };
+    }
+    const ch = options.contactGraph?.getChannel(endorsement.endorser_channel_id);
+    if (!ch || ch.status !== 'active') {
       return { ok: false, reason: 'inactive_endorser_channel' };
+    }
+    if (ch.peer_identity && ch.peer_identity.did !== endorsement.endorser_did) {
+      return { ok: false, reason: 'endorser_did_mismatch' };
+    }
+    try {
+      const endorserPub = publicJwkFromDidJwk(endorsement.endorser_did);
+      const verifiedEndorse = await verifyCoseSign1(
+        base64UrlDecode(endorsement.proof),
+        endorserPub,
+      );
+      const expectedEndorse = canonicalEndorsementBindingBytes(
+        base,
+        endorsement.endorser_channel_id,
+        endorsement.endorser_did,
+      );
+      if (
+        verifiedEndorse.payload.length !== expectedEndorse.length ||
+        verifiedEndorse.payload.some((b, i) => b !== expectedEndorse[i])
+      ) {
+        return { ok: false, reason: 'invalid_endorsement_signature' };
+      }
+    } catch {
+      return { ok: false, reason: 'invalid_endorsement_signature' };
     }
   }
 
+  return { ok: true };
+}
+
+/**
+ * Multi-use Invite (max_uses > 1, e.g. shelter/event QR) Pairwise Upgrade:
+ * upgrades a rendezvous invitation response onto a dedicated per-responder Pairwise channel.
+ */
+export async function createMultiUseInviteUpgrade(input: {
+  invitation: ChannelInvitation;
+  inviterRendezvousIdentity: LocalChannelIdentity;
+  upgradedChannelIdentity: LocalChannelIdentity;
+  boundResponderDid: string;
+  nowSec?: number;
+}): Promise<ChannelInviteUpgradeResponse> {
+  const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
+  const base: Omit<ChannelInviteUpgradeResponse, 'proof'> = {
+    schema: 'sorane.delivery.channel.invite-upgrade.v1',
+    invite_nonce: input.invitation.invite_nonce,
+    inviter_channel_did: input.inviterRendezvousIdentity.did,
+    upgraded_channel_did: input.upgradedChannelIdentity.did,
+    upgraded_manifest: input.upgradedChannelIdentity.manifest,
+    bound_responder_did: input.boundResponderDid,
+    issued_at: nowSec,
+  };
+  const sig = await signCoseSign1(
+    canonicalInviteUpgradeBytes(base),
+    input.inviterRendezvousIdentity.rootPrivateJwk,
+    { kid: `${input.inviterRendezvousIdentity.did}#root` },
+  );
+  return { ...base, proof: base64UrlEncode(sig) };
+}
+
+/** Theorem: multi_use_invite_upgrades_to_distinct_channel */
+export async function verifyMultiUseInviteUpgrade(
+  invitation: ChannelInvitation,
+  upgrade: ChannelInviteUpgradeResponse,
+  expectedResponderDid: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<{ ok: boolean; reason?: string }> {
+  if (upgrade.invite_nonce !== invitation.invite_nonce) {
+    return { ok: false, reason: 'invite_nonce_mismatch' };
+  }
+  if (upgrade.inviter_channel_did !== invitation.inviter_channel_did) {
+    return { ok: false, reason: 'inviter_channel_did_mismatch' };
+  }
+  if (upgrade.upgraded_channel_did === invitation.inviter_channel_did) {
+    return { ok: false, reason: 'upgraded_channel_not_distinct' };
+  }
+  if (upgrade.bound_responder_did !== expectedResponderDid) {
+    return { ok: false, reason: 'bound_responder_did_mismatch' };
+  }
+  if (upgrade.upgraded_manifest.subject_did !== upgrade.upgraded_channel_did) {
+    return { ok: false, reason: 'invalid_upgraded_manifest' };
+  }
+  try {
+    await verifySignedManifest(upgrade.upgraded_manifest, nowSec);
+  } catch {
+    return { ok: false, reason: 'invalid_upgraded_manifest' };
+  }
+  try {
+    const { proof, ...base } = upgrade;
+    const inviterPub = publicJwkFromDidJwk(invitation.inviter_channel_did);
+    const verified = await verifyCoseSign1(base64UrlDecode(proof), inviterPub);
+    const expected = canonicalInviteUpgradeBytes(base);
+    if (
+      verified.payload.length !== expected.length ||
+      verified.payload.some((b, i) => b !== expected[i])
+    ) {
+      return { ok: false, reason: 'invalid_inviter_signature' };
+    }
+  } catch {
+    return { ok: false, reason: 'invalid_inviter_signature' };
+  }
   return { ok: true };
 }
 
@@ -460,7 +642,7 @@ export async function createChannelKnockRequest(input: {
   targetAnchorDid: string;
   isSensitive?: boolean;
   nowSec?: number;
-  delegationGrant?: ChannelDelegationGrant;
+  delegationVc?: AgentDelegationCredential;
 }): Promise<ChannelKnockRequest> {
   const nowSec = input.nowSec ?? Math.floor(Date.now() / 1000);
   const base: Omit<ChannelKnockRequest, 'proof'> = {
@@ -472,7 +654,7 @@ export async function createChannelKnockRequest(input: {
     target_anchor_did: input.targetAnchorDid,
     is_sensitive: Boolean(input.isSensitive),
     created_at: nowSec,
-    ...(input.delegationGrant ? { delegation_grant: input.delegationGrant } : {}),
+    ...(input.delegationVc ? { delegation_vc: input.delegationVc } : {}),
   };
   const sig = await signCoseSign1(canonicalKnockBytes(base), input.initiatorPrivateJwk, {
     kid: `${input.initiatorDid}#root`,
@@ -513,6 +695,7 @@ export async function verifyKnockUpgrade(
     nowSec?: number;
   },
 ): Promise<{ ok: boolean; reason?: string }> {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   if (!options.policyPassed) {
     return { ok: false, reason: 'submission_policy_rejected' };
   }
@@ -520,12 +703,35 @@ export async function verifyKnockUpgrade(
   if (req.is_sensitive && options.targetTrust === 'self_asserted') {
     return { ok: false, reason: 'sensitive_knock_unverified_target' };
   }
+  // Theorem: knock_upgrade_binds_responder_to_target_anchor (MITM prevention)
+  if (resp.responder_did !== req.target_anchor_did) {
+    return { ok: false, reason: 'responder_did_mismatch' };
+  }
   // Theorem: knock_upgrade_binds_session_and_peer
   if (req.knock_id !== resp.knock_id) {
     return { ok: false, reason: 'knock_id_mismatch' };
   }
   if (req.initiator_did !== resp.bound_initiator_did) {
     return { ok: false, reason: 'initiator_did_mismatch' };
+  }
+
+  // Verify both channel manifests and subject_did bindings
+  if (req.initiator_manifest.subject_did !== req.initiator_channel_did) {
+    return { ok: false, reason: 'invalid_initiator_manifest' };
+  }
+  try {
+    await verifySignedManifest(req.initiator_manifest, nowSec);
+  } catch {
+    return { ok: false, reason: 'invalid_initiator_manifest' };
+  }
+
+  if (resp.responder_manifest.subject_did !== resp.responder_channel_did) {
+    return { ok: false, reason: 'invalid_responder_manifest' };
+  }
+  try {
+    await verifySignedManifest(resp.responder_manifest, nowSec);
+  } catch {
+    return { ok: false, reason: 'invalid_responder_manifest' };
   }
 
   // Verify initiator COSE_Sign1 signature
@@ -560,13 +766,14 @@ export async function verifyKnockUpgrade(
     return { ok: false, reason: 'invalid_responder_signature' };
   }
 
-  // If proxy-initiated, verify delegation grant (Layer 4)
-  if (req.delegation_grant) {
-    const delCheck = await verifyChannelDelegationGrant(
-      req.delegation_grant,
+  // If proxy-initiated, verify unified Profile E AgentDelegationCredential (Layer 4)
+  if (req.delegation_vc) {
+    const delCheck = await verifyProxyChannelDelegation(
+      req.delegation_vc,
       req.initiator_did,
       req.target_anchor_did,
-      options.nowSec ?? Math.floor(Date.now() / 1000),
+      req.initiator_manifest,
+      nowSec,
     );
     if (!delCheck.ok) {
       return { ok: false, reason: `delegation_${delCheck.reason}` };
@@ -614,67 +821,45 @@ export function canRegisterPushSubscription(
 }
 
 // ============================================================================
-// Layer 4: Delegation x Social Graph Helpers
+// Layer 4: Unified Profile E Delegation x Social Graph Helpers
 // ============================================================================
 
-export async function createChannelDelegationGrant(input: {
-  principalDid: string;
-  principalPrivateJwk: DeliverySigningPrivateJwk;
-  actorDid: string;
-  allowedTargetAnchor: string;
-  allowChannelEstablish: boolean;
-  validFrom: number;
-  validUntil: number;
-}): Promise<ChannelDelegationGrant> {
-  const base: Omit<ChannelDelegationGrant, 'proof'> = {
-    schema: 'sorane.delivery.channel.delegation.v1',
-    principal_did: input.principalDid,
-    actor_did: input.actorDid,
-    allowed_target_anchor: input.allowedTargetAnchor,
-    allow_channel_establish: input.allowChannelEstablish,
-    valid_from: input.validFrom,
-    valid_until: input.validUntil,
-  };
-  const sig = await signCoseSign1(canonicalDelegationGrantBytes(base), input.principalPrivateJwk, {
-    kid: `${input.principalDid}#root`,
-  });
-  return { ...base, proof: base64UrlEncode(sig) };
-}
-
-/** Theorem: proxy_establish_requires_target_and_scope */
-export async function verifyChannelDelegationGrant(
-  grant: ChannelDelegationGrant,
+/**
+ * Theorem: proxy_establish_requires_target_and_scope
+ * Verifies a Profile E `AgentDelegationCredential` for proxy-initiated channel establishment:
+ * - Valid Principal signature, validity window, and actor DID match
+ * - Includes `channel:establish` scope
+ * - Explicitly restricts `constraints.allowed_target_anchors` to include `targetAnchorDid`
+ * - Binds at least one active `role: "principal"` encryption key in `initiatorManifest`
+ */
+export async function verifyProxyChannelDelegation(
+  vc: AgentDelegationCredential,
   actorDid: string,
   targetAnchorDid: string,
-  nowSec: number = Math.floor(Date.now() / 1000),
-): Promise<{ ok: boolean; reason?: string }> {
-  if (!grant.allow_channel_establish) {
-    return { ok: false, reason: 'scope_missing' };
+  initiatorManifest: EndpointManifest,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<{ ok: boolean; reason?: string; principalDid?: string }> {
+  const verified = await verifyAgentDelegationCredential(vc, {
+    nowMs: nowSec * 1000,
+    expectedActorDid: actorDid,
+  });
+  if (!verified.valid) {
+    return { ok: false, reason: verified.reason ?? 'invalid_delegation_vc' };
   }
-  if (grant.actor_did !== actorDid) {
-    return { ok: false, reason: 'actor_mismatch' };
+  if (!verified.scopes.includes('channel:establish')) {
+    return { ok: false, reason: 'channel_establish_scope_missing' };
   }
-  if (grant.allowed_target_anchor !== targetAnchorDid) {
+  const allowedAnchors = verified.constraints?.allowed_target_anchors;
+  if (!allowedAnchors || allowedAnchors.length === 0 || !allowedAnchors.includes(targetAnchorDid)) {
     return { ok: false, reason: 'target_anchor_mismatch' };
   }
-  if (nowSec < grant.valid_from || nowSec >= grant.valid_until) {
-    return { ok: false, reason: 'outside_validity_window' };
+  const hasPrincipalKey = initiatorManifest.encryption_keys.some(
+    (k) => k.status !== 'retiring' && k.role === 'principal',
+  );
+  if (!hasPrincipalKey) {
+    return { ok: false, reason: 'principal_encryption_key_missing' };
   }
-  try {
-    const { proof, ...base } = grant;
-    const principalPub = publicJwkFromDidJwk(grant.principal_did);
-    const verified = await verifyCoseSign1(base64UrlDecode(proof), principalPub);
-    const expected = canonicalDelegationGrantBytes(base);
-    if (
-      verified.payload.length !== expected.length ||
-      verified.payload.some((b, i) => b !== expected[i])
-    ) {
-      return { ok: false, reason: 'invalid_principal_signature' };
-    }
-  } catch {
-    return { ok: false, reason: 'invalid_principal_signature' };
-  }
-  return { ok: true };
+  return { ok: true, principalDid: verified.principalDid };
 }
 
 /** Theorem: delegate_cannot_perform_channel_root_op */
@@ -683,30 +868,36 @@ export function authorizeChannelRootOp(actor: ChannelActor, _op: ChannelRootOp):
 }
 
 // ============================================================================
-// Layer 3: Contact / Channel Graph State Machine & Multi-Device Sync Lattice
+// Layer 3: Contact / Channel Graph State Machine, 5-State Lattice & LWW Mute
 // ============================================================================
 
 const CHANNEL_STATUS_RANK: Record<ChannelStatus, number> = {
   invited: 0,
   pending_verification: 1,
   active: 2,
-  muted: 3,
-  archived: 4,
-  revoked: 5,
+  archived: 3,
+  revoked: 4,
 };
 
 export function channelStatusRank(status: ChannelStatus): number {
   return CHANNEL_STATUS_RANK[status];
 }
 
-/** Join-Semilattice for multi-device ContactVault sync (Revocation Wins). */
+/** Join-Semilattice for multi-device ContactVault lifecycle sync (Revocation Wins). */
 export function channelStatusJoin(a: ChannelStatus, b: ChannelStatus): ChannelStatus {
   return CHANNEL_STATUS_RANK[b] > CHANNEL_STATUS_RANK[a] ? b : a;
 }
 
+/** Orthogonal LWW merge for reversible mute toggle (Theorem: mute_toggle_reversible_on_active). */
+export function muteJoin(a?: MuteState, b?: MuteState): MuteState | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return b.updated_at > a.updated_at ? b : a;
+}
+
 /** Theorem: terminated_channel_rejects_delivery */
 export function canAcceptDelivery(channel: Pick<ChannelRecord, 'status'>): boolean {
-  return channel.status === 'active' || channel.status === 'muted';
+  return channel.status === 'active';
 }
 
 export interface ContactGraphStore {
@@ -717,6 +908,7 @@ export interface ContactGraphStore {
   getChannel(channelId: string): ChannelRecord | null;
   listChannels(filter?: { contactId?: string; activeOnly?: boolean }): ChannelRecord[];
   hasActiveChannel(channelId: string): boolean;
+  setChannelMuted(channelId: string, muted: boolean, nowMs?: number): { ok: boolean; reason?: string };
   consumeInviteUse(channelId: string, nowSec?: number): { ok: boolean; reason?: string };
   revokeChannel(
     channelId: string,
@@ -823,6 +1015,15 @@ export function createContactGraphStore(
       const ch = channels.get(channelId);
       return Boolean(ch && ch.status === 'active');
     },
+    setChannelMuted(channelId, muted, nowMs = Date.now()) {
+      const ch = channels.get(channelId);
+      if (!ch) return { ok: false, reason: 'not_found' };
+      if (!canAcceptDelivery(ch)) return { ok: false, reason: 'channel_not_active' };
+      ch.mute = { muted, updated_at: nowMs };
+      ch.updated_at = Math.max(ch.updated_at, nowMs);
+      persist();
+      return { ok: true };
+    },
     consumeInviteUse(channelId, nowSec = Math.floor(Date.now() / 1000)) {
       const ch = channels.get(channelId);
       if (!ch || !ch.invite_state) return { ok: false, reason: 'missing_invite' };
@@ -881,6 +1082,7 @@ export function createContactGraphStore(
         } else {
           // Theorem: channel_sync_revocation_wins & Join-Semilattice convergence
           const mergedStatus = channelStatusJoin(local.status, rch.status);
+          const mergedMute = muteJoin(local.mute, rch.mute);
           const mergedInvite =
             local.invite_state && rch.invite_state
               ? {
@@ -892,6 +1094,7 @@ export function createContactGraphStore(
           channels.set(rch.channel_id, {
             ...newer,
             status: mergedStatus,
+            ...(mergedMute ? { mute: mergedMute } : {}),
             invite_state: mergedInvite,
             updated_at: Math.max(local.updated_at, rch.updated_at),
             revoked_at:

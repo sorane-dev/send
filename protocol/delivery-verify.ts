@@ -79,7 +79,8 @@ export type DelegationScope =
   | 'thread:post:acceptance'
   | 'notification:read'
   | 'oid4vp:request'
-  | 'oid4vp:verify';
+  | 'oid4vp:verify'
+  | 'channel:establish';
 
 export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'inbox:read',
@@ -97,6 +98,7 @@ export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'notification:read',
   'oid4vp:request',
   'oid4vp:verify',
+  'channel:establish',
 ] as const;
 
 export interface ManifestEncryptionKey {
@@ -105,7 +107,16 @@ export interface ManifestEncryptionKey {
   status?: 'active' | 'retiring';
   decrypt_only_until?: number;
   holder_label?: string;
-  role?: 'primary' | 'duty_officer' | 'escrow' | 'agent_delegate';
+  role?:
+    | 'primary'
+    | 'duty_officer'
+    | 'escrow'
+    | 'agent_delegate'
+    | 'principal'
+    | 'delegate'
+    | 'pii_officer'
+    | 'counselor'
+    | (string & {});
   publicKeyJwk: DeliveryPublicJwk | Record<string, unknown>;
 }
 

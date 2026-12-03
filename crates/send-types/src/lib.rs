@@ -366,6 +366,8 @@ pub enum DelegationScope {
     Oid4vpRequest,
     #[serde(rename = "oid4vp:verify")]
     Oid4vpVerify,
+    #[serde(rename = "channel:establish")]
+    ChannelEstablish,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -375,6 +377,10 @@ pub enum EncryptionKeyRole {
     DutyOfficer,
     Escrow,
     AgentDelegate,
+    Principal,
+    Delegate,
+    PiiOfficer,
+    Counselor,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -841,6 +847,8 @@ pub struct DelegationConstraints {
     pub allow_statutory_individual_number: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_oid4vp_claims: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_target_anchors: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
