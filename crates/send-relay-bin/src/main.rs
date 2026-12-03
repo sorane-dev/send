@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use send_crypto::cose::Es256SigningKeyPair;
 use send_crypto::sigv4::S3PresignConfig;
+use send_relay_bin::dynamodb_kv::{DynamoDbKvBackend, DynamoDbKvConfig};
 use send_relay_bin::firestore_kv::{FirestoreRestKvBackend, FirestoreRestKvConfig};
 use send_relay_bin::router::{AppState, RouterOptions, build_router_with_options};
 use send_relay_bin::s3_object_store::S3ObjectStore;
 use send_relay_bin::sqlite_store::SqliteRelayStore;
+use send_relay_bin::tee_gcp::{
+    ConfidentialSpaceAttestationProvider, ConfidentialSpaceConfig, GcpKmsTeeUnwrapConfig,
+    unwrap_secret_via_gcp_kms,
+};
 use send_relay_core::kvs::{KvRelayStore, MemoryKvBackend, MemoryObjectStore};
 use send_relay_core::store::{MAX_BLOB_BYTES_PER_KEY, RelayStore};
 use send_relay_core::stream::StreamHub;
@@ -31,7 +36,30 @@ fn s3_from_env() -> Option<S3PresignConfig> {
     })
 }
 
-async fn load_or_init_relay_key(store: &dyn RelayStore) -> Es256SigningKeyPair {
+async fn load_or_init_relay_key(
+    store: &dyn RelayStore,
+    cs_provider: Option<&ConfidentialSpaceAttestationProvider>,
+) -> Es256SigningKeyPair {
+    if let Some(kms_cfg) = GcpKmsTeeUnwrapConfig::from_env()
+        && let Ok(ciphertext_b64) = std::env::var("RELAY_SIGNING_KEY_CIPHERTEXT_B64")
+        && !ciphertext_b64.trim().is_empty()
+    {
+        let owned_provider;
+        let provider = match cs_provider {
+            Some(p) => p,
+            None => {
+                owned_provider =
+                    ConfidentialSpaceAttestationProvider::new(ConfidentialSpaceConfig::from_env())
+                        .expect("init Confidential Space provider for Cloud KMS unwrap");
+                &owned_provider
+            }
+        };
+        let secret = unwrap_secret_via_gcp_kms(provider, &kms_cfg, &ciphertext_b64)
+            .await
+            .expect("unwrap RELAY_SIGNING_KEY_CIPHERTEXT_B64 via Cloud KMS");
+        return Es256SigningKeyPair::from_private_jwk_json(secret.expose())
+            .expect("parse unwrapped relay signing key JWK");
+    }
     if let Ok(raw) = std::env::var("RELAY_SIGNING_KEY_JWK")
         && !raw.trim().is_empty()
     {
@@ -87,7 +115,18 @@ async fn main() {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let fs_cfg = if explicit_backend != "sqlite" && explicit_backend != "memory" {
+    let ddb_cfg = if explicit_backend != "sqlite"
+        && explicit_backend != "memory"
+        && explicit_backend != "firestore"
+    {
+        DynamoDbKvConfig::from_env()
+    } else {
+        None
+    };
+    let fs_cfg = if explicit_backend != "sqlite"
+        && explicit_backend != "memory"
+        && explicit_backend != "dynamodb"
+    {
         FirestoreRestKvConfig::from_env()
     } else {
         None
@@ -103,6 +142,20 @@ async fn main() {
             kvs = kvs.with_inline_envelope_max_bytes(m);
         }
         (Arc::new(kvs), "memory".into(), true)
+    } else if explicit_backend == "dynamodb"
+        || (explicit_backend != "firestore" && ddb_cfg.is_some())
+    {
+        let cfg =
+            ddb_cfg.expect("DYNAMODB_TABLE or DYNAMODB_ENDPOINT is required for dynamodb backend");
+        let kv = Arc::new(DynamoDbKvBackend::new(cfg).expect("init dynamodb kv backend"));
+        let obj = s3_presign
+            .clone()
+            .map(|c| Arc::new(S3ObjectStore::new(c).expect("init s3 object store")));
+        let mut kvs = KvRelayStore::new(kv, obj);
+        if let Some(m) = inline_max_bytes {
+            kvs = kvs.with_inline_envelope_max_bytes(m);
+        }
+        (Arc::new(kvs), "dynamodb".into(), true)
     } else if explicit_backend == "firestore" || explicit_backend == "kvs" || fs_cfg.is_some() {
         let cfg = fs_cfg.expect(
             "FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) is required for firestore backend",
@@ -125,19 +178,29 @@ async fn main() {
         )
     };
 
-    let relay_key = Arc::new(load_or_init_relay_key(store.as_ref()).await);
-    let tee_provider: Option<Arc<dyn TeeAttestationProvider>> =
-        match std::env::var("TEE_ATTESTATION_MODE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "mock" => Some(Arc::new(MockTeeAttestationProvider::new(
-                std::env::var("TEE_IMAGE_DIGEST").ok(),
-            ))),
-            _ => None,
-        };
+    let tee_mode = std::env::var("TEE_ATTESTATION_MODE")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let cs_provider = if tee_mode == "confidential-space" || tee_mode == "confidential_space" {
+        Some(Arc::new(
+            ConfidentialSpaceAttestationProvider::new(ConfidentialSpaceConfig::from_env())
+                .expect("init Confidential Space attestation provider"),
+        ))
+    } else {
+        None
+    };
+
+    let relay_key = Arc::new(load_or_init_relay_key(store.as_ref(), cs_provider.as_deref()).await);
+    let tee_provider: Option<Arc<dyn TeeAttestationProvider>> = if let Some(cs) = cs_provider {
+        Some(cs)
+    } else if tee_mode == "mock" {
+        Some(Arc::new(MockTeeAttestationProvider::new(
+            std::env::var("TEE_IMAGE_DIGEST").ok(),
+        )))
+    } else {
+        None
+    };
 
     let router_opts = RouterOptions {
         storage_kind,

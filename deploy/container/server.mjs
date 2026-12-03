@@ -20,6 +20,7 @@ import {
   generateRelaySigningKey,
   s3PresignConfigFromEnv,
 } from '../../worker/delivery-relay.js';
+import { createDynamoDbKvBackend, dynamoDbOptionsFromEnv } from '../../worker/dynamodb-kv.js';
 import { createFirestoreRestKvBackend, firestoreOptionsFromEnv } from '../../worker/firestore-kv.js';
 import {
   createKvRelayBundle,
@@ -729,13 +730,22 @@ export function startContainerServer(options = {}) {
   const rateLimitPerMin = options.rateLimitPerMin ?? (Number(env.RATE_LIMIT_PER_MIN ?? 0) || 0);
 
   const explicitBackend = String(options.storageBackend ?? env.STORAGE_BACKEND ?? '').trim().toLowerCase();
-  const fsOptions = options.firestoreOptions ?? (explicitBackend !== 'sqlite' && explicitBackend !== 'memory' && !options.dbPath
-    ? firestoreOptionsFromEnv(env, options.fetchImpl)
-    : null);
+  const ddbOptions = options.dynamoDbOptions ?? (
+    explicitBackend !== 'sqlite' && explicitBackend !== 'memory' && explicitBackend !== 'firestore' && !options.dbPath
+      ? dynamoDbOptionsFromEnv(env, options.fetchImpl)
+      : null
+  );
+  const fsOptions = options.firestoreOptions ?? (
+    explicitBackend !== 'sqlite' && explicitBackend !== 'memory' && explicitBackend !== 'dynamodb' && !options.dbPath
+      ? firestoreOptionsFromEnv(env, options.fetchImpl)
+      : null
+  );
   const useKvs = Boolean(options.kvBackend)
     || explicitBackend === 'kvs'
     || explicitBackend === 'firestore'
+    || explicitBackend === 'dynamodb'
     || explicitBackend === 'memory'
+    || Boolean(ddbOptions)
     || Boolean(fsOptions);
 
   let storageKind = 'sqlite';
@@ -763,6 +773,13 @@ export function startContainerServer(options = {}) {
     } else if (explicitBackend === 'memory') {
       kv = createMemoryKvBackend();
       storageKind = 'memory';
+    } else if (explicitBackend === 'dynamodb' || (explicitBackend !== 'firestore' && Boolean(ddbOptions))) {
+      const resolvedDdb = ddbOptions ?? dynamoDbOptionsFromEnv(env, options.fetchImpl);
+      if (!resolvedDdb) {
+        throw new Error('DYNAMODB_TABLE or DYNAMODB_ENDPOINT is required when STORAGE_BACKEND=dynamodb');
+      }
+      kv = createDynamoDbKvBackend(resolvedDdb);
+      storageKind = 'dynamodb';
     } else {
       const resolvedFs = fsOptions ?? firestoreOptionsFromEnv(env, options.fetchImpl);
       if (!resolvedFs) {
