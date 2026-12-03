@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Zero-dependency Node.js 22 container server for Distributed Document Delivery v2
-// (Government Cloud: AWS ECS/Fargate, Google Cloud Run, Azure Container Apps, or on-prem Docker).
-// Uses built-in node:sqlite (DatabaseSync) for metadata/inbox persistence and filesystem for blobs.
+// (Cloud Run, AWS ECS/Fargate, Azure Container Apps, OCI, Sakura, or on-prem Docker).
+// Supports immutable stateless KVS mode (Firestore + S3/GCS ObjectStore) and local node:sqlite dev mode.
 
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdirSync } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -11,23 +12,48 @@ import { mkdir, open, readdir, readFile, unlink, writeFile } from 'node:fs/promi
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
-import { DELIVERY_INBOX_PAGE_SIZE, deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+import {
+  DEFAULT_DELIVERY_TTL_MS,
+  DELIVERY_INBOX_PAGE_SIZE,
+  deliveryRelayOptionsFromEnv,
+  dispatchDeliveryRelay,
+  generateRelaySigningKey,
+  s3PresignConfigFromEnv,
+} from '../../worker/delivery-relay.js';
+import { createFirestoreRestKvBackend, firestoreOptionsFromEnv } from '../../worker/firestore-kv.js';
+import {
+  createKvRelayBundle,
+  createMemoryKvBackend,
+  createMemoryObjectStore,
+  createS3ObjectStore,
+  KVS_DEFAULT_MAX_INBOX_ENVELOPES,
+  KVS_MAX_THREAD_MESSAGES,
+} from '../../worker/kvs-store.js';
 
 function toByteStream(readable) {
   return Readable.toWeb(readable, { strategy: { size: (chunk) => chunk.byteLength } });
 }
 
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a), 'utf8');
+  const bufB = Buffer.from(String(b), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 /**
- * @param {string} dbPath
- * @returns {import('../../worker/delivery-relay.js').DeliveryRelayStore & { close(): void }}
+ * @param {string | DatabaseSync} dbPathOrConn
+ * @returns {import('../../worker/delivery-relay.js').DeliveryRelayStore & { close(): void; pruneExpiredChallenges(nowMs: number): number; pruneAllExpiredEnvelopes(cutoffMs: number): number }}
  */
-export function createSqliteDeliveryRelayStore(dbPath) {
-  if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+export function createSqliteDeliveryRelayStore(dbPathOrConn) {
+  const ownsDb = typeof dbPathOrConn === 'string';
+  if (ownsDb && dbPathOrConn !== ':memory:') {
+    mkdirSync(dirname(dbPathOrConn), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
+  const db = ownsDb ? new DatabaseSync(dbPathOrConn) : dbPathOrConn;
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS delivery_manifests (
       key_hash TEXT PRIMARY KEY,
       seq INTEGER NOT NULL,
@@ -47,10 +73,11 @@ export function createSqliteDeliveryRelayStore(dbPath) {
       expires_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS delivery_envelopes (
-      envelope_id TEXT PRIMARY KEY,
+      envelope_id TEXT NOT NULL,
       recipient_bucket TEXT NOT NULL,
       envelope TEXT NOT NULL,
-      received_at INTEGER NOT NULL
+      received_at INTEGER NOT NULL,
+      PRIMARY KEY (recipient_bucket, envelope_id)
     );
     CREATE INDEX IF NOT EXISTS idx_delivery_envelopes_bucket_time
       ON delivery_envelopes(recipient_bucket, received_at);
@@ -78,7 +105,12 @@ export function createSqliteDeliveryRelayStore(dbPath) {
   `);
   const stmtGetChallenge = db.prepare('SELECT recipient_bucket, expires_at FROM delivery_challenges WHERE nonce = ? LIMIT 1');
   const stmtDeleteChallenge = db.prepare('DELETE FROM delivery_challenges WHERE nonce = ?');
-  const stmtHasEnvelope = db.prepare('SELECT 1 FROM delivery_envelopes WHERE envelope_id = ? LIMIT 1');
+  const stmtHasEnvelope = db.prepare(
+    'SELECT 1 FROM delivery_envelopes WHERE recipient_bucket = ? AND envelope_id = ? LIMIT 1',
+  );
+  const stmtCountInbox = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM delivery_envelopes WHERE recipient_bucket = ?',
+  );
   const stmtInsertEnvelope = db.prepare(
     'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?, ?, ?, ?)',
   );
@@ -92,6 +124,12 @@ export function createSqliteDeliveryRelayStore(dbPath) {
   );
   const stmtPruneExpiredEnvelopes = db.prepare(
     'DELETE FROM delivery_envelopes WHERE recipient_bucket = ? AND received_at <= ?',
+  );
+  const stmtPruneAllExpiredEnvelopes = db.prepare(
+    'DELETE FROM delivery_envelopes WHERE received_at <= ?',
+  );
+  const stmtPruneExpiredChallenges = db.prepare(
+    'DELETE FROM delivery_challenges WHERE expires_at <= ?',
   );
 
   return {
@@ -135,14 +173,24 @@ export function createSqliteDeliveryRelayStore(dbPath) {
       return String(row.recipient_bucket) === recipientBucket && Number(row.expires_at) > now;
     },
     async putEnvelopes(recipientBucket, items, now) {
-      const accepted = [];
+      stmtPruneExpiredEnvelopes.run(recipientBucket, now - DEFAULT_DELIVERY_TTL_MS);
+      const countRow = stmtCountInbox.get(recipientBucket);
+      const currentCount = Number(countRow?.cnt ?? 0);
+      const pending = new Map();
       const duplicates = [];
       for (const item of items) {
-        const existing = stmtHasEnvelope.get(item.envelope_id);
-        if (existing) {
+        const existing = stmtHasEnvelope.get(recipientBucket, item.envelope_id);
+        if (existing || pending.has(item.envelope_id)) {
           duplicates.push(item.envelope_id);
           continue;
         }
+        pending.set(item.envelope_id, item);
+      }
+      if (currentCount + pending.size > KVS_DEFAULT_MAX_INBOX_ENVELOPES) {
+        return { accepted: [], duplicates, quotaExceeded: true };
+      }
+      const accepted = [];
+      for (const item of pending.values()) {
         stmtInsertEnvelope.run(item.envelope_id, recipientBucket, item.envelope, now);
         accepted.push(item.envelope_id);
       }
@@ -168,21 +216,30 @@ export function createSqliteDeliveryRelayStore(dbPath) {
       const res = stmtPruneExpiredEnvelopes.run(recipientBucket, cutoffMs);
       return Number(res.changes ?? 0);
     },
+    pruneExpiredChallenges(nowMs) {
+      const res = stmtPruneExpiredChallenges.run(nowMs);
+      return Number(res.changes ?? 0);
+    },
+    pruneAllExpiredEnvelopes(cutoffMs) {
+      const res = stmtPruneAllExpiredEnvelopes.run(cutoffMs);
+      return Number(res.changes ?? 0);
+    },
     close() {
-      db.close();
+      if (ownsDb) db.close();
     },
   };
 }
 
 /**
- * @param {string} dbPath
+ * @param {string | DatabaseSync} dbPathOrConn
  * @returns {import('../../worker/delivery-threads.js').DeliveryThreadStore & { close(): void }}
  */
-export function createSqliteDeliveryThreadStore(dbPath) {
-  if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+export function createSqliteDeliveryThreadStore(dbPathOrConn) {
+  const ownsDb = typeof dbPathOrConn === 'string';
+  if (ownsDb && dbPathOrConn !== ':memory:') {
+    mkdirSync(dirname(dbPathOrConn), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
+  const db = ownsDb ? new DatabaseSync(dbPathOrConn) : dbPathOrConn;
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -217,6 +274,9 @@ export function createSqliteDeliveryThreadStore(dbPath) {
   );
   const stmtHasMessage = db.prepare(
     'SELECT 1 FROM delivery_thread_messages WHERE message_id = ? AND thread_id = ? LIMIT 1',
+  );
+  const stmtCountMessages = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM delivery_thread_messages WHERE thread_id = ?',
   );
   const stmtInsertMessage = db.prepare(
     'INSERT INTO delivery_thread_messages (message_id, thread_id, sender_bucket, kind, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -284,8 +344,9 @@ export function createSqliteDeliveryThreadStore(dbPath) {
       if (stmtHasMessage.get(message.message_id, message.thread_id)) {
         return { ok: true, thread, duplicate: true };
       }
+      const msgCount = Number(stmtCountMessages.get(message.thread_id)?.cnt ?? 0);
       const addsParticipant = Boolean(inviteBucket && !thread.participants.includes(inviteBucket));
-      if (addsParticipant && thread.participants.length >= 16) {
+      if (msgCount >= KVS_MAX_THREAD_MESSAGES || (addsParticipant && thread.participants.length >= 16)) {
         return { ok: false, reason: 'full' };
       }
       if (addsParticipant && inviteBucket) {
@@ -335,7 +396,7 @@ export function createSqliteDeliveryThreadStore(dbPath) {
     },
 
     close() {
-      db.close();
+      if (ownsDb) db.close();
     },
   };
 }
@@ -533,11 +594,12 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
   };
 }
 
-export function createSqliteNotificationStore(dbPath) {
-  if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+export function createSqliteNotificationStore(dbPathOrConn) {
+  const ownsDb = typeof dbPathOrConn === 'string';
+  if (ownsDb && dbPathOrConn !== ':memory:') {
+    mkdirSync(dirname(dbPathOrConn), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
+  const db = ownsDb ? new DatabaseSync(dbPathOrConn) : dbPathOrConn;
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -567,16 +629,17 @@ export function createSqliteNotificationStore(dbPath) {
       return Number(res.changes ?? 0) > 0;
     },
     close() {
-      db.close();
+      if (ownsDb) db.close();
     },
   };
 }
 
-export function createSqliteReceiptStore(dbPath) {
-  if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+export function createSqliteReceiptStore(dbPathOrConn) {
+  const ownsDb = typeof dbPathOrConn === 'string';
+  if (ownsDb && dbPathOrConn !== ':memory:') {
+    mkdirSync(dirname(dbPathOrConn), { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
+  const db = ownsDb ? new DatabaseSync(dbPathOrConn) : dbPathOrConn;
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -624,90 +687,355 @@ export function createSqliteReceiptStore(dbPath) {
       return row ? JSON.parse(String(row.record_json)) : null;
     },
     close() {
-      db.close();
+      if (ownsDb) db.close();
     },
   };
 }
 
-export function startContainerServer(options = {}) {
-  const port = options.port ?? Number(process.env.PORT ?? 8080);
-  const blobDir = options.blobDir ?? process.env.BLOB_DIR ?? '/tmp/sorane-delivery-blobs';
-  const dbPath = options.dbPath ?? process.env.DB_PATH ?? '/tmp/sorane-delivery.sqlite';
-  const store = createSqliteDeliveryRelayStore(dbPath);
-  const threadStore = createSqliteDeliveryThreadStore(dbPath);
-  const notificationStore = createSqliteNotificationStore(dbPath);
-  const receiptStore = createSqliteReceiptStore(dbPath);
-  const blobStore = createFileBlobStore(blobDir);
-  const storageDb = new DatabaseSync(dbPath);
-  storageDb.exec(`
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS delivery_storage_records (
-      scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL, maintenance_at INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS delivery_storage_due ON delivery_storage_records(maintenance_at, scope);
-  `);
-  const readStorage = storageDb.prepare('SELECT revision, json FROM delivery_storage_records WHERE scope = ?');
-  const createStorage = storageDb.prepare('INSERT OR IGNORE INTO delivery_storage_records VALUES (?, 1, ?, ?)');
-  const updateStorage = storageDb.prepare(
-    'UPDATE delivery_storage_records SET revision = revision + 1, json = ?, maintenance_at = ? WHERE scope = ? AND revision = ?',
-  );
-  const relayOptions = {
-    ...deliveryRelayOptionsFromEnv(process.env, {
-      storageRecords: {
-        async read(scope) { return readStorage.get(scope) ?? null; },
-        async write(scope, revision, json) {
-          const due = storageMaintenanceAt(scope, json);
-          const result = revision === 0 ? createStorage.run(scope, json, due) : updateStorage.run(json, due, scope, revision);
-          return result.changes === 1;
-        },
-      },
-      blobStore,
-      notificationStore,
-      receiptStore,
-      trustedIssuerJwks: options.trustedIssuerJwks,
-      tenantAuthTokens: options.tenantAuthTokens,
-      blindAliasReadToken: options.blindAliasReadToken,
-    }),
-    threadStore,
-  };
+function resolveRequestOrigin(req, port, env, options) {
+  const configuredPublic = options.relayPublicUrl ?? env.RELAY_PUBLIC_URL;
+  if (typeof configuredPublic === 'string' && configuredPublic.trim()) {
+    try {
+      return new URL(configuredPublic.trim()).origin;
+    } catch {
+      // Fall back to request headers below
+    }
+  }
+  const trustProxy = options.trustProxy ?? (String(env.TRUST_PROXY ?? '').toLowerCase() === 'true');
+  const forwardedProto = trustProxy && typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+    : '';
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : 'http';
+  const forwardedHost = trustProxy && typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const host = forwardedHost || req.headers.host || `127.0.0.1:${port}`;
+  return `${proto}://${host}`;
+}
 
-  const dueStorage = storageDb.prepare(`
-    SELECT scope, revision FROM delivery_storage_records
-    WHERE maintenance_at <= ? ORDER BY maintenance_at, scope LIMIT 64
-  `);
-  const rescheduleStorage = storageDb.prepare(
-    'UPDATE delivery_storage_records SET maintenance_at = ? WHERE scope = ? AND revision = ?',
-  );
+function resolveClientKey(req, trustProxy) {
+  if (trustProxy && typeof req.headers['x-forwarded-for'] === 'string') {
+    const first = req.headers['x-forwarded-for'].split(',')[0].trim();
+    if (first) return first;
+  }
+  return req.socket?.remoteAddress ?? 'unknown';
+}
+
+export function startContainerServer(options = {}) {
+  const env = options.env ?? process.env;
+  const port = options.port ?? Number(env.PORT ?? 8080);
+  const trustProxy = options.trustProxy ?? (String(env.TRUST_PROXY ?? '').toLowerCase() === 'true');
+  const maintenanceAuthToken = options.maintenanceAuthToken ?? (typeof env.MAINTENANCE_AUTH_TOKEN === 'string' && env.MAINTENANCE_AUTH_TOKEN.trim() ? env.MAINTENANCE_AUTH_TOKEN.trim() : undefined);
+  const rateLimitPerMin = options.rateLimitPerMin ?? (Number(env.RATE_LIMIT_PER_MIN ?? 0) || 0);
+
+  const explicitBackend = String(options.storageBackend ?? env.STORAGE_BACKEND ?? '').trim().toLowerCase();
+  const fsOptions = options.firestoreOptions ?? (explicitBackend !== 'sqlite' && explicitBackend !== 'memory' && !options.dbPath
+    ? firestoreOptionsFromEnv(env, options.fetchImpl)
+    : null);
+  const useKvs = Boolean(options.kvBackend)
+    || explicitBackend === 'kvs'
+    || explicitBackend === 'firestore'
+    || explicitBackend === 'memory'
+    || Boolean(fsOptions);
+
+  let storageKind = 'sqlite';
+  let immutable = false;
+  let store;
+  let threadStore;
+  let notificationStore;
+  let receiptStore;
+  let blobStore;
+  let storageRecords;
+  let sessionStore;
+  let tenantJwtReplayCache;
+  let rateLimiter;
+  let getRelaySigningKey;
+  let runStorageMaintenance;
+  let cleanupResources = () => {};
+  let backgroundTimers = [];
   let runningMaintenance;
-  const timer = relayOptions.customStorage && setInterval(() => {
-    if (runningMaintenance) return;
-    runningMaintenance = (async () => {
+
+  if (useKvs) {
+    immutable = true;
+    let kv = options.kvBackend;
+    if (kv) {
+      storageKind = options.storageKind ?? 'kvs';
+    } else if (explicitBackend === 'memory') {
+      kv = createMemoryKvBackend();
+      storageKind = 'memory';
+    } else {
+      const resolvedFs = fsOptions ?? firestoreOptionsFromEnv(env, options.fetchImpl);
+      if (!resolvedFs) {
+        throw new Error('FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) is required when STORAGE_BACKEND=firestore');
+      }
+      kv = createFirestoreRestKvBackend(resolvedFs);
+      storageKind = 'firestore';
+    }
+
+    const s3Cfg = options.s3Presign ?? s3PresignConfigFromEnv(env);
+    const objectStore = options.objectStore
+      ?? (s3Cfg ? createS3ObjectStore(s3Cfg, options.fetchImpl) : (storageKind === 'memory' ? createMemoryObjectStore() : undefined));
+    const inlineMax = options.inlineEnvelopeMaxBytes ?? (Number(env.KVS_INLINE_ENVELOPE_MAX_BYTES) || undefined);
+    const bundle = createKvRelayBundle(kv, {
+      objectStore,
+      inlineEnvelopeMaxBytes: inlineMax,
+      nowMs: options.nowMs,
+    });
+
+    store = bundle.store;
+    threadStore = bundle.threadStore;
+    notificationStore = bundle.notificationStore;
+    receiptStore = bundle.receiptStore;
+    blobStore = bundle.blobStore;
+    storageRecords = bundle.storageRecords;
+    sessionStore = bundle.sessionStore;
+    tenantJwtReplayCache = bundle.tenantJwtReplayCache;
+    rateLimiter = bundle.rateLimiter;
+    getRelaySigningKey = () => bundle.getOrCreateSigningKey();
+
+    runStorageMaintenance = async (customStorage) => {
+      if (!customStorage) return { processed: 0 };
+      const now = Date.now();
+      const due = await bundle.maintenanceQueue.listDue(now, 64);
+      let processed = 0;
+      for (const item of due) {
+        let next = Date.now() + 60_000;
+        try {
+          next = await maintainCustomUpload(
+            customStorage,
+            item.scope.slice('blob:'.length),
+            (blobId) => blobStore.delete(blobId),
+            options.fetchImpl,
+          );
+          processed++;
+        } finally {
+          await bundle.maintenanceQueue.reschedule(item, next, Date.now());
+        }
+      }
+      return { processed };
+    };
+  } else {
+    const blobDir = options.blobDir ?? env.BLOB_DIR ?? '/tmp/sorane-delivery-blobs';
+    const dbPath = options.dbPath ?? env.DB_PATH ?? '/tmp/sorane-delivery.sqlite';
+    if (dbPath !== ':memory:') {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    const sharedDb = new DatabaseSync(dbPath);
+    sharedDb.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS delivery_storage_records (
+        scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL, maintenance_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS delivery_storage_due ON delivery_storage_records(maintenance_at, scope);
+      CREATE TABLE IF NOT EXISTS delivery_sys_keys (
+        name TEXT PRIMARY KEY, value_json TEXT NOT NULL
+      );
+    `);
+
+    store = createSqliteDeliveryRelayStore(sharedDb);
+    threadStore = createSqliteDeliveryThreadStore(sharedDb);
+    notificationStore = createSqliteNotificationStore(sharedDb);
+    receiptStore = createSqliteReceiptStore(sharedDb);
+    blobStore = createFileBlobStore(blobDir);
+
+    const readStorage = sharedDb.prepare('SELECT revision, json FROM delivery_storage_records WHERE scope = ?');
+    const createStorage = sharedDb.prepare('INSERT OR IGNORE INTO delivery_storage_records VALUES (?, 1, ?, ?)');
+    const updateStorage = sharedDb.prepare(
+      'UPDATE delivery_storage_records SET revision = revision + 1, json = ?, maintenance_at = ? WHERE scope = ? AND revision = ?',
+    );
+    const dueStorage = sharedDb.prepare(`
+      SELECT scope, revision FROM delivery_storage_records
+      WHERE maintenance_at <= ? ORDER BY maintenance_at, scope LIMIT 64
+    `);
+    const rescheduleStorage = sharedDb.prepare(
+      'UPDATE delivery_storage_records SET maintenance_at = ? WHERE scope = ? AND revision = ?',
+    );
+    const getSysKey = sharedDb.prepare('SELECT value_json FROM delivery_sys_keys WHERE name = ? LIMIT 1');
+    const insertSysKey = sharedDb.prepare('INSERT OR IGNORE INTO delivery_sys_keys (name, value_json) VALUES (?, ?)');
+
+    let cachedKey;
+    getRelaySigningKey = () => {
+      cachedKey ??= (async () => {
+        const row = getSysKey.get('receipt-signing-key');
+        if (row) return JSON.parse(String(row.value_json));
+        const generated = await generateRelaySigningKey();
+        insertSysKey.run('receipt-signing-key', JSON.stringify(generated));
+        const stored = getSysKey.get('receipt-signing-key');
+        return stored ? JSON.parse(String(stored.value_json)) : generated;
+      })().catch((err) => {
+        cachedKey = undefined;
+        throw err;
+      });
+      return cachedKey;
+    };
+
+    storageRecords = {
+      async read(scope) { return readStorage.get(scope) ?? null; },
+      async write(scope, revision, json) {
+        const due = storageMaintenanceAt(scope, json);
+        const result = revision === 0 ? createStorage.run(scope, json, due) : updateStorage.run(json, due, scope, revision);
+        return result.changes === 1;
+      },
+    };
+
+    const localRateBuckets = new Map();
+    rateLimiter = {
+      async admit(clientKey, limit, nowMs) {
+        if (limit <= 0) return true;
+        const win = Math.floor(nowMs / 60_000);
+        if (localRateBuckets.size > 10_000) {
+          for (const [k, v] of localRateBuckets) {
+            if (v.win < win) localRateBuckets.delete(k);
+          }
+        }
+        const cur = localRateBuckets.get(clientKey);
+        if (!cur || cur.win < win) {
+          localRateBuckets.set(clientKey, { win, count: 1 });
+          return true;
+        }
+        if (cur.count >= limit) return false;
+        cur.count += 1;
+        return true;
+      },
+    };
+
+    runStorageMaintenance = async (customStorage) => {
+      if (!customStorage) return { processed: 0 };
+      let processed = 0;
       for (const item of dueStorage.all(Date.now())) {
         let next = Date.now() + 60_000;
         try {
-          next = await maintainCustomUpload(relayOptions.customStorage, item.scope.slice('blob:'.length),
-            (blobId) => blobStore.delete(blobId));
+          next = await maintainCustomUpload(
+            customStorage,
+            item.scope.slice('blob:'.length),
+            (blobId) => blobStore.delete(blobId),
+            options.fetchImpl,
+          );
+          processed++;
         } finally {
           rescheduleStorage.run(next, item.scope, item.revision);
         }
       }
-    })().catch((error) => {
-      console.error('Storage maintenance failed:', error instanceof Error ? error.name : 'unknown error');
-    }).finally(() => { runningMaintenance = undefined; });
-  }, 30_000);
-  timer?.unref?.();
+      return { processed };
+    };
+
+    cleanupResources = () => {
+      if (runningMaintenance) void runningMaintenance.finally(() => sharedDb.close());
+      else sharedDb.close();
+    };
+  }
+
+  const relayOptions = {
+    ...deliveryRelayOptionsFromEnv(env, {
+      storageRecords,
+      blobStore,
+      notificationStore,
+      receiptStore,
+      sessionStore,
+      tenantJwtReplayCache,
+      getRelaySigningKey,
+      s3Presign: options.s3Presign,
+      trustedIssuerJwks: options.trustedIssuerJwks,
+      tenantAuthTokens: options.tenantAuthTokens,
+      blindAliasReadToken: options.blindAliasReadToken,
+    }),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    threadStore,
+  };
+
+  // In local sqlite mode, keep periodic GC & storage maintenance timers.
+  // In immutable KVS mode, TTL handles expiration and POST /internal/maintenance/storage handles cleanup.
+  if (!useKvs) {
+    if (relayOptions.customStorage) {
+      const maintTimer = setInterval(() => {
+        if (runningMaintenance) return;
+        runningMaintenance = runStorageMaintenance(relayOptions.customStorage)
+          .catch((error) => {
+            console.error('Storage maintenance failed:', error instanceof Error ? error.name : 'unknown error');
+          })
+          .finally(() => { runningMaintenance = undefined; });
+      }, 30_000);
+      maintTimer.unref?.();
+      backgroundTimers.push(maintTimer);
+    }
+    const gcTimer = setInterval(() => {
+      const now = Date.now();
+      try {
+        store.pruneExpiredChallenges(now);
+        store.pruneAllExpiredEnvelopes(now - DEFAULT_DELIVERY_TTL_MS);
+        void blobStore.pruneExpired?.(now).catch(() => {});
+      } catch {
+        // Ignore transient GC errors on shutdown
+      }
+    }, 60_000);
+    gcTimer.unref?.();
+    backgroundTimers.push(gcTimer);
+  }
 
   const server = createServer(async (req, res) => {
-    const host = req.headers.host ?? `127.0.0.1:${port}`;
-    const url = `http://${host}${req.url ?? '/'}`;
+    const origin = resolveRequestOrigin(req, port, env, options);
+    const reqPath = req.url ?? '/';
+    const url = `${origin}${reqPath}`;
 
-    if (req.url === '/healthz' && req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, service: 'sorane-delivery-relay', storage: 'sqlite' }));
+    if (reqPath === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({
+        ok: true,
+        service: 'sorane-delivery-relay',
+        storage: storageKind,
+        immutable,
+      }));
+      return;
+    }
+
+    if (reqPath === '/internal/maintenance/storage' && req.method === 'POST') {
+      if (!maintenanceAuthToken) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'maintenance_not_configured' }));
+        return;
+      }
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !timingSafeEqualStr(provided, maintenanceAuthToken)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      try {
+        const result = await runStorageMaintenance(relayOptions.customStorage);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...result }));
+      } catch (err) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'maintenance_failed', detail: err instanceof Error ? err.message : String(err) }));
+      }
       return;
     }
 
     try {
+      const parsedPathname = new URL(url).pathname;
+      if (
+        rateLimitPerMin > 0
+        && rateLimiter
+        && ((parsedPathname === '/api/delivery/v1/challenge' && req.method === 'GET')
+          || (parsedPathname === '/api/delivery/v1/submit' && req.method === 'POST'))
+      ) {
+        const clientKey = resolveClientKey(req, trustProxy);
+        const now = options.nowMs ? options.nowMs() : Date.now();
+        if (!await rateLimiter.admit(clientKey, rateLimitPerMin, now)) {
+          res.writeHead(429, {
+            'content-type': 'application/json',
+            'retry-after': '60',
+            'access-control-allow-origin': '*',
+            'cache-control': 'no-store',
+          });
+          res.end(JSON.stringify({ error: 'rate_limit_exceeded' }));
+          return;
+        }
+      }
+
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (typeof v === 'string') headers.set(k, v);
@@ -750,13 +1078,9 @@ export function startContainerServer(options = {}) {
   });
 
   server.on('close', () => {
-    if (timer) clearInterval(timer);
-    if (runningMaintenance) void runningMaintenance.finally(() => storageDb.close());
-    else storageDb.close();
-    receiptStore.close();
-    notificationStore.close();
-    threadStore.close();
-    store.close();
+    for (const t of backgroundTimers) clearInterval(t);
+    backgroundTimers = [];
+    cleanupResources();
   });
 
   server.listen(port);
@@ -765,6 +1089,16 @@ export function startContainerServer(options = {}) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.PORT ?? 8080);
-  startContainerServer({ port });
+  const server = startContainerServer({ port });
   console.log(`sorane-delivery-relay listening on :${port}`);
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, draining connections...`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 10_000).unref?.();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }

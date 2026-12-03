@@ -22,11 +22,15 @@ use send_crypto::sigv4::{S3PresignConfig, presign_s3_url};
 use send_relay_core::directory::{is_blind_alias, is_reserved_alias_prefix, normalize_alias_key};
 use send_relay_core::ssrf::validate_notification_url;
 use send_relay_core::store::{
-    AliasBindOutcome, AliasDeleteOutcome, BlobOutcome, CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS,
-    INBOX_PAGE_SIZE, MAX_COSE_BINARY_BYTES, MAX_ENVELOPES_PER_BUCKET, MAX_FALLBACK_BLOB_BYTES,
-    MAX_PRESIGN_BLOB_BYTES, NotificationChannel, NotificationSubscription, RelayStore,
+    AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobOutcome, CHALLENGE_TTL_MS,
+    DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryThreadMessage,
+    DeliveryThreadMessageKind, DeliveryThreadRecord, DeliveryThreadStatus, INBOX_PAGE_SIZE,
+    MAX_COSE_BINARY_BYTES, MAX_ENVELOPES_PER_BUCKET, MAX_FALLBACK_BLOB_BYTES,
+    MAX_PRESIGN_BLOB_BYTES, MAX_THREAD_PARTICIPANTS, NotificationChannel, NotificationSubscription,
+    RelayStore, ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use send_relay_core::stream::{StreamEvent, StreamHub};
+use send_relay_core::tee::TeeAttestationProvider;
 use send_relay_core::verify_challenge_credentials;
 use send_types::{
     AgentDelegationCredential, AliasAttestation, AliasBindingRecord, BlobId, DelegationScope,
@@ -54,48 +58,28 @@ pub struct AppState {
     pub notification_hosts: HashSet<String>,
 }
 
-#[derive(Clone, Debug)]
-struct DelegatedSessionRecord {
-    did: DidJwk,
-    bucket: KeyHash,
-    actor_did: DidJwk,
-    actor_bucket: KeyHash,
-    signing_key_id: String,
-    delegation_digest: Digest32,
-    scopes: HashSet<DelegationScope>,
-    expires_at_ms: u64,
+#[derive(Clone)]
+pub struct RouterOptions {
+    pub storage_kind: String,
+    pub immutable: bool,
+    pub maintenance_auth_token: Option<String>,
+    pub tee_provider: Option<Arc<dyn TeeAttestationProvider>>,
 }
 
+impl Default for RouterOptions {
+    fn default() -> Self {
+        Self {
+            storage_kind: "sqlite".into(),
+            immutable: false,
+            maintenance_auth_token: None,
+            tee_provider: None,
+        }
+    }
+}
+
+/// Zero-state marker kept for handler signatures; delegated sessions are persisted in `AppState.store`.
 #[derive(Default)]
-struct DelegatedSessionStore {
-    sessions: Mutex<HashMap<String, DelegatedSessionRecord>>,
-}
-
-impl DelegatedSessionStore {
-    fn insert(&self, token: String, rec: DelegatedSessionRecord, now_ms: u64) {
-        let mut guard = self.sessions.lock().unwrap();
-        if guard.len() >= 10_000 {
-            guard.retain(|_, v| v.expires_at_ms > now_ms);
-        }
-        guard.insert(token, rec);
-    }
-
-    fn get(&self, token: &str, now_ms: u64) -> Option<DelegatedSessionRecord> {
-        let mut guard = self.sessions.lock().unwrap();
-        match guard.get(token) {
-            Some(rec) if rec.expires_at_ms > now_ms => Some(rec.clone()),
-            Some(_) => {
-                guard.remove(token);
-                None
-            }
-            None => None,
-        }
-    }
-
-    fn remove(&self, token: &str) {
-        self.sessions.lock().unwrap().remove(token);
-    }
-}
+struct DelegatedSessionStore;
 
 #[derive(Clone, Debug)]
 struct DelegatedAuthInfo {
@@ -175,9 +159,22 @@ fn err_json(status: StatusCode, code: &str) -> Response {
     (status, Json(serde_json::json!({ "error": code }))).into_response()
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn authenticate_headers(
     state: &AppState,
-    delegated_sessions: &DelegatedSessionStore,
+    _delegated_sessions: &DelegatedSessionStore,
     headers: &HeaderMap,
     query_token: Option<&str>,
 ) -> Result<AuthContext, Response> {
@@ -190,7 +187,11 @@ async fn authenticate_headers(
         && token.starts_with("sdd_sess_")
     {
         let ms = now_ms();
-        if let Some(sess) = delegated_sessions.get(token, ms) {
+        let delegated_opt = match state.store.get_delegated_session(token, ms).await {
+            Ok(v) => v,
+            Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+        };
+        if let Some(sess) = delegated_opt {
             let now_sec = ms / 1000;
             let manifest = match state.store.get_manifest(&sess.bucket).await {
                 Ok(m) => m,
@@ -204,7 +205,7 @@ async fn authenticate_headers(
                 })
             });
             if active.is_none() {
-                delegated_sessions.remove(token);
+                let _ = state.store.delete_delegated_session(token).await;
                 return Err(err_json(StatusCode::UNAUTHORIZED, "delegation_revoked"));
             }
             return Ok(AuthContext {
@@ -264,12 +265,83 @@ async fn authenticate_headers(
     })
 }
 
-async fn healthz() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "send-relay-rs", "storage": "sqlite" }))
+async fn healthz(Extension(opts): Extension<Arc<RouterOptions>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "send-relay-rs",
+        "storage": opts.storage_kind,
+        "immutable": opts.immutable,
+    }))
 }
 
 async fn get_receipt_issuer(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({ "issuer": state.relay_key.did }))
+}
+
+#[derive(Deserialize)]
+struct AttestationQuery {
+    nonce: String,
+}
+
+async fn get_attestation(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Query(q): Query<AttestationQuery>,
+) -> Response {
+    let Some(ref provider) = opts.tee_provider else {
+        return err_json(StatusCode::NOT_FOUND, "tee_attestation_not_enabled");
+    };
+    let nonce = q.nonce.trim();
+    if nonce.len() < 8
+        || nonce.len() > 128
+        || !nonce
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_attestation_nonce");
+    }
+    match provider
+        .attest(state.relay_key.did.as_str(), nonce, now_ms())
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "attestation_failed"),
+    }
+}
+
+async fn post_internal_maintenance_storage(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(ref expected) = opts.maintenance_auth_token else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_not_configured",
+        );
+    };
+    let provided = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if provided.is_empty() || !constant_time_eq(provided, expected) {
+        return err_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.store.purge_expired(now_ms()).await {
+        Ok(stats) => Json(serde_json::json!({
+            "ok": true,
+            "purged": {
+                "challenges": stats.challenges,
+                "sessions": stats.sessions,
+                "envelopes": stats.envelopes,
+                "blobs": stats.blobs,
+            }
+        }))
+        .into_response(),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "maintenance_failed"),
+    }
 }
 
 #[derive(Clone)]
@@ -355,7 +427,7 @@ struct SessionReq {
 
 async fn post_auth_session(
     State(state): State<AppState>,
-    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(_delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Json(req): Json<SessionReq>,
 ) -> Response {
     let ms = now_ms();
@@ -451,20 +523,26 @@ async fn post_auth_session(
 
         let ttl_ms = CHALLENGE_TTL_MS.min(vc_check.valid_until_ms.saturating_sub(ms).max(1_000));
         let token = format!("sdd_sess_{}", random_hex(32));
-        delegated_sessions.insert(
-            token.clone(),
-            DelegatedSessionRecord {
-                did: principal_did.clone(),
-                bucket: principal_bucket,
-                actor_did: actor_did.clone(),
-                actor_bucket,
-                signing_key_id: signing_key_id.clone(),
-                delegation_digest: vc_check.digest,
-                scopes: effective_scopes.iter().copied().collect(),
-                expires_at_ms: ms + ttl_ms,
-            },
-            ms,
-        );
+        if state
+            .store
+            .put_delegated_session(
+                &token,
+                DelegatedSessionRecord {
+                    did: principal_did.clone(),
+                    bucket: principal_bucket,
+                    actor_did: actor_did.clone(),
+                    actor_bucket,
+                    signing_key_id: signing_key_id.clone(),
+                    delegation_digest: vc_check.digest,
+                    scopes: effective_scopes.iter().copied().collect(),
+                    expires_at_ms: ms + ttl_ms,
+                },
+            )
+            .await
+            .is_err()
+        {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+        }
         return Json(serde_json::json!({
             "ok": true,
             "token": token,
@@ -1118,6 +1196,39 @@ async fn get_fallback_blob(
         )
             .into_response(),
         Ok(None) => err_json(StatusCode::NOT_FOUND, "blob_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+async fn delete_fallback_blob(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Path(blob_id): Path<BlobId>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload, DelegationScope::InboxAck]) {
+        return r;
+    }
+    match state.store.ack_blob_recipient(&blob_id, &auth.bucket).await {
+        Ok(BlobAckOutcome::Deleted) => Json(serde_json::json!({
+            "ok": true,
+            "blob_id": blob_id,
+            "deleted": true,
+        }))
+        .into_response(),
+        Ok(BlobAckOutcome::Retained) => Json(serde_json::json!({
+            "ok": true,
+            "blob_id": blob_id,
+            "deleted": false,
+            "retained": true,
+        }))
+        .into_response(),
+        Ok(BlobAckOutcome::Forbidden) => err_json(StatusCode::FORBIDDEN, "forbidden"),
+        Ok(BlobAckOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "blob_not_found"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
 }
@@ -2115,12 +2226,301 @@ async fn get_resolve_alias(
     }
 }
 
+fn is_valid_thread_token(s: &str) -> bool {
+    (4..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn next_thread_status(
+    current: DeliveryThreadStatus,
+    kind: DeliveryThreadMessageKind,
+) -> DeliveryThreadStatus {
+    if current == DeliveryThreadStatus::Accepted {
+        return DeliveryThreadStatus::Accepted;
+    }
+    match kind {
+        DeliveryThreadMessageKind::Submission => match current {
+            DeliveryThreadStatus::NeedsClarification | DeliveryThreadStatus::Escalated => {
+                DeliveryThreadStatus::Resubmitted
+            }
+            _ => DeliveryThreadStatus::Submitted,
+        },
+        DeliveryThreadMessageKind::ValidationReport => current,
+        DeliveryThreadMessageKind::ClarificationRequest => DeliveryThreadStatus::NeedsClarification,
+        DeliveryThreadMessageKind::Handoff => DeliveryThreadStatus::Escalated,
+        DeliveryThreadMessageKind::Acceptance => DeliveryThreadStatus::Accepted,
+    }
+}
+
+fn scope_for_thread_kind(kind: DeliveryThreadMessageKind) -> DelegationScope {
+    match kind {
+        DeliveryThreadMessageKind::Submission => DelegationScope::ThreadPostSubmission,
+        DeliveryThreadMessageKind::ValidationReport => DelegationScope::ThreadPostValidationReport,
+        DeliveryThreadMessageKind::ClarificationRequest => {
+            DelegationScope::ThreadPostClarificationRequest
+        }
+        DeliveryThreadMessageKind::Handoff => DelegationScope::ThreadPostHandoff,
+        DeliveryThreadMessageKind::Acceptance => DelegationScope::ThreadPostAcceptance,
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateThreadRequest {
+    thread_id: String,
+    procedure: String,
+    #[serde(default)]
+    participants: Vec<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    envelope: Option<String>,
+}
+
+async fn post_create_thread(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateThreadRequest>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::ThreadPostSubmission]) {
+        return r;
+    }
+    let thread_id = body.thread_id.trim().to_owned();
+    let procedure = body.procedure.trim().to_owned();
+    if !is_valid_thread_token(&thread_id) || procedure.is_empty() || procedure.len() > 128 {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_thread_metadata");
+    }
+    let mut participants = vec![auth.bucket];
+    for p in body.participants {
+        let Ok(kh) = p.to_ascii_lowercase().parse::<KeyHash>() else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_participant_bucket");
+        };
+        if !participants.contains(&kh) {
+            participants.push(kh);
+        }
+    }
+    if participants.len() > MAX_THREAD_PARTICIPANTS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_participants");
+    }
+    let ms = now_ms();
+    let initial_message = if body.envelope.is_some() || body.message_id.is_some() {
+        let message_id = body.message_id.unwrap_or_default().trim().to_owned();
+        let envelope = body.envelope.unwrap_or_default();
+        if !is_valid_thread_token(&message_id) || envelope.is_empty() || envelope.len() > 256 * 1024
+        {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_initial_message");
+        }
+        Some(DeliveryThreadMessage {
+            message_id,
+            thread_id: thread_id.clone(),
+            sender_bucket: auth.bucket,
+            kind: DeliveryThreadMessageKind::Submission,
+            envelope,
+            created_at: ms,
+        })
+    } else {
+        None
+    };
+
+    let record = DeliveryThreadRecord {
+        thread_id,
+        procedure,
+        participants,
+        status: DeliveryThreadStatus::Submitted,
+        created_at: ms,
+        updated_at: ms,
+    };
+    match state
+        .store
+        .create_thread(record.clone(), initial_message)
+        .await
+    {
+        Ok(ThreadCreateOutcome::Created) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "ok": true, "thread": record })),
+        )
+            .into_response(),
+        Ok(ThreadCreateOutcome::Duplicate) => {
+            err_json(StatusCode::CONFLICT, "thread_already_exists")
+        }
+        Ok(ThreadCreateOutcome::Full) => {
+            err_json(StatusCode::INSUFFICIENT_STORAGE, "thread_store_full")
+        }
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PostThreadMessageRequest {
+    thread_id: String,
+    message_id: String,
+    kind: DeliveryThreadMessageKind,
+    envelope: String,
+    #[serde(default)]
+    invite_bucket: Option<String>,
+}
+
+async fn post_thread_message(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(body): Json<PostThreadMessageRequest>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let thread_id = body.thread_id.trim().to_owned();
+    let message_id = body.message_id.trim().to_owned();
+    if !is_valid_thread_token(&thread_id)
+        || !is_valid_thread_token(&message_id)
+        || body.envelope.is_empty()
+        || body.envelope.len() > 256 * 1024
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_thread_message");
+    }
+    if let Err(r) = auth.require_scope(&[scope_for_thread_kind(body.kind)]) {
+        return r;
+    }
+    let invite_bucket = if let Some(ref raw) = body.invite_bucket {
+        if body.kind != DeliveryThreadMessageKind::Handoff {
+            return err_json(StatusCode::BAD_REQUEST, "invite_requires_handoff");
+        }
+        let Ok(kh) = raw.to_ascii_lowercase().parse::<KeyHash>() else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_invite_bucket");
+        };
+        Some(kh)
+    } else {
+        None
+    };
+    let existing = match state.store.get_thread(&thread_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "thread_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if !existing.participants.contains(&auth.bucket) {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let next_status = next_thread_status(existing.status, body.kind);
+    let msg = DeliveryThreadMessage {
+        message_id,
+        thread_id,
+        sender_bucket: auth.bucket,
+        kind: body.kind,
+        envelope: body.envelope,
+        created_at: now_ms(),
+    };
+    match state
+        .store
+        .append_thread_message(msg, next_status, invite_bucket)
+        .await
+    {
+        Ok(ThreadAppendOutcome::Appended { thread, duplicate }) => (
+            if duplicate {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            Json(serde_json::json!({ "ok": true, "duplicate": duplicate, "thread": thread })),
+        )
+            .into_response(),
+        Ok(ThreadAppendOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "thread_not_found"),
+        Ok(ThreadAppendOutcome::Forbidden) => err_json(StatusCode::FORBIDDEN, "forbidden"),
+        Ok(ThreadAppendOutcome::Full) => err_json(StatusCode::INSUFFICIENT_STORAGE, "thread_full"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+#[derive(Deserialize)]
+struct GetThreadQuery {
+    thread_id: String,
+    #[serde(default)]
+    since: u64,
+}
+
+async fn get_thread_route(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Query(q): Query<GetThreadQuery>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::ThreadRead]) {
+        return r;
+    }
+    let thread_id = q.thread_id.trim();
+    if !is_valid_thread_token(thread_id) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_thread_id");
+    }
+    let thread = match state.store.get_thread(thread_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_json(StatusCode::NOT_FOUND, "thread_not_found"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    if !thread.participants.contains(&auth.bucket) {
+        return err_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let items = match state.store.list_thread_messages(thread_id, q.since).await {
+        Ok(v) => v,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    Json(serde_json::json!({ "thread": thread, "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ListThreadsQuery {
+    #[serde(default)]
+    status: Option<DeliveryThreadStatus>,
+}
+
+async fn get_threads_list(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Query(q): Query<ListThreadsQuery>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_scope(&[DelegationScope::ThreadRead]) {
+        return r;
+    }
+    let items = match state
+        .store
+        .list_threads_for_participant(&auth.bucket, q.status)
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+    Json(serde_json::json!({ "recipient_bucket": auth.bucket, "items": items })).into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_options(state, RouterOptions::default())
+}
+
+pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
     let limiter = Arc::new(RateLimiter::new(120, 60_000));
-    let delegated_sessions = Arc::new(DelegatedSessionStore::default());
+    let delegated_sessions = Arc::new(DelegatedSessionStore);
+    let options = Arc::new(options);
     Router::new()
         .route("/healthz", get(healthz))
+        .route(
+            "/internal/maintenance/storage",
+            post(post_internal_maintenance_storage),
+        )
         .route("/api/delivery/v1/receipt-issuer", get(get_receipt_issuer))
+        .route("/api/delivery/v1/attestation", get(get_attestation))
         .route("/api/delivery/v1/challenge", get(get_challenge))
         .route("/api/delivery/v1/auth/session", post(post_auth_session))
         .route(
@@ -2168,7 +2568,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/delivery/v1/blobs/{blob_id}",
-            put(put_fallback_blob).get(get_fallback_blob),
+            put(put_fallback_blob)
+                .get(get_fallback_blob)
+                .delete(delete_fallback_blob),
         )
         .route(
             "/api/delivery/v1/blobs/{blob_id}/presign-download",
@@ -2187,12 +2589,22 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/delivery/v1/receipts/{envelope_id}", get(get_receipt))
         .route(
+            "/api/delivery/v1/threads",
+            post(post_create_thread).get(get_thread_route),
+        )
+        .route(
+            "/api/delivery/v1/threads/message",
+            post(post_thread_message),
+        )
+        .route("/api/delivery/v1/threads/list", get(get_threads_list))
+        .route(
             "/api/delivery/v1/aliases/bind",
             post(post_bind_alias).delete(delete_bind_alias),
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
+        .layer(Extension(options))
         .with_state(state)
 }
 
@@ -3967,5 +4379,232 @@ mod tests {
                 .unwrap()
                 .contains("uploadId=upload-test-1")
         );
+    }
+
+    #[tokio::test]
+    async fn kv_stateless_replicas_threads_blob_delete_maintenance_and_tee_attestation() {
+        use send_relay_core::kvs::{KvRelayStore, MemoryKvBackend, MemoryObjectStore};
+        use send_relay_core::tee::{MockTeeAttestationProvider, compute_attestation_report_data};
+
+        let kv = Arc::new(MemoryKvBackend::new());
+        let obj = Arc::new(MemoryObjectStore::new());
+        let store = Arc::new(KvRelayStore::new(kv, Some(obj)));
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let issuer_did = relay_key.did.as_str().to_owned();
+
+        let mk_app = |store: Arc<dyn RelayStore>, relay_key: Arc<Es256SigningKeyPair>| {
+            let state = AppState {
+                store,
+                stream_hub: StreamHub::new(),
+                relay_key,
+                s3_presign: None,
+                max_blob_bytes_per_key: 1024 * 1024,
+                relay_public_url: "https://relay.example.test".into(),
+                blind_read_token: None,
+                notification_hosts: HashSet::new(),
+            };
+            build_router_with_options(
+                state,
+                RouterOptions {
+                    storage_kind: "kvs-memory".into(),
+                    immutable: true,
+                    maintenance_auth_token: Some("maint-secret-xyz".into()),
+                    tee_provider: Some(Arc::new(MockTeeAttestationProvider::new(Some(
+                        "sha256:dev-image-digest".into(),
+                    )))),
+                },
+            )
+        };
+
+        let app_a = mk_app(store.clone(), relay_key.clone());
+        let app_b = mk_app(store.clone(), relay_key.clone());
+
+        // 1. /healthz reports backend + immutable flag
+        let (st_hz, hz) = call_json(
+            &app_a,
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_hz, StatusCode::OK);
+        assert_eq!(hz["storage"], "kvs-memory");
+        assert_eq!(hz["immutable"], true);
+
+        // 2. TEE attestation binds issuer DID + nonce
+        let (st_att, att) = call_json(
+            &app_a,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/attestation?nonce=test-nonce-123")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_att, StatusCode::OK);
+        let expected_rd = compute_attestation_report_data(&issuer_did, "test-nonce-123");
+        assert_eq!(att["report_data_hex"], hex::encode(expected_rd));
+
+        // 3. Maintenance endpoint requires Bearer token
+        let (st_m_unauth, _) = call_json(
+            &app_a,
+            Request::builder()
+                .method("POST")
+                .uri("/internal/maintenance/storage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m_unauth, StatusCode::UNAUTHORIZED);
+        let (st_m_ok, m_json) = call_json(
+            &app_b,
+            Request::builder()
+                .method("POST")
+                .uri("/internal/maintenance/storage")
+                .header("authorization", "Bearer maint-secret-xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m_ok, StatusCode::OK);
+        assert_eq!(m_json["ok"], true);
+
+        // 4. Session issued on Replica A works immediately on Replica B
+        let alice = Es256SigningKeyPair::generate().unwrap();
+        let bob = Es256SigningKeyPair::generate().unwrap();
+        let bob_bucket = key_hash_from_did(&bob.did).unwrap();
+        let alice_hdrs = auth_headers(&app_a, &alice).await;
+        let (st_s, s_json) = call_json(
+            &app_a,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/auth/session")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "did": alice_hdrs[0].1,
+                        "nonce": alice_hdrs[1].1,
+                        "sig": alice_hdrs[2].1,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        let alice_token = s_json["token"].as_str().unwrap().to_owned();
+
+        // 5. Blob PUT on Replica A -> DELETE by non-owner forbidden -> DELETE by owner on Replica B
+        let blob_id = "f".repeat(64);
+        let (st_put, _) = call_json(
+            &app_a,
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/delivery/v1/blobs/{blob_id}"))
+                .header("authorization", format!("Bearer {alice_token}"))
+                .header("x-delivery-recipients", bob_bucket.to_string())
+                .body(Body::from("stateless-blob-bytes"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK);
+
+        let stranger = Es256SigningKeyPair::generate().unwrap();
+        let stranger_hdrs = auth_headers(&app_b, &stranger).await;
+        let mut stranger_del = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/delivery/v1/blobs/{blob_id}"));
+        for (k, v) in &stranger_hdrs {
+            stranger_del = stranger_del.header(*k, v);
+        }
+        let (st_stranger_del, _) =
+            call_json(&app_b, stranger_del.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_stranger_del, StatusCode::FORBIDDEN);
+
+        let (st_del, del_json) = call_json(
+            &app_b,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/delivery/v1/blobs/{blob_id}"))
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_del, StatusCode::OK);
+        assert_eq!(del_json["deleted"], true);
+
+        let (st_gone, _) = call_json(
+            &app_a,
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/delivery/v1/blobs/{blob_id}"))
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_gone, StatusCode::NOT_FOUND);
+
+        // 6. Threads API across Replica A and Replica B
+        let (st_tc, tc_json) = call_json(
+            &app_a,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/threads")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "thread_id": "thr_rust_01",
+                        "procedure": "permit-app",
+                        "participants": [bob_bucket.to_string()],
+                        "message_id": "m_init",
+                        "envelope": "sdd1:init"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tc, StatusCode::CREATED);
+        assert_eq!(tc_json["thread"]["status"], "submitted");
+
+        let (st_tm, tm_json) = call_json(
+            &app_b,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/threads/message")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "thread_id": "thr_rust_01",
+                        "message_id": "m_acc",
+                        "kind": "acceptance",
+                        "envelope": "sdd1:acc"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tm, StatusCode::CREATED);
+        assert_eq!(tm_json["thread"]["status"], "accepted");
+
+        let (st_tl, tl_json) = call_json(
+            &app_a,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/threads/list?status=accepted")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tl, StatusCode::OK);
+        assert_eq!(tl_json["items"].as_array().unwrap().len(), 1);
     }
 }
