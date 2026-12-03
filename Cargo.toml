@@ -28,7 +28,7 @@ aes-gcm = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
 ml-kem = "0.2"
-sha3 = "0.10"
+sha3 = "0.12"
 ciborium = "0.2"
 flate2 = "1"
 zeroize = { version = "1", features = ["derive"] }
