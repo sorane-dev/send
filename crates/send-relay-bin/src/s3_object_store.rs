@@ -126,3 +126,81 @@ impl ObjectStore for S3ObjectStore {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::{Path, State},
+        http::StatusCode,
+        routing::put,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    type MockObjects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+    #[tokio::test]
+    async fn s3_object_store_put_get_delete_against_mock_server() {
+        let objects: MockObjects = Arc::new(Mutex::new(HashMap::new()));
+        let app = Router::new()
+            .route(
+                "/test-bucket/{*key}",
+                put(
+                    |State(st): State<MockObjects>, Path(key): Path<String>, body: Bytes| async move {
+                        st.lock().unwrap().insert(key, body.to_vec());
+                        StatusCode::OK
+                    },
+                )
+                .get(
+                    |State(st): State<MockObjects>, Path(key): Path<String>| async move {
+                        match st.lock().unwrap().get(&key).cloned() {
+                            Some(data) => (StatusCode::OK, data),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    },
+                )
+                .delete(
+                    |State(st): State<MockObjects>, Path(key): Path<String>| async move {
+                        if st.lock().unwrap().remove(&key).is_some() {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            )
+            .with_state(objects);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = S3ObjectStore::new(S3PresignConfig {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bucket".into(),
+            region: "us-east-1".into(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            force_path_style: true,
+        })
+        .unwrap();
+
+        assert_eq!(store.get("envelopes/b1/e1").await.unwrap(), None);
+        store
+            .put("envelopes/b1/e1", b"offloaded-ciphertext".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get("envelopes/b1/e1").await.unwrap().as_deref(),
+            Some(b"offloaded-ciphertext".as_slice())
+        );
+        assert!(store.delete("envelopes/b1/e1").await.unwrap());
+        assert!(!store.delete("envelopes/b1/e1").await.unwrap());
+    }
+}

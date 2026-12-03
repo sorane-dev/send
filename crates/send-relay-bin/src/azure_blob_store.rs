@@ -147,7 +147,10 @@ impl AzureBlobObjectStore {
             container: config.container,
             account_name: config.account_name,
             account_key: config.account_key,
-            sas_token: config.sas_token,
+            sas_token: config
+                .sas_token
+                .map(|s| s.trim().trim_start_matches('?').to_owned())
+                .filter(|s| !s.is_empty()),
         })
     }
 
@@ -385,5 +388,24 @@ mod tests {
         assert!(store.delete("envelopes/bucket1/env1").await.unwrap());
         assert!(!store.delete("envelopes/bucket1/env1").await.unwrap());
         assert_eq!(store.get("envelopes/bucket1/env1").await.unwrap(), None);
+
+        // Also exercise Container SAS token mode (no SharedKey Authorization header)
+        let sas_store = AzureBlobObjectStore::new(AzureBlobStoreConfig {
+            endpoint: format!("http://{addr}"),
+            container: "send-blobs".into(),
+            account_name: None,
+            account_key: None,
+            sas_token: Some("?sv=2023-11-03&sig=test".into()),
+        })
+        .unwrap();
+        let (sas_url, _) = sas_store.resolve_url_and_resource("envelopes/b/e");
+        assert!(sas_url.ends_with("/send-blobs/envelopes/b/e?sv=2023-11-03&sig=test"));
+        assert!(
+            sas_store
+                .get("envelopes/b/missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
