@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Zero-extra-dependency Valkey (Redis-compatible) RESP2 + Lua `KvBackend` for Sakura Cloud,
-//! VPS, and on-prem deployments. Byte-compatible with `worker/valkey-kv.ts`.
+//! Valkey (Redis-compatible) RESP2 + Lua `KvBackend` for Sakura Cloud, VPS, and on-prem
+//! deployments with native plain TCP (`valkey://`/`redis://`) and Rustls TLS
+//! (`valkeys://`/`rediss://`) support. Byte-compatible with `worker/valkey-kv.ts`.
 
 use async_trait::async_trait;
-use base64ct::{Base64UrlUnpadded, Encoding};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding};
+use rustls::ClientConfig;
+use rustls_pki_types::{CertificateDer, ServerName};
 use send_relay_core::kvs::{KvBackend, KvItem, KvRangeOptions};
 use send_relay_core::store::StoreError;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::task::{Context, Poll};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use url::Url;
 
 const LUA_GET: &str = "-- sdd_kv:get
@@ -157,6 +166,7 @@ pub struct ValkeyKvConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub key_prefix: String,
+    pub ca_cert_pem: Option<String>,
 }
 
 impl ValkeyKvConfig {
@@ -189,11 +199,20 @@ impl ValkeyKvConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "sdd_kv".into());
+        let ca_cert_pem = std::env::var("VALKEY_CA_CERT_PEM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("REDIS_CA_CERT_PEM")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         Some(Self {
             url: url.trim().to_owned(),
             username,
             password,
             key_prefix: key_prefix.trim_end_matches(':').to_owned(),
+            ca_cert_pem,
         })
     }
 }
@@ -284,8 +303,100 @@ async fn read_resp<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     }
 }
 
+enum ValkeyStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ValkeyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ValkeyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn parse_pem_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, StoreError> {
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            b64.clear();
+        } else if t == "-----END CERTIFICATE-----" {
+            in_block = false;
+            let der = Base64::decode_vec(&b64)
+                .map_err(|e| StoreError::Internal(format!("invalid Valkey CA PEM: {e}")))?;
+            certs.push(CertificateDer::from(der));
+        } else if in_block {
+            b64.push_str(t);
+        }
+    }
+    if certs.is_empty() {
+        return Err(StoreError::Internal(
+            "VALKEY_CA_CERT_PEM contained no CERTIFICATE blocks".into(),
+        ));
+    }
+    Ok(certs)
+}
+
+fn build_tls_connector(ca_cert_pem: Option<&str>) -> Result<TlsConnector, StoreError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = ca_cert_pem {
+        for cert in parse_pem_certs(pem)? {
+            roots
+                .add(cert)
+                .map_err(|e| StoreError::Internal(format!("invalid Valkey CA cert: {e}")))?;
+        }
+    }
+    let cfg =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| StoreError::Internal(format!("Valkey TLS config error: {e}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
 struct ParsedConn {
+    host: String,
     addr: String,
+    tls: Option<TlsConnector>,
     username: Option<String>,
     password: Option<String>,
     db: Option<u32>,
@@ -294,7 +405,7 @@ struct ParsedConn {
 pub struct ValkeyKvBackend {
     conn_info: ParsedConn,
     prefix: String,
-    stream: Arc<Mutex<Option<BufReader<TcpStream>>>>,
+    stream: Arc<Mutex<Option<BufReader<ValkeyStream>>>>,
 }
 
 impl ValkeyKvBackend {
@@ -302,12 +413,21 @@ impl ValkeyKvBackend {
         let parsed = Url::parse(&config.url)
             .map_err(|e| StoreError::Internal(format!("invalid VALKEY_URL: {e}")))?;
         let scheme = parsed.scheme();
-        if scheme == "rediss" || scheme == "valkeys" {
-            return Err(StoreError::Internal(
-                "Rust Valkey RESP2 driver uses plain TCP (valkey:// or redis://) over VPC/private switch or local TLS terminator (stunnel)".into(),
-            ));
-        }
-        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let use_tls = match scheme {
+            "valkey" | "redis" => false,
+            "valkeys" | "rediss" => true,
+            other => {
+                return Err(StoreError::Internal(format!(
+                    "unsupported Valkey URL scheme '{other}'"
+                )));
+            }
+        };
+        let tls = if use_tls {
+            Some(build_tls_connector(config.ca_cert_pem.as_deref())?)
+        } else {
+            None
+        };
+        let host = parsed.host_str().unwrap_or("127.0.0.1").to_owned();
         let port = parsed.port().unwrap_or(6379);
         let username = config.username.or_else(|| {
             let u = parsed.username();
@@ -325,6 +445,8 @@ impl ValkeyKvBackend {
         Ok(Self {
             conn_info: ParsedConn {
                 addr: format!("{host}:{port}"),
+                host,
+                tls,
                 username,
                 password,
                 db,
@@ -361,7 +483,17 @@ impl ValkeyKvBackend {
                 .await
                 .map_err(|e| StoreError::Internal(format!("Valkey connect failed: {e}")))?;
             let _ = tcp.set_nodelay(true);
-            let mut reader = BufReader::new(tcp);
+            let io = if let Some(ref connector) = self.conn_info.tls {
+                let server_name = ServerName::try_from(self.conn_info.host.clone())
+                    .map_err(|e| StoreError::Internal(format!("invalid Valkey TLS host: {e}")))?;
+                let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                    StoreError::Internal(format!("Valkey TLS handshake failed: {e}"))
+                })?;
+                ValkeyStream::Tls(Box::new(tls_stream))
+            } else {
+                ValkeyStream::Plain(tcp)
+            };
+            let mut reader = BufReader::new(io);
             if let Some(ref pass) = self.conn_info.password {
                 let auth_cmd = match self.conn_info.username {
                     Some(ref user) => encode_resp_command(&["AUTH", user, pass]),
@@ -370,6 +502,11 @@ impl ValkeyKvBackend {
                 reader
                     .get_mut()
                     .write_all(&auth_cmd)
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                reader
+                    .get_mut()
+                    .flush()
                     .await
                     .map_err(|e| StoreError::Internal(e.to_string()))?;
                 let _ = read_resp(&mut reader).await?;
@@ -382,6 +519,11 @@ impl ValkeyKvBackend {
                     .write_all(&sel)
                     .await
                     .map_err(|e| StoreError::Internal(e.to_string()))?;
+                reader
+                    .get_mut()
+                    .flush()
+                    .await
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
                 let _ = read_resp(&mut reader).await?;
             }
             *guard = Some(reader);
@@ -391,6 +533,10 @@ impl ValkeyKvBackend {
         if let Err(e) = reader.get_mut().write_all(&encoded).await {
             *guard = None;
             return Err(StoreError::Internal(format!("Valkey write failed: {e}")));
+        }
+        if let Err(e) = reader.get_mut().flush().await {
+            *guard = None;
+            return Err(StoreError::Internal(format!("Valkey flush failed: {e}")));
         }
         match read_resp(reader).await {
             Ok(v) => Ok(v),
@@ -886,6 +1032,7 @@ mod tests {
             username: None,
             password: None,
             key_prefix: "sdd_kv".into(),
+            ca_cert_pem: None,
         })
         .unwrap();
 
@@ -978,5 +1125,104 @@ mod tests {
         assert!(kv.delete_if_rev("p#1", "01", 1).await.unwrap());
         assert!(kv.delete("p#1", "03").await.unwrap());
         assert!(!kv.delete("p#1", "03").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn valkey_backend_tls_valkeys_handshake_and_get() {
+        use rustls::ServerConfig;
+        use rustls_pki_types::PrivateKeyDer;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        // Ephemeral test-only CA + localhost leaf ECDSA P-256 chain (valid 100y).
+        const TEST_CA_B64: &str = concat!(
+            "MIIBmTCCAT+gAwIBAgIUX0HUq3c2qXGy6a/PAAOkXy9xfhIwCgYIKoZIzj0EAwIw",
+            "GTEXMBUGA1UEAwwOVGVzdCBWYWxrZXkgQ0EwIBcNMjYxMjAzMTUyNjQzWhgPMjEy",
+            "NjExMDkxNTI2NDNaMBkxFzAVBgNVBAMMDlRlc3QgVmFsa2V5IENBMFkwEwYHKoZI",
+            "zj0CAQYIKoZIzj0DAQcDQgAEIJ47oR9LdLdfBEWY3owkRuQD6qwCC+ytk6N3M3yz",
+            "GkEGYh7qSRnl7daddzTv994fWbRFgaf0GfTUWQi2qyonE6NjMGEwHQYDVR0OBBYE",
+            "FJv6veLoxkyEP8qOGS5Wz3oqqcXDMB8GA1UdIwQYMBaAFJv6veLoxkyEP8qOGS5W",
+            "z3oqqcXDMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49",
+            "BAMCA0gAMEUCIGchvYGEhdV28n/+nfNLuU2nyuTaBtyLx+3l8CooFF7tAiEA4L/4",
+            "n4dPXTQMSyNL9pETAaaq6o7ik6M2Jlrr0HBqGZw="
+        );
+        const TEST_LEAF_B64: &str = concat!(
+            "MIIBxDCCAWqgAwIBAgIUPKh0bgELtSoJp5ogn8TqiB0Uqk0wCgYIKoZIzj0EAwIw",
+            "GTEXMBUGA1UEAwwOVGVzdCBWYWxrZXkgQ0EwIBcNMjYxMjAzMTUyNjQzWhgPMjEy",
+            "NjExMDkxNTI2NDNaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG",
+            "CCqGSM49AwEHA0IABJuogGW0Riu/QkG3uNd92yL6WVlYnpRfGwipTdvr9pBsNski",
+            "Fujxpt7hvxkLgQfzOEY7hzAHzaSlaWo/kJnu+WyjgZIwgY8wDAYDVR0TAQH/BAIw",
+            "ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw",
+            "EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBTiRZpWVx0+/mOXLKn8nMCOQZ6X",
+            "VjAfBgNVHSMEGDAWgBSb+r3i6MZMhD/KjhkuVs96KqnFwzAKBggqhkjOPQQDAgNI",
+            "ADBFAiBSdQfou92/CHaoZYT1oQ+VgAHyMq8fgJ87Ci3Yil9YaAIhANfKeSBmScbO",
+            "/2q0D76Xp533Ved8oGPAO9edZqdJS3oe"
+        );
+        const TEST_KEY_PKCS8_B64: &str = concat!(
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgzKXD/CghhTS28QaB",
+            "naOIbuFk2mHYuSChr2x1RWswFzOhRANCAASbqIBltEYrv0JBt7jXfdsi+llZWJ6U",
+            "XxsIqU3b6/aQbDbJIhbo8abe4b8ZC4EH8zhGO4cwB82kpWlqP5CZ7vls"
+        );
+
+        let leaf_der = CertificateDer::from(Base64::decode_vec(TEST_LEAF_B64).unwrap());
+        let key_der = PrivateKeyDer::try_from(Base64::decode_vec(TEST_KEY_PKCS8_B64).unwrap())
+            .expect("valid test PKCS#8 key");
+        let server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], key_der)
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(tls) = acceptor.accept(tcp).await
+            {
+                let mut reader = BufReader::new(tls);
+                while let Ok(RespValue::Array(args)) = read_resp(&mut reader).await {
+                    let cmd = args
+                        .first()
+                        .and_then(resp_as_str)
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let reply: Vec<u8> = match cmd.as_str() {
+                        "AUTH" => b"+OK\r\n".to_vec(),
+                        "EVAL" => {
+                            let script = args.get(1).and_then(resp_as_str).unwrap_or("");
+                            if script.starts_with("-- sdd_kv:get\n") {
+                                b"*5\r\n$3\r\ntls\r\n$1\r\n_\r\n$1\r\n1\r\n$9\r\nencrypted\r\n$0\r\n\r\n".to_vec()
+                            } else {
+                                b":1\r\n".to_vec()
+                            }
+                        }
+                        _ => b"-ERR unexpected\r\n".to_vec(),
+                    };
+                    if reader.get_mut().write_all(&reply).await.is_err()
+                        || reader.get_mut().flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let ca_pem =
+            format!("-----BEGIN CERTIFICATE-----\n{TEST_CA_B64}\n-----END CERTIFICATE-----\n");
+        let kv = ValkeyKvBackend::new(ValkeyKvConfig {
+            url: format!("valkeys://:tlssecret@localhost:{port}"),
+            username: None,
+            password: None,
+            key_prefix: "sdd_kv".into(),
+            ca_cert_pem: Some(ca_pem),
+        })
+        .unwrap();
+
+        let item = kv.get("tls", "_", 1000).await.unwrap().unwrap();
+        assert_eq!(item.value, "encrypted");
+        assert_eq!(item.rev, 1);
     }
 }

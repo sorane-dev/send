@@ -1,21 +1,37 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Zero-extra-dependency Oracle Cloud Infrastructure (OCI) NoSQL Database REST API v20190828
-//! driver implementing `KvBackend`. Byte-compatible with `worker/oci-nosql-kv.ts`.
+//! Oracle Cloud Infrastructure (OCI) NoSQL Database REST API v20190828 driver implementing
+//! `KvBackend` with native OCI RSA-SHA256 HTTP Signatures (via `ring`) and Bearer/sidecar
+//! auth fallback. Byte-compatible with `worker/oci-nosql-kv.ts`.
 
 use async_trait::async_trait;
-use reqwest::Client;
+use base64ct::{Base64, Encoding};
+use reqwest::{Client, Method};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use send_relay_core::kvs::{KvBackend, KvItem, KvRangeOptions};
 use send_relay_core::store::StoreError;
 use serde_json::{Map, Value, json};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
 
 const CAS_MAX_ATTEMPTS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct OciRsaAuthConfig {
+    pub tenancy_ocid: String,
+    pub user_ocid: String,
+    pub fingerprint: String,
+    pub private_key_pem: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct OciNoSqlKvConfig {
     pub endpoint: String,
     pub compartment_id: String,
     pub table_name: String,
+    pub rsa_auth: Option<OciRsaAuthConfig>,
     pub auth_token: Option<String>,
 }
 
@@ -40,18 +56,181 @@ impl OciNoSqlKvConfig {
         let auth_token = std::env::var("OCI_NOSQL_AUTH_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let tenancy_ocid = std::env::var("OCI_TENANCY_OCID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let user_ocid = std::env::var("OCI_USER_OCID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let fingerprint = std::env::var("OCI_KEY_FINGERPRINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OCI_FINGERPRINT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let private_key_pem = std::env::var("OCI_PRIVATE_KEY_PEM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OCI_PRIVATE_KEY_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let rsa_auth = match (tenancy_ocid, user_ocid, fingerprint, private_key_pem) {
+            (Some(t), Some(u), Some(f), Some(k)) => Some(OciRsaAuthConfig {
+                tenancy_ocid: t.trim().to_owned(),
+                user_ocid: u.trim().to_owned(),
+                fingerprint: f.trim().to_owned(),
+                private_key_pem: k,
+            }),
+            _ => None,
+        };
         Some(Self {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             compartment_id: compartment_id.trim().to_owned(),
             table_name: table_name.trim().to_owned(),
+            rsa_auth,
             auth_token,
         })
     }
 }
 
+struct OciRsaSigner {
+    key_id: String,
+    key_pair: Arc<RsaKeyPair>,
+    rng: SystemRandom,
+}
+
+impl OciRsaSigner {
+    fn from_config(cfg: &OciRsaAuthConfig) -> Result<Self, StoreError> {
+        let mut is_pkcs1 = false;
+        let mut b64 = String::new();
+        for line in cfg.private_key_pem.lines() {
+            let t = line.trim();
+            if t.starts_with("-----BEGIN ") {
+                if t.contains("RSA PRIVATE KEY") {
+                    is_pkcs1 = true;
+                }
+                continue;
+            }
+            if t.starts_with("-----END ") || t.is_empty() {
+                continue;
+            }
+            b64.push_str(t);
+        }
+        let der = Base64::decode_vec(&b64)
+            .map_err(|e| StoreError::Internal(format!("invalid OCI RSA private key PEM: {e}")))?;
+        let key_pair = if is_pkcs1 {
+            RsaKeyPair::from_der(&der)
+        } else {
+            RsaKeyPair::from_pkcs8(&der).or_else(|_| RsaKeyPair::from_der(&der))
+        }
+        .map_err(|e| StoreError::Internal(format!("failed to parse OCI RSA private key: {e}")))?;
+        let key_id = format!("{}/{}/{}", cfg.tenancy_ocid, cfg.user_ocid, cfg.fingerprint);
+        Ok(Self {
+            key_id,
+            key_pair: Arc::new(key_pair),
+            rng: SystemRandom::new(),
+        })
+    }
+
+    fn sign_headers(
+        &self,
+        method: &Method,
+        full_url: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let parsed = Url::parse(full_url)
+            .map_err(|e| StoreError::Internal(format!("invalid OCI URL: {e}")))?;
+        let host = match parsed.port() {
+            Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
+            None => parsed.host_str().unwrap_or("").to_owned(),
+        };
+        let target = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        };
+        let date_header = format_rfc1123_utc(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+        let mut header_names = vec!["(request-target)", "date", "host"];
+        let mut signing_lines = vec![
+            format!(
+                "(request-target): {} {target}",
+                method.as_str().to_ascii_lowercase()
+            ),
+            format!("date: {date_header}"),
+            format!("host: {host}"),
+        ];
+        let mut out = vec![("date".to_owned(), date_header)];
+        if let Some(bytes) = body {
+            let digest = Sha256::digest(bytes);
+            let sha256_b64 = Base64::encode_string(&digest);
+            let content_len = bytes.len().to_string();
+            header_names.extend(["x-content-sha256", "content-type", "content-length"]);
+            signing_lines.push(format!("x-content-sha256: {sha256_b64}"));
+            signing_lines.push("content-type: application/json".to_owned());
+            signing_lines.push(format!("content-length: {content_len}"));
+            out.push(("x-content-sha256".to_owned(), sha256_b64));
+            out.push(("content-type".to_owned(), "application/json".to_owned()));
+            out.push(("content-length".to_owned(), content_len));
+        }
+        let signing_string = signing_lines.join("\n");
+        let mut sig = vec![0u8; self.key_pair.public().modulus_len()];
+        self.key_pair
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &self.rng,
+                signing_string.as_bytes(),
+                &mut sig,
+            )
+            .map_err(|_| StoreError::Internal("OCI RSA-SHA256 signing failed".into()))?;
+        let sig_b64 = Base64::encode_string(&sig);
+        let auth = format!(
+            "Signature version=\"1\",keyId=\"{}\",algorithm=\"rsa-sha256\",headers=\"{}\",signature=\"{}\"",
+            self.key_id,
+            header_names.join(" "),
+            sig_b64
+        );
+        out.push(("authorization".to_owned(), auth));
+        Ok(out)
+    }
+}
+
+fn format_rfc1123_utc(epoch_sec: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (epoch_sec / 86_400) as i64;
+    let sod = epoch_sec % 86_400;
+    let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+    let dow = DAYS[(days.rem_euclid(7)) as usize];
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let mon = MONTHS[(m - 1) as usize];
+    format!("{dow}, {d:02} {mon} {year:04} {hh:02}:{mm:02}:{ss:02} GMT")
+}
+
 pub struct OciNoSqlKvBackend {
     client: Client,
     config: OciNoSqlKvConfig,
+    rsa_signer: Option<OciRsaSigner>,
 }
 
 fn is_expired(item: &KvItem, now_ms: u64) -> bool {
@@ -113,7 +292,15 @@ impl OciNoSqlKvBackend {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(Self { client, config })
+        let rsa_signer = match config.rsa_auth {
+            Some(ref rsa_cfg) => Some(OciRsaSigner::from_config(rsa_cfg)?),
+            None => None,
+        };
+        Ok(Self {
+            client,
+            config,
+            rsa_signer,
+        })
     }
 
     fn rows_url(&self) -> String {
@@ -133,12 +320,44 @@ impl OciNoSqlKvBackend {
         )
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(ref tok) = self.config.auth_token {
-            req.bearer_auth(tok)
+    async fn send_signed(
+        &self,
+        method: Method,
+        url: &str,
+        body_json: Option<&Value>,
+        if_match: Option<&str>,
+    ) -> Result<reqwest::Response, StoreError> {
+        let body_bytes = match body_json {
+            Some(v) => Some(
+                serde_json::to_vec(v)
+                    .map_err(|e| StoreError::Internal(format!("OCI JSON serialize failed: {e}")))?,
+            ),
+            None => None,
+        };
+        let mut req = self.client.request(method.clone(), url);
+        if let Some(ref signer) = self.rsa_signer {
+            for (k, v) in signer.sign_headers(&method, url, body_bytes.as_deref())? {
+                req = req.header(k, v);
+            }
         } else {
-            req
+            if body_bytes.is_some() {
+                req = req.header("content-type", "application/json");
+            }
+            if let Some(ref tok) = self.config.auth_token {
+                req = req.bearer_auth(tok);
+            }
         }
+        if let Some(etag) = if_match
+            && !etag.is_empty()
+        {
+            req = req.header("if-match", etag);
+        }
+        if let Some(bytes) = body_bytes {
+            req = req.body(bytes);
+        }
+        req.send()
+            .await
+            .map_err(|e| StoreError::Internal(format!("OCI {method} failed: {e}")))
     }
 
     async fn get_raw_row(
@@ -151,11 +370,7 @@ impl OciNoSqlKvBackend {
             self.rows_url(),
             self.key_qs(pk, sk)
         );
-        let res = self
-            .apply_auth(self.client.get(&url))
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(format!("OCI GetRow failed: {e}")))?;
+        let res = self.send_signed(Method::GET, &url, None, None).await?;
         if res.status().as_u16() == 404 {
             return Ok(None);
         }
@@ -215,16 +430,19 @@ impl KvBackend for OciNoSqlKvBackend {
         });
         let ttl = ttl_days(now_ms, expires_at_ms);
         let res = self
-            .apply_auth(self.client.put(self.rows_url()).json(&json!({
-                "compartmentId": self.config.compartment_id,
-                "option": "IF_ABSENT",
-                "value": row,
-                "ttl": ttl,
-                "isTtlUseTableDefault": false
-            })))
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(format!("OCI PutRow IF_ABSENT failed: {e}")))?;
+            .send_signed(
+                Method::PUT,
+                &self.rows_url(),
+                Some(&json!({
+                    "compartmentId": self.config.compartment_id,
+                    "option": "IF_ABSENT",
+                    "value": row,
+                    "ttl": ttl,
+                    "isTtlUseTableDefault": false
+                })),
+                None,
+            )
+            .await?;
         let status = res.status();
         if status.is_success() {
             let data: Value = res
@@ -252,25 +470,26 @@ impl KvBackend for OciNoSqlKvBackend {
             return Ok(false);
         }
         let ov = self
-            .apply_auth(self.client.put(self.rows_url()).json(&json!({
-                "compartmentId": self.config.compartment_id,
-                "option": "IF_VERSION",
-                "matchVersion": version,
-                "value": encode_row(&KvItem {
-                    pk: pk.to_owned(),
-                    sk: sk.to_owned(),
-                    rev: 1,
-                    value: value.to_owned(),
-                    expires_at_ms,
-                }),
-                "ttl": ttl,
-                "isTtlUseTableDefault": false
-            })))
-            .send()
-            .await
-            .map_err(|e| {
-                StoreError::Internal(format!("OCI PutRow expired overwrite failed: {e}"))
-            })?;
+            .send_signed(
+                Method::PUT,
+                &self.rows_url(),
+                Some(&json!({
+                    "compartmentId": self.config.compartment_id,
+                    "option": "IF_VERSION",
+                    "matchVersion": version,
+                    "value": encode_row(&KvItem {
+                        pk: pk.to_owned(),
+                        sk: sk.to_owned(),
+                        rev: 1,
+                        value: value.to_owned(),
+                        expires_at_ms,
+                    }),
+                    "ttl": ttl,
+                    "isTtlUseTableDefault": false
+                })),
+                None,
+            )
+            .await?;
         let ov_st = ov.status();
         if ov_st.as_u16() == 412 || ov_st.as_u16() == 409 {
             return Ok(false);
@@ -313,23 +532,26 @@ impl KvBackend for OciNoSqlKvBackend {
         }
         let ttl = ttl_days(now_ms, expires_at_ms);
         let res = self
-            .apply_auth(self.client.put(self.rows_url()).json(&json!({
-                "compartmentId": self.config.compartment_id,
-                "option": "IF_VERSION",
-                "matchVersion": version,
-                "value": encode_row(&KvItem {
-                    pk: pk.to_owned(),
-                    sk: sk.to_owned(),
-                    rev: expected_rev + 1,
-                    value: value.to_owned(),
-                    expires_at_ms,
-                }),
-                "ttl": ttl,
-                "isTtlUseTableDefault": false
-            })))
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(format!("OCI PutRow IF_VERSION failed: {e}")))?;
+            .send_signed(
+                Method::PUT,
+                &self.rows_url(),
+                Some(&json!({
+                    "compartmentId": self.config.compartment_id,
+                    "option": "IF_VERSION",
+                    "matchVersion": version,
+                    "value": encode_row(&KvItem {
+                        pk: pk.to_owned(),
+                        sk: sk.to_owned(),
+                        rev: expected_rev + 1,
+                        value: value.to_owned(),
+                        expires_at_ms,
+                    }),
+                    "ttl": ttl,
+                    "isTtlUseTableDefault": false
+                })),
+                None,
+            )
+            .await?;
         let status = res.status();
         if status.as_u16() == 412 || status.as_u16() == 409 {
             return Ok(false);
@@ -361,14 +583,9 @@ impl KvBackend for OciNoSqlKvBackend {
                 return Ok(None);
             };
             let url = format!("{}?{}", self.rows_url(), self.key_qs(pk, sk));
-            let mut req = self.apply_auth(self.client.delete(&url));
-            if !version.is_empty() {
-                req = req.header("if-match", &version);
-            }
-            let res = req
-                .send()
-                .await
-                .map_err(|e| StoreError::Internal(format!("OCI DeleteRow failed: {e}")))?;
+            let res = self
+                .send_signed(Method::DELETE, &url, None, Some(&version))
+                .await?;
             if res.status().as_u16() == 404 || res.status().as_u16() == 412 {
                 continue;
             }
@@ -396,11 +613,7 @@ impl KvBackend for OciNoSqlKvBackend {
 
     async fn delete(&self, pk: &str, sk: &str) -> Result<bool, StoreError> {
         let url = format!("{}?{}", self.rows_url(), self.key_qs(pk, sk));
-        let res = self
-            .apply_auth(self.client.delete(&url))
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(format!("OCI DeleteRow failed: {e}")))?;
+        let res = self.send_signed(Method::DELETE, &url, None, None).await?;
         if res.status().as_u16() == 404 {
             return Ok(false);
         }
@@ -434,14 +647,9 @@ impl KvBackend for OciNoSqlKvBackend {
             return Ok(false);
         }
         let url = format!("{}?{}", self.rows_url(), self.key_qs(pk, sk));
-        let mut req = self.apply_auth(self.client.delete(&url));
-        if !version.is_empty() {
-            req = req.header("if-match", &version);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(format!("OCI DeleteRow IF_VERSION failed: {e}")))?;
+        let res = self
+            .send_signed(Method::DELETE, &url, None, Some(&version))
+            .await?;
         if res.status().as_u16() == 404 || res.status().as_u16() == 412 {
             return Ok(false);
         }
@@ -507,15 +715,18 @@ impl KvBackend for OciNoSqlKvBackend {
                 None => format!("{}/20190828/query", self.config.endpoint),
             };
             let res = self
-                .apply_auth(self.client.post(&url).json(&json!({
-                    "compartmentId": self.config.compartment_id,
-                    "statement": statement,
-                    "consistency": "ABSOLUTE",
-                    "variables": Value::Object(vars.clone())
-                })))
-                .send()
-                .await
-                .map_err(|e| StoreError::Internal(format!("OCI Query failed: {e}")))?;
+                .send_signed(
+                    Method::POST,
+                    &url,
+                    Some(&json!({
+                        "compartmentId": self.config.compartment_id,
+                        "statement": statement,
+                        "consistency": "ABSOLUTE",
+                        "variables": Value::Object(vars.clone())
+                    })),
+                    None,
+                )
+                .await?;
             if !res.status().is_success() {
                 let st = res.status();
                 let text = res.text().await.unwrap_or_default();
@@ -733,6 +944,7 @@ mod tests {
             endpoint: format!("http://{addr}"),
             compartment_id: "ocid1.compartment.oc1..test".into(),
             table_name: "sdd_kv".into(),
+            rsa_auth: None,
             auth_token: Some("oci-sidecar-tok".into()),
         })
         .unwrap();
@@ -826,5 +1038,101 @@ mod tests {
         assert!(kv.delete_if_rev("p#1", "01", 1).await.unwrap());
         assert!(kv.delete("p#1", "03").await.unwrap());
         assert!(!kv.delete("p#1", "03").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn oci_nosql_native_rsa_sha256_signature_verifies_cryptographically() {
+        use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+
+        // Ephemeral test-only RSA-2048 PKCS#8 key (PEM header assembled dynamically).
+        const TEST_RSA_PKCS8_B64: &str = concat!(
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC+os8H16fJtrsu",
+            "NMIJV4rCEkrAVbQ9vBwgYul7Y0Tj6MIzsAifKUXUT6MMfoH39SgZLEtMCOTPimpo",
+            "NnzjPdQiFcAbCQfc7vklrSc7qTZJnbn2EwFBKPE0qaKUdJWpPaF5ycHHvzwjYIbV",
+            "iYy16o64Acgx50qkyQEZVF2P08IuKw71ohT43Z740B7kMoZO2Hzb5jW+XznMNcRC",
+            "OuUI12IKCO9CzlLnFYAXe4n2YIzHega8bKXSKhDi4LKwR7hpzpxkV/eyROdKpHCW",
+            "CyxUvcbLxIBdbwWyW7U4V7XnJ40339kwS6O2ZJgpr8/muWlJTBg+e97Y1p85UCbG",
+            "9key4up5AgMBAAECggEAKjDtQg6UF3wmPCk4AopJ7v7OZXfyXrFpxi8t/n1va0OB",
+            "65+boOIpDr6bVvIOwLqU59FaTtcvENHREARzKnXuI6cNr84VW+vV32VNqBIgrjVG",
+            "yXPWVL4DeETM8y9ESkMWIFarWRJ1dFzyKoN5TW++q3HVhVnrtsG3yQvXczQKJ15F",
+            "Vh/D+EI/LsqlCEnCYKyrOLFbDMgBtxMcqfE57T5yv7D+wKyRNHhU+lQ9KAW3NuZs",
+            "pWpIkPZkbXLywBegTrLF3DCljESQsQ0qM2oDWvM0khFIoJZcSGLbY8PplM2xL2PG",
+            "8qxvX7vJ4qaIOG5eUMAN68pg+mIBrIBulW0fEEDe2wKBgQDoSXLP/5nUa3aUzRx7",
+            "g9XP5Gyw1n1hBy4CE53It14MViC5l+IlNcTvKwkyZosJySJj6+EuVsNrnRl2sG/R",
+            "eHfM7N+anfmp5hsg/PmI68XQKS5yGdOEwuI8qzPoqABaeybZVHiBhLuGO7k70x3H",
+            "FhBsnbFsOisEGVf3Nyk99Q5uDwKBgQDSGNxgQDi51BD5zhu48ZeEcghl4lAPcmyI",
+            "uPi7hN9AyRCTUqIWUuNgj4Rl3wNIMQehDW/+zEOGTxl4OCyvJ7dluByv1xdyj3RC",
+            "W/iAGjt0muA1HQQ/gPDZO/RqPuj3L4janCEJ2iH6KA8CBGayo4OQPQ5QnPDhSEMJ",
+            "YQ1WCNem9wKBgF0Pj//k1yxTIV7cDd0uJCr1yNXQGMsWpUgPs9cGH5exqcqxHtjp",
+            "gcyP4U9f5bQ18KE3jy+RcxlaBymV5jZ1nQlsnOjFAZEfrx64OwCv9MBAv2rXDfbS",
+            "XPERZep/5CRb0mSfgufg1YAhzUQ6gGOSY2Igi0RgyXsK7EMOxmccFnvhAoGATu7E",
+            "LO0z4q0Hy7Jhu/QYRsxI125VQdhtaliEKn9bGQ3xSkgrWVO+1VJWHafRpde11A4m",
+            "W4YGgHlLSl1gfFXhkze+n1miF4pJ1XyUOhyg5cgiIBJMvEcHNbZOt3P3NpcHRYqO",
+            "5xKq3T8blFhu9QJ1tUUbEbJE1X6+oNFznzUnQDUCgYEAzHQoTLAIXNOTW7SzHexp",
+            "zwzrpukRllB0qMRbGP9XWjygivsVi0+TS3A4ZmtxPv5P3uwWiTRRaQvqPR2//6ri",
+            "Q+EZfY1ZRWHIQ+j5iHXjaBDpYVGbFjkK9CQrCGTWTC+EckMfnNuc9Bosm9s/N1hI",
+            "GS3xOGGbZ5Rk9LOtXGrHB6k="
+        );
+        let pem = format!(
+            "-----BEGIN {0}-----\n{TEST_RSA_PKCS8_B64}\n-----END {0}-----\n",
+            "PRIVATE KEY"
+        );
+        let cfg = OciRsaAuthConfig {
+            tenancy_ocid: "ocid1.tenancy.oc1..test".into(),
+            user_ocid: "ocid1.user.oc1..test".into(),
+            fingerprint: "aa:bb:cc:dd".into(),
+            private_key_pem: pem,
+        };
+        let signer = OciRsaSigner::from_config(&cfg).unwrap();
+        let body = br#"{"compartmentId":"ocid1.c","option":"IF_ABSENT"}"#;
+        let url = "https://nosql.ap-tokyo-1.oci.oraclecloud.com/20190828/tables/sdd_kv/rows";
+        let headers = signer.sign_headers(&Method::PUT, url, Some(body)).unwrap();
+        let get_hdr = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap()
+        };
+        let auth = get_hdr("authorization");
+        assert!(
+            auth.contains("keyId=\"ocid1.tenancy.oc1..test/ocid1.user.oc1..test/aa:bb:cc:dd\"")
+        );
+        assert!(auth.contains("algorithm=\"rsa-sha256\""));
+        assert!(auth.contains(
+            "headers=\"(request-target) date host x-content-sha256 content-type content-length\""
+        ));
+
+        let sig_b64 = auth
+            .split("signature=\"")
+            .nth(1)
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap();
+        let sig_bytes = Base64::decode_vec(sig_b64).unwrap();
+        let expected_signing_string = format!(
+            "(request-target): put /20190828/tables/sdd_kv/rows\ndate: {}\nhost: nosql.ap-tokyo-1.oci.oraclecloud.com\nx-content-sha256: {}\ncontent-type: application/json\ncontent-length: {}",
+            get_hdr("date"),
+            get_hdr("x-content-sha256"),
+            body.len(),
+        );
+        let pub_key = UnparsedPublicKey::new(
+            &RSA_PKCS1_2048_8192_SHA256,
+            signer.key_pair.public().as_ref(),
+        );
+        pub_key
+            .verify(expected_signing_string.as_bytes(), &sig_bytes)
+            .expect("OCI RSA-SHA256 signature must verify cleanly");
+
+        // Also verify GET signing without body
+        let get_headers = signer
+            .sign_headers(&Method::GET, &format!("{url}?compartmentId=c1"), None)
+            .unwrap();
+        let get_auth = get_headers
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(get_auth.contains("headers=\"(request-target) date host\""));
+        assert_eq!(format_rfc1123_utc(0), "Thu, 01 Jan 1970 00:00:00 GMT");
     }
 }

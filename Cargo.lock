@@ -2108,7 +2108,10 @@ dependencies = [
  "http-body-util",
  "rand_core 0.6.4",
  "reqwest",
+ "ring",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "send-crypto",
  "send-relay-core",
  "send-types",
@@ -2116,9 +2119,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
