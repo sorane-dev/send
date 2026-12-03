@@ -26,9 +26,9 @@ import type {
 } from '../protocol/delivery-envelope.js';
 import type {
   EphemeralP256JweKeyPair,
-  IsolatedPiiRecord,
   Oid4vpVerifierSession,
 } from '../protocol/oid4vp-mdoc.js';
+import type { IsolatedPiiRecord } from '../protocol/agent-oid4vp.js';
 
 export interface PrincipalProfileData {
   schema: 'sorane.send.principal-profile.v1';

@@ -37,20 +37,22 @@ import {
 } from '../protocol/delivery-verify.js';
 import {
   buildStrictDcqlQuery,
-  computeP256JwkThumbprint,
   createOid4vpVerifierSession,
-  extractDeviceResponseCborFromCredentialJson,
-  extractX5ChainFromDeviceResponse,
+  extractDeviceResponseCbor,
+  extractX5chainFromDeviceResponse,
   isIndividualNumberClaim,
-  redactSensitiveMdocClaimsForLlm,
-  signOid4vpRequestJwt,
-  triageIncomingOid4vpRequest,
-  validateOid4vpDcqlPolicy,
-  verifyAndConsumeOid4vpSession,
   type DcqlClaimSpec,
   type Oid4vpRequestPayload,
   type StatutoryBasis,
 } from '../protocol/oid4vp-mdoc.js';
+import {
+  computeP256JwkThumbprint,
+  redactSensitiveMdocClaimsForLlm,
+  signOid4vpRequestJwt,
+  triageIncomingOid4vpRequest,
+  validateAgentOid4vpDcqlPolicy,
+  verifyAndConsumeAgentOid4vpSession,
+} from '../protocol/agent-oid4vp.js';
 import {
   exchangeDelegatedAuthSession,
   type FetchLike,
@@ -1364,13 +1366,13 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             let dcqlQueryJson: string;
             let validatedClaims: DcqlClaimSpec[];
             try {
-              dcqlQueryJson = buildStrictDcqlQuery({
+              dcqlQueryJson = buildStrictDcqlQuery(
                 queryId,
                 docType,
                 claims,
                 statutoryBasis,
-              });
-              validatedClaims = validateOid4vpDcqlPolicy(dcqlQueryJson, {
+              );
+              validatedClaims = validateAgentOid4vpDcqlPolicy(dcqlQueryJson, {
                 isSignedRequest: true,
                 statutoryBasis,
                 enforceAgentConstraints: ctx.constraints ?? {},
@@ -1473,10 +1475,12 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const nowSec = Math.floor(getNowMs() / 1000);
             const expiresAtSec = nowSec + ttlSeconds;
             const session = await createOid4vpVerifierSession({
+              sessionId: `vp_${randomBytes(12).toString('hex')}`,
               verifierDid: ctx.profile.principalDid!,
               expectedHolderDid,
               expectedOrigin,
               clientId,
+              saltHex: randomBytes(16).toString('hex'),
               allowedClaims: validatedClaims,
               statutoryBasis,
               expiresAtSec,
@@ -1576,7 +1580,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const stored = loadOid4vpSession(ctx.profile.name, sessionId, baseDir);
             let deviceResponseCbor: Uint8Array;
             if (typeof args.credential_json === 'string' && args.credential_json.trim()) {
-              deviceResponseCbor = await extractDeviceResponseCborFromCredentialJson(
+              deviceResponseCbor = await extractDeviceResponseCbor(
                 args.credential_json,
                 stored.ephemeral_private_jwk,
                 queryId,
@@ -1601,7 +1605,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               : [];
 
             if (trustedIacaPems.length > 0) {
-              const chains = extractX5ChainFromDeviceResponse(deviceResponseCbor);
+              const chains = extractX5chainFromDeviceResponse(deviceResponseCbor);
               if (chains.length === 0 || chains[0].length === 0) {
                 return {
                   jsonrpc: '2.0',
@@ -1625,7 +1629,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             }
 
             const nowSec = Math.floor(getNowMs() / 1000);
-            const verified = await verifyAndConsumeOid4vpSession({
+            const verified = await verifyAndConsumeAgentOid4vpSession({
               session: stored.session,
               actualSenderDid,
               deviceResponseCbor,

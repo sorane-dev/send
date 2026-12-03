@@ -19,10 +19,8 @@ import {
   type ManifestEncryptionKey,
   type ManifestSigningKey,
 } from '../protocol/delivery-envelope.js';
-import {
-  validateOid4vpDcqlPolicy,
-  type StatutoryBasis,
-} from '../protocol/oid4vp-mdoc.js';
+import type { StatutoryBasis } from '../protocol/oid4vp-mdoc.js';
+import { validateAgentOid4vpDcqlPolicy } from '../protocol/agent-oid4vp.js';
 import {
   defaultSendHomeDir,
   loadAgentProfile,
@@ -433,7 +431,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
       ? (JSON.parse(readFileSync(basisPath, 'utf8')) as StatutoryBasis)
       : (raw.statutory_basis as StatutoryBasis | undefined);
     try {
-      const claims = validateOid4vpDcqlPolicy(dcqlJson, {
+      const claims = validateAgentOid4vpDcqlPolicy(dcqlJson, {
         isSignedRequest: isSigned,
         statutoryBasis,
       });

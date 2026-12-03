@@ -50,7 +50,7 @@ public enum X5ChainVerifier {
         }
         var keyError: Unmanaged<CFError>?
         guard let rawKeyData = SecKeyCopyExternalRepresentation(pubKey, &keyError) as Data? else {
-            let reason = keyError?.takeRetainedValue().localizedDescription ?? "unknown key export failure"
+            let reason = (keyError?.takeRetainedValue() as Error?)?.localizedDescription ?? "unknown key export failure"
             throw SendClientError.malformedResponse("Failed to export leaf EC public key: \(reason)")
         }
         // Uncompressed X9.63 P-256 point: 0x04 || X (32 bytes) || Y (32 bytes)

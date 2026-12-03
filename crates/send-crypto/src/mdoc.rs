@@ -1159,6 +1159,36 @@ impl Oid4vpVerifierSession {
             Some(&self.allowed_claims),
         )
     }
+
+    /// Full pure-Rust Verifier-side verification:
+    /// 1. Extracts `x5chain` DER certificates from `DeviceResponse`
+    /// 2. Validates PKIX chain against `trusted_iaca_roots_der` (with `now_sec` validity check)
+    /// 3. Consumes this one-time session checking holder DID binding, origin, nonce, validity, and minimal claims.
+    pub fn verify_and_consume_with_iaca_roots(
+        &mut self,
+        actual_sender_did: &str,
+        device_response_cbor: &[u8],
+        trusted_iaca_roots_der: &[Vec<u8>],
+        now_sec: u64,
+        now_rfc3339: Option<&str>,
+    ) -> Result<Vec<VerifiedMdocDocument>, CoseError> {
+        let chains = extract_x5chain_from_device_response(device_response_cbor)?;
+        let first_chain = chains.first().ok_or_else(|| {
+            CoseError::Malformed("no mdoc document present in DeviceResponse".into())
+        })?;
+        let leaf_jwk = crate::x509::verify_x5chain_and_extract_leaf_p256_jwk(
+            first_chain,
+            trusted_iaca_roots_der,
+            Some(now_sec),
+        )?;
+        self.verify_and_consume(
+            actual_sender_did,
+            device_response_cbor,
+            &leaf_jwk,
+            now_sec,
+            now_rfc3339,
+        )
+    }
 }
 
 #[cfg(test)]

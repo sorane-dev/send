@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Profile E × Profile D Agent OID4VP extensions built cleanly on top of protocol/oid4vp-mdoc.ts:
+// - Delegated AI agent DCQL policy enforcement (allowed_oid4vp_claims, allow_statutory_individual_number)
+// - Signed OpenID4VP Request Object (JAR) ES256 signing & RFC 7638 JWK thumbprint
+// - One-time session verification returning immutable consumed state
+// - LLM PII vault redaction (Individual Number never enters LLM context)
+// - Holder-side incoming oid4vp.request triage & mobile wallet escalation
+
+import { base64UrlEncode, toArrayBuffer } from './cose-envelope.js';
+import { canonicalPublicP256Jwk, type P256PublicJwk } from './delivery-verify.js';
+import type { DelegationConstraints } from './agent-delegation.js';
+import {
+  buildOid4vpSessionTranscript,
+  isIndividualNumberClaim,
+  validateDcqlPolicy,
+  validateStatutoryBasis,
+  verifyMdocDeviceResponseStrict,
+  type DcqlClaimSpec,
+  type Oid4vpVerifierSession,
+  type StatutoryBasis,
+  type VerifiedMdocDocument,
+} from './oid4vp-mdoc.js';
+
+export interface IsolatedPiiRecord {
+  vault_ref: string;
+  namespace: string;
+  claim_name: string;
+  doc_type: string;
+  value: unknown;
+  isolated_at: number;
+}
+
+export interface RedactedMdocResult {
+  redacted_documents: Array<{
+    doc_type: string;
+    claims: Record<string, Record<string, unknown>>;
+    valid_from?: string | null;
+    valid_until?: string | null;
+    redacted_claim_count: number;
+  }>;
+  isolated_pii: IsolatedPiiRecord[];
+}
+
+export interface Oid4vpHolderTriageResult {
+  policy_valid: boolean;
+  rejection_reason?: string;
+  protocol: string;
+  client_id: string;
+  is_signed_request: boolean;
+  requested_claims: DcqlClaimSpec[];
+  requests_individual_number: boolean;
+  has_statutory_basis: boolean;
+  escalation_required: true;
+  action_hint: 'escalate_to_mobile_digital_credentials_api' | 'reject_policy_violation';
+}
+
+const TE = new TextEncoder();
+
+function randomHex(byteLen: number): string {
+  const bytes = new Uint8Array(byteLen);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function matchesAllowedClaimPattern(claim: DcqlClaimSpec, patterns: readonly string[]): boolean {
+  const full = `${claim.namespace}:${claim.claim_name}`;
+  for (const raw of patterns) {
+    const p = raw.trim();
+    if (!p) continue;
+    if (p === full) return true;
+    if (p.endsWith(':*') && full.startsWith(p.slice(0, -1))) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates a DCQL query against base OID4VP/My Number policy AND delegated AI agent constraints.
+ */
+export function validateAgentOid4vpDcqlPolicy(
+  dcqlJson: string,
+  options: {
+    isSignedRequest: boolean;
+    statutoryBasis?: StatutoryBasis;
+    enforceAgentConstraints?: DelegationConstraints;
+  },
+): DcqlClaimSpec[] {
+  const claims = validateDcqlPolicy(dcqlJson, options.isSignedRequest, options.statutoryBasis);
+  for (const spec of claims) {
+    if (spec.namespace === '*' || spec.claim_name === '*') {
+      throw new Error('wildcard claims are forbidden in dcql_query');
+    }
+    if (
+      isIndividualNumberClaim(spec.claim_name)
+      && options.enforceAgentConstraints
+      && options.enforceAgentConstraints.allow_statutory_individual_number !== true
+    ) {
+      throw new Error('statutory_guard_blocked: agent delegation does not permit individual_number requests');
+    }
+    if (
+      options.enforceAgentConstraints?.allowed_oid4vp_claims
+      && options.enforceAgentConstraints.allowed_oid4vp_claims.length > 0
+      && !matchesAllowedClaimPattern(spec, options.enforceAgentConstraints.allowed_oid4vp_claims)
+    ) {
+      throw new Error(`claim_not_permitted_by_delegation: ${spec.namespace}:${spec.claim_name}`);
+    }
+  }
+  return claims;
+}
+
+/**
+ * Computes RFC 7638 SHA-256 JWK thumbprint (base64url) for an EC P-256 public JWK.
+ */
+export async function computeP256JwkThumbprint(jwk: JsonWebKey): Promise<string> {
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
+    throw new Error('Expected EC P-256 public JWK for thumbprint');
+  }
+  const canonical = JSON.stringify({ crv: 'P-256', kty: 'EC', x: jwk.x, y: jwk.y });
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(TE.encode(canonical))));
+  return base64UrlEncode(digest);
+}
+
+/**
+ * Signs an OpenID4VP Request Object JWT (JAR: `typ = oauth-authz-req+jwt`) with ES256.
+ */
+export async function signOid4vpRequestJwt(params: {
+  signerPrivateJwk: P256PublicJwk & { d: string };
+  signerPublicJwk: P256PublicJwk;
+  clientId: string;
+  nonce: string;
+  dcqlQueryJson: string;
+  ephemeralPublicJwk: JsonWebKey;
+  statutoryBasis?: StatutoryBasis;
+  iatSec?: number;
+  expSec: number;
+}): Promise<string> {
+  const dcqlVal = JSON.parse(params.dcqlQueryJson);
+  const header = {
+    alg: 'ES256',
+    typ: 'oauth-authz-req+jwt',
+    jwk: canonicalPublicP256Jwk(params.signerPublicJwk),
+  };
+  const claims: Record<string, unknown> = {
+    iss: params.clientId,
+    client_id: params.clientId,
+    nonce: params.nonce,
+    response_type: 'vp_token',
+    response_mode: 'dc_api.jwt',
+    dcql_query: dcqlVal,
+    client_metadata: {
+      jwks: { keys: [params.ephemeralPublicJwk] },
+    },
+    iat: params.iatSec ?? Math.floor(Date.now() / 1000),
+    exp: params.expSec,
+  };
+  if (params.statutoryBasis) {
+    validateStatutoryBasis(params.statutoryBasis);
+    claims.statutory_basis = params.statutoryBasis;
+  }
+  const hB64 = base64UrlEncode(TE.encode(JSON.stringify(header)));
+  const pB64 = base64UrlEncode(TE.encode(JSON.stringify(claims)));
+  const signingInput = `${hB64}.${pB64}`;
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: params.signerPrivateJwk.x, y: params.signerPrivateJwk.y, d: params.signerPrivateJwk.d },
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, toArrayBuffer(TE.encode(signingInput))),
+  );
+  return `${signingInput}.${base64UrlEncode(sig)}`;
+}
+
+/**
+ * Verifies an ISO/IEC 18013-5 DeviceResponse against an Oid4vpVerifierSession
+ * (1-time consumption, expiry, actual_sender_did == expected_holder_did, SessionTranscript
+ * with JWK thumbprint, validityInfo, and strict allowed_claims minimization).
+ */
+export async function verifyAndConsumeAgentOid4vpSession(params: {
+  session: Oid4vpVerifierSession;
+  actualSenderDid: string;
+  deviceResponseCbor: Uint8Array;
+  issuerPublicJwk: P256PublicJwk;
+  nowSec?: number;
+  nowRfc3339?: string;
+}): Promise<{ session: Oid4vpVerifierSession; documents: VerifiedMdocDocument[] }> {
+  if (params.session.consumed) {
+    throw new Error('oid4vp_session_replay: verifier session already consumed');
+  }
+  const updatedSession: Oid4vpVerifierSession = { ...params.session, consumed: true };
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  if (nowSec > params.session.expires_at) {
+    throw new Error('oid4vp_session_expired');
+  }
+  if (params.actualSenderDid !== params.session.expected_holder_did) {
+    throw new Error(
+      `oid4vp_holder_did_mismatch: expected ${params.session.expected_holder_did}, got ${params.actualSenderDid}`,
+    );
+  }
+  const thumbprint = await computeP256JwkThumbprint(params.session.ephemeral_jwe_key.publicJwk);
+  const transcript = await buildOid4vpSessionTranscript(
+    params.session.client_id,
+    params.session.bound_nonce,
+    thumbprint,
+    params.session.expected_origin,
+  );
+  const documents = await verifyMdocDeviceResponseStrict(
+    params.deviceResponseCbor,
+    transcript,
+    params.issuerPublicJwk,
+    {
+      nowRfc3339: params.nowRfc3339 ?? new Date(nowSec * 1000).toISOString(),
+      allowedClaims: params.session.allowed_claims,
+    },
+  );
+  return { session: updatedSession, documents };
+}
+
+/**
+ * Isolates statutory Individual Number (My Number) claims so raw numbers NEVER enter LLM context.
+ */
+export function redactSensitiveMdocClaimsForLlm(
+  documents: VerifiedMdocDocument[],
+  nowSec = Math.floor(Date.now() / 1000),
+): RedactedMdocResult {
+  const isolatedPii: IsolatedPiiRecord[] = [];
+  const redactedDocuments = documents.map((doc) => {
+    const safeClaims: Record<string, Record<string, unknown>> = {};
+    let redactedCount = 0;
+    for (const [ns, nsClaims] of Object.entries(doc.claims)) {
+      const safeNs: Record<string, unknown> = {};
+      for (const [claimName, val] of Object.entries(nsClaims)) {
+        if (isIndividualNumberClaim(claimName)) {
+          const vaultRef = `pii_${randomHex(12)}`;
+          isolatedPii.push({
+            vault_ref: vaultRef,
+            namespace: ns,
+            claim_name: claimName,
+            doc_type: doc.doc_type,
+            value: val,
+            isolated_at: nowSec,
+          });
+          safeNs[claimName] = {
+            redacted: true,
+            reason: 'statutory_pii_isolated_from_llm',
+            vault_ref: vaultRef,
+          };
+          redactedCount++;
+        } else {
+          safeNs[claimName] = val;
+        }
+      }
+      safeClaims[ns] = safeNs;
+    }
+    return {
+      doc_type: doc.doc_type,
+      claims: safeClaims,
+      ...(doc.valid_from ? { valid_from: doc.valid_from } : {}),
+      ...(doc.valid_until ? { valid_until: doc.valid_until } : {}),
+      redacted_claim_count: redactedCount,
+    };
+  });
+  return { redacted_documents: redactedDocuments, isolated_pii: isolatedPii };
+}
+
+/**
+ * Holder-side AI Agent pre-flight triage for incoming `oid4vp.request` envelopes.
+ * Rejects unsigned or unauthorized Individual Number requests automatically and prepares
+ * a safe escalation summary for the human Principal's Android/iOS Digital Credentials API wallet.
+ */
+export function triageIncomingOid4vpRequest(payload: unknown): Oid4vpHolderTriageResult | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const reqObj =
+    obj.kind === 'oid4vp.request' && obj.body && typeof obj.body === 'object'
+      ? (obj.body as Record<string, unknown>)
+      : obj.kind === 'oid4vp.request'
+        ? obj
+        : null;
+  if (!reqObj) return null;
+
+  const protocol = String(reqObj.protocol ?? 'openid4vp-v1-unsigned');
+  const clientId = String(reqObj.client_id ?? reqObj.clientId ?? '');
+  const dcqlJson = String(reqObj.dcql_query_json ?? reqObj.dcqlQueryJson ?? '');
+  const signedJwt = (reqObj.signed_request_jwt ?? reqObj.signedRequestJwt) as string | undefined;
+  const rawBasis = (reqObj.statutory_basis ?? reqObj.statutoryBasis) as Record<string, unknown> | undefined;
+  const statutoryBasis: StatutoryBasis | undefined = rawBasis
+    ? {
+        law_name: String(rawBasis.law_name ?? rawBasis.lawName ?? ''),
+        provision: String(rawBasis.provision ?? ''),
+        purpose: String(rawBasis.purpose ?? ''),
+        authorized_verifier_id: String(rawBasis.authorized_verifier_id ?? rawBasis.authorizedVerifierId ?? ''),
+      }
+    : undefined;
+  const isSigned = protocol === 'openid4vp-v1-signed' && typeof signedJwt === 'string' && signedJwt.trim().length > 0;
+
+  let requestsMyNum = false;
+  try {
+    const parsed = JSON.parse(dcqlJson) as { credentials?: Array<{ claims?: Array<{ path?: unknown[] }> }> };
+    for (const c of parsed?.credentials ?? []) {
+      for (const cl of c?.claims ?? []) {
+        if (Array.isArray(cl.path) && typeof cl.path[1] === 'string' && isIndividualNumberClaim(cl.path[1])) {
+          requestsMyNum = true;
+        }
+      }
+    }
+  } catch {
+    // handled by validateAgentOid4vpDcqlPolicy below
+  }
+
+  try {
+    const claims = validateAgentOid4vpDcqlPolicy(dcqlJson, {
+      isSignedRequest: isSigned,
+      statutoryBasis,
+    });
+    return {
+      policy_valid: true,
+      protocol,
+      client_id: clientId,
+      is_signed_request: isSigned,
+      requested_claims: claims,
+      requests_individual_number: claims.some((c) => isIndividualNumberClaim(c.claim_name)),
+      has_statutory_basis: Boolean(statutoryBasis),
+      escalation_required: true,
+      action_hint: 'escalate_to_mobile_digital_credentials_api',
+    };
+  } catch (err) {
+    return {
+      policy_valid: false,
+      rejection_reason: err instanceof Error ? err.message : String(err),
+      protocol,
+      client_id: clientId,
+      is_signed_request: isSigned,
+      requested_claims: [],
+      requests_individual_number: requestsMyNum,
+      has_statutory_basis: Boolean(statutoryBasis),
+      escalation_required: true,
+      action_hint: 'reject_policy_violation',
+    };
+  }
+}

@@ -16,18 +16,34 @@ public final class SendViewModel: ObservableObject {
     @Published public var isBusy: Bool = false
 
     private let identityStore: IdentityStore
-    private let tofuVault: TofuVault
+    private let tofuVaultStore: TofuVaultStore
+    private var tofuVault: TofuVault
     private let credentialPresenter: DigitalCredentialPresenting
 
     public init(
-        identityStore: IdentityStore = InMemoryIdentityStore(),
+        identityStore: IdentityStore? = nil,
+        tofuVaultStore: TofuVaultStore? = nil,
         tofuVault: TofuVault = TofuVault(),
         credentialPresenter: DigitalCredentialPresenting = IosDigitalCredentialPresenter()
     ) {
-        self.identityStore = identityStore
+        #if canImport(Security)
+        let resolvedIdentityStore = identityStore ?? KeychainIdentityStore()
+        let resolvedTofuStore = tofuVaultStore ?? KeychainTofuVaultStore()
+        #else
+        let resolvedIdentityStore = identityStore ?? InMemoryIdentityStore()
+        let resolvedTofuStore = tofuVaultStore ?? InMemoryTofuVaultStore()
+        #endif
+        self.identityStore = resolvedIdentityStore
+        self.tofuVaultStore = resolvedTofuStore
         self.tofuVault = tofuVault
         self.credentialPresenter = credentialPresenter
-        self.identity = try? identityStore.load(account: "default")
+        self.identity = try? resolvedIdentityStore.load(account: "default")
+        Task {
+            if let loaded = try? await resolvedTofuStore.load(account: "default") {
+                self.tofuVault = loaded
+                self.tofuEntries = await loaded.allEntries()
+            }
+        }
     }
 
     private func makeClient() -> SendClient {
@@ -64,8 +80,9 @@ public final class SendViewModel: ObservableObject {
                 alias: rec.alias,
                 did: rec.did,
                 keyHash: rec.keyHash,
-                relays: [RelayEndpoint(priority: 1, url: self.relayUrl, provider: "sorane-ios")]
+                relays: [RelayEndpoint(priority: 1, url: self.relayUrl, provider: "custom")]
             )
+            try await self.tofuVaultStore.save(self.tofuVault, account: "default")
             self.tofuEntries = await self.tofuVault.allEntries()
             self.statusMessage = "Pinned \(rec.alias) (\(rec.keyHash.prefix(12))...)"
         }

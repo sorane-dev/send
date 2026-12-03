@@ -76,7 +76,7 @@ class SendClientTest {
                     }
                     path == "/inbox/ack" && request.method == "POST" -> {
                         val ackBody = request.body.readUtf8()
-                        assertTrue(ackBody.contains("DeliveryReceiptCredential"))
+                        assertTrue(ackBody.contains("RecipientReceiptCredential"))
                         ackReceived = true
                         MockResponse().setResponseCode(200).setBody("""{"acked":1}""")
                     }
@@ -121,6 +121,20 @@ class SendClientTest {
         assertFailsWith<SendException> {
             SsrfGuard.validateHttpsUrl("https://localhost/blob")
         }
+        assertFailsWith<SendException> {
+            SsrfGuard.validateHttpsUrl("https://metadata.google.internal/computeMetadata/v1/")
+        }
+        assertFailsWith<SendException> {
+            SsrfGuard.validateHttpsUrl("https://example.com:8443/blob")
+        }
+        assertTrue(SsrfGuard.isBlockedIPv4(byteArrayOf(100, 64, 0, 1)))
+        assertTrue(SsrfGuard.isBlockedIPv4(byteArrayOf(0, 0, 0, 0)))
+        assertTrue(SsrfGuard.isBlockedIPv6(ByteArray(16).apply { this[0] = 0xFD.toByte(); this[15] = 1 }))
+        assertTrue(
+            SsrfGuard.isBlockedIPv6(
+                byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 127, 0, 0, 1),
+            ),
+        )
     }
 
     @Test

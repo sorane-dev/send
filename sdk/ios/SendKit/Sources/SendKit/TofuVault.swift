@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
+#if canImport(Security)
+import Security
+#endif
 
 public struct TofuEntry: Codable, Equatable, Sendable {
     public let alias: String
@@ -105,3 +108,87 @@ public actor TofuVault {
         return TofuVault(entries: decoded)
     }
 }
+
+public protocol TofuVaultStore: Sendable {
+    func save(_ vault: TofuVault, account: String) async throws
+    func load(account: String) async throws -> TofuVault?
+    func delete(account: String) async throws
+}
+
+public actor InMemoryTofuVaultStore: TofuVaultStore {
+    private var blobs: [String: Data] = [:]
+
+    public init() {}
+
+    public func save(_ vault: TofuVault, account: String = "default") async throws {
+        blobs[account] = try await vault.exportJson()
+    }
+
+    public func load(account: String = "default") async throws -> TofuVault? {
+        guard let data = blobs[account] else { return nil }
+        return try TofuVault.importJson(data)
+    }
+
+    public func delete(account: String = "default") async throws {
+        blobs.removeValue(forKey: account)
+    }
+}
+
+#if canImport(Security)
+public final class KeychainTofuVaultStore: TofuVaultStore, @unchecked Sendable {
+    private let service: String
+
+    public init(service: String = "dev.sorane.send.tofu") {
+        self.service = service
+    }
+
+    public func save(_ vault: TofuVault, account: String = "default") async throws {
+        let data = try await vault.exportJson()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+
+        var insert = query
+        insert[kSecValueData as String] = data
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(insert as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw SendClientError.encodingError("Keychain TOFU save failed with OSStatus \(status)")
+        }
+    }
+
+    public func load(account: String = "default") async throws -> TofuVault? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw SendClientError.encodingError("Keychain TOFU load failed with OSStatus \(status)")
+        }
+        return try TofuVault.importJson(data)
+    }
+
+    public func delete(account: String = "default") async throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SendClientError.encodingError("Keychain TOFU delete failed with OSStatus \(status)")
+        }
+    }
+}
+#endif

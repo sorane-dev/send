@@ -1,23 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Profile D × Profile E: OpenID4VP over W3C Digital Credentials API,
-// ISO/IEC 18013-5 (mdoc / mDL) strict CBOR verification, ECDH-ES JWE decryption,
-// Verifier Session Binding, Data Minimization (DCQL), and Japanese Individual Number
-// (My Number) Statutory Guard & LLM PII Isolation.
-// Runtime-neutral: compatible with Node.js 22, Cloudflare Workers, and Browsers.
+// OpenID4VP + ISO/IEC 18013-5 (mDOC / mDL) verification, ECDH-ES JWE decryption,
+// x5chain X.509 PKIX validation, My Number statutory guard, one-time Verifier session,
+// and W3C Digital Credentials API bridge for TypeScript / Browser / Node.js SDKs.
 
-import {
-  base64UrlDecode,
-  base64UrlEncode,
-  concatBytes,
-  encodeHeader,
-  p256JwkFromCoseKey,
-  toArrayBuffer,
-} from './cose-envelope.js';
-import {
-  canonicalPublicP256Jwk,
-  type P256PublicJwk,
-} from './delivery-verify.js';
-import type { DelegationConstraints } from './agent-delegation.js';
+import { base64UrlDecode, base64UrlEncode, concatBytes, toArrayBuffer } from './cose-envelope.js';
 
 export interface StatutoryBasis {
   law_name: string;
@@ -32,7 +18,7 @@ export interface DcqlClaimSpec {
 }
 
 export interface Oid4vpRequestPayload {
-  protocol: 'openid4vp-v1-signed' | 'openid4vp-v1-unsigned';
+  protocol: string;
   nonce: string;
   client_id: string;
   dcql_query_json: string;
@@ -46,10 +32,23 @@ export interface Oid4vpResponsePayload {
   credential_json: string;
 }
 
+export interface JsonWebKeyWithKid extends JsonWebKey {
+  kid?: string;
+}
+
 export interface EphemeralP256JweKeyPair {
   kid: string;
-  publicJwk: P256PublicJwk & { kid?: string };
-  privateJwk: P256PublicJwk & { d: string; kid?: string };
+  publicJwk: JsonWebKeyWithKid;
+  privateJwk: JsonWebKeyWithKid;
+}
+
+export interface VerifiedMdocDocument {
+  doc_type: string;
+  claims: Record<string, Record<string, unknown>>;
+  issuer_cert_chain_der: Uint8Array[];
+  device_key_jwk: JsonWebKey | null;
+  valid_from: string | null;
+  valid_until: string | null;
 }
 
 export interface Oid4vpVerifierSession {
@@ -66,558 +65,186 @@ export interface Oid4vpVerifierSession {
   consumed: boolean;
 }
 
-export interface VerifiedMdocDocument {
-  doc_type: string;
-  claims: Record<string, Record<string, unknown>>;
-  issuer_cert_chain_der: Uint8Array[];
-  device_key_jwk?: P256PublicJwk;
-  valid_from?: string;
-  valid_until?: string;
+// ============================================================================
+// 1. Data Minimization & Japanese Individual Number (My Number) Statutory Guard
+// ============================================================================
+
+export function validateStatutoryBasis(basis: StatutoryBasis): void {
+  if (
+    !basis.law_name?.trim() ||
+    !basis.provision?.trim() ||
+    !basis.purpose?.trim() ||
+    !basis.authorized_verifier_id?.trim()
+  ) {
+    throw new Error('statutory_basis fields must be non-empty');
+  }
 }
 
-export interface IsolatedPiiRecord {
-  vault_ref: string;
-  namespace: string;
-  claim_name: string;
-  doc_type: string;
-  value: unknown;
-  isolated_at: number;
-}
-
-export interface RedactedMdocResult {
-  redacted_documents: Array<{
-    doc_type: string;
-    claims: Record<string, Record<string, unknown>>;
-    valid_from?: string;
-    valid_until?: string;
-    redacted_claim_count: number;
-  }>;
-  isolated_pii: IsolatedPiiRecord[];
-}
-
-export interface Oid4vpHolderTriageResult {
-  policy_valid: boolean;
-  rejection_reason?: string;
-  protocol: string;
-  client_id: string;
-  is_signed_request: boolean;
-  requested_claims: DcqlClaimSpec[];
-  requests_individual_number: boolean;
-  has_statutory_basis: boolean;
-  escalation_required: true;
-  action_hint: 'escalate_to_mobile_digital_credentials_api' | 'reject_policy_violation';
-}
-
-const TE = new TextEncoder();
-const TD = new TextDecoder();
-
-function u32be(n: number): Uint8Array {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n >>> 0, false);
-  return b;
-}
-
-async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
-  return new Uint8Array(digest);
-}
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-function randomHex(byteLen: number): string {
-  const buf = crypto.getRandomValues(new Uint8Array(byteLen));
-  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * Exact parity with Rust `crates/send-crypto/src/mdoc.rs::is_individual_number_claim`.
- */
 export function isIndividualNumberClaim(claimName: string): boolean {
   const norm = claimName.trim().toLowerCase().replace(/[-.]/g, '_');
-  const parts = norm.split(':');
-  const leaf = parts[parts.length - 1] ?? norm;
+  const leaf = norm.includes(':') ? norm.slice(norm.lastIndexOf(':') + 1) : norm;
   return (
-    leaf === 'individual_number'
-    || leaf === 'my_number'
-    || leaf === 'mynumber'
-    || leaf === 'personal_number'
-    || leaf === 'kojin_bango'
-    || leaf.endsWith('_individual_number')
-    || leaf.endsWith('_my_number')
+    leaf === 'individual_number' ||
+    leaf === 'my_number' ||
+    leaf === 'mynumber' ||
+    leaf === 'personal_number' ||
+    leaf === 'kojin_bango' ||
+    leaf.endsWith('_individual_number') ||
+    leaf.endsWith('_my_number')
   );
 }
 
-export function validateStatutoryBasis(basis: StatutoryBasis | undefined | null): void {
-  if (!basis || typeof basis !== 'object') {
-    throw new Error('statutory_basis is required');
-  }
-  if (
-    !basis.law_name?.trim()
-    || !basis.provision?.trim()
-    || !basis.purpose?.trim()
-    || !basis.authorized_verifier_id?.trim()
-  ) {
-    throw new Error('statutory basis fields must be non-empty');
-  }
-}
-
-function matchesAllowedClaimPattern(claim: DcqlClaimSpec, patterns: readonly string[]): boolean {
-  const full = `${claim.namespace}:${claim.claim_name}`;
-  for (const raw of patterns) {
-    const p = raw.trim();
-    if (!p) continue;
-    if (p === full) return true;
-    if (p.endsWith(':*') && full.startsWith(p.slice(0, -1))) return true;
-  }
-  return false;
-}
-
-/**
- * Builds a strict DCQL query enumerating only explicitly requested claims (data minimization).
- * Individual Number claims are rejected by default unless a valid `statutoryBasis` is supplied.
- */
-export function buildStrictDcqlQuery(params: {
-  queryId: string;
-  docType: string;
-  claims: DcqlClaimSpec[];
-  statutoryBasis?: StatutoryBasis;
-}): string {
-  if (!params.claims || params.claims.length === 0) {
+export function buildStrictDcqlQuery(
+  queryId: string,
+  docType: string,
+  claims: DcqlClaimSpec[],
+  statutoryBasis?: StatutoryBasis | null,
+): string {
+  if (!claims || claims.length === 0) {
     throw new Error('dcql_query must explicitly list at least one claim');
   }
-  const hasMyNumber = params.claims.some((c) => isIndividualNumberClaim(c.claim_name));
+  const hasMyNumber = claims.some((c) => isIndividualNumberClaim(c.claim_name));
   if (hasMyNumber) {
-    if (!params.statutoryBasis) {
+    if (!statutoryBasis) {
       throw new Error('individual_number claim requires explicit statutory_basis');
     }
-    validateStatutoryBasis(params.statutoryBasis);
+    validateStatutoryBasis(statutoryBasis);
   }
-  const dcql = {
+  return JSON.stringify({
     credentials: [
       {
-        id: params.queryId,
+        id: queryId,
         format: 'mso_mdoc',
-        meta: { doctype_value: params.docType },
-        claims: params.claims.map((c) => ({ path: [c.namespace, c.claim_name] })),
+        meta: { doctype_value: docType },
+        claims: claims.map((c) => ({ path: [c.namespace, c.claim_name] })),
       },
     ],
-  };
-  return JSON.stringify(dcql);
+  });
 }
 
-/**
- * Validates a DCQL query JSON policy on Verifier, Holder, or Delegated AI Agent side:
- * - Rejects empty/wildcard claims (must enumerate explicit `[namespace, claim_name]` paths)
- * - Rejects Individual Number claims unless `isSignedRequest === true`, `statutoryBasis` is valid,
- *   and (for AI agents) `agentConstraints.allow_statutory_individual_number === true`.
- * - Enforces `agentConstraints.allowed_oid4vp_claims` allowlist when present.
- */
-export function validateOid4vpDcqlPolicy(
+export function validateDcqlPolicy(
   dcqlJson: string,
-  options: {
-    isSignedRequest: boolean;
-    statutoryBasis?: StatutoryBasis;
-    enforceAgentConstraints?: DelegationConstraints;
-  },
+  isSignedRequest: boolean,
+  statutoryBasis?: StatutoryBasis | null,
 ): DcqlClaimSpec[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(dcqlJson);
-  } catch {
-    throw new Error('dcql_query is not valid JSON');
-  }
-  const creds = (parsed as { credentials?: unknown })?.credentials;
-  if (!Array.isArray(creds) || creds.length === 0) {
+  const parsed = JSON.parse(dcqlJson) as { credentials?: Array<{ claims?: Array<{ path?: unknown[] }> }> };
+  if (!Array.isArray(parsed.credentials) || parsed.credentials.length === 0) {
     throw new Error('dcql_query missing non-empty credentials array');
   }
   const out: DcqlClaimSpec[] = [];
-  for (const cred of creds) {
-    const claims = (cred as { claims?: unknown })?.claims;
-    if (!Array.isArray(claims) || claims.length === 0) {
+  for (const cred of parsed.credentials) {
+    if (!Array.isArray(cred.claims) || cred.claims.length === 0) {
       throw new Error('dcql_query must explicitly specify non-empty claims');
     }
-    for (const c of claims) {
-      const path = (c as { path?: unknown })?.path;
-      if (!Array.isArray(path) || path.length < 2) {
+    for (const c of cred.claims) {
+      if (!Array.isArray(c.path) || c.path.length < 2) {
         throw new Error('mdoc dcql claim path must contain [namespace, claim_name]');
       }
-      const ns = path[0];
-      const name = path[1];
-      if (typeof ns !== 'string' || !ns.trim() || typeof name !== 'string' || !name.trim()) {
-        throw new Error('dcql claim namespace and claim_name must be non-empty strings');
+      const [ns, name] = c.path;
+      if (typeof ns !== 'string' || typeof name !== 'string') {
+        throw new Error('dcql claim path entries must be strings');
       }
-      if (ns === '*' || name === '*') {
-        throw new Error('wildcard claims are forbidden in dcql_query');
-      }
-      const spec: DcqlClaimSpec = { namespace: ns, claim_name: name };
       if (isIndividualNumberClaim(name)) {
-        if (options.enforceAgentConstraints && options.enforceAgentConstraints.allow_statutory_individual_number !== true) {
-          throw new Error('statutory_guard_blocked: agent delegation does not permit individual_number requests');
-        }
-        if (!options.isSignedRequest) {
+        if (!isSignedRequest) {
           throw new Error('individual_number cannot be requested in an unsigned OID4VP request');
         }
-        if (!options.statutoryBasis) {
+        if (!statutoryBasis) {
           throw new Error('individual_number request rejected: missing statutory_basis');
         }
-        validateStatutoryBasis(options.statutoryBasis);
+        validateStatutoryBasis(statutoryBasis);
       }
-      if (
-        options.enforceAgentConstraints?.allowed_oid4vp_claims
-        && options.enforceAgentConstraints.allowed_oid4vp_claims.length > 0
-        && !matchesAllowedClaimPattern(spec, options.enforceAgentConstraints.allowed_oid4vp_claims)
-      ) {
-        throw new Error(`claim_not_permitted_by_delegation: ${spec.namespace}:${spec.claim_name}`);
-      }
-      out.push(spec);
+      out.push({ namespace: ns, claim_name: name });
     }
   }
   return out;
 }
 
-/**
- * Exact parity with Rust `crates/send-crypto/src/mdoc.rs::derive_bound_nonce`.
- */
-export async function deriveBoundNonce(
-  verifierDid: string,
-  expectedHolderDid: string,
-  sessionId: string,
-  saltHex: string,
-): Promise<string> {
-  const input = TE.encode(`sorane.oid4vp.nonce.v1:${verifierDid}:${expectedHolderDid}:${sessionId}:${saltHex}`);
-  const digest = await sha256Bytes(input);
-  return base64UrlEncode(digest);
-}
-
-/**
- * Computes RFC 7638 SHA-256 JWK thumbprint (base64url) for an EC P-256 public JWK.
- */
-export async function computeP256JwkThumbprint(jwk: P256PublicJwk): Promise<string> {
-  const canonical = `{"crv":"${jwk.crv}","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`;
-  return base64UrlEncode(await sha256Bytes(TE.encode(canonical)));
-}
-
-/**
- * RFC 7518 Concat KDF (SHA-256) matching `crates/send-crypto/src/mdoc.rs::concat_kdf_sha256`.
- */
-async function concatKdfSha256(
-  z: Uint8Array,
-  algId: Uint8Array,
-  apu: Uint8Array,
-  apv: Uint8Array,
-  keyDataLenBits: number,
-): Promise<Uint8Array> {
-  const input = concatBytes(
-    u32be(1),
-    z,
-    u32be(algId.byteLength),
-    algId,
-    u32be(apu.byteLength),
-    apu,
-    u32be(apv.byteLength),
-    apv,
-    u32be(keyDataLenBits),
-  );
-  const digest = await sha256Bytes(input);
-  return digest.subarray(0, keyDataLenBits / 8);
-}
-
-export async function generateEphemeralP256JweKey(kid = 'send-oid4vp-1'): Promise<EphemeralP256JweKeyPair> {
-  const kp = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits'],
-  );
-  const pubRaw = (await crypto.subtle.exportKey('jwk', kp.publicKey)) as JsonWebKey;
-  const privRaw = (await crypto.subtle.exportKey('jwk', kp.privateKey)) as JsonWebKey;
-  const publicJwk: P256PublicJwk & { kid?: string } = {
-    kty: 'EC',
-    crv: 'P-256',
-    x: String(pubRaw.x),
-    y: String(pubRaw.y),
-    kid,
-  };
-  const privateJwk: P256PublicJwk & { d: string; kid?: string } = {
-    ...publicJwk,
-    d: String(privRaw.d),
-  };
-  return { kid, publicJwk, privateJwk };
-}
-
-export async function encryptOid4vpJweCompact(
-  recipientPublicJwk: P256PublicJwk & { kid?: string },
-  plaintext: Uint8Array,
-  enc: 'A128GCM' | 'A256GCM' = 'A256GCM',
-): Promise<string> {
-  const eph = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits'],
-  );
-  const ephPubRaw = (await crypto.subtle.exportKey('jwk', eph.publicKey)) as JsonWebKey;
-  const peerPub = await crypto.subtle.importKey(
-    'jwk',
-    canonicalPublicP256Jwk(recipientPublicJwk),
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
-  const sharedBits = await crypto.subtle.deriveBits(
-    { name: 'ECDH', public: peerPub },
-    eph.privateKey,
-    256,
-  );
-  const keyBits = enc === 'A128GCM' ? 128 : 256;
-  const cek = await concatKdfSha256(
-    new Uint8Array(sharedBits),
-    TE.encode(enc),
-    new Uint8Array(0),
-    new Uint8Array(0),
-    keyBits,
-  );
-  const header: Record<string, unknown> = {
-    alg: 'ECDH-ES',
-    enc,
-    epk: {
-      kty: 'EC',
-      crv: 'P-256',
-      x: String(ephPubRaw.x),
-      y: String(ephPubRaw.y),
-    },
-    ...(recipientPublicJwk.kid ? { kid: recipientPublicJwk.kid } : {}),
-  };
-  const protectedB64 = base64UrlEncode(TE.encode(JSON.stringify(header)));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aesKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(cek),
-    { name: 'AES-GCM', length: keyBits },
-    false,
-    ['encrypt'],
-  );
-  const sealed = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(TE.encode(protectedB64)) },
-      aesKey,
-      toArrayBuffer(plaintext),
-    ),
-  );
-  const ct = sealed.subarray(0, sealed.byteLength - 16);
-  const tag = sealed.subarray(sealed.byteLength - 16);
-  return `${protectedB64}..${base64UrlEncode(iv)}.${base64UrlEncode(ct)}.${base64UrlEncode(tag)}`;
-}
-
-export async function decryptOid4vpJweCompact(
-  privateJwk: P256PublicJwk & { d: string },
-  jwe: string,
-): Promise<Uint8Array> {
-  const parts = jwe.split('.');
-  if (parts.length !== 5) {
-    throw new Error('Expected 5-part compact JWE');
-  }
-  const [protectedB64, _encKey, ivB64, ctB64, tagB64] = parts;
-  const header = JSON.parse(TD.decode(base64UrlDecode(protectedB64))) as Record<string, unknown>;
-  if (header.alg !== 'ECDH-ES') {
-    throw new Error(`Unsupported JWE alg: ${String(header.alg)}`);
-  }
-  const enc = String(header.enc ?? '');
-  if (enc !== 'A128GCM' && enc !== 'A256GCM') {
-    throw new Error(`Unsupported JWE enc: ${enc}`);
-  }
-  const keyBits = enc === 'A128GCM' ? 128 : 256;
-  const epk = header.epk as P256PublicJwk | undefined;
-  if (!epk || epk.kty !== 'EC' || epk.crv !== 'P-256' || !epk.x || !epk.y) {
-    throw new Error('Missing or invalid P-256 epk in JWE header');
-  }
-  const privKey = await crypto.subtle.importKey(
-    'jwk',
-    { kty: 'EC', crv: 'P-256', x: privateJwk.x, y: privateJwk.y, d: privateJwk.d },
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    ['deriveBits'],
-  );
-  const peerPub = await crypto.subtle.importKey(
-    'jwk',
-    canonicalPublicP256Jwk(epk),
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
-  const sharedBits = await crypto.subtle.deriveBits(
-    { name: 'ECDH', public: peerPub },
-    privKey,
-    256,
-  );
-  const apu = typeof header.apu === 'string' ? base64UrlDecode(header.apu) : new Uint8Array(0);
-  const apv = typeof header.apv === 'string' ? base64UrlDecode(header.apv) : new Uint8Array(0);
-  const cek = await concatKdfSha256(new Uint8Array(sharedBits), TE.encode(enc), apu, apv, keyBits);
-  const aesKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(cek),
-    { name: 'AES-GCM', length: keyBits },
-    false,
-    ['decrypt'],
-  );
-  const iv = base64UrlDecode(ivB64);
-  const ctAndTag = concatBytes(base64UrlDecode(ctB64), base64UrlDecode(tagB64));
-  const plain = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(TE.encode(protectedB64)) },
-    aesKey,
-    toArrayBuffer(ctAndTag),
-  );
-  return new Uint8Array(plain);
-}
-
-/**
- * Signs an OpenID4VP Request Object JWT (JAR: `typ = oauth-authz-req+jwt`) with ES256.
- */
-export async function signOid4vpRequestJwt(params: {
-  signerPrivateJwk: P256PublicJwk & { d: string };
-  signerPublicJwk: P256PublicJwk;
-  clientId: string;
-  nonce: string;
-  dcqlQueryJson: string;
-  ephemeralPublicJwk: P256PublicJwk & { kid?: string };
-  statutoryBasis?: StatutoryBasis;
-  iatSec?: number;
-  expSec: number;
-}): Promise<string> {
-  const dcqlVal = JSON.parse(params.dcqlQueryJson);
-  const header = {
-    alg: 'ES256',
-    typ: 'oauth-authz-req+jwt',
-    jwk: canonicalPublicP256Jwk(params.signerPublicJwk),
-  };
-  const claims: Record<string, unknown> = {
-    iss: params.clientId,
-    client_id: params.clientId,
-    nonce: params.nonce,
-    response_type: 'vp_token',
-    response_mode: 'dc_api.jwt',
-    dcql_query: dcqlVal,
-    client_metadata: {
-      jwks: { keys: [params.ephemeralPublicJwk] },
-    },
-    iat: params.iatSec ?? Math.floor(Date.now() / 1000),
-    exp: params.expSec,
-  };
-  if (params.statutoryBasis) {
-    validateStatutoryBasis(params.statutoryBasis);
-    claims.statutory_basis = params.statutoryBasis;
-  }
-  const hB64 = base64UrlEncode(TE.encode(JSON.stringify(header)));
-  const pB64 = base64UrlEncode(TE.encode(JSON.stringify(claims)));
-  const signingInput = `${hB64}.${pB64}`;
-  const key = await crypto.subtle.importKey(
-    'jwk',
-    { kty: 'EC', crv: 'P-256', x: params.signerPrivateJwk.x, y: params.signerPrivateJwk.y, d: params.signerPrivateJwk.d },
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign'],
-  );
-  const sig = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: 'ECDSA', hash: 'SHA-256' },
-      key,
-      toArrayBuffer(TE.encode(signingInput)),
-    ),
-  );
-  return `${signingInput}.${base64UrlEncode(sig)}`;
-}
+// ============================================================================
+// 2. Minimal CBOR Codec Supporting Tag 18 / Tag 24 / Tag 0 / Null / Bool
+// ============================================================================
 
 export class CborTag {
   constructor(
     public readonly tag: number,
-    public readonly value: MdocCborValue,
+    public readonly value: unknown,
   ) {}
 }
 
-export type MdocCborValue =
-  | null
-  | boolean
-  | number
-  | string
-  | Uint8Array
-  | CborTag
-  | MdocCborValue[]
-  | Map<number | string, MdocCborValue>;
+function encodeCborHeader(major: number, len: number): Uint8Array {
+  const mt = major << 5;
+  if (len < 24) return new Uint8Array([mt | len]);
+  if (len <= 0xff) return new Uint8Array([mt | 24, len]);
+  if (len <= 0xffff) return new Uint8Array([mt | 25, len >> 8, len & 0xff]);
+  return new Uint8Array([
+    mt | 26,
+    (len >>> 24) & 0xff,
+    (len >>> 16) & 0xff,
+    (len >>> 8) & 0xff,
+    len & 0xff,
+  ]);
+}
 
-export function encodeMdocCbor(value: MdocCborValue): Uint8Array {
-  if (value === null) return new Uint8Array([0xf6]);
+export function encodeMdocCbor(value: unknown): Uint8Array {
+  if (value === null || value === undefined) return new Uint8Array([0xf6]);
   if (value === false) return new Uint8Array([0xf4]);
   if (value === true) return new Uint8Array([0xf5]);
+  if (value instanceof CborTag) {
+    return concatBytes(encodeCborHeader(6, value.tag), encodeMdocCbor(value.value));
+  }
   if (typeof value === 'number') {
-    if (!Number.isInteger(value)) throw new Error('CBOR floats are not supported in mdoc');
-    if (value >= 0) return encodeHeader(0, value);
-    return encodeHeader(1, -1 - value);
+    if (!Number.isInteger(value)) throw new Error('Non-integer CBOR numbers not supported');
+    if (value >= 0) return encodeCborHeader(0, value);
+    return encodeCborHeader(1, -1 - value);
   }
   if (typeof value === 'string') {
     const utf8 = new TextEncoder().encode(value);
-    return concatBytes(encodeHeader(3, utf8.length), utf8);
+    return concatBytes(encodeCborHeader(3, utf8.length), utf8);
   }
   if (value instanceof Uint8Array) {
-    return concatBytes(encodeHeader(2, value.length), value);
-  }
-  if (value instanceof CborTag) {
-    return concatBytes(encodeHeader(6, value.tag), encodeMdocCbor(value.value));
+    return concatBytes(encodeCborHeader(2, value.length), value);
   }
   if (Array.isArray(value)) {
-    return concatBytes(encodeHeader(4, value.length), ...value.map((item) => encodeMdocCbor(item)));
+    return concatBytes(encodeCborHeader(4, value.length), ...value.map(encodeMdocCbor));
   }
   if (value instanceof Map) {
-    const parts: Uint8Array[] = [encodeHeader(5, value.size)];
+    const parts: Uint8Array[] = [encodeCborHeader(5, value.size)];
     for (const [k, v] of value.entries()) {
       parts.push(encodeMdocCbor(k), encodeMdocCbor(v));
     }
     return concatBytes(...parts);
   }
-  throw new Error('Unsupported mdoc CBOR value');
+  throw new Error(`Unsupported mDOC CBOR value type: ${typeof value}`);
 }
 
 const MAX_MDOC_CBOR_DEPTH = 32;
 
-function decodeMdocCborAt(buf: Uint8Array, offset: number, depth = 0): { value: MdocCborValue; next: number } {
+function decodeMdocCborAt(buf: Uint8Array, offset: number, depth = 0): { value: unknown; next: number } {
   if (depth > MAX_MDOC_CBOR_DEPTH) throw new Error('CBOR nesting exceeds maximum depth');
   if (offset >= buf.length) throw new Error('Unexpected end of CBOR');
   const first = buf[offset];
   const major = first >> 5;
   const ai = first & 0x1f;
   let pos = offset + 1;
-
-  if (major === 7) {
-    if (ai === 20) return { value: false, next: pos };
-    if (ai === 21) return { value: true, next: pos };
-    if (ai === 22) return { value: null, next: pos };
-    throw new Error(`Unsupported CBOR simple/float value: ${ai}`);
-  }
-
   let arg = ai;
   if (ai === 24) {
-    if (pos + 1 > buf.length) throw new Error('Unexpected end of CBOR integer');
+    if (pos + 1 > buf.length) throw new Error('Truncated CBOR 1-byte arg');
     arg = buf[pos++];
   } else if (ai === 25) {
-    if (pos + 2 > buf.length) throw new Error('Unexpected end of CBOR integer');
+    if (pos + 2 > buf.length) throw new Error('Truncated CBOR 2-byte arg');
     arg = (buf[pos] << 8) | buf[pos + 1];
     pos += 2;
   } else if (ai === 26) {
-    if (pos + 4 > buf.length) throw new Error('Unexpected end of CBOR integer');
+    if (pos + 4 > buf.length) throw new Error('Truncated CBOR 4-byte arg');
     arg = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
     pos += 4;
   } else if (ai === 27) {
-    if (pos + 8 > buf.length) throw new Error('Unexpected end of CBOR 64-bit integer');
+    if (pos + 8 > buf.length) throw new Error('Truncated CBOR 8-byte arg');
     const hi = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
     const lo = ((buf[pos + 4] << 24) | (buf[pos + 5] << 16) | (buf[pos + 6] << 8) | buf[pos + 7]) >>> 0;
-    arg = hi * 0x100000000 + lo;
+    arg = hi * 2 ** 32 + lo;
     pos += 8;
-  } else if (ai >= 28) {
-    throw new Error(`Unsupported CBOR additional info: ${ai}`);
+  } else if (ai > 27) {
+    throw new Error('Indefinite-length CBOR is not permitted');
   }
 
   switch (major) {
@@ -626,361 +253,773 @@ function decodeMdocCborAt(buf: Uint8Array, offset: number, depth = 0): { value: 
     case 1:
       return { value: -1 - arg, next: pos };
     case 2: {
-      const end = pos + arg;
-      if (end > buf.length) throw new Error('CBOR byte string out of bounds');
-      return { value: buf.slice(pos, end), next: end };
+      if (pos + arg > buf.length) throw new Error('Truncated CBOR byte string');
+      return { value: buf.slice(pos, pos + arg), next: pos + arg };
     }
     case 3: {
-      const end = pos + arg;
-      if (end > buf.length) throw new Error('CBOR text string out of bounds');
-      return { value: new TextDecoder().decode(buf.slice(pos, end)), next: end };
+      if (pos + arg > buf.length) throw new Error('Truncated CBOR text string');
+      return { value: new TextDecoder().decode(buf.slice(pos, pos + arg)), next: pos + arg };
     }
     case 4: {
-      const arr: MdocCborValue[] = [];
+      const arr: unknown[] = [];
+      let cur = pos;
       for (let i = 0; i < arg; i++) {
-        const item = decodeMdocCborAt(buf, pos, depth + 1);
+        const item = decodeMdocCborAt(buf, cur, depth + 1);
         arr.push(item.value);
-        pos = item.next;
+        cur = item.next;
       }
-      return { value: arr, next: pos };
+      return { value: arr, next: cur };
     }
     case 5: {
-      const map = new Map<number | string, MdocCborValue>();
+      const map = new Map<unknown, unknown>();
+      let cur = pos;
       for (let i = 0; i < arg; i++) {
-        const k = decodeMdocCborAt(buf, pos, depth + 1);
-        if (typeof k.value !== 'number' && typeof k.value !== 'string') {
-          throw new Error('Unsupported CBOR map key type');
-        }
-        if (map.has(k.value)) {
-          throw new Error(`Duplicate CBOR map key: ${String(k.value)}`);
-        }
+        const k = decodeMdocCborAt(buf, cur, depth + 1);
         const v = decodeMdocCborAt(buf, k.next, depth + 1);
+        if (map.has(k.value)) throw new Error('Duplicate CBOR map key');
         map.set(k.value, v.value);
-        pos = v.next;
+        cur = v.next;
       }
-      return { value: map, next: pos };
+      return { value: map, next: cur };
     }
     case 6: {
       const inner = decodeMdocCborAt(buf, pos, depth + 1);
       return { value: new CborTag(arg, inner.value), next: inner.next };
     }
+    case 7: {
+      if (ai === 20) return { value: false, next: pos };
+      if (ai === 21) return { value: true, next: pos };
+      if (ai === 22) return { value: null, next: pos };
+      throw new Error(`Unsupported CBOR simple value: ${ai}`);
+    }
     default:
-      throw new Error(`Unsupported CBOR major type: ${major}`);
+      throw new Error('Invalid CBOR major type');
   }
 }
 
-export function decodeMdocCborExact(buf: Uint8Array): MdocCborValue {
-  const decoded = decodeMdocCborAt(buf, 0, 0);
-  if (decoded.next !== buf.length) {
+export function decodeMdocCborExact(buf: Uint8Array): unknown {
+  const res = decodeMdocCborAt(buf, 0, 0);
+  if (res.next !== buf.length) {
     throw new Error('Trailing bytes after CBOR payload');
   }
-  return decoded.value;
+  return res.value;
 }
 
-/**
- * Exact parity with Rust `build_oid4vp_session_transcript`:
- * `[null, null, ["OpenID4VPHandover", SHA256(CBOR([clientId, nonce, jwkThumbprint, origin]))]]`.
- */
-export async function buildOid4vpSessionTranscriptCbor(params: {
-  clientId: string;
-  nonce: string;
-  jwkThumbprint?: string | null;
-  origin: string;
-}): Promise<Uint8Array> {
-  const handoverInfo = encodeMdocCbor([
-    params.clientId,
-    params.nonce,
-    params.jwkThumbprint ?? null,
-    params.origin,
-  ]);
-  const handoverHash = await sha256Bytes(handoverInfo);
-  return encodeMdocCbor([null, null, ['OpenID4VPHandover', handoverHash]]);
+// ============================================================================
+// 3. ECDH-ES + Concat KDF (SHA-256) + A128GCM/A256GCM JWE
+// ============================================================================
+
+async function concatKdfSha256(
+  z: Uint8Array,
+  algId: Uint8Array,
+  apu: Uint8Array,
+  apv: Uint8Array,
+  keyDataLenBits: number,
+): Promise<Uint8Array> {
+  const u32be = (n: number): Uint8Array =>
+    new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const input = concatBytes(
+    u32be(1),
+    z,
+    u32be(algId.length),
+    algId,
+    u32be(apu.length),
+    apu,
+    u32be(apv.length),
+    apv,
+    u32be(keyDataLenBits),
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(input)));
+  return digest.slice(0, keyDataLenBits / 8);
 }
 
-function unwrapCborTag24(val: MdocCborValue | undefined): Uint8Array {
-  if (val instanceof CborTag && val.tag === 24 && val.value instanceof Uint8Array) {
-    return val.value;
-  }
-  throw new Error('Expected CBOR tag 24 embedded byte string');
+export async function generateEphemeralP256JweKey(kid = 'send-oid4vp-1'): Promise<EphemeralP256JweKeyPair> {
+  const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const pub = await crypto.subtle.exportKey('jwk', kp.publicKey);
+  const priv = await crypto.subtle.exportKey('jwk', kp.privateKey);
+  const publicJwk: JsonWebKeyWithKid = { kty: 'EC', crv: 'P-256', x: pub.x, y: pub.y, kid };
+  const privateJwk: JsonWebKeyWithKid = { kty: 'EC', crv: 'P-256', x: priv.x, y: priv.y, d: priv.d, kid };
+  return { kid, publicJwk, privateJwk };
 }
 
-function unwrapCoseSign1Array(val: MdocCborValue | undefined): [Uint8Array, Map<number | string, MdocCborValue>, Uint8Array | null, Uint8Array] {
-  let raw = val;
-  if (raw instanceof CborTag && raw.tag === 18) {
-    raw = raw.value;
+export async function encryptJweCompactEcdhEs(
+  recipientPublicJwk: JsonWebKeyWithKid,
+  plaintext: Uint8Array,
+): Promise<string> {
+  if (recipientPublicJwk.kty !== 'EC' || recipientPublicJwk.crv !== 'P-256') {
+    throw new Error('Expected EC P-256 recipient JWK');
   }
-  if (!Array.isArray(raw) || raw.length !== 4) {
-    throw new Error('Expected 4-element COSE_Sign1 array');
-  }
-  const [prot, unprot, payload, sig] = raw;
-  if (!(prot instanceof Uint8Array) || !(unprot instanceof Map) || !(sig instanceof Uint8Array)) {
-    throw new Error('Malformed COSE_Sign1 elements');
-  }
-  if (payload !== null && !(payload instanceof Uint8Array)) {
-    throw new Error('Malformed COSE_Sign1 payload');
-  }
-  return [prot, unprot, payload, sig];
+  const ephKp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const ephPub = await crypto.subtle.exportKey('jwk', ephKp.publicKey);
+  const recipientKey = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: recipientPublicJwk.x, y: recipientPublicJwk.y },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'ECDH', public: recipientKey }, ephKp.privateKey, 256),
+  );
+  const cekBytes = await concatKdfSha256(
+    sharedBits,
+    new TextEncoder().encode('A256GCM'),
+    new Uint8Array(0),
+    new Uint8Array(0),
+    256,
+  );
+  const header: Record<string, unknown> = {
+    alg: 'ECDH-ES',
+    enc: 'A256GCM',
+    epk: { kty: 'EC', crv: 'P-256', x: ephPub.x, y: ephPub.y },
+  };
+  if (recipientPublicJwk.kid) header.kid = recipientPublicJwk.kid;
+  const protectedB64 = base64UrlEncode(new TextEncoder().encode(JSON.stringify(header)));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await crypto.subtle.importKey('raw', toArrayBuffer(cekBytes), 'AES-GCM', false, ['encrypt']);
+  const ctAndTag = new Uint8Array(
+    await crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: toArrayBuffer(iv),
+        additionalData: toArrayBuffer(new TextEncoder().encode(protectedB64)),
+      },
+      aesKey,
+      toArrayBuffer(plaintext),
+    ),
+  );
+  const ct = ctAndTag.slice(0, ctAndTag.length - 16);
+  const tag = ctAndTag.slice(ctAndTag.length - 16);
+  return `${protectedB64}..${base64UrlEncode(iv)}.${base64UrlEncode(ct)}.${base64UrlEncode(tag)}`;
 }
 
-async function verifyRawCoseSign1Es256(
-  coseVal: MdocCborValue | undefined,
-  detachedPayload: Uint8Array | null,
-  publicJwk: P256PublicJwk,
-): Promise<{ protectedBytes: Uint8Array; unprotected: Map<number | string, MdocCborValue>; payload: Uint8Array }> {
-  const [prot, unprot, inlinePayload, sig] = unwrapCoseSign1Array(coseVal);
-  const payload = inlinePayload ?? detachedPayload;
-  if (!payload) {
-    throw new Error('COSE_Sign1 missing both inline and detached payload');
+export async function decryptJweCompactEcdhEs(
+  recipientPrivateJwk: JsonWebKey,
+  jweCompact: string,
+): Promise<Uint8Array> {
+  const parts = jweCompact.split('.');
+  if (parts.length !== 5) throw new Error('Expected 5-part compact JWE');
+  const [protectedB64, , ivB64, ctB64, tagB64] = parts;
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(protectedB64))) as {
+    alg?: string;
+    enc?: string;
+    epk?: { kty?: string; crv?: string; x?: string; y?: string };
+    apu?: string;
+    apv?: string;
+  };
+  if (header.alg !== 'ECDH-ES') throw new Error(`Unsupported JWE alg: ${header.alg}`);
+  const keyLenBits = header.enc === 'A128GCM' ? 128 : header.enc === 'A256GCM' ? 256 : 0;
+  if (!keyLenBits) throw new Error(`Unsupported JWE enc: ${header.enc}`);
+  if (!header.epk?.x || !header.epk?.y) throw new Error('Missing JWE epk');
+
+  const privKey = await crypto.subtle.importKey(
+    'jwk',
+    {
+      kty: 'EC',
+      crv: 'P-256',
+      x: recipientPrivateJwk.x,
+      y: recipientPrivateJwk.y,
+      d: recipientPrivateJwk.d,
+    },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits'],
+  );
+  const epk = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: header.epk.x, y: header.epk.y },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, privKey, 256),
+  );
+  const apu = header.apu ? base64UrlDecode(header.apu) : new Uint8Array(0);
+  const apv = header.apv ? base64UrlDecode(header.apv) : new Uint8Array(0);
+  const cekBytes = await concatKdfSha256(
+    sharedBits,
+    new TextEncoder().encode(header.enc!),
+    apu,
+    apv,
+    keyLenBits,
+  );
+  const iv = base64UrlDecode(ivB64);
+  const ct = base64UrlDecode(ctB64);
+  const tag = base64UrlDecode(tagB64);
+  if (iv.length !== 12 || tag.length !== 16) throw new Error('Invalid JWE IV or tag length');
+  const aesKey = await crypto.subtle.importKey('raw', toArrayBuffer(cekBytes), 'AES-GCM', false, ['decrypt']);
+  const plain = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: toArrayBuffer(iv),
+      additionalData: toArrayBuffer(new TextEncoder().encode(protectedB64)),
+    },
+    aesKey,
+    toArrayBuffer(concatBytes(ct, tag)),
+  );
+  return new Uint8Array(plain);
+}
+
+// ============================================================================
+// 4. X.509v3 DER Parser & PKIX x5chain Validation (WebCrypto ECDSA P-256)
+// ============================================================================
+
+const OID_ECDSA_SHA256 = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+const OID_EC_PUBLIC_KEY = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+const OID_SECP256R1 = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+const OID_BASIC_CONSTRAINTS = new Uint8Array([0x55, 0x1d, 0x13]);
+const OID_KEY_USAGE = new Uint8Array([0x55, 0x1d, 0x0f]);
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+interface DerTlv {
+  tag: number;
+  raw: Uint8Array;
+  value: Uint8Array;
+  next: number;
+}
+
+function readDerTlv(buf: Uint8Array, offset: number): DerTlv {
+  if (offset + 2 > buf.length) throw new Error('Truncated DER TLV');
+  const tag = buf[offset];
+  const lenByte = buf[offset + 1];
+  let len: number;
+  let hdrLen: number;
+  if ((lenByte & 0x80) === 0) {
+    len = lenByte;
+    hdrLen = 2;
+  } else {
+    const octets = lenByte & 0x7f;
+    if (octets === 0 || octets > 4 || offset + 2 + octets > buf.length) {
+      throw new Error('Invalid DER length');
+    }
+    len = 0;
+    for (let i = 0; i < octets; i++) len = (len << 8) | buf[offset + 2 + i];
+    if (len < 128) throw new Error('Non-canonical DER length');
+    hdrLen = 2 + octets;
   }
-  const sigStructure = encodeMdocCbor(['Signature1', prot, new Uint8Array(0), payload]);
+  const end = offset + hdrLen + len;
+  if (end > buf.length) throw new Error('DER TLV extends past buffer');
+  return {
+    tag,
+    raw: buf.slice(offset, end),
+    value: buf.slice(offset + hdrLen, end),
+    next: end,
+  };
+}
+
+function expectDerTlv(buf: Uint8Array, offset: number, expectedTag: number): DerTlv {
+  const tlv = readDerTlv(buf, offset);
+  if (tlv.tag !== expectedTag) {
+    throw new Error(`Unexpected DER tag 0x${tlv.tag.toString(16)}, expected 0x${expectedTag.toString(16)}`);
+  }
+  return tlv;
+}
+
+function parseAsn1TimeToUnix(tlv: DerTlv): number {
+  const s = new TextDecoder().decode(tlv.value);
+  if (tlv.tag === 0x17) {
+    if (!/^\d{12}Z$/.test(s)) throw new Error('Invalid UTCTime');
+    const yy = Number(s.slice(0, 2));
+    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    const iso = `${year}-${s.slice(2, 4)}-${s.slice(4, 6)}T${s.slice(6, 8)}:${s.slice(8, 10)}:${s.slice(10, 12)}Z`;
+    return Math.floor(Date.parse(iso) / 1000);
+  }
+  if (tlv.tag === 0x18) {
+    if (!/^\d{14}Z$/.test(s)) throw new Error('Invalid GeneralizedTime');
+    const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T${s.slice(8, 10)}:${s.slice(10, 12)}:${s.slice(12, 14)}Z`;
+    return Math.floor(Date.parse(iso) / 1000);
+  }
+  throw new Error('Expected ASN.1 UTCTime or GeneralizedTime');
+}
+
+function derEcdsaSigToRaw64(derSig: Uint8Array): Uint8Array {
+  const seq = expectDerTlv(derSig, 0, 0x30);
+  const rTlv = expectDerTlv(seq.value, 0, 0x02);
+  const sTlv = expectDerTlv(seq.value, rTlv.next, 0x02);
+  const toFixed32 = (v: Uint8Array): Uint8Array => {
+    let start = 0;
+    while (start < v.length && v[start] === 0) start++;
+    const trimmed = v.slice(start);
+    if (trimmed.length > 32) throw new Error('ECDSA integer exceeds 32 bytes');
+    const out = new Uint8Array(32);
+    out.set(trimmed, 32 - trimmed.length);
+    return out;
+  };
+  return concatBytes(toFixed32(rTlv.value), toFixed32(sTlv.value));
+}
+
+interface ParsedX509Cert {
+  rawDer: Uint8Array;
+  tbsDer: Uint8Array;
+  sigAlgOid: Uint8Array;
+  signatureDer: Uint8Array;
+  issuerDer: Uint8Array;
+  subjectDer: Uint8Array;
+  notBeforeUnix: number;
+  notAfterUnix: number;
+  p256Jwk: JsonWebKey | null;
+  isCa: boolean;
+  keyCertSign: boolean | null;
+}
+
+function parseX509Der(der: Uint8Array): ParsedX509Cert {
+  const certSeq = expectDerTlv(der, 0, 0x30);
+  if (certSeq.next !== der.length) throw new Error('Trailing bytes after X.509 DER');
+  const tbs = expectDerTlv(certSeq.value, 0, 0x30);
+  const sigAlg = expectDerTlv(certSeq.value, tbs.next, 0x30);
+  const sigBits = expectDerTlv(certSeq.value, sigAlg.next, 0x03);
+  if (sigBits.value.length < 2 || sigBits.value[0] !== 0) {
+    throw new Error('Invalid X.509 signatureValue BIT STRING');
+  }
+  const sigAlgOid = expectDerTlv(sigAlg.value, 0, 0x06).value;
+  const signatureDer = sigBits.value.slice(1);
+
+  let pos = 0;
+  if (pos < tbs.value.length && tbs.value[pos] === 0xa0) {
+    pos = readDerTlv(tbs.value, pos).next;
+  }
+  pos = expectDerTlv(tbs.value, pos, 0x02).next; // serialNumber
+  pos = expectDerTlv(tbs.value, pos, 0x30).next; // signature alg
+  const issuer = expectDerTlv(tbs.value, pos, 0x30);
+  pos = issuer.next;
+  const validity = expectDerTlv(tbs.value, pos, 0x30);
+  pos = validity.next;
+  const nb = readDerTlv(validity.value, 0);
+  const na = readDerTlv(validity.value, nb.next);
+  const subject = expectDerTlv(tbs.value, pos, 0x30);
+  pos = subject.next;
+  const spki = expectDerTlv(tbs.value, pos, 0x30);
+  pos = spki.next;
+
+  // Parse SPKI for P-256 EC public key
+  let p256Jwk: JsonWebKey | null = null;
+  const spkiAlg = expectDerTlv(spki.value, 0, 0x30);
+  const spkiAlgOid = expectDerTlv(spkiAlg.value, 0, 0x06);
+  if (bytesEqual(spkiAlgOid.value, OID_EC_PUBLIC_KEY) && spkiAlgOid.next < spkiAlg.value.length) {
+    const curveOid = expectDerTlv(spkiAlg.value, spkiAlgOid.next, 0x06);
+    if (bytesEqual(curveOid.value, OID_SECP256R1)) {
+      const pubBits = expectDerTlv(spki.value, spkiAlg.next, 0x03);
+      if (pubBits.value.length === 66 && pubBits.value[0] === 0x00 && pubBits.value[1] === 0x04) {
+        p256Jwk = {
+          kty: 'EC',
+          crv: 'P-256',
+          x: base64UrlEncode(pubBits.value.slice(2, 34)),
+          y: base64UrlEncode(pubBits.value.slice(34, 66)),
+        };
+      }
+    }
+  }
+
+  let isCa = false;
+  let keyCertSign: boolean | null = null;
+  while (pos < tbs.value.length) {
+    const field = readDerTlv(tbs.value, pos);
+    pos = field.next;
+    if (field.tag === 0xa3) {
+      const extsSeq = expectDerTlv(field.value, 0, 0x30);
+      let epos = 0;
+      while (epos < extsSeq.value.length) {
+        const ext = expectDerTlv(extsSeq.value, epos, 0x30);
+        epos = ext.next;
+        const oid = expectDerTlv(ext.value, 0, 0x06);
+        let cur = oid.next;
+        if (cur < ext.value.length && ext.value[cur] === 0x01) {
+          cur = expectDerTlv(ext.value, cur, 0x01).next;
+        }
+        const octets = expectDerTlv(ext.value, cur, 0x04);
+        if (bytesEqual(oid.value, OID_BASIC_CONSTRAINTS)) {
+          const bcSeq = expectDerTlv(octets.value, 0, 0x30);
+          if (bcSeq.value.length > 0 && bcSeq.value[0] === 0x01) {
+            const caBool = expectDerTlv(bcSeq.value, 0, 0x01);
+            isCa = caBool.value.length > 0 && caBool.value[0] !== 0;
+          }
+        } else if (bytesEqual(oid.value, OID_KEY_USAGE)) {
+          const kuBits = expectDerTlv(octets.value, 0, 0x03);
+          if (kuBits.value.length >= 2) {
+            keyCertSign = (kuBits.value[1] & 0x04) !== 0;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    rawDer: der,
+    tbsDer: tbs.raw,
+    sigAlgOid,
+    signatureDer,
+    issuerDer: issuer.raw,
+    subjectDer: subject.raw,
+    notBeforeUnix: parseAsn1TimeToUnix(nb),
+    notAfterUnix: parseAsn1TimeToUnix(na),
+    p256Jwk,
+    isCa,
+    keyCertSign,
+  };
+}
+
+async function verifyX509Signature(child: ParsedX509Cert, parent: ParsedX509Cert): Promise<boolean> {
+  if (!bytesEqual(child.sigAlgOid, OID_ECDSA_SHA256) || !parent.p256Jwk) return false;
   const key = await crypto.subtle.importKey(
     'jwk',
-    canonicalPublicP256Jwk(publicJwk),
+    parent.p256Jwk,
     { name: 'ECDSA', namedCurve: 'P-256' },
     false,
     ['verify'],
   );
+  const rawSig = derEcdsaSigToRaw64(child.signatureDer);
+  return crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    key,
+    toArrayBuffer(rawSig),
+    toArrayBuffer(child.tbsDer),
+  );
+}
+
+export async function verifyX5chainAndExtractLeafP256Jwk(
+  certChainDer: Uint8Array[],
+  trustedIacaRootsDer: Uint8Array[],
+  nowUnixSec?: number,
+): Promise<JsonWebKey> {
+  if (!certChainDer || certChainDer.length === 0) {
+    throw new Error('Missing x5chain certificates in mdoc issuerAuth');
+  }
+  if (!trustedIacaRootsDer || trustedIacaRootsDer.length === 0) {
+    throw new Error('Trusted IACA root store must not be empty');
+  }
+  if (certChainDer.length > 8) {
+    throw new Error('x5chain depth exceeds maximum (8)');
+  }
+
+  const chain = certChainDer.map(parseX509Der);
+  const roots = trustedIacaRootsDer.map(parseX509Der);
+  const checkValid = (c: ParsedX509Cert): boolean =>
+    nowUnixSec === undefined || (nowUnixSec >= c.notBeforeUnix && nowUnixSec <= c.notAfterUnix);
+
+  if (!checkValid(chain[0])) throw new Error('Leaf certificate expired or not yet valid');
+  if (!chain[0].p256Jwk) throw new Error('Leaf certificate public key is not P-256 EC');
+
+  let anchored = false;
+  for (let i = 0; i < chain.length; i++) {
+    const cur = chain[i];
+    if (!checkValid(cur)) throw new Error('Certificate in x5chain expired or not yet valid');
+
+    if (i > 0 && roots.some((r) => bytesEqual(r.rawDer, cur.rawDer))) {
+      anchored = true;
+      break;
+    }
+    for (const root of roots) {
+      if (!root.isCa || root.keyCertSign === false) continue;
+      if (
+        bytesEqual(cur.issuerDer, root.subjectDer) &&
+        checkValid(root) &&
+        (await verifyX509Signature(cur, root))
+      ) {
+        anchored = true;
+        break;
+      }
+    }
+    if (anchored) break;
+
+    const parent = chain[i + 1];
+    if (!parent) break;
+    if (!parent.isCa || parent.keyCertSign === false) {
+      throw new Error('Intermediate certificate lacks CA BasicConstraints or keyCertSign');
+    }
+    if (!bytesEqual(cur.issuerDer, parent.subjectDer)) {
+      throw new Error('x5chain issuer/subject mismatch');
+    }
+    if (!(await verifyX509Signature(cur, parent))) {
+      throw new Error('x5chain signature verification failed');
+    }
+  }
+
+  if (!anchored) {
+    throw new Error('x5chain is not anchored to any trusted IACA root');
+  }
+  return chain[0].p256Jwk;
+}
+
+// ============================================================================
+// 5. ISO 18013-5 mDOC DeviceResponse & OID4VP Session Verification
+// ============================================================================
+
+export async function buildOid4vpSessionTranscript(
+  clientId: string,
+  nonce: string,
+  jwkThumbprint: string | null,
+  origin: string,
+): Promise<Uint8Array> {
+  const handoverInfo = encodeMdocCbor([clientId, nonce, jwkThumbprint ?? null, origin]);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(handoverInfo)));
+  return encodeMdocCbor([null, null, ['OpenID4VPHandover', hash]]);
+}
+
+export async function deriveBoundNonce(
+  verifierDid: string,
+  expectedHolderDid: string,
+  sessionId: string,
+  saltHex: string,
+): Promise<string> {
+  const input = new TextEncoder().encode(
+    `sorane.oid4vp.nonce.v1:${verifierDid}:${expectedHolderDid}:${sessionId}:${saltHex}`,
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(input)));
+  return base64UrlEncode(digest);
+}
+
+function unwrapTag(val: unknown, expectedTag?: number): unknown {
+  if (val instanceof CborTag) {
+    if (expectedTag !== undefined && val.tag !== expectedTag) {
+      throw new Error(`Expected CBOR tag ${expectedTag}, got ${val.tag}`);
+    }
+    return val.value;
+  }
+  return val;
+}
+
+function asMap(val: unknown, label: string): Map<unknown, unknown> {
+  if (!(val instanceof Map)) throw new Error(`${label} must be a CBOR map`);
+  return val;
+}
+
+function coseKeyToP256Jwk(val: unknown): JsonWebKey {
+  const m = asMap(val, 'COSE_Key');
+  if (m.get(1) !== 2 || m.get(-1) !== 1) throw new Error('Only EC2 P-256 COSE_Key is supported');
+  const x = m.get(-2);
+  const y = m.get(-3);
+  if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== 32 || y.length !== 32) {
+    throw new Error('Invalid P-256 COSE_Key coordinates');
+  }
+  return { kty: 'EC', crv: 'P-256', x: base64UrlEncode(x), y: base64UrlEncode(y) };
+}
+
+async function verifyCoseSign1Array(
+  coseVal: unknown,
+  detachedPayload: Uint8Array | null,
+  pubJwk: JsonWebKey,
+): Promise<{ payload: Uint8Array; unprotected: Map<unknown, unknown> }> {
+  const arr = unwrapTag(coseVal, 18);
+  if (!Array.isArray(arr) || arr.length !== 4) throw new Error('Invalid COSE_Sign1 structure');
+  const [prot, unprot, payloadVal, sig] = arr;
+  if (!(prot instanceof Uint8Array) || !(sig instanceof Uint8Array)) {
+    throw new Error('COSE_Sign1 protected header and signature must be bytes');
+  }
+  const protMap = asMap(decodeMdocCborExact(prot), 'COSE_Sign1 protected');
+  if (protMap.get(1) !== -7) throw new Error('Only ES256 (alg -7) COSE_Sign1 is supported');
+
+  let payloadBytes: Uint8Array;
+  if (payloadVal instanceof Uint8Array) {
+    payloadBytes = payloadVal;
+  } else if (payloadVal === null && detachedPayload) {
+    payloadBytes = detachedPayload;
+  } else {
+    throw new Error('COSE_Sign1 missing payload');
+  }
+
+  const sigStructure = encodeMdocCbor(['Signature1', prot, new Uint8Array(0), payloadBytes]);
+  const key = await crypto.subtle.importKey('jwk', pubJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
   const ok = await crypto.subtle.verify(
     { name: 'ECDSA', hash: 'SHA-256' },
     key,
     toArrayBuffer(sig),
     toArrayBuffer(sigStructure),
   );
-  if (!ok) {
-    throw new Error('COSE_Sign1 ES256 signature verification failed');
-  }
-  return { protectedBytes: prot, unprotected: unprot, payload };
+  if (!ok) throw new Error('COSE_Sign1 ES256 signature invalid');
+  return { payload: payloadBytes, unprotected: asMap(unprot, 'COSE_Sign1 unprotected') };
 }
 
-function unwrapTextOrTaggedDate(val: MdocCborValue | undefined): string | undefined {
-  if (typeof val === 'string') return val;
-  if (val instanceof CborTag && typeof val.value === 'string') {
-    return val.value;
-  }
-  return undefined;
-}
-
-function extractX5ChainFromHeader(unprot: Map<number | string, MdocCborValue>): Uint8Array[] {
-  const x5 = unprot.get(33);
-  if (x5 instanceof Uint8Array) return [x5];
-  if (Array.isArray(x5)) {
-    return x5.filter((item): item is Uint8Array => item instanceof Uint8Array);
-  }
-  return [];
-}
-
-/**
- * Extracts `x5chain` DER certificate chains (COSE header 33) from each document in a CBOR `DeviceResponse`.
- */
-export function extractX5ChainFromDeviceResponse(deviceResponseCbor: Uint8Array): Uint8Array[][] {
-  const root = decodeMdocCborExact(deviceResponseCbor);
-  if (!(root instanceof Map)) throw new Error('DeviceResponse must be a CBOR map');
+export function extractX5chainFromDeviceResponse(deviceResponseCbor: Uint8Array): Uint8Array[][] {
+  const root = asMap(decodeMdocCborExact(deviceResponseCbor), 'DeviceResponse');
   const docs = root.get('documents');
   if (!Array.isArray(docs)) throw new Error('DeviceResponse missing documents array');
-  return docs.map((doc) => {
-    if (!(doc instanceof Map)) throw new Error('Document must be a CBOR map');
-    const issuerSigned = doc.get('issuerSigned');
-    if (!(issuerSigned instanceof Map)) throw new Error('Document missing issuerSigned');
-    const [, unprot] = unwrapCoseSign1Array(issuerSigned.get('issuerAuth'));
-    return extractX5ChainFromHeader(unprot);
-  });
+  const allChains: Uint8Array[][] = [];
+  for (const docVal of docs) {
+    const doc = asMap(docVal, 'Document');
+    const issuerSigned = asMap(doc.get('issuerSigned'), 'issuerSigned');
+    const arr = unwrapTag(issuerSigned.get('issuerAuth'), 18);
+    if (!Array.isArray(arr) || arr.length !== 4) throw new Error('Invalid issuerAuth COSE_Sign1');
+    const unprot = asMap(arr[1], 'issuerAuth unprotected');
+    const x5 = unprot.get(33);
+    const chain: Uint8Array[] = [];
+    if (x5 instanceof Uint8Array) {
+      chain.push(x5);
+    } else if (Array.isArray(x5)) {
+      for (const item of x5) {
+        if (item instanceof Uint8Array) chain.push(item);
+      }
+    }
+    allChains.push(chain);
+  }
+  return allChains;
 }
 
-function cborValueToJsonSafe(v: MdocCborValue | undefined): unknown {
-  if (v === undefined || v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') {
-    return v ?? null;
-  }
-  if (v instanceof Uint8Array) return base64UrlEncode(v);
-  if (Array.isArray(v)) return v.map(cborValueToJsonSafe);
-  if (v instanceof Map) {
-    const obj: Record<string, unknown> = {};
-    for (const [k, val] of v.entries()) obj[String(k)] = cborValueToJsonSafe(val);
-    return obj;
-  }
-  if (v instanceof CborTag) {
-    return cborValueToJsonSafe(v.value);
-  }
-  return String(v);
-}
-
-/**
- * Strict ISO/IEC 18013-5 Verifier verification:
- * verifies `issuerAuth` COSE_Sign1, MSO `valueDigests`, `DeviceAuthentication` signature over
- * `SessionTranscript`, `validityInfo` bounds, and enforces strict data minimization (`allowedClaims`).
- */
-export async function verifyMdocDeviceResponseStrict(params: {
-  deviceResponseCbor: Uint8Array;
-  sessionTranscriptCbor: Uint8Array;
-  issuerPublicJwk: P256PublicJwk;
-  nowRfc3339?: string;
-  allowedClaims?: DcqlClaimSpec[];
-}): Promise<VerifiedMdocDocument[]> {
-  const root = decodeMdocCborExact(params.deviceResponseCbor);
-  if (!(root instanceof Map)) throw new Error('DeviceResponse must be a CBOR map');
+export async function verifyMdocDeviceResponse(
+  deviceResponseCbor: Uint8Array,
+  sessionTranscriptCbor: Uint8Array,
+  issuerPublicJwk: JsonWebKey,
+): Promise<VerifiedMdocDocument[]> {
+  const root = asMap(decodeMdocCborExact(deviceResponseCbor), 'DeviceResponse');
+  const transcriptVal = decodeMdocCborExact(sessionTranscriptCbor);
   const docs = root.get('documents');
-  if (!Array.isArray(docs) || docs.length === 0) {
-    throw new Error('DeviceResponse missing non-empty documents array');
-  }
-  const transcriptVal = decodeMdocCborExact(params.sessionTranscriptCbor);
+  if (!Array.isArray(docs) || docs.length === 0) throw new Error('DeviceResponse missing documents');
 
   const verifiedDocs: VerifiedMdocDocument[] = [];
-  for (const doc of docs) {
-    if (!(doc instanceof Map)) throw new Error('Document must be a CBOR map');
+  for (const docVal of docs) {
+    const doc = asMap(docVal, 'Document');
     const docType = doc.get('docType');
-    if (typeof docType !== 'string' || !docType) throw new Error('Document missing docType');
-    const issuerSigned = doc.get('issuerSigned');
-    if (!(issuerSigned instanceof Map)) throw new Error('Document missing issuerSigned');
+    if (typeof docType !== 'string') throw new Error('Document missing docType');
 
-    // 1. Verify issuerAuth COSE_Sign1 -> MSO
-    const issuerAuthRes = await verifyRawCoseSign1Es256(
+    const issuerSigned = asMap(doc.get('issuerSigned'), 'issuerSigned');
+    const { payload: msoRaw, unprotected: issuerUnprot } = await verifyCoseSign1Array(
       issuerSigned.get('issuerAuth'),
       null,
-      params.issuerPublicJwk,
+      issuerPublicJwk,
     );
-    const certChain = extractX5ChainFromHeader(issuerAuthRes.unprotected);
-    const msoOuter = decodeMdocCborExact(issuerAuthRes.payload);
-    const msoBytes = unwrapCborTag24(msoOuter);
-    const mso = decodeMdocCborExact(msoBytes);
-    if (!(mso instanceof Map)) throw new Error('MSO must be a CBOR map');
-    if (mso.get('docType') !== docType) {
-      throw new Error(`MSO docType mismatch: expected ${docType}, got ${String(mso.get('docType'))}`);
-    }
-    const digestAlg = mso.get('digestAlgorithm');
-    if (digestAlg !== 'SHA-256') {
-      throw new Error(`Unsupported MSO digestAlgorithm: ${String(digestAlg)}`);
+
+    const certChain: Uint8Array[] = [];
+    const x5 = issuerUnprot.get(33);
+    if (x5 instanceof Uint8Array) certChain.push(x5);
+    else if (Array.isArray(x5)) {
+      for (const c of x5) if (c instanceof Uint8Array) certChain.push(c);
     }
 
-    // 2. Verify IssuerSignedItem digests against MSO valueDigests
-    const valueDigests = mso.get('valueDigests');
-    if (!(valueDigests instanceof Map)) throw new Error('MSO missing valueDigests');
-    const nameSpaces = issuerSigned.get('nameSpaces');
+    const msoTagged = decodeMdocCborExact(msoRaw);
+    const msoInner = unwrapTag(msoTagged, 24);
+    const msoMap = asMap(
+      msoInner instanceof Uint8Array ? decodeMdocCborExact(msoInner) : msoInner,
+      'MobileSecurityObject',
+    );
+    if (msoMap.get('docType') !== docType) throw new Error('MSO docType mismatch');
+
+    const valueDigests = asMap(msoMap.get('valueDigests'), 'MSO valueDigests');
     const claims: Record<string, Record<string, unknown>> = {};
+    const nameSpaces = issuerSigned.get('nameSpaces');
     if (nameSpaces instanceof Map) {
       for (const [ns, items] of nameSpaces.entries()) {
         if (typeof ns !== 'string' || !Array.isArray(items)) continue;
-        const nsDigests = valueDigests.get(ns);
-        if (!(nsDigests instanceof Map)) {
-          throw new Error(`MSO missing digest map for namespace ${ns}`);
-        }
+        const nsDigests = asMap(valueDigests.get(ns), `MSO digests for ${ns}`);
         const nsClaims: Record<string, unknown> = {};
-        for (const rawItem of items) {
-          const itemInnerBytes = unwrapCborTag24(rawItem);
-          const itemTagBytes = encodeMdocCbor(rawItem);
-          const itemMap = decodeMdocCborExact(itemInnerBytes);
-          if (!(itemMap instanceof Map)) throw new Error('IssuerSignedItem must be a CBOR map');
+        for (const taggedItem of items) {
+          const itemBytes = unwrapTag(taggedItem, 24);
+          if (!(itemBytes instanceof Uint8Array)) throw new Error('IssuerSignedItem must be Tag 24 bstr');
+          const reEncoded = encodeMdocCbor(new CborTag(24, itemBytes));
+          const computedDigest = new Uint8Array(
+            await crypto.subtle.digest('SHA-256', toArrayBuffer(reEncoded)),
+          );
+          const itemMap = asMap(decodeMdocCborExact(itemBytes), 'IssuerSignedItem');
           const digestId = itemMap.get('digestID');
           const elemId = itemMap.get('elementIdentifier');
-          const elemVal = itemMap.get('elementValue');
-          if (typeof digestId !== 'number') throw new Error('IssuerSignedItem missing integer digestID');
-          if (typeof elemId !== 'string') throw new Error('IssuerSignedItem missing elementIdentifier');
           const expectedDigest = nsDigests.get(digestId);
-          if (!(expectedDigest instanceof Uint8Array)) {
-            throw new Error(`MSO missing digestID ${String(digestId)} in namespace ${ns}`);
+          if (
+            typeof elemId !== 'string' ||
+            !(expectedDigest instanceof Uint8Array) ||
+            !bytesEqual(computedDigest, expectedDigest)
+          ) {
+            throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${String(elemId)}`);
           }
-          const actualDigest = await sha256Bytes(itemTagBytes);
-          if (!bytesEqual(actualDigest, expectedDigest)) {
-            throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${elemId}`);
-          }
-          nsClaims[elemId] = cborValueToJsonSafe(elemVal);
+          nsClaims[elemId] = itemMap.get('elementValue');
         }
         claims[ns] = nsClaims;
       }
     }
 
-    // 3. Extract deviceKey from MSO and verify deviceSigned.deviceAuth.deviceSignature
-    let deviceKeyJwk: P256PublicJwk | undefined;
-    const devKeyInfo = mso.get('deviceKeyInfo');
-    if (devKeyInfo instanceof Map) {
-      const devKeyCose = devKeyInfo.get('deviceKey');
-      if (devKeyCose instanceof Map) {
-        deviceKeyJwk = canonicalPublicP256Jwk(p256JwkFromCoseKey(devKeyCose));
-      }
-    }
-    const deviceSigned = doc.get('deviceSigned');
-    if (!(deviceSigned instanceof Map)) throw new Error('Document missing deviceSigned');
-    const deviceNs = deviceSigned.get('nameSpaces');
-    if (deviceNs === undefined) throw new Error('deviceSigned missing nameSpaces');
-    const deviceAuth = deviceSigned.get('deviceAuth');
-    if (!(deviceAuth instanceof Map)) throw new Error('deviceSigned missing deviceAuth');
+    const deviceKeyInfo = msoMap.get('deviceKeyInfo');
+    const deviceKeyJwk =
+      deviceKeyInfo instanceof Map && deviceKeyInfo.get('deviceKey')
+        ? coseKeyToP256Jwk(deviceKeyInfo.get('deviceKey'))
+        : null;
+
+    const deviceSigned = asMap(doc.get('deviceSigned'), 'deviceSigned');
+    const deviceNsVal = deviceSigned.get('nameSpaces');
+    const deviceAuth = asMap(deviceSigned.get('deviceAuth'), 'deviceAuth');
     const deviceSig = deviceAuth.get('deviceSignature');
     if (!deviceSig || !deviceKeyJwk) {
-      throw new Error('Missing deviceSignature or MSO deviceKey');
-    }
-    const deviceAuthInner = encodeMdocCbor(['DeviceAuthentication', transcriptVal, docType, deviceNs]);
-    const deviceAuthTagged = encodeMdocCbor(new CborTag(24, deviceAuthInner));
-    await verifyRawCoseSign1Es256(deviceSig, deviceAuthTagged, deviceKeyJwk);
-
-    // 4. ValidityInfo checks
-    const validity = mso.get('validityInfo');
-    const validFrom = validity instanceof Map ? unwrapTextOrTaggedDate(validity.get('validFrom')) : undefined;
-    const validUntil = validity instanceof Map ? unwrapTextOrTaggedDate(validity.get('validUntil')) : undefined;
-    if (params.nowRfc3339) {
-      if (validFrom && params.nowRfc3339 < validFrom) {
-        throw new Error(`mdoc not yet valid (validFrom=${validFrom})`);
-      }
-      if (validUntil && params.nowRfc3339 > validUntil) {
-        throw new Error(`mdoc expired (validUntil=${validUntil})`);
-      }
+      throw new Error('deviceSigned missing deviceSignature or MSO missing deviceKey');
     }
 
-    // 5. Strict data minimization: reject any disclosed claim not in allowedClaims
-    if (params.allowedClaims) {
-      for (const [ns, nsClaims] of Object.entries(claims)) {
-        for (const claimName of Object.keys(nsClaims)) {
-          const ok = params.allowedClaims.some(
-            (a) => a.namespace === ns && a.claim_name === claimName,
-          );
-          if (!ok) {
-            throw new Error(`excess_claim_disclosed: ${ns}:${claimName}`);
-          }
-        }
-      }
-    }
+    const deviceAuthBytes = encodeMdocCbor(
+      new CborTag(24, encodeMdocCbor(['DeviceAuthentication', transcriptVal, docType, deviceNsVal])),
+    );
+    await verifyCoseSign1Array(deviceSig, deviceAuthBytes, deviceKeyJwk);
+
+    const validityMap = msoMap.get('validityInfo') instanceof Map ? (msoMap.get('validityInfo') as Map<unknown, unknown>) : null;
+    const readDate = (v: unknown): string | null => {
+      const inner = unwrapTag(v);
+      return typeof inner === 'string' ? inner : null;
+    };
 
     verifiedDocs.push({
       doc_type: docType,
       claims,
       issuer_cert_chain_der: certChain,
       device_key_jwk: deviceKeyJwk,
-      valid_from: validFrom,
-      valid_until: validUntil,
+      valid_from: validityMap ? readDate(validityMap.get('validFrom')) : null,
+      valid_until: validityMap ? readDate(validityMap.get('validUntil')) : null,
     });
   }
 
   return verifiedDocs;
 }
 
+export async function verifyMdocDeviceResponseStrict(
+  deviceResponseCbor: Uint8Array,
+  sessionTranscriptCbor: Uint8Array,
+  issuerPublicJwk: JsonWebKey,
+  options: { nowRfc3339?: string; allowedClaims?: DcqlClaimSpec[] } = {},
+): Promise<VerifiedMdocDocument[]> {
+  const docs = await verifyMdocDeviceResponse(deviceResponseCbor, sessionTranscriptCbor, issuerPublicJwk);
+  for (const doc of docs) {
+    if (options.nowRfc3339) {
+      if (doc.valid_from && options.nowRfc3339 < doc.valid_from) throw new Error('mdoc not yet valid');
+      if (doc.valid_until && options.nowRfc3339 > doc.valid_until) throw new Error('mdoc expired');
+    }
+    if (options.allowedClaims) {
+      for (const [ns, items] of Object.entries(doc.claims)) {
+        for (const claimName of Object.keys(items)) {
+          const allowed = options.allowedClaims.some((a) => a.namespace === ns && a.claim_name === claimName);
+          if (!allowed) {
+            throw new Error(`Excess claim disclosed beyond minimal request: ${ns}:${claimName}`);
+          }
+        }
+      }
+    }
+  }
+  return docs;
+}
+
 export async function createOid4vpVerifierSession(params: {
-  sessionId?: string;
+  sessionId: string;
   verifierDid: string;
   expectedHolderDid: string;
   expectedOrigin: string;
   clientId: string;
-  saltHex?: string;
+  saltHex: string;
   allowedClaims: DcqlClaimSpec[];
   statutoryBasis?: StatutoryBasis;
   expiresAtSec: number;
 }): Promise<Oid4vpVerifierSession> {
-  if (!params.allowedClaims || params.allowedClaims.length === 0) {
-    throw new Error('Oid4vpVerifierSession requires at least one allowed claim');
-  }
-  const sessionId = params.sessionId || `vp_${randomHex(12)}`;
-  const saltHex = params.saltHex || randomHex(16);
   const boundNonce = await deriveBoundNonce(
     params.verifierDid,
     params.expectedHolderDid,
-    sessionId,
-    saltHex,
+    params.sessionId,
+    params.saltHex,
   );
-  const ephemeralJweKey = await generateEphemeralP256JweKey(`jwe-${sessionId}`);
+  const ephemeralKey = await generateEphemeralP256JweKey(`jwe-${params.sessionId}`);
   return {
-    session_id: sessionId,
+    session_id: params.sessionId,
     verifier_did: params.verifierDid,
     expected_holder_did: params.expectedHolderDid,
     expected_origin: params.expectedOrigin,
     client_id: params.clientId,
     bound_nonce: boundNonce,
-    ephemeral_jwe_key: ephemeralJweKey,
+    ephemeral_jwe_key: ephemeralKey,
     allowed_claims: params.allowedClaims,
     ...(params.statutoryBasis ? { statutory_basis: params.statutoryBasis } : {}),
     expires_at: params.expiresAtSec,
@@ -988,198 +1027,131 @@ export async function createOid4vpVerifierSession(params: {
   };
 }
 
-export async function extractDeviceResponseCborFromCredentialJson(
+export async function extractDeviceResponseCbor(
   credentialJson: string,
-  ephemeralPrivateJwk?: P256PublicJwk & { d: string },
+  ephemeralPrivateJwk: JsonWebKey | null,
   queryId = 'mdl',
 ): Promise<Uint8Array> {
-  const root = JSON.parse(credentialJson) as { data?: Record<string, unknown> };
-  const data = root?.data;
-  if (!data || typeof data !== 'object') {
-    throw new Error('DigitalCredential JSON missing data object');
-  }
-  if (typeof data.response === 'string' && ephemeralPrivateJwk) {
-    const decrypted = await decryptOid4vpJweCompact(ephemeralPrivateJwk, data.response);
-    const asText = TD.decode(decrypted).trimStart();
-    if (asText.startsWith('{')) {
-      const inner = JSON.parse(asText) as { vp_token?: Record<string, unknown> };
-      const arr = inner?.vp_token?.[queryId];
-      if (!Array.isArray(arr) || typeof arr[0] !== 'string') {
-        throw new Error(`Decrypted JWE missing vp_token['${queryId}']`);
-      }
-      return base64UrlDecode(arr[0]);
+  const root = JSON.parse(credentialJson) as {
+    protocol?: string;
+    data?: { response?: string; vp_token?: Record<string, string | string[]> };
+  };
+  if (!root.data) throw new Error("DigitalCredential JSON missing 'data' object");
+  if (typeof root.data.response === 'string' && ephemeralPrivateJwk) {
+    const decrypted = await decryptJweCompactEcdhEs(ephemeralPrivateJwk, root.data.response);
+    const text = new TextDecoder().decode(decrypted);
+    if (text.trimStart().startsWith('{')) {
+      const inner = JSON.parse(text) as { vp_token?: Record<string, string | string[]> };
+      const entry = inner.vp_token?.[queryId];
+      const b64 = Array.isArray(entry) ? entry[0] : entry;
+      if (typeof b64 !== 'string') throw new Error(`Decrypted JWE missing vp_token['${queryId}']`);
+      return base64UrlDecode(b64);
     }
     return decrypted;
   }
-  const vpToken = data.vp_token as Record<string, unknown> | undefined;
-  const arr = vpToken?.[queryId];
-  if (!Array.isArray(arr) || typeof arr[0] !== 'string') {
-    throw new Error(`Missing vp_token entry for query '${queryId}'`);
-  }
-  return base64UrlDecode(arr[0]);
+  const entry = root.data.vp_token?.[queryId];
+  const b64 = Array.isArray(entry) ? entry[0] : entry;
+  if (typeof b64 !== 'string') throw new Error(`Missing vp_token entry for query '${queryId}'`);
+  return base64UrlDecode(b64);
 }
 
-export async function verifyAndConsumeOid4vpSession(params: {
-  session: Oid4vpVerifierSession;
-  actualSenderDid: string;
-  deviceResponseCbor: Uint8Array;
-  issuerPublicJwk: P256PublicJwk;
-  nowSec?: number;
-  nowRfc3339?: string;
-}): Promise<{ session: Oid4vpVerifierSession; documents: VerifiedMdocDocument[] }> {
-  if (params.session.consumed) {
-    throw new Error('oid4vp_session_replay: verifier session already consumed');
+export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
+  session: Oid4vpVerifierSession,
+  params: {
+    actualSenderDid: string;
+    credentialJson: string;
+    trustedIacaRootsDer: Uint8Array[];
+    queryId?: string;
+    nowEpochSec?: number;
+    nowRfc3339?: string;
+  },
+): Promise<VerifiedMdocDocument[]> {
+  if (session.consumed) {
+    throw new Error('OID4VP verifier session already consumed (replay detected)');
   }
-  const updatedSession: Oid4vpVerifierSession = { ...params.session, consumed: true };
-  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
-  if (nowSec > params.session.expires_at) {
-    throw new Error('oid4vp_session_expired');
+  session.consumed = true;
+
+  const nowSec = params.nowEpochSec ?? Math.floor(Date.now() / 1000);
+  const nowIso = params.nowRfc3339 ?? new Date(nowSec * 1000).toISOString();
+  if (nowSec > session.expires_at) {
+    throw new Error('OID4VP verifier session expired');
   }
-  if (params.actualSenderDid !== params.session.expected_holder_did) {
-    throw new Error(
-      `oid4vp_holder_did_mismatch: expected ${params.session.expected_holder_did}, got ${params.actualSenderDid}`,
-    );
+  if (params.actualSenderDid !== session.expected_holder_did) {
+    throw new Error('OID4VP response sender DID does not match expected_holder_did');
   }
-  const thumbprint = await computeP256JwkThumbprint(params.session.ephemeral_jwe_key.publicJwk);
-  const transcript = await buildOid4vpSessionTranscriptCbor({
-    clientId: params.session.client_id,
-    nonce: params.session.bound_nonce,
-    jwkThumbprint: thumbprint,
-    origin: params.session.expected_origin,
+
+  const cbor = await extractDeviceResponseCbor(
+    params.credentialJson,
+    session.ephemeral_jwe_key.privateJwk,
+    params.queryId ?? 'mdl',
+  );
+  const chains = extractX5chainFromDeviceResponse(cbor);
+  if (chains.length === 0 || chains[0].length === 0) {
+    throw new Error('No mdoc x5chain present in DeviceResponse');
+  }
+  const leafJwk = await verifyX5chainAndExtractLeafP256Jwk(
+    chains[0],
+    params.trustedIacaRootsDer,
+    nowSec,
+  );
+  const transcript = await buildOid4vpSessionTranscript(
+    session.client_id,
+    session.bound_nonce,
+    null,
+    session.expected_origin,
+  );
+  return verifyMdocDeviceResponseStrict(cbor, transcript, leafJwk, {
+    nowRfc3339: nowIso,
+    allowedClaims: session.allowed_claims,
   });
-  const documents = await verifyMdocDeviceResponseStrict({
-    deviceResponseCbor: params.deviceResponseCbor,
-    sessionTranscriptCbor: transcript,
-    issuerPublicJwk: params.issuerPublicJwk,
-    nowRfc3339: params.nowRfc3339 ?? new Date(nowSec * 1000).toISOString(),
-    allowedClaims: params.session.allowed_claims,
-  });
-  return { session: updatedSession, documents };
 }
 
-/**
- * Isolates statutory Individual Number (My Number) claims so raw numbers NEVER enter LLM context.
- */
-export function redactSensitiveMdocClaimsForLlm(
-  documents: VerifiedMdocDocument[],
-  nowSec = Math.floor(Date.now() / 1000),
-): RedactedMdocResult {
-  const isolatedPii: IsolatedPiiRecord[] = [];
-  const redactedDocuments = documents.map((doc) => {
-    const safeClaims: Record<string, Record<string, unknown>> = {};
-    let redactedCount = 0;
-    for (const [ns, nsClaims] of Object.entries(doc.claims)) {
-      const safeNs: Record<string, unknown> = {};
-      for (const [claimName, val] of Object.entries(nsClaims)) {
-        if (isIndividualNumberClaim(claimName)) {
-          const vaultRef = `pii_${randomHex(12)}`;
-          isolatedPii.push({
-            vault_ref: vaultRef,
-            namespace: ns,
-            claim_name: claimName,
-            doc_type: doc.doc_type,
-            value: val,
-            isolated_at: nowSec,
-          });
-          safeNs[claimName] = {
-            redacted: true,
-            reason: 'statutory_pii_isolated_from_llm',
-            vault_ref: vaultRef,
-          };
-          redactedCount++;
-        } else {
-          safeNs[claimName] = val;
-        }
-      }
-      safeClaims[ns] = safeNs;
-    }
-    return {
-      doc_type: doc.doc_type,
-      claims: safeClaims,
-      ...(doc.valid_from ? { valid_from: doc.valid_from } : {}),
-      ...(doc.valid_until ? { valid_until: doc.valid_until } : {}),
-      redacted_claim_count: redactedCount,
-    };
-  });
-  return { redacted_documents: redactedDocuments, isolated_pii: isolatedPii };
+// ============================================================================
+// 6. W3C Digital Credentials API Bridge (Browser / PWA)
+// ============================================================================
+
+export function buildDigitalCredentialRequest(req: Oid4vpRequestPayload): {
+  requests: Array<{ protocol: string; data: Record<string, unknown> }>;
+} {
+  const isSigned =
+    req.protocol === 'openid4vp-v1-signed' && Boolean(req.signed_request_jwt?.trim());
+  validateDcqlPolicy(req.dcql_query_json, isSigned, req.statutory_basis);
+
+  const data: Record<string, unknown> = req.signed_request_jwt
+    ? { request: req.signed_request_jwt }
+    : {
+        client_id: req.client_id,
+        nonce: req.nonce,
+        response_type: 'vp_token',
+        response_mode: 'dc_api',
+        dcql_query: JSON.parse(req.dcql_query_json),
+        ...(req.ephemeral_public_jwk_json
+          ? { client_metadata: { jwks: { keys: [JSON.parse(req.ephemeral_public_jwk_json)] } } }
+          : {}),
+      };
+
+  return {
+    requests: [{ protocol: req.protocol, data }],
+  };
 }
 
-/**
- * Holder-side AI Agent pre-flight triage for incoming `oid4vp.request` envelopes.
- * Rejects unsigned or unauthorized Individual Number requests automatically and prepares
- * a safe escalation summary for the human Principal's Android/iOS Digital Credentials API wallet.
- */
-export function triageIncomingOid4vpRequest(
-  payload: unknown,
-): Oid4vpHolderTriageResult | null {
-  if (!payload || typeof payload !== 'object') return null;
-  const obj = payload as Record<string, unknown>;
-  const reqObj =
-    obj.kind === 'oid4vp.request' && obj.body && typeof obj.body === 'object'
-      ? (obj.body as Record<string, unknown>)
-      : obj.kind === 'oid4vp.request'
-        ? obj
-        : null;
-  if (!reqObj) return null;
-
-  // Support both snake_case (schema) and camelCase (Android/iOS JSON)
-  const protocol = String(reqObj.protocol ?? 'openid4vp-v1-unsigned');
-  const clientId = String(reqObj.client_id ?? reqObj.clientId ?? '');
-  const dcqlJson = String(reqObj.dcql_query_json ?? reqObj.dcqlQueryJson ?? '');
-  const signedJwt = (reqObj.signed_request_jwt ?? reqObj.signedRequestJwt) as string | undefined;
-  const rawBasis = (reqObj.statutory_basis ?? reqObj.statutoryBasis) as Record<string, unknown> | undefined;
-  const statutoryBasis: StatutoryBasis | undefined = rawBasis
-    ? {
-        law_name: String(rawBasis.law_name ?? rawBasis.lawName ?? ''),
-        provision: String(rawBasis.provision ?? ''),
-        purpose: String(rawBasis.purpose ?? ''),
-        authorized_verifier_id: String(rawBasis.authorized_verifier_id ?? rawBasis.authorizedVerifierId ?? ''),
-      }
-    : undefined;
-  const isSigned = protocol === 'openid4vp-v1-signed' && typeof signedJwt === 'string' && signedJwt.trim().length > 0;
-
-  let requestsMyNum = false;
-  try {
-    const parsed = JSON.parse(dcqlJson) as { credentials?: Array<{ claims?: Array<{ path?: unknown[] }> }> };
-    for (const c of parsed?.credentials ?? []) {
-      for (const cl of c?.claims ?? []) {
-        if (Array.isArray(cl.path) && typeof cl.path[1] === 'string' && isIndividualNumberClaim(cl.path[1])) {
-          requestsMyNum = true;
-        }
-      }
-    }
-  } catch {
-    // handled by validateOid4vpDcqlPolicy below
+export async function presentDigitalCredentialBrowser(
+  req: Oid4vpRequestPayload,
+): Promise<Oid4vpResponsePayload> {
+  const digitalRequest = buildDigitalCredentialRequest(req);
+  const nav = globalThis.navigator as
+    | { credentials?: { get?: (opts: unknown) => Promise<{ protocol?: string; data?: unknown } | null> } }
+    | undefined;
+  if (!nav?.credentials?.get) {
+    throw new Error('W3C Digital Credentials API (navigator.credentials.get) is not available');
   }
-
-  try {
-    const claims = validateOid4vpDcqlPolicy(dcqlJson, {
-      isSignedRequest: isSigned,
-      statutoryBasis,
-    });
-    return {
-      policy_valid: true,
-      protocol,
-      client_id: clientId,
-      is_signed_request: isSigned,
-      requested_claims: claims,
-      requests_individual_number: claims.some((c) => isIndividualNumberClaim(c.claim_name)),
-      has_statutory_basis: Boolean(statutoryBasis),
-      escalation_required: true,
-      action_hint: 'escalate_to_mobile_digital_credentials_api',
-    };
-  } catch (err) {
-    return {
-      policy_valid: false,
-      rejection_reason: err instanceof Error ? err.message : String(err),
-      protocol,
-      client_id: clientId,
-      is_signed_request: isSigned,
-      requested_claims: [],
-      requests_individual_number: requestsMyNum,
-      has_statutory_basis: Boolean(statutoryBasis),
-      escalation_required: true,
-      action_hint: 'reject_policy_violation',
-    };
+  const cred = await nav.credentials.get({ digital: digitalRequest });
+  if (!cred || !cred.data) {
+    throw new Error('Digital Credential presentation returned no credential');
   }
+  const protocol = cred.protocol ?? req.protocol;
+  return {
+    protocol,
+    credential_json: JSON.stringify({ protocol, data: cred.data }),
+  };
 }

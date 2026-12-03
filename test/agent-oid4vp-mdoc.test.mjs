@@ -31,13 +31,16 @@ import {
 } from '../protocol/delivery-envelope.js';
 import {
   CborTag,
-  buildOid4vpSessionTranscriptCbor,
-  computeP256JwkThumbprint,
+  buildOid4vpSessionTranscript,
+  decodeMdocCborExact,
   encodeMdocCbor,
-  encryptOid4vpJweCompact,
-  triageIncomingOid4vpRequest,
-  validateOid4vpDcqlPolicy,
+  encryptJweCompactEcdhEs,
 } from '../protocol/oid4vp-mdoc.js';
+import {
+  computeP256JwkThumbprint,
+  triageIncomingOid4vpRequest,
+  validateAgentOid4vpDcqlPolicy,
+} from '../protocol/agent-oid4vp.js';
 import { runSendCli } from '../mcp/cli.js';
 import {
   loadIsolatedPiiRecord,
@@ -239,8 +242,6 @@ async function buildSignedMdocDeviceResponse({
   );
 }
 
-// Re-decode SessionTranscript via protocol helper
-import { decodeMdocCborExact } from '../protocol/oid4vp-mdoc.js';
 function decodeMdocTranscriptForFixture(bytes) {
   return decodeMdocCborExact(bytes);
 }
@@ -265,18 +266,18 @@ test('DCQL statutory guard, monotonic re-delegation attenuation, and Holder tria
 
   // Unsigned request for Individual Number MUST fail
   assert.throws(
-    () => validateOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: false, statutoryBasis: basis }),
+    () => validateAgentOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: false, statutoryBasis: basis }),
     /unsigned/,
   );
   // Missing statutory_basis MUST fail
   assert.throws(
-    () => validateOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: true }),
+    () => validateAgentOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: true }),
     /statutory_basis/,
   );
   // Agent constraints without allow_statutory_individual_number MUST fail
   assert.throws(
     () =>
-      validateOid4vpDcqlPolicy(dcqlMyNum, {
+      validateAgentOid4vpDcqlPolicy(dcqlMyNum, {
         isSignedRequest: true,
         statutoryBasis: basis,
         enforceAgentConstraints: { allowed_oid4vp_claims: ['org.iso.18013.5.1.jp:*'] },
@@ -284,7 +285,7 @@ test('DCQL statutory guard, monotonic re-delegation attenuation, and Holder tria
     /statutory_guard_blocked/,
   );
   // Valid signed + statutory basis + explicit agent grant passes
-  const parsed = validateOid4vpDcqlPolicy(dcqlMyNum, {
+  const parsed = validateAgentOid4vpDcqlPolicy(dcqlMyNum, {
     isSignedRequest: true,
     statutoryBasis: basis,
     enforceAgentConstraints: {
@@ -457,12 +458,12 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
 
     const ephPubJwk = JSON.parse(created.oid4vp_request.ephemeral_public_jwk_json);
     const thumbprint = await computeP256JwkThumbprint(ephPubJwk);
-    const transcript = await buildOid4vpSessionTranscriptCbor({
-      clientId: 'web-origin:https://verifier.example.jp',
-      nonce: created.bound_nonce,
-      jwkThumbprint: thumbprint,
-      origin: 'https://verifier.example.jp',
-    });
+    const transcript = await buildOid4vpSessionTranscript(
+      'web-origin:https://verifier.example.jp',
+      created.bound_nonce,
+      thumbprint,
+      'https://verifier.example.jp',
+    );
 
     // Build an EXCESS-CLAIM DeviceResponse (includes unrequested portrait) -> must be rejected
     const excessCbor = await buildSignedMdocDeviceResponse({
@@ -475,7 +476,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
       devicePublicJwk: deviceKey.publicJwk,
       sessionTranscriptCbor: transcript,
     });
-    const excessJwe = await encryptOid4vpJweCompact(
+    const excessJwe = await encryptJweCompactEcdhEs(
       ephPubJwk,
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(excessCbor)] } })),
     );
@@ -494,7 +495,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
       },
     });
     assert.ok(excessVerify.error);
-    assert.match(excessVerify.error.message, /excess_claim_disclosed/);
+    assert.match(excessVerify.error.message, /Excess claim disclosed/i);
 
     // Now build a valid minimized DeviceResponse (only age_over_20 + family_name)
     const validCbor = await buildSignedMdocDeviceResponse({
@@ -507,7 +508,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
       devicePublicJwk: deviceKey.publicJwk,
       sessionTranscriptCbor: transcript,
     });
-    const validJwe = await encryptOid4vpJweCompact(
+    const validJwe = await encryptJweCompactEcdhEs(
       ephPubJwk,
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(validCbor)] } })),
     );
@@ -673,12 +674,12 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
     // 3. Holder presents mdoc containing Individual Number + family_name
     const ephPubJwk = JSON.parse(created.oid4vp_request.ephemeral_public_jwk_json);
     const thumbprint = await computeP256JwkThumbprint(ephPubJwk);
-    const transcript = await buildOid4vpSessionTranscriptCbor({
-      clientId: 'web-origin:https://tax.example.jp',
-      nonce: created.bound_nonce,
-      jwkThumbprint: thumbprint,
-      origin: 'https://tax.example.jp',
-    });
+    const transcript = await buildOid4vpSessionTranscript(
+      'web-origin:https://tax.example.jp',
+      created.bound_nonce,
+      thumbprint,
+      'https://tax.example.jp',
+    );
     const mdocCbor = await buildSignedMdocDeviceResponse({
       docType: 'org.iso.18013.5.1.jp.mynumber',
       namespace: 'org.iso.18013.5.1.jp',
@@ -689,7 +690,7 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
       devicePublicJwk: deviceKey.publicJwk,
       sessionTranscriptCbor: transcript,
     });
-    const jwe = await encryptOid4vpJweCompact(
+    const jwe = await encryptJweCompactEcdhEs(
       ephPubJwk,
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(mdocCbor)] } })),
     );

@@ -66,8 +66,8 @@ public struct SendAppScreen: View {
                             switch item.payload.body {
                             case let .text(text):
                                 Text(text)
-                            case let .inline(_, sha, mime):
-                                Text("Inline file (\(mime ?? "binary"), sha256: \(sha.prefix(12))...)")
+                            case let .inline(bytesB64):
+                                Text("Inline file (\(item.payload.filename ?? "binary"), \(bytesB64.count) b64 chars)")
                             case let .blob(ref):
                                 Text("Blob: \(ref.filename) (\(ref.size) bytes)")
                             case let .oid4vpRequest(req):
