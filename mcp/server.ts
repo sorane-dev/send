@@ -4,7 +4,7 @@
 // and tools/call, isolates private keys from the LLM, marks opened content as
 // untrusted external data, and appends tamper-evident OrgOpenAuditEntry v2 logs.
 
-import { randomBytes } from 'node:crypto';
+import { X509Certificate, randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import {
   computeDelegationDigest,
@@ -29,6 +29,29 @@ import {
   type EndpointManifest,
 } from '../protocol/delivery-envelope.js';
 import {
+  base64UrlDecode,
+} from '../protocol/cose-envelope.js';
+import {
+  canonicalPublicP256Jwk,
+  type P256PublicJwk,
+} from '../protocol/delivery-verify.js';
+import {
+  buildStrictDcqlQuery,
+  computeP256JwkThumbprint,
+  createOid4vpVerifierSession,
+  extractDeviceResponseCborFromCredentialJson,
+  extractX5ChainFromDeviceResponse,
+  isIndividualNumberClaim,
+  redactSensitiveMdocClaimsForLlm,
+  signOid4vpRequestJwt,
+  triageIncomingOid4vpRequest,
+  validateOid4vpDcqlPolicy,
+  verifyAndConsumeOid4vpSession,
+  type DcqlClaimSpec,
+  type Oid4vpRequestPayload,
+  type StatutoryBasis,
+} from '../protocol/oid4vp-mdoc.js';
+import {
   exchangeDelegatedAuthSession,
   type FetchLike,
 } from '../protocol/delivery-client.js';
@@ -42,14 +65,102 @@ import {
   defaultSendHomeDir,
   loadAgentProfile,
   loadDraft,
+  loadOid4vpSession,
   loadTofuContacts,
   pinOrVerifyTofuContact,
   readAuditEntries,
   saveDraft,
+  saveIsolatedPiiRecord,
+  saveOid4vpSession,
   verifyProfileAuditChain,
   type AgentProfileData,
   type DeliveryDraftRecord,
 } from './profile-store.js';
+
+export interface VerifiedX5ChainInfo {
+  leafPublicJwk: P256PublicJwk;
+  leafSubject: string;
+  issuerSubject: string;
+  trustedRootSubject: string;
+  chainLength: number;
+}
+
+/**
+ * Node-native zero-dependency X.509 `x5chain` PKIX validator against pinned trusted IACA root PEMs.
+ * Verifies certificate validity dates, cryptographic signature links leaf -> intermediate(s) -> trusted root,
+ * and exports the verified leaf EC P-256 public JWK for ISO/IEC 18013-5 `issuerAuth` verification.
+ */
+export function verifyX5ChainWithIacaPems(
+  certChainDer: Uint8Array[],
+  trustedIacaPems: string[],
+  nowMs = Date.now(),
+): VerifiedX5ChainInfo {
+  if (!certChainDer || certChainDer.length === 0) {
+    throw new Error('x5chain_missing: DeviceResponse issuerAuth contains no x5chain certificates');
+  }
+  if (!trustedIacaPems || trustedIacaPems.length === 0) {
+    throw new Error('trusted_iaca_missing: at least one trusted IACA root PEM is required');
+  }
+
+  const chain = certChainDer.map((der) => new X509Certificate(Buffer.from(der)));
+  const roots = trustedIacaPems.map((pem) => new X509Certificate(pem));
+
+  const checkValidity = (cert: X509Certificate, label: string) => {
+    const notBefore = Date.parse(cert.validFrom);
+    const notAfter = Date.parse(cert.validTo);
+    if (!Number.isFinite(notBefore) || !Number.isFinite(notAfter)) {
+      throw new Error(`x5chain_invalid_dates: ${label}`);
+    }
+    if (nowMs < notBefore || nowMs > notAfter) {
+      throw new Error(`x5chain_cert_expired_or_not_yet_valid: ${label}`);
+    }
+  };
+
+  for (let i = 0; i < chain.length; i++) {
+    checkValidity(chain[i], `chain[${i}]`);
+    if (i < chain.length - 1) {
+      if (!chain[i].checkIssued(chain[i + 1]) || !chain[i].verify(chain[i + 1].publicKey)) {
+        throw new Error(`x5chain_signature_invalid: link ${i} -> ${i + 1}`);
+      }
+    }
+  }
+
+  const top = chain[chain.length - 1];
+  let matchedRoot: X509Certificate | undefined;
+  for (const root of roots) {
+    checkValidity(root, 'trusted_root');
+    if (top.raw.equals(root.raw) && root.verify(root.publicKey)) {
+      matchedRoot = root;
+      break;
+    }
+    if (top.checkIssued(root) && top.verify(root.publicKey)) {
+      matchedRoot = root;
+      break;
+    }
+  }
+  if (!matchedRoot) {
+    throw new Error('x5chain_untrusted_root: certificate chain does not anchor to any pinned trusted IACA root');
+  }
+
+  const leaf = chain[0];
+  const exported = leaf.publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+  if (exported.kty !== 'EC' || exported.crv !== 'P-256' || typeof exported.x !== 'string' || typeof exported.y !== 'string') {
+    throw new Error('x5chain_leaf_unsupported_key: leaf certificate must contain an EC P-256 public key');
+  }
+
+  return {
+    leafPublicJwk: canonicalPublicP256Jwk({
+      kty: 'EC',
+      crv: 'P-256',
+      x: exported.x,
+      y: exported.y,
+    }),
+    leafSubject: leaf.subject,
+    issuerSubject: leaf.issuer,
+    trustedRootSubject: matchedRoot.subject,
+    chainLength: chain.length,
+  };
+}
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -199,6 +310,80 @@ const ALL_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'send_create_oid4vp_request',
+    description: 'Create a signed OpenID4VP Verifier session and JAR request (DCQL data minimization + Japanese Individual Number statutory guard + isolated ephemeral JWE private key).',
+    requiredScope: 'oid4vp:request',
+    inputSchema: {
+      type: 'object',
+      required: ['expected_holder_did', 'doc_type', 'claims', 'client_id', 'expected_origin'],
+      properties: {
+        expected_holder_did: { type: 'string', description: 'Holder did:jwk bound into bound_nonce and sender check.' },
+        doc_type: { type: 'string', description: 'ISO 18013-5 docType (e.g. org.iso.18013.5.1.mDL).' },
+        query_id: { type: 'string', description: 'Optional DCQL credential query ID (defaults to mdl).' },
+        claims: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            required: ['namespace', 'claim_name'],
+            properties: {
+              namespace: { type: 'string' },
+              claim_name: { type: 'string' },
+            },
+            additionalProperties: false,
+          },
+        },
+        client_id: { type: 'string', description: 'Verifier client_id (e.g. web-origin:https://verifier.example.jp).' },
+        expected_origin: { type: 'string', description: 'Expected Digital Credentials API origin.' },
+        ttl_seconds: { type: 'integer', minimum: 30, maximum: 3600 },
+        statutory_basis: {
+          type: 'object',
+          required: ['law_name', 'provision', 'purpose', 'authorized_verifier_id'],
+          properties: {
+            law_name: { type: 'string' },
+            provision: { type: 'string' },
+            purpose: { type: 'string' },
+            authorized_verifier_id: { type: 'string' },
+          },
+          additionalProperties: false,
+        },
+        approval: {
+          type: 'object',
+          description: 'Principal-signed ApprovalAttestation (mandatory whenever Individual Number is requested).',
+        },
+        task_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_verify_oid4vp_response',
+    description: 'Decrypt (isolated JWE key), verify x5chain PKIX against trusted IACA roots, verify ISO 18013-5 mdoc signatures/digests/minimization, consume 1-time verifier session, and isolate any Individual Number from LLM context.',
+    requiredScope: 'oid4vp:verify',
+    inputSchema: {
+      type: 'object',
+      required: ['session_id', 'actual_sender_did'],
+      properties: {
+        session_id: { type: 'string', description: 'Verifier session ID returned by send_create_oid4vp_request.' },
+        actual_sender_did: { type: 'string', description: 'Verified sender_did from send_open_envelope.' },
+        credential_json: { type: 'string', description: 'oid4vp.response credential_json (JWE or plaintext vp_token).' },
+        device_response_b64u: { type: 'string', description: 'Optional raw base64url ISO 18013-5 DeviceResponse CBOR.' },
+        query_id: { type: 'string', description: 'DCQL query ID (defaults to mdl).' },
+        trusted_iaca_pems: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'PEM-encoded trusted IACA root certificates for strict x5chain PKIX validation.',
+        },
+        issuer_public_jwk: {
+          type: 'object',
+          description: 'Explicit EC P-256 issuer public JWK fallback when trusted_iaca_pems is not provided (dev/test only).',
+        },
+        task_id: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const MCP_RESOURCES = [
@@ -237,6 +422,11 @@ const MCP_PROMPTS = [
     name: 'generate_audit_report',
     description: 'Verify delegation, 3-layer delivery receipts, and audit hash chain for an envelope.',
     arguments: [{ name: 'envelope_id', description: '64-char hex envelope ID', required: true }],
+  },
+  {
+    name: 'verify_oid4vp_presentation',
+    description: 'Run a minimized OpenID4VP verification session with strict DCQL, x5chain IACA pinning, and statutory PII isolation.',
+    arguments: [{ name: 'expected_holder_did', description: 'Expected Holder did:jwk', required: true }],
   },
 ];
 
@@ -484,6 +674,25 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                     content: {
                       type: 'text',
                       text: `Call send_export_audit_bundle for envelope_id="${eid}", verify all credentials via send_verify_evidence, and summarize principal identity, delegated AI actor, delegation scope/TTL, human approval status, and 3-layer delivery timestamps.`,
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          if (name === 'verify_oid4vp_presentation') {
+            const holderDid = args.expected_holder_did ?? '<expected_holder_did>';
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                description: 'Minimized OpenID4VP verification workflow',
+                messages: [
+                  {
+                    role: 'user',
+                    content: {
+                      type: 'text',
+                      text: `Prepare a minimized DCQL request for expected_holder_did="${holderDid}" using send_create_oid4vp_request (never request Individual Number unless legally mandated, delegated, and Principal-approved). Once the Holder returns an oid4vp.response envelope, open it with send_open_envelope and verify it with send_verify_oid4vp_response using pinned trusted_iaca_pems.`,
                     },
                   },
                 ],
@@ -765,6 +974,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               baseDir,
             );
 
+            const oid4vpTriage = triageIncomingOid4vpRequest(opened.payload);
+
             return {
               jsonrpc: '2.0',
               id,
@@ -779,6 +990,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 issued_at: opened.issuedAt,
                 verified_actor: opened.verifiedActor ?? null,
                 payload: opened.payload,
+                ...(oid4vpTriage ? { oid4vp_triage: oid4vpTriage } : {}),
                 audit_seq: auditEntry.seq,
               }),
             };
@@ -1122,6 +1334,367 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 relay_receipts: relayReceipts,
                 audit_chain_verification: chainCheck,
                 audit_entries: entries,
+              }),
+            };
+          }
+
+          if (toolName === 'send_create_oid4vp_request') {
+            const expectedHolderDid = String(args.expected_holder_did ?? '').trim();
+            const docType = String(args.doc_type ?? '').trim();
+            const queryId = typeof args.query_id === 'string' && args.query_id.trim() ? args.query_id.trim() : 'mdl';
+            const claims = Array.isArray(args.claims) ? (args.claims as DcqlClaimSpec[]) : [];
+            const clientId = String(args.client_id ?? '').trim();
+            const expectedOrigin = String(args.expected_origin ?? '').trim();
+            const ttlSeconds = typeof args.ttl_seconds === 'number' && Number.isFinite(args.ttl_seconds)
+              ? Math.min(3600, Math.max(30, Math.floor(args.ttl_seconds)))
+              : 300;
+            const statutoryBasis = args.statutory_basis as StatutoryBasis | undefined;
+            const approval = args.approval as ApprovalAttestation | undefined;
+            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+
+            if (!expectedHolderDid || !docType || !clientId || !expectedOrigin || claims.length === 0) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'invalid_oid4vp_request_arguments' }, true),
+              };
+            }
+
+            const hasIndividualNumber = claims.some((c) => isIndividualNumberClaim(String(c?.claim_name ?? '')));
+            let dcqlQueryJson: string;
+            let validatedClaims: DcqlClaimSpec[];
+            try {
+              dcqlQueryJson = buildStrictDcqlQuery({
+                queryId,
+                docType,
+                claims,
+                statutoryBasis,
+              });
+              validatedClaims = validateOid4vpDcqlPolicy(dcqlQueryJson, {
+                isSignedRequest: true,
+                statutoryBasis,
+                enforceAgentConstraints: ctx.constraints ?? {},
+              });
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              const isStatutoryBlock = hasIndividualNumber
+                || reason.includes('individual_number')
+                || reason.includes('statutory');
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: isStatutoryBlock ? 'statutory_guard_blocked' : 'policy_denied',
+                  recipientDid: expectedHolderDid,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `OID4VP request blocked: ${reason}`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  {
+                    error_code: isStatutoryBlock ? 'statutory_guard_blocked' : 'oid4vp_policy_denied',
+                    reason,
+                  },
+                  true,
+                ),
+              };
+            }
+
+            // Individual Number requests ALWAYS require a Principal-signed ApprovalAttestation
+            // cryptographically bound to the canonical DCQL query + statutory_basis digest.
+            if (hasIndividualNumber) {
+              const bindingPayload = JSON.stringify({
+                client_id: clientId,
+                dcql_query_json: dcqlQueryJson,
+                expected_holder_did: expectedHolderDid,
+                statutory_basis: statutoryBasis,
+              });
+              const requiredDocSha256 = await sha256HexBytes(new TextEncoder().encode(bindingPayload));
+              if (!approval) {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'statutory_guard_blocked',
+                    recipientDid: expectedHolderDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: 'Individual Number OID4VP request requires Principal-signed ApprovalAttestation',
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    {
+                      error_code: 'human_approval_required_for_individual_number',
+                      requires_human_approval: true,
+                      required_doc_sha256: requiredDocSha256,
+                      recipient_did: expectedHolderDid,
+                      delegation_digest: ctx.delegationDigest,
+                    },
+                    true,
+                  ),
+                };
+              }
+              const check = await verifyApprovalAttestation(approval, {
+                principalDid: ctx.profile.principalDid!,
+                recipientDid: expectedHolderDid,
+                docSha256: requiredDocSha256,
+                delegationDigest: ctx.delegationDigest!,
+              });
+              if (!check.valid) {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'statutory_guard_blocked',
+                    recipientDid: expectedHolderDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: `Invalid Principal approval for Individual Number request: ${check.reason ?? 'unknown'}`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    { error_code: 'invalid_human_approval', reason: check.reason },
+                    true,
+                  ),
+                };
+              }
+            }
+
+            const nowSec = Math.floor(getNowMs() / 1000);
+            const expiresAtSec = nowSec + ttlSeconds;
+            const session = await createOid4vpVerifierSession({
+              verifierDid: ctx.profile.principalDid!,
+              expectedHolderDid,
+              expectedOrigin,
+              clientId,
+              allowedClaims: validatedClaims,
+              statutoryBasis,
+              expiresAtSec,
+            });
+            if (
+              ctx.profile.signingPrivateJwk.kty !== 'EC'
+              || ctx.profile.signingPublicJwk.kty !== 'EC'
+              || typeof ctx.profile.signingPrivateJwk.d !== 'string'
+            ) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'unsupported_oid4vp_signing_key', detail: 'OID4VP JAR signing requires an EC P-256 signing key' },
+                  true,
+                ),
+              };
+            }
+            const signedRequestJwt = await signOid4vpRequestJwt({
+              signerPrivateJwk: ctx.profile.signingPrivateJwk as P256PublicJwk & { d: string },
+              signerPublicJwk: ctx.profile.signingPublicJwk as P256PublicJwk,
+              clientId,
+              nonce: session.bound_nonce,
+              dcqlQueryJson,
+              ephemeralPublicJwk: session.ephemeral_jwe_key.publicJwk,
+              statutoryBasis,
+              iatSec: nowSec,
+              expSec: expiresAtSec,
+            });
+            const jwkThumbprint = await computeP256JwkThumbprint(session.ephemeral_jwe_key.publicJwk);
+
+            // Persist private ephemeral JWE key strictly inside isolated store (NEVER expose private key to LLM).
+            saveOid4vpSession(
+              ctx.profile.name,
+              {
+                schema: 'sorane.send.oid4vp-session.v1',
+                session: {
+                  ...session,
+                  // Strip private key from nested session metadata copy
+                  ephemeral_jwe_key: {
+                    kid: session.ephemeral_jwe_key.kid,
+                    publicJwk: session.ephemeral_jwe_key.publicJwk,
+                    privateJwk: { ...session.ephemeral_jwe_key.publicJwk, d: '' },
+                  },
+                },
+                ephemeral_private_jwk: session.ephemeral_jwe_key.privateJwk,
+                created_by_agent_did: ctx.profile.agentDid,
+                on_behalf_of_did: ctx.profile.principalDid!,
+                delegation_digest: ctx.delegationDigest!,
+              },
+              baseDir,
+            );
+
+            const oid4vpRequest: Oid4vpRequestPayload = {
+              protocol: 'openid4vp-v1-signed',
+              nonce: session.bound_nonce,
+              client_id: clientId,
+              dcql_query_json: dcqlQueryJson,
+              signed_request_jwt: signedRequestJwt,
+              ephemeral_public_jwk_json: JSON.stringify(session.ephemeral_jwe_key.publicJwk),
+              ...(statutoryBasis ? { statutory_basis: statutoryBasis } : {}),
+            };
+
+            const auditEntry = await appendAuditEntry(
+              ctx.profile,
+              {
+                action: 'oid4vp_request',
+                recipientDid: expectedHolderDid,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: `session_id=${session.session_id};claims=${validatedClaims.map((c) => `${c.namespace}:${c.claim_name}`).join(',')};statutory=${hasIndividualNumber}`,
+              },
+              baseDir,
+            );
+
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: jsonToolResult({
+                session_id: session.session_id,
+                expires_at: expiresAtSec,
+                bound_nonce: session.bound_nonce,
+                jwk_thumbprint: jwkThumbprint,
+                allowed_claims: validatedClaims,
+                oid4vp_request: oid4vpRequest,
+                audit_seq: auditEntry.seq,
+              }),
+            };
+          }
+
+          if (toolName === 'send_verify_oid4vp_response') {
+            const sessionId = String(args.session_id ?? '').trim();
+            const actualSenderDid = String(args.actual_sender_did ?? '').trim();
+            const queryId = typeof args.query_id === 'string' && args.query_id.trim() ? args.query_id.trim() : 'mdl';
+            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+
+            const stored = loadOid4vpSession(ctx.profile.name, sessionId, baseDir);
+            let deviceResponseCbor: Uint8Array;
+            if (typeof args.credential_json === 'string' && args.credential_json.trim()) {
+              deviceResponseCbor = await extractDeviceResponseCborFromCredentialJson(
+                args.credential_json,
+                stored.ephemeral_private_jwk,
+                queryId,
+              );
+            } else if (typeof args.device_response_b64u === 'string' && args.device_response_b64u.trim()) {
+              deviceResponseCbor = base64UrlDecode(args.device_response_b64u.trim());
+            } else {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'missing_oid4vp_response_payload', detail: 'Provide credential_json or device_response_b64u' },
+                  true,
+                ),
+              };
+            }
+
+            let issuerPublicJwk: P256PublicJwk;
+            let pkixInfo: VerifiedX5ChainInfo | null = null;
+            const trustedIacaPems = Array.isArray(args.trusted_iaca_pems)
+              ? (args.trusted_iaca_pems as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+              : [];
+
+            if (trustedIacaPems.length > 0) {
+              const chains = extractX5ChainFromDeviceResponse(deviceResponseCbor);
+              if (chains.length === 0 || chains[0].length === 0) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'x5chain_missing' }, true),
+                };
+              }
+              pkixInfo = verifyX5ChainWithIacaPems(chains[0], trustedIacaPems, getNowMs());
+              issuerPublicJwk = pkixInfo.leafPublicJwk;
+            } else if (args.issuer_public_jwk && typeof args.issuer_public_jwk === 'object') {
+              issuerPublicJwk = canonicalPublicP256Jwk(args.issuer_public_jwk as P256PublicJwk);
+            } else {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'missing_issuer_trust_anchor', detail: 'Provide trusted_iaca_pems (recommended) or issuer_public_jwk (dev/test)' },
+                  true,
+                ),
+              };
+            }
+
+            const nowSec = Math.floor(getNowMs() / 1000);
+            const verified = await verifyAndConsumeOid4vpSession({
+              session: stored.session,
+              actualSenderDid,
+              deviceResponseCbor,
+              issuerPublicJwk,
+              nowSec,
+            });
+
+            // Persist consumed state immediately (1-time use anti-replay enforcement).
+            saveOid4vpSession(
+              ctx.profile.name,
+              { ...stored, session: verified.session },
+              baseDir,
+            );
+
+            // Isolate any Individual Number claims into local 0600 PII vault so raw numbers NEVER reach the LLM.
+            const redacted = redactSensitiveMdocClaimsForLlm(verified.documents, nowSec);
+            const isolatedRefs: Array<{ vault_ref: string; doc_type: string; namespace: string; claim_name: string }> = [];
+            for (const pii of redacted.isolated_pii) {
+              saveIsolatedPiiRecord(
+                ctx.profile.name,
+                {
+                  schema: 'sorane.send.pii-vault.v1',
+                  vault_ref: pii.vault_ref,
+                  session_id: sessionId,
+                  holder_did: actualSenderDid,
+                  stored_at: nowSec,
+                  record: pii,
+                },
+                baseDir,
+              );
+              isolatedRefs.push({
+                vault_ref: pii.vault_ref,
+                doc_type: pii.doc_type,
+                namespace: pii.namespace,
+                claim_name: pii.claim_name,
+              });
+            }
+
+            const auditEntry = await appendAuditEntry(
+              ctx.profile,
+              {
+                action: 'oid4vp_verify',
+                recipientDid: actualSenderDid,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: `session_id=${sessionId};docs=${verified.documents.length};x5chain=${Boolean(pkixInfo)};isolated_pii=${isolatedRefs.length}`,
+              },
+              baseDir,
+            );
+
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: jsonToolResult({
+                session_id: sessionId,
+                verified: true,
+                holder_did: actualSenderDid,
+                x5chain_verified: Boolean(pkixInfo),
+                pkix: pkixInfo
+                  ? {
+                      leaf_subject: pkixInfo.leafSubject,
+                      issuer_subject: pkixInfo.issuerSubject,
+                      trusted_root_subject: pkixInfo.trustedRootSubject,
+                      chain_length: pkixInfo.chainLength,
+                    }
+                  : null,
+                documents: redacted.redacted_documents,
+                isolated_pii_refs: isolatedRefs,
+                audit_seq: auditEntry.seq,
               }),
             };
           }

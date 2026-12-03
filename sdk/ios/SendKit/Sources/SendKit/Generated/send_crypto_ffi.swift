@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -924,6 +940,72 @@ public func FfiConverterTypeDcqlClaimRecord_lower(_ value: DcqlClaimRecord) -> R
 }
 
 
+public struct DelegationIssueResult {
+    public var delegationVcJson: String
+    public var delegationDigest: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(delegationVcJson: String, delegationDigest: String) {
+        self.delegationVcJson = delegationVcJson
+        self.delegationDigest = delegationDigest
+    }
+}
+
+
+
+extension DelegationIssueResult: Equatable, Hashable {
+    public static func ==(lhs: DelegationIssueResult, rhs: DelegationIssueResult) -> Bool {
+        if lhs.delegationVcJson != rhs.delegationVcJson {
+            return false
+        }
+        if lhs.delegationDigest != rhs.delegationDigest {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(delegationVcJson)
+        hasher.combine(delegationDigest)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDelegationIssueResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DelegationIssueResult {
+        return
+            try DelegationIssueResult(
+                delegationVcJson: FfiConverterString.read(from: &buf), 
+                delegationDigest: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DelegationIssueResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.delegationVcJson, into: &buf)
+        FfiConverterString.write(value.delegationDigest, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDelegationIssueResult_lift(_ buf: RustBuffer) throws -> DelegationIssueResult {
+    return try FfiConverterTypeDelegationIssueResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDelegationIssueResult_lower(_ value: DelegationIssueResult) -> RustBuffer {
+    return FfiConverterTypeDelegationIssueResult.lower(value)
+}
+
+
 public struct EphemeralJweKeyPair {
     public var keyJson: String
     public var publicJwkJson: String
@@ -1302,6 +1384,112 @@ public func FfiConverterTypeStatutoryBasisRecord_lower(_ value: StatutoryBasisRe
 }
 
 
+public struct VerifiedDelegationFfi {
+    public var delegationDigest: String
+    public var principalDid: String
+    public var actorDid: String
+    public var signingKeyId: String
+    public var agentLabel: String
+    public var scopes: [String]
+    public var depth: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(delegationDigest: String, principalDid: String, actorDid: String, signingKeyId: String, agentLabel: String, scopes: [String], depth: UInt32) {
+        self.delegationDigest = delegationDigest
+        self.principalDid = principalDid
+        self.actorDid = actorDid
+        self.signingKeyId = signingKeyId
+        self.agentLabel = agentLabel
+        self.scopes = scopes
+        self.depth = depth
+    }
+}
+
+
+
+extension VerifiedDelegationFfi: Equatable, Hashable {
+    public static func ==(lhs: VerifiedDelegationFfi, rhs: VerifiedDelegationFfi) -> Bool {
+        if lhs.delegationDigest != rhs.delegationDigest {
+            return false
+        }
+        if lhs.principalDid != rhs.principalDid {
+            return false
+        }
+        if lhs.actorDid != rhs.actorDid {
+            return false
+        }
+        if lhs.signingKeyId != rhs.signingKeyId {
+            return false
+        }
+        if lhs.agentLabel != rhs.agentLabel {
+            return false
+        }
+        if lhs.scopes != rhs.scopes {
+            return false
+        }
+        if lhs.depth != rhs.depth {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(delegationDigest)
+        hasher.combine(principalDid)
+        hasher.combine(actorDid)
+        hasher.combine(signingKeyId)
+        hasher.combine(agentLabel)
+        hasher.combine(scopes)
+        hasher.combine(depth)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VerifiedDelegationFfi {
+        return
+            try VerifiedDelegationFfi(
+                delegationDigest: FfiConverterString.read(from: &buf), 
+                principalDid: FfiConverterString.read(from: &buf), 
+                actorDid: FfiConverterString.read(from: &buf), 
+                signingKeyId: FfiConverterString.read(from: &buf), 
+                agentLabel: FfiConverterString.read(from: &buf), 
+                scopes: FfiConverterSequenceString.read(from: &buf), 
+                depth: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: VerifiedDelegationFfi, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.delegationDigest, into: &buf)
+        FfiConverterString.write(value.principalDid, into: &buf)
+        FfiConverterString.write(value.actorDid, into: &buf)
+        FfiConverterString.write(value.signingKeyId, into: &buf)
+        FfiConverterString.write(value.agentLabel, into: &buf)
+        FfiConverterSequenceString.write(value.scopes, into: &buf)
+        FfiConverterUInt32.write(value.depth, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedDelegationFfi_lift(_ buf: RustBuffer) throws -> VerifiedDelegationFfi {
+    return try FfiConverterTypeVerifiedDelegationFfi.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedDelegationFfi_lower(_ value: VerifiedDelegationFfi) -> RustBuffer {
+    return FfiConverterTypeVerifiedDelegationFfi.lower(value)
+}
+
+
 public struct VerifiedMdocInfo {
     public var docType: String
     public var claimsJson: String
@@ -1607,6 +1795,31 @@ fileprivate struct FfiConverterOptionSequenceTypeDcqlClaimRecord: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
     typealias SwiftType = [Data]
 
@@ -1726,6 +1939,23 @@ public func buildAndSignManifest(identityJson: String, seq: UInt64, relaysJson: 
     )
 })
 }
+/**
+ * Builds and signs a v2 `EndpointManifest` including delegated AI agent signing keys
+ * and optional `agent_delegate` encryption keys from a mobile Principal wallet.
+ */
+public func buildAndSignManifestWithAgents(identityJson: String, seq: UInt64, relaysJson: String, agentSigningKeysJson: String, extraEncryptionKeysJson: String?, nowSec: UInt64, ttlSec: UInt64)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest_with_agents(
+        FfiConverterString.lower(identityJson),
+        FfiConverterUInt64.lower(seq),
+        FfiConverterString.lower(relaysJson),
+        FfiConverterString.lower(agentSigningKeysJson),
+        FfiConverterOptionString.lower(extraEncryptionKeysJson),
+        FfiConverterUInt64.lower(nowSec),
+        FfiConverterUInt64.lower(ttlSec),$0
+    )
+})
+}
 public func buildOid4vpMdocTranscript(clientId: String, nonce: String, jwkThumbprint: String?, origin: String)throws  -> Data {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(
@@ -1793,6 +2023,33 @@ public func inspectIdentity(identityJson: String)throws  -> IdentityInfo {
     return try  FfiConverterTypeIdentityInfo.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_inspect_identity(
         FfiConverterString.lower(identityJson),$0
+    )
+})
+}
+/**
+ * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
+ */
+public func issueAgentDelegationJson(principalIdentityJson: String, subjectJson: String, validFromMs: UInt64, validUntilMs: UInt64)throws  -> DelegationIssueResult {
+    return try  FfiConverterTypeDelegationIssueResult.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(
+        FfiConverterString.lower(principalIdentityJson),
+        FfiConverterString.lower(subjectJson),
+        FfiConverterUInt64.lower(validFromMs),
+        FfiConverterUInt64.lower(validUntilMs),$0
+    )
+})
+}
+/**
+ * Issues a Principal-signed HITL `ApprovalAttestation` from an Android/iOS biometric wallet.
+ */
+public func issueApprovalAttestationJson(principalIdentityJson: String, recipientDid: String, docSha256Hex: String, delegationDigestHex: String, approvedAtSec: UInt64)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_issue_approval_attestation_json(
+        FfiConverterString.lower(principalIdentityJson),
+        FfiConverterString.lower(recipientDid),
+        FfiConverterString.lower(docSha256Hex),
+        FfiConverterString.lower(delegationDigestHex),
+        FfiConverterUInt64.lower(approvedAtSec),$0
     )
 })
 }
@@ -1867,6 +2124,33 @@ public func validateOid4vpDcqlPolicy(dcqlJson: String, isSignedRequest: Bool, st
         FfiConverterOptionTypeStatutoryBasisRecord.lower(statutoryBasis),$0
     )
 })
+}
+/**
+ * Verifies a Profile E `AgentDelegationCredential` (including re-delegation monotonic attenuation).
+ */
+public func verifyAgentDelegationJson(delegationVcJson: String, nowMs: UInt64, expectedPrincipalDid: String?, expectedActorDid: String?, expectedSigningKeyId: String?)throws  -> VerifiedDelegationFfi {
+    return try  FfiConverterTypeVerifiedDelegationFfi.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_verify_agent_delegation_json(
+        FfiConverterString.lower(delegationVcJson),
+        FfiConverterUInt64.lower(nowMs),
+        FfiConverterOptionString.lower(expectedPrincipalDid),
+        FfiConverterOptionString.lower(expectedActorDid),
+        FfiConverterOptionString.lower(expectedSigningKeyId),$0
+    )
+})
+}
+/**
+ * Verifies a Principal-signed HITL `ApprovalAttestation`.
+ */
+public func verifyApprovalAttestationJson(approvalJson: String, principalDid: String, recipientDid: String, docSha256Hex: String?, delegationDigestHex: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
+    uniffi_send_crypto_ffi_fn_func_verify_approval_attestation_json(
+        FfiConverterString.lower(approvalJson),
+        FfiConverterString.lower(principalDid),
+        FfiConverterString.lower(recipientDid),
+        FfiConverterOptionString.lower(docSha256Hex),
+        FfiConverterString.lower(delegationDigestHex),$0
+    )
+}
 }
 public func verifyContactCardJson(cardJson: String)throws  {try rustCallWithError(FfiConverterTypeCryptoFfiError.lift) {
     uniffi_send_crypto_ffi_fn_func_verify_contact_card_json(
@@ -1959,6 +2243,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest() != 64034) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() != 20532) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 6220) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1983,6 +2270,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 18336) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 35060) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json() != 52525) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_issue_delivery_receipt() != 56202) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2002,6 +2295,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() != 10176) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() != 25987) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 17605) {

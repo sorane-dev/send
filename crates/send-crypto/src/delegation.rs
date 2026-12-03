@@ -450,6 +450,38 @@ fn verify_delegation_inner(
                     ));
                 }
             }
+            if !pc.allowed_oid4vp_claims.is_empty() {
+                let child_claims = subj
+                    .constraints
+                    .as_ref()
+                    .map(|c| c.allowed_oid4vp_claims.as_slice())
+                    .unwrap_or(&[]);
+                if child_claims.is_empty()
+                    || !child_claims
+                        .iter()
+                        .all(|cl| pc.allowed_oid4vp_claims.contains(cl))
+                {
+                    return Err(CoseError::Malformed(
+                        "redelegation_oid4vp_claims_escalation".into(),
+                    ));
+                }
+            }
+        }
+        let parent_allow_mynum = parent
+            .credential_subject
+            .constraints
+            .as_ref()
+            .and_then(|c| c.allow_statutory_individual_number)
+            .unwrap_or(false);
+        let child_allow_mynum = subj
+            .constraints
+            .as_ref()
+            .and_then(|c| c.allow_statutory_individual_number)
+            .unwrap_or(false);
+        if child_allow_mynum && !parent_allow_mynum {
+            return Err(CoseError::Malformed(
+                "redelegation_statutory_individual_number_escalation".into(),
+            ));
         }
         parent_res.depth + 1
     } else {

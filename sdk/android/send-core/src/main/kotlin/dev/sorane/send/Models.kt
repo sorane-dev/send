@@ -51,11 +51,44 @@ sealed class DeliveryBody {
 }
 
 @Serializable
+data class ApprovalAttestationDto(
+    val schema: String = "sorane.delivery.approval.v1",
+    @SerialName("approved_by_did") val approvedByDid: String,
+    @SerialName("recipient_did") val recipientDid: String,
+    @SerialName("doc_sha256") val docSha256: String,
+    @SerialName("delegation_digest") val delegationDigest: String,
+    @SerialName("approved_at") val approvedAt: Long,
+    val proof: String,
+)
+
+@Serializable
+data class ActorClaimDto(
+    @SerialName("actor_type") val actorType: String,
+    @SerialName("actor_did") val actorDid: String,
+    @SerialName("on_behalf_of") val onBehalfOf: String,
+    @SerialName("signing_key_id") val signingKeyId: String,
+    @SerialName("delegation_digest") val delegationDigest: String,
+    @SerialName("delegation_vc") val delegationVc: JsonElement,
+    @SerialName("human_approval") val humanApproval: ApprovalAttestationDto? = null,
+)
+
+@Serializable
+data class AgentApprovalRequestDto(
+    @SerialName("draft_id") val draftId: String,
+    @SerialName("recipient_did") val recipientDid: String,
+    @SerialName("doc_sha256") val docSha256: String,
+    @SerialName("delegation_digest") val delegationDigest: String,
+    @SerialName("agent_label") val agentLabel: String? = null,
+    val summary: String? = null,
+)
+
+@Serializable
 data class DeliveryPayload(
     val kind: String,
     val filename: String? = null,
     val body: DeliveryBody,
     @SerialName("expires_at") val expiresAt: Long? = null,
+    val act: ActorClaimDto? = null,
 )
 
 @Serializable

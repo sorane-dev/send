@@ -101,7 +101,8 @@ Strict, single-binary Rust implementations live in the Cargo workspace:
 - `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Profile E delegation/approval/audit-chain v2 crypto, SigV4 presigner
 - `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`
 - `crates/send-relay-bin`: Axum + bundled SQLite relay server (`PORT=8080`, `DB_PATH`, `S3_*`, `BLIND_READ_TOKEN`), container build at `deploy/rust/Dockerfile`
-- `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`)
+- `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)
+- `crates/send-crypto-ffi`: UniFFI bindings for Android (Kotlin) and iOS (Swift) exposing COSE/X-Wing, chunked AES-GCM, OID4VP/mdoc verification, and Profile E delegation & HITL approval (`AgentDelegationBridge`)
 
 ```bash
 cargo fmt --all -- --check
@@ -113,21 +114,22 @@ cargo llvm-cov --workspace --summary-only --fail-under-lines 75
 cargo build --release -p send-relay-bin -p send-client
 ```
 
-## AI Agent Delegation, CLI, MCP Server & Skills (Profile E)
+## AI Agent Delegation, CLI, MCP Server & Skills (Profile E × Profile D)
 
-AI agents participate without sharing a Principal's root key by using an independent `agent_did`, a Principal-signed `AgentDelegationCredential` (W3C VC v2 + `CoseSign1Proof2024`), scoped relay sessions (`POST /api/delivery/v1/auth/session`), Passkey-protected Web PWA HITL approval (`ApprovalAttestation`), and a tamper-evident `OrgOpenAuditEntry` v2 hash chain. See [agent-delegation-and-mcp.md](docs/design/agent-delegation-and-mcp.md).
+AI agents participate without sharing a Principal's root key by using an independent `agent_did`, a Principal-signed `AgentDelegationCredential` (W3C VC v2 + `CoseSign1Proof2024`), scoped relay sessions (`POST /api/delivery/v1/auth/session`), Passkey-protected Web PWA & Android/iOS mobile HITL approval (`ApprovalAttestation`), and a tamper-evident `OrgOpenAuditEntry` v2 hash chain. See [agent-delegation-and-mcp.md](docs/design/agent-delegation-and-mcp.md).
 
-- **Protocol & Relays (TS + Rust)**: [`protocol/agent-delegation.ts`](protocol/agent-delegation.ts), [`protocol/agent-workflow.ts`](protocol/agent-workflow.ts), [`worker/delivery-relay.ts`](worker/delivery-relay.ts), [`crates/send-crypto/src/delegation.rs`](crates/send-crypto/src/delegation.rs), [`crates/send-relay-bin/src/router.rs`](crates/send-relay-bin/src/router.rs), and Lean 4 proofs in [`docs/formal/delivery/DeliverySpec/Delegation.lean`](docs/formal/delivery/DeliverySpec/Delegation.lean).
-- **Web PWA HITL & Delegation UI**: [`site/app/index.html`](site/app/index.html) / [`site/app/app.js`](site/app/app.js) (`🤖` modal for issuing scoped `AgentDelegationCredential`, live Manifest `seq++` revocation, and Passkey-gated `ApprovalAttestation` countersigning).
+- **Protocol & Relays (TS + Rust)**: [`protocol/agent-delegation.ts`](protocol/agent-delegation.ts), [`protocol/agent-workflow.ts`](protocol/agent-workflow.ts), [`protocol/oid4vp-mdoc.ts`](protocol/oid4vp-mdoc.ts), [`worker/delivery-relay.ts`](worker/delivery-relay.ts), [`crates/send-crypto/src/delegation.rs`](crates/send-crypto/src/delegation.rs), [`crates/send-crypto/src/mdoc.rs`](crates/send-crypto/src/mdoc.rs), [`crates/send-relay-bin/src/router.rs`](crates/send-relay-bin/src/router.rs), and 10 Lean 4 proofs in [`docs/formal/delivery/DeliverySpec/Delegation.lean`](docs/formal/delivery/DeliverySpec/Delegation.lean).
+- **OID4VP / ISO 18013-5 (mdoc) & My Number Statutory Guard**: `send_create_oid4vp_request` / `send_verify_oid4vp_response` MCP tools enforce DCQL data minimization, `x5chain` PKIX IACA pinning, 1-time session binding (`bound_nonce` + `expected_holder_did`), Japanese Individual Number statutory + HITL countersign guards, local `pii-vault` isolation from LLM context, and Holder-side mobile wallet escalation (`oid4vp_triage`).
+- **Web PWA & Mobile HITL Delegation UI**: [`site/app/index.html`](site/app/index.html) / [`site/app/app.js`](site/app/app.js) (`🤖` modal) and Android/iOS [`AgentDelegationBridge`](sdk/android/send-core/src/main/kotlin/dev/sorane/send/AgentDelegationBridge.kt) / [`AgentDelegationBridge.swift`](sdk/ios/SendKit/Sources/SendKit/AgentDelegationBridge.swift).
 - **CLI & Zero-Dependency MCP Server (`mcp/`)**:
   ```sh
   npm run build
   npm run send:cli -- principal init --name alice --relay https://send.sorane.dev/api/delivery/v1
   npm run send:cli -- agent init --profile triage-bot --relay https://send.sorane.dev/api/delivery/v1 --with-decrypt-key
-  npm run send:cli -- delegate grant --principal alice --agent-profile triage-bot --label "Triage Bot" --scopes inbox:read,envelope:draft,envelope:send --require-approval envelope:send --grant-decrypt --ttl-hours 24 --publish
+  npm run send:cli -- delegate grant --principal alice --agent-profile triage-bot --label "Triage Bot" --scopes inbox:read,envelope:draft,envelope:send,oid4vp:request,oid4vp:verify --allow-oid4vp-claims org.iso.18013.5.1:age_over_20 --require-approval envelope:send --grant-decrypt --ttl-hours 24 --publish
   npm run send:mcp -- --profile triage-bot
   ```
-- **Agent Skills (`skills/`)**: [`sorane-send-operator`](skills/sorane-send-operator/SKILL.md), [`sorane-send-intake-triage`](skills/sorane-send-intake-triage/SKILL.md), [`sorane-send-evidence-auditor`](skills/sorane-send-evidence-auditor/SKILL.md), [`sorane-send-delegation-admin`](skills/sorane-send-delegation-admin/SKILL.md), [`sorane-send-a2a-bridge`](skills/sorane-send-a2a-bridge/SKILL.md), and [`sorane-send-bcp-ops`](skills/sorane-send-bcp-ops/SKILL.md).
+- **Agent Skills (`skills/`)**: [`sorane-send-operator`](skills/sorane-send-operator/SKILL.md), [`sorane-send-intake-triage`](skills/sorane-send-intake-triage/SKILL.md), [`sorane-send-oid4vp-verifier`](skills/sorane-send-oid4vp-verifier/SKILL.md), [`sorane-send-evidence-auditor`](skills/sorane-send-evidence-auditor/SKILL.md), [`sorane-send-delegation-admin`](skills/sorane-send-delegation-admin/SKILL.md), [`sorane-send-a2a-bridge`](skills/sorane-send-a2a-bridge/SKILL.md), and [`sorane-send-bcp-ops`](skills/sorane-send-bcp-ops/SKILL.md).
 
 ## Supply Chain Security (SBOM / CBOM / SLSA L3)
 

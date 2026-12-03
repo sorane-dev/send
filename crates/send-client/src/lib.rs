@@ -359,6 +359,7 @@ impl SendClient {
                 text: text.to_string(),
             },
             expires_at: None,
+            act: None,
         };
         let (eid, cose_bytes) = seal_delivery_envelope(
             &sender.signing,

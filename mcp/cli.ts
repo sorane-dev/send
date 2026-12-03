@@ -2,6 +2,7 @@
 // Sorane Send Principal & AI Agent Delegation CLI + MCP launcher.
 // Supports structured JSON output for deterministic automation and HITL workflows.
 
+import { readFileSync } from 'node:fs';
 import {
   computeDelegationDigest,
   isDelegationScope,
@@ -18,6 +19,10 @@ import {
   type ManifestEncryptionKey,
   type ManifestSigningKey,
 } from '../protocol/delivery-envelope.js';
+import {
+  validateOid4vpDcqlPolicy,
+  type StatutoryBasis,
+} from '../protocol/oid4vp-mdoc.js';
 import {
   defaultSendHomeDir,
   loadAgentProfile,
@@ -77,10 +82,11 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
           'principal init --name <name> --relay <url>',
           'manifest publish --principal <name> [--relay <url>]',
           'agent init --profile <name> --relay <url> [--with-decrypt-key]',
-          'delegate grant --principal <p> --agent-profile <a> --label <label> --scopes <csv> [--ttl-hours 24] [--allow-recipients <csv>] [--require-approval <csv>] [--grant-decrypt] [--publish]',
+          'delegate grant --principal <p> --agent-profile <a> --label <label> --scopes <csv> [--ttl-hours 24] [--allow-recipients <csv>] [--allow-oid4vp-claims <csv>] [--allow-statutory-mynumber] [--require-approval <csv>] [--grant-decrypt] [--publish]',
           'delegate list --principal <p>',
           'delegate revoke --principal <p> --kid <signing_key_id> [--publish]',
           'approve --principal <p> --agent-profile <a> --draft <draft_id>',
+          'oid4vp check-dcql <dcql_or_request.json> [--signed] [--statutory-basis <basis.json>]',
           'whoami --profile <a>',
           'audit verify --profile <a>',
           'mcp serve --profile <a>',
@@ -172,6 +178,8 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error('Invalid --ttl-hours');
     const allowedRecipients = parseCsv(getFlag(rest, '--allow-recipients'));
     const allowedKinds = parseCsv(getFlag(rest, '--allow-kinds'));
+    const allowedOid4vpClaims = parseCsv(getFlag(rest, '--allow-oid4vp-claims'));
+    const allowStatutoryMyNumber = hasFlag(rest, '--allow-statutory-mynumber');
     const requireApprovalRaw = parseCsv(getFlag(rest, '--require-approval'));
     if (!requireApprovalRaw.every(isDelegationScope)) {
       throw new Error(`Invalid --require-approval scopes: ${requireApprovalRaw.join(',')}`);
@@ -244,6 +252,8 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         constraints: {
           ...(allowedRecipients.length > 0 ? { allowed_recipients: allowedRecipients } : {}),
           ...(allowedKinds.length > 0 ? { allowed_payload_kinds: allowedKinds } : {}),
+          ...(allowedOid4vpClaims.length > 0 ? { allowed_oid4vp_claims: allowedOid4vpClaims } : {}),
+          ...(allowStatutoryMyNumber ? { allow_statutory_individual_number: true } : {}),
           ...(requireApprovalRaw.length > 0
             ? { require_human_countersign_for: requireApprovalRaw as DelegationScope[] }
             : {}),
@@ -402,6 +412,49 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
     const profileName = getFlag(rest, '--profile') ?? 'default-agent';
     const result = await verifyProfileAuditChain(profileName, baseDir);
     return { code: result.valid ? 0 : 5, output: result };
+  }
+
+  if (cmd === 'oid4vp' && sub === 'check-dcql') {
+    const filePath = rest[0];
+    if (!filePath || filePath.startsWith('--')) {
+      throw new Error('Missing <dcql_or_request.json>');
+    }
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    const signedFlag = hasFlag(rest, '--signed');
+    const basisPath = getFlag(rest, '--statutory-basis');
+    const dcqlJson = typeof raw.dcql_query_json === 'string'
+      ? raw.dcql_query_json
+      : typeof raw.dcqlQueryJson === 'string'
+        ? raw.dcqlQueryJson
+        : JSON.stringify(raw);
+    const isSigned = signedFlag
+      || raw.protocol === 'openid4vp-v1-signed';
+    const statutoryBasis: StatutoryBasis | undefined = basisPath
+      ? (JSON.parse(readFileSync(basisPath, 'utf8')) as StatutoryBasis)
+      : (raw.statutory_basis as StatutoryBasis | undefined);
+    try {
+      const claims = validateOid4vpDcqlPolicy(dcqlJson, {
+        isSignedRequest: isSigned,
+        statutoryBasis,
+      });
+      return {
+        code: 0,
+        output: {
+          valid: true,
+          is_signed_request: isSigned,
+          claims,
+          has_statutory_basis: Boolean(statutoryBasis),
+        },
+      };
+    } catch (err) {
+      return {
+        code: 4,
+        output: {
+          valid: false,
+          reason: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
   }
 
   if (cmd === 'mcp' && sub === 'serve') {

@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// End-to-end tests for Profile D × Profile E:
+// OpenID4VP over Digital Credentials API, ISO 18013-5 (mdoc) strict verification,
+// X.509 x5chain IACA PKIX pinning, DCQL minimization, Japanese Individual Number
+// Statutory Guard, Principal HITL approval, LLM PII vault isolation, and Holder triage.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createPrivateKey, X509Certificate } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  computeDelegationDigest,
+  issueAgentDelegationCredential,
+  issueApprovalAttestation,
+  verifyAgentDelegationCredential,
+} from '../protocol/agent-delegation.js';
+import {
+  base64UrlDecode,
+  base64UrlEncode,
+  toArrayBuffer,
+} from '../protocol/cose-envelope.js';
+import {
+  createSignedManifest,
+  generateEncryptionKeyPair,
+  generateSigningKeyPair,
+  sealDeliveryEnvelope,
+} from '../protocol/delivery-envelope.js';
+import {
+  CborTag,
+  buildOid4vpSessionTranscriptCbor,
+  computeP256JwkThumbprint,
+  encodeMdocCbor,
+  encryptOid4vpJweCompact,
+  triageIncomingOid4vpRequest,
+  validateOid4vpDcqlPolicy,
+} from '../protocol/oid4vp-mdoc.js';
+import { runSendCli } from '../mcp/cli.js';
+import {
+  loadIsolatedPiiRecord,
+  saveAgentProfile,
+  verifyProfileAuditChain,
+} from '../mcp/profile-store.js';
+import { createSendMcpHandler } from '../mcp/server.js';
+
+function createTempDir() {
+  return mkdtempSync(join(tmpdir(), 'sorane-send-oid4vp-test-'));
+}
+
+function generateTestIacaAndDsCerts(workDir) {
+  const rootKeyPath = join(workDir, 'iaca-root.key.pem');
+  const rootCertPath = join(workDir, 'iaca-root.cert.pem');
+  const dsKeyPath = join(workDir, 'ds-leaf.key.pem');
+  const dsCsrPath = join(workDir, 'ds-leaf.csr.pem');
+  const dsCertPemPath = join(workDir, 'ds-leaf.cert.pem');
+  const dsCertDerPath = join(workDir, 'ds-leaf.cert.der');
+  const rootCertDerPath = join(workDir, 'iaca-root.cert.der');
+  const extPath = join(workDir, 'v3-root.ext');
+
+  writeFileSync(
+    extPath,
+    'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n',
+  );
+  execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', rootKeyPath]);
+  execFileSync('openssl', [
+    'req', '-x509', '-new', '-key', rootKeyPath, '-sha256', '-days', '30',
+    '-subj', '/C=JP/O=Sorane Test IACA/CN=Test IACA Root',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+    '-out', rootCertPath,
+  ]);
+  execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', dsKeyPath]);
+  execFileSync('openssl', [
+    'req', '-new', '-key', dsKeyPath,
+    '-subj', '/C=JP/O=Sorane Test Issuer/CN=Test Document Signer',
+    '-out', dsCsrPath,
+  ]);
+  execFileSync('openssl', [
+    'x509', '-req', '-in', dsCsrPath, '-CA', rootCertPath, '-CAkey', rootKeyPath,
+    '-CAcreateserial', '-out', dsCertPemPath, '-days', '15', '-sha256',
+  ]);
+  execFileSync('openssl', ['x509', '-in', dsCertPemPath, '-outform', 'DER', '-out', dsCertDerPath]);
+  execFileSync('openssl', ['x509', '-in', rootCertPath, '-outform', 'DER', '-out', rootCertDerPath]);
+
+  const dsPrivKeyObj = createPrivateKey(readFileSync(dsKeyPath, 'utf8'));
+  const dsPrivJwk = dsPrivKeyObj.export({ format: 'jwk' });
+  const rootCertPem = readFileSync(rootCertPath, 'utf8');
+  const dsCertDer = new Uint8Array(readFileSync(dsCertDerPath));
+  const rootCertDer = new Uint8Array(readFileSync(rootCertDerPath));
+
+  // Also generate an unrelated rogue root cert for negative trust anchor testing
+  const rogueKeyPath = join(workDir, 'rogue-root.key.pem');
+  const rogueCertPath = join(workDir, 'rogue-root.cert.pem');
+  execFileSync('openssl', ['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', rogueKeyPath]);
+  execFileSync('openssl', [
+    'req', '-x509', '-new', '-key', rogueKeyPath, '-sha256', '-days', '30',
+    '-subj', '/C=JP/O=Untrusted CA/CN=Rogue Root',
+    '-out', rogueCertPath,
+  ]);
+  const rogueRootPem = readFileSync(rogueCertPath, 'utf8');
+
+  // Sanity check with Node X509Certificate
+  assert.ok(new X509Certificate(dsCertDer).verify(new X509Certificate(rootCertPem).publicKey));
+
+  return {
+    rootCertPem,
+    rogueRootPem,
+    dsCertDer,
+    rootCertDer,
+    dsPrivateJwk: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: dsPrivJwk.x,
+      y: dsPrivJwk.y,
+      d: dsPrivJwk.d,
+    },
+  };
+}
+
+function p256PublicJwkToCoseKeyMap(jwk) {
+  return new Map([
+    [1, 2],
+    [-1, 1],
+    [-2, base64UrlDecode(jwk.x)],
+    [-3, base64UrlDecode(jwk.y)],
+  ]);
+}
+
+async function signCoseSign1Es256({ privateJwk, payload, detachedPayload, unprotected }) {
+  const prot = encodeMdocCbor(new Map([[1, -7]]));
+  const toSign = payload ?? detachedPayload;
+  const sigStruct = encodeMdocCbor(['Signature1', prot, new Uint8Array(0), toSign]);
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: privateJwk.x, y: privateJwk.y, d: privateJwk.d },
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, toArrayBuffer(sigStruct)),
+  );
+  return new CborTag(18, [prot, unprotected ?? new Map(), payload ?? null, sig]);
+}
+
+async function buildSignedMdocDeviceResponse({
+  docType,
+  namespace,
+  disclosedClaims,
+  issuerPrivateJwk,
+  x5chainDer,
+  devicePrivateJwk,
+  devicePublicJwk,
+  sessionTranscriptCbor,
+  validFrom = '2025-01-01T00:00:00Z',
+  validUntil = '2035-01-01T00:00:00Z',
+}) {
+  const taggedItems = [];
+  const nsDigestMap = new Map();
+  let digestId = 0;
+  for (const [k, v] of Object.entries(disclosedClaims)) {
+    const itemInner = encodeMdocCbor(
+      new Map([
+        ['digestID', digestId],
+        ['random', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, digestId])],
+        ['elementIdentifier', k],
+        ['elementValue', v],
+      ]),
+    );
+    const tagged = new CborTag(24, itemInner);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encodeMdocCbor(tagged))));
+    nsDigestMap.set(digestId, digest);
+    taggedItems.push(tagged);
+    digestId++;
+  }
+
+  const msoBytes = encodeMdocCbor(
+    new Map([
+      ['version', '1.0'],
+      ['digestAlgorithm', 'SHA-256'],
+      ['valueDigests', new Map([[namespace, nsDigestMap]])],
+      ['deviceKeyInfo', new Map([['deviceKey', p256PublicJwkToCoseKeyMap(devicePublicJwk)]])],
+      ['docType', docType],
+      [
+        'validityInfo',
+        new Map([
+          ['signed', new CborTag(0, validFrom)],
+          ['validFrom', new CborTag(0, validFrom)],
+          ['validUntil', new CborTag(0, validUntil)],
+        ]),
+      ],
+    ]),
+  );
+  const msoTaggedBytes = encodeMdocCbor(new CborTag(24, msoBytes));
+  const issuerUnprot = new Map([[33, x5chainDer]]);
+  const issuerAuth = await signCoseSign1Es256({
+    privateJwk: issuerPrivateJwk,
+    payload: msoTaggedBytes,
+    unprotected: issuerUnprot,
+  });
+
+  const deviceNs = new CborTag(24, encodeMdocCbor(new Map()));
+  const transcriptVal = decodeMdocTranscriptForFixture(sessionTranscriptCbor);
+  const deviceAuthInner = encodeMdocCbor(['DeviceAuthentication', transcriptVal, docType, deviceNs]);
+  const deviceAuthBytes = encodeMdocCbor(new CborTag(24, deviceAuthInner));
+  const deviceSignature = await signCoseSign1Es256({
+    privateJwk: devicePrivateJwk,
+    payload: null,
+    detachedPayload: deviceAuthBytes,
+  });
+
+  const doc = new Map([
+    ['docType', docType],
+    [
+      'issuerSigned',
+      new Map([
+        ['nameSpaces', new Map([[namespace, taggedItems]])],
+        ['issuerAuth', issuerAuth],
+      ]),
+    ],
+    [
+      'deviceSigned',
+      new Map([
+        ['nameSpaces', deviceNs],
+        ['deviceAuth', new Map([['deviceSignature', deviceSignature]])],
+      ]),
+    ],
+  ]);
+
+  return encodeMdocCbor(
+    new Map([
+      ['version', '1.0'],
+      ['documents', [doc]],
+      ['status', 0],
+    ]),
+  );
+}
+
+// Re-decode SessionTranscript via protocol helper
+import { decodeMdocCborExact } from '../protocol/oid4vp-mdoc.js';
+function decodeMdocTranscriptForFixture(bytes) {
+  return decodeMdocCborExact(bytes);
+}
+
+test('DCQL statutory guard, monotonic re-delegation attenuation, and Holder triage', async () => {
+  const dcqlMyNum = JSON.stringify({
+    credentials: [
+      {
+        id: 'mynum',
+        format: 'mso_mdoc',
+        meta: { doctype_value: 'org.iso.18013.5.1.jp.mynumber' },
+        claims: [{ path: ['org.iso.18013.5.1.jp', 'individual_number'] }],
+      },
+    ],
+  });
+  const basis = {
+    law_name: '行政手続における特定の個人を識別するための番号の利用等に関する法律',
+    provision: '第9条第1項',
+    purpose: '法定調書作成事務',
+    authorized_verifier_id: 'corp:jp:1234567890123',
+  };
+
+  // Unsigned request for Individual Number MUST fail
+  assert.throws(
+    () => validateOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: false, statutoryBasis: basis }),
+    /unsigned/,
+  );
+  // Missing statutory_basis MUST fail
+  assert.throws(
+    () => validateOid4vpDcqlPolicy(dcqlMyNum, { isSignedRequest: true }),
+    /statutory_basis/,
+  );
+  // Agent constraints without allow_statutory_individual_number MUST fail
+  assert.throws(
+    () =>
+      validateOid4vpDcqlPolicy(dcqlMyNum, {
+        isSignedRequest: true,
+        statutoryBasis: basis,
+        enforceAgentConstraints: { allowed_oid4vp_claims: ['org.iso.18013.5.1.jp:*'] },
+      }),
+    /statutory_guard_blocked/,
+  );
+  // Valid signed + statutory basis + explicit agent grant passes
+  const parsed = validateOid4vpDcqlPolicy(dcqlMyNum, {
+    isSignedRequest: true,
+    statutoryBasis: basis,
+    enforceAgentConstraints: {
+      allow_statutory_individual_number: true,
+      allowed_oid4vp_claims: ['org.iso.18013.5.1.jp:individual_number'],
+    },
+  });
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].claim_name, 'individual_number');
+
+  // Monotonic re-delegation: child cannot escalate allow_statutory_individual_number or allowed_oid4vp_claims
+  const principal = await generateSigningKeyPair();
+  const parentAgent = await generateSigningKeyPair();
+  const childAgent = await generateSigningKeyPair();
+  const now = Date.now();
+  const parentVc = await issueAgentDelegationCredential({
+    issuerPrivateJwk: principal.privateJwk,
+    issuerPublicJwk: principal.publicJwk,
+    validFromMs: now - 1000,
+    validUntilMs: now + 3600_000,
+    subject: {
+      id: parentAgent.did,
+      principal_did: principal.did,
+      signing_key_id: '#agent-parent',
+      actor_type: 'ai_agent',
+      agent_label: 'Parent',
+      scopes: ['oid4vp:request', 'oid4vp:verify'],
+      constraints: {
+        max_delegation_depth: 1,
+        allowed_oid4vp_claims: ['org.iso.18013.5.1:age_over_20'],
+        allow_statutory_individual_number: false,
+      },
+    },
+  });
+  const escalatedChildVc = await issueAgentDelegationCredential({
+    issuerPrivateJwk: parentAgent.privateJwk,
+    issuerPublicJwk: parentAgent.publicJwk,
+    validFromMs: now - 1000,
+    validUntilMs: now + 1800_000,
+    subject: {
+      id: childAgent.did,
+      principal_did: principal.did,
+      signing_key_id: '#agent-child',
+      actor_type: 'ai_agent',
+      agent_label: 'Escalated Child',
+      scopes: ['oid4vp:request'],
+      constraints: {
+        max_delegation_depth: 0,
+        allowed_oid4vp_claims: ['org.iso.18013.5.1:age_over_20'],
+        allow_statutory_individual_number: true,
+      },
+      parent_delegation: parentVc,
+    },
+  });
+  const res = await verifyAgentDelegationCredential(escalatedChildVc, { nowMs: now });
+  assert.equal(res.valid, false);
+  assert.equal(res.reason, 'redelegation_statutory_individual_number_escalation');
+
+  // Holder triage detects camelCase unsigned Individual Number violation
+  const badTriage = triageIncomingOid4vpRequest({
+    kind: 'oid4vp.request',
+    protocol: 'openid4vp-v1-unsigned',
+    clientId: 'web-origin:https://evil.example',
+    dcqlQueryJson: dcqlMyNum,
+  });
+  assert.ok(badTriage);
+  assert.equal(badTriage.policy_valid, false);
+  assert.equal(badTriage.action_hint, 'reject_policy_violation');
+  assert.equal(badTriage.requests_individual_number, true);
+});
+
+test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim & replay defense', async () => {
+  const dir = createTempDir();
+  try {
+    const pki = generateTestIacaAndDsCerts(dir);
+    const holder = await generateSigningKeyPair();
+    const deviceKey = await generateSigningKeyPair();
+
+    // Provision Principal + Verifier Agent via CLI
+    await runSendCli(['principal', 'init', '--name', 'verifier-corp', '--relay', 'https://relay.test'], dir);
+    await runSendCli(['agent', 'init', '--profile', 'kyc-bot', '--relay', 'https://relay.test'], dir);
+    const grantRes = await runSendCli(
+      [
+        'delegate', 'grant',
+        '--principal', 'verifier-corp',
+        '--agent-profile', 'kyc-bot',
+        '--label', 'KYC Verifier Agent',
+        '--scopes', 'oid4vp:request,oid4vp:verify,inbox:read',
+        '--allow-oid4vp-claims', 'org.iso.18013.5.1:age_over_20,org.iso.18013.5.1:family_name',
+      ],
+      dir,
+    );
+    assert.equal(grantRes.code, 0);
+
+    const mcp = createSendMcpHandler({ profileName: 'kyc-bot', baseDir: dir });
+
+    // tools/list should expose send_create_oid4vp_request and send_verify_oid4vp_response
+    const listResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const toolNames = listResp.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('send_create_oid4vp_request'));
+    assert.ok(toolNames.includes('send_verify_oid4vp_response'));
+
+    // Requesting a claim outside allowed_oid4vp_claims (portrait) MUST be blocked
+    const blockedResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'send_create_oid4vp_request',
+        arguments: {
+          expected_holder_did: holder.did,
+          doc_type: 'org.iso.18013.5.1.mDL',
+          claims: [{ namespace: 'org.iso.18013.5.1', claim_name: 'portrait' }],
+          client_id: 'web-origin:https://verifier.example.jp',
+          expected_origin: 'https://verifier.example.jp',
+        },
+      },
+    });
+    assert.equal(blockedResp.result.isError, true);
+    assert.match(blockedResp.result.content[0].text, /claim_not_permitted_by_delegation/);
+
+    // Requesting Individual Number without delegation flag MUST be blocked and audited as statutory_guard_blocked
+    const myNumBlocked = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'send_create_oid4vp_request',
+        arguments: {
+          expected_holder_did: holder.did,
+          doc_type: 'org.iso.18013.5.1.jp.mynumber',
+          claims: [{ namespace: 'org.iso.18013.5.1.jp', claim_name: 'individual_number' }],
+          client_id: 'web-origin:https://verifier.example.jp',
+          expected_origin: 'https://verifier.example.jp',
+          statutory_basis: {
+            law_name: '番号法',
+            provision: '第9条',
+            purpose: '税務',
+            authorized_verifier_id: 'corp:jp:1234567890123',
+          },
+        },
+      },
+    });
+    assert.equal(myNumBlocked.result.isError, true);
+    assert.match(myNumBlocked.result.content[0].text, /statutory_guard_blocked/);
+
+    // Valid minimized mDL request succeeds
+    const createResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'send_create_oid4vp_request',
+        arguments: {
+          expected_holder_did: holder.did,
+          doc_type: 'org.iso.18013.5.1.mDL',
+          claims: [
+            { namespace: 'org.iso.18013.5.1', claim_name: 'age_over_20' },
+            { namespace: 'org.iso.18013.5.1', claim_name: 'family_name' },
+          ],
+          client_id: 'web-origin:https://verifier.example.jp',
+          expected_origin: 'https://verifier.example.jp',
+        },
+      },
+    });
+    assert.equal(createResp.result.isError, undefined);
+    const created = JSON.parse(createResp.result.content[0].text);
+    // Ephemeral private key must NEVER leak in MCP response
+    assert.equal(createResp.result.content[0].text.includes('"d"'), false);
+
+    const ephPubJwk = JSON.parse(created.oid4vp_request.ephemeral_public_jwk_json);
+    const thumbprint = await computeP256JwkThumbprint(ephPubJwk);
+    const transcript = await buildOid4vpSessionTranscriptCbor({
+      clientId: 'web-origin:https://verifier.example.jp',
+      nonce: created.bound_nonce,
+      jwkThumbprint: thumbprint,
+      origin: 'https://verifier.example.jp',
+    });
+
+    // Build an EXCESS-CLAIM DeviceResponse (includes unrequested portrait) -> must be rejected
+    const excessCbor = await buildSignedMdocDeviceResponse({
+      docType: 'org.iso.18013.5.1.mDL',
+      namespace: 'org.iso.18013.5.1',
+      disclosedClaims: { age_over_20: true, family_name: '山田', portrait: 'unrequested' },
+      issuerPrivateJwk: pki.dsPrivateJwk,
+      x5chainDer: [pki.dsCertDer, pki.rootCertDer],
+      devicePrivateJwk: deviceKey.privateJwk,
+      devicePublicJwk: deviceKey.publicJwk,
+      sessionTranscriptCbor: transcript,
+    });
+    const excessJwe = await encryptOid4vpJweCompact(
+      ephPubJwk,
+      new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(excessCbor)] } })),
+    );
+    const excessVerify = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: excessJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.ok(excessVerify.error);
+    assert.match(excessVerify.error.message, /excess_claim_disclosed/);
+
+    // Now build a valid minimized DeviceResponse (only age_over_20 + family_name)
+    const validCbor = await buildSignedMdocDeviceResponse({
+      docType: 'org.iso.18013.5.1.mDL',
+      namespace: 'org.iso.18013.5.1',
+      disclosedClaims: { age_over_20: true, family_name: '山田' },
+      issuerPrivateJwk: pki.dsPrivateJwk,
+      x5chainDer: [pki.dsCertDer, pki.rootCertDer],
+      devicePrivateJwk: deviceKey.privateJwk,
+      devicePublicJwk: deviceKey.publicJwk,
+      sessionTranscriptCbor: transcript,
+    });
+    const validJwe = await encryptOid4vpJweCompact(
+      ephPubJwk,
+      new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(validCbor)] } })),
+    );
+
+    // Untrusted rogue IACA root PEM MUST fail PKIX check (before consuming session)
+    const untrustedResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          trusted_iaca_pems: [pki.rogueRootPem],
+        },
+      },
+    });
+    assert.ok(untrustedResp.error);
+    assert.match(untrustedResp.error.message, /x5chain_untrusted_root/);
+
+    // Wrong actual_sender_did MUST fail holder binding check
+    const wrongHolderResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: 'did:jwk:attacker',
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.ok(wrongHolderResp.error);
+    assert.match(wrongHolderResp.error.message, /oid4vp_holder_did_mismatch/);
+
+    // Valid verification with pinned IACA root PEM succeeds!
+    const okResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.equal(okResp.error, undefined);
+    const verified = JSON.parse(okResp.result.content[0].text);
+    assert.equal(verified.verified, true);
+    assert.equal(verified.x5chain_verified, true);
+    assert.equal(verified.documents[0].claims['org.iso.18013.5.1'].age_over_20, true);
+    assert.equal(verified.documents[0].claims['org.iso.18013.5.1'].family_name, '山田');
+
+    // Replay of the SAME session MUST fail (1-time consumption!)
+    const replayResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.ok(replayResp.error);
+    assert.match(replayResp.error.message, /oid4vp_session_replay/);
+
+    // Verify local OrgOpenAuditEntry v2 chain integrity
+    const auditCheck = await verifyProfileAuditChain('kyc-bot', dir);
+    assert.equal(auditCheck.valid, true);
+    assert.ok(auditCheck.count >= 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP E2E: Statutory Individual Number requires Principal approval and isolates raw number from LLM via pii-vault', async () => {
+  const dir = createTempDir();
+  try {
+    const pki = generateTestIacaAndDsCerts(dir);
+    const holder = await generateSigningKeyPair();
+    const deviceKey = await generateSigningKeyPair();
+    const secretMyNumber = '123456789012';
+
+    await runSendCli(['principal', 'init', '--name', 'tax-office', '--relay', 'https://relay.test'], dir);
+    await runSendCli(['agent', 'init', '--profile', 'tax-bot', '--relay', 'https://relay.test'], dir);
+    await runSendCli(
+      [
+        'delegate', 'grant',
+        '--principal', 'tax-office',
+        '--agent-profile', 'tax-bot',
+        '--label', 'Tax Filing Verifier',
+        '--scopes', 'oid4vp:request,oid4vp:verify',
+        '--allow-oid4vp-claims', 'org.iso.18013.5.1.jp:individual_number,org.iso.18013.5.1.jp:family_name',
+        '--allow-statutory-mynumber',
+      ],
+      dir,
+    );
+
+    const mcp = createSendMcpHandler({ profileName: 'tax-bot', baseDir: dir });
+    const basis = {
+      law_name: '行政手続における特定の個人を識別するための番号の利用等に関する法律',
+      provision: '第9条第1項',
+      purpose: '源泉徴収票作成事務',
+      authorized_verifier_id: 'corp:jp:9000012010001',
+    };
+    const reqArgs = {
+      expected_holder_did: holder.did,
+      doc_type: 'org.iso.18013.5.1.jp.mynumber',
+      claims: [
+        { namespace: 'org.iso.18013.5.1.jp', claim_name: 'individual_number' },
+        { namespace: 'org.iso.18013.5.1.jp', claim_name: 'family_name' },
+      ],
+      client_id: 'web-origin:https://tax.example.jp',
+      expected_origin: 'https://tax.example.jp',
+      statutory_basis: basis,
+    };
+
+    // 1. Without Principal-signed ApprovalAttestation -> blocked with required_doc_sha256
+    const needsApproval = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'send_create_oid4vp_request', arguments: reqArgs },
+    });
+    assert.equal(needsApproval.result.isError, true);
+    const needsBody = JSON.parse(needsApproval.result.content[0].text);
+    assert.equal(needsBody.error_code, 'human_approval_required_for_individual_number');
+    assert.match(needsBody.required_doc_sha256, /^[a-f0-9]{64}$/);
+
+    // 2. Principal signs ApprovalAttestation bound to required_doc_sha256
+    const principalProfile = JSON.parse(readFileSync(join(dir, 'principals', 'tax-office', 'principal.key.json'), 'utf8'));
+    const approval = await issueApprovalAttestation({
+      principalPrivateJwk: principalProfile.signingPrivateJwk,
+      principalPublicJwk: principalProfile.signingPublicJwk,
+      recipientDid: holder.did,
+      docSha256: needsBody.required_doc_sha256,
+      delegationDigest: needsBody.delegation_digest,
+    });
+
+    const createOk = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'send_create_oid4vp_request', arguments: { ...reqArgs, approval } },
+    });
+    assert.equal(createOk.result.isError, undefined);
+    const created = JSON.parse(createOk.result.content[0].text);
+
+    // 3. Holder presents mdoc containing Individual Number + family_name
+    const ephPubJwk = JSON.parse(created.oid4vp_request.ephemeral_public_jwk_json);
+    const thumbprint = await computeP256JwkThumbprint(ephPubJwk);
+    const transcript = await buildOid4vpSessionTranscriptCbor({
+      clientId: 'web-origin:https://tax.example.jp',
+      nonce: created.bound_nonce,
+      jwkThumbprint: thumbprint,
+      origin: 'https://tax.example.jp',
+    });
+    const mdocCbor = await buildSignedMdocDeviceResponse({
+      docType: 'org.iso.18013.5.1.jp.mynumber',
+      namespace: 'org.iso.18013.5.1.jp',
+      disclosedClaims: { individual_number: secretMyNumber, family_name: '佐藤' },
+      issuerPrivateJwk: pki.dsPrivateJwk,
+      x5chainDer: [pki.dsCertDer, pki.rootCertDer],
+      devicePrivateJwk: deviceKey.privateJwk,
+      devicePublicJwk: deviceKey.publicJwk,
+      sessionTranscriptCbor: transcript,
+    });
+    const jwe = await encryptOid4vpJweCompact(
+      ephPubJwk,
+      new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(mdocCbor)] } })),
+    );
+
+    const verifyResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: jwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.equal(verifyResp.error, undefined);
+    const rawLlmText = verifyResp.result.content[0].text;
+    // CRITICAL INVARIANT: Raw Individual Number MUST NEVER appear in MCP/LLM tool response!
+    assert.equal(rawLlmText.includes(secretMyNumber), false);
+
+    const parsed = JSON.parse(rawLlmText);
+    assert.equal(parsed.verified, true);
+    assert.equal(parsed.documents[0].claims['org.iso.18013.5.1.jp'].family_name, '佐藤');
+    const redactedClaim = parsed.documents[0].claims['org.iso.18013.5.1.jp'].individual_number;
+    assert.equal(redactedClaim.redacted, true);
+    assert.equal(redactedClaim.reason, 'statutory_pii_isolated_from_llm');
+    assert.match(redactedClaim.vault_ref, /^pii_[a-f0-9]+$/);
+    assert.equal(parsed.isolated_pii_refs.length, 1);
+
+    // Core backend reading local 0o600 vault recovers the verified Individual Number
+    const vaulted = loadIsolatedPiiRecord('tax-bot', redactedClaim.vault_ref, dir);
+    assert.equal(vaulted.record.value, secretMyNumber);
+    assert.equal(vaulted.holder_did, holder.did);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Holder-side send_open_envelope attaches oid4vp_triage and escalates to mobile wallet', async () => {
+  const dir = createTempDir();
+  try {
+    const verifier = await generateSigningKeyPair();
+    const holderPrincipal = await generateSigningKeyPair();
+    const holderAgent = await generateSigningKeyPair();
+    const holderEnc = await generateEncryptionKeyPair('#enc-agent-holder');
+
+    const holderManifest = await createSignedManifest({
+      rootPrivateJwk: holderPrincipal.privateJwk,
+      rootPublicJwk: holderPrincipal.publicJwk,
+      seq: 1,
+      encryptionKeys: [
+        {
+          id: holderEnc.id,
+          alg: holderEnc.alg,
+          role: 'agent_delegate',
+          status: 'active',
+          publicKeyJwk: holderEnc.publicJwk,
+        },
+      ],
+      signingKeys: [
+        {
+          id: '#agent-holder-bot',
+          alg: 'ES256',
+          actor_type: 'ai_agent',
+          actor_did: holderAgent.did,
+          scopes: ['inbox:read'],
+          publicKeyJwk: holderAgent.publicJwk,
+        },
+      ],
+      relays: [{ priority: 1, url: 'https://relay.test', provider: 'custom' }],
+    });
+
+    const now = Date.now();
+    const delegationVc = await issueAgentDelegationCredential({
+      issuerPrivateJwk: holderPrincipal.privateJwk,
+      issuerPublicJwk: holderPrincipal.publicJwk,
+      validFromMs: now - 1000,
+      validUntilMs: now + 3600_000,
+      subject: {
+        id: holderAgent.did,
+        principal_did: holderPrincipal.did,
+        signing_key_id: '#agent-holder-bot',
+        encryption_key_id: holderEnc.id,
+        actor_type: 'ai_agent',
+        agent_label: 'Holder Inbox Triage',
+        scopes: ['inbox:read'],
+      },
+    });
+    const digest = await computeDelegationDigest(delegationVc);
+    assert.ok(digest);
+
+    saveAgentProfile(
+      {
+        schema: 'sorane.send.agent-profile.v1',
+        name: 'holder-bot',
+        agentDid: holderAgent.did,
+        agentKeyHash: '0'.repeat(64),
+        signingPrivateJwk: holderAgent.privateJwk,
+        signingPublicJwk: holderAgent.publicJwk,
+        encryptionKey: {
+          id: holderEnc.id,
+          alg: holderEnc.alg,
+          privateJwk: holderEnc.privateJwk,
+          publicJwk: holderEnc.publicJwk,
+        },
+        principalDid: holderPrincipal.did,
+        signingKeyId: '#agent-holder-bot',
+        delegationVc,
+        relays: [{ priority: 1, url: 'https://relay.test', provider: 'custom' }],
+      },
+      dir,
+    );
+
+    const sealed = await sealDeliveryEnvelope({
+      senderPrivateJwk: verifier.privateJwk,
+      senderPublicJwk: verifier.publicJwk,
+      senderDid: verifier.did,
+      recipientManifest: holderManifest,
+      docId: 'vp-req-1',
+      contentType: 'application/json',
+      payload: {
+        kind: 'oid4vp.request',
+        protocol: 'openid4vp-v1-signed',
+        client_id: 'web-origin:https://verifier.example.jp',
+        nonce: 'bound-nonce-xyz',
+        signed_request_jwt: 'header.payload.sig',
+        dcql_query_json: JSON.stringify({
+          credentials: [
+            {
+              id: 'mdl',
+              format: 'mso_mdoc',
+              meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+              claims: [{ path: ['org.iso.18013.5.1', 'age_over_20'] }],
+            },
+          ],
+        }),
+      },
+    });
+
+    // Mock relay fetch for challenge + delegated auth session + inbox
+    const mockFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('/challenge')) {
+        return new Response(JSON.stringify({ nonce: 'n1', expires_at: Math.floor(Date.now() / 1000) + 60 }), { status: 200 });
+      }
+      if (s.endsWith('/auth/session')) {
+        return new Response(
+          JSON.stringify({ token: 'tok1', delegation_digest: digest, scopes: ['inbox:read'], expires_in_ms: 300_000 }),
+          { status: 200 },
+        );
+      }
+      if (s.includes('/inbox')) {
+        return new Response(
+          JSON.stringify({
+            recipient_did: holderPrincipal.did,
+            recipient_bucket: '0'.repeat(64),
+            items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope, received_at: Math.floor(Date.now() / 1000) }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const mcp = createSendMcpHandler({ profileName: 'holder-bot', baseDir: dir, fetchImpl: mockFetch });
+    const openResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'send_open_envelope', arguments: { envelope_id: sealed.envelopeId } },
+    });
+    assert.equal(openResp.error, undefined);
+    const body = JSON.parse(openResp.result.content[0].text);
+    assert.ok(body.oid4vp_triage);
+    assert.equal(body.oid4vp_triage.policy_valid, true);
+    assert.equal(body.oid4vp_triage.escalation_required, true);
+    assert.equal(body.oid4vp_triage.action_hint, 'escalate_to_mobile_digital_credentials_api');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

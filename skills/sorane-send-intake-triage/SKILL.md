@@ -29,5 +29,6 @@ Use this skill when acting as an organizational first-line intake AI agent revie
    - Separate objective validation defects from discretionary judgment calls.
 4. **Action Routing**:
    - **Defects found**: Prepare a concise `validation_report` / `clarification_request` listing each missing or mismatched field. If `require_human_countersign_for` applies, create a draft for human review.
+   - **Identity verification needed (`oid4vp.request` / `oid4vp.response`)**: Follow `sorane-send-oid4vp-verifier` — request only minimal DCQL claims via `send_create_oid4vp_request`, verify responses with `trusted_iaca_pems` via `send_verify_oid4vp_response`, and never request or expose raw Individual Numbers (My Number) into LLM context.
    - **Validation passed**: Escalate via `handoff` to the assigned human duty officer (`duty_officer` bucket) with a summary of verified sender identity, delegation proof, and `doc_sha256`.
-5. **Audit Trail**: Preserve all `audit_seq` numbers and `agent_intake` receipt VCs for downstream compliance auditing.
+5. **Audit Trail**: Preserve all `audit_seq` numbers (`open`, `oid4vp_request`, `oid4vp_verify`, `statutory_guard_blocked`) and `agent_intake` receipt VCs for downstream compliance auditing.

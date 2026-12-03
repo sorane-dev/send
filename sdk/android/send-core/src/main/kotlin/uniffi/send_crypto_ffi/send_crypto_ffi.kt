@@ -776,6 +776,20 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -815,7 +829,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_method_chunkencryptorsession_finish(`ptr`: Pointer,`filename`: RustBuffer.ByValue,`mimeType`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_assemble_cose_sign1(`protectedBytes`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,`rawSignature`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest(`identityJson`: RustBuffer.ByValue,`seq`: Long,`relaysJson`: RustBuffer.ByValue,`nowSec`: Long,`ttlSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest_with_agents(`identityJson`: RustBuffer.ByValue,`seq`: Long,`relaysJson`: RustBuffer.ByValue,`agentSigningKeysJson`: RustBuffer.ByValue,`extraEncryptionKeysJson`: RustBuffer.ByValue,`nowSec`: Long,`ttlSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_build_oid4vp_mdoc_transcript(`clientId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`jwkThumbprint`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -833,11 +851,17 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_inspect_identity(`identityJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(`principalIdentityJson`: RustBuffer.ByValue,`subjectJson`: RustBuffer.ByValue,`validFromMs`: Long,`validUntilMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_issue_approval_attestation_json(`principalIdentityJson`: RustBuffer.ByValue,`recipientDid`: RustBuffer.ByValue,`docSha256Hex`: RustBuffer.ByValue,`delegationDigestHex`: RustBuffer.ByValue,`approvedAtSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_issue_delivery_receipt(`identityJson`: RustBuffer.ByValue,`receiptType`: RustBuffer.ByValue,`subjectJson`: RustBuffer.ByValue,`createdIso`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_key_hash_from_did_str(`did`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_open_envelope(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(`alg`: Long,`kid`: RustBuffer.ByValue,`externalAad`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -845,6 +869,10 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_send_crypto_ffi_fn_func_validate_oid4vp_dcql_policy(`dcqlJson`: RustBuffer.ByValue,`isSignedRequest`: Byte,`statutoryBasis`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_verify_agent_delegation_json(`delegationVcJson`: RustBuffer.ByValue,`nowMs`: Long,`expectedPrincipalDid`: RustBuffer.ByValue,`expectedActorDid`: RustBuffer.ByValue,`expectedSigningKeyId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_send_crypto_ffi_fn_func_verify_approval_attestation_json(`approvalJson`: RustBuffer.ByValue,`principalDid`: RustBuffer.ByValue,`recipientDid`: RustBuffer.ByValue,`docSha256Hex`: RustBuffer.ByValue,`delegationDigestHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_send_crypto_ffi_fn_func_verify_contact_card_json(`cardJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_send_crypto_ffi_fn_func_verify_delivery_receipt(`vcJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -975,7 +1003,11 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_send_crypto_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_send_crypto_ffi_checksum_func_assemble_cose_sign1(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript(
     ): Short
@@ -993,17 +1025,27 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_inspect_identity(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_issue_delivery_receipt(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_key_hash_from_did_str(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_open_envelope(
     ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(
+    ): Short
     fun uniffi_send_crypto_ffi_checksum_func_seal_envelope(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_sign_challenge(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json(
+    ): Short
+    fun uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json(
     ): Short
     fun uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json(
     ): Short
@@ -1052,7 +1094,13 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_send_crypto_ffi_checksum_func_assemble_cose_sign1() != 4233.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest() != 64034.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_build_and_sign_manifest_with_agents() != 20532.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_build_oid4vp_mdoc_transcript() != 6220.toShort()) {
@@ -1079,6 +1127,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_inspect_identity() != 18336.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_issue_agent_delegation_json() != 35060.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_issue_approval_attestation_json() != 52525.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_issue_delivery_receipt() != 56202.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1088,6 +1142,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_send_crypto_ffi_checksum_func_open_envelope() != 34986.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 25157.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 49205.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1095,6 +1152,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_validate_oid4vp_dcql_policy() != 17353.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_verify_agent_delegation_json() != 10176.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_send_crypto_ffi_checksum_func_verify_approval_attestation_json() != 25987.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_send_crypto_ffi_checksum_func_verify_contact_card_json() != 17605.toShort()) {
@@ -1192,6 +1255,29 @@ object NoPointer
 /**
  * @suppress
  */
+public object FfiConverterUInt: FfiConverter<UInt, Int> {
+    override fun lift(value: Int): UInt {
+        return value.toUInt()
+    }
+
+    override fun read(buf: ByteBuffer): UInt {
+        return lift(buf.getInt())
+    }
+
+    override fun lower(value: UInt): Int {
+        return value.toInt()
+    }
+
+    override fun allocationSize(value: UInt) = 4UL
+
+    override fun write(value: UInt, buf: ByteBuffer) {
+        buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterULong: FfiConverter<ULong, Long> {
     override fun lift(value: Long): ULong {
         return value.toULong()
@@ -1209,6 +1295,29 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 
     override fun write(value: ULong, buf: ByteBuffer) {
         buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterLong: FfiConverter<Long, Long> {
+    override fun lift(value: Long): Long {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Long {
+        return buf.getLong()
+    }
+
+    override fun lower(value: Long): Long {
+        return value
+    }
+
+    override fun allocationSize(value: Long) = 8UL
+
+    override fun write(value: Long, buf: ByteBuffer) {
+        buf.putLong(value)
     }
 }
 
@@ -1896,6 +2005,38 @@ public object FfiConverterTypeChunkEncryptorSession: FfiConverter<ChunkEncryptor
 
 
 
+data class CoseSign1Tbs (
+    var `protectedBytes`: kotlin.ByteArray, 
+    var `sigStructure`: kotlin.ByteArray
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCoseSign1Tbs: FfiConverterRustBuffer<CoseSign1Tbs> {
+    override fun read(buf: ByteBuffer): CoseSign1Tbs {
+        return CoseSign1Tbs(
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: CoseSign1Tbs) = (
+            FfiConverterByteArray.allocationSize(value.`protectedBytes`) +
+            FfiConverterByteArray.allocationSize(value.`sigStructure`)
+    )
+
+    override fun write(value: CoseSign1Tbs, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`protectedBytes`, buf)
+            FfiConverterByteArray.write(value.`sigStructure`, buf)
+    }
+}
+
+
+
 data class DcqlClaimRecord (
     var `namespace`: kotlin.String, 
     var `claimName`: kotlin.String
@@ -1923,6 +2064,38 @@ public object FfiConverterTypeDcqlClaimRecord: FfiConverterRustBuffer<DcqlClaimR
     override fun write(value: DcqlClaimRecord, buf: ByteBuffer) {
             FfiConverterString.write(value.`namespace`, buf)
             FfiConverterString.write(value.`claimName`, buf)
+    }
+}
+
+
+
+data class DelegationIssueResult (
+    var `delegationVcJson`: kotlin.String, 
+    var `delegationDigest`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDelegationIssueResult: FfiConverterRustBuffer<DelegationIssueResult> {
+    override fun read(buf: ByteBuffer): DelegationIssueResult {
+        return DelegationIssueResult(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DelegationIssueResult) = (
+            FfiConverterString.allocationSize(value.`delegationVcJson`) +
+            FfiConverterString.allocationSize(value.`delegationDigest`)
+    )
+
+    override fun write(value: DelegationIssueResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`delegationVcJson`, buf)
+            FfiConverterString.write(value.`delegationDigest`, buf)
     }
 }
 
@@ -2107,6 +2280,58 @@ public object FfiConverterTypeStatutoryBasisRecord: FfiConverterRustBuffer<Statu
             FfiConverterString.write(value.`provision`, buf)
             FfiConverterString.write(value.`purpose`, buf)
             FfiConverterString.write(value.`authorizedVerifierId`, buf)
+    }
+}
+
+
+
+data class VerifiedDelegationFfi (
+    var `delegationDigest`: kotlin.String, 
+    var `principalDid`: kotlin.String, 
+    var `actorDid`: kotlin.String, 
+    var `signingKeyId`: kotlin.String, 
+    var `agentLabel`: kotlin.String, 
+    var `scopes`: List<kotlin.String>, 
+    var `depth`: kotlin.UInt
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer<VerifiedDelegationFfi> {
+    override fun read(buf: ByteBuffer): VerifiedDelegationFfi {
+        return VerifiedDelegationFfi(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: VerifiedDelegationFfi) = (
+            FfiConverterString.allocationSize(value.`delegationDigest`) +
+            FfiConverterString.allocationSize(value.`principalDid`) +
+            FfiConverterString.allocationSize(value.`actorDid`) +
+            FfiConverterString.allocationSize(value.`signingKeyId`) +
+            FfiConverterString.allocationSize(value.`agentLabel`) +
+            FfiConverterSequenceString.allocationSize(value.`scopes`) +
+            FfiConverterUInt.allocationSize(value.`depth`)
+    )
+
+    override fun write(value: VerifiedDelegationFfi, buf: ByteBuffer) {
+            FfiConverterString.write(value.`delegationDigest`, buf)
+            FfiConverterString.write(value.`principalDid`, buf)
+            FfiConverterString.write(value.`actorDid`, buf)
+            FfiConverterString.write(value.`signingKeyId`, buf)
+            FfiConverterString.write(value.`agentLabel`, buf)
+            FfiConverterSequenceString.write(value.`scopes`, buf)
+            FfiConverterUInt.write(value.`depth`, buf)
     }
 }
 
@@ -2389,6 +2614,34 @@ public object FfiConverterOptionalSequenceTypeDcqlClaimRecord: FfiConverterRustB
 /**
  * @suppress
  */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>> {
     override fun read(buf: ByteBuffer): List<kotlin.ByteArray> {
         val len = buf.getInt()
@@ -2494,11 +2747,38 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
         }
     }
 }
+        /**
+         * Assembles a `COSE_Sign1` (Tag 18) from `prepare_cose_sign1_tbs` output and a raw signature.
+         */
+    @Throws(CryptoFfiException::class) fun `assembleCoseSign1`(`protectedBytes`: kotlin.ByteArray, `payload`: kotlin.ByteArray, `rawSignature`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_assemble_cose_sign1(
+        FfiConverterByteArray.lower(`protectedBytes`),FfiConverterByteArray.lower(`payload`),FfiConverterByteArray.lower(`rawSignature`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `buildAndSignManifest`(`identityJson`: kotlin.String, `seq`: kotlin.ULong, `relaysJson`: kotlin.String, `nowSec`: kotlin.ULong, `ttlSec`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest(
         FfiConverterString.lower(`identityJson`),FfiConverterULong.lower(`seq`),FfiConverterString.lower(`relaysJson`),FfiConverterULong.lower(`nowSec`),FfiConverterULong.lower(`ttlSec`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Builds and signs a v2 `EndpointManifest` including delegated AI agent signing keys
+         * and optional `agent_delegate` encryption keys from a mobile Principal wallet.
+         */
+    @Throws(CryptoFfiException::class) fun `buildAndSignManifestWithAgents`(`identityJson`: kotlin.String, `seq`: kotlin.ULong, `relaysJson`: kotlin.String, `agentSigningKeysJson`: kotlin.String, `extraEncryptionKeysJson`: kotlin.String?, `nowSec`: kotlin.ULong, `ttlSec`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_build_and_sign_manifest_with_agents(
+        FfiConverterString.lower(`identityJson`),FfiConverterULong.lower(`seq`),FfiConverterString.lower(`relaysJson`),FfiConverterString.lower(`agentSigningKeysJson`),FfiConverterOptionalString.lower(`extraEncryptionKeysJson`),FfiConverterULong.lower(`nowSec`),FfiConverterULong.lower(`ttlSec`),_status)
 }
     )
     }
@@ -2584,6 +2864,32 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+        /**
+         * Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
+         */
+    @Throws(CryptoFfiException::class) fun `issueAgentDelegationJson`(`principalIdentityJson`: kotlin.String, `subjectJson`: kotlin.String, `validFromMs`: kotlin.ULong, `validUntilMs`: kotlin.ULong): DelegationIssueResult {
+            return FfiConverterTypeDelegationIssueResult.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_issue_agent_delegation_json(
+        FfiConverterString.lower(`principalIdentityJson`),FfiConverterString.lower(`subjectJson`),FfiConverterULong.lower(`validFromMs`),FfiConverterULong.lower(`validUntilMs`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Issues a Principal-signed HITL `ApprovalAttestation` from an Android/iOS biometric wallet.
+         */
+    @Throws(CryptoFfiException::class) fun `issueApprovalAttestationJson`(`principalIdentityJson`: kotlin.String, `recipientDid`: kotlin.String, `docSha256Hex`: kotlin.String, `delegationDigestHex`: kotlin.String, `approvedAtSec`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_issue_approval_attestation_json(
+        FfiConverterString.lower(`principalIdentityJson`),FfiConverterString.lower(`recipientDid`),FfiConverterString.lower(`docSha256Hex`),FfiConverterString.lower(`delegationDigestHex`),FfiConverterULong.lower(`approvedAtSec`),_status)
+}
+    )
+    }
+    
+
     @Throws(CryptoFfiException::class) fun `issueDeliveryReceipt`(`identityJson`: kotlin.String, `receiptType`: kotlin.String, `subjectJson`: kotlin.String, `createdIso`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -2609,6 +2915,20 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_open_envelope(
         FfiConverterByteArray.lower(`coseBytes`),FfiConverterString.lower(`recipientIdentityJson`),FfiConverterOptionalString.lower(`docSha256`),FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Builds the COSE protected header and `Sig_structure` so hardware keys
+         * (iOS Secure Enclave / Android Keystore) can sign externally.
+         */
+    @Throws(CryptoFfiException::class) fun `prepareCoseSign1Tbs`(`alg`: kotlin.Long, `kid`: kotlin.String, `externalAad`: kotlin.ByteArray, `payload`: kotlin.ByteArray): CoseSign1Tbs {
+            return FfiConverterTypeCoseSign1Tbs.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(
+        FfiConverterLong.lower(`alg`),FfiConverterString.lower(`kid`),FfiConverterByteArray.lower(`externalAad`),FfiConverterByteArray.lower(`payload`),_status)
 }
     )
     }
@@ -2642,6 +2962,31 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
+
+        /**
+         * Verifies a Profile E `AgentDelegationCredential` (including re-delegation monotonic attenuation).
+         */
+    @Throws(CryptoFfiException::class) fun `verifyAgentDelegationJson`(`delegationVcJson`: kotlin.String, `nowMs`: kotlin.ULong, `expectedPrincipalDid`: kotlin.String?, `expectedActorDid`: kotlin.String?, `expectedSigningKeyId`: kotlin.String?): VerifiedDelegationFfi {
+            return FfiConverterTypeVerifiedDelegationFfi.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_agent_delegation_json(
+        FfiConverterString.lower(`delegationVcJson`),FfiConverterULong.lower(`nowMs`),FfiConverterOptionalString.lower(`expectedPrincipalDid`),FfiConverterOptionalString.lower(`expectedActorDid`),FfiConverterOptionalString.lower(`expectedSigningKeyId`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Verifies a Principal-signed HITL `ApprovalAttestation`.
+         */
+    @Throws(CryptoFfiException::class) fun `verifyApprovalAttestationJson`(`approvalJson`: kotlin.String, `principalDid`: kotlin.String, `recipientDid`: kotlin.String, `docSha256Hex`: kotlin.String?, `delegationDigestHex`: kotlin.String)
+        = 
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_send_crypto_ffi_fn_func_verify_approval_attestation_json(
+        FfiConverterString.lower(`approvalJson`),FfiConverterString.lower(`principalDid`),FfiConverterString.lower(`recipientDid`),FfiConverterOptionalString.lower(`docSha256Hex`),FfiConverterString.lower(`delegationDigestHex`),_status)
+}
+    
     
 
     @Throws(CryptoFfiException::class) fun `verifyContactCardJson`(`cardJson`: kotlin.String)

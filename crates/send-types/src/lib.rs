@@ -277,6 +277,10 @@ pub enum DelegationScope {
     ThreadPostAcceptance,
     #[serde(rename = "notification:read")]
     NotificationRead,
+    #[serde(rename = "oid4vp:request")]
+    Oid4vpRequest,
+    #[serde(rename = "oid4vp:verify")]
+    Oid4vpVerify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -411,6 +415,8 @@ pub struct DeliveryPayload {
     pub body: DeliveryBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<ActorClaim>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -742,6 +748,10 @@ pub struct DelegationConstraints {
     pub require_human_countersign_for: Vec<DelegationScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delegation_depth: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_statutory_individual_number: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_oid4vp_claims: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -831,6 +841,9 @@ pub enum OrgOpenAuditAction {
     Ack,
     ThreadPost,
     PolicyDenied,
+    Oid4vpRequest,
+    Oid4vpVerify,
+    StatutoryGuardBlocked,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
