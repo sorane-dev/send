@@ -434,10 +434,10 @@ theorem proxy_establish_requires_target_and_scope (vc : ProxyChannelDelegation)
   unfold verifyProxyChannelEstablish
   rcases hbad with hsig | hscope | hactor | htarget | hexp | hpkey
   · simp [hsig]
-  · simp [hscope]
+  · rw [hscope]; simp
   · have h : (vc.actorDid == actorDid) = false := beq_false_of_ne hactor
     simp [h]
-  · simp [htarget]
+  · rw [htarget]; simp
   · have h : ¬ (now < vc.validUntil) := Nat.not_lt.mpr hexp
     simp [h]
   · simp [hpkey]
