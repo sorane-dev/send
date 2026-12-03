@@ -119,9 +119,8 @@ func statusWord(of response: Data) throws -> Int {
     guard response.count >= 2 else {
         throw PhysicalCardReadError(reason: .invalidCardData)
     }
-    let sw1 = Int(response[response.count - 2])
-    let sw2 = Int(response[response.count - 1])
-    return (sw1 << 8) | sw2
+    let tail = Array(response.suffix(2))
+    return (Int(tail[0]) << 8) | Int(tail[1])
 }
 
 extension CardTransport {
@@ -172,8 +171,7 @@ extension CardTransport {
             var cmd = Data([0x00, 0xB0, high, low, 0x00])
             var response = try exchange(cmd)
             var requested = 256
-            if (try statusWord(of: response) >> 8) == 0x6C {
-                let le = response[response.count - 1]
+            if (try statusWord(of: response) >> 8) == 0x6C, let le = response.last {
                 cmd[4] = le
                 requested = le == 0 ? 256 : Int(le)
                 response = try exchange(cmd)
