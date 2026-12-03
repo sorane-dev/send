@@ -3,6 +3,10 @@ package dev.sorane.send
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import uniffi.send_crypto_ffi.keyHashFromDidStr
+import uniffi.send_crypto_ffi.verifyKeySuccessionJson
 
 @Serializable
 data class TofuEntry(
@@ -41,6 +45,26 @@ class TofuVault(
             keyHash = keyHash,
             relays = mergedRelays,
         )
+        entries[alias] = updated
+        return updated
+    }
+
+    fun applyKeySuccession(alias: String, certJson: String): TofuEntry {
+        verifyKeySuccessionJson(certJson)
+        val obj = Json.parseToJsonElement(certJson).jsonObject
+        val oldDid = obj["old_did"]?.jsonPrimitive?.content
+            ?: throw SendException("Invalid KeySuccessionCert JSON: missing old_did")
+        val newDid = obj["new_did"]?.jsonPrimitive?.content
+            ?: throw SendException("Invalid KeySuccessionCert JSON: missing new_did")
+        val existing = entries[alias]
+            ?: throw SendException("No TOFU entry for $alias")
+        if (existing.did != oldDid) {
+            throw SendException(
+                "TOFU key mismatch for $alias: pinned ${existing.did}, got $oldDid"
+            )
+        }
+        val newHash = keyHashFromDidStr(newDid)
+        val updated = existing.copy(did = newDid, keyHash = newHash)
         entries[alias] = updated
         return updated
     }
