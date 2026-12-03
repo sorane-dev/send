@@ -90,7 +90,7 @@ class SendClient(
                 RelayEndpoint(
                     priority = 1,
                     url = relayBase,
-                    provider = "sorane-android",
+                    provider = "custom",
                 )
             )
         )
@@ -321,7 +321,7 @@ class SendClient(
         )
         val vcJson = issueDeliveryReceipt(
             identityJson = recipient.identityJson,
-            receiptType = "DeliveryReceiptCredential",
+            receiptType = "RecipientReceiptCredential",
             subjectJson = subjectJson,
             createdIso = nowIso,
         )
@@ -403,8 +403,9 @@ class SendClient(
             val trimmed = domain.trim().removePrefix("web:")
             val url = "https://$trimmed/.well-known/sorane-send.json"
             SsrfGuard.validateHttpsUrl(url)
+            val ssrfClient = httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
             val req = Request.Builder().url(url).get().build()
-            val descStr = httpClient.newCall(req).execute().use { resp ->
+            val descStr = ssrfClient.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw RelayStatusException(resp.code, text)
@@ -429,6 +430,7 @@ class SendClient(
             throw QuarantinedException()
         }
 
+        val isSenderHosted = (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) == BlobHostingMode.SENDER_HOSTED
         val downloadUrl = when (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) {
             BlobHostingMode.SENDER_HOSTED -> {
                 val raw = blobRef.blobUrl
@@ -455,7 +457,12 @@ class SendClient(
             }
         }
 
-        val encBytes = httpClient.newCall(Request.Builder().url(downloadUrl).get().build())
+        val dlClient = if (isSenderHosted) {
+            httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
+        } else {
+            httpClient
+        }
+        val encBytes = dlClient.newCall(Request.Builder().url(downloadUrl).get().build())
             .execute()
             .use { resp ->
                 if (!resp.isSuccessful) {

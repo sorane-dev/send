@@ -154,7 +154,10 @@ pub fn prepare_cose_sign1_tbs(
 ) -> Result<CoseSign1Tbs, CryptoFfiError> {
     let protected_bytes = encode_cbor(&Value::Map(vec![
         (Value::Integer(1.into()), Value::Integer(alg.into())),
-        (Value::Integer(4.into()), Value::Text(kid.to_string())),
+        (
+            Value::Integer(4.into()),
+            Value::Bytes(kid.as_bytes().to_vec()),
+        ),
     ]))
     .map_err(send_crypto::cose::CoseError::from)?;
     let sig_structure = encode_cbor(&Value::Array(vec![

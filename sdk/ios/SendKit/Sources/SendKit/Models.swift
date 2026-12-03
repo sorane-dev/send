@@ -5,6 +5,7 @@ public enum SendClientError: Error, LocalizedError, Equatable {
     case relayStatus(status: Int, body: String)
     case malformedResponse(String)
     case unsafeURL(String)
+    case quarantined
     case tofuKeyMismatch(alias: String, expected: String, actual: String)
     case ffiError(String)
     case encodingError(String)
@@ -18,6 +19,8 @@ public enum SendClientError: Error, LocalizedError, Equatable {
             return "Malformed relay response: \(msg)"
         case let .unsafeURL(msg):
             return "Unsafe URL rejected: \(msg)"
+        case .quarantined:
+            return "Blob quarantined: sender trust level below policy"
         case let .tofuKeyMismatch(alias, expected, actual):
             return "TOFU key mismatch for \(alias): pinned \(expected), got \(actual)"
         case let .ffiError(msg):
@@ -27,6 +30,35 @@ public enum SendClientError: Error, LocalizedError, Equatable {
         case let .unsupportedPlatform(msg):
             return "Unsupported on this OS version: \(msg)"
         }
+    }
+}
+
+public enum TrustLevel: String, Codable, Equatable, Sendable {
+    case unknown
+    case unverified
+    case tofu
+    case verified
+
+    public var rank: Int {
+        switch self {
+        case .unknown: return 0
+        case .unverified: return 1
+        case .tofu: return 2
+        case .verified: return 3
+        }
+    }
+}
+
+public struct PullPolicy: Equatable, Sendable {
+    public let quarantineUnknownSenders: Bool
+    public let minTrustLevel: TrustLevel
+
+    public init(
+        quarantineUnknownSenders: Bool = true,
+        minTrustLevel: TrustLevel = .tofu
+    ) {
+        self.quarantineUnknownSenders = quarantineUnknownSenders
+        self.minTrustLevel = minTrustLevel
     }
 }
 
@@ -61,11 +93,33 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
         self.body = body
         self.expiresAt = expiresAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        let filename = try container.decodeIfPresent(String.self, forKey: .filename)
+        let expiresAt = try container.decodeIfPresent(UInt64.self, forKey: .expiresAt)
+        var body = try container.decode(DeliveryBody.self, forKey: .body)
+
+        // Interoperate with send-types / Android wire format where oid4vp payloads are carried in DeliveryBody.text JSON.
+        if case let .text(rawJson) = body, let data = rawJson.data(using: .utf8) {
+            if kind == "oid4vp.request", let req = try? JSONDecoder().decode(Oid4vpRequestPayload.self, from: data) {
+                body = .oid4vpRequest(req)
+            } else if kind == "oid4vp.response", let resp = try? JSONDecoder().decode(Oid4vpResponsePayload.self, from: data) {
+                body = .oid4vpResponse(resp)
+            }
+        }
+
+        self.kind = kind
+        self.filename = filename
+        self.body = body
+        self.expiresAt = expiresAt
+    }
 }
 
 public enum DeliveryBody: Codable, Equatable, Sendable {
     case text(String)
-    case inline(dataB64: String, sha256: String, mimeType: String?)
+    case inline(bytesB64: String)
     case blob(BlobRef)
     case oid4vpRequest(Oid4vpRequestPayload)
     case oid4vpResponse(Oid4vpResponsePayload)
@@ -74,9 +128,8 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case type
         case text
+        case bytesB64 = "bytes_b64"
         case dataB64 = "data_b64"
-        case sha256
-        case mimeType = "mime_type"
         case blobRef = "blob_ref"
         case protocolName = "protocol"
         case nonce
@@ -96,10 +149,12 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
             let text = try container.decode(String.self, forKey: .text)
             self = .text(text)
         case "inline":
-            let b64 = try container.decode(String.self, forKey: .dataB64)
-            let sha = try container.decode(String.self, forKey: .sha256)
-            let mime = try container.decodeIfPresent(String.self, forKey: .mimeType)
-            self = .inline(dataB64: b64, sha256: sha, mimeType: mime)
+            if let b64 = try container.decodeIfPresent(String.self, forKey: .bytesB64) {
+                self = .inline(bytesB64: b64)
+            } else {
+                let b64 = try container.decode(String.self, forKey: .dataB64)
+                self = .inline(bytesB64: b64)
+            }
         case "blob":
             let ref = try container.decode(BlobRef.self, forKey: .blobRef)
             self = .blob(ref)
@@ -144,29 +199,26 @@ public enum DeliveryBody: Codable, Equatable, Sendable {
         case let .text(text):
             try container.encode("text", forKey: .type)
             try container.encode(text, forKey: .text)
-        case let .inline(dataB64, sha256, mimeType):
+        case let .inline(bytesB64):
             try container.encode("inline", forKey: .type)
-            try container.encode(dataB64, forKey: .dataB64)
-            try container.encode(sha256, forKey: .sha256)
-            try container.encodeIfPresent(mimeType, forKey: .mimeType)
+            try container.encode(bytesB64, forKey: .bytesB64)
         case let .blob(ref):
             try container.encode("blob", forKey: .type)
             try container.encode(ref, forKey: .blobRef)
         case let .oid4vpRequest(req):
-            try container.encode("oid4vp.request", forKey: .type)
-            try container.encode(req.protocolName, forKey: .protocolName)
-            try container.encode(req.nonce, forKey: .nonce)
-            try container.encode(req.clientId, forKey: .clientId)
-            try container.encode(try AnyCodableValue.fromJsonString(req.dcqlQueryJson), forKey: .dcqlQuery)
-            try container.encodeIfPresent(req.signedRequestJwt, forKey: .signedRequestJwt)
-            if let jwkJson = req.ephemeralPublicJwkJson {
-                try container.encode(try AnyCodableValue.fromJsonString(jwkJson), forKey: .ephemeralPublicJwk)
+            let jsonData = try JSONEncoder().encode(req)
+            guard let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                throw SendClientError.encodingError("Failed to encode Oid4vpRequestPayload")
             }
-            try container.encodeIfPresent(req.statutoryBasis, forKey: .statutoryBasis)
+            try container.encode("text", forKey: .type)
+            try container.encode(jsonStr, forKey: .text)
         case let .oid4vpResponse(resp):
-            try container.encode("oid4vp.response", forKey: .type)
-            try container.encode(resp.protocolName, forKey: .protocolName)
-            try container.encode(try AnyCodableValue.fromJsonString(resp.credentialJson), forKey: .credential)
+            let jsonData = try JSONEncoder().encode(resp)
+            guard let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                throw SendClientError.encodingError("Failed to encode Oid4vpResponsePayload")
+            }
+            try container.encode("text", forKey: .type)
+            try container.encode(jsonStr, forKey: .text)
         case let .json(type):
             try container.encode(type, forKey: .type)
         }

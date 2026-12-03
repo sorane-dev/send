@@ -26,6 +26,27 @@ private final class MockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private func readRequestBody(_ req: URLRequest) -> Data {
+    if let body = req.httpBody {
+        return body
+    }
+    guard let stream = req.httpBodyStream else {
+        return Data()
+    }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    let bufSize = 4096
+    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
+    defer { buf.deallocate() }
+    while stream.hasBytesAvailable {
+        let read = stream.read(buf, maxLength: bufSize)
+        if read <= 0 { break }
+        data.append(buf, count: read)
+    }
+    return data
+}
+
 final class SendClientTests: XCTestCase {
     private func makeMockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -102,7 +123,7 @@ final class SendClientTests: XCTestCase {
 
             if method == "PUT", path.hasPrefix("/manifests/") {
                 let bucket = String(path.dropFirst("/manifests/".count))
-                storedManifests[bucket] = req.httpBody ?? Data()
+                storedManifests[bucket] = readRequestBody(req)
                 return ok(Data("{}".utf8))
             }
             if method == "GET", path.hasPrefix("/manifests/") {
@@ -111,7 +132,7 @@ final class SendClientTests: XCTestCase {
             }
             if method == "POST", path == "/submit" {
                 let eid = String(format: "%064x", storedEnvelopes.count + 1)
-                storedEnvelopes.append((eid, req.httpBody ?? Data()))
+                storedEnvelopes.append((eid, readRequestBody(req)))
                 return ok(Data("{\"envelope_id\":\"\(eid)\"}".utf8))
             }
             if method == "GET", path == "/challenge" {
@@ -133,6 +154,8 @@ final class SendClientTests: XCTestCase {
                 return ok(data)
             }
             if method == "POST", path == "/inbox/ack" {
+                let bodyStr = String(data: readRequestBody(req), encoding: .utf8) ?? ""
+                XCTAssertTrue(bodyStr.contains("RecipientReceiptCredential"))
                 return ok(Data("{\"acked\":1}".utf8))
             }
 
@@ -172,9 +195,10 @@ final class SendClientTests: XCTestCase {
         let inbox = try await client.fetchInbox(recipient: bob)
         XCTAssertEqual(inbox.count, 3)
         XCTAssertEqual(inbox[0].payload.body, .text("Hello iOS!"))
-        if case let .inline(dataB64, _, mimeType) = inbox[1].payload.body {
-            XCTAssertEqual(mimeType, "text/plain")
-            XCTAssertFalse(dataB64.isEmpty)
+        if case let .inline(bytesB64) = inbox[1].payload.body {
+            XCTAssertEqual(inbox[1].payload.filename, "note.txt")
+            XCTAssertEqual(inbox[1].contentType, "text/plain")
+            XCTAssertFalse(bytesB64.isEmpty)
         } else {
             XCTFail("Expected inline payload")
         }
@@ -185,6 +209,85 @@ final class SendClientTests: XCTestCase {
         }
 
         try await client.ackEnvelope(recipient: bob, envelopeId: inbox[0].envelopeId)
+    }
+
+    func testDownloadBlobQuarantineNonInterference() async throws {
+        let bob = try SendIdentity.generate()
+        var networkCalled = false
+        MockURLProtocol.handler = { req in
+            networkCalled = true
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession())
+        let blobRef = BlobRef(
+            blobId: String(repeating: "a", count: 64),
+            plainSha256: String(repeating: "b", count: 64),
+            blobKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            blobIv: "AAAAAAAAAAA",
+            filename: "secret.pdf",
+            mimeType: "application/pdf",
+            size: 10,
+            chunkSize: 10,
+            chunkCount: 1,
+            hostingMode: "sender_hosted",
+            blobUrl: "https://169.254.169.254/latest/meta-data/"
+        )
+        let policy = PullPolicy(quarantineUnknownSenders: true, minTrustLevel: .tofu)
+
+        do {
+            _ = try await client.downloadBlobFromRef(
+                recipient: bob,
+                blobRef: blobRef,
+                docId: "doc_q1",
+                policy: policy,
+                senderTrust: .unknown
+            )
+            XCTFail("Expected quarantined error")
+        } catch let err as SendClientError {
+            XCTAssertEqual(err, .quarantined)
+        }
+        XCTAssertFalse(networkCalled, "Quarantined download must not make any network request")
+    }
+
+    func testGetManifestRejectsTamperedManifest() async throws {
+        let bob = try SendIdentity.generate()
+        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession())
+        let validJson = try buildAndSignManifest(
+            identityJson: bob.identityJson,
+            seq: 1,
+            relaysJson: "[{\"priority\":1,\"url\":\"https://relay.example.com\",\"provider\":\"custom\"}]",
+            nowSec: UInt64(Date().timeIntervalSince1970),
+            ttlSec: 3600
+        )
+        let tamperedJson = validJson.replacingOccurrences(of: "https://relay.example.com", with: "https://evil.example.com")
+        MockURLProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(tamperedJson.utf8))
+        }
+        do {
+            _ = try await client.getManifestJson(keyHash: bob.keyHash)
+            XCTFail("Expected tampered manifest rejection")
+        } catch let err as SendClientError {
+            guard case .ffiError = err else {
+                XCTFail("Expected ffiError, got \(err)")
+                return
+            }
+        }
+    }
+
+    func testTofuVaultStoreRoundtrip() async throws {
+        let alice = try SendIdentity.generate()
+        let store = InMemoryTofuVaultStore()
+        let vault = TofuVault()
+        _ = try await vault.pinOrVerify(
+            alias: "alice",
+            did: alice.did,
+            keyHash: alice.keyHash,
+            relays: [RelayEndpoint(priority: 1, url: "https://relay.example.com", provider: "custom")]
+        )
+        try await store.save(vault, account: "default")
+        let loaded = try await store.load(account: "default")
+        let entry = await loaded?.get(alias: "alice")
+        XCTAssertEqual(entry?.keyHash, alice.keyHash)
     }
 
     func testStrictMyNumberPolicyAndX5ChainGuard() throws {

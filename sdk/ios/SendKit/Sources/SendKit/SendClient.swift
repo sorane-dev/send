@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
-#if canImport(CryptoKit)
-import CryptoKit
-#endif
 
 public final class SendClient: @unchecked Sendable {
     private let session: URLSession
@@ -56,7 +53,7 @@ public final class SendClient: @unchecked Sendable {
         ttlSec: UInt64 = 86_400 * 30
     ) async throws -> String {
         let nowSec = UInt64(Date().timeIntervalSince1970)
-        let relays = [RelayEndpoint(priority: 1, url: relayBase, provider: "sorane-ios")]
+        let relays = [RelayEndpoint(priority: 1, url: relayBase, provider: "custom")]
         let relaysData = try encoder.encode(relays)
         guard let relaysJson = String(data: relaysData, encoding: .utf8) else {
             throw SendClientError.encodingError("Failed to encode relays")
@@ -100,6 +97,12 @@ public final class SendClient: @unchecked Sendable {
         guard let json = String(data: data, encoding: .utf8) else {
             throw SendClientError.malformedResponse("Non-UTF8 manifest response")
         }
+        let nowSec = UInt64(Date().timeIntervalSince1970)
+        do {
+            try verifyManifest(manifestJson: json, nowSec: nowSec)
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
         return json
     }
 
@@ -126,12 +129,11 @@ public final class SendClient: @unchecked Sendable {
         filename: String,
         mimeType: String = "application/octet-stream"
     ) async throws -> SendResult {
-        let shaHex = sha256Hex(bytes)
         let b64 = encodeBase64UrlUnpadded(bytes)
         let payload = DeliveryPayload(
             kind: "inline",
             filename: filename,
-            body: .inline(dataB64: b64, sha256: shaHex, mimeType: mimeType)
+            body: .inline(bytesB64: b64)
         )
         return try await sendPayload(
             sender: sender,
@@ -150,7 +152,7 @@ public final class SendClient: @unchecked Sendable {
         return try await sendPayload(
             sender: sender,
             recipientKeyHash: recipientKeyHash,
-            contentType: "application/json",
+            contentType: "application/json; charset=utf-8",
             payload: payload
         )
     }
@@ -164,7 +166,7 @@ public final class SendClient: @unchecked Sendable {
         return try await sendPayload(
             sender: sender,
             recipientKeyHash: recipientKeyHash,
-            contentType: "application/json",
+            contentType: "application/json; charset=utf-8",
             payload: payload
         )
     }
@@ -328,7 +330,7 @@ public final class SendClient: @unchecked Sendable {
         do {
             vcJson = try issueDeliveryReceipt(
                 identityJson: recipient.identityJson,
-                receiptType: "DeliveryReceiptCredential",
+                receiptType: "RecipientReceiptCredential",
                 subjectJson: subjectJson,
                 createdIso: iso
             )
@@ -430,8 +432,17 @@ public final class SendClient: @unchecked Sendable {
         recipient: SendIdentity,
         blobRef: BlobRef,
         docId: String,
-        enforceSsrf: Bool = true
+        enforceSsrf: Bool = true,
+        policy: PullPolicy? = nil,
+        senderTrust: TrustLevel = .unknown
     ) async throws -> Data {
+        if let policy,
+           policy.quarantineUnknownSenders,
+           senderTrust.rank < policy.minTrustLevel.rank
+        {
+            throw SendClientError.quarantined
+        }
+
         let downloadUrlStr: String
         if blobRef.hostingMode == "sender_hosted" {
             guard let raw = blobRef.blobUrl else {
@@ -513,15 +524,6 @@ public final class SendClient: @unchecked Sendable {
             .sorted { $0.0 < $1.0 }
             .map(\.1)
         return sorted.isEmpty ? [relayBase] : sorted
-    }
-
-    private func sha256Hex(_ data: Data) -> String {
-        #if canImport(CryptoKit)
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
-        #else
-        return ""
-        #endif
     }
 
     private func encodeBase64UrlUnpadded(_ data: Data) -> String {

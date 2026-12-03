@@ -413,19 +413,19 @@ process.stdout.write(JSON.stringify({
 }));
 `
 	var out struct {
-		TSSenderDID     string                        `json:"ts_sender_did"`
-		TSSenderKH      string                        `json:"ts_sender_key_hash"`
-		TSRecDID        string                        `json:"ts_rec_did"`
-		TSManifestXWing send.EndpointManifest         `json:"ts_manifest_xwing"`
-		TSManifestP256  send.EndpointManifest         `json:"ts_manifest_p256"`
-		TSSealedXWing   string                        `json:"ts_sealed_xwing"`
-		TSSealedXWingID string                        `json:"ts_sealed_xwing_id"`
-		TSSealedP256    string                        `json:"ts_sealed_p256"`
-		TSBlobRef       send.BlobRef                  `json:"ts_blob_ref"`
-		TSBlobChunksB64 []string                      `json:"ts_blob_chunks_b64"`
-		TSPlainBlobB64  string                        `json:"ts_plain_blob_b64"`
+		TSSenderDID     string                         `json:"ts_sender_did"`
+		TSSenderKH      string                         `json:"ts_sender_key_hash"`
+		TSRecDID        string                         `json:"ts_rec_did"`
+		TSManifestXWing send.EndpointManifest          `json:"ts_manifest_xwing"`
+		TSManifestP256  send.EndpointManifest          `json:"ts_manifest_p256"`
+		TSSealedXWing   string                         `json:"ts_sealed_xwing"`
+		TSSealedXWingID string                         `json:"ts_sealed_xwing_id"`
+		TSSealedP256    string                         `json:"ts_sealed_p256"`
+		TSBlobRef       send.BlobRef                   `json:"ts_blob_ref"`
+		TSBlobChunksB64 []string                       `json:"ts_blob_chunks_b64"`
+		TSPlainBlobB64  string                         `json:"ts_plain_blob_b64"`
 		TSReceipt       send.DeliveryReceiptCredential `json:"ts_receipt"`
-		TSSuccession    send.KeySuccessionCert        `json:"ts_succession"`
+		TSSuccession    send.KeySuccessionCert         `json:"ts_succession"`
 	}
 
 	runNodeScript(t, root, script, map[string]any{

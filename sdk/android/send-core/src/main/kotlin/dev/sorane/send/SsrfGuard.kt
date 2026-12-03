@@ -1,14 +1,18 @@
 package dev.sorane.send
 
+import okhttp3.Dns
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
 
 /**
  * SSRF guard for outbound discovery and sender-hosted blob URLs.
- * Rejects non-HTTPS schemes, userinfo, non-default ports, and private/loopback/link-local IPs.
+ * Rejects non-HTTPS schemes, userinfo, non-default ports, and private/loopback/CGNAT/ULA/link-local IPs.
  */
 object SsrfGuard {
-    fun validateHttpsUrl(rawUrl: String) {
+    fun validateHttpsUrl(rawUrl: String): List<InetAddress> {
         val uri = try {
             URI(rawUrl)
         } catch (e: Exception) {
@@ -21,13 +25,13 @@ object SsrfGuard {
         if (uri.userInfo != null) {
             throw SendException("URL userinfo is not allowed")
         }
-        val host = uri.host?.lowercase()
+        val host = uri.host?.trimEnd('.')?.lowercase()
             ?: throw SendException("URL missing host: $rawUrl")
         if (uri.port != -1 && uri.port != 443) {
             throw SendException("Non-default HTTPS port is not allowed: ${uri.port}")
         }
-        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
-            throw SendException("Localhost/local domains are not allowed: $host")
+        if (isBlockedHostname(host)) {
+            throw SendException("Localhost/local/internal domains are not allowed: $host")
         }
 
         val addrs = try {
@@ -35,15 +39,95 @@ object SsrfGuard {
         } catch (e: Exception) {
             throw SendException("Failed to resolve host: $host", e)
         }
+        if (addrs.isEmpty()) {
+            throw SendException("Host resolved to no addresses: $host")
+        }
         for (addr in addrs) {
-            if (addr.isAnyLocalAddress ||
-                addr.isLoopbackAddress ||
-                addr.isLinkLocalAddress ||
-                addr.isSiteLocalAddress ||
-                addr.isMulticastAddress
-            ) {
+            if (isBlockedAddress(addr)) {
                 throw SendException("Private or loopback IP rejected: ${addr.hostAddress}")
             }
         }
+        return addrs.toList()
+    }
+
+    /**
+     * OkHttp [Dns] wrapper that validates every resolved IP before socket connect
+     * to mitigate DNS rebinding TOCTOU gaps.
+     */
+    fun createSafeDns(delegate: Dns = Dns.SYSTEM): Dns = Dns { hostname ->
+        val cleanHost = hostname.trimEnd('.').lowercase()
+        if (isBlockedHostname(cleanHost)) {
+            throw UnknownHostException("Blocked internal hostname: $hostname")
+        }
+        val addrs = delegate.lookup(hostname)
+        if (addrs.isEmpty()) {
+            throw UnknownHostException("No addresses resolved for: $hostname")
+        }
+        for (addr in addrs) {
+            if (isBlockedAddress(addr)) {
+                throw UnknownHostException("Blocked non-public IP ${addr.hostAddress} for $hostname")
+            }
+        }
+        addrs
+    }
+
+    internal fun isBlockedHostname(host: String): Boolean =
+        host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal")
+
+    internal fun isBlockedAddress(addr: InetAddress): Boolean {
+        if (addr.isAnyLocalAddress ||
+            addr.isLoopbackAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return true
+        }
+        return when (addr) {
+            is Inet4Address -> isBlockedIPv4(addr.address)
+            is Inet6Address -> isBlockedIPv6(addr.address)
+            else -> true
+        }
+    }
+
+    internal fun isBlockedIPv4(bytes: ByteArray): Boolean {
+        if (bytes.size != 4) return true
+        val a = bytes[0].toInt() and 0xFF
+        val b = bytes[1].toInt() and 0xFF
+        if (a == 0) return true                          // 0.0.0.0/8 (unspecified / current network)
+        if (a == 10) return true                         // 10.0.0.0/8 (private)
+        if (a == 100 && b in 64..127) return true        // 100.64.0.0/10 (CGNAT)
+        if (a == 127) return true                        // 127.0.0.0/8 (loopback)
+        if (a == 169 && b == 254) return true            // 169.254.0.0/16 (link-local / cloud metadata)
+        if (a == 172 && b in 16..31) return true         // 172.16.0.0/12 (private)
+        if (a == 192 && b == 168) return true            // 192.168.0.0/16 (private)
+        if (a >= 224) return true                        // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved)
+        return false
+    }
+
+    internal fun isBlockedIPv6(bytes: ByteArray): Boolean {
+        if (bytes.size != 16) return true
+        // :: (unspecified) or ::1 (loopback)
+        val prefixZero = (0 until 15).all { bytes[it].toInt() == 0 }
+        if (prefixZero && (bytes[15].toInt() == 0 || bytes[15].toInt() == 1)) return true
+        // ::ffff:0:0/96 (IPv4-mapped IPv6)
+        val mappedPrefix = (0 until 10).all { bytes[it].toInt() == 0 } &&
+            (bytes[10].toInt() and 0xFF) == 0xFF &&
+            (bytes[11].toInt() and 0xFF) == 0xFF
+        if (mappedPrefix) {
+            return isBlockedIPv4(bytes.copyOfRange(12, 16))
+        }
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        // fc00::/7 (Unique Local Address)
+        if ((b0 and 0xFE) == 0xFC) return true
+        // fe80::/10 (Link-Local)
+        if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+        // ff00::/8 (Multicast)
+        if (b0 == 0xFF) return true
+        return false
     }
 }

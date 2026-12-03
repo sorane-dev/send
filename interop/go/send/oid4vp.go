@@ -1,0 +1,1026 @@
+package send
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/fxamacker/cbor/v2"
+)
+
+// StatutoryBasis documents the legal authorization required before requesting
+// Japanese Individual Number (My Number) claims via OpenID4VP.
+type StatutoryBasis struct {
+	LawName              string `json:"law_name"`
+	Provision            string `json:"provision"`
+	Purpose              string `json:"purpose"`
+	AuthorizedVerifierID string `json:"authorized_verifier_id"`
+}
+
+func (b *StatutoryBasis) Validate() error {
+	if b == nil ||
+		strings.TrimSpace(b.LawName) == "" ||
+		strings.TrimSpace(b.Provision) == "" ||
+		strings.TrimSpace(b.Purpose) == "" ||
+		strings.TrimSpace(b.AuthorizedVerifierID) == "" {
+		return errors.New("send: statutory_basis fields must be non-empty")
+	}
+	return nil
+}
+
+// DCQLClaimSpec enumerates a single namespace + claim_name pair requested via DCQL.
+type DCQLClaimSpec struct {
+	Namespace string `json:"namespace"`
+	ClaimName string `json:"claim_name"`
+}
+
+// OID4VPRequestPayload matches Android / iOS / Rust / TypeScript wire format.
+type OID4VPRequestPayload struct {
+	Protocol               string          `json:"protocol"`
+	Nonce                  string          `json:"nonce"`
+	ClientID               string          `json:"client_id"`
+	DCQLQueryJSON          string          `json:"dcql_query_json"`
+	SignedRequestJWT       string          `json:"signed_request_jwt,omitempty"`
+	EphemeralPublicJWKJSON string          `json:"ephemeral_public_jwk_json,omitempty"`
+	StatutoryBasis         *StatutoryBasis `json:"statutory_basis,omitempty"`
+}
+
+// OID4VPResponsePayload carries the wallet's Digital Credential response JSON.
+type OID4VPResponsePayload struct {
+	Protocol       string `json:"protocol"`
+	CredentialJSON string `json:"credential_json"`
+}
+
+// VerifiedMdocDocument represents a cryptographically verified ISO 18013-5 mDOC document.
+type VerifiedMdocDocument struct {
+	DocType            string                    `json:"doc_type"`
+	Claims             map[string]map[string]any `json:"claims"`
+	IssuerCertChainDER [][]byte                  `json:"issuer_cert_chain_der"`
+	DeviceKeyJWK       *PublicJWK                `json:"device_key_jwk,omitempty"`
+	ValidFrom          string                    `json:"valid_from,omitempty"`
+	ValidUntil         string                    `json:"valid_until,omitempty"`
+}
+
+// EphemeralP256JWEKey holds a per-session ECDH-ES P-256 keypair for OpenID4VP JWE responses.
+type EphemeralP256JWEKey struct {
+	KID       string
+	PublicJWK PublicJWK
+	priv      *ecdh.PrivateKey
+}
+
+// GenerateEphemeralP256JWEKey generates a fresh ephemeral P-256 key for OpenID4VP JWE encryption.
+func GenerateEphemeralP256JWEKey(kid string) (*EphemeralP256JWEKey, error) {
+	if kid == "" {
+		kid = "send-oid4vp-1"
+	}
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	pubBytes := priv.PublicKey().Bytes()
+	if len(pubBytes) != 65 || pubBytes[0] != 0x04 {
+		return nil, errors.New("send: unexpected P-256 public key format")
+	}
+	return &EphemeralP256JWEKey{
+		KID: kid,
+		PublicJWK: PublicJWK{
+			Kty: "EC",
+			Crv: "P-256",
+			X:   base64.RawURLEncoding.EncodeToString(pubBytes[1:33]),
+			Y:   base64.RawURLEncoding.EncodeToString(pubBytes[33:65]),
+			Kid: kid,
+		},
+		priv: priv,
+	}, nil
+}
+
+// OID4VPVerifierSession binds expected_holder_did, expected_origin, bound_nonce,
+// ephemeral JWE key, and allowed_claims to a one-time verification session.
+type OID4VPVerifierSession struct {
+	SessionID         string
+	VerifierDID       string
+	ExpectedHolderDID string
+	ExpectedOrigin    string
+	ClientID          string
+	BoundNonce        string
+	EphemeralJWEKey   *EphemeralP256JWEKey
+	AllowedClaims     []DCQLClaimSpec
+	StatutoryBasis    *StatutoryBasis
+	ExpiresAt         int64
+	Consumed          bool
+}
+
+// IsIndividualNumberClaim returns true if claimName identifies Japanese My Number (Individual Number).
+func IsIndividualNumberClaim(claimName string) bool {
+	norm := strings.ToLower(strings.TrimSpace(claimName))
+	norm = strings.ReplaceAll(norm, "-", "_")
+	norm = strings.ReplaceAll(norm, ".", "_")
+	if idx := strings.LastIndex(norm, ":"); idx >= 0 {
+		norm = norm[idx+1:]
+	}
+	switch norm {
+	case "individual_number", "my_number", "mynumber", "personal_number", "kojin_bango":
+		return true
+	}
+	return strings.HasSuffix(norm, "_individual_number") || strings.HasSuffix(norm, "_my_number")
+}
+
+// BuildStrictDCQLQuery builds a data-minimized DCQL query enumerating only requested claims.
+// Requests including Individual Number are rejected unless statutoryBasis is valid.
+func BuildStrictDCQLQuery(queryID, docType string, claims []DCQLClaimSpec, statutoryBasis *StatutoryBasis) (string, error) {
+	if len(claims) == 0 {
+		return "", errors.New("send: dcql_query must explicitly list at least one claim")
+	}
+	for _, c := range claims {
+		if IsIndividualNumberClaim(c.ClaimName) {
+			if err := statutoryBasis.Validate(); err != nil {
+				return "", fmt.Errorf("send: individual_number claim requires explicit statutory_basis: %w", err)
+			}
+		}
+	}
+	dcqlClaims := make([]map[string]any, 0, len(claims))
+	for _, c := range claims {
+		dcqlClaims = append(dcqlClaims, map[string]any{
+			"path": []string{c.Namespace, c.ClaimName},
+		})
+	}
+	doc := map[string]any{
+		"credentials": []map[string]any{
+			{
+				"id":     queryID,
+				"format": "mso_mdoc",
+				"meta":   map[string]any{"doctype_value": docType},
+				"claims": dcqlClaims,
+			},
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ValidateDCQLPolicy validates a DCQL query on Verifier or Holder side:
+// rejects wildcard/empty claims and blocks Individual Number unless signed + valid statutoryBasis.
+func ValidateDCQLPolicy(dcqlJSON string, isSignedRequest bool, statutoryBasis *StatutoryBasis) ([]DCQLClaimSpec, error) {
+	var parsed struct {
+		Credentials []struct {
+			Claims []struct {
+				Path []any `json:"path"`
+			} `json:"claims"`
+		} `json:"credentials"`
+	}
+	if err := json.Unmarshal([]byte(dcqlJSON), &parsed); err != nil {
+		return nil, fmt.Errorf("send: invalid dcql_query JSON: %w", err)
+	}
+	if len(parsed.Credentials) == 0 {
+		return nil, errors.New("send: dcql_query missing non-empty credentials array")
+	}
+	var out []DCQLClaimSpec
+	for _, cred := range parsed.Credentials {
+		if len(cred.Claims) == 0 {
+			return nil, errors.New("send: dcql_query must explicitly specify non-empty claims")
+		}
+		for _, c := range cred.Claims {
+			if len(c.Path) < 2 {
+				return nil, errors.New("send: mdoc dcql claim path must contain [namespace, claim_name]")
+			}
+			ns, ok1 := c.Path[0].(string)
+			name, ok2 := c.Path[1].(string)
+			if !ok1 || !ok2 {
+				return nil, errors.New("send: dcql claim path entries must be strings")
+			}
+			if IsIndividualNumberClaim(name) {
+				if !isSignedRequest {
+					return nil, errors.New("send: individual_number cannot be requested in an unsigned OID4VP request")
+				}
+				if err := statutoryBasis.Validate(); err != nil {
+					return nil, fmt.Errorf("send: individual_number request rejected: %w", err)
+				}
+			}
+			out = append(out, DCQLClaimSpec{Namespace: ns, ClaimName: name})
+		}
+	}
+	return out, nil
+}
+
+// DeriveBoundNonce derives the SHA-256 session-bound nonce matching Rust & TypeScript byte-for-byte.
+func DeriveBoundNonce(verifierDID, expectedHolderDID, sessionID, saltHex string) string {
+	h := sha256.New()
+	h.Write([]byte("sorane.oid4vp.nonce.v1:"))
+	h.Write([]byte(verifierDID))
+	h.Write([]byte(":"))
+	h.Write([]byte(expectedHolderDID))
+	h.Write([]byte(":"))
+	h.Write([]byte(sessionID))
+	h.Write([]byte(":"))
+	h.Write([]byte(saltHex))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
+}
+
+func concatKDFSHA256(z, algID, apu, apv []byte, keyDataLenBits uint32) []byte {
+	h := sha256.New()
+	var u32 [4]byte
+	binary.BigEndian.PutUint32(u32[:], 1)
+	h.Write(u32[:])
+	h.Write(z)
+	binary.BigEndian.PutUint32(u32[:], uint32(len(algID)))
+	h.Write(u32[:])
+	h.Write(algID)
+	binary.BigEndian.PutUint32(u32[:], uint32(len(apu)))
+	h.Write(u32[:])
+	h.Write(apu)
+	binary.BigEndian.PutUint32(u32[:], uint32(len(apv)))
+	h.Write(u32[:])
+	h.Write(apv)
+	binary.BigEndian.PutUint32(u32[:], keyDataLenBits)
+	h.Write(u32[:])
+	return h.Sum(nil)[:keyDataLenBits/8]
+}
+
+// EncryptJWECompactECDHES encrypts plaintext as an OpenID4VP ECDH-ES + A256GCM compact JWE.
+func EncryptJWECompactECDHES(recipientJWK PublicJWK, plaintext []byte) (string, error) {
+	if recipientJWK.Kty != "EC" || recipientJWK.Crv != "P-256" {
+		return "", errors.New("send: expected EC P-256 recipient JWK")
+	}
+	xb, err := base64.RawURLEncoding.DecodeString(recipientJWK.X)
+	if err != nil || len(xb) != 32 {
+		return "", errors.New("send: invalid recipient JWK x")
+	}
+	yb, err := base64.RawURLEncoding.DecodeString(recipientJWK.Y)
+	if err != nil || len(yb) != 32 {
+		return "", errors.New("send: invalid recipient JWK y")
+	}
+	uncompressed := make([]byte, 65)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1:33], xb)
+	copy(uncompressed[33:65], yb)
+	peerPub, err := ecdh.P256().NewPublicKey(uncompressed)
+	if err != nil {
+		return "", err
+	}
+	ephPriv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	shared, err := ephPriv.ECDH(peerPub)
+	if err != nil {
+		return "", err
+	}
+	cek := concatKDFSHA256(shared, []byte("A256GCM"), nil, nil, 256)
+	defer clear(cek)
+
+	ephPubBytes := ephPriv.PublicKey().Bytes()
+	header := map[string]any{
+		"alg": "ECDH-ES",
+		"enc": "A256GCM",
+		"epk": map[string]any{
+			"kty": "EC",
+			"crv": "P-256",
+			"x":   base64.RawURLEncoding.EncodeToString(ephPubBytes[1:33]),
+			"y":   base64.RawURLEncoding.EncodeToString(ephPubBytes[33:65]),
+		},
+	}
+	if recipientJWK.Kid != "" {
+		header["kid"] = recipientJWK.Kid
+	}
+	hdrJSON, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	protB64 := base64.RawURLEncoding.EncodeToString(hdrJSON)
+
+	iv := make([]byte, 12)
+	if _, err := rand.Read(iv); err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(cek)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ctAndTag := aead.Seal(nil, iv, plaintext, []byte(protB64))
+	split := len(ctAndTag) - 16
+	return fmt.Sprintf(
+		"%s..%s.%s.%s",
+		protB64,
+		base64.RawURLEncoding.EncodeToString(iv),
+		base64.RawURLEncoding.EncodeToString(ctAndTag[:split]),
+		base64.RawURLEncoding.EncodeToString(ctAndTag[split:]),
+	), nil
+}
+
+// DecryptJWECompact decrypts an OpenID4VP compact JWE (`ECDH-ES` + `A128GCM` or `A256GCM`).
+func (k *EphemeralP256JWEKey) DecryptJWECompact(jweCompact string) ([]byte, error) {
+	parts := strings.Split(jweCompact, ".")
+	if len(parts) != 5 {
+		return nil, errors.New("send: expected 5-part compact JWE")
+	}
+	protBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, errors.New("send: invalid JWE protected header")
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+		Enc string `json:"enc"`
+		EPK struct {
+			Kty string `json:"kty"`
+			Crv string `json:"crv"`
+			X   string `json:"x"`
+			Y   string `json:"y"`
+		} `json:"epk"`
+		APU string `json:"apu"`
+		APV string `json:"apv"`
+	}
+	if err := json.Unmarshal(protBytes, &hdr); err != nil {
+		return nil, err
+	}
+	if hdr.Alg != "ECDH-ES" {
+		return nil, fmt.Errorf("send: unsupported JWE alg %q", hdr.Alg)
+	}
+	var keyLenBits uint32
+	switch hdr.Enc {
+	case "A128GCM":
+		keyLenBits = 128
+	case "A256GCM":
+		keyLenBits = 256
+	default:
+		return nil, fmt.Errorf("send: unsupported JWE enc %q", hdr.Enc)
+	}
+	xb, err := base64.RawURLEncoding.DecodeString(hdr.EPK.X)
+	if err != nil || len(xb) != 32 {
+		return nil, errors.New("send: invalid JWE epk.x")
+	}
+	yb, err := base64.RawURLEncoding.DecodeString(hdr.EPK.Y)
+	if err != nil || len(yb) != 32 {
+		return nil, errors.New("send: invalid JWE epk.y")
+	}
+	uncompressed := make([]byte, 65)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1:33], xb)
+	copy(uncompressed[33:65], yb)
+	peerPub, err := ecdh.P256().NewPublicKey(uncompressed)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := k.priv.ECDH(peerPub)
+	if err != nil {
+		return nil, err
+	}
+	var apu, apv []byte
+	if hdr.APU != "" {
+		apu, _ = base64.RawURLEncoding.DecodeString(hdr.APU)
+	}
+	if hdr.APV != "" {
+		apv, _ = base64.RawURLEncoding.DecodeString(hdr.APV)
+	}
+	cek := concatKDFSHA256(shared, []byte(hdr.Enc), apu, apv, keyLenBits)
+	defer clear(cek)
+
+	iv, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(iv) != 12 {
+		return nil, errors.New("send: invalid JWE iv")
+	}
+	ct, err := base64.RawURLEncoding.DecodeString(parts[3])
+	if err != nil {
+		return nil, errors.New("send: invalid JWE ciphertext")
+	}
+	tag, err := base64.RawURLEncoding.DecodeString(parts[4])
+	if err != nil || len(tag) != 16 {
+		return nil, errors.New("send: invalid JWE tag")
+	}
+	block, err := aes.NewCipher(cek)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	combined := append(ct, tag...)
+	return aead.Open(nil, iv, combined, []byte(parts[0]))
+}
+
+// BuildOID4VPSessionTranscript builds ISO 18013-7 / OpenID4VP SessionTranscript CBOR:
+// `[null, null, ["OpenID4VPHandover", SHA256(CBOR([clientId, nonce, jwkThumbprint, origin]))]]`.
+func BuildOID4VPSessionTranscript(clientID, nonce string, jwkThumbprint *string, origin string) ([]byte, error) {
+	var tp any = nil
+	if jwkThumbprint != nil {
+		tp = *jwkThumbprint
+	}
+	handoverInfo, err := EncodeCBOR([]any{clientID, nonce, tp, origin})
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(handoverInfo)
+	return EncodeCBOR([]any{
+		nil,
+		nil,
+		[]any{"OpenID4VPHandover", h[:]},
+	})
+}
+
+// VerifyX5ChainAndExtractLeafP256JWK validates an ISO 18013-5 x5chain DER chain against
+// trustedIacaRoots using Go stdlib crypto/x509 PKIX verification and returns the leaf P-256 JWK.
+func VerifyX5ChainAndExtractLeafP256JWK(certChainDER [][]byte, trustedRoots []*x509.Certificate, now time.Time) (PublicJWK, error) {
+	if len(certChainDER) == 0 {
+		return PublicJWK{}, errors.New("send: missing x5chain certificates in mdoc issuerAuth")
+	}
+	if len(trustedRoots) == 0 {
+		return PublicJWK{}, errors.New("send: trusted IACA root store must not be empty")
+	}
+	certs := make([]*x509.Certificate, 0, len(certChainDER))
+	for _, der := range certChainDER {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return PublicJWK{}, fmt.Errorf("send: parse x5chain cert: %w", err)
+		}
+		certs = append(certs, c)
+	}
+	rootPool := x509.NewCertPool()
+	for _, r := range trustedRoots {
+		rootPool.AddCert(r)
+	}
+	interPool := x509.NewCertPool()
+	for _, inter := range certs[1:] {
+		interPool.AddCert(inter)
+	}
+	opts := x509.VerifyOptions{
+		Roots:         rootPool,
+		Intermediates: interPool,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}
+	if _, err := certs[0].Verify(opts); err != nil {
+		return PublicJWK{}, fmt.Errorf("send: x5chain PKIX validation failed: %w", err)
+	}
+	ecPub, ok := certs[0].PublicKey.(*ecdsa.PublicKey)
+	if !ok || ecPub.Curve != elliptic.P256() {
+		return PublicJWK{}, errors.New("send: leaf certificate public key is not EC P-256")
+	}
+	var xb, yb [32]byte
+	ecPub.X.FillBytes(xb[:])
+	ecPub.Y.FillBytes(yb[:])
+	return PublicJWK{
+		Kty: "EC",
+		Crv: "P-256",
+		X:   base64.RawURLEncoding.EncodeToString(xb[:]),
+		Y:   base64.RawURLEncoding.EncodeToString(yb[:]),
+	}, nil
+}
+
+func cborUnwrapTag(v any, expectedTag uint64) (any, error) {
+	if tag, ok := v.(cbor.Tag); ok {
+		if expectedTag != 0 && tag.Number != expectedTag {
+			return nil, fmt.Errorf("send: expected CBOR tag %d, got %d", expectedTag, tag.Number)
+		}
+		return tag.Content, nil
+	}
+	return v, nil
+}
+
+func mdocAsMap(v any, label string) (map[any]any, error) {
+	m, ok := cborAsMap(v)
+	if !ok {
+		return nil, fmt.Errorf("send: %s must be a CBOR map", label)
+	}
+	return m, nil
+}
+
+func coseKeyToP256JWK(v any) (PublicJWK, error) {
+	m, err := mdocAsMap(v, "COSE_Key")
+	if err != nil {
+		return PublicJWK{}, err
+	}
+	ktyV, ok := cborMapGetInt(m, 1)
+	if !ok {
+		return PublicJWK{}, errors.New("send: COSE_Key missing kty")
+	}
+	if kty, ok := cborAsInt64(ktyV); !ok || kty != 2 {
+		return PublicJWK{}, errors.New("send: only EC2 COSE_Key supported")
+	}
+	crvV, ok := cborMapGetInt(m, -1)
+	if !ok {
+		return PublicJWK{}, errors.New("send: COSE_Key missing crv")
+	}
+	if crv, ok := cborAsInt64(crvV); !ok || crv != 1 {
+		return PublicJWK{}, errors.New("send: only P-256 COSE_Key supported")
+	}
+	xv, ok := cborMapGetInt(m, -2)
+	if !ok {
+		return PublicJWK{}, errors.New("send: COSE_Key missing x")
+	}
+	yv, ok := cborMapGetInt(m, -3)
+	if !ok {
+		return PublicJWK{}, errors.New("send: COSE_Key missing y")
+	}
+	xb, ok1 := xv.([]byte)
+	yb, ok2 := yv.([]byte)
+	if !ok1 || !ok2 || len(xb) != 32 || len(yb) != 32 {
+		return PublicJWK{}, errors.New("send: invalid P-256 COSE_Key coordinates")
+	}
+	return PublicJWK{
+		Kty: "EC",
+		Crv: "P-256",
+		X:   base64.RawURLEncoding.EncodeToString(xb),
+		Y:   base64.RawURLEncoding.EncodeToString(yb),
+	}, nil
+}
+
+func verifyMdocCOSESign1(coseVal any, detachedPayload []byte, pub PublicJWK) ([]byte, map[any]any, error) {
+	inner, err := cborUnwrapTag(coseVal, 18)
+	if err != nil {
+		return nil, nil, err
+	}
+	arr, ok := inner.([]any)
+	if !ok || len(arr) != 4 {
+		return nil, nil, errors.New("send: COSE_Sign1 must have 4 elements")
+	}
+	prot, ok := arr[0].([]byte)
+	if !ok {
+		return nil, nil, errors.New("send: COSE_Sign1 protected must be bytes")
+	}
+	unprot, err := mdocAsMap(arr[1], "COSE_Sign1 unprotected")
+	if err != nil {
+		return nil, nil, err
+	}
+	sig, ok := arr[3].([]byte)
+	if !ok {
+		return nil, nil, errors.New("send: COSE_Sign1 signature must be bytes")
+	}
+	protVal, err := DecodeCBORExact(prot)
+	if err != nil {
+		return nil, nil, err
+	}
+	protMap, err := mdocAsMap(protVal, "COSE_Sign1 protected")
+	if err != nil {
+		return nil, nil, err
+	}
+	algV, ok := cborMapGetInt(protMap, 1)
+	if !ok {
+		return nil, nil, errors.New("send: COSE_Sign1 missing alg")
+	}
+	if alg, ok := cborAsInt64(algV); !ok || alg != COSEAlgES256 {
+		return nil, nil, errors.New("send: only ES256 (-7) COSE_Sign1 supported in mDOC")
+	}
+
+	var payload []byte
+	switch pv := arr[2].(type) {
+	case []byte:
+		payload = pv
+	case nil:
+		if detachedPayload == nil {
+			return nil, nil, errors.New("send: COSE_Sign1 missing payload")
+		}
+		payload = detachedPayload
+	default:
+		return nil, nil, errors.New("send: invalid COSE_Sign1 payload type")
+	}
+
+	sigStruct, err := EncodeCBOR([]any{"Signature1", prot, []byte{}, payload})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := VerifyES256(pub, sigStruct, sig); err != nil {
+		return nil, nil, err
+	}
+	return payload, unprot, nil
+}
+
+// ExtractX5ChainFromDeviceResponse extracts x5chain DER certificate chains per mDOC document.
+func ExtractX5ChainFromDeviceResponse(deviceResponseCBOR []byte) ([][][]byte, error) {
+	rootVal, err := DecodeCBORExact(deviceResponseCBOR)
+	if err != nil {
+		return nil, err
+	}
+	root, err := mdocAsMap(rootVal, "DeviceResponse")
+	if err != nil {
+		return nil, err
+	}
+	docs, ok := root["documents"].([]any)
+	if !ok {
+		return nil, errors.New("send: DeviceResponse missing documents array")
+	}
+	allChains := make([][][]byte, 0, len(docs))
+	for _, docVal := range docs {
+		doc, err := mdocAsMap(docVal, "Document")
+		if err != nil {
+			return nil, err
+		}
+		issuerSigned, err := mdocAsMap(doc["issuerSigned"], "issuerSigned")
+		if err != nil {
+			return nil, err
+		}
+		inner, err := cborUnwrapTag(issuerSigned["issuerAuth"], 18)
+		if err != nil {
+			return nil, err
+		}
+		arr, ok := inner.([]any)
+		if !ok || len(arr) != 4 {
+			return nil, errors.New("send: invalid issuerAuth COSE_Sign1")
+		}
+		unprot, err := mdocAsMap(arr[1], "issuerAuth unprotected")
+		if err != nil {
+			return nil, err
+		}
+		var chain [][]byte
+		if x5, ok := cborMapGetInt(unprot, 33); ok {
+			switch xv := x5.(type) {
+			case []byte:
+				chain = append(chain, xv)
+			case []any:
+				for _, item := range xv {
+					if b, ok := item.([]byte); ok {
+						chain = append(chain, b)
+					}
+				}
+			}
+		}
+		allChains = append(allChains, chain)
+	}
+	return allChains, nil
+}
+
+// VerifyMdocDeviceResponse verifies ISO 18013-5 issuerAuth, valueDigests, and deviceAuth.
+func VerifyMdocDeviceResponse(deviceResponseCBOR, sessionTranscriptCBOR []byte, issuerPublicJWK PublicJWK) ([]VerifiedMdocDocument, error) {
+	rootVal, err := DecodeCBORExact(deviceResponseCBOR)
+	if err != nil {
+		return nil, err
+	}
+	root, err := mdocAsMap(rootVal, "DeviceResponse")
+	if err != nil {
+		return nil, err
+	}
+	transcriptVal, err := DecodeCBORExact(sessionTranscriptCBOR)
+	if err != nil {
+		return nil, err
+	}
+	docs, ok := root["documents"].([]any)
+	if !ok || len(docs) == 0 {
+		return nil, errors.New("send: DeviceResponse missing documents")
+	}
+
+	var verified []VerifiedMdocDocument
+	for _, docVal := range docs {
+		doc, err := mdocAsMap(docVal, "Document")
+		if err != nil {
+			return nil, err
+		}
+		docType, ok := doc["docType"].(string)
+		if !ok {
+			return nil, errors.New("send: Document missing docType")
+		}
+		issuerSigned, err := mdocAsMap(doc["issuerSigned"], "issuerSigned")
+		if err != nil {
+			return nil, err
+		}
+		msoRaw, issuerUnprot, err := verifyMdocCOSESign1(issuerSigned["issuerAuth"], nil, issuerPublicJWK)
+		if err != nil {
+			return nil, fmt.Errorf("send: issuerAuth invalid: %w", err)
+		}
+		var certChain [][]byte
+		if x5, ok := cborMapGetInt(issuerUnprot, 33); ok {
+			switch xv := x5.(type) {
+			case []byte:
+				certChain = append(certChain, xv)
+			case []any:
+				for _, item := range xv {
+					if b, ok := item.([]byte); ok {
+						certChain = append(certChain, b)
+					}
+				}
+			}
+		}
+
+		msoDecoded, err := DecodeCBORExact(msoRaw)
+		if err != nil {
+			return nil, err
+		}
+		msoInner, err := cborUnwrapTag(msoDecoded, 24)
+		if err != nil {
+			return nil, err
+		}
+		if b, ok := msoInner.([]byte); ok {
+			msoInner, err = DecodeCBORExact(b)
+			if err != nil {
+				return nil, err
+			}
+		}
+		msoMap, err := mdocAsMap(msoInner, "MobileSecurityObject")
+		if err != nil {
+			return nil, err
+		}
+		if msoMap["docType"] != docType {
+			return nil, errors.New("send: MSO docType mismatch")
+		}
+		valueDigests, err := mdocAsMap(msoMap["valueDigests"], "MSO valueDigests")
+		if err != nil {
+			return nil, err
+		}
+
+		claims := make(map[string]map[string]any)
+		if nsMap, ok := issuerSigned["nameSpaces"].(map[any]any); ok {
+			for nsK, itemsV := range nsMap {
+				ns, ok1 := nsK.(string)
+				items, ok2 := itemsV.([]any)
+				if !ok1 || !ok2 {
+					continue
+				}
+				nsDigests, err := mdocAsMap(valueDigests[ns], "MSO namespace digests")
+				if err != nil {
+					return nil, err
+				}
+				nsClaims := make(map[string]any)
+				for _, taggedItem := range items {
+					itemBytesRaw, err := cborUnwrapTag(taggedItem, 24)
+					if err != nil {
+						return nil, err
+					}
+					itemBytes, ok := itemBytesRaw.([]byte)
+					if !ok {
+						return nil, errors.New("send: IssuerSignedItem must be Tag 24 bstr")
+					}
+					reEncoded, err := EncodeCBOR(cbor.Tag{Number: 24, Content: itemBytes})
+					if err != nil {
+						return nil, err
+					}
+					computed := sha256.Sum256(reEncoded)
+					itemVal, err := DecodeCBORExact(itemBytes)
+					if err != nil {
+						return nil, err
+					}
+					itemMap, err := mdocAsMap(itemVal, "IssuerSignedItem")
+					if err != nil {
+						return nil, err
+					}
+					digestID, ok := cborAsInt64(itemMap["digestID"])
+					if !ok {
+						return nil, errors.New("send: IssuerSignedItem missing digestID")
+					}
+					elemID, ok := itemMap["elementIdentifier"].(string)
+					if !ok {
+						return nil, errors.New("send: IssuerSignedItem missing elementIdentifier")
+					}
+					expDigestV, ok := cborMapGetInt(nsDigests, digestID)
+					expDigest, ok2 := expDigestV.([]byte)
+					if !ok || !ok2 || len(expDigest) != 32 || string(expDigest) != string(computed[:]) {
+						return nil, fmt.Errorf("send: IssuerSignedItem digest mismatch for %s:%s", ns, elemID)
+					}
+					nsClaims[elemID] = itemMap["elementValue"]
+				}
+				claims[ns] = nsClaims
+			}
+		}
+
+		var deviceKey *PublicJWK
+		if dki, ok := msoMap["deviceKeyInfo"].(map[any]any); ok {
+			if dkVal, exists := dki["deviceKey"]; exists {
+				jwk, err := coseKeyToP256JWK(dkVal)
+				if err != nil {
+					return nil, err
+				}
+				deviceKey = &jwk
+			}
+		}
+		if deviceKey == nil {
+			return nil, errors.New("send: MSO missing deviceKey")
+		}
+
+		deviceSigned, err := mdocAsMap(doc["deviceSigned"], "deviceSigned")
+		if err != nil {
+			return nil, err
+		}
+		deviceAuth, err := mdocAsMap(deviceSigned["deviceAuth"], "deviceAuth")
+		if err != nil {
+			return nil, err
+		}
+		deviceSig, exists := deviceAuth["deviceSignature"]
+		if !exists {
+			return nil, errors.New("send: deviceSigned missing deviceSignature")
+		}
+		devAuthInner, err := EncodeCBOR([]any{"DeviceAuthentication", transcriptVal, docType, deviceSigned["nameSpaces"]})
+		if err != nil {
+			return nil, err
+		}
+		devAuthCBOR, err := EncodeCBOR(cbor.Tag{Number: 24, Content: devAuthInner})
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := verifyMdocCOSESign1(deviceSig, devAuthCBOR, *deviceKey); err != nil {
+			return nil, fmt.Errorf("send: deviceSignature invalid: %w", err)
+		}
+
+		var validFrom, validUntil string
+		if vm, ok := msoMap["validityInfo"].(map[any]any); ok {
+			if vf, err := cborUnwrapTag(vm["validFrom"], 0); err == nil {
+				if s, ok := vf.(string); ok {
+					validFrom = s
+				}
+			}
+			if vu, err := cborUnwrapTag(vm["validUntil"], 0); err == nil {
+				if s, ok := vu.(string); ok {
+					validUntil = s
+				}
+			}
+		}
+
+		verified = append(verified, VerifiedMdocDocument{
+			DocType:            docType,
+			Claims:             claims,
+			IssuerCertChainDER: certChain,
+			DeviceKeyJWK:       deviceKey,
+			ValidFrom:          validFrom,
+			ValidUntil:         validUntil,
+		})
+	}
+	return verified, nil
+}
+
+// VerifyMdocDeviceResponseStrict verifies DeviceResponse plus validityInfo bounds and minimal-claim enforcement.
+func VerifyMdocDeviceResponseStrict(
+	deviceResponseCBOR, sessionTranscriptCBOR []byte,
+	issuerPublicJWK PublicJWK,
+	nowRFC3339 string,
+	allowedClaims []DCQLClaimSpec,
+) ([]VerifiedMdocDocument, error) {
+	docs, err := VerifyMdocDeviceResponse(deviceResponseCBOR, sessionTranscriptCBOR, issuerPublicJWK)
+	if err != nil {
+		return nil, err
+	}
+	for _, doc := range docs {
+		if nowRFC3339 != "" {
+			if doc.ValidFrom != "" && nowRFC3339 < doc.ValidFrom {
+				return nil, errors.New("send: mdoc not yet valid")
+			}
+			if doc.ValidUntil != "" && nowRFC3339 > doc.ValidUntil {
+				return nil, errors.New("send: mdoc expired")
+			}
+		}
+		if len(allowedClaims) > 0 {
+			for ns, items := range doc.Claims {
+				for claimName := range items {
+					ok := false
+					for _, a := range allowedClaims {
+						if a.Namespace == ns && a.ClaimName == claimName {
+							ok = true
+							break
+						}
+					}
+					if !ok {
+						return nil, fmt.Errorf("send: excess claim disclosed beyond minimal request: %s:%s", ns, claimName)
+					}
+				}
+			}
+		}
+	}
+	return docs, nil
+}
+
+// CreateOID4VPVerifierSession creates a one-time Verifier session with bound nonce and ephemeral JWE key.
+func CreateOID4VPVerifierSession(
+	sessionID, verifierDID, expectedHolderDID, expectedOrigin, clientID, saltHex string,
+	allowedClaims []DCQLClaimSpec,
+	statutoryBasis *StatutoryBasis,
+	expiresAt int64,
+) (*OID4VPVerifierSession, error) {
+	jweKey, err := GenerateEphemeralP256JWEKey("jwe-" + sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &OID4VPVerifierSession{
+		SessionID:         sessionID,
+		VerifierDID:       verifierDID,
+		ExpectedHolderDID: expectedHolderDID,
+		ExpectedOrigin:    expectedOrigin,
+		ClientID:          clientID,
+		BoundNonce:        DeriveBoundNonce(verifierDID, expectedHolderDID, sessionID, saltHex),
+		EphemeralJWEKey:   jweKey,
+		AllowedClaims:     append([]DCQLClaimSpec(nil), allowedClaims...),
+		StatutoryBasis:    statutoryBasis,
+		ExpiresAt:         expiresAt,
+	}, nil
+}
+
+// ExtractDeviceResponseCBOR extracts (and decrypts JWE if present) the mDOC DeviceResponse CBOR bytes.
+func ExtractDeviceResponseCBOR(credentialJSON string, jweKey *EphemeralP256JWEKey, queryID string) ([]byte, error) {
+	if queryID == "" {
+		queryID = "mdl"
+	}
+	var root struct {
+		Protocol string         `json:"protocol"`
+		Data     map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(credentialJSON), &root); err != nil {
+		return nil, err
+	}
+	if root.Data == nil {
+		return nil, errors.New("send: DigitalCredential JSON missing 'data' object")
+	}
+	extractVPToken := func(m map[string]any) ([]byte, error) {
+		vp, ok := m["vp_token"].(map[string]any)
+		if !ok {
+			return nil, errors.New("send: missing vp_token object")
+		}
+		entry, ok := vp[queryID]
+		if !ok {
+			return nil, fmt.Errorf("send: missing vp_token entry for query %q", queryID)
+		}
+		switch ev := entry.(type) {
+		case string:
+			return base64.RawURLEncoding.DecodeString(ev)
+		case []any:
+			if len(ev) == 0 {
+				return nil, errors.New("send: empty vp_token array")
+			}
+			s, ok := ev[0].(string)
+			if !ok {
+				return nil, errors.New("send: non-string vp_token element")
+			}
+			return base64.RawURLEncoding.DecodeString(s)
+		default:
+			return nil, errors.New("send: invalid vp_token value")
+		}
+	}
+
+	if jweStr, ok := root.Data["response"].(string); ok && jweKey != nil {
+		decrypted, err := jweKey.DecryptJWECompact(jweStr)
+		if err != nil {
+			return nil, err
+		}
+		trimmed := strings.TrimSpace(string(decrypted))
+		if strings.HasPrefix(trimmed, "{") {
+			var inner map[string]any
+			if err := json.Unmarshal(decrypted, &inner); err != nil {
+				return nil, err
+			}
+			return extractVPToken(inner)
+		}
+		return decrypted, nil
+	}
+	return extractVPToken(root.Data)
+}
+
+// VerifyAndConsumeWithIACARoots performs full Verifier-side OID4VP verification:
+// single-use consumption, expiry, holder DID binding, JWE decryption, x5chain PKIX validation
+// against trustedRoots, and strict mDOC + minimal-claim verification.
+func (s *OID4VPVerifierSession) VerifyAndConsumeWithIACARoots(
+	actualSenderDID string,
+	credentialJSON string,
+	trustedRoots []*x509.Certificate,
+	queryID string,
+	now time.Time,
+) ([]VerifiedMdocDocument, error) {
+	if s.Consumed {
+		return nil, errors.New("send: OID4VP verifier session already consumed (replay detected)")
+	}
+	s.Consumed = true
+
+	if now.Unix() > s.ExpiresAt {
+		return nil, errors.New("send: OID4VP verifier session expired")
+	}
+	if actualSenderDID != s.ExpectedHolderDID {
+		return nil, errors.New("send: OID4VP sender DID does not match expected_holder_did")
+	}
+	cborBytes, err := ExtractDeviceResponseCBOR(credentialJSON, s.EphemeralJWEKey, queryID)
+	if err != nil {
+		return nil, err
+	}
+	chains, err := ExtractX5ChainFromDeviceResponse(cborBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(chains) == 0 || len(chains[0]) == 0 {
+		return nil, errors.New("send: no x5chain present in mdoc DeviceResponse")
+	}
+	leafJWK, err := VerifyX5ChainAndExtractLeafP256JWK(chains[0], trustedRoots, now)
+	if err != nil {
+		return nil, err
+	}
+	transcript, err := BuildOID4VPSessionTranscript(s.ClientID, s.BoundNonce, nil, s.ExpectedOrigin)
+	if err != nil {
+		return nil, err
+	}
+	return VerifyMdocDeviceResponseStrict(
+		cborBytes,
+		transcript,
+		leafJWK,
+		now.UTC().Format(time.RFC3339),
+		s.AllowedClaims,
+	)
+}

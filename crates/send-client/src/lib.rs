@@ -3,17 +3,22 @@
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
     CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
     open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
-    verify_contact_card, verify_key_succession, verify_matrix_binding,
+    verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
 use send_crypto::delegation::format_rfc3339_utc_ms;
+use send_crypto::mdoc::{
+    Oid4vpVerifierSession, StatutoryBasis, VerifiedMdocDocument, validate_dcql_policy,
+};
 use send_crypto::receipt::issue_receipt_credential;
-use send_relay_core::ssrf::validate_notification_url;
+use send_crypto::vault::{EncryptedVaultEnvelope, decrypt_vault_bytes, encrypt_vault_bytes};
+use send_relay_core::ssrf::{is_forbidden_hostname, is_forbidden_ip, validate_notification_url};
 use send_types::{
     AgentDelegationCredential, AliasBindingRecord, BlobHostingMode, BlobRef, DelegationScope,
     DeliveryBody, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
@@ -23,8 +28,73 @@ use send_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let path = path.as_ref();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+/// Reqwest DNS resolver that validates every resolved IP before socket connect
+/// to prevent DNS rebinding TOCTOU attacks on external discovery and sender-hosted Pull URLs.
+#[derive(Debug, Default)]
+struct SafeSsrfResolver;
+
+impl Resolve for SafeSsrfResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_forbidden_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked internal hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 443))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("no DNS records for {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("blocked non-public IP {} for {host}", addr.ip()),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -54,6 +124,26 @@ pub enum ClientError {
         expected: String,
         actual: String,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Oid4vpRequestPayload {
+    pub protocol: String,
+    pub nonce: String,
+    pub client_id: String,
+    pub dcql_query_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_request_jwt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_public_jwk_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statutory_basis: Option<StatutoryBasis>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Oid4vpResponsePayload {
+    pub protocol: String,
+    pub credential_json: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,18 +216,43 @@ impl TofuVault {
                 actual: cert.old_did.as_str().to_string(),
             });
         }
+        let new_hash = key_hash_from_did(&cert.new_did)?;
         existing.did = cert.new_did.clone();
+        existing.key_hash = new_hash;
         Ok(existing)
     }
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ClientError> {
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        let json = serde_json::to_string_pretty(self)?;
+        write_private_file(path, json.as_bytes())?;
         Ok(())
     }
 
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ClientError> {
         let bytes = std::fs::read(path)?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn save_encrypted_to_file(
+        &self,
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<(), ClientError> {
+        let plain = serde_json::to_vec(self)?;
+        let env = encrypt_vault_bytes(&plain, passphrase)?;
+        let json = serde_json::to_string_pretty(&env)?;
+        write_private_file(path, json.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn load_encrypted_from_file(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<Self, ClientError> {
+        let bytes = std::fs::read(path)?;
+        let env: EncryptedVaultEnvelope = serde_json::from_slice(&bytes)?;
+        let plain = decrypt_vault_bytes(&env, passphrase)?;
+        Ok(serde_json::from_slice(&plain)?)
     }
 }
 
@@ -169,13 +284,35 @@ impl IdentityBundle {
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ClientError> {
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        write_private_file(path, json.as_bytes())?;
         Ok(())
     }
 
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, ClientError> {
         let bytes = std::fs::read(path)?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn save_encrypted_to_file(
+        &self,
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<(), ClientError> {
+        let plain = serde_json::to_vec(self)?;
+        let env = encrypt_vault_bytes(&plain, passphrase)?;
+        let json = serde_json::to_string_pretty(&env)?;
+        write_private_file(path, json.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn load_encrypted_from_file(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<Self, ClientError> {
+        let bytes = std::fs::read(path)?;
+        let env: EncryptedVaultEnvelope = serde_json::from_slice(&bytes)?;
+        let plain = decrypt_vault_bytes(&env, passphrase)?;
+        Ok(serde_json::from_slice(&plain)?)
     }
 }
 
@@ -211,6 +348,7 @@ pub struct DelegatedSessionInfo {
 
 pub struct SendClient {
     http: reqwest::Client,
+    ssrf_http: reqwest::Client,
     relay_base: String,
 }
 
@@ -237,8 +375,14 @@ fn random_hex(bytes_len: usize) -> String {
 impl SendClient {
     pub fn new(relay_base: impl Into<String>) -> Self {
         let base = relay_base.into().trim_end_matches('/').to_string();
+        let ssrf_http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(SafeSsrfResolver))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build SSRF-guarded HTTP client");
         Self {
             http: reqwest::Client::new(),
+            ssrf_http,
             relay_base: base,
         }
     }
@@ -341,7 +485,9 @@ impl SendClient {
                 body: resp.text().await.unwrap_or_default(),
             });
         }
-        Ok(resp.json().await?)
+        let manifest: EndpointManifest = resp.json().await?;
+        verify_signed_manifest(&manifest, now_sec())?;
+        Ok(manifest)
     }
 
     pub async fn send_text(
@@ -350,9 +496,6 @@ impl SendClient {
         recipient: &KeyHash,
         text: &str,
     ) -> Result<SendResult, ClientError> {
-        let manifest = self.get_manifest(recipient).await?;
-        let now = now_sec();
-        let doc_id = format!("doc_{}", random_hex(12));
         let payload = DeliveryPayload {
             kind: "text".into(),
             filename: None,
@@ -361,12 +504,177 @@ impl SendClient {
             },
             expires_at: None,
         };
+        self.send_payload(sender, recipient, &payload, "text/plain; charset=utf-8")
+            .await
+    }
+
+    pub async fn send_inline(
+        &self,
+        sender: &IdentityBundle,
+        recipient: &KeyHash,
+        bytes: &[u8],
+        filename: Option<&str>,
+        content_type: &str,
+    ) -> Result<SendResult, ClientError> {
+        let payload = DeliveryPayload {
+            kind: "inline".into(),
+            filename: filename.map(str::to_string),
+            body: DeliveryBody::Inline {
+                bytes_b64: Base64UrlUnpadded::encode_string(bytes),
+            },
+            expires_at: None,
+        };
+        self.send_payload(sender, recipient, &payload, content_type)
+            .await
+    }
+
+    /// Validates DCQL & statutory-basis policy before sending an E2EE `oid4vp.request` envelope.
+    pub async fn send_oid4vp_request(
+        &self,
+        sender: &IdentityBundle,
+        recipient: &KeyHash,
+        request: &Oid4vpRequestPayload,
+    ) -> Result<SendResult, ClientError> {
+        let is_signed = request.protocol == "openid4vp-v1-signed"
+            && request
+                .signed_request_jwt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        validate_dcql_policy(
+            &request.dcql_query_json,
+            is_signed,
+            request.statutory_basis.as_ref(),
+        )?;
+        let payload = DeliveryPayload {
+            kind: "oid4vp.request".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: serde_json::to_string(request)?,
+            },
+            expires_at: None,
+        };
+        self.send_payload(
+            sender,
+            recipient,
+            &payload,
+            "application/json; charset=utf-8",
+        )
+        .await
+    }
+
+    /// Sends an E2EE `oid4vp.response` envelope carrying the wallet credential JSON.
+    pub async fn send_oid4vp_response(
+        &self,
+        sender: &IdentityBundle,
+        recipient: &KeyHash,
+        response: &Oid4vpResponsePayload,
+    ) -> Result<SendResult, ClientError> {
+        let payload = DeliveryPayload {
+            kind: "oid4vp.response".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: serde_json::to_string(response)?,
+            },
+            expires_at: None,
+        };
+        self.send_payload(
+            sender,
+            recipient,
+            &payload,
+            "application/json; charset=utf-8",
+        )
+        .await
+    }
+
+    /// Extracts (and decrypts via JWE if encrypted) the mDOC `DeviceResponse` CBOR bytes
+    /// from an `Oid4vpResponsePayload` `credential_json`.
+    pub fn extract_oid4vp_device_response_cbor(
+        credential_json: &str,
+        session: &Oid4vpVerifierSession,
+        query_id: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let root: serde_json::Value = serde_json::from_str(credential_json)?;
+        let data = root
+            .get("data")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                ClientError::Malformed("DigitalCredential JSON missing 'data' object".into())
+            })?;
+        if let Some(jwe) = data.get("response").and_then(|v| v.as_str()) {
+            let decrypted = session.ephemeral_jwe_key.decrypt_jwe_compact(jwe)?;
+            if let Ok(text) = std::str::from_utf8(&decrypted)
+                && text.trim_start().starts_with('{')
+            {
+                let inner: serde_json::Value = serde_json::from_str(text)?;
+                let b64 = inner
+                    .get("vp_token")
+                    .and_then(|v| v.get(query_id))
+                    .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ClientError::Malformed(format!(
+                            "decrypted JWE missing vp_token['{query_id}']"
+                        ))
+                    })?;
+                return Base64UrlUnpadded::decode_vec(b64)
+                    .map_err(|_| ClientError::Malformed("invalid vp_token base64url".into()));
+            }
+            return Ok(decrypted);
+        }
+        let b64 = data
+            .get("vp_token")
+            .and_then(|v| v.get(query_id))
+            .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ClientError::Malformed(format!("missing vp_token entry for query '{query_id}'"))
+            })?;
+        Base64UrlUnpadded::decode_vec(b64)
+            .map_err(|_| ClientError::Malformed("invalid vp_token base64url".into()))
+    }
+
+    /// Full pure-Rust Verifier-side OID4VP verification:
+    /// decrypts JWE (if present), validates `x5chain` against `trusted_iaca_roots_der`,
+    /// and consumes the one-time `Oid4vpVerifierSession`.
+    pub fn verify_oid4vp_session_response_with_iaca_roots(
+        session: &mut Oid4vpVerifierSession,
+        actual_sender_did: &str,
+        response: &Oid4vpResponsePayload,
+        trusted_iaca_roots_der: &[Vec<u8>],
+        query_id: &str,
+        now_epoch_sec: u64,
+        now_rfc3339: Option<&str>,
+    ) -> Result<Vec<VerifiedMdocDocument>, ClientError> {
+        let cbor = Self::extract_oid4vp_device_response_cbor(
+            &response.credential_json,
+            session,
+            query_id,
+        )?;
+        Ok(session.verify_and_consume_with_iaca_roots(
+            actual_sender_did,
+            &cbor,
+            trusted_iaca_roots_der,
+            now_epoch_sec,
+            now_rfc3339,
+        )?)
+    }
+
+    pub async fn send_payload(
+        &self,
+        sender: &IdentityBundle,
+        recipient: &KeyHash,
+        payload: &DeliveryPayload,
+        content_type: &str,
+    ) -> Result<SendResult, ClientError> {
+        let manifest = self.get_manifest(recipient).await?;
+        let now = now_sec();
+        let doc_id = format!("doc_{}", random_hex(12));
         let (eid, cose_bytes) = seal_delivery_envelope(
             &sender.signing,
             &manifest,
             &doc_id,
-            "text/plain; charset=utf-8",
-            &payload,
+            content_type,
+            payload,
             None,
             now,
         )?;
@@ -596,6 +904,12 @@ impl SendClient {
             return Err(ClientError::Quarantined);
         }
 
+        let is_sender_hosted = matches!(
+            blob_ref
+                .hosting_mode
+                .unwrap_or(BlobHostingMode::RelayHosted),
+            BlobHostingMode::SenderHosted
+        );
         let download_url = match blob_ref
             .hosting_mode
             .unwrap_or(BlobHostingMode::RelayHosted)
@@ -630,7 +944,12 @@ impl SendClient {
             }
         };
 
-        let resp = self.http.get(&download_url).send().await?;
+        let dl_client = if is_sender_hosted {
+            &self.ssrf_http
+        } else {
+            &self.http
+        };
+        let resp = dl_client.get(&download_url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -660,14 +979,24 @@ impl SendClient {
         let trimmed = domain.trim().trim_start_matches("web:");
         let url = format!("https://{trimmed}/.well-known/sorane-send.json");
         validate_notification_url(&url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
-        self.fetch_and_verify_well_known_url(&url).await
+        self.fetch_and_verify_well_known_with_client(&self.ssrf_http, &url)
+            .await
     }
 
     pub async fn fetch_and_verify_well_known_url(
         &self,
         url: &str,
     ) -> Result<WellKnownSendDescriptor, ClientError> {
-        let resp = self.http.get(url).send().await?;
+        self.fetch_and_verify_well_known_with_client(&self.http, url)
+            .await
+    }
+
+    async fn fetch_and_verify_well_known_with_client(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let resp = client.get(url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -703,7 +1032,7 @@ impl SendClient {
         };
         let wk_url = format!("https://{server}/.well-known/matrix/client");
         validate_notification_url(&wk_url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
-        let resp = self.http.get(&wk_url).send().await?;
+        let resp = self.ssrf_http.get(&wk_url).send().await?;
         if !resp.status().is_success() {
             return Err(ClientError::RelayStatus {
                 status: resp.status().as_u16(),
@@ -715,11 +1044,22 @@ impl SendClient {
             .as_str()
             .ok_or_else(|| ClientError::Malformed("missing m.homeserver.base_url".into()))?;
         validate_notification_url(hs_base).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
-        self.fetch_and_verify_matrix_profile(hs_base, &mxid).await
+        self.fetch_and_verify_matrix_profile_with_client(&self.ssrf_http, hs_base, &mxid)
+            .await
     }
 
     pub async fn fetch_and_verify_matrix_profile(
         &self,
+        homeserver_base: &str,
+        matrix_id: &str,
+    ) -> Result<MatrixEndpointBinding, ClientError> {
+        self.fetch_and_verify_matrix_profile_with_client(&self.http, homeserver_base, matrix_id)
+            .await
+    }
+
+    async fn fetch_and_verify_matrix_profile_with_client(
+        &self,
+        client: &reqwest::Client,
         homeserver_base: &str,
         matrix_id: &str,
     ) -> Result<MatrixEndpointBinding, ClientError> {
@@ -729,7 +1069,7 @@ impl SendClient {
             .trim_start_matches("matrix:")
             .to_ascii_lowercase();
         let url = format!("{base}/_matrix/client/v3/profile/{mxid}/dev.sorane.send.endpoint");
-        let resp = self.http.get(&url).send().await?;
+        let resp = client.get(&url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -771,7 +1111,12 @@ impl SendClient {
         webfinger_url: &str,
         enforce_ssrf: bool,
     ) -> Result<WellKnownSendDescriptor, ClientError> {
-        let resp = self.http.get(webfinger_url).send().await?;
+        let client = if enforce_ssrf {
+            &self.ssrf_http
+        } else {
+            &self.http
+        };
+        let resp = client.get(webfinger_url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -792,8 +1137,11 @@ impl SendClient {
             validate_notification_url(&href).map_err(|e| {
                 ClientError::Malformed(format!("unsafe webfinger endpoint href: {e}"))
             })?;
+            self.fetch_and_verify_well_known_with_client(&self.ssrf_http, &href)
+                .await
+        } else {
+            self.fetch_and_verify_well_known_url(&href).await
         }
-        self.fetch_and_verify_well_known_url(&href).await
     }
 
     /// Verifies a `SignedContactCard` (COSE_Sign1 proof + `key_hash == sha256(did)`)
@@ -1795,6 +2143,149 @@ mod tests {
         assert!(matches!(
             revoked_err,
             ClientError::RelayStatus { status: 401, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn encrypted_vault_tofu_key_hash_rotation_and_tampered_manifest_rejection() {
+        use axum::{Router, routing::get};
+        use send_crypto::cose::sign_key_succession;
+        use send_crypto::mdoc::{DcqlClaimSpec, build_dcql_query};
+
+        // 1. Encrypted IdentityBundle & TofuVault roundtrip with 0600 permissions
+        let dir = std::env::temp_dir().join(format!("sorane_vault_test_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id_path = dir.join("identity.vault.json");
+        let tofu_path = dir.join("tofu.vault.json");
+
+        let alice = IdentityBundle::generate().unwrap();
+        let alice_next = IdentityBundle::generate().unwrap();
+        alice
+            .save_encrypted_to_file(&id_path, "strong-passphrase-123")
+            .unwrap();
+        let restored_id =
+            IdentityBundle::load_encrypted_from_file(&id_path, "strong-passphrase-123").unwrap();
+        assert_eq!(restored_id.signing.did, alice.signing.did);
+        assert!(IdentityBundle::load_encrypted_from_file(&id_path, "wrong").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&id_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2. TofuVault::apply_key_succession updates BOTH did and key_hash
+        let mut vault = TofuVault::new();
+        vault
+            .pin_or_verify(
+                "alice@example.org",
+                alice.signing.did.clone(),
+                alice.key_hash().unwrap(),
+                vec![],
+            )
+            .unwrap();
+        let cert = sign_key_succession(&alice.signing, &alice_next.signing, now_sec()).unwrap();
+        let updated = vault
+            .apply_key_succession("alice@example.org", &cert)
+            .unwrap();
+        assert_eq!(updated.did, alice_next.signing.did);
+        assert_eq!(updated.key_hash, alice_next.key_hash().unwrap());
+
+        vault
+            .save_encrypted_to_file(&tofu_path, "vault-pass-456")
+            .unwrap();
+        let loaded_vault =
+            TofuVault::load_encrypted_from_file(&tofu_path, "vault-pass-456").unwrap();
+        assert_eq!(
+            loaded_vault.get("alice@example.org").unwrap().key_hash,
+            alice_next.key_hash().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. get_manifest rejects tampered signatures
+        let valid_manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: alice.signing.did.clone(),
+                seq: 1,
+                updated_at: now_sec(),
+                expires_at: now_sec() + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: alice.encryption.id().into(),
+                    alg: alice.encryption.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: alice.encryption.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.jp/api/delivery/v1".into(),
+                    provider: "custom".into(),
+                }],
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        let mut tampered = valid_manifest.clone();
+        tampered.relays[0].url = "https://attacker.example/api/delivery/v1".into();
+        let tampered_json = serde_json::to_string(&tampered).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/api/delivery/v1/manifests/{key_hash}",
+            get(move || {
+                let body = tampered_json.clone();
+                async move { ([(CONTENT_TYPE, "application/json")], body) }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = SendClient::new(format!("http://{addr}/api/delivery/v1"));
+        assert!(matches!(
+            client.get_manifest(&alice.key_hash().unwrap()).await,
+            Err(ClientError::Crypto(_))
+        ));
+
+        // 4. send_oid4vp_request enforces My Number statutory guard before network I/O
+        let basis = StatutoryBasis {
+            law_name: "番号法".into(),
+            provision: "第9条".into(),
+            purpose: "税務手続".into(),
+            authorized_verifier_id: "jp:gov:nta".into(),
+        };
+        let dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &[DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "individual_number".into(),
+            }],
+            Some(&basis),
+        )
+        .unwrap();
+        let unsigned_req = Oid4vpRequestPayload {
+            protocol: "openid4vp-v1-unsigned".into(),
+            nonce: "n1".into(),
+            client_id: "https://verifier.example.jp".into(),
+            dcql_query_json: dcql,
+            signed_request_jwt: None,
+            ephemeral_public_jwk_json: None,
+            statutory_basis: Some(basis),
+        };
+        assert!(matches!(
+            client
+                .send_oid4vp_request(&alice, &alice_next.key_hash().unwrap(), &unsigned_req)
+                .await,
+            Err(ClientError::Crypto(_))
         ));
     }
 }

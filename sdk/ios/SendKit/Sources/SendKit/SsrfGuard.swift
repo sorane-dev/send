@@ -19,14 +19,15 @@ public enum SsrfGuard {
         if components.user != nil || components.password != nil {
             throw SendClientError.unsafeURL("URL userinfo is not allowed")
         }
-        guard let host = components.host?.lowercased(), !host.isEmpty else {
+        guard let rawHost = components.host?.lowercased(), !rawHost.isEmpty else {
             throw SendClientError.unsafeURL("URL missing host: \(rawUrl)")
         }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if let port = components.port, port != 443 {
             throw SendClientError.unsafeURL("Non-default HTTPS port is not allowed: \(port)")
         }
-        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
-            throw SendClientError.unsafeURL("Localhost/local domains are not allowed: \(host)")
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            throw SendClientError.unsafeURL("Localhost/local/internal domains are not allowed: \(host)")
         }
 
         var hints = addrinfo()
