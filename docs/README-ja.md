@@ -10,6 +10,7 @@ Sorane Send は、分散文書配信の暗号アジリティーを検証する w
 - [文書配信プロトコル](design/distributed-document-delivery-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
 - [DID 名前解決](design/did-name-resolution-ja.md)
+- [DID 管理モデル・Pairwise Spam 対策・Social Graph](design/did-management-and-social-graph-ja.md)
 - [エージェント委任と MCP](design/agent-delegation-and-mcp-ja.md)
 - [Lean モデル](formal/delivery/README-ja.md)
 - [SBOM・CBOM・来歴証明](security/slsa-sbom-cbom-ja.md)
