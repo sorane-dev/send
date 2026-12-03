@@ -6,3 +6,5 @@ pub mod delegation;
 pub mod mdoc;
 pub mod receipt;
 pub mod sigv4;
+pub mod vault;
+pub mod x509;
