@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 )
 
 type ChannelKind string
@@ -58,8 +57,6 @@ const (
 	SocialTrustIdpVerified  SocialTrustLevel = "idp_verified"
 	SocialTrustVcAttested   SocialTrustLevel = "vc_attested"
 )
-
-const DelegationScopeChannelEstablish = "channel:establish"
 
 type KeyScope struct {
 	Kind         string   `json:"kind"` // "personal" | "org_duty" | "role_restricted"
@@ -135,45 +132,17 @@ type ChannelInviteUpgradeResponse struct {
 	Proof               string           `json:"proof"`
 }
 
-// ProxyDelegationConstraints mirrors Profile E DelegationConstraints (target anchor subset).
-type ProxyDelegationConstraints struct {
-	AllowedTargetAnchors []string `json:"allowed_target_anchors,omitempty"`
-}
-
-// ProxyDelegationSubject mirrors Profile E AgentDelegationSubject.
-type ProxyDelegationSubject struct {
-	ID           string                      `json:"id"`
-	PrincipalDID string                      `json:"principal_did"`
-	SigningKeyID string                      `json:"signing_key_id"`
-	ActorType    string                      `json:"actor_type"`
-	AgentLabel   string                      `json:"agent_label"`
-	Scopes       []string                    `json:"scopes"`
-	Constraints  *ProxyDelegationConstraints `json:"constraints,omitempty"`
-}
-
-// ProxyChannelDelegationVC uses the unified Profile E AgentDelegationCredential wire format.
-type ProxyChannelDelegationVC struct {
-	Context           []string               `json:"@context"`
-	ID                string                 `json:"id,omitempty"`
-	Type              []string               `json:"type"`
-	Issuer            string                 `json:"issuer"`
-	ValidFrom         string                 `json:"validFrom"`
-	ValidUntil        string                 `json:"validUntil"`
-	CredentialSubject ProxyDelegationSubject `json:"credentialSubject"`
-	Proof             ReceiptProof           `json:"proof"`
-}
-
 type ChannelKnockRequest struct {
-	Schema              string                    `json:"schema"`
-	KnockID             string                    `json:"knock_id"`
-	InitiatorDID        string                    `json:"initiator_did"`
-	InitiatorChannelDID string                    `json:"initiator_channel_did"`
-	InitiatorManifest   EndpointManifest          `json:"initiator_manifest"`
-	TargetAnchorDID     string                    `json:"target_anchor_did"`
-	IsSensitive         bool                      `json:"is_sensitive"`
-	CreatedAt           int64                     `json:"created_at"`
-	DelegationVC        *ProxyChannelDelegationVC `json:"delegation_vc,omitempty"`
-	Proof               string                    `json:"proof"`
+	Schema              string                     `json:"schema"`
+	KnockID             string                     `json:"knock_id"`
+	InitiatorDID        string                     `json:"initiator_did"`
+	InitiatorChannelDID string                     `json:"initiator_channel_did"`
+	InitiatorManifest   EndpointManifest           `json:"initiator_manifest"`
+	TargetAnchorDID     string                     `json:"target_anchor_did"`
+	IsSensitive         bool                       `json:"is_sensitive"`
+	CreatedAt           int64                      `json:"created_at"`
+	DelegationVC        *AgentDelegationCredential `json:"delegation_vc,omitempty"`
+	Proof               string                     `json:"proof"`
 }
 
 type ChannelKnockUpgradeResponse struct {
@@ -210,20 +179,20 @@ type PushBinding struct {
 }
 
 var (
-	ErrInviteExpired                = errors.New("social_graph: invitation expired")
-	ErrInviteMaxUsesExceeded        = errors.New("social_graph: invitation max uses exceeded")
-	ErrUnverifiedAnchorTrust        = errors.New("social_graph: anchor trust must not be self_asserted")
-	ErrInactiveEndorserChannel      = errors.New("social_graph: endorser channel is not active")
-	ErrEndorserAttestationInvalid   = errors.New("social_graph: endorsement attestation missing or invalid")
-	ErrMultiUseUpgradeSameChannel   = errors.New("social_graph: multi-use invite upgrade must allocate a distinct pairwise channel")
-	ErrMultiUseUpgradeMismatch      = errors.New("social_graph: multi-use invite upgrade mismatch")
-	ErrSensitiveKnockUnverified     = errors.New("social_graph: sensitive knock rejected for unverified target")
+	ErrInviteExpired                 = errors.New("social_graph: invitation expired")
+	ErrInviteMaxUsesExceeded         = errors.New("social_graph: invitation max uses exceeded")
+	ErrUnverifiedAnchorTrust         = errors.New("social_graph: anchor trust must not be self_asserted")
+	ErrInactiveEndorserChannel       = errors.New("social_graph: endorser channel is not active")
+	ErrEndorserAttestationInvalid    = errors.New("social_graph: endorsement attestation missing or invalid")
+	ErrMultiUseUpgradeSameChannel    = errors.New("social_graph: multi-use invite upgrade must allocate a distinct pairwise channel")
+	ErrMultiUseUpgradeMismatch       = errors.New("social_graph: multi-use invite upgrade mismatch")
+	ErrSensitiveKnockUnverified      = errors.New("social_graph: sensitive knock rejected for unverified target")
 	ErrResponderTargetAnchorMismatch = errors.New("social_graph: responder_did does not match target_anchor_did")
-	ErrKnockSessionMismatch         = errors.New("social_graph: knock session or initiator mismatch")
-	ErrDelegationRejected           = errors.New("social_graph: delegation credential rejected")
-	ErrMissingPrincipalEncKey       = errors.New("social_graph: proxy channel manifest missing active role=\"principal\" encryption key")
-	ErrDelegateForbiddenRootOp      = errors.New("social_graph: delegate cannot perform root-only channel op")
-	ErrDuplicateActiveBucket        = errors.New("social_graph: pairwise bucket already bound to another active channel")
+	ErrKnockSessionMismatch          = errors.New("social_graph: knock session or initiator mismatch")
+	ErrDelegationRejected            = errors.New("social_graph: delegation credential rejected")
+	ErrMissingPrincipalEncKey        = errors.New("social_graph: proxy channel manifest missing active role=\"principal\" encryption key")
+	ErrDelegateForbiddenRootOp       = errors.New("social_graph: delegate cannot perform root-only channel op")
+	ErrDuplicateActiveBucket         = errors.New("social_graph: pairwise bucket already bound to another active channel")
 )
 
 func randomHex16() (string, error) {
@@ -232,18 +201,6 @@ func randomHex16() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
-}
-
-func canonicalSortedJSON(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	var normalized any
-	if err := json.Unmarshal(raw, &normalized); err != nil {
-		return nil, err
-	}
-	return json.Marshal(normalized)
 }
 
 func canonicalInviteBytes(inv *ChannelInvitation) ([]byte, error) {
@@ -342,21 +299,6 @@ func canonicalMultiUseUpgradeBytes(upg *ChannelInviteUpgradeResponse) ([]byte, e
 		ResponderChannelDID:   upg.ResponderChannelDID,
 		IssuedAt:              upg.IssuedAt,
 	})
-}
-
-func canonicalProxyDelegationVCBytes(vc *ProxyChannelDelegationVC) ([]byte, error) {
-	unsigned := map[string]any{
-		"@context":          vc.Context,
-		"type":              vc.Type,
-		"issuer":            vc.Issuer,
-		"validFrom":         vc.ValidFrom,
-		"validUntil":        vc.ValidUntil,
-		"credentialSubject": vc.CredentialSubject,
-	}
-	if vc.ID != "" {
-		unsigned["id"] = vc.ID
-	}
-	return canonicalSortedJSON(unsigned)
 }
 
 func canonicalKnockBytes(req *ChannelKnockRequest) ([]byte, error) {
@@ -715,47 +657,31 @@ func IssueProxyChannelDelegationVC(
 	allowedTargetAnchors []string,
 	scopes []string,
 	validFromSec, validUntilSec int64,
-) (*ProxyChannelDelegationVC, error) {
+) (*AgentDelegationCredential, error) {
 	if validUntilSec <= validFromSec {
 		return nil, ErrDelegationRejected
 	}
-	vc := &ProxyChannelDelegationVC{
-		Context:    []string{"https://www.w3.org/ns/credentials/v2"},
-		Type:       []string{"VerifiableCredential", "AgentDelegationCredential"},
-		Issuer:     principal.DID,
-		ValidFrom:  time.Unix(validFromSec, 0).UTC().Format(time.RFC3339),
-		ValidUntil: time.Unix(validUntilSec, 0).UTC().Format(time.RFC3339),
-		CredentialSubject: ProxyDelegationSubject{
+	return IssueDelegationCredential(
+		principal,
+		AgentDelegationSubject{
 			ID:           actorDID,
 			PrincipalDID: principal.DID,
 			SigningKeyID: signingKeyID,
-			ActorType:    "ai_agent",
+			ActorType:    ActorTypeAiAgent,
 			AgentLabel:   agentLabel,
 			Scopes:       scopes,
-			Constraints: &ProxyDelegationConstraints{
+			Constraints: &DelegationConstraints{
 				AllowedTargetAnchors: allowedTargetAnchors,
 			},
 		},
-	}
-	raw, err := canonicalProxyDelegationVCBytes(vc)
-	if err != nil {
-		return nil, err
-	}
-	sig, err := SignCOSE1(raw, principal, principal.DID+"#root", nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	vc.Proof = ReceiptProof{
-		Type:               "CoseSign1Proof2024",
-		VerificationMethod: principal.DID + "#root",
-		Created:            time.Unix(validFromSec, 0).UTC().Format(time.RFC3339),
-		ProofValue:         b64url.EncodeToString(sig),
-	}
-	return vc, nil
+		"",
+		validFromSec*1000,
+		validUntilSec*1000,
+	)
 }
 
 func VerifyProxyChannelDelegation(
-	vc *ProxyChannelDelegationVC,
+	vc *AgentDelegationCredential,
 	actorDID, targetAnchor string,
 	initiatorManifest *EndpointManifest,
 	nowSec int64,
@@ -763,40 +689,14 @@ func VerifyProxyChannelDelegation(
 	if vc == nil {
 		return ErrDelegationRejected
 	}
-	if !slices.Contains(vc.CredentialSubject.Scopes, DelegationScopeChannelEstablish) {
-		return ErrDelegationRejected
-	}
-	if vc.CredentialSubject.ID != actorDID {
-		return ErrDelegationRejected
-	}
-	if vc.CredentialSubject.Constraints == nil || !slices.Contains(vc.CredentialSubject.Constraints.AllowedTargetAnchors, targetAnchor) {
-		return ErrDelegationRejected
-	}
-	vf, err := time.Parse(time.RFC3339, vc.ValidFrom)
+	verified, err := VerifyDelegationCredential(vc, nowSec*1000, "", actorDID, "")
 	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDelegationRejected, err)
+	}
+	if !slices.Contains(verified.Scopes, DelegationScopeChannelEstablish) {
 		return ErrDelegationRejected
 	}
-	vu, err := time.Parse(time.RFC3339, vc.ValidUntil)
-	if err != nil {
-		return ErrDelegationRejected
-	}
-	if nowSec < vf.Unix() || nowSec >= vu.Unix() {
-		return ErrDelegationRejected
-	}
-	pub, err := PublicJWKFromDidJWK(vc.Issuer)
-	if err != nil {
-		return ErrDelegationRejected
-	}
-	sig, err := b64url.DecodeString(vc.Proof.ProofValue)
-	if err != nil {
-		return ErrDelegationRejected
-	}
-	v, err := VerifyCOSE1(sig, pub, nil)
-	if err != nil {
-		return ErrDelegationRejected
-	}
-	exp, err := canonicalProxyDelegationVCBytes(vc)
-	if err != nil || !bytes.Equal(v.Payload, exp) {
+	if verified.Constraints == nil || !slices.Contains(verified.Constraints.AllowedTargetAnchors, targetAnchor) {
 		return ErrDelegationRejected
 	}
 	hasActivePrincipalKey := false
@@ -819,7 +719,7 @@ func CreateKnockRequest(
 	targetAnchorDID string,
 	isSensitive bool,
 	nowSec int64,
-	delegationVC *ProxyChannelDelegationVC,
+	delegationVC *AgentDelegationCredential,
 ) (*ChannelKnockRequest, error) {
 	kid, err := randomHex16()
 	if err != nil {

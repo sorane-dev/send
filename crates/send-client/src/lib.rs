@@ -10,10 +10,10 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
-    CoseError, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
-    open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
-    verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
-    verify_well_known_descriptor,
+    CoseError, DelegatedSigner, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
+    open_delivery_envelope, seal_delivery_envelope, seal_delivery_envelope_with_signer,
+    sign_cose_sign1, sign_manifest, verify_contact_card, verify_key_succession,
+    verify_matrix_binding, verify_signed_manifest, verify_well_known_descriptor,
 };
 use send_crypto::delegation::format_rfc3339_utc_ms;
 use send_crypto::mdoc::{
@@ -959,13 +959,7 @@ impl SendClient {
             return Err(ClientError::Quarantined);
         }
 
-        let is_sender_hosted = matches!(
-            blob_ref
-                .hosting_mode
-                .unwrap_or(BlobHostingMode::RelayHosted),
-            BlobHostingMode::SenderHosted
-        );
-        let download_url = match blob_ref
+        let mut resp = match blob_ref
             .hosting_mode
             .unwrap_or(BlobHostingMode::RelayHosted)
         {
@@ -975,7 +969,7 @@ impl SendClient {
                 })?;
                 validate_notification_url(raw)
                     .map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
-                raw.to_string()
+                self.ssrf_http.get(raw).send().await?
             }
             BlobHostingMode::RelayHosted => {
                 let headers = self.auth_headers(&recipient.signing).await?;
@@ -983,28 +977,30 @@ impl SendClient {
                     "{}/blobs/{}/presign-download",
                     self.relay_base, blob_ref.blob_id
                 );
-                let resp = self.http.get(&presign_url).headers(headers).send().await?;
-                let status = resp.status();
-                if !status.is_success() {
+                let presign_resp = self.http.get(&presign_url).headers(headers).send().await?;
+                let status = presign_resp.status();
+                if status.as_u16() == 404 || status.as_u16() == 501 {
+                    let fallback_headers = self.auth_headers(&recipient.signing).await?;
+                    let direct_url = format!("{}/blobs/{}", self.relay_base, blob_ref.blob_id);
+                    self.http
+                        .get(&direct_url)
+                        .headers(fallback_headers)
+                        .send()
+                        .await?
+                } else if !status.is_success() {
                     return Err(ClientError::RelayStatus {
                         status: status.as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
+                        body: presign_resp.text().await.unwrap_or_default(),
                     });
+                } else {
+                    let json: serde_json::Value = presign_resp.json().await?;
+                    let download_url = json["download_url"]
+                        .as_str()
+                        .ok_or_else(|| ClientError::Malformed("missing download_url".into()))?;
+                    self.blob_http.get(download_url).send().await?
                 }
-                let json: serde_json::Value = resp.json().await?;
-                json["download_url"]
-                    .as_str()
-                    .ok_or_else(|| ClientError::Malformed("missing download_url".into()))?
-                    .to_string()
             }
         };
-
-        let dl_client = if is_sender_hosted {
-            &self.ssrf_http
-        } else {
-            &self.blob_http
-        };
-        let mut resp = dl_client.get(&download_url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
@@ -1362,13 +1358,11 @@ impl SendClient {
             .as_str()
             .ok_or_else(|| ClientError::Malformed("missing challenge nonce".into()))?;
         let payload = format!("{nonce}:{bucket}:{actor_bucket}");
-        let sig = sign_cose_sign1(
-            payload.as_bytes(),
-            agent,
-            &format!("{}#agent", agent.did),
-            &[],
-            vec![],
-        )?;
+        let kid = format!(
+            "{principal_did}{}",
+            delegation_vc.credential_subject.signing_key_id
+        );
+        let sig = sign_cose_sign1(payload.as_bytes(), agent, &kid, &[], vec![])?;
         let mut req_body = serde_json::json!({
             "did": principal_did,
             "actor_did": agent.did,
@@ -1511,6 +1505,104 @@ impl SendClient {
             });
         }
         Ok(resp.json().await?)
+    }
+
+    /// Retrieves stored eDelivery receipt VCs for an envelope (`GET /receipts/{envelope_id}`).
+    pub async fn get_receipts(
+        &self,
+        signer: &Es256SigningKeyPair,
+        envelope_id: &EnvelopeId,
+    ) -> Result<serde_json::Value, ClientError> {
+        let headers = self.auth_headers(signer).await?;
+        let url = format!("{}/receipts/{}", self.relay_base, envelope_id.0.to_hex());
+        let resp = self.http.get(&url).headers(headers).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Submits a dual-signed `KeySuccessionCert` to `POST /manifests/{old_key_hash}/succeed`.
+    pub async fn submit_key_succession(
+        &self,
+        old_root: &Es256SigningKeyPair,
+        cert: &KeySuccessionCert,
+    ) -> Result<serde_json::Value, ClientError> {
+        let old_bucket = key_hash_from_did(&old_root.did)?;
+        let headers = self.auth_headers(old_root).await?;
+        let url = format!("{}/manifests/{old_bucket}/succeed", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(cert)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Seals a payload using a delegated agent subkey (`Profile E`) and submits it via
+    /// `POST /submit` with the scoped delegated Bearer token.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_delegated_payload(
+        &self,
+        access_token: &str,
+        signer: &DelegatedSigner<'_>,
+        recipient: &KeyHash,
+        payload: &DeliveryPayload,
+        content_type: &str,
+    ) -> Result<SendResult, ClientError> {
+        let manifest = self.get_manifest(recipient).await?;
+        let now = now_sec();
+        let doc_id = format!("doc_{}", random_hex(12));
+        let (eid, cose_bytes) = seal_delivery_envelope_with_signer(
+            signer,
+            &manifest,
+            &doc_id,
+            content_type,
+            payload,
+            None,
+            now,
+        )?;
+        let url = format!("{}/submit", self.relay_base);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .header(CONTENT_TYPE, "application/cose")
+            .header("x-delivery-recipient-bucket", recipient.to_string())
+            .body(cose_bytes)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let json: serde_json::Value = resp.json().await?;
+        let submission_receipt = json
+            .get("submission_receipt")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        Ok(SendResult {
+            envelope_id: eid,
+            submission_receipt,
+        })
     }
 }
 
