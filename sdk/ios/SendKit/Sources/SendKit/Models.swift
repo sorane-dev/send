@@ -74,24 +74,143 @@ public struct RelayEndpoint: Codable, Equatable, Sendable {
     }
 }
 
+public struct ApprovalAttestation: Codable, Equatable, Sendable {
+    public let schema: String
+    public let approvedByDid: String
+    public let recipientDid: String
+    public let docSha256: String
+    public let delegationDigest: String
+    public let approvedAt: UInt64
+    public let proof: String
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case approvedByDid = "approved_by_did"
+        case recipientDid = "recipient_did"
+        case docSha256 = "doc_sha256"
+        case delegationDigest = "delegation_digest"
+        case approvedAt = "approved_at"
+        case proof
+    }
+
+    public init(
+        schema: String = "sorane.delivery.approval.v1",
+        approvedByDid: String,
+        recipientDid: String,
+        docSha256: String,
+        delegationDigest: String,
+        approvedAt: UInt64,
+        proof: String
+    ) {
+        self.schema = schema
+        self.approvedByDid = approvedByDid
+        self.recipientDid = recipientDid
+        self.docSha256 = docSha256
+        self.delegationDigest = delegationDigest
+        self.approvedAt = approvedAt
+        self.proof = proof
+    }
+}
+
+public struct ActorClaim: Codable, Equatable, Sendable {
+    public let actorType: String
+    public let actorDid: String
+    public let onBehalfOf: String
+    public let signingKeyId: String
+    public let delegationDigest: String
+    public let delegationVc: AnyCodableValue
+    public let humanApproval: ApprovalAttestation?
+
+    enum CodingKeys: String, CodingKey {
+        case actorType = "actor_type"
+        case actorDid = "actor_did"
+        case onBehalfOf = "on_behalf_of"
+        case signingKeyId = "signing_key_id"
+        case delegationDigest = "delegation_digest"
+        case delegationVc = "delegation_vc"
+        case humanApproval = "human_approval"
+    }
+
+    public init(
+        actorType: String,
+        actorDid: String,
+        onBehalfOf: String,
+        signingKeyId: String,
+        delegationDigest: String,
+        delegationVc: AnyCodableValue,
+        humanApproval: ApprovalAttestation? = nil
+    ) {
+        self.actorType = actorType
+        self.actorDid = actorDid
+        self.onBehalfOf = onBehalfOf
+        self.signingKeyId = signingKeyId
+        self.delegationDigest = delegationDigest
+        self.delegationVc = delegationVc
+        self.humanApproval = humanApproval
+    }
+}
+
+public struct AgentApprovalRequest: Codable, Equatable, Sendable {
+    public let draftId: String
+    public let recipientDid: String
+    public let docSha256: String
+    public let delegationDigest: String
+    public let agentLabel: String?
+    public let summary: String?
+
+    enum CodingKeys: String, CodingKey {
+        case draftId = "draft_id"
+        case recipientDid = "recipient_did"
+        case docSha256 = "doc_sha256"
+        case delegationDigest = "delegation_digest"
+        case agentLabel = "agent_label"
+        case summary
+    }
+
+    public init(
+        draftId: String,
+        recipientDid: String,
+        docSha256: String,
+        delegationDigest: String,
+        agentLabel: String? = nil,
+        summary: String? = nil
+    ) {
+        self.draftId = draftId
+        self.recipientDid = recipientDid
+        self.docSha256 = docSha256
+        self.delegationDigest = delegationDigest
+        self.agentLabel = agentLabel
+        self.summary = summary
+    }
+}
+
 public struct DeliveryPayload: Codable, Equatable, Sendable {
     public let kind: String
     public let filename: String?
     public let body: DeliveryBody
     public let expiresAt: UInt64?
+    public let act: ActorClaim?
 
     enum CodingKeys: String, CodingKey {
         case kind
         case filename
         case body
         case expiresAt = "expires_at"
+        case act
     }
 
-    public init(kind: String, filename: String? = nil, body: DeliveryBody, expiresAt: UInt64? = nil) {
+    public init(
+        kind: String,
+        filename: String? = nil,
+        body: DeliveryBody,
+        expiresAt: UInt64? = nil,
+        act: ActorClaim? = nil
+    ) {
         self.kind = kind
         self.filename = filename
         self.body = body
         self.expiresAt = expiresAt
+        self.act = act
     }
 
     public init(from decoder: Decoder) throws {

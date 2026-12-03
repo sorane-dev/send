@@ -503,6 +503,7 @@ impl SendClient {
                 text: text.to_string(),
             },
             expires_at: None,
+            act: None,
         };
         self.send_payload(sender, recipient, &payload, "text/plain; charset=utf-8")
             .await
@@ -523,6 +524,7 @@ impl SendClient {
                 bytes_b64: Base64UrlUnpadded::encode_string(bytes),
             },
             expires_at: None,
+            act: None,
         };
         self.send_payload(sender, recipient, &payload, content_type)
             .await
@@ -552,6 +554,7 @@ impl SendClient {
                 text: serde_json::to_string(request)?,
             },
             expires_at: None,
+            act: None,
         };
         self.send_payload(
             sender,
@@ -576,6 +579,7 @@ impl SendClient {
                 text: serde_json::to_string(response)?,
             },
             expires_at: None,
+            act: None,
         };
         self.send_payload(
             sender,

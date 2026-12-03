@@ -24,6 +24,11 @@ import type {
   EndpointManifest,
   RelayEndpoint,
 } from '../protocol/delivery-envelope.js';
+import type {
+  EphemeralP256JweKeyPair,
+  Oid4vpVerifierSession,
+} from '../protocol/oid4vp-mdoc.js';
+import type { IsolatedPiiRecord } from '../protocol/agent-oid4vp.js';
 
 export interface PrincipalProfileData {
   schema: 'sorane.send.principal-profile.v1';
@@ -90,6 +95,24 @@ export interface DeliveryDraftRecord {
   approval?: ApprovalAttestation;
 }
 
+export interface IsolatedOid4vpSessionRecord {
+  schema: 'sorane.send.oid4vp-session.v1';
+  session: Oid4vpVerifierSession;
+  ephemeral_private_jwk: EphemeralP256JweKeyPair['privateJwk'];
+  created_by_agent_did: string;
+  on_behalf_of_did: string;
+  delegation_digest: string;
+}
+
+export interface IsolatedPiiVaultRecord {
+  schema: 'sorane.send.pii-vault.v1';
+  vault_ref: string;
+  session_id: string;
+  holder_did: string;
+  stored_at: number;
+  record: IsolatedPiiRecord;
+}
+
 export function defaultSendHomeDir(): string {
   return process.env.SORANE_SEND_HOME
     ? resolve(process.env.SORANE_SEND_HOME)
@@ -144,6 +167,20 @@ export function agentDraftPath(name: string, draftId: string, baseDir = defaultS
     throw new Error(`Invalid draft_id: "${draftId}"`);
   }
   return join(agentDirPath(name, baseDir), 'drafts', `${draftId}.json`);
+}
+
+export function agentOid4vpSessionPath(name: string, sessionId: string, baseDir = defaultSendHomeDir()): string {
+  if (!/^[A-Za-z0-9._-]{4,128}$/.test(sessionId)) {
+    throw new Error(`Invalid session_id: "${sessionId}"`);
+  }
+  return join(agentDirPath(name, baseDir), 'oid4vp-sessions', `${sessionId}.json`);
+}
+
+export function agentPiiVaultPath(name: string, vaultRef: string, baseDir = defaultSendHomeDir()): string {
+  if (!/^[A-Za-z0-9._-]{4,128}$/.test(vaultRef)) {
+    throw new Error(`Invalid vault_ref: "${vaultRef}"`);
+  }
+  return join(agentDirPath(name, baseDir), 'pii-vault', `${vaultRef}.json`);
 }
 
 export function savePrincipalProfile(data: PrincipalProfileData, baseDir = defaultSendHomeDir()): string {
@@ -245,6 +282,50 @@ export function loadDraft(
     throw new Error(`Draft not found: ${draftId}`);
   }
   return JSON.parse(readFileSync(path, 'utf8')) as DeliveryDraftRecord;
+}
+
+export function saveOid4vpSession(
+  agentName: string,
+  record: IsolatedOid4vpSessionRecord,
+  baseDir = defaultSendHomeDir(),
+): string {
+  const path = agentOid4vpSessionPath(agentName, record.session.session_id, baseDir);
+  writeSecretJson(path, record);
+  return path;
+}
+
+export function loadOid4vpSession(
+  agentName: string,
+  sessionId: string,
+  baseDir = defaultSendHomeDir(),
+): IsolatedOid4vpSessionRecord {
+  const path = agentOid4vpSessionPath(agentName, sessionId, baseDir);
+  if (!existsSync(path)) {
+    throw new Error(`OID4VP verifier session not found: ${sessionId}`);
+  }
+  return JSON.parse(readFileSync(path, 'utf8')) as IsolatedOid4vpSessionRecord;
+}
+
+export function saveIsolatedPiiRecord(
+  agentName: string,
+  record: IsolatedPiiVaultRecord,
+  baseDir = defaultSendHomeDir(),
+): string {
+  const path = agentPiiVaultPath(agentName, record.vault_ref, baseDir);
+  writeSecretJson(path, record);
+  return path;
+}
+
+export function loadIsolatedPiiRecord(
+  agentName: string,
+  vaultRef: string,
+  baseDir = defaultSendHomeDir(),
+): IsolatedPiiVaultRecord {
+  const path = agentPiiVaultPath(agentName, vaultRef, baseDir);
+  if (!existsSync(path)) {
+    throw new Error(`Isolated PII vault record not found: ${vaultRef}`);
+  }
+  return JSON.parse(readFileSync(path, 'utf8')) as IsolatedPiiVaultRecord;
 }
 
 export function readAuditEntries(agentName: string, baseDir = defaultSendHomeDir()): OrgOpenAuditEntryV2[] {

@@ -12,6 +12,10 @@ use send_crypto::cose::{
     verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
+use send_crypto::delegation::{
+    compute_delegation_digest, issue_approval_attestation, issue_delegation_credential,
+    verify_approval_attestation, verify_delegation_credential,
+};
 use send_crypto::mdoc::{
     DcqlClaimSpec, EphemeralP256JweKey, Oid4vpVerifierSession, StatutoryBasis, build_dcql_query,
     build_oid4vp_session_transcript, extract_x5chain_from_device_response, validate_dcql_policy,
@@ -19,9 +23,11 @@ use send_crypto::mdoc::{
 };
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_types::{
-    BlobRef, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest,
-    KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, PublicJwk, RelayEndpoint,
-    SignedContactCard, WellKnownSendDescriptor,
+    AgentDelegationCredential, AgentDelegationSubject, ApprovalAttestation, BlobRef,
+    DeliveryPayload, DeliveryReceiptCredential, DidJwk, Digest32, EncryptionKeyRole,
+    EncryptionKeyStatus, EndpointManifest, KeySuccessionCert, ManifestEncryptionKey,
+    ManifestSigningKey, MatrixEndpointBinding, PublicJwk, RelayEndpoint, SignedContactCard,
+    WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -670,6 +676,185 @@ pub fn verify_oid4vp_verifier_session_response(
     })
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DelegationIssueResult {
+    pub delegation_vc_json: String,
+    pub delegation_digest: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifiedDelegationFfi {
+    pub delegation_digest: String,
+    pub principal_did: String,
+    pub actor_did: String,
+    pub signing_key_id: String,
+    pub agent_label: String,
+    pub scopes: Vec<String>,
+    pub depth: u32,
+}
+
+/// Builds and signs a v2 `EndpointManifest` including delegated AI agent signing keys
+/// and optional `agent_delegate` encryption keys from a mobile Principal wallet.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn build_and_sign_manifest_with_agents(
+    identity_json: &str,
+    seq: u64,
+    relays_json: &str,
+    agent_signing_keys_json: &str,
+    extra_encryption_keys_json: Option<String>,
+    now_sec: u64,
+    ttl_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    let bundle: IdentityBundleJson = serde_json::from_str(identity_json)?;
+    let relays: Vec<RelayEndpoint> = serde_json::from_str(relays_json)?;
+    let signing_keys: Vec<ManifestSigningKey> = serde_json::from_str(agent_signing_keys_json)?;
+    let mut encryption_keys = vec![ManifestEncryptionKey {
+        id: bundle.encryption.id().into(),
+        alg: bundle.encryption.alg_name().into(),
+        status: Some(EncryptionKeyStatus::Active),
+        decrypt_only_until: None,
+        holder_label: None,
+        role: Some(EncryptionKeyRole::Primary),
+        public_key_jwk: bundle.encryption.public_jwk().clone(),
+    }];
+    if let Some(extra_json) = extra_encryption_keys_json {
+        let extra: Vec<ManifestEncryptionKey> = serde_json::from_str(&extra_json)?;
+        encryption_keys.extend(extra);
+    }
+    let manifest = sign_manifest(
+        EndpointManifest {
+            schema: "sorane.delivery.manifest.v2".into(),
+            subject_did: bundle.signing.did.clone(),
+            seq,
+            updated_at: now_sec,
+            expires_at: now_sec.saturating_add(ttl_sec),
+            encryption_keys,
+            signing_keys,
+            relays,
+            submission_policy: None,
+            successor: None,
+            proof: None,
+        },
+        &bundle.signing,
+    )?;
+    Ok(serde_json::to_string(&manifest)?)
+}
+
+/// Issues a Profile E `AgentDelegationCredential` signed by the mobile Principal wallet.
+#[uniffi::export]
+pub fn issue_agent_delegation_json(
+    principal_identity_json: &str,
+    subject_json: &str,
+    valid_from_ms: u64,
+    valid_until_ms: u64,
+) -> Result<DelegationIssueResult, CryptoFfiError> {
+    let principal: IdentityBundleJson = serde_json::from_str(principal_identity_json)?;
+    let subject: AgentDelegationSubject = serde_json::from_str(subject_json)?;
+    let vc = issue_delegation_credential(
+        &principal.signing,
+        subject,
+        None,
+        valid_from_ms,
+        valid_until_ms,
+    )?;
+    let digest = compute_delegation_digest(&vc)?.to_hex();
+    Ok(DelegationIssueResult {
+        delegation_vc_json: serde_json::to_string(&vc)?,
+        delegation_digest: digest,
+    })
+}
+
+/// Verifies a Profile E `AgentDelegationCredential` (including re-delegation monotonic attenuation).
+#[uniffi::export]
+pub fn verify_agent_delegation_json(
+    delegation_vc_json: &str,
+    now_ms: u64,
+    expected_principal_did: Option<String>,
+    expected_actor_did: Option<String>,
+    expected_signing_key_id: Option<String>,
+) -> Result<VerifiedDelegationFfi, CryptoFfiError> {
+    let vc: AgentDelegationCredential = serde_json::from_str(delegation_vc_json)?;
+    let exp_principal: Option<DidJwk> = expected_principal_did
+        .as_deref()
+        .map(str::parse)
+        .transpose()?;
+    let exp_actor: Option<DidJwk> = expected_actor_did.as_deref().map(str::parse).transpose()?;
+    let verified = verify_delegation_credential(
+        &vc,
+        now_ms,
+        exp_principal.as_ref(),
+        exp_actor.as_ref(),
+        expected_signing_key_id.as_deref(),
+    )?;
+    let scopes: Vec<String> = verified
+        .scopes
+        .into_iter()
+        .map(|s| {
+            serde_json::to_value(s)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(VerifiedDelegationFfi {
+        delegation_digest: verified.digest.to_hex(),
+        principal_did: verified.principal_did.as_str().to_string(),
+        actor_did: verified.actor_did.as_str().to_string(),
+        signing_key_id: verified.signing_key_id,
+        agent_label: verified.agent_label,
+        scopes,
+        depth: verified.depth,
+    })
+}
+
+/// Issues a Principal-signed HITL `ApprovalAttestation` from an Android/iOS biometric wallet.
+#[uniffi::export]
+pub fn issue_approval_attestation_json(
+    principal_identity_json: &str,
+    recipient_did: &str,
+    doc_sha256_hex: &str,
+    delegation_digest_hex: &str,
+    approved_at_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    let principal: IdentityBundleJson = serde_json::from_str(principal_identity_json)?;
+    let recipient: DidJwk = recipient_did.parse()?;
+    let doc_sha256: Digest32 = doc_sha256_hex.parse()?;
+    let delegation_digest: Digest32 = delegation_digest_hex.parse()?;
+    let approval = issue_approval_attestation(
+        &principal.signing,
+        recipient,
+        doc_sha256,
+        delegation_digest,
+        approved_at_sec,
+    )?;
+    Ok(serde_json::to_string(&approval)?)
+}
+
+/// Verifies a Principal-signed HITL `ApprovalAttestation`.
+#[uniffi::export]
+pub fn verify_approval_attestation_json(
+    approval_json: &str,
+    principal_did: &str,
+    recipient_did: &str,
+    doc_sha256_hex: Option<String>,
+    delegation_digest_hex: &str,
+) -> Result<(), CryptoFfiError> {
+    let approval: ApprovalAttestation = serde_json::from_str(approval_json)?;
+    let exp_principal: DidJwk = principal_did.parse()?;
+    let exp_recipient: DidJwk = recipient_did.parse()?;
+    let exp_doc: Option<Digest32> = doc_sha256_hex.as_deref().map(str::parse).transpose()?;
+    let exp_digest: Digest32 = delegation_digest_hex.parse()?;
+    verify_approval_attestation(
+        &approval,
+        &exp_principal,
+        &exp_recipient,
+        exp_doc.as_ref(),
+        &exp_digest,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,5 +925,95 @@ mod tests {
             assemble_cose_sign1(tbs.protected_bytes, payload.clone(), raw_sig).unwrap();
         let verified = verify_cose_sign1(&cose_bytes, &bundle.signing.public_jwk, b"aad").unwrap();
         assert_eq!(verified.payload, payload);
+    }
+
+    #[test]
+    fn ffi_profile_e_delegation_and_approval_roundtrip() {
+        let principal_json = generate_identity_json().unwrap();
+        let agent_json = generate_identity_json().unwrap();
+        let recipient_json = generate_identity_json().unwrap();
+        let principal_info = inspect_identity(&principal_json).unwrap();
+        let agent_info = inspect_identity(&agent_json).unwrap();
+        let recipient_info = inspect_identity(&recipient_json).unwrap();
+        let agent_bundle: IdentityBundleJson = serde_json::from_str(&agent_json).unwrap();
+
+        let now_sec = 1_760_000_000u64;
+        let now_ms = now_sec * 1000;
+        let relays = r#"[{"priority":1,"url":"https://relay.example.com","provider":"sorane"}]"#;
+        let agent_signing_keys = serde_json::json!([{
+            "id": "#agent-mobile-bot",
+            "alg": "ES256",
+            "actor_type": "ai_agent",
+            "actor_did": agent_info.did,
+            "agent_label": "Mobile Delegated Bot",
+            "scopes": ["oid4vp:request", "oid4vp:verify", "envelope:send"],
+            "expires_at": now_sec + 3600,
+            "publicKeyJwk": agent_bundle.signing.public_jwk,
+        }])
+        .to_string();
+        let manifest_json = build_and_sign_manifest_with_agents(
+            &principal_json,
+            2,
+            relays,
+            &agent_signing_keys,
+            None,
+            now_sec,
+            3600,
+        )
+        .unwrap();
+        verify_manifest(&manifest_json, now_sec + 10).unwrap();
+
+        let subject_json = serde_json::json!({
+            "id": agent_info.did,
+            "principal_did": principal_info.did,
+            "signing_key_id": "#agent-mobile-bot",
+            "actor_type": "ai_agent",
+            "agent_label": "Mobile Delegated Bot",
+            "scopes": ["oid4vp:request", "oid4vp:verify", "envelope:send"],
+            "constraints": {
+                "allowed_oid4vp_claims": ["org.iso.18013.5.1:age_over_20"],
+                "allow_statutory_individual_number": false,
+                "require_human_countersign_for": ["envelope:send"]
+            },
+            "min_manifest_seq": 2
+        })
+        .to_string();
+
+        let issued = issue_agent_delegation_json(
+            &principal_json,
+            &subject_json,
+            now_ms - 1000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        let verified = verify_agent_delegation_json(
+            &issued.delegation_vc_json,
+            now_ms,
+            Some(principal_info.did.clone()),
+            Some(agent_info.did.clone()),
+            Some("#agent-mobile-bot".into()),
+        )
+        .unwrap();
+        assert_eq!(verified.delegation_digest, issued.delegation_digest);
+        assert_eq!(verified.depth, 0);
+        assert!(verified.scopes.contains(&"oid4vp:request".to_string()));
+
+        let doc_sha = "a".repeat(64);
+        let approval_json = issue_approval_attestation_json(
+            &principal_json,
+            &recipient_info.did,
+            &doc_sha,
+            &issued.delegation_digest,
+            now_sec,
+        )
+        .unwrap();
+        verify_approval_attestation_json(
+            &approval_json,
+            &principal_info.did,
+            &recipient_info.did,
+            Some(doc_sha),
+            &issued.delegation_digest,
+        )
+        .unwrap();
     }
 }

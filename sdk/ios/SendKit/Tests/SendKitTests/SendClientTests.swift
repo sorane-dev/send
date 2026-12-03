@@ -112,6 +112,26 @@ final class SendClientTests: XCTestCase {
         var storedManifests: [String: Data] = [:]
         var storedEnvelopes: [(id: String, cose: Data)] = []
 
+        func readRequestBody(_ req: URLRequest) -> Data {
+            if let body = req.httpBody {
+                return body
+            }
+            guard let stream = req.httpBodyStream else {
+                return Data()
+            }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            let bufferSize = 4096
+            var buffer = [UInt8](repeating: 0, count: bufferSize)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: bufferSize)
+                if read <= 0 { break }
+                data.append(buffer, count: read)
+            }
+            return data
+        }
+
         MockURLProtocol.handler = { req in
             let url = req.url!
             let path = url.path
@@ -350,5 +370,66 @@ final class SendClientTests: XCTestCase {
         try decryptor.finish()
 
         XCTAssertEqual(String(data: Data(p0 + p1), encoding: .utf8), "Hello SendKit!")
+    }
+
+    func testProfileEAgentDelegationAndHitlApprovalRoundtrip() throws {
+        let principal = try SendIdentity.generate()
+        let agent = try SendIdentity.generate()
+        let recipient = try SendIdentity.generate()
+        let nowMs: UInt64 = 1_760_000_000_000
+
+        let subject: [String: Any] = [
+            "id": agent.did,
+            "principal_did": principal.did,
+            "signing_key_id": "#agent-ios-bot",
+            "actor_type": "ai_agent",
+            "agent_label": "iOS Delegated Agent",
+            "scopes": ["oid4vp:request", "oid4vp:verify", "envelope:send"],
+            "constraints": [
+                "allowed_oid4vp_claims": ["org.iso.18013.5.1:age_over_20"],
+                "allow_statutory_individual_number": false,
+                "require_human_countersign_for": ["envelope:send"],
+            ],
+            "min_manifest_seq": 2,
+        ]
+        let subjectData = try JSONSerialization.data(withJSONObject: subject)
+        let subjectJson = String(data: subjectData, encoding: .utf8)!
+
+        let issued = try AgentDelegationBridge.issueDelegation(
+            principalIdentityJson: principal.identityJson,
+            subjectJson: subjectJson,
+            validFromMs: nowMs - 1000,
+            validUntilMs: nowMs + 3_600_000
+        )
+        let verified = try AgentDelegationBridge.verifyDelegation(
+            delegationVcJson: issued.delegationVcJson,
+            nowMs: nowMs,
+            expectedPrincipalDid: principal.did,
+            expectedActorDid: agent.did,
+            expectedSigningKeyId: "#agent-ios-bot"
+        )
+        XCTAssertEqual(verified.delegationDigest, issued.delegationDigest)
+        XCTAssertTrue(verified.scopes.contains("oid4vp:request"))
+
+        let docSha = String(repeating: "a", count: 64)
+        let req = AgentApprovalRequest(
+            draftId: "draft-ios-1",
+            recipientDid: recipient.did,
+            docSha256: docSha,
+            delegationDigest: issued.delegationDigest,
+            agentLabel: "iOS Delegated Agent"
+        )
+        let approvalJson = try AgentDelegationBridge.issueHitlApproval(
+            principalIdentityJson: principal.identityJson,
+            request: req,
+            approvedAtSec: 1_760_000_000
+        )
+        try AgentDelegationBridge.verifyHitlApproval(
+            approvalJson: approvalJson,
+            principalDid: principal.did,
+            recipientDid: recipient.did,
+            docSha256Hex: docSha,
+            delegationDigestHex: issued.delegationDigest
+        )
     }
 }

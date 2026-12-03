@@ -35,6 +35,8 @@ export interface DelegationConstraints {
   max_blob_bytes?: number;
   require_human_countersign_for?: DelegationScope[];
   max_delegation_depth?: number;
+  allow_statutory_individual_number?: boolean;
+  allowed_oid4vp_claims?: string[];
 }
 
 export interface AgentDelegationSubject {
@@ -102,7 +104,10 @@ export type OrgOpenAuditAction =
   | 'send'
   | 'ack'
   | 'thread_post'
-  | 'policy_denied';
+  | 'policy_denied'
+  | 'oid4vp_request'
+  | 'oid4vp_verify'
+  | 'statutory_guard_blocked';
 
 export interface OrgOpenAuditEntryV2 {
   schema: 'sorane.delivery.audit.v2';
@@ -539,6 +544,18 @@ export async function verifyAgentDelegationCredential(
           return fail('redelegation_dropped_hitl_requirement');
         }
       }
+    }
+    if (parentRes.constraints?.allowed_oid4vp_claims && parentRes.constraints.allowed_oid4vp_claims.length > 0) {
+      const parentClaims = new Set(parentRes.constraints.allowed_oid4vp_claims);
+      const childClaims = subj.constraints?.allowed_oid4vp_claims;
+      if (!childClaims || childClaims.length === 0 || !childClaims.every((c) => parentClaims.has(c))) {
+        return fail('redelegation_oid4vp_claims_escalation');
+      }
+    }
+    const parentAllowMyNum = parentRes.constraints?.allow_statutory_individual_number === true;
+    const childAllowMyNum = subj.constraints?.allow_statutory_individual_number === true;
+    if (childAllowMyNum && !parentAllowMyNum) {
+      return fail('redelegation_statutory_individual_number_escalation');
     }
     depth = parentRes.depth + 1;
   } else if (vc.issuer !== subj.principal_did) {

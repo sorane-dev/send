@@ -487,7 +487,7 @@ Send の COSE Sign-then-Encrypt ＋ ゼロ知識リレー ＋ S3 Pull ＋ OID4VP
 - [`docs/schemas/delivery-relay-v1.openapi.json`](../schemas/delivery-relay-v1.openapi.json) へ `POST /api/delivery/v1/auth/session` の代理リクエスト・スコープ付きレスポンスおよびエラーコード（`delegation_revoked`, `insufficient_delegation_scope`, `delegation_forbidden_for_root_operation`）を追記する。
 
 ### 9.2 Lean 4 形式検証（`docs/formal/delivery/DeliverySpec/Delegation.lean`）
-既存の [Lean 4 形式検証スイート](../formal/delivery/README.md) に `DeliverySpec.Delegation` モジュールを追加し、以下の 7 定理を `sorry` なしで証明する。
+既存の [Lean 4 形式検証スイート](../formal/delivery/README.md) に `DeliverySpec.Delegation` モジュールを追加し、以下の 10 定理を `sorry` なしで証明する。
 
 | 定理名 | 検証する不変条件 |
 | :--- | :--- |
@@ -498,9 +498,12 @@ Send の COSE Sign-then-Encrypt ＋ ゼロ知識リレー ＋ S3 Pull ＋ OID4VP
 | `hitl_countersign_required_enforced` | `require_human_countersign_for` または受信側ポリシーが人間承認を要求する操作は、有効かつ `doc_sha256`・`recipient_did` 一致の `ApprovalAttestation` なしでは必ず拒否される |
 | `root_only_ops_reject_delegation` | `putManifest` / `succeedRootKey` / `bindAlias` / `deleteAlias` / `putNotification` は、いかなる代理スコープを宣言しても代理セッションからは必ず拒否される |
 | `audit_chain_tamper_evident` | 連続する `OrgOpenAuditEntry` チェーンの任意の中間エントリを改変・削除すると、後続エントリの `prev_entry_hash` 検証が必ず失敗する |
+| `oid4vp_individual_number_requires_signed_statutory_and_grant` | AI エージェントが個人番号（マイナンバー）を要求する場合、署名付き JAR・有効な `StatutoryBasis`・明示的な委任許可（`allow_statutory_individual_number`）のいずれか 1 つでも欠ければ必ず拒否される |
+| `oid4vp_no_excess_claim_disclosure` | `verify_device_response_strict` を通過した mdoc 応答の開示属性は、必ず `allowed_claims` の部分集合である |
+| `oid4vp_session_one_time_holder_bound` | Verifier セッション検証を通過するには未消費・期限内かつ `actual_sender_did == expected_holder_did` が必須であり、消費後のリプレイは必ず拒否される |
 
 ### 9.3 Supply Chain / CBOM への影響
-- 暗号アルゴリズムはすべて既存の `ES256`（`COSE_Sign1`）、`X-Wing` / `ECDH-ES+HKDF-256`（`COSE_Encrypt`）、`AES-256-GCM`、`SHA-256` の範囲内で完結する。
+- 暗号アルゴリズムはすべて既存の `ES256`（`COSE_Sign1`）、`X-Wing` / `ECDH-ES+HKDF-256`（`COSE_Encrypt` / `JWE`）、`AES-256-GCM`、`SHA-256` の範囲内で完結する。
 - [`docs/security/cbom.cdx.json`](../security/cbom.cdx.json) の新規アルゴリズム追加は不要であり、既存の `npm run bom:check`・`cargo audit`・`cargo deny check`・SLSA L3 リリース基準をそのまま維持できる。
 
 ---
@@ -525,3 +528,21 @@ Send の COSE Sign-then-Encrypt ＋ ゼロ知識リレー ＋ S3 Pull ＋ OID4VP
 ### Phase 4: Web PWA Passkey 承認連携 & A2A 高度化
 - [`site/app/`](../../site/app/index.html) の Web PWA に「エージェント委任発行・失効 UI」および「`agent.approval.request` を受信して Passkey で `ApprovalAttestation` を返す HITL 承認画面」を追加。
 - A2A 協調スキル（`sorane-send-a2a-bridge`）および OID4VP 連携による組織間自律データ交換の E2E テストを整備。
+
+---
+
+## 11. Profile D × Profile E: OpenID4VP / ISO 18013-5 (mdoc) & モバイル HITL 連携
+
+Android / iOS SDK の Digital Credentials API（`oid4vp.request` / `oid4vp.response`）および厳格な mdoc 検証仕様を、以下の 4 つの安全境界で AI エージェント体系へ統合している。
+
+1. **委任スコープ & 制約の最小化**:
+   - `oid4vp:request` / `oid4vp:verify` スコープ、`constraints.allowed_oid4vp_claims`（許可属性パターン）、`constraints.allow_statutory_individual_number`（既定 `false`、再委任での昇格禁止）を JSON Schema・TS (`protocol/oid4vp-mdoc.ts`)・Rust (`crates/send-crypto/src/delegation.rs`)・Lean 4 で統一強制。
+2. **個人番号（マイナンバー）法定ガード & LLM PII 隔離**:
+   - 個人番号系クレームの要求には「署名付き JAR (`openid4vp-v1-signed`)」「4 項目完備の `StatutoryBasis`」「委任 VC の明示許可」「`required_doc_sha256` に拘束された Principal 署名済み `ApprovalAttestation`」のすべてを必須とし、違反時は `statutory_guard_blocked` 監査ログを記録して即遮断する。
+   - `send_verify_oid4vp_response` は復号済み mdoc に個人番号が含まれる場合、生値を `0o600` ローカル `pii-vault` に隔離し、LLM へは不透明参照 `vault_ref`（`pii_...`）のみを返す。
+3. **検証鍵・PKIX・リプレイ防御**:
+   - Ephemeral ECDH-ES JWE 秘密鍵は MCP Server 側に隔離し、`send_verify_oid4vp_response` が `node:crypto` の `X509Certificate` による `x5chain` PKIX 検証（信頼 IACA ルート PEM ピン留め）・`bound_nonce` / `SessionTranscript` 検証・過剰属性拒否（`excess_claim_disclosed`）・1 回消費（`oid4vp_session_replay`）を一貫強制する。
+   - Holder 側エージェントが `oid4vp.request` を開封した場合は `oid4vp_triage` を自動付与し、OS クレデンシャルの自律提示を行わず Android / iOS ウォレットへエスカレーションする（[`skills/sorane-send-oid4vp-verifier/SKILL.md`](../../skills/sorane-send-oid4vp-verifier/SKILL.md)）。
+4. **モバイル（Android / iOS）↔ エージェント HITL 連携（UniFFI）**:
+   - [`crates/send-crypto-ffi/src/lib.rs`](../../crates/send-crypto-ffi/src/lib.rs) に `build_and_sign_manifest_with_agents` / `issue_agent_delegation_json` / `verify_agent_delegation_json` / `issue_approval_attestation_json` / `verify_approval_attestation_json` を公開し、Kotlin (`AgentDelegationBridge.kt`)・Swift (`AgentDelegationBridge.swift`) から生体認証ゲート付きで委任発行および HITL 承認署名を実行可能にした。
+

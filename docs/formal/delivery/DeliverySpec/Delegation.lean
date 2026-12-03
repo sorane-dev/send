@@ -303,4 +303,79 @@ theorem audit_chain_tamper_evident (n1 n1Tampered n2 : AuditChainNode) (rest : L
     simp [hbeq]
   · rfl
 
+/-- 8. OID4VP Verifier Session Binding, Data Minimization & My Number Statutory Guard. -/
+structure Oid4vpAgentPolicy where
+  allowStatutoryIndividualNumber : Bool
+  deriving DecidableEq, Repr
+
+structure Oid4vpClaimRequest where
+  requestsIndividualNumber : Bool
+  isSignedRequest : Bool
+  statutoryBasisValid : Bool
+  principalCountersigned : Bool
+  deriving DecidableEq, Repr
+
+def authorizeAgentOid4vpRequest (policy : Oid4vpAgentPolicy) (req : Oid4vpClaimRequest) : Bool :=
+  if req.requestsIndividualNumber then
+    policy.allowStatutoryIndividualNumber &&
+    req.isSignedRequest &&
+    req.statutoryBasisValid &&
+    req.principalCountersigned
+  else
+    true
+
+/-- Theorem 8: An AI agent requesting an Individual Number (My Number) claim is strictly
+    rejected unless delegation permits it, the request is signed, a statutory basis is valid,
+    and Principal HITL countersignature is present. -/
+theorem oid4vp_individual_number_requires_signed_statutory_and_grant
+    (policy : Oid4vpAgentPolicy) (req : Oid4vpClaimRequest)
+    (hmynum : req.requestsIndividualNumber = true)
+    (hok : authorizeAgentOid4vpRequest policy req = true) :
+    policy.allowStatutoryIndividualNumber = true ∧
+    req.isSignedRequest = true ∧
+    req.statutoryBasisValid = true ∧
+    req.principalCountersigned = true := by
+  unfold authorizeAgentOid4vpRequest at hok
+  simp only [hmynum, ↓reduceIte, Bool.and_eq_true] at hok
+  exact ⟨hok.1.1.1, hok.1.1.2, hok.1.2, hok.2⟩
+
+/-- Strict data-minimization check: every disclosed claim must be explicitly listed in allowedClaims. -/
+def checkMinimalDisclosure (allowedClaims disclosedClaims : List String) : Bool :=
+  disclosedClaims.all (fun c => allowedClaims.contains c)
+
+/-- Theorem 9: Disclosing any claim outside allowedClaims fails strict Verifier verification. -/
+theorem oid4vp_no_excess_claim_disclosure (allowedClaims disclosedClaims : List String)
+    (excess : String)
+    (hmem : excess ∈ disclosedClaims)
+    (hnotAllowed : allowedClaims.contains excess = false) :
+    checkMinimalDisclosure allowedClaims disclosedClaims = false := by
+  unfold checkMinimalDisclosure
+  cases hres : disclosedClaims.all (fun c => allowedClaims.contains c)
+  · rfl
+  · have htrue : allowedClaims.contains excess = true := (List.all_eq_true.mp hres) excess hmem
+    rw [hnotAllowed] at htrue
+    exact False.elim (Bool.false_ne_true htrue)
+
+/-- One-time, holder-bound OID4VP Verifier session state. -/
+structure Oid4vpSessionState where
+  expectedHolderDid : Did
+  expiresAt : Timestamp
+  consumed : Bool
+  deriving DecidableEq, Repr
+
+def verifyOid4vpSessionConsume (sess : Oid4vpSessionState) (actualSenderDid : Did)
+    (now : Timestamp) (cryptoValid : Bool) : Bool :=
+  !sess.consumed && now ≤ sess.expiresAt && actualSenderDid == sess.expectedHolderDid && cryptoValid
+
+/-- Theorem 10: Replay of an already-consumed session or sender DID mismatch is always rejected. -/
+theorem oid4vp_session_one_time_holder_bound (sess : Oid4vpSessionState) (actualSenderDid : Did)
+    (now : Timestamp) (cryptoValid : Bool)
+    (hbad : sess.consumed = true ∨ actualSenderDid ≠ sess.expectedHolderDid) :
+    verifyOid4vpSessionConsume sess actualSenderDid now cryptoValid = false := by
+  unfold verifyOid4vpSessionConsume
+  rcases hbad with hcons | hdiff
+  · simp [hcons]
+  · have hbeq : (actualSenderDid == sess.expectedHolderDid) = false := beq_false_of_ne hdiff
+    simp [hbeq]
+
 end DeliverySpec.Delegation

@@ -6,9 +6,12 @@ use send_crypto::delegation::{
     compute_delegation_digest, issue_delegation_credential, verify_audit_chain_v2,
     verify_delegation_credential,
 };
+use send_crypto::mdoc::{
+    DcqlClaimSpec, Oid4vpVerifierSession, StatutoryBasis, validate_dcql_policy,
+};
 use send_types::{
     AgentDelegationCredential, DelegationConstraints, DelegationScope, DeliveryBody, DidJwk,
-    EnvelopeId, KeyHash, OrgOpenAuditEntryV2,
+    EnvelopeId, KeyHash, OrgOpenAuditEntryV2, PublicJwk,
 };
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,7 +48,10 @@ fn print_usage() {
   send-client alias-resolve <relay_base_url> <alias> [bearer_token]
   send-client delegate-grant <principal_keyfile.json> <agent_did> <scopes_csv> <ttl_hours> [agent_label]
   send-client delegate-verify <delegation_vc.json> [principal_did]
-  send-client audit-verify <audit_log.jsonl> <expected_actor_did>"
+  send-client audit-verify <audit_log.jsonl> <expected_actor_did>
+  send-client oid4vp-dcql-check <dcql.json> [--signed] [--statutory-basis <basis.json>]
+  send-client oid4vp-session-create <verifier_did> <holder_did> <origin> <client_id> <claims_csv> [ttl_sec]
+  send-client oid4vp-verify <session.json> <sender_did> <credential.json> <issuer_jwk.json> [query_id]"
     );
 }
 
@@ -239,6 +245,125 @@ async fn main() -> ExitCode {
                         "valid": true,
                         "count": entries.len(),
                         "head_hash": head,
+                    }))?
+                );
+            }
+            "oid4vp-dcql-check" => {
+                let path = args.get(2).ok_or("missing <dcql.json>")?;
+                let raw = std::fs::read_to_string(path)?;
+                let is_signed = args.iter().any(|a| a == "--signed");
+                let basis: Option<StatutoryBasis> = args
+                    .iter()
+                    .position(|a| a == "--statutory-basis")
+                    .and_then(|i| args.get(i + 1))
+                    .map(|p| -> Result<StatutoryBasis, Box<dyn std::error::Error>> {
+                        Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)
+                    })
+                    .transpose()?;
+                let claims = validate_dcql_policy(&raw, is_signed, basis.as_ref())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "valid": true,
+                        "is_signed": is_signed,
+                        "claims": claims,
+                    }))?
+                );
+            }
+            "oid4vp-session-create" => {
+                let verifier_did = args.get(2).ok_or("missing <verifier_did>")?;
+                let holder_did = args.get(3).ok_or("missing <holder_did>")?;
+                let origin = args.get(4).ok_or("missing <origin>")?;
+                let client_id = args.get(5).ok_or("missing <client_id>")?;
+                let claims_csv = args.get(6).ok_or("missing <claims_csv>")?;
+                let ttl_sec: u64 = args.get(7).map(|s| s.parse()).transpose()?.unwrap_or(300);
+                let mut claims = Vec::new();
+                for entry in claims_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let (ns, name) = entry
+                        .split_once(':')
+                        .ok_or("claim must be in <namespace>:<claim_name> format")?;
+                    claims.push(DcqlClaimSpec {
+                        namespace: ns.to_string(),
+                        claim_name: name.to_string(),
+                    });
+                }
+                let now_sec = now_ms() / 1000;
+                let session_id = format!("vp-{now_sec}");
+                let salt_hex = format!("{now_sec:016x}");
+                let session = Oid4vpVerifierSession::create(
+                    session_id,
+                    verifier_did,
+                    holder_did,
+                    origin,
+                    client_id,
+                    &salt_hex,
+                    claims,
+                    None,
+                    now_sec + ttl_sec,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            }
+            "oid4vp-verify" => {
+                let session_path = args.get(2).ok_or("missing <session.json>")?;
+                let sender_did = args.get(3).ok_or("missing <sender_did>")?;
+                let cred_path = args.get(4).ok_or("missing <credential.json>")?;
+                let issuer_jwk_path = args.get(5).ok_or("missing <issuer_jwk.json>")?;
+                let query_id = args.get(6).map(String::as_str).unwrap_or("mdl");
+
+                let mut session: Oid4vpVerifierSession =
+                    serde_json::from_str(&std::fs::read_to_string(session_path)?)?;
+                let issuer_jwk: PublicJwk =
+                    serde_json::from_str(&std::fs::read_to_string(issuer_jwk_path)?)?;
+                let cred_raw = std::fs::read_to_string(cred_path)?;
+                let cred_val: serde_json::Value = serde_json::from_str(&cred_raw)?;
+                let cbor_bytes = if let Some(jwe) = cred_val
+                    .get("data")
+                    .and_then(|d| d.get("response"))
+                    .and_then(|v| v.as_str())
+                {
+                    let plain = session.ephemeral_jwe_key.decrypt_jwe_compact(jwe)?;
+                    if plain.first() == Some(&b'{') {
+                        let inner: serde_json::Value = serde_json::from_slice(&plain)?;
+                        let b64 = inner
+                            .get("vp_token")
+                            .and_then(|v| v.get(query_id))
+                            .and_then(|v| v.get(0))
+                            .and_then(|v| v.as_str())
+                            .ok_or("decrypted JWE missing vp_token entry")?;
+                        use base64ct::{Base64UrlUnpadded, Encoding};
+                        Base64UrlUnpadded::decode_vec(b64)?
+                    } else {
+                        plain
+                    }
+                } else {
+                    let b64 = cred_val
+                        .get("data")
+                        .and_then(|d| d.get("vp_token"))
+                        .and_then(|v| v.get(query_id))
+                        .and_then(|v| v.get(0))
+                        .and_then(|v| v.as_str())
+                        .ok_or("credential_json missing data.vp_token or data.response")?;
+                    use base64ct::{Base64UrlUnpadded, Encoding};
+                    Base64UrlUnpadded::decode_vec(b64)?
+                };
+                let docs = session.verify_and_consume(
+                    sender_did,
+                    &cbor_bytes,
+                    &issuer_jwk,
+                    now_ms() / 1000,
+                    None,
+                )?;
+                std::fs::write(session_path, serde_json::to_string_pretty(&session)?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "verified": true,
+                        "session_id": session.session_id,
+                        "documents": docs,
                     }))?
                 );
             }

@@ -77,7 +77,9 @@ export type DelegationScope =
   | 'thread:post:clarification_request'
   | 'thread:post:handoff'
   | 'thread:post:acceptance'
-  | 'notification:read';
+  | 'notification:read'
+  | 'oid4vp:request'
+  | 'oid4vp:verify';
 
 export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'inbox:read',
@@ -93,6 +95,8 @@ export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'thread:post:handoff',
   'thread:post:acceptance',
   'notification:read',
+  'oid4vp:request',
+  'oid4vp:verify',
 ] as const;
 
 export interface ManifestEncryptionKey {

@@ -1395,6 +1395,7 @@ mod tests {
             filename: None,
             body: DeliveryBody::Text { text: "v=0".into() },
             expires_at: Some(now + 30),
+            act: None,
         };
         let (env_id, cose_bytes) = seal_delivery_envelope(
             &sender,
