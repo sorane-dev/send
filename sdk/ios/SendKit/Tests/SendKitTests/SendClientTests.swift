@@ -521,7 +521,7 @@ final class SendClientTests: XCTestCase {
         """
         let extracted = try Oid4vpDcApiBridge.extractDeviceResponseCborWithEncryptionInfo(
             credentialJson: unencryptedCred,
-            jweKeyJson: eph.privateJwkJson,
+            jweKeyJson: eph.keyJson,
             queryId: "mdl"
         )
         XCTAssertFalse(extracted.isEncrypted)
