@@ -6,6 +6,7 @@ import CoreNFC
 
 /// Foreground NFC card reader for Japanese My Number Card, Driving Licence, and ICAO 9303 Passport.
 public final class PhysicalCardReader: NSObject, @unchecked Sendable {
+    private let stateLock = NSLock()
     private var reading = false
 
     public override init() {
@@ -45,6 +46,20 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         )
     }
 
+    private func acquireReadLock() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !reading else { return false }
+        reading = true
+        return true
+    }
+
+    private func releaseReadLock() {
+        stateLock.lock()
+        reading = false
+        stateLock.unlock()
+    }
+
     private func readInternal(
         kind: PhysicalCardKind,
         accessCode: String?,
@@ -55,16 +70,15 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         guard kind.acceptsAccessCode(accessCode, includePortrait: includePortrait, licencePin2: licencePin2) else {
             throw PhysicalCardReadError(reason: .invalidAccessCode)
         }
-        guard !reading else {
-            throw PhysicalCardReadError(reason: .connectionLost)
-        }
 
         #if canImport(CoreNFC) && os(iOS)
         guard NFCTagReaderSession.readingAvailable else {
             throw PhysicalCardReadError(reason: .nfcUnavailable)
         }
-        reading = true
-        defer { reading = false }
+        guard acquireReadLock() else {
+            throw PhysicalCardReadError(reason: .connectionLost)
+        }
+        defer { releaseReadLock() }
 
         let sessionBridge = CoreNfcIso7816Session(
             kind: kind,
@@ -93,22 +107,28 @@ private final class CoreNfcIso7816TagTransport: CardTransport {
             throw PhysicalCardReadError(reason: .invalidCardData)
         }
         let sem = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
         var outData = Data()
         var outError: Error?
         tag.sendCommand(apdu: apdu) { responseData, sw1, sw2, error in
+            resultLock.lock()
             if let error {
                 outError = error
             } else {
-                outData = responseData
-                outData.append(sw1)
-                outData.append(sw2)
+                var combined = responseData
+                combined.append(sw1)
+                combined.append(sw2)
+                outData = combined
             }
+            resultLock.unlock()
             sem.signal()
         }
         let waitResult = sem.wait(timeout: .now() + 5)
         if waitResult == .timedOut {
             throw PhysicalCardReadError(reason: .timedOut)
         }
+        resultLock.lock()
+        defer { resultLock.unlock() }
         if outError != nil {
             throw PhysicalCardReadError(reason: .connectionLost)
         }
@@ -116,16 +136,18 @@ private final class CoreNfcIso7816TagTransport: CardTransport {
     }
 }
 
-private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate {
+private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate, @unchecked Sendable {
     private let kind: PhysicalCardKind
     private let accessCode: String?
     private let includePortrait: Bool
     private let licencePin2: String?
     private let collectPassportEvidence: Bool
 
+    private let lock = NSLock()
     private var session: NFCTagReaderSession?
     private var continuation: CheckedContinuation<PhysicalCardData, Error>?
     private var completed = false
+    private var tagClaimed = false
 
     init(
         kind: PhysicalCardKind,
@@ -143,23 +165,35 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
 
     func run() async throws -> PhysicalCardData {
         try await withCheckedThrowingContinuation { cont in
-            self.continuation = cont
             guard let nfcSession = NFCTagReaderSession(pollingOption: .iso14443, delegate: self) else {
-                self.finish(with: .failure(PhysicalCardReadError(reason: .nfcUnavailable)))
+                cont.resume(throwing: PhysicalCardReadError(reason: .nfcUnavailable))
                 return
             }
-            nfcSession.alertMessage = "Hold your iPhone near the card."
+            lock.lock()
+            self.continuation = cont
             self.session = nfcSession
+            lock.unlock()
+
+            nfcSession.alertMessage = "Hold your iPhone near the card."
             nfcSession.begin()
         }
     }
 
     private func finish(with result: Result<PhysicalCardData, Error>) {
-        guard !completed else { return }
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
         completed = true
-        session?.invalidate()
-        continuation?.resume(with: result)
+        let activeSession = session
+        session = nil
+        let cont = continuation
         continuation = nil
+        lock.unlock()
+
+        activeSession?.invalidate()
+        cont?.resume(with: result)
     }
 
     func tagReaderSessionDidBecomeActive(_ session: NFCTagReaderSession) {}
@@ -176,6 +210,14 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
         guard let first = tags.first, case let .iso7816(isoTag) = first else {
             return
         }
+        lock.lock()
+        if completed || tagClaimed {
+            lock.unlock()
+            return
+        }
+        tagClaimed = true
+        lock.unlock()
+
         session.connect(to: first) { error in
             if error != nil {
                 self.finish(with: .failure(PhysicalCardReadError(reason: .connectionLost)))

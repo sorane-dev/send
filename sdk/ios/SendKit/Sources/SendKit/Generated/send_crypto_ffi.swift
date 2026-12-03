@@ -813,9 +813,9 @@ open class ChunkEncryptorSession: ChunkEncryptorSessionProtocol, @unchecked Send
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_send_crypto_ffi_fn_clone_chunkencryptorsession(self.handle, $0) }
     }
-public convenience init(docId: String, chunkSize: UInt64) {
+public convenience init(docId: String, chunkSize: UInt64)throws  {
     let handle =
-        try! rustCall() {
+        try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_constructor_chunkencryptorsession_new(
         FfiConverterString.lower(docId),
@@ -1184,16 +1184,18 @@ public struct OpenedEnvelopeInfo: Equatable, Hashable {
     public var docId: String
     public var contentType: String
     public var payloadJson: String
+    public var verifiedActorJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(envelopeId: String, senderDid: String, recipientDid: String, docId: String, contentType: String, payloadJson: String) {
+    public init(envelopeId: String, senderDid: String, recipientDid: String, docId: String, contentType: String, payloadJson: String, verifiedActorJson: String?) {
         self.envelopeId = envelopeId
         self.senderDid = senderDid
         self.recipientDid = recipientDid
         self.docId = docId
         self.contentType = contentType
         self.payloadJson = payloadJson
+        self.verifiedActorJson = verifiedActorJson
     }
 
     
@@ -1217,7 +1219,8 @@ public struct FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer {
                 recipientDid: FfiConverterString.read(from: &buf), 
                 docId: FfiConverterString.read(from: &buf), 
                 contentType: FfiConverterString.read(from: &buf), 
-                payloadJson: FfiConverterString.read(from: &buf)
+                payloadJson: FfiConverterString.read(from: &buf), 
+                verifiedActorJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -1228,6 +1231,7 @@ public struct FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.docId, into: &buf)
         FfiConverterString.write(value.contentType, into: &buf)
         FfiConverterString.write(value.payloadJson, into: &buf)
+        FfiConverterOptionString.write(value.verifiedActorJson, into: &buf)
     }
 }
 
@@ -1497,10 +1501,18 @@ public struct VerifiedDelegationFfi: Equatable, Hashable {
     public var agentLabel: String
     public var scopes: [String]
     public var depth: UInt32
+    public var constraintsJson: String?
+    /**
+     * Delegation expiration timestamp (Unix milliseconds, matching `now_ms`).
+     */
+    public var validUntil: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(delegationDigest: String, principalDid: String, actorDid: String, signingKeyId: String, agentLabel: String, scopes: [String], depth: UInt32) {
+    public init(delegationDigest: String, principalDid: String, actorDid: String, signingKeyId: String, agentLabel: String, scopes: [String], depth: UInt32, constraintsJson: String?, 
+        /**
+         * Delegation expiration timestamp (Unix milliseconds, matching `now_ms`).
+         */validUntil: UInt64?) {
         self.delegationDigest = delegationDigest
         self.principalDid = principalDid
         self.actorDid = actorDid
@@ -1508,6 +1520,8 @@ public struct VerifiedDelegationFfi: Equatable, Hashable {
         self.agentLabel = agentLabel
         self.scopes = scopes
         self.depth = depth
+        self.constraintsJson = constraintsJson
+        self.validUntil = validUntil
     }
 
     
@@ -1532,7 +1546,9 @@ public struct FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer {
                 signingKeyId: FfiConverterString.read(from: &buf), 
                 agentLabel: FfiConverterString.read(from: &buf), 
                 scopes: FfiConverterSequenceString.read(from: &buf), 
-                depth: FfiConverterUInt32.read(from: &buf)
+                depth: FfiConverterUInt32.read(from: &buf), 
+                constraintsJson: FfiConverterOptionString.read(from: &buf), 
+                validUntil: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -1544,6 +1560,8 @@ public struct FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer {
         FfiConverterString.write(value.agentLabel, into: &buf)
         FfiConverterSequenceString.write(value.scopes, into: &buf)
         FfiConverterUInt32.write(value.depth, into: &buf)
+        FfiConverterOptionString.write(value.constraintsJson, into: &buf)
+        FfiConverterOptionUInt64.write(value.validUntil, into: &buf)
     }
 }
 
@@ -2000,6 +2018,30 @@ public func FfiConverterCallbackInterfacePassportTransport_lift(_ handle: UInt64
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -2406,6 +2448,26 @@ public func openEnvelope(coseBytes: Data, recipientIdentityJson: String, docSha2
 })
 }
 /**
+ * Opens a delivery envelope with optional sender `EndpointManifest`, recipient aliases,
+ * `SubmissionPolicy`, and required action so Profile E delegated agents and HITL approvals
+ * are cryptographically verified. Returns `verified_actor_json` describing the verified actor.
+ */
+public func openEnvelopeWithManifest(coseBytes: Data, recipientIdentityJson: String, senderManifestJson: String?, recipientAliases: [String], recipientSubmissionPolicyJson: String?, requiredAction: String?, docSha256: String?, nowSec: UInt64)throws  -> OpenedEnvelopeInfo  {
+    return try  FfiConverterTypeOpenedEnvelopeInfo_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_open_envelope_with_manifest(
+        FfiConverterData.lower(coseBytes),
+        FfiConverterString.lower(recipientIdentityJson),
+        FfiConverterOptionString.lower(senderManifestJson),
+        FfiConverterSequenceString.lower(recipientAliases),
+        FfiConverterOptionString.lower(recipientSubmissionPolicyJson),
+        FfiConverterOptionString.lower(requiredAction),
+        FfiConverterOptionString.lower(docSha256),
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
+/**
  * Builds the COSE protected header and `Sig_structure` so hardware keys
  * (iOS Secure Enclave / Android Keystore) can sign externally.
  */
@@ -2590,6 +2652,21 @@ public func verifyWellKnownDescriptorJson(descJson: String)throws   {try rustCal
     )
 }
 }
+/**
+ * Validates an ISO 18013-5 `x5chain` DER certificate chain (leaf DS certificate first)
+ * against PEM-encoded trusted IACA root certificates using `send_crypto::x509` PKIX + P-256
+ * validation, and returns the verified leaf P-256 `PublicJwk` as JSON.
+ */
+public func verifyX5chainP256Jwk(x5chainDer: [Data], trustedIacaPems: [String], nowUnixSec: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_x5chain_p256_jwk(
+        FfiConverterSequenceData.lower(x5chainDer),
+        FfiConverterSequenceString.lower(trustedIacaPems),
+        FfiConverterUInt64.lower(nowUnixSec),uniffiCallStatus
+    )
+})
+}
 public func inspectPassportEvidence(cbor: Data)throws  -> PassportDg1  {
     return try  FfiConverterTypePassportDg1_lift(try rustCallWithError(FfiConverterTypePassportReadError_lift) {
         uniffiCallStatus in
@@ -2685,6 +2762,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_open_envelope() != 13673) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest() != 42059) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() != 33246) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2736,6 +2816,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 22770) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk() != 36443) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() != 18813) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2760,7 +2843,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_blob_ref_json() != 42642) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 56656) {
+    if (uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() != 38200) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() != 65335) {

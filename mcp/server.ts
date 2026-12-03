@@ -5,8 +5,9 @@
 // untrusted external data, and appends tamper-evident OrgOpenAuditEntry v2 logs.
 
 import { X509Certificate, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   computeDelegationDigest,
@@ -64,6 +65,7 @@ import {
 } from '../protocol/agent-oid4vp.js';
 import {
   exchangeDelegatedAuthSession,
+  validateSafeHttpsUrl,
   validateSafeHttpsUrlWithDns,
   type FetchLike,
 } from '../protocol/delivery-client.js';
@@ -270,6 +272,11 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['envelope_id'],
       properties: {
         envelope_id: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+        blob_ids: {
+          type: 'array',
+          items: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          description: 'Optional encrypted blob IDs associated with the acknowledged envelope.',
+        },
         doc_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
         sender_did: { type: 'string' },
         issue_agent_receipt: { type: 'boolean' },
@@ -287,6 +294,12 @@ const ALL_TOOLS: McpToolDef[] = [
         delegation_vc: { type: 'object' },
         receipt_vc: { type: 'object' },
         expected_receipt_issuer: { type: 'string' },
+        approval_attestation: { type: 'object' },
+        approval: { type: 'object' },
+        expected_principal_did: { type: 'string' },
+        expected_recipient_did: { type: 'string' },
+        expected_doc_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+        expected_delegation_digest: { type: 'string', pattern: '^[a-f0-9]{64}$' },
         audit_entries: { type: 'array', items: { type: 'object' } },
       },
       additionalProperties: false,
@@ -357,21 +370,22 @@ const ALL_TOOLS: McpToolDef[] = [
     requiredScope: 'oid4vp:verify',
     inputSchema: {
       type: 'object',
-      required: ['session_id', 'actual_sender_did'],
+      required: ['session_id'],
       properties: {
         session_id: { type: 'string', description: 'Verifier session ID returned by send_create_oid4vp_request.' },
-        actual_sender_did: { type: 'string', description: 'Verified sender_did from send_open_envelope.' },
+        envelope_id: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Opened inbox envelope_id used to bind the verified sender_did from inboxCache.' },
+        actual_sender_did: { type: 'string', description: 'Verified sender_did from send_open_envelope (verified against inboxCache when envelope_id is supplied).' },
         credential_json: { type: 'string', description: 'oid4vp.response credential_json (JWE or plaintext vp_token).' },
         device_response_b64u: { type: 'string', description: 'Optional raw base64url ISO 18013-5 DeviceResponse CBOR.' },
         query_id: { type: 'string', description: 'DCQL query ID (defaults to mdl).' },
         trusted_iaca_pems: {
           type: 'array',
           items: { type: 'string' },
-          description: 'PEM-encoded trusted IACA root certificates for strict x5chain PKIX validation.',
+          description: 'Deprecated caller hint; trusted IACA roots must be configured in the agent profile (trustedIacaPems / trusted_iaca_pems).',
         },
         issuer_public_jwk: {
           type: 'object',
-          description: 'Explicit EC P-256 issuer public JWK fallback when trusted_iaca_pems is not provided (dev/test only).',
+          description: 'Explicit EC P-256 issuer public JWK fallback (requires SORANE_SEND_ALLOW_DEV_ISSUER_JWK=1).',
         },
         task_id: { type: 'string' },
       },
@@ -386,7 +400,7 @@ const ALL_TOOLS: McpToolDef[] = [
       type: 'object',
       required: ['file_path'],
       properties: {
-        file_path: { type: 'string', description: 'Path to local file to encrypt and upload.' },
+        file_path: { type: 'string', description: 'Path to local file inside allowed file root to encrypt and upload.' },
         doc_id: { type: 'string', description: 'Document ID bound into chunked AEAD AAD (auto-generated if omitted).' },
         filename: { type: 'string', description: 'Filename recorded in DeliveryBlobRef (defaults to basename of file_path).' },
         mime_type: { type: 'string', description: 'MIME type recorded in DeliveryBlobRef (defaults to application/octet-stream).' },
@@ -410,12 +424,14 @@ const ALL_TOOLS: McpToolDef[] = [
       required: ['blob_ref', 'output_path'],
       properties: {
         blob_ref: { type: 'object', description: 'DeliveryBlobRef from an opened delivery envelope.' },
-        output_path: { type: 'string', description: 'Local path where verified decrypted file will be written.' },
+        output_path: { type: 'string', description: 'Local path inside allowed file root where verified decrypted file will be written.' },
         doc_id: { type: 'string', description: 'Envelope doc_id required for chunked AEAD blobs.' },
+        envelope_id: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional opened inbox envelope_id to resolve verified sender DID and TOFU trust level.' },
+        sender_did: { type: 'string', description: 'Optional sender did:jwk to look up verified trust level in the local TOFU vault.' },
         sender_trust_level: {
           type: 'string',
           enum: ['vc_attested', 'idp_verified', 'self_asserted', 'unknown'],
-          description: 'Verified sender trust level (external blob_url is quarantined for unknown/self_asserted senders).',
+          description: 'Ignored for trust escalation; trust level is resolved strictly from the local TOFU vault.',
         },
         task_id: { type: 'string' },
       },
@@ -471,6 +487,7 @@ const MCP_PROMPTS = [
 export interface SendMcpOptions {
   profileName: string;
   baseDir?: string;
+  fileRoot?: string;
   fetchImpl?: FetchLike;
   nowMs?: () => number;
 }
@@ -479,12 +496,149 @@ export interface SendMcpHandler {
   handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null>;
 }
 
+const MAX_INBOX_CACHE_ENTRIES = 500;
+
+interface CachedInboxItem {
+  envelope_id: string;
+  envelope: string;
+  received_at: number;
+  opened_sender_did?: string;
+}
+
+type VerifiedTrustLevel = 'vc_attested' | 'idp_verified' | 'self_asserted' | 'unknown';
+
+const TRUST_LEVEL_RANK: Record<VerifiedTrustLevel, number> = {
+  unknown: 0,
+  self_asserted: 1,
+  idp_verified: 2,
+  vc_attested: 3,
+};
+
+function canonicalizePath(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  if (existsSync(resolved)) {
+    return realpathSync(resolved);
+  }
+  const trailing: string[] = [];
+  let cursor = resolved;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    trailing.unshift(basename(cursor));
+    cursor = parent;
+  }
+  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return trailing.length > 0 ? join(realBase, ...trailing) : realBase;
+}
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const rel = relative(rootDir, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function resolveSandboxedFilePath(
+  rawPath: string,
+  mode: 'read' | 'write',
+  allowedRootRaw: string,
+  baseDir: string,
+): string {
+  if (!rawPath || rawPath.includes('\0')) {
+    throw new Error('invalid_file_path: path must be a non-empty string without null bytes');
+  }
+  const allowedRoot = canonicalizePath(allowedRootRaw);
+  const forbiddenDirs = Array.from(
+    new Set([
+      canonicalizePath(defaultSendHomeDir()),
+      canonicalizePath(join(homedir(), '.sorane-send')),
+      canonicalizePath(baseDir),
+    ]),
+  );
+
+  const resolvedTarget = resolve(rawPath);
+  let realTarget: string;
+  if (mode === 'read') {
+    if (!existsSync(resolvedTarget)) {
+      throw new Error(`file_not_found: ${rawPath}`);
+    }
+    realTarget = realpathSync(resolvedTarget);
+  } else {
+    // Reject writing directly through an existing symlink
+    try {
+      const st = lstatSync(resolvedTarget);
+      if (st.isSymbolicLink()) {
+        throw new Error('symlink_write_forbidden: refusing to write through a symbolic link');
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    realTarget = canonicalizePath(resolvedTarget);
+  }
+
+  if (!isPathInsideDir(realTarget, allowedRoot)) {
+    throw new Error(`path_outside_allowed_root: "${rawPath}" resolves outside allowed root "${allowedRoot}"`);
+  }
+  for (const forbidden of forbiddenDirs) {
+    if (isPathInsideDir(realTarget, forbidden)) {
+      throw new Error(`path_in_forbidden_send_home: access inside Sorane Send home directory is forbidden`);
+    }
+  }
+  return realTarget;
+}
+
 export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   const baseDir = options.baseDir ?? defaultSendHomeDir();
   const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const getNowMs = options.nowMs ?? (() => Date.now());
+  const getAllowedFileRoot = (): string => options.fileRoot ?? (process.env.SORANE_SEND_FILE_ROOT?.trim() || process.cwd());
 
-  const inboxCache = new Map<string, { envelope_id: string; envelope: string; received_at: number }>();
+  const inboxCache = new Map<string, CachedInboxItem>();
+  const setInboxCacheEntry = (envelopeId: string, item: CachedInboxItem): void => {
+    const existing = inboxCache.get(envelopeId);
+    if (existing) {
+      inboxCache.delete(envelopeId);
+    }
+    inboxCache.set(envelopeId, {
+      ...existing,
+      ...item,
+      ...(item.opened_sender_did ?? existing?.opened_sender_did
+        ? { opened_sender_did: item.opened_sender_did ?? existing?.opened_sender_did }
+        : {}),
+    });
+    while (inboxCache.size > MAX_INBOX_CACHE_ENTRIES) {
+      const oldestKey = inboxCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      inboxCache.delete(oldestKey);
+    }
+  };
+
+  const getVerifiedRecipientTofuInfo = async (
+    agentName: string,
+    recipientDid: string,
+  ): Promise<{ keyHash: string; verifiedAliases: string[]; trustLevel: VerifiedTrustLevel }> => {
+    const keyHash = await keyHashFromDid(recipientDid);
+    const contacts = loadTofuContacts(agentName, baseDir);
+    const verifiedAliases: string[] = [];
+    let bestTrust: VerifiedTrustLevel = 'unknown';
+    for (const contact of Object.values(contacts)) {
+      if (contact.did === recipientDid && contact.key_hash === keyHash) {
+        if (typeof contact.alias === 'string' && contact.alias.trim()) {
+          verifiedAliases.push(contact.alias.trim());
+        }
+        const level: VerifiedTrustLevel =
+          contact.trust_level === 'vc_attested'
+          || contact.trust_level === 'idp_verified'
+          || contact.trust_level === 'self_asserted'
+            ? contact.trust_level
+            : 'unknown';
+        if (TRUST_LEVEL_RANK[level] > TRUST_LEVEL_RANK[bestTrust]) {
+          bestTrust = level;
+        }
+      }
+    }
+    return { keyHash, verifiedAliases, trustLevel: bestTrust };
+  };
 
   const loadContext = async (): Promise<{
     profile: AgentProfileData;
@@ -550,12 +704,16 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   };
 
   const fetchManifestByKeyHash = async (relayUrl: string, keyHash: string): Promise<EndpointManifest> => {
-    const res = await fetchImpl(`${relayUrl}/manifests/${keyHash}`);
+    const res = await fetchImpl(`${relayUrl}/manifests/${keyHash}`, { redirect: 'error' });
     if (!res.ok) {
       throw new Error(`Manifest fetch failed for ${keyHash}: HTTP ${res.status}`);
     }
     const manifest = (await res.json()) as EndpointManifest;
     await verifySignedManifest(manifest, Math.floor(getNowMs() / 1000));
+    const computedHash = await keyHashFromDid(manifest.subject_did);
+    if (computedHash !== keyHash) {
+      throw new Error(`Manifest key_hash mismatch: expected ${keyHash}, got ${computedHash}`);
+    }
     return manifest;
   };
 
@@ -564,8 +722,9 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
     ...(isError ? { isError: true } : {}),
   });
 
-  return {
-    async handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  let executionQueue: Promise<unknown> = Promise.resolve();
+
+  const handleMessageInner = async (req: JsonRpcRequest): Promise<JsonRpcResponse | null> => {
       const id = req.id ?? null;
       // Notifications (no id) do not receive a JSON-RPC response.
       if (req.id === undefined && req.method.startsWith('notifications/')) {
@@ -851,7 +1010,9 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 }),
               };
             }
-            const res = await fetchImpl(`${relayUrl}/aliases/resolve?alias=${encodeURIComponent(target)}`);
+            const res = await fetchImpl(`${relayUrl}/aliases/resolve?alias=${encodeURIComponent(target)}`, {
+              redirect: 'error',
+            });
             if (!res.ok) {
               return {
                 jsonrpc: '2.0',
@@ -867,6 +1028,12 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               verified_name?: string;
               manifest?: EndpointManifest;
             };
+            if (resolved.did && resolved.key_hash) {
+              const computedHash = await keyHashFromDid(resolved.did);
+              if (computedHash !== resolved.key_hash) {
+                throw new Error(`Resolved alias key_hash mismatch: expected ${resolved.key_hash}, got ${computedHash}`);
+              }
+            }
             if (resolved.manifest) {
               await verifySignedManifest(resolved.manifest, Math.floor(getNowMs() / 1000));
               if (resolved.manifest.subject_did !== resolved.did) {
@@ -925,7 +1092,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               next_cursor?: string;
             };
             for (const item of json.items) {
-              inboxCache.set(item.envelope_id, item);
+              setInboxCacheEntry(item.envelope_id, item);
             }
             return {
               jsonrpc: '2.0',
@@ -962,7 +1129,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 const json = (await res.json()) as {
                   items: Array<{ envelope_id: string; envelope: string; received_at: number }>;
                 };
-                for (const it of json.items) inboxCache.set(it.envelope_id, it);
+                for (const it of json.items) setInboxCacheEntry(it.envelope_id, it);
                 stored = inboxCache.get(envelopeId);
               }
             }
@@ -986,7 +1153,6 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (msg.includes('Sender manifest required')) {
-                // Extract sender_did from outer unprotected header? Retry by fetching principal's own manifest or TOFU contacts
                 const contacts = loadTofuContacts(ctx.profile.name, baseDir);
                 const candidateManifests: EndpointManifest[] = [];
                 try {
@@ -1023,6 +1189,12 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 throw err;
               }
             }
+
+            setInboxCacheEntry(opened.envelopeId, {
+              ...stored,
+              envelope_id: opened.envelopeId,
+              opened_sender_did: opened.senderDid,
+            });
 
             const auditEntry = await appendAuditEntry(
               ctx.profile,
@@ -1061,7 +1233,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
           if (toolName === 'send_create_draft') {
             const recipientDid = String(args.recipient_did ?? '').trim();
-            const recipientAlias = typeof args.recipient_alias === 'string' ? args.recipient_alias.trim() : undefined;
+            const rawRecipientAlias = typeof args.recipient_alias === 'string' ? args.recipient_alias.trim() : undefined;
             const kind = String(args.kind ?? 'document').trim();
             const docId = typeof args.doc_id === 'string' && args.doc_id.trim()
               ? args.doc_id.trim()
@@ -1074,8 +1246,11 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               assertRecipientMatches(extracted, recipientDid);
             }
 
-            const aliases = recipientAlias ? [recipientAlias] : [];
-            if (!matchesAllowedRecipient(recipientDid, aliases, ctx.constraints?.allowed_recipients)) {
+            // NEVER trust caller-supplied recipient_alias to satisfy allowed_recipients;
+            // validate strictly against recipient_did, resolved key_hash, and TOFU-verified aliases.
+            const tofuInfo = await getVerifiedRecipientTofuInfo(ctx.profile.name, recipientDid);
+            const verifiedIdentifiers = [tofuInfo.keyHash, ...tofuInfo.verifiedAliases];
+            if (!matchesAllowedRecipient(recipientDid, verifiedIdentifiers, ctx.constraints?.allowed_recipients)) {
               await appendAuditEntry(
                 ctx.profile,
                 {
@@ -1098,7 +1273,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             if (
               ctx.constraints?.allowed_payload_kinds
               && ctx.constraints.allowed_payload_kinds.length > 0
-              && !ctx.constraints.allowed_payload_kinds.includes(kind)
+              && (!kind || !ctx.constraints.allowed_payload_kinds.includes(kind))
             ) {
               return {
                 jsonrpc: '2.0',
@@ -1107,11 +1282,46 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               };
             }
 
+            const attachedBlobRef = args.blob_ref && typeof args.blob_ref === 'object'
+              ? (args.blob_ref as Partial<DeliveryBlobRef>)
+              : undefined;
+            if (
+              attachedBlobRef
+              && ctx.constraints?.max_blob_bytes !== undefined
+              && (typeof attachedBlobRef.size !== 'number'
+                || !Number.isFinite(attachedBlobRef.size)
+                || attachedBlobRef.size > ctx.constraints.max_blob_bytes)
+            ) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  recipientDid,
+                  docId,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Draft blocked: blob size exceeds max_blob_bytes (${ctx.constraints.max_blob_bytes})`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'blob_size_exceeds_delegation_limit', max_blob_bytes: ctx.constraints.max_blob_bytes },
+                  true,
+                ),
+              };
+            }
+
+            const verifiedAlias = rawRecipientAlias && tofuInfo.verifiedAliases.includes(rawRecipientAlias)
+              ? rawRecipientAlias
+              : tofuInfo.verifiedAliases[0];
             const payload: Record<string, unknown> = {
               kind,
               ...(typeof args.text === 'string' ? { text: args.text } : {}),
               ...(typeof args.filename === 'string' ? { filename: args.filename } : {}),
-              ...(args.blob_ref && typeof args.blob_ref === 'object' ? { blob_ref: args.blob_ref } : {}),
+              ...(attachedBlobRef ? { blob_ref: attachedBlobRef } : {}),
               ...(typeof args.document_markdown === 'string' ? { markdown: args.document_markdown } : {}),
             };
             const docSha256 = await sha256HexBytes(new TextEncoder().encode(JSON.stringify(payload)));
@@ -1127,7 +1337,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               on_behalf_of_did: ctx.profile.principalDid!,
               delegation_digest: ctx.delegationDigest!,
               recipient_did: recipientDid,
-              ...(recipientAlias ? { recipient_alias: recipientAlias } : {}),
+              ...(verifiedAlias ? { recipient_alias: verifiedAlias } : {}),
+              recipient_trust_level: tofuInfo.trustLevel,
               doc_id: docId,
               doc_sha256: docSha256,
               content_type: 'application/json',
@@ -1167,8 +1378,140 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const draft = loadDraft(ctx.profile.name, draftId, baseDir);
             const approval = (args.approval as ApprovalAttestation | undefined) ?? draft.approval;
 
+            // Re-verify active delegation expiry and constraints before sealing & sending
+            const nowMs = getNowMs();
+            const validUntilMs = ctx.validUntil ? Date.parse(ctx.validUntil) : NaN;
+            if (!ctx.delegationVc || !Number.isFinite(validUntilMs) || nowMs >= validUntilMs) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: delegation expired or invalid for draft ${draftId}`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'delegation_expired_or_invalid' }, true),
+              };
+            }
+
+            // Re-verify recipient against TOFU/relay-verified aliases and DID/key_hash
+            const tofuInfo = await getVerifiedRecipientTofuInfo(ctx.profile.name, draft.recipient_did);
+            const verifiedIdentifiers = [tofuInfo.keyHash, ...tofuInfo.verifiedAliases];
+            if (!matchesAllowedRecipient(draft.recipient_did, verifiedIdentifiers, ctx.constraints?.allowed_recipients)) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: recipient outside allowed_recipients constraint for draft ${draftId}`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'recipient_not_allowed_by_delegation', recipient_did: draft.recipient_did },
+                  true,
+                ),
+              };
+            }
+
+            // Re-verify allowed_payload_kinds
+            const draftKind = typeof draft.payload?.kind === 'string' ? draft.payload.kind.trim() : '';
+            if (
+              ctx.constraints?.allowed_payload_kinds
+              && ctx.constraints.allowed_payload_kinds.length > 0
+              && (!draftKind || !ctx.constraints.allowed_payload_kinds.includes(draftKind))
+            ) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: payload kind "${draftKind}" outside allowed_payload_kinds`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'payload_kind_not_allowed', kind: draftKind || null }, true),
+              };
+            }
+
+            // Re-verify max_blob_bytes for attached blobs
+            const nestedBody = draft.payload?.body && typeof draft.payload.body === 'object'
+              ? (draft.payload.body as Record<string, unknown>)
+              : undefined;
+            const draftBlobRef = (draft.payload?.blob_ref ?? nestedBody?.blob_ref) as Partial<DeliveryBlobRef> | undefined;
+            if (
+              ctx.constraints?.max_blob_bytes !== undefined
+              && draftBlobRef
+              && typeof draftBlobRef === 'object'
+              && (typeof draftBlobRef.size !== 'number'
+                || !Number.isFinite(draftBlobRef.size)
+                || draftBlobRef.size > ctx.constraints.max_blob_bytes)
+            ) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: blob size exceeds max_blob_bytes (${ctx.constraints.max_blob_bytes})`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'blob_size_exceeds_delegation_limit', max_blob_bytes: ctx.constraints.max_blob_bytes },
+                  true,
+                ),
+              };
+            }
+
+            // Verify draft payload hash integrity before approval check and sealing
+            const computedDocSha256 = await sha256HexBytes(new TextEncoder().encode(JSON.stringify(draft.payload)));
+            if (draft.doc_sha256 !== computedDocSha256) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: draft ${draftId} doc_sha256 integrity mismatch`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'draft_integrity_mismatch', draft_id: draftId }, true),
+              };
+            }
+
             const relayUrl = primaryRelayUrl(ctx.profile);
-            const recipientBucket = await keyHashFromDid(draft.recipient_did);
+            const recipientBucket = tofuInfo.keyHash;
             const recipientManifest = await fetchManifestByKeyHash(relayUrl, recipientBucket);
 
             const needsHumanApproval = Boolean(
@@ -1199,7 +1542,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                       error_code: 'human_approval_required',
                       requires_human_approval: true,
                       draft_id: draftId,
-                      doc_sha256: draft.doc_sha256,
+                      doc_sha256: computedDocSha256,
                       recipient_did: draft.recipient_did,
                     },
                     true,
@@ -1209,8 +1552,9 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               const check = await verifyApprovalAttestation(approval, {
                 principalDid: ctx.profile.principalDid!,
                 recipientDid: draft.recipient_did,
-                docSha256: draft.doc_sha256,
+                docSha256: computedDocSha256,
                 delegationDigest: ctx.delegationDigest!,
+                nowSec: Math.floor(nowMs / 1000),
               });
               if (!check.valid) {
                 return {
@@ -1222,12 +1566,12 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             }
 
             const act: ActorClaim = {
-              actor_type: ctx.delegationVc!.credentialSubject.actor_type,
+              actor_type: ctx.delegationVc.credentialSubject.actor_type,
               actor_did: ctx.profile.agentDid,
               on_behalf_of: ctx.profile.principalDid!,
               signing_key_id: ctx.profile.signingKeyId!,
               delegation_digest: ctx.delegationDigest!,
-              delegation_vc: ctx.delegationVc!,
+              delegation_vc: ctx.delegationVc,
               runtime: {
                 client: `${SERVER_INFO.name}/${SERVER_INFO.version}`,
                 ...(taskId ? { task_id: taskId } : {}),
@@ -1243,9 +1587,40 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               recipientManifest,
               docId: draft.doc_id,
               contentType: draft.content_type,
-              payload: { ...draft.payload, doc_sha256: draft.doc_sha256, act },
-              now: Math.floor(getNowMs() / 1000),
+              payload: { ...draft.payload, doc_sha256: computedDocSha256, act },
+              now: Math.floor(nowMs / 1000),
             });
+
+            // Re-verify max_envelope_bytes BEFORE transmitting to relay
+            if (
+              ctx.constraints?.max_envelope_bytes !== undefined
+              && sealed.bytes.byteLength > ctx.constraints.max_envelope_bytes
+            ) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId: draft.doc_id,
+                  recipientDid: draft.recipient_did,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Delivery blocked: sealed envelope (${sealed.bytes.byteLength} bytes) exceeds max_envelope_bytes (${ctx.constraints.max_envelope_bytes})`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  {
+                    error_code: 'envelope_size_exceeds_delegation_limit',
+                    envelope_bytes: sealed.bytes.byteLength,
+                    max_envelope_bytes: ctx.constraints.max_envelope_bytes,
+                  },
+                  true,
+                ),
+              };
+            }
 
             const sess = await obtainDelegatedSession(ctx.profile, relayUrl);
             const submitRes = await fetchImpl(`${relayUrl}/submit`, {
@@ -1288,7 +1663,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               result: jsonToolResult({
                 envelope_id: sealed.envelopeId,
                 doc_id: draft.doc_id,
-                doc_sha256: draft.doc_sha256,
+                doc_sha256: computedDocSha256,
                 human_approved: Boolean(approval),
                 submission_receipt: submitJson.submission_receipt ?? null,
                 audit_seq: auditEntry.seq,
@@ -1299,6 +1674,9 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           if (toolName === 'send_ack_envelope') {
             const envelopeId = String(args.envelope_id ?? '').toLowerCase();
             const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+            const blobIds = Array.isArray(args.blob_ids)
+              ? (args.blob_ids as unknown[]).filter((b): b is string => typeof b === 'string' && /^[a-f0-9]{64}$/.test(b))
+              : [];
             const relayUrl = primaryRelayUrl(ctx.profile);
             const sess = await obtainDelegatedSession(ctx.profile, relayUrl);
             let agentReceipt: DeliveryReceiptCredential<object> | undefined;
@@ -1319,7 +1697,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               headers: { 'content-type': 'application/json', ...sess.headers },
               body: JSON.stringify({
                 envelope_ids: [envelopeId],
-                ...(agentReceipt ? { recipient_receipt: agentReceipt } : {}),
+                ...(blobIds.length > 0 ? { blob_ids: blobIds } : {}),
+                ...(agentReceipt ? { recipient_receipts: { [envelopeId]: agentReceipt } } : {}),
               }),
             });
             if (!ackRes.ok) {
@@ -1366,6 +1745,30 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 args.receipt_vc as DeliveryReceiptCredential,
                 typeof args.expected_receipt_issuer === 'string' ? args.expected_receipt_issuer : undefined,
               );
+            }
+            const rawApproval = (args.approval_attestation ?? args.approval) as ApprovalAttestation | undefined;
+            if (rawApproval && typeof rawApproval === 'object') {
+              const principalDid = typeof args.expected_principal_did === 'string' && args.expected_principal_did.trim()
+                ? args.expected_principal_did.trim()
+                : String(rawApproval.approved_by_did ?? '');
+              const recipientDid = typeof args.expected_recipient_did === 'string' && args.expected_recipient_did.trim()
+                ? args.expected_recipient_did.trim()
+                : String(rawApproval.recipient_did ?? '');
+              const docSha256 = typeof args.expected_doc_sha256 === 'string' && args.expected_doc_sha256.trim()
+                ? args.expected_doc_sha256.trim()
+                : typeof rawApproval.doc_sha256 === 'string'
+                  ? rawApproval.doc_sha256
+                  : undefined;
+              const delegationDigest = typeof args.expected_delegation_digest === 'string' && args.expected_delegation_digest.trim()
+                ? args.expected_delegation_digest.trim()
+                : String(rawApproval.delegation_digest ?? '');
+              report.approval = await verifyApprovalAttestation(rawApproval, {
+                principalDid,
+                recipientDid,
+                docSha256,
+                delegationDigest,
+                nowSec: Math.floor(getNowMs() / 1000),
+              });
             }
             if (Array.isArray(args.audit_entries)) {
               report.audit_chain = await verifyAuditChainV2(args.audit_entries as OrgOpenAuditEntryV2[]);
@@ -1635,19 +2038,63 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
           if (toolName === 'send_verify_oid4vp_response') {
             const sessionId = String(args.session_id ?? '').trim();
-            const actualSenderDid = String(args.actual_sender_did ?? '').trim();
+            const envelopeIdArg = typeof args.envelope_id === 'string' && args.envelope_id.trim()
+              ? args.envelope_id.trim().toLowerCase()
+              : undefined;
+            const callerSenderDid = typeof args.actual_sender_did === 'string' ? args.actual_sender_did.trim() : '';
             const queryId = typeof args.query_id === 'string' && args.query_id.trim() ? args.query_id.trim() : 'mdl';
             const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
 
+            let actualSenderDid: string;
+            if (envelopeIdArg) {
+              const cached = inboxCache.get(envelopeIdArg);
+              if (!cached || !cached.opened_sender_did) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    {
+                      error_code: 'oid4vp_envelope_not_opened',
+                      detail: 'Envelope must be opened via send_open_envelope before verifying its OID4VP response',
+                    },
+                    true,
+                  ),
+                };
+              }
+              if (callerSenderDid && callerSenderDid !== cached.opened_sender_did) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    {
+                      error_code: 'oid4vp_sender_did_mismatch',
+                      detail: 'Caller-supplied actual_sender_did does not match verified envelope sender_did',
+                    },
+                    true,
+                  ),
+                };
+              }
+              actualSenderDid = cached.opened_sender_did;
+            } else {
+              if (!callerSenderDid) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'missing_actual_sender_did' }, true),
+                };
+              }
+              actualSenderDid = callerSenderDid;
+            }
+
             const stored = loadOid4vpSession(ctx.profile.name, sessionId, baseDir);
-            let isJweEncrypted = true;
+            let isJweEncrypted = false;
             let deviceResponseCbor: Uint8Array;
             if (typeof args.credential_json === 'string' && args.credential_json.trim()) {
               try {
                 const parsedCred = JSON.parse(args.credential_json) as { data?: { response?: unknown } };
                 isJweEncrypted = typeof parsedCred?.data?.response === 'string';
               } catch {
-                // extractDeviceResponseCbor will raise a descriptive parse error
+                isJweEncrypted = false;
               }
               deviceResponseCbor = await extractDeviceResponseCbor(
                 args.credential_json,
@@ -1655,6 +2102,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 queryId,
               );
             } else if (typeof args.device_response_b64u === 'string' && args.device_response_b64u.trim()) {
+              isJweEncrypted = false;
               deviceResponseCbor = base64UrlDecode(args.device_response_b64u.trim());
             } else {
               return {
@@ -1669,11 +2117,12 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
             let issuerPublicJwk: P256PublicJwk;
             let pkixInfo: VerifiedX5ChainInfo | null = null;
-            const trustedIacaPems = Array.isArray(args.trusted_iaca_pems)
-              ? (args.trusted_iaca_pems as unknown[]).filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            const rawProfilePems = ctx.profile.trustedIacaPems ?? ctx.profile.trusted_iaca_pems;
+            const profileIacaPems = Array.isArray(rawProfilePems)
+              ? rawProfilePems.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
               : [];
 
-            if (trustedIacaPems.length > 0) {
+            if (profileIacaPems.length > 0) {
               const chains = extractX5chainFromDeviceResponse(deviceResponseCbor);
               if (chains.length === 0 || chains[0].length === 0) {
                 return {
@@ -1682,16 +2131,54 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'x5chain_missing' }, true),
                 };
               }
-              pkixInfo = await verifyX5ChainWithIacaPems(chains[0], trustedIacaPems, getNowMs());
+              pkixInfo = await verifyX5ChainWithIacaPems(chains[0], profileIacaPems, getNowMs());
               issuerPublicJwk = pkixInfo.leafPublicJwk;
             } else if (args.issuer_public_jwk && typeof args.issuer_public_jwk === 'object') {
+              if (process.env.SORANE_SEND_ALLOW_DEV_ISSUER_JWK !== '1') {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    recipientDid: actualSenderDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: 'Blocked caller-supplied issuer_public_jwk (SORANE_SEND_ALLOW_DEV_ISSUER_JWK!=1)',
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult(
+                    {
+                      error_code: 'dev_issuer_jwk_disabled',
+                      detail: 'Caller-supplied issuer_public_jwk is disabled unless SORANE_SEND_ALLOW_DEV_ISSUER_JWK=1',
+                    },
+                    true,
+                  ),
+                };
+              }
               issuerPublicJwk = canonicalPublicP256Jwk(args.issuer_public_jwk as P256PublicJwk);
             } else {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  recipientDid: actualSenderDid,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: 'Blocked OID4VP verification: no trusted IACA PEMs configured in agent profile',
+                },
+                baseDir,
+              );
               return {
                 jsonrpc: '2.0',
                 id,
                 result: jsonToolResult(
-                  { error_code: 'missing_issuer_trust_anchor', detail: 'Provide trusted_iaca_pems (recommended) or issuer_public_jwk (dev/test)' },
+                  {
+                    error_code: 'missing_issuer_trust_anchor',
+                    detail: 'Configure trustedIacaPems / trusted_iaca_pems in the agent profile (caller-supplied roots are not trusted)',
+                  },
                   true,
                 ),
               };
@@ -1774,8 +2261,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           }
 
           if (toolName === 'send_upload_blob') {
-            const filePath = String(args.file_path ?? '').trim();
-            if (!filePath) {
+            const rawFilePath = String(args.file_path ?? '').trim();
+            if (!rawFilePath) {
               return {
                 jsonrpc: '2.0',
                 id,
@@ -1785,22 +2272,48 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const docId = typeof args.doc_id === 'string' && args.doc_id.trim()
               ? args.doc_id.trim()
               : `doc-${randomBytes(8).toString('hex')}`;
+            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
+
+            let sandboxedFilePath: string;
+            try {
+              sandboxedFilePath = resolveSandboxedFilePath(rawFilePath, 'read', getAllowedFileRoot(), baseDir);
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId,
+                  recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `send_upload_blob blocked unsafe file_path: ${reason}`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'path_access_denied', reason }, true),
+              };
+            }
+
             const filename = typeof args.filename === 'string' && args.filename.trim()
               ? args.filename.trim()
-              : basename(filePath);
+              : basename(sandboxedFilePath);
             const mimeType = typeof args.mime_type === 'string' && args.mime_type.trim()
               ? args.mime_type.trim()
               : 'application/octet-stream';
             const chunkSize = typeof args.chunk_size === 'number' && Number.isSafeInteger(args.chunk_size)
               ? Math.min(16 * 1024 * 1024, Math.max(4096, args.chunk_size))
               : DEFAULT_BLOB_CHUNK_SIZE;
-            const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
             const recipientDids = Array.isArray(args.recipient_dids)
               ? (args.recipient_dids as unknown[]).filter((d): d is string => typeof d === 'string' && d.trim().length > 0).map((d) => d.trim())
               : [];
 
             for (const recDid of recipientDids) {
-              if (!matchesAllowedRecipient(recDid, [], ctx.constraints?.allowed_recipients)) {
+              const recTofu = await getVerifiedRecipientTofuInfo(ctx.profile.name, recDid);
+              if (!matchesAllowedRecipient(recDid, [recTofu.keyHash, ...recTofu.verifiedAliases], ctx.constraints?.allowed_recipients)) {
                 await appendAuditEntry(
                   ctx.profile,
                   {
@@ -1821,7 +2334,33 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               }
             }
 
-            const plainBytes = new Uint8Array(readFileSync(filePath));
+            const plainBytes = new Uint8Array(readFileSync(sandboxedFilePath));
+            if (
+              ctx.constraints?.max_blob_bytes !== undefined
+              && plainBytes.byteLength > ctx.constraints.max_blob_bytes
+            ) {
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId,
+                  recipientDid: recipientDids[0] ?? ctx.profile.principalDid!,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `Blob upload blocked: plaintext (${plainBytes.byteLength} bytes) exceeds max_blob_bytes (${ctx.constraints.max_blob_bytes})`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  { error_code: 'blob_size_exceeds_delegation_limit', max_blob_bytes: ctx.constraints.max_blob_bytes },
+                  true,
+                ),
+              };
+            }
+
             const encChunks: Uint8Array[] = [];
             const gen = encryptBlobChunks([plainBytes], { docId, filename, mimeType, chunkSize });
             let blobRef: DeliveryBlobRef;
@@ -1855,10 +2394,33 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             if (presignRes.ok) {
               const presignJson = (await presignRes.json()) as { upload_url?: string };
               if (typeof presignJson.upload_url === 'string' && presignJson.upload_url) {
+                try {
+                  validateSafeHttpsUrl(presignJson.upload_url);
+                } catch (err) {
+                  const reason = err instanceof Error ? err.message : String(err);
+                  await appendAuditEntry(
+                    ctx.profile,
+                    {
+                      action: 'policy_denied',
+                      docId,
+                      recipientDid: recipientDids[0] ?? ctx.profile.principalDid!,
+                      delegationDigest: ctx.delegationDigest,
+                      taskId,
+                      detail: `Blocked unsafe presigned upload_url: ${reason}`,
+                    },
+                    baseDir,
+                  );
+                  return {
+                    jsonrpc: '2.0',
+                    id,
+                    result: jsonToolResult({ error_code: 'ssrf_blocked_presign_url', reason }, true),
+                  };
+                }
                 const putRes = await fetchImpl(presignJson.upload_url, {
                   method: 'PUT',
                   headers: { 'content-type': 'application/octet-stream' },
                   body: toArrayBuffer(encryptedBytes),
+                  redirect: 'error',
                 });
                 if (!putRes.ok) {
                   return {
@@ -1885,6 +2447,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 method: 'PUT',
                 headers,
                 body: toArrayBuffer(encryptedBytes),
+                redirect: 'error',
               });
               if (!putRes.ok) {
                 return {
@@ -1926,9 +2489,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
           if (toolName === 'send_download_blob') {
             const blobRef = args.blob_ref as DeliveryBlobRef | undefined;
-            const outputPath = String(args.output_path ?? '').trim();
+            const rawOutputPath = String(args.output_path ?? '').trim();
             const docId = typeof args.doc_id === 'string' && args.doc_id.trim() ? args.doc_id.trim() : undefined;
-            const senderTrustLevel = typeof args.sender_trust_level === 'string' ? args.sender_trust_level : 'unknown';
             const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
 
             if (!blobRef || typeof blobRef !== 'object' || typeof blobRef.blob_id !== 'string' || !/^[a-f0-9]{64}$/.test(blobRef.blob_id)) {
@@ -1938,7 +2500,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 result: jsonToolResult({ error_code: 'invalid_blob_ref' }, true),
               };
             }
-            if (!outputPath) {
+            if (!rawOutputPath) {
               return {
                 jsonrpc: '2.0',
                 id,
@@ -1946,29 +2508,52 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               };
             }
 
+            let sandboxedOutputPath: string;
+            try {
+              sandboxedOutputPath = resolveSandboxedFilePath(rawOutputPath, 'write', getAllowedFileRoot(), baseDir);
+            } catch (err) {
+              const reason = err instanceof Error ? err.message : String(err);
+              await appendAuditEntry(
+                ctx.profile,
+                {
+                  action: 'policy_denied',
+                  docId,
+                  recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                  delegationDigest: ctx.delegationDigest,
+                  taskId,
+                  detail: `send_download_blob blocked unsafe output_path: ${reason}`,
+                },
+                baseDir,
+              );
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult({ error_code: 'path_access_denied', reason }, true),
+              };
+            }
+
+            // Look up sender trust level strictly from the local TOFU/alias vault (never trust caller escalation)
+            let resolvedSenderDid: string | undefined;
+            if (typeof args.envelope_id === 'string' && args.envelope_id.trim()) {
+              resolvedSenderDid = inboxCache.get(args.envelope_id.trim().toLowerCase())?.opened_sender_did;
+            } else if (typeof args.sender_did === 'string' && args.sender_did.trim()) {
+              resolvedSenderDid = args.sender_did.trim();
+            }
+            let senderTrustLevel: VerifiedTrustLevel = 'unknown';
+            if (resolvedSenderDid) {
+              try {
+                const senderTofu = await getVerifiedRecipientTofuInfo(ctx.profile.name, resolvedSenderDid);
+                senderTrustLevel = senderTofu.trustLevel;
+              } catch {
+                senderTrustLevel = 'unknown';
+              }
+            }
+
             let encryptedBytes: Uint8Array;
             if (typeof blobRef.blob_url === 'string' && blobRef.blob_url.trim()) {
-              if (senderTrustLevel === 'unknown' || senderTrustLevel === 'self_asserted') {
-                await appendAuditEntry(
-                  ctx.profile,
-                  {
-                    action: 'policy_denied',
-                    docId,
-                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
-                    delegationDigest: ctx.delegationDigest,
-                    taskId,
-                    detail: `Blocked external blob_url download for ${senderTrustLevel} sender`,
-                  },
-                  baseDir,
-                );
-                return {
-                  jsonrpc: '2.0',
-                  id,
-                  result: jsonToolResult({ error_code: 'external_blob_url_quarantined', sender_trust_level: senderTrustLevel }, true),
-                };
-              }
+              const externalUrl = blobRef.blob_url.trim();
               try {
-                await validateSafeHttpsUrlWithDns(blobRef.blob_url.trim());
+                validateSafeHttpsUrl(externalUrl);
               } catch (err) {
                 const reason = err instanceof Error ? err.message : String(err);
                 await appendAuditEntry(
@@ -1989,7 +2574,48 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'ssrf_blocked_blob_url', reason }, true),
                 };
               }
-              const dlRes = await fetchImpl(blobRef.blob_url.trim(), { redirect: 'error' });
+              if (senderTrustLevel === 'unknown' || senderTrustLevel === 'self_asserted') {
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    docId,
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: `Blocked external blob_url download for ${senderTrustLevel} sender`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'external_blob_url_quarantined', sender_trust_level: senderTrustLevel }, true),
+                };
+              }
+              try {
+                await validateSafeHttpsUrlWithDns(externalUrl);
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : String(err);
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: 'policy_denied',
+                    docId,
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    taskId,
+                    detail: `Blocked unsafe external blob_url: ${reason}`,
+                  },
+                  baseDir,
+                );
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'ssrf_blocked_blob_url', reason }, true),
+                };
+              }
+              const dlRes = await fetchImpl(externalUrl, { redirect: 'error' });
               if (!dlRes.ok) {
                 return {
                   jsonrpc: '2.0',
@@ -2004,16 +2630,40 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               let dlRes: Response | null = null;
               const presignRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}/presign-download`, {
                 headers: sess.headers,
+                redirect: 'error',
               });
               if (presignRes.ok) {
                 const presignJson = (await presignRes.json()) as { download_url?: string };
                 if (typeof presignJson.download_url === 'string' && presignJson.download_url) {
+                  try {
+                    validateSafeHttpsUrl(presignJson.download_url);
+                  } catch (err) {
+                    const reason = err instanceof Error ? err.message : String(err);
+                    await appendAuditEntry(
+                      ctx.profile,
+                      {
+                        action: 'policy_denied',
+                        docId,
+                        recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                        delegationDigest: ctx.delegationDigest,
+                        taskId,
+                        detail: `Blocked unsafe presigned download_url: ${reason}`,
+                      },
+                      baseDir,
+                    );
+                    return {
+                      jsonrpc: '2.0',
+                      id,
+                      result: jsonToolResult({ error_code: 'ssrf_blocked_presign_url', reason }, true),
+                    };
+                  }
                   dlRes = await fetchImpl(presignJson.download_url, { redirect: 'error' });
                 }
               }
               if (!dlRes) {
                 dlRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}`, {
                   headers: sess.headers,
+                  redirect: 'error',
                 });
               }
               if (!dlRes.ok) {
@@ -2027,9 +2677,9 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             }
 
             const plainBytes = await decryptBlobBytes(encryptedBytes, blobRef, docId);
-            mkdirSync(dirname(outputPath), { recursive: true, mode: 0o700 });
-            writeFileSync(outputPath, plainBytes, { mode: 0o600 });
-            chmodSync(outputPath, 0o600);
+            mkdirSync(dirname(sandboxedOutputPath), { recursive: true, mode: 0o700 });
+            writeFileSync(sandboxedOutputPath, plainBytes, { mode: 0o600 });
+            chmodSync(sandboxedOutputPath, 0o600);
 
             const auditEntry = await appendAuditEntry(
               ctx.profile,
@@ -2049,7 +2699,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               id,
               result: jsonToolResult({
                 ok: true,
-                output_path: outputPath,
+                output_path: sandboxedOutputPath,
                 blob_id: blobRef.blob_id,
                 size_bytes: plainBytes.byteLength,
                 plain_sha256: blobRef.plain_sha256,
@@ -2070,6 +2720,16 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           },
         };
       }
+  };
+
+  return {
+    handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+      const next = executionQueue.then(() => handleMessageInner(req));
+      executionQueue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
     },
   };
 }
@@ -2077,25 +2737,37 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 export function runStdioMcpServer(options: SendMcpOptions): void {
   const handler = createSendMcpHandler(options);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', async (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed: JsonRpcRequest;
-    try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
-    } catch {
-      const errResp: JsonRpcResponse = {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32700, message: 'Parse error' },
-      };
-      process.stdout.write(`${JSON.stringify(errResp)}\n`);
-      return;
-    }
-    const resp = await handler.handleMessage(parsed);
-    if (resp) {
-      process.stdout.write(`${JSON.stringify(resp)}\n`);
-    }
+  let queue: Promise<void> = Promise.resolve();
+  rl.on('line', (line) => {
+    queue = queue
+      .then(async () => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let parsed: JsonRpcRequest;
+        try {
+          parsed = JSON.parse(trimmed) as JsonRpcRequest;
+        } catch {
+          const errResp: JsonRpcResponse = {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error' },
+          };
+          process.stdout.write(`${JSON.stringify(errResp)}\n`);
+          return;
+        }
+        const resp = await handler.handleMessage(parsed);
+        if (resp) {
+          process.stdout.write(`${JSON.stringify(resp)}\n`);
+        }
+      })
+      .catch((err) => {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+        };
+        process.stdout.write(`${JSON.stringify(errResp)}\n`);
+      });
   });
 }
 

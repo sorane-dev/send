@@ -89,8 +89,15 @@ public struct SendAppScreen: View {
                                 Text("Blob: \(ref.filename) (\(ref.size) bytes)")
                             case let .oid4vpRequest(req):
                                 Text("OID4VP Request (nonce: \(req.nonce))")
-                                Button("Present Credential") {
-                                    Task { await viewModel.presentOid4vp(req, replyToSenderDid: item.senderDid) }
+                                if viewModel.isDigitalCredentialPresentationAvailable {
+                                    Button("Present Credential") {
+                                        Task { await viewModel.presentOid4vp(req, replyToSenderDid: item.senderDid) }
+                                    }
+                                    .disabled(viewModel.isBusy)
+                                } else {
+                                    Text("Native Digital Credential presentation unavailable (requires iOS 18+ IdentityDocumentServices entitlement)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                             case let .oid4vpResponse(resp):
                                 Text("OID4VP Response (\(resp.protocolName))")

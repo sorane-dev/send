@@ -131,6 +131,23 @@ public final class SendViewModel: ObservableObject {
         }
     }
 
+    public var pullPolicy: PullPolicy = PullPolicy(quarantineUnknownSenders: true, minTrustLevel: .tofu)
+
+    public var isDigitalCredentialPresentationAvailable: Bool {
+        credentialPresenter.isAvailable
+    }
+
+    private func trustLevel(forSenderDid senderDid: String, ownIdentity: SendIdentity) async -> TrustLevel {
+        if senderDid == ownIdentity.did {
+            return .verified
+        }
+        let entries = await tofuVault.allEntries()
+        if entries.contains(where: { $0.did == senderDid }) {
+            return .tofu
+        }
+        return .unknown
+    }
+
     public func downloadAttachment(_ item: InboxItem) async {
         guard let identity else { return }
         await runTask("Downloading and verifying attachment…") {
@@ -148,7 +165,15 @@ public final class SendViewModel: ObservableObject {
             do {
                 switch item.payload.body {
                 case let .blob(ref):
-                    try await self.makeClient().downloadBlob(recipient: identity, blobRef: ref, docId: item.docId, destination: destination)
+                    let senderTrust = await self.trustLevel(forSenderDid: item.senderDid, ownIdentity: identity)
+                    try await self.makeClient().downloadBlob(
+                        recipient: identity,
+                        blobRef: ref,
+                        docId: item.docId,
+                        destination: destination,
+                        policy: self.pullPolicy,
+                        senderTrust: senderTrust
+                    )
                 case let .inline(bytes):
                     let base64 = bytes.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
                     guard let data = Data(base64Encoded: base64 + String(repeating: "=", count: (4 - base64.count % 4) % 4)) else {
@@ -220,13 +245,27 @@ public final class SendViewModel: ObservableObject {
     public func ackItem(_ item: InboxItem) async {
         guard let identity else { return }
         await runTask("Sending delivery receipt...") {
-            try await self.makeClient().ackEnvelope(recipient: identity, envelopeId: item.envelopeId)
+            let blobIds: [String]
+            if case let .blob(ref) = item.payload.body {
+                blobIds = [ref.blobId]
+            } else {
+                blobIds = []
+            }
+            try await self.makeClient().ackEnvelope(
+                recipient: identity,
+                envelopeId: item.envelopeId,
+                blobIds: blobIds
+            )
             self.statusMessage = "Acked \(item.envelopeId.prefix(12))..."
         }
     }
 
     public func presentOid4vp(_ request: Oid4vpRequestPayload, replyToSenderDid: String) async {
         guard let identity else { return }
+        guard credentialPresenter.isAvailable else {
+            errorMessage = "Native iOS Digital Credential presentation is unavailable in this build (requires iOS 18+ IdentityDocumentServices entitlement)."
+            return
+        }
         await runTask("Presenting Digital Credential...") {
             let response = try await self.credentialPresenter.presentCredential(request: request)
             let senderKeyHash = try keyHashFromDidStr(did: replyToSenderDid)

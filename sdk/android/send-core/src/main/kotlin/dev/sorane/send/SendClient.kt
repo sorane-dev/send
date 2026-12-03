@@ -32,11 +32,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import uniffi.send_crypto_ffi.buildAndSignManifest
 import uniffi.send_crypto_ffi.issueDeliveryReceipt
-import uniffi.send_crypto_ffi.openEnvelope
+import uniffi.send_crypto_ffi.keyHashFromDidStr
+import uniffi.send_crypto_ffi.openEnvelopeWithManifest
 import uniffi.send_crypto_ffi.sealEnvelope
 import uniffi.send_crypto_ffi.signChallenge
 import uniffi.send_crypto_ffi.verifyManifest
 import uniffi.send_crypto_ffi.verifyWellKnownDescriptorJson
+import java.net.URI
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.format.DateTimeFormatter
@@ -48,6 +50,11 @@ class SendClient(
 ) {
     val relayBase: String = relayBaseUrl.trimEnd('/')
 
+    private val noRedirectClient: OkHttpClient = httpClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
@@ -57,6 +64,12 @@ class SendClient(
     private val secureRandom = SecureRandom()
 
     private fun nowSec(): Long = Instant.now().epochSecond
+
+    private fun validateHex64(value: String, label: String) {
+        if (!HEX_64_LOWER_REGEX.matches(value)) {
+            throw SendException("Invalid $label: must match ^[0-9a-f]{64}$")
+        }
+    }
 
     private fun randomHex(bytesLen: Int): String {
         val buf = ByteArray(bytesLen)
@@ -72,9 +85,10 @@ class SendClient(
 
     private suspend fun authHeaders(identity: SendIdentity): Map<String, String> =
         withContext(Dispatchers.IO) {
+            validateHex64(identity.keyHash, "keyHash")
             val url = "$relayBase/challenge?recipient_bucket=${identity.keyHash}"
             val req = Request.Builder().url(url).get().build()
-            val bodyStr = httpClient.newCall(req).execute().use { resp ->
+            val bodyStr = noRedirectClient.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw RelayStatusException(resp.code, text)
@@ -97,6 +111,7 @@ class SendClient(
         seq: Long = 1L,
         ttlSec: Long = 86_400L * 30L,
     ): String = withContext(Dispatchers.IO) {
+        validateHex64(identity.keyHash, "keyHash")
         val relaysJson = json.encodeToString(
             listOf(
                 RelayEndpoint(
@@ -118,7 +133,7 @@ class SendClient(
             .url(url)
             .put(manifestJson.toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        noRedirectClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw RelayStatusException(resp.code, resp.body?.string().orEmpty())
             }
@@ -127,9 +142,10 @@ class SendClient(
     }
 
     suspend fun getManifestJson(keyHash: String): String = withContext(Dispatchers.IO) {
+        validateHex64(keyHash, "keyHash")
         val url = "$relayBase/manifests/$keyHash"
         val req = Request.Builder().url(url).get().build()
-        val manifestJson = httpClient.newCall(req).execute().use { resp ->
+        val manifestJson = noRedirectClient.newCall(req).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw RelayStatusException(resp.code, text)
@@ -137,6 +153,15 @@ class SendClient(
             text
         }
         verifyManifest(manifestJson, nowSec().toULong())
+        val manifestObj = json.parseToJsonElement(manifestJson).jsonObject
+        val subjectDid = manifestObj["subject_did"]?.jsonPrimitive?.content
+            ?: throw SendException("Manifest missing subject_did")
+        val derivedKeyHash = keyHashFromDidStr(subjectDid)
+        if (derivedKeyHash != keyHash) {
+            throw SendException(
+                "Manifest subject_did keyHash mismatch: expected $keyHash, got $derivedKeyHash"
+            )
+        }
         manifestJson
     }
 
@@ -199,6 +224,7 @@ class SendClient(
         docId: String = "doc_${randomHex(12)}",
         blobRelay: String? = null,
     ): SendResult = withContext(Dispatchers.IO) {
+        validateHex64(recipientKeyHash, "recipientKeyHash")
         val manifestJson = getManifestJson(recipientKeyHash)
         val payloadJson = json.encodeToString(payload)
         val now = nowSec().toULong()
@@ -230,13 +256,19 @@ class SendClient(
         var lastError: Throwable? = null
         for (base in blobRelay?.let { listOf(it) } ?: relayUrls) {
             try {
+                val targetClient = if (base != relayBase) {
+                    SsrfGuard.validateHttpsUrl(base)
+                    noRedirectClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
+                } else {
+                    noRedirectClient
+                }
                 val req = Request.Builder()
                     .url("$base/submit")
                     .post(sealed.coseBytes.toRequestBody(COSE_MEDIA_TYPE))
                     .header("x-delivery-recipient-bucket", recipientKeyHash)
                     .apply { submitAuth.forEach { (key, value) -> header(key, value) } }
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                targetClient.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
                         val obj = json.parseToJsonElement(text).jsonObject
@@ -254,7 +286,10 @@ class SendClient(
         throw lastError ?: SendException("No relay available")
     }
 
-    suspend fun fetchInbox(recipient: SendIdentity): List<InboxItem> =
+    suspend fun fetchInbox(
+        recipient: SendIdentity,
+        senderManifestProvider: (suspend (String) -> String?)? = null,
+    ): List<InboxItem> =
         withContext(Dispatchers.IO) {
             val out = mutableListOf<InboxItem>()
             var cursor: String? = null
@@ -270,7 +305,7 @@ class SendClient(
                 val reqBuilder = Request.Builder().url(urlBuilder.build()).get()
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-                val bodyStr = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val bodyStr = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         throw RelayStatusException(resp.code, text)
@@ -281,34 +316,47 @@ class SendClient(
                 val items = body["items"]?.jsonArray
                     ?: throw SendException("Missing inbox items array")
 
+                // Isolate per-item open/decode failures so a single poison-pill envelope cannot DoS the inbox.
                 for (itemEl in items) {
-                    val item = itemEl.jsonObject
-                    val envelopeId = item["envelope_id"]?.jsonPrimitive?.content
-                        ?: throw SendException("Missing envelope_id")
-                    val envStr = item["envelope"]?.jsonPrimitive?.content
-                        ?: throw SendException("Missing envelope")
-                    if (!envStr.startsWith("sdd1:")) {
-                        throw SendException("Expected sdd1: envelope prefix")
-                    }
-                    val coseBytes = decodeBase64Url(envStr.removePrefix("sdd1:"))
-                    val opened = openEnvelope(
-                        coseBytes = coseBytes,
-                        recipientIdentityJson = recipient.identityJson,
-                        docSha256 = null,
-                        nowSec = now,
-                    )
-                    val payload = json.decodeFromString<DeliveryPayload>(opened.payloadJson)
-                    val receivedAt = item["received_at"]?.jsonPrimitive?.longOrNull ?: 0L
-                    out.add(
-                        InboxItem(
-                            envelopeId = envelopeId,
-                            senderDid = opened.senderDid,
-                            docId = opened.docId,
-                            contentType = opened.contentType,
-                            payload = payload,
-                            receivedAt = receivedAt,
+                    try {
+                        val item = itemEl.jsonObject
+                        val envelopeId = item["envelope_id"]?.jsonPrimitive?.content ?: continue
+                        val envStr = item["envelope"]?.jsonPrimitive?.content ?: continue
+                        if (!envStr.startsWith("sdd1:")) continue
+                        val coseBytes = decodeBase64Url(envStr.removePrefix("sdd1:"))
+                        val senderHint = item["sender_did"]?.jsonPrimitive?.content
+                        val senderManifest = if (senderHint != null && senderManifestProvider != null) {
+                            senderManifestProvider(senderHint)
+                        } else {
+                            null
+                        }
+                        val opened = openEnvelopeWithManifest(
+                            coseBytes = coseBytes,
+                            recipientIdentityJson = recipient.identityJson,
+                            senderManifestJson = senderManifest,
+                            recipientAliases = emptyList(),
+                            recipientSubmissionPolicyJson = null,
+                            requiredAction = null,
+                            docSha256 = null,
+                            nowSec = now,
                         )
-                    )
+                        if (opened.envelopeId != envelopeId) continue
+                        val payload = json.decodeFromString<DeliveryPayload>(opened.payloadJson)
+                        val receivedAt = item["received_at"]?.jsonPrimitive?.longOrNull ?: 0L
+                        out.add(
+                            InboxItem(
+                                envelopeId = envelopeId,
+                                senderDid = opened.senderDid,
+                                docId = opened.docId,
+                                contentType = opened.contentType,
+                                payload = payload,
+                                receivedAt = receivedAt,
+                                verifiedActorJson = opened.verifiedActorJson,
+                            )
+                        )
+                    } catch (_: Throwable) {
+                        continue
+                    }
                 }
 
                 val nextCursor = body["next_cursor"]?.jsonPrimitive?.content
@@ -325,7 +373,9 @@ class SendClient(
     suspend fun ackEnvelope(
         recipient: SendIdentity,
         envelopeId: String,
+        blobIds: List<String> = emptyList(),
     ): JsonObject = withContext(Dispatchers.IO) {
+        blobIds.forEach { validateHex64(it, "blobId") }
         val headers = authHeaders(recipient)
         val nowIso = DateTimeFormatter.ISO_INSTANT.format(Instant.now())
         val subjectJson = json.encodeToString(
@@ -350,13 +400,16 @@ class SendClient(
                     put(envelopeId, vcElement)
                 },
             )
+            if (blobIds.isNotEmpty()) {
+                put("blob_ids", JsonArray(blobIds.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+            }
         }
         val reqBuilder = Request.Builder()
             .url("$relayBase/inbox/ack")
             .post(json.encodeToString(reqBody).toRequestBody(JSON_MEDIA_TYPE))
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        val text = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val text = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw RelayStatusException(resp.code, body)
@@ -383,7 +436,7 @@ class SendClient(
             .post(json.encodeToString(body).toRequestBody(JSON_MEDIA_TYPE))
         headers.forEach { (k, v) -> reqBuilder.header(k, v) }
 
-        val respStr = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val respStr = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw RelayStatusException(resp.code, text)
@@ -404,7 +457,7 @@ class SendClient(
         if (bearerToken != null) {
             reqBuilder.header("Authorization", "Bearer $bearerToken")
         }
-        val respStr = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val respStr = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw RelayStatusException(resp.code, text)
@@ -416,10 +469,21 @@ class SendClient(
 
     suspend fun resolveWellKnown(domain: String): WellKnownSendDescriptor =
         withContext(Dispatchers.IO) {
-            val trimmed = domain.trim().removePrefix("web:")
+            val trimmed = domain.trim().removePrefix("web:").trim()
+            if (trimmed.isEmpty() || trimmed.any { it in "/#?@\\:" || it.isWhitespace() }) {
+                throw SendException("Invalid discovery domain: $domain")
+            }
             val url = "https://$trimmed/.well-known/sorane-send.json"
+            val parsedHost = try {
+                URI(url).host
+            } catch (e: Exception) {
+                throw SendException("Invalid well-known URL for domain: $trimmed", e)
+            }
+            if (parsedHost == null || !parsedHost.equals(trimmed, ignoreCase = true)) {
+                throw SendException("Well-known domain host mismatch: $trimmed")
+            }
             SsrfGuard.validateHttpsUrl(url)
-            val ssrfClient = httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).followRedirects(false).followSslRedirects(false).build()
+            val ssrfClient = noRedirectClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
             val req = Request.Builder().url(url).get().build()
             val descStr = ssrfClient.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
@@ -452,7 +516,7 @@ class SendClient(
             val request = Request.Builder().url("$relayBase/storage/buckets")
                 .method(method, body?.toRequestBody(JSON_MEDIA_TYPE))
             authHeaders(identity).forEach { (key, value) -> request.header(key, value) }
-            httpClient.newCall(request.build()).execute().use { response ->
+            noRedirectClient.newCall(request.build()).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) throw RelayStatusException(response.code, text)
                 text
@@ -468,9 +532,9 @@ class SendClient(
         mimeType: String = "application/octet-stream",
         storageId: String? = null,
     ): SendResult = withContext(Dispatchers.IO) {
+        validateHex64(recipientKeyHash, "recipientKeyHash")
         require(size in 0..10_000_000_000L) { "Invalid attachment size" }
         val manifest = getManifestJson(recipientKeyHash)
-        verifyManifest(manifest, nowSec().toULong())
         val target = json.parseToJsonElement(manifest).jsonObject["relays"]?.jsonArray
             ?.minByOrNull { it.jsonObject["priority"]?.jsonPrimitive?.longOrNull ?: Long.MAX_VALUE }
             ?.jsonObject?.get("url")?.jsonPrimitive?.content?.trimEnd('/') ?: relayBase
@@ -483,7 +547,7 @@ class SendClient(
             val request = Request.Builder().url("$relayBase/blobs/multipart/$operation")
                 .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
             if (authenticate) authHeaders(sender).forEach { (key, value) -> request.header(key, value) }
-            return httpClient.newCall(request.build()).execute().use { response ->
+            return noRedirectClient.newCall(request.build()).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) throw RelayStatusException(response.code, text)
                 json.parseToJsonElement(text).jsonObject
@@ -514,7 +578,7 @@ class SendClient(
             signed["part_grant"]?.let { grant = it.jsonPrimitive.content }
             return signed
         }
-        val storage = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        val storage = noRedirectClient
         val completed = mutableListOf<JsonObject>()
         val input = DataInputStream(source)
         val ref = try {
@@ -622,6 +686,8 @@ class SendClient(
             throw QuarantinedException()
         }
 
+        validateHex64(blobRef.blobId, "blobId")
+
         val isSenderHosted = (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) == BlobHostingMode.SENDER_HOSTED
         var downloadAuthHeaders: Map<String, String> = emptyMap()
         val downloadUrl = when (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) {
@@ -637,7 +703,7 @@ class SendClient(
                     .url("$relayBase/blobs/${blobRef.blobId}/presign-download")
                     .get()
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                val presignResult = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val presignResult = noRedirectClient.newCall(reqBuilder.build()).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
                     if (resp.code == 404 || resp.code == 501) {
                         null
@@ -658,9 +724,7 @@ class SendClient(
             }
         }
 
-        val dlClientBuilder = httpClient.newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
+        val dlClientBuilder = noRedirectClient.newBuilder()
         if (isSenderHosted) {
             dlClientBuilder.dns(SsrfGuard.createSafeDns())
         }
@@ -674,20 +738,32 @@ class SendClient(
 
         if (blobRef.chunkSize == null && blobRef.chunkCount == null && blobRef.cipherSha256 == null) {
             require(blobRef.size in 0L..(64 * 1024 * 1024L)) { "Invalid single-shot blob size" }
-            dlClient.newCall(buildDownloadRequest()).execute().use { response ->
-                if (!response.isSuccessful) throw RelayStatusException(response.code, "")
-                val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
-                val encrypted = ByteArray(blobRef.size.toInt() + 16)
-                source.readFully(encrypted)
-                if (source.read() != -1) throw SendException("Unexpected trailing blob bytes")
-                fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-                if (hash(encrypted) != blobRef.blobId) throw SendException("Encrypted blob hash mismatch")
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(decodeBase64Url(blobRef.blobKey), "AES"),
-                    GCMParameterSpec(128, decodeBase64Url(blobRef.blobIv)))
-                val plain = cipher.doFinal(encrypted)
-                if (hash(plain) != blobRef.plainSha256) throw SendException("Plaintext hash mismatch")
-                destination.write(plain)
+            val rawKey = decodeBase64Url(blobRef.blobKey)
+            val rawIv = decodeBase64Url(blobRef.blobIv)
+            try {
+                if (rawKey.size != 32 || rawIv.size != 12) {
+                    throw SendException("Invalid single-shot AES-GCM key or IV length")
+                }
+                dlClient.newCall(buildDownloadRequest()).execute().use { response ->
+                    if (!response.isSuccessful) throw RelayStatusException(response.code, "")
+                    val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
+                    val encrypted = ByteArray(blobRef.size.toInt() + 16)
+                    source.readFully(encrypted)
+                    if (source.read() != -1) throw SendException("Unexpected trailing blob bytes")
+                    fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                    if (hash(encrypted) != blobRef.blobId) throw SendException("Encrypted blob hash mismatch")
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(rawKey, "AES"),
+                        GCMParameterSpec(128, rawIv),
+                    )
+                    val plain = cipher.doFinal(encrypted)
+                    if (hash(plain) != blobRef.plainSha256) throw SendException("Plaintext hash mismatch")
+                    destination.write(plain)
+                }
+            } finally {
+                rawKey.fill(0)
             }
             destination.flush()
             return@withContext
@@ -720,5 +796,6 @@ class SendClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val COSE_MEDIA_TYPE = "application/cose".toMediaType()
+        private val HEX_64_LOWER_REGEX = Regex("^[0-9a-f]{64}$")
     }
 }

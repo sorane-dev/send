@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import CryptoKit
 import XCTest
 @testable import SendKit
 
@@ -125,7 +126,7 @@ final class SendClientTests: XCTestCase {
     func testSendTextInlineOid4vpAndFetchInboxFlowWithMockRelay() async throws {
         let alice = try SendIdentity.generate()
         let bob = try SendIdentity.generate()
-        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession())
+        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession(), enforceSsrf: false)
 
         var storedManifests: [String: Data] = [:]
         var storedEnvelopes: [(id: String, cose: Data)] = []
@@ -169,8 +170,9 @@ final class SendClientTests: XCTestCase {
                 return ok(storedManifests[bucket] ?? Data())
             }
             if method == "POST", path == "/submit" {
-                let eid = String(format: "%064x", storedEnvelopes.count + 1)
-                storedEnvelopes.append((eid, readRequestBody(req)))
+                let body = readRequestBody(req)
+                let eid = CryptoKit.SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+                storedEnvelopes.append((eid, body))
                 return ok(Data("{\"envelope_id\":\"\(eid)\"}".utf8))
             }
             if method == "GET", path == "/challenge" {
@@ -251,12 +253,14 @@ final class SendClientTests: XCTestCase {
 
     func testDownloadVerifiesMultipleChunksWithSeparateStorageID() async throws {
         let session = makeMockSession()
-        let client = SendClient(relayBase: "https://relay.example/api/delivery/v1", session: session)
+        let client = SendClient(relayBase: "https://relay.example/api/delivery/v1", session: session, enforceSsrf: false)
         let recipient = try SendIdentity.generate()
         let docId = "swift-blob"
-        let cipher = ChunkEncryptorSession(docId: docId, chunkSize: 4)
-        let first = try cipher.encryptChunk(plainChunk: Data("abcd".utf8), isLast: false)
-        let second = try cipher.encryptChunk(plainChunk: Data("ef".utf8), isLast: true)
+        let part1 = Data(repeating: 0x41, count: 1024)
+        let part2 = Data("tail".utf8)
+        let cipher = try ChunkEncryptorSession(docId: docId, chunkSize: 1024)
+        let first = try cipher.encryptChunk(plainChunk: part1, isLast: false)
+        let second = try cipher.encryptChunk(plainChunk: part2, isLast: true)
         let original = try JSONDecoder().decode(BlobRef.self,
             from: Data(cipher.finish(filename: "data.bin", mimeType: "application/octet-stream").utf8))
         let reference = BlobRef(
@@ -280,7 +284,7 @@ final class SendClientTests: XCTestCase {
         }
         defer { MockURLProtocol.handler = nil }
         let plain = try await client.downloadBlobFromRef(recipient: recipient, blobRef: reference, docId: docId)
-        XCTAssertEqual(plain, Data("abcdef".utf8))
+        XCTAssertEqual(plain, part1 + part2)
     }
 
     func testDownloadBlobQuarantineNonInterference() async throws {
@@ -321,9 +325,10 @@ final class SendClientTests: XCTestCase {
         XCTAssertFalse(networkCalled, "Quarantined download must not make any network request")
     }
 
-    func testGetManifestRejectsTamperedManifest() async throws {
+    func testGetManifestRejectsTamperedAndMismatchedKeyHashManifest() async throws {
         let bob = try SendIdentity.generate()
-        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession())
+        let attacker = try SendIdentity.generate()
+        let client = SendClient(relayBase: "https://relay.example.com", session: makeMockSession(), enforceSsrf: false)
         let validJson = try buildAndSignManifest(
             identityJson: bob.identityJson,
             seq: 1,
@@ -341,6 +346,60 @@ final class SendClientTests: XCTestCase {
         } catch let err as SendClientError {
             guard case .ffiError = err else {
                 XCTFail("Expected ffiError, got \(err)")
+                return
+            }
+        }
+
+        // Validly signed manifest for attacker returned when requesting bob's keyHash must be rejected!
+        let attackerManifest = try buildAndSignManifest(
+            identityJson: attacker.identityJson,
+            seq: 1,
+            relaysJson: "[{\"priority\":1,\"url\":\"https://relay.example.com\",\"provider\":\"custom\"}]",
+            nowSec: UInt64(Date().timeIntervalSince1970),
+            ttlSec: 3600
+        )
+        MockURLProtocol.handler = { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(attackerManifest.utf8))
+        }
+        do {
+            _ = try await client.getManifestJson(keyHash: bob.keyHash)
+            XCTFail("Expected manifest keyHash mismatch rejection")
+        } catch let err as SendClientError {
+            guard case .malformedResponse = err else {
+                XCTFail("Expected malformedResponse, got \(err)")
+                return
+            }
+        }
+    }
+
+    func testFlatAndLegacyDeliveryPayloadInteropAndTofuRollback() async throws {
+        let decoder = JSONDecoder()
+        let flatText = try decoder.decode(
+            DeliveryPayload.self,
+            from: Data(#"{"kind":"chat.message","text":"flat hi","call_id":"call-1"}"#.utf8)
+        )
+        XCTAssertEqual(flatText.body, .text("flat hi"))
+        XCTAssertEqual(flatText.callId, "call-1")
+
+        let legacyNested = try decoder.decode(
+            DeliveryPayload.self,
+            from: Data(#"{"kind":"text","body":{"type":"text","text":"legacy hi"}}"#.utf8)
+        )
+        XCTAssertEqual(legacyNested.body, .text("legacy hi"))
+
+        let encodedFlat = String(decoding: try JSONEncoder().encode(flatText), as: UTF8.self)
+        XCTAssertTrue(encodedFlat.contains("\"text\":\"flat hi\""))
+        XCTAssertFalse(encodedFlat.contains("\"body\""))
+
+        let alice = try SendIdentity.generate()
+        let vault = TofuVault()
+        _ = try await vault.pinOrVerify(alias: "alice", did: alice.did, keyHash: alice.keyHash, relays: [], manifestSeq: 5)
+        do {
+            _ = try await vault.pinOrVerify(alias: "alice", did: alice.did, keyHash: alice.keyHash, relays: [], manifestSeq: 4)
+            XCTFail("Expected manifestSeq rollback rejection")
+        } catch let err as SendClientError {
+            guard case .malformedResponse = err else {
+                XCTFail("Expected malformedResponse, got \(err)")
                 return
             }
         }
@@ -411,8 +470,8 @@ final class SendClientTests: XCTestCase {
     }
 
     func testChunkedEncryptAndDecryptRoundtrip() throws {
-        let encryptor = ChunkEncryptorSession(docId: "doc_ios_1", chunkSize: 8)
-        let c0 = try encryptor.encryptChunk(plainChunk: Data("Hello Se".utf8), isLast: false)
+        let encryptor = try ChunkEncryptorSession(docId: "doc_ios_1", chunkSize: 1024)
+        let c0 = try encryptor.encryptChunk(plainChunk: Data(repeating: 0x42, count: 1024), isLast: false)
         let c1 = try encryptor.encryptChunk(plainChunk: Data("ndKit!".utf8), isLast: true)
         let blobRefJson = try encryptor.finish(filename: "msg.txt", mimeType: "text/plain")
 
@@ -421,7 +480,7 @@ final class SendClientTests: XCTestCase {
         let p1 = try decryptor.decryptChunk(encChunk: c1)
         try decryptor.finish()
 
-        XCTAssertEqual(String(data: Data(p0 + p1), encoding: .utf8), "Hello SendKit!")
+        XCTAssertEqual(Data(p0 + p1), Data(repeating: 0x42, count: 1024) + Data("ndKit!".utf8))
     }
 
     func testProfileEAgentDelegationAndHitlApprovalRoundtrip() throws {
@@ -535,9 +594,11 @@ final class SendClientTests: XCTestCase {
     func testDownloadBlobStreamPresignFallbackAndRedirectBlock() async throws {
         let identity = try SendIdentity.generate()
         let docId = "doc_ios_fallback"
-        let encryptor = ChunkEncryptorSession(docId: docId, chunkSize: 4)
-        let c0 = try encryptor.encryptChunk(plainChunk: Data("abcd".utf8), isLast: false)
-        let c1 = try encryptor.encryptChunk(plainChunk: Data("ef".utf8), isLast: true)
+        let part1 = Data(repeating: 0x43, count: 1024)
+        let part2 = Data("ef".utf8)
+        let encryptor = try ChunkEncryptorSession(docId: docId, chunkSize: 1024)
+        let c0 = try encryptor.encryptChunk(plainChunk: part1, isLast: false)
+        let c1 = try encryptor.encryptChunk(plainChunk: part2, isLast: true)
         let blobRefJson = try encryptor.finish(filename: "data.bin", mimeType: "application/octet-stream")
         let blobRef = try JSONDecoder().decode(BlobRef.self, from: Data(blobRefJson.utf8))
         let combined = Data(c0 + c1)
@@ -561,12 +622,12 @@ final class SendClientTests: XCTestCase {
             return (res, Data())
         }
 
-        let client = SendClient(relayBase: "https://relay.example.com/api/delivery/v1", session: makeMockSession())
+        let client = SendClient(relayBase: "https://relay.example.com/api/delivery/v1", session: makeMockSession(), enforceSsrf: false)
         let plain = try await client.downloadBlobFromRef(
             recipient: identity,
             blobRef: blobRef,
             docId: docId
         )
-        XCTAssertEqual(String(data: plain, encoding: .utf8), "abcdef")
+        XCTAssertEqual(plain, part1 + part2)
     }
 }

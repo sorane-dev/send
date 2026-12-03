@@ -461,6 +461,12 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   margin-bottom: 0.25rem;
   font-weight: 600;
 }
+.mt-sm { margin-top: 0.45rem; }
+.mt-md { margin-top: 0.65rem; }
+.mt-lg { margin-top: 0.75rem; }
+.empty-list-note { padding: 1rem; }
+.trust-pill.trust-verified { color: var(--ok); }
+.trust-pill.trust-warn { color: var(--danger); }
 
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; }

@@ -9,19 +9,28 @@ public struct TofuEntry: Codable, Equatable, Sendable {
     public var did: String
     public var keyHash: String
     public var relays: [RelayEndpoint]
+    public var manifestSeq: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case alias
         case did
         case keyHash = "key_hash"
         case relays
+        case manifestSeq = "manifest_seq"
     }
 
-    public init(alias: String, did: String, keyHash: String, relays: [RelayEndpoint]) {
+    public init(
+        alias: String,
+        did: String,
+        keyHash: String,
+        relays: [RelayEndpoint],
+        manifestSeq: UInt64? = nil
+    ) {
         self.alias = alias
         self.did = did
         self.keyHash = keyHash
         self.relays = relays
+        self.manifestSeq = manifestSeq
     }
 }
 
@@ -46,7 +55,8 @@ public actor TofuVault {
         alias: String,
         did: String,
         keyHash: String,
-        relays: [RelayEndpoint]
+        relays: [RelayEndpoint],
+        manifestSeq: UInt64? = nil
     ) throws -> TofuEntry {
         if let existing = entries[alias] {
             if existing.did != did || existing.keyHash != keyHash {
@@ -56,14 +66,22 @@ public actor TofuVault {
                     actual: keyHash
                 )
             }
+            if let existingSeq = existing.manifestSeq, let incomingSeq = manifestSeq, incomingSeq < existingSeq {
+                throw SendClientError.malformedResponse(
+                    "Manifest sequence rollback for \(alias): pinned \(existingSeq), got \(incomingSeq)"
+                )
+            }
             var updated = existing
             if !relays.isEmpty {
                 updated.relays = relays
-                entries[alias] = updated
             }
+            if let incomingSeq = manifestSeq {
+                updated.manifestSeq = max(existing.manifestSeq ?? 0, incomingSeq)
+            }
+            entries[alias] = updated
             return updated
         }
-        let entry = TofuEntry(alias: alias, did: did, keyHash: keyHash, relays: relays)
+        let entry = TofuEntry(alias: alias, did: did, keyHash: keyHash, relays: relays, manifestSeq: manifestSeq)
         entries[alias] = entry
         return entry
     }
@@ -95,6 +113,7 @@ public actor TofuVault {
         let newHash = try keyHashFromDidStr(did: newDid)
         existing.did = newDid
         existing.keyHash = newHash
+        existing.manifestSeq = nil
         entries[alias] = existing
         return existing
     }

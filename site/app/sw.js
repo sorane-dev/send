@@ -1,6 +1,31 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v3`;
-const ASSETS = ['./', './index.html', './app.css', './app.js', './manifest.webmanifest'];
+const CACHE_NAME = `${CACHE_PREFIX}v4`;
+const ASSETS = [
+  './',
+  './index.html',
+  './app.css',
+  './app.js',
+  './manifest.webmanifest',
+  './protocol/agent-delegation.js',
+  './protocol/agent-oid4vp.js',
+  './protocol/agent-workflow.js',
+  './protocol/alias-normalization.js',
+  './protocol/alias-resolver.js',
+  './protocol/alias-vault.js',
+  './protocol/cose-envelope.js',
+  './protocol/delivery-client.js',
+  './protocol/delivery-envelope.js',
+  './protocol/delivery-receipt.js',
+  './protocol/delivery-verify.js',
+  './protocol/drop-transport.js',
+  './protocol/findability.js',
+  './protocol/git-mirror.js',
+  './protocol/oid4vp-mdoc.js',
+  './protocol/social-graph.js',
+  './protocol/vendor/fn-dsa.mjs',
+  './protocol/vendor/slh-dsa.mjs',
+  './protocol/vendor/xwing.mjs',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));

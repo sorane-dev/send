@@ -41,49 +41,27 @@ public protocol IdentityStore: Sendable {
     func delete(account: String) throws
 }
 
-public actor InMemoryIdentityStore: IdentityStore {
+public final class InMemoryIdentityStore: IdentityStore, @unchecked Sendable {
+    private let lock = NSLock()
     private var storage: [String: SendIdentity] = [:]
 
     public init() {}
 
-    public nonisolated func save(_ identity: SendIdentity, account: String) throws {
-        let sem = DispatchSemaphore(value: 0)
-        Task {
-            await self.set(identity, account: account)
-            sem.signal()
-        }
-        sem.wait()
-    }
-
-    public nonisolated func load(account: String) throws -> SendIdentity? {
-        let sem = DispatchSemaphore(value: 0)
-        var result: SendIdentity?
-        Task {
-            result = await self.get(account: account)
-            sem.signal()
-        }
-        sem.wait()
-        return result
-    }
-
-    public nonisolated func delete(account: String) throws {
-        let sem = DispatchSemaphore(value: 0)
-        Task {
-            await self.remove(account: account)
-            sem.signal()
-        }
-        sem.wait()
-    }
-
-    private func set(_ identity: SendIdentity, account: String) {
+    public func save(_ identity: SendIdentity, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage[account] = identity
     }
 
-    private func get(account: String) -> SendIdentity? {
-        storage[account]
+    public func load(account: String) throws -> SendIdentity? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[account]
     }
 
-    private func remove(account: String) {
+    public func delete(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
         storage.removeValue(forKey: account)
     }
 }

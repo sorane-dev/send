@@ -236,11 +236,16 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
     public let body: DeliveryBody
     public let expiresAt: UInt64?
     public let act: ActorClaim?
+    public let callId: String?
 
     enum CodingKeys: String, CodingKey {
         case kind
         case filename
         case body
+        case text
+        case bodyBytes = "body_bytes"
+        case blobRef = "blob_ref"
+        case callId = "call_id"
         case expiresAt = "expires_at"
         case act
     }
@@ -250,13 +255,15 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
         filename: String? = nil,
         body: DeliveryBody,
         expiresAt: UInt64? = nil,
-        act: ActorClaim? = nil
+        act: ActorClaim? = nil,
+        callId: String? = nil
     ) {
         self.kind = kind
         self.filename = filename
         self.body = body
         self.expiresAt = expiresAt
         self.act = act
+        self.callId = callId
     }
 
     public init(from decoder: Decoder) throws {
@@ -265,9 +272,22 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
         let filename = try container.decodeIfPresent(String.self, forKey: .filename)
         let expiresAt = try container.decodeIfPresent(UInt64.self, forKey: .expiresAt)
         let act = try container.decodeIfPresent(ActorClaim.self, forKey: .act)
-        var body = try container.decode(DeliveryBody.self, forKey: .body)
+        let callId = try container.decodeIfPresent(String.self, forKey: .callId)
 
-        // Interoperate with send-types / Android wire format where oid4vp payloads are carried in DeliveryBody.text JSON.
+        var body: DeliveryBody
+        if container.contains(.body) {
+            body = try container.decode(DeliveryBody.self, forKey: .body)
+        } else if let ref = try container.decodeIfPresent(BlobRef.self, forKey: .blobRef) {
+            body = .blob(ref)
+        } else if let b64 = try container.decodeIfPresent(String.self, forKey: .bodyBytes) {
+            body = .inline(bytesB64: b64)
+        } else if let text = try container.decodeIfPresent(String.self, forKey: .text) {
+            body = .text(text)
+        } else {
+            body = .json(kind)
+        }
+
+        // Interoperate with send-types / Android / TS wire format where oid4vp payloads are carried in text JSON.
         if case let .text(rawJson) = body, let data = rawJson.data(using: .utf8) {
             if kind == "oid4vp.request", let req = try? JSONDecoder().decode(Oid4vpRequestPayload.self, from: data) {
                 body = .oid4vpRequest(req)
@@ -276,7 +296,39 @@ public struct DeliveryPayload: Codable, Equatable, Sendable {
             }
         }
 
-        self.init(kind: kind, filename: filename, body: body, expiresAt: expiresAt, act: act)
+        self.init(kind: kind, filename: filename, body: body, expiresAt: expiresAt, act: act, callId: callId)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        // Emit canonical flat JSON Schema DeliveryPayload format ({ kind, filename?, text?, body_bytes?, blob_ref?, call_id?, expires_at?, act? }).
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(filename, forKey: .filename)
+        try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try container.encodeIfPresent(act, forKey: .act)
+        try container.encodeIfPresent(callId, forKey: .callId)
+        switch body {
+        case let .text(text):
+            try container.encode(text, forKey: .text)
+        case let .inline(bytesB64):
+            try container.encode(bytesB64, forKey: .bodyBytes)
+        case let .blob(ref):
+            try container.encode(ref, forKey: .blobRef)
+        case let .oid4vpRequest(req):
+            let jsonData = try JSONEncoder().encode(req)
+            guard let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                throw SendClientError.encodingError("Failed to encode Oid4vpRequestPayload")
+            }
+            try container.encode(jsonStr, forKey: .text)
+        case let .oid4vpResponse(resp):
+            let jsonData = try JSONEncoder().encode(resp)
+            guard let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                throw SendClientError.encodingError("Failed to encode Oid4vpResponsePayload")
+            }
+            try container.encode(jsonStr, forKey: .text)
+        case .json:
+            break
+        }
     }
 }
 
@@ -490,6 +542,25 @@ public struct InboxItem: Equatable, Sendable {
     public let contentType: String
     public let payload: DeliveryPayload
     public let receivedAt: UInt64
+    public let verifiedActorJson: String?
+
+    public init(
+        envelopeId: String,
+        senderDid: String,
+        docId: String,
+        contentType: String,
+        payload: DeliveryPayload,
+        receivedAt: UInt64,
+        verifiedActorJson: String? = nil
+    ) {
+        self.envelopeId = envelopeId
+        self.senderDid = senderDid
+        self.docId = docId
+        self.contentType = contentType
+        self.payload = payload
+        self.receivedAt = receivedAt
+        self.verifiedActorJson = verifiedActorJson
+    }
 }
 
 /// Lightweight JSON-value wrapper for embedding arbitrary JSON objects in Codable structs.

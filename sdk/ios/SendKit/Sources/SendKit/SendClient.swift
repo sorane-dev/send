@@ -5,21 +5,38 @@ import CryptoKit
 public final class SendClient: @unchecked Sendable {
     private let session: URLSession
     private let relayBase: String
+    private let enforceSsrf: Bool
+    private let noRedirectDelegate = NoRedirectDelegate()
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
-    public init(relayBase: String, session: URLSession = .shared) {
+    public init(relayBase: String, session: URLSession = .shared, enforceSsrf: Bool = true) {
         self.relayBase = relayBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.session = session
+        self.enforceSsrf = enforceSsrf
+    }
+
+    private static func validateHex64(_ value: String, label: String) throws {
+        guard value.count == 64,
+              value.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) })
+        else {
+            throw SendClientError.unsafeURL("Invalid \(label): must match ^[0-9a-f]{64}$")
+        }
+    }
+
+    private func dataNoRedirect(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await session.data(for: request, delegate: noRedirectDelegate)
     }
 
     // MARK: - Auth
 
     private func authHeaders(for identity: SendIdentity) async throws -> [String: String] {
+        try Self.validateHex64(identity.keyHash, label: "keyHash")
         guard let url = URL(string: "\(relayBase)/challenge?recipient_bucket=\(identity.keyHash)") else {
             throw SendClientError.unsafeURL("Invalid challenge URL")
         }
-        let (data, response) = try await session.data(from: url)
+        let req = URLRequest(url: url)
+        let (data, response) = try await dataNoRedirect(for: req)
         try ensureSuccess(response: response, data: data)
 
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -53,6 +70,7 @@ public final class SendClient: @unchecked Sendable {
         seq: UInt64,
         ttlSec: UInt64 = 86_400 * 30
     ) async throws -> String {
+        try Self.validateHex64(identity.keyHash, label: "keyHash")
         let nowSec = UInt64(Date().timeIntervalSince1970)
         let relays = [RelayEndpoint(priority: 1, url: relayBase, provider: "custom")]
         let relaysData = try encoder.encode(relays)
@@ -84,16 +102,17 @@ public final class SendClient: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataNoRedirect(for: req)
         try ensureSuccess(response: response, data: data)
         return manifestJson
     }
 
     public func getManifestJson(keyHash: String) async throws -> String {
+        try Self.validateHex64(keyHash, label: "keyHash")
         guard let url = URL(string: "\(relayBase)/manifests/\(keyHash)") else {
             throw SendClientError.unsafeURL("Invalid manifest URL")
         }
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await dataNoRedirect(for: URLRequest(url: url))
         try ensureSuccess(response: response, data: data)
         guard let json = String(data: data, encoding: .utf8) else {
             throw SendClientError.malformedResponse("Non-UTF8 manifest response")
@@ -103,6 +122,22 @@ public final class SendClient: @unchecked Sendable {
             try verifyManifest(manifestJson: json, nowSec: nowSec)
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let subjectDid = obj["subject_did"] as? String
+        else {
+            throw SendClientError.malformedResponse("Manifest missing subject_did")
+        }
+        let derivedKeyHash: String
+        do {
+            derivedKeyHash = try keyHashFromDidStr(did: subjectDid)
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+        guard derivedKeyHash == keyHash else {
+            throw SendClientError.malformedResponse(
+                "Manifest subject_did keyHash mismatch: expected \(keyHash), got \(derivedKeyHash)"
+            )
         }
         return json
     }
@@ -181,6 +216,7 @@ public final class SendClient: @unchecked Sendable {
         docId: String = UUID().uuidString.lowercased(),
         blobRelay: String? = nil
     ) async throws -> SendResult {
+        try Self.validateHex64(recipientKeyHash, label: "recipientKeyHash")
         let manifestJson = try await getManifestJson(keyHash: recipientKeyHash)
         let nowSec = UInt64(Date().timeIntervalSince1970)
         let payloadData = try encoder.encode(payload)
@@ -211,6 +247,14 @@ public final class SendClient: @unchecked Sendable {
         var lastError: Error?
 
         for base in blobRelay.map({ [$0] }) ?? relayUrls {
+            if enforceSsrf {
+                do {
+                    try await SsrfGuard.validateHttpsUrlAsync(base)
+                } catch {
+                    lastError = error
+                    continue
+                }
+            }
             guard let url = URL(string: "\(base)/submit") else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
@@ -220,7 +264,7 @@ public final class SendClient: @unchecked Sendable {
             for (name, value) in submitAuth { req.setValue(value, forHTTPHeaderField: name) }
 
             do {
-                let (data, response) = try await session.data(for: req)
+                let (data, response) = try await dataNoRedirect(for: req)
                 try ensureSuccess(response: response, data: data)
                 let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 var receiptJson: String?
@@ -239,7 +283,10 @@ public final class SendClient: @unchecked Sendable {
 
     // MARK: - Inbox & Ack
 
-    public func fetchInbox(recipient: SendIdentity) async throws -> [InboxItem] {
+    public func fetchInbox(
+        recipient: SendIdentity,
+        senderManifestProvider: ((String) async -> String?)? = nil
+    ) async throws -> [InboxItem] {
         var cursor: String? = nil
         var seenCursors = Set<String>()
         var itemsOut: [InboxItem] = []
@@ -257,7 +304,7 @@ public final class SendClient: @unchecked Sendable {
             for (k, v) in try await authHeaders(for: recipient) {
                 req.setValue(v, forHTTPHeaderField: k)
             }
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await dataNoRedirect(for: req)
             try ensureSuccess(response: response, data: data)
 
             guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -266,34 +313,61 @@ public final class SendClient: @unchecked Sendable {
                 throw SendClientError.malformedResponse("Missing inbox items array")
             }
 
+            // Isolate per-item open/decode failures so a single poison-pill envelope cannot DoS the inbox.
             for item in items {
                 guard let eid = item["envelope_id"] as? String,
                       let envStr = item["envelope"] as? String,
                       envStr.hasPrefix("sdd1:")
                 else {
-                    throw SendClientError.malformedResponse("Invalid inbox item format")
+                    continue
                 }
                 let b64 = String(envStr.dropFirst(5))
                 guard let coseData = decodeBase64UrlUnpadded(b64) else {
-                    throw SendClientError.malformedResponse("Invalid envelope base64url")
+                    continue
                 }
 
                 let opened: OpenedEnvelopeInfo
                 do {
-                    opened = try openEnvelope(
-                        coseBytes: coseData,
-                        recipientIdentityJson: recipient.identityJson,
-                        docSha256: nil,
-                        nowSec: nowSec
-                    )
+                    if let provider = senderManifestProvider,
+                       let senderHint = item["sender_did"] as? String,
+                       let senderManifest = await provider(senderHint)
+                    {
+                        opened = try openEnvelopeWithManifest(
+                            coseBytes: coseData,
+                            recipientIdentityJson: recipient.identityJson,
+                            senderManifestJson: senderManifest,
+                            recipientAliases: [],
+                            recipientSubmissionPolicyJson: nil,
+                            requiredAction: nil,
+                            docSha256: nil,
+                            nowSec: nowSec
+                        )
+                    } else {
+                        opened = try openEnvelopeWithManifest(
+                            coseBytes: coseData,
+                            recipientIdentityJson: recipient.identityJson,
+                            senderManifestJson: nil,
+                            recipientAliases: [],
+                            recipientSubmissionPolicyJson: nil,
+                            requiredAction: nil,
+                            docSha256: nil,
+                            nowSec: nowSec
+                        )
+                    }
                 } catch {
-                    throw SendClientError.ffiError(error.localizedDescription)
+                    continue
                 }
 
-                guard let payloadData = opened.payloadJson.data(using: .utf8) else {
-                    throw SendClientError.malformedResponse("Invalid opened payload UTF-8")
+                // Verify outer envelope_id matches cryptographic hash of the opened COSE envelope.
+                if opened.envelopeId != eid {
+                    continue
                 }
-                let payload = try decoder.decode(DeliveryPayload.self, from: payloadData)
+
+                guard let payloadData = opened.payloadJson.data(using: .utf8),
+                      let payload = try? decoder.decode(DeliveryPayload.self, from: payloadData)
+                else {
+                    continue
+                }
                 let receivedAt = (item["received_at"] as? NSNumber)?.uint64Value ?? 0
 
                 itemsOut.append(
@@ -303,7 +377,8 @@ public final class SendClient: @unchecked Sendable {
                         docId: opened.docId,
                         contentType: opened.contentType,
                         payload: payload,
-                        receivedAt: receivedAt
+                        receivedAt: receivedAt,
+                        verifiedActorJson: opened.verifiedActorJson
                     )
                 )
             }
@@ -320,7 +395,14 @@ public final class SendClient: @unchecked Sendable {
         return itemsOut
     }
 
-    public func ackEnvelope(recipient: SendIdentity, envelopeId: String) async throws {
+    public func ackEnvelope(
+        recipient: SendIdentity,
+        envelopeId: String,
+        blobIds: [String] = []
+    ) async throws {
+        for blobId in blobIds {
+            try Self.validateHex64(blobId, label: "blobId")
+        }
         let headers = try await authHeaders(for: recipient)
         let iso = ISO8601DateFormatter().string(from: Date())
         let subjectObj: [String: String] = [
@@ -351,10 +433,13 @@ public final class SendClient: @unchecked Sendable {
             throw SendClientError.encodingError("Failed to encode receipt")
         }
 
-        let bodyObj: [String: Any] = [
+        var bodyObj: [String: Any] = [
             "envelope_ids": [envelopeId],
             "recipient_receipts": [envelopeId: vcObj],
         ]
+        if !blobIds.isEmpty {
+            bodyObj["blob_ids"] = blobIds
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -363,7 +448,7 @@ public final class SendClient: @unchecked Sendable {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataNoRedirect(for: req)
         try ensureSuccess(response: response, data: data)
     }
 
@@ -390,7 +475,7 @@ public final class SendClient: @unchecked Sendable {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataNoRedirect(for: req)
         try ensureSuccess(response: response, data: data)
         return try decoder.decode(AliasBindingRecord.self, from: data)
     }
@@ -405,22 +490,31 @@ public final class SendClient: @unchecked Sendable {
         if let bearerToken {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataNoRedirect(for: req)
         try ensureSuccess(response: response, data: data)
         return try decoder.decode(AliasBindingRecord.self, from: data)
     }
 
     public func resolveWellKnown(domain: String, enforceSsrf: Bool = true) async throws -> WellKnownSendDescriptor {
         let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines)
-        let host = trimmed.hasPrefix("web:") ? String(trimmed.dropFirst(4)) : trimmed
+        let host = (trimmed.hasPrefix("web:") ? String(trimmed.dropFirst(4)) : trimmed)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let forbidden = CharacterSet(charactersIn: "/#?@\\:").union(.whitespacesAndNewlines)
+        guard !host.isEmpty, host.rangeOfCharacter(from: forbidden) == nil else {
+            throw SendClientError.unsafeURL("Invalid discovery domain: \(domain)")
+        }
         let rawUrl = "https://\(host)/.well-known/sorane-send.json"
-        if enforceSsrf {
-            try SsrfGuard.validateHttpsUrl(rawUrl)
+        guard let components = URLComponents(string: rawUrl),
+              let parsedHost = components.host,
+              parsedHost.lowercased() == host.lowercased(),
+              let url = components.url
+        else {
+            throw SendClientError.unsafeURL("Invalid well-known URL for domain: \(host)")
         }
-        guard let url = URL(string: rawUrl) else {
-            throw SendClientError.unsafeURL("Invalid well-known URL")
+        if enforceSsrf && self.enforceSsrf {
+            try await SsrfGuard.validateHttpsUrlAsync(rawUrl)
         }
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await dataNoRedirect(for: URLRequest(url: url))
         try ensureSuccess(response: response, data: data)
         guard let descJson = String(data: data, encoding: .utf8) else {
             throw SendClientError.malformedResponse("Non-UTF8 well-known descriptor")
@@ -430,7 +524,15 @@ public final class SendClient: @unchecked Sendable {
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
         }
-        return try decoder.decode(WellKnownSendDescriptor.self, from: data)
+        let desc = try decoder.decode(WellKnownSendDescriptor.self, from: data)
+        let normalizedDescDomain = desc.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let normalizedHost = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        guard normalizedDescDomain == normalizedHost else {
+            throw SendClientError.malformedResponse(
+                "Well-known descriptor domain mismatch: expected \(normalizedHost), got \(normalizedDescDomain)"
+            )
+        }
+        return desc
     }
 
     // MARK: - Blobs
@@ -468,7 +570,7 @@ public final class SendClient: @unchecked Sendable {
                 request.setValue(value, forHTTPHeaderField: name)
             }
         }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await dataNoRedirect(for: request)
         try ensureSuccess(response: response, data: data)
         return data
     }
@@ -493,8 +595,8 @@ public final class SendClient: @unchecked Sendable {
         sender: SendIdentity, recipientKeyHash: String, source: InputStream, length: Int,
         filename: String, mimeType: String = "application/octet-stream", storageId: String? = nil
     ) async throws -> SendResult {
+        try Self.validateHex64(recipientKeyHash, label: "recipientKeyHash")
         let manifest = try await getManifestJson(keyHash: recipientKeyHash)
-        try verifyManifest(manifestJson: manifest, nowSec: UInt64(Date().timeIntervalSince1970))
         guard (extractRelayUrls(fromManifestJson: manifest).first ?? relayBase) == relayBase else {
             throw SendClientError.malformedResponse("Select the recipient relay before sending a file")
         }
@@ -558,7 +660,7 @@ public final class SendClient: @unchecked Sendable {
             return result
         }
         let upload = ["blob_id": blobId, "upload_id": uploadId]
-        let encryptor = ChunkEncryptorSession(docId: docId, chunkSize: UInt64(chunkSize))
+        let encryptor = try ChunkEncryptorSession(docId: docId, chunkSize: UInt64(chunkSize))
         let ref: BlobRef
         do {
             var remaining = length
@@ -581,13 +683,16 @@ public final class SendClient: @unchecked Sendable {
                     guard let raw = signed["upload_url"] as? String, let url = URL(string: raw) else {
                         throw SendClientError.malformedResponse("Missing upload URL")
                     }
+                    if enforceSsrf {
+                        try await SsrfGuard.validateHttpsUrlAsync(raw)
+                    }
                     var request = URLRequest(url: url)
                     request.httpMethod = "PUT"
                     for (name, value) in signed["required_headers"] as? [String: String] ?? [:] {
                         request.setValue(value, forHTTPHeaderField: name)
                     }
                     do {
-                        let (data, response) = try await session.upload(for: request, from: encrypted, delegate: BlobNoRedirect())
+                        let (data, response) = try await session.upload(for: request, from: encrypted, delegate: noRedirectDelegate)
                         try ensureSuccess(response: response, data: data)
                         guard let etag = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag") else {
                             throw SendClientError.malformedResponse("Missing ETag")
@@ -694,14 +799,17 @@ public final class SendClient: @unchecked Sendable {
             throw SendClientError.quarantined
         }
 
+        try Self.validateHex64(blobRef.blobId, label: "blobId")
+        let shouldCheckSsrf = enforceSsrf && self.enforceSsrf
+
         let downloadUrlStr: String
         var downloadAuthHeaders: [String: String] = [:]
         if blobRef.hostingMode == "sender_hosted" {
             guard let raw = blobRef.blobUrl else {
                 throw SendClientError.malformedResponse("sender_hosted ref missing blob_url")
             }
-            if enforceSsrf {
-                try SsrfGuard.validateHttpsUrl(raw)
+            if shouldCheckSsrf {
+                try await SsrfGuard.validateHttpsUrlAsync(raw)
             }
             downloadUrlStr = raw
         } else {
@@ -713,7 +821,7 @@ public final class SendClient: @unchecked Sendable {
             for (k, v) in headers {
                 req.setValue(v, forHTTPHeaderField: k)
             }
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await dataNoRedirect(for: req)
             if let http = response as? HTTPURLResponse, http.statusCode == 404 || http.statusCode == 501 {
                 downloadAuthHeaders = try await authHeaders(for: recipient)
                 downloadUrlStr = "\(relayBase)/blobs/\(blobRef.blobId)"
@@ -723,6 +831,9 @@ public final class SendClient: @unchecked Sendable {
                       let dlUrl = obj["download_url"] as? String
                 else {
                     throw SendClientError.malformedResponse("Missing download_url")
+                }
+                if shouldCheckSsrf {
+                    try await SsrfGuard.validateHttpsUrlAsync(dlUrl)
                 }
                 downloadUrlStr = dlUrl
             }
@@ -892,7 +1003,7 @@ public final class SendClient: @unchecked Sendable {
     }
 }
 
-private final class BlobNoRedirect: NSObject, URLSessionTaskDelegate {
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
