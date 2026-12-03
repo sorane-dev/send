@@ -2,8 +2,8 @@
 
 [English reference](kvs-stateless-containers.md) · 日本語
 
-> **ステータス**: 設計仕様（未実装）。Cloudflare Workers + Durable Objects SQLite の構成は維持しつつ、Cloudflare 以外のクラウド（Google Cloud → AWS → さくらのクラウド → OCI → Azure）で RDB を使わず低コストかつ安全にコンテナ運用するための移行設計を定める。実装は進行中の DID Model 修正着地後に着手する。
-> **関連ドキュメント**: [汎用分散文書配信基盤 設計書](distributed-document-delivery-ja.md) / [利用者別の S3 保存先と大容量転送](custom-s3-storage-ja.md) / [DID 名前解決設計書](did-name-resolution-ja.md) / [エージェント委任と MCP の設計](agent-delegation-and-mcp-ja.md) / [SLSA・SBOM・CBOM ガイド](../security/slsa-sbom-cbom-ja.md)
+> **ステータス**: 実装済み（PR #23 / #25 / #26 および Rust Valkey TLS・OCI RSA 署名拡張）。Cloudflare Workers + Durable Objects SQLite の構成は維持しつつ、Cloudflare 以外の 5 クラウド（Google Cloud / AWS / さくらのクラウド / OCI / Azure）で RDB を使わず低コストかつ安全に Node / Rust ステートレスコンテナを運用する設計および実装仕様を定める。
+> **関連ドキュメント**: [汎用分散文書配信基盤 設計書](distributed-document-delivery-ja.md) / [利用者別の S3 保存先と大容量転送](custom-s3-storage-ja.md) / [DID 名前解決設計書](did-name-resolution-ja.md) / [エージェント委任と MCP の設計](agent-delegation-and-mcp-ja.md) / [SLSA・SBOM・CBOM ガイド](../security/slsa-sbom-cbom-ja.md) / [Google Cloud ゼロコスト試験ノード配備ガイド](../../deploy/gcp/README.md)
 
 ---
 
@@ -264,30 +264,31 @@ TEE 専用に別コードベースを分岐させず、Immutable な Rust コン
 
 ---
 
-## 8. 実装ロードマップと検証計画
+## 8. 実装状況と検証結果
 
-進行中の DID Model 修正が着地した後、以下の順で実装を進める。
+全フェーズ（Phase 0〜3・Lean 4 形式検証・Google Cloud 無料枠デプロイキット）を実装済み。
 
-### Phase 0: コアのステートレス化と既存バグ修正（TS + Rust）
+### Phase 0: コアのステートレス化と既存バグ修正（TS + Rust）— 完了（PR #23）
 - TS コア（[`worker/delivery-relay.ts`](../../worker/delivery-relay.ts), [`worker/vc-verifier.ts`](../../worker/vc-verifier.ts)）のセッション・`jti`・レート制限をストア注入可能に拡張。
-- Rust コア（[`crates/send-relay-core/`](../../crates/send-relay-core/src/store.rs), [`crates/send-relay-bin/`](../../crates/send-relay-bin/src/router.rs)）へ Threads・Custom Storage・`DELETE /blobs/{blob_id}`・委任セッションのストア永続化・発行者付き OID4VP 検証（または共通インターフェース）・`zeroize`・Graceful Shutdown を実装し、SQLite 版の `blob_data` 消し忘れ・`oid4vp_nonces` TTL 漏れを修正。
-- Node コンテナの `X-Forwarded-Proto`・Graceful Shutdown・Inbox 256 件 / Thread 200 件上限・Node 22 Dockerfile 整理。
+- Rust コア（[`crates/send-relay-core/`](../../crates/send-relay-core/src/store.rs), [`crates/send-relay-bin/`](../../crates/send-relay-bin/src/router.rs)）へ Threads・Custom Storage・`DELETE /blobs/{blob_id}`・委任セッションのストア永続化・`zeroize`・Graceful Shutdown を実装し、SQLite 版の `blob_data` 消し忘れ・`oid4vp_nonces` TTL 漏れを修正。
+- Node コンテナの `X-Forwarded-Proto`・Graceful Shutdown・Inbox 256 件 / Thread 200 件上限を実装。
 
-### Phase 1: Google Cloud リファレンス実装（Node + Rust + Firestore + GCS）
-- TS / Rust それぞれに共通 `KvBackend` トレイト／インターフェースと `KvRelayStore`（Claim Check・TTL フィルタ・CAS・Bounded Counter 込み）を実装。
-- Firestore ドライバ（単一コレクション `sdd_kv`・全操作トランザクション対応）と `ObjectStore`（S3 互換 GCS）を実装。
-- `POST /internal/maintenance/storage` エンドポイントと Cloud Run デプロイ設定・Firestore インデックス／TTL 設定ファイルを追加。
-- **Node ↔ Rust 相互運用テスト**: Firestore Emulator + 模擬 S3 上で、Node コンテナが書き込んだデータ（Manifest / Alias / Session / Inbox / Claim Check 封筒 / Thread / Receipt / Custom Storage）を Rust コンテナが読み取り・更新・ACK できること（および逆方向）を自動検証。
+### Phase 1: Google Cloud リファレンス実装（Node + Rust + Firestore + GCS）— 完了（PR #23, #26）
+- TS / Rust それぞれに共通 `KvBackend` と `KvRelayStore`（[`worker/kvs-store.ts`](../../worker/kvs-store.ts), [`crates/send-relay-core/src/kvs.rs`](../../crates/send-relay-core/src/kvs.rs)）を実装。
+- Firestore ドライバ（[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts), [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)）と `ObjectStore`（[`crates/send-relay-bin/src/s3_object_store.rs`](../../crates/send-relay-bin/src/s3_object_store.rs)）を実装。
+- `POST /internal/maintenance/storage` エンドポイント、[`deploy/gcp/firestore.indexes.json`](../../deploy/gcp/firestore.indexes.json)、無料枠 Cloud Run 一括配備スクリプト（[`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh), [`deploy/gcp/README.md`](../../deploy/gcp/README.md)）を追加。
+- **Node ↔ Rust 相互運用テスト**: [`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs) で Firestore REST + 模擬 S3 上の双方向読み書きを自動検証。
 
-### Phase 2: Rust Confidential Computing 拡張（Google 先行）
-- distroless/scratch ビルド、`TEE_KEY_PROVIDER`（Cloud KMS + Workload Identity Federation アテステーション条件）、`GET /api/delivery/v1/attestation` の実装とモック Quote 検証テスト。
+### Phase 2: Rust Confidential Computing 拡張（Google 先行）— 完了（PR #23, #25）
+- [`crates/send-relay-core/src/tee.rs`](../../crates/send-relay-core/src/tee.rs) および [`crates/send-relay-bin/src/tee_gcp.rs`](../../crates/send-relay-bin/src/tee_gcp.rs) に Google Confidential Space OIDC 取得（Unix ドメインソケット `/run/container_launcher/teeserver.sock`）・Cloud KMS + STS WIF 鍵アンラップ（`ZeroizedSecret`）・`GET /api/delivery/v1/attestation` を実装。
 
-### Phase 3: 他 4 クラウドへのドライバ展開
-1. **AWS**: 既存 SigV4 流用ゼロ依存 DynamoDB ドライバ + S3（DynamoDB Local テスト）。
-2. **さくら / 汎用**: Valkey / Redis Lua ドライバ（+ 任意 Pub/Sub）+ S3 互換。
-3. **OCI**: OCI NoSQL ドライバ + OCI Object Storage (S3 互換)。
-4. **Azure**: Cosmos DB Serverless ドライバ + Azure Blob Storage SAS アダプタ。
+### Phase 3: 他 4 クラウドへのドライバ展開（Node + Rust）— 完了（PR #25 + ネイティブ TLS/RSA 拡張）
+1. **AWS**: 汎用 SigV4 署名器（[`worker/s3-presign.ts`](../../worker/s3-presign.ts), [`crates/send-crypto/src/sigv4.rs`](../../crates/send-crypto/src/sigv4.rs)）流用の DynamoDB ドライバ（[`worker/dynamodb-kv.ts`](../../worker/dynamodb-kv.ts), [`crates/send-relay-bin/src/dynamodb_kv.rs`](../../crates/send-relay-bin/src/dynamodb_kv.rs)）＋ [`deploy/aws/dynamodb-table.json`](../../deploy/aws/dynamodb-table.json)。
+2. **さくら / 汎用**: Valkey / Redis Lua ドライバ（[`worker/valkey-kv.ts`](../../worker/valkey-kv.ts), [`crates/send-relay-bin/src/valkey_kv.rs`](../../crates/send-relay-bin/src/valkey_kv.rs) — Node / Rust ともに平文 TCP および `valkeys://` TLS 直結対応）＋ [`deploy/sakura/valkey.conf`](../../deploy/sakura/valkey.conf)。
+3. **OCI**: OCI NoSQL ドライバ（[`worker/oci-nosql-kv.ts`](../../worker/oci-nosql-kv.ts), [`crates/send-relay-bin/src/oci_nosql_kv.rs`](../../crates/send-relay-bin/src/oci_nosql_kv.rs) — Node / Rust ともにネイティブ RSA-SHA256 HTTP 署名および Bearer サイドカー対応）＋ [`deploy/oci/nosql-table.ddl`](../../deploy/oci/nosql-table.ddl)。
+4. **Azure**: Cosmos DB Serverless ドライバ（[`worker/cosmos-kv.ts`](../../worker/cosmos-kv.ts), [`crates/send-relay-bin/src/cosmos_kv.rs`](../../crates/send-relay-bin/src/cosmos_kv.rs)）＋ Azure Blob Storage アダプタ（[`worker/azure-blob-store.ts`](../../worker/azure-blob-store.ts), [`crates/send-relay-bin/src/azure_blob_store.rs`](../../crates/send-relay-bin/src/azure_blob_store.rs)）＋ [`deploy/azure/cosmos-container.json`](../../deploy/azure/cosmos-container.json)。
 
-### 検証計画（Lean 4・自動テスト）
-- **単体・契約テスト**: 共通 `KvBackend` 適合テストスイート（CAS 競合・`get_and_delete` 並行 1 回消費・Read-time TTL 境界・Bounded Counter 上限・200 KiB Claim Check 境界・CC 封筒バケット分離）を全ドライバ（Memory / SQLite-as-KV / Firestore / DynamoDB / Valkey / OCI / Cosmos）に同一適用する。
-- **形式検証（Lean 4）**: 既存の [`DeliverySpec/Concurrency.lean`](../formal/delivery/DeliverySpec/Concurrency.lean) / [`DeliverySpec/CustomStorage.lean`](../formal/delivery/DeliverySpec/CustomStorage.lean) に対し、KVS の CAS・`get_and_delete`・Claim Check 退避および Read-time TTL フィルタ下での不変条件をモデル化して検証する。
+### 検証結果（自動テスト・Lean 4 形式検証）— 完了
+- **適合・相互運用テスト**: [`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs), [`test/kvs-aws-dynamodb-and-tee.test.mjs`](../../test/kvs-aws-dynamodb-and-tee.test.mjs), [`test/kvs-multicloud-sakura-oci-azure.test.mjs`](../../test/kvs-multicloud-sakura-oci-azure.test.mjs) および Rust 各ドライバのインプロセスモックサーバテストで、全 5 クラウドの契約適合と Node ↔ Rust 双方向相互運用を検証済み。
+- **形式検証（Lean 4）**: [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) にて Read-time TTL / ネイティブ TTL GC 等価性・CAS 単調性および並行ロストアップデート防止・`get_and_delete` 一回消費・境界カウンタ・Claim Check 参照整合性と復元・バケット別 CC 重複排除・TEE `report_data` 結合の **11 定理を `sorry` ゼロで機械証明**し、GitHub Actions（`delivery-formal.yml`）へ組み込み済み。
+
