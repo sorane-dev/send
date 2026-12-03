@@ -1,7 +1,7 @@
 {
   "name": "Sorane Send",
   "short_name": "Sorane Send",
-  "description": "ホスト非依存 BCP 対応 E2EE 文書配送・Web クライアント",
+  "description": "Cryptographic agility evaluation client for encrypted document delivery",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -1,5 +1,11 @@
 # Security Policy
 
+Sorane Send is a working prototype for cryptographic agility. Use synthetic
+documents and test credentials during evaluation. An independent security review
+and production operational validation remain outstanding. Lean proofs cover
+specified models, and artifact attestations establish build provenance.
+[Validation status](README.md#validation-status)
+
 ## Reporting a Vulnerability
 
 Please report security vulnerabilities privately through GitHub Security Advisories:

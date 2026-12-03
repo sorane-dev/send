@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { DurableObject } from 'cloudflare:workers';
+import { configureCustomStorage, maintainCustomUpload, storageMaintenanceAt, type StorageRecordStore } from './custom-storage';
 import {
   MAX_COSE_BINARY_BYTES,
   DEFAULT_DELIVERY_TTL_MS,
@@ -204,6 +205,31 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return true;
   }
 
+  readStorageRecord(): { revision: number; json: string } | null {
+    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS delivery_storage_record (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL)');
+    return this.ctx.storage.sql.exec<{ revision: number; json: string }>(
+      'SELECT revision, json FROM delivery_storage_record WHERE id = 1',
+    ).toArray()[0] ?? null;
+  }
+
+  async writeStorageRecord(scope: string, expectedRevision: number, json: string): Promise<boolean> {
+    const due = storageMaintenanceAt(scope, json);
+    if (due !== null) {
+      this.ctx.storage.kv.put('storageRecordScope', scope);
+      await this.scheduleExpiry(due);
+    }
+    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS delivery_storage_record (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL)');
+    if (expectedRevision === 0) {
+      return this.ctx.storage.sql.exec(
+        'INSERT OR IGNORE INTO delivery_storage_record VALUES (1, 1, ?1) RETURNING revision', json,
+      ).toArray().length === 1;
+    }
+    return this.ctx.storage.sql.exec(
+      'UPDATE delivery_storage_record SET revision = revision + 1, json = ?1 WHERE id = 1 AND revision = ?2 RETURNING revision',
+      json, expectedRevision,
+    ).toArray().length === 1;
+  }
+
   private async scheduleExpiry(at: number): Promise<void> {
     const current = await this.ctx.storage.getAlarm();
     if (current === null || at < current) {
@@ -212,6 +238,20 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   }
 
   override async alarm(): Promise<void> {
+    const scope = this.ctx.storage.kv.get<string>('storageRecordScope');
+    if (scope) {
+      const remote = createDurableStorageRecords(this.env.DELIVERY_RELAY);
+      const storage = configureCustomStorage({ ...this.env }, {
+        read: async (key) => key === scope ? this.readStorageRecord() : remote.read(key),
+        write: (key, revision, json) => key === scope
+          ? this.writeStorageRecord(key, revision, json) : remote.write(key, revision, json),
+      });
+      if (!storage) return;
+      const next = await maintainCustomUpload(storage, scope.slice('blob:'.length),
+        (blobId) => createR2BlobStore(this.env.DELIVERY_BLOBS).delete(blobId));
+      if (next !== null) await this.scheduleExpiry(next);
+      return;
+    }
     this.ensureSchema();
     const now = Date.now();
     const sql = this.ctx.storage.sql;
@@ -699,6 +739,14 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   }
 }
 
+function createDurableStorageRecords(namespace: DurableObjectNamespace<DeliveryRelay>): StorageRecordStore {
+  const stub = (key: string) => namespace.get(namespace.idFromName(`storage:${key}`));
+  return {
+    read: (scope) => stub(scope).readStorageRecord(),
+    write: (scope, revision, json) => stub(scope).writeStorageRecord(scope, revision, json),
+  };
+}
+
 export function createDurableDeliveryStore(namespace: DurableObjectNamespace<DeliveryRelay>): DeliveryRelayStore {
   const bucketStub = (keyHash: string) => namespace.get(namespace.idFromName(`delivery:${keyHash}`));
   const accountStub = (subject: string) => namespace.get(namespace.idFromName(`account:${subject}`));
@@ -813,6 +861,8 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
           owner,
           size: String(sizeBytes),
           ...(recipientsCsv ? { recipients: recipientsCsv } : {}),
+          ...(limits.storageId ? { storageId: limits.storageId } : {}),
+          ...(limits.multipartPartBytes ? { partBytes: String(limits.multipartPartBytes) } : {}),
           ...(typeof limits.expiresAt === 'number' ? { expiresAt: String(limits.expiresAt) } : {}),
         },
         onlyIf: new Headers({ 'If-None-Match': '*' }),
@@ -834,6 +884,8 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
         owner: meta.owner,
         recipients,
         sizeBytes,
+        ...(meta.storageId ? { storageId: meta.storageId } : {}),
+        ...(meta.partBytes ? { multipartPartBytes: Number(meta.partBytes) } : {}),
         ...(typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? { expiresAt } : {}),
       };
     },
@@ -841,6 +893,9 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       const obj = await bucket.get(blobId);
       if (!obj) return null;
       return new Uint8Array(await obj.arrayBuffer());
+    },
+    async open(blobId) {
+      return (await bucket.get(blobId))?.body ?? null;
     },
     ownerOf,
     async canDelete(blobId, callerBucket) {
@@ -999,6 +1054,7 @@ export default {
       createDurableDeliveryStore(env.DELIVERY_RELAY),
       deliveryRelayOptionsFromEnv({ ...env }, {
         blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
+        storageRecords: createDurableStorageRecords(env.DELIVERY_RELAY),
         threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
         notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),

@@ -18,6 +18,18 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import uniffi.send_crypto_ffi.ChunkDecryptorSession
+import uniffi.send_crypto_ffi.ChunkEncryptorSession
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import uniffi.send_crypto_ffi.buildAndSignManifest
 import uniffi.send_crypto_ffi.issueDeliveryReceipt
 import uniffi.send_crypto_ffi.openEnvelope
@@ -185,6 +197,7 @@ class SendClient(
         payload: DeliveryPayload,
         contentType: String,
         docId: String = "doc_${randomHex(12)}",
+        blobRelay: String? = null,
     ): SendResult = withContext(Dispatchers.IO) {
         val manifestJson = getManifestJson(recipientKeyHash)
         val payloadJson = json.encodeToString(payload)
@@ -212,13 +225,16 @@ class SendClient(
             ?.ifEmpty { listOf(relayBase) }
             ?: listOf(relayBase)
 
+        require(blobRelay == null || (blobRelay == relayBase && blobRelay in relayUrls)) { "Blob relay is missing from the manifest" }
+        val submitAuth = if (blobRelay == null) emptyMap() else authHeaders(sender)
         var lastError: Throwable? = null
-        for (base in relayUrls) {
+        for (base in blobRelay?.let { listOf(it) } ?: relayUrls) {
             try {
                 val req = Request.Builder()
                     .url("$base/submit")
                     .post(sealed.coseBytes.toRequestBody(COSE_MEDIA_TYPE))
                     .header("x-delivery-recipient-bucket", recipientKeyHash)
+                    .apply { submitAuth.forEach { (key, value) -> header(key, value) } }
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     val text = resp.body?.string().orEmpty()
@@ -403,7 +419,7 @@ class SendClient(
             val trimmed = domain.trim().removePrefix("web:")
             val url = "https://$trimmed/.well-known/sorane-send.json"
             SsrfGuard.validateHttpsUrl(url)
-            val ssrfClient = httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).build()
+            val ssrfClient = httpClient.newBuilder().dns(SsrfGuard.createSafeDns()).followRedirects(false).followSslRedirects(false).build()
             val req = Request.Builder().url(url).get().build()
             val descStr = ssrfClient.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
@@ -416,13 +432,189 @@ class SendClient(
             json.decodeFromString(descStr)
         }
 
+    suspend fun storageBuckets(identity: SendIdentity): StorageBuckets =
+        json.decodeFromString(storageRequest(identity, "GET"))
+
+    suspend fun registerStorageBucket(identity: SendIdentity, input: StorageBucketRegistration): StorageBucket =
+        json.decodeFromString<RegisteredStorageBucket>(storageRequest(identity, "POST", json.encodeToString(input))).bucket
+
+    suspend fun setDefaultStorageBucket(identity: SendIdentity, id: String?) {
+        val body = buildJsonObject { put("storage_id", id?.let { kotlinx.serialization.json.JsonPrimitive(it) } ?: kotlinx.serialization.json.JsonNull) }
+        storageRequest(identity, "PATCH", body.toString())
+    }
+
+    suspend fun disableStorageBucket(identity: SendIdentity, id: String) {
+        storageRequest(identity, "DELETE", buildJsonObject { put("storage_id", id) }.toString())
+    }
+
+    private suspend fun storageRequest(identity: SendIdentity, method: String, body: String? = null): String =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder().url("$relayBase/storage/buckets")
+                .method(method, body?.toRequestBody(JSON_MEDIA_TYPE))
+            authHeaders(identity).forEach { (key, value) -> request.header(key, value) }
+            httpClient.newCall(request.build()).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw RelayStatusException(response.code, text)
+                text
+            }
+        }
+
+    suspend fun sendFile(
+        sender: SendIdentity,
+        recipientKeyHash: String,
+        source: InputStream,
+        size: Long,
+        filename: String,
+        mimeType: String = "application/octet-stream",
+        storageId: String? = null,
+    ): SendResult = withContext(Dispatchers.IO) {
+        require(size in 0..10_000_000_000L) { "Invalid attachment size" }
+        val manifest = getManifestJson(recipientKeyHash)
+        verifyManifest(manifest, nowSec().toULong())
+        val target = json.parseToJsonElement(manifest).jsonObject["relays"]?.jsonArray
+            ?.minByOrNull { it.jsonObject["priority"]?.jsonPrimitive?.longOrNull ?: Long.MAX_VALUE }
+            ?.jsonObject?.get("url")?.jsonPrimitive?.content?.trimEnd('/') ?: relayBase
+        require(target == relayBase) { "Select the recipient relay before sending a file" }
+        val docId = "doc_${randomHex(12)}"
+        val chunkSize = 5 * 1024 * 1024
+        val count = maxOf(1L, (size + chunkSize - 1) / chunkSize).toInt()
+        val blobId = randomHex(32)
+        suspend fun multipart(operation: String, body: JsonObject, authenticate: Boolean = true): JsonObject {
+            val request = Request.Builder().url("$relayBase/blobs/multipart/$operation")
+                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            if (authenticate) authHeaders(sender).forEach { (key, value) -> request.header(key, value) }
+            return httpClient.newCall(request.build()).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw RelayStatusException(response.code, text)
+                json.parseToJsonElement(text).jsonObject
+            }
+        }
+        val initialized = multipart("initiate", buildJsonObject {
+            put("blob_id", blobId)
+            put("total_size_bytes", size + 16L * count)
+            put("part_size_bytes", chunkSize + 16)
+            put("recipients", JsonArray(listOf(kotlinx.serialization.json.JsonPrimitive(recipientKeyHash))))
+            storageId?.let { put("storage_id", it) }
+        })
+        val uploadId = initialized.getValue("upload_id").jsonPrimitive.content
+        var grant = initialized["part_grant"]?.jsonPrimitive?.content
+        suspend fun presign(body: JsonObject): JsonObject {
+            val token = grant
+            var signed = if (token == null) null else try {
+                multipart("presign-part", buildJsonObject {
+                    body.forEach { (key, value) -> put(key, value) }
+                    put("part_grant", token)
+                }, authenticate = false)
+            } catch (error: RelayStatusException) {
+                if (error.status != 401) throw error
+                grant = null
+                null
+            }
+            if (signed == null) signed = multipart("presign-part", body)
+            signed["part_grant"]?.let { grant = it.jsonPrimitive.content }
+            return signed
+        }
+        val storage = httpClient.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        val completed = mutableListOf<JsonObject>()
+        val input = DataInputStream(source)
+        val ref = try {
+            ChunkEncryptorSession(docId, chunkSize.toULong()).use { encryptor ->
+                var remaining = size
+                repeat(count) { index ->
+                    ensureActive()
+                    val plain = ByteArray(minOf(remaining, chunkSize.toLong()).toInt())
+                    input.readFully(plain)
+                    remaining -= plain.size
+                    val part = index + 1
+                    val encrypted = encryptor.encryptChunk(plain, part == count)
+                    val checksum = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(encrypted))
+                    var etag: String? = null
+                    for (attempt in 0..2) {
+                        val signed = presign(buildJsonObject {
+                            put("blob_id", blobId)
+                            put("upload_id", uploadId)
+                            put("part_number", part)
+                            put("part_size_bytes", encrypted.size)
+                            put("sha256_base64", checksum)
+                        })
+                        val request = Request.Builder().url(signed.getValue("upload_url").jsonPrimitive.content)
+                            .put(encrypted.toRequestBody())
+                        signed["required_headers"]?.jsonObject?.forEach { (key, value) ->
+                            request.header(key, value.jsonPrimitive.content)
+                        }
+                        try {
+                            etag = storage.newCall(request.build()).execute().use { response ->
+                                if (!response.isSuccessful) throw RelayStatusException(response.code, "")
+                                response.header("etag") ?: throw SendException("Storage response is missing ETag")
+                            }
+                            break
+                        } catch (error: Exception) {
+                            val retry = error is java.io.IOException ||
+                                (error is RelayStatusException && (error.status == 403 || error.status == 429 || error.status >= 500))
+                            if (!retry || attempt == 2) throw error
+                            delay(200L shl attempt)
+                        }
+                    }
+                    completed += buildJsonObject {
+                        put("part_number", part)
+                        put("etag", checkNotNull(etag))
+                    }
+                }
+                if (input.read() != -1) throw SendException("Attachment size changed")
+                val hashed = json.decodeFromString<BlobRef>(encryptor.finish(filename, mimeType))
+                val completion = buildJsonObject {
+                    put("blob_id", blobId)
+                    put("upload_id", uploadId)
+                    put("parts", JsonArray(completed))
+                }
+                for (attempt in 0..2) {
+                    try {
+                        multipart("complete", completion)
+                        break
+                    } catch (error: Exception) {
+                        val retry = error is java.io.IOException || (error is RelayStatusException && error.status == 502)
+                        if (!retry || attempt == 2) throw error
+                        delay(250L shl attempt)
+                    }
+                }
+                hashed.copy(blobId = blobId, cipherSha256 = hashed.blobId)
+            }
+        } catch (error: Exception) {
+            withContext(NonCancellable) {
+                runCatching {
+                    multipart("abort", buildJsonObject {
+                        put("blob_id", blobId)
+                        put("upload_id", uploadId)
+                    })
+                }
+            }
+            throw error
+        }
+        sendPayload(sender, recipientKeyHash, DeliveryPayload("document", filename, DeliveryBody.Blob(ref)),
+            "application/json", docId, relayBase)
+    }
+
     suspend fun downloadBlobFromRef(
         recipient: SendIdentity,
         blobRef: BlobRef,
         docId: String,
         policy: PullPolicy? = null,
         senderTrust: TrustLevel = TrustLevel.UNKNOWN,
-    ): ByteArray = withContext(Dispatchers.IO) {
+    ): ByteArray {
+        val output = ByteArrayOutputStream()
+        downloadBlobTo(recipient, blobRef, docId, output, policy, senderTrust)
+        return output.toByteArray()
+    }
+
+    /** Publish the output only after all chunks and hashes verify. */
+    suspend fun downloadBlobTo(
+        recipient: SendIdentity,
+        blobRef: BlobRef,
+        docId: String,
+        destination: OutputStream,
+        policy: PullPolicy? = null,
+        senderTrust: TrustLevel = TrustLevel.UNKNOWN,
+    ) = withContext(Dispatchers.IO) {
         if (policy != null &&
             policy.quarantineUnknownSenders &&
             senderTrust.rank < policy.minTrustLevel.rank
@@ -462,23 +654,49 @@ class SendClient(
         } else {
             httpClient
         }
-        val encBytes = dlClient.newCall(Request.Builder().url(downloadUrl).get().build())
-            .execute()
-            .use { resp ->
-                if (!resp.isSuccessful) {
-                    throw RelayStatusException(resp.code, resp.body?.string().orEmpty())
-                }
-                resp.body?.bytes() ?: ByteArray(0)
+        if (blobRef.chunkSize == null && blobRef.chunkCount == null && blobRef.cipherSha256 == null) {
+            require(blobRef.size in 0L..(64 * 1024 * 1024L)) { "Invalid single-shot blob size" }
+            dlClient.newCall(Request.Builder().url(downloadUrl).get().build()).execute().use { response ->
+                if (!response.isSuccessful) throw RelayStatusException(response.code, "")
+                val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
+                val encrypted = ByteArray(blobRef.size.toInt() + 16)
+                source.readFully(encrypted)
+                if (source.read() != -1) throw SendException("Unexpected trailing blob bytes")
+                fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                if (hash(encrypted) != blobRef.blobId) throw SendException("Encrypted blob hash mismatch")
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(decodeBase64Url(blobRef.blobKey), "AES"),
+                    GCMParameterSpec(128, decodeBase64Url(blobRef.blobIv)))
+                val plain = cipher.doFinal(encrypted)
+                if (hash(plain) != blobRef.plainSha256) throw SendException("Plaintext hash mismatch")
+                destination.write(plain)
             }
-
-        if ((blobRef.chunkCount ?: 0L) != 1L) {
-            throw SendException("Multi-chunk single-blob download requires chunk framing")
+            destination.flush()
+            return@withContext
         }
+        val size = blobRef.chunkSize ?: throw SendException("Missing blob chunk size")
+        if (size !in 1L..(64 * 1024 * 1024L) || blobRef.size < 0) throw SendException("Invalid blob size")
+        val count = maxOf(1L, blobRef.size / size + if (blobRef.size % size == 0L) 0 else 1)
+        if (count > Int.MAX_VALUE.toLong() || blobRef.chunkCount != count) throw SendException("Invalid chunk count")
         val blobRefJson = json.encodeToString(blobRef)
-        val dec = ChunkDecryptorSession.fromBlobRefJson(blobRefJson, docId)
-        val plain = dec.decryptChunk(encBytes)
-        dec.finish()
-        plain
+        ChunkDecryptorSession.fromBlobRefJson(blobRefJson, docId).use { dec ->
+            dlClient.newCall(Request.Builder().url(downloadUrl).get().build()).execute().use { response ->
+                if (!response.isSuccessful) throw RelayStatusException(response.code, "")
+                val source = DataInputStream(response.body?.byteStream() ?: throw SendException("Missing blob body"))
+                var remaining = blobRef.size
+                repeat(count.toInt()) {
+                    ensureActive()
+                    val partSize = minOf(remaining, size).toInt()
+                    val encrypted = ByteArray(partSize + 16)
+                    source.readFully(encrypted)
+                    destination.write(dec.decryptChunk(encrypted))
+                    remaining -= partSize
+                }
+                if (source.read() != -1) throw SendException("Unexpected trailing blob bytes")
+            }
+            dec.finish()
+        }
+        destination.flush()
     }
 
     companion object {

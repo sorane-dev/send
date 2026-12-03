@@ -24,7 +24,7 @@ Use this skill whenever an AI agent requests or verifies ISO/IEC 18013-5 (`mdoc`
    - Raw Individual Numbers NEVER enter LLM context. `send_verify_oid4vp_response` stores them inside the local `0o600` isolated PII vault and returns only an opaque `vault_ref` (`pii_...`).
    - Pass only `vault_ref` to authorized downstream core systems; never attempt to print, summarize, or log raw Individual Numbers in chat.
 4. **PKIX `x5chain` Pinning**:
-   - Always supply `trusted_iaca_pems` (official IACA root certificates) to `send_verify_oid4vp_response` in production. Never rely on unverified `issuer_public_jwk` except in isolated unit tests.
+   - For PKIX evaluation, supply the test issuer’s trusted IACA root through `trusted_iaca_pems` to `send_verify_oid4vp_response`. Use `issuer_public_jwk` without PKIX only in isolated unit tests. Use synthetic credentials for this working prototype.
 5. **Holder-Side Autonomous Presentation is Prohibited**:
    - If you open an incoming `oid4vp.request` envelope (`oid4vp_triage` present in `send_open_envelope`), NEVER attempt to present OS Digital Credentials autonomously.
    - If `oid4vp_triage.policy_valid === false` (e.g., unsigned Individual Number request or missing `statutory_basis`), immediately warn the human Principal and recommend rejection.

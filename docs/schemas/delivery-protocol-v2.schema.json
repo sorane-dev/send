@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docs.sorane.dev/schemas/delivery-protocol-v2.schema.json",
   "title": "Distributed Document Delivery v2 Protocol Data Models",
-  "description": "Machine-readable schema for EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
+  "description": "Machine-readable schema for the Sorane Send cryptographic agility working prototype. Defines EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
   "$defs": {
     "DidJwk": {
       "type": "string",
@@ -444,7 +444,9 @@
           "items": { "$ref": "#/$defs/ManifestEncryptionKey" }
         },
         "signing_keys": {
+          "description": "Optional signing subkeys. Omit the field when the list is empty.",
           "type": "array",
+          "minItems": 1,
           "items": { "$ref": "#/$defs/ManifestSigningKey" }
         },
         "successor": { "$ref": "#/$defs/KeySuccessionCert" },
@@ -460,8 +462,13 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["blob_id", "plain_sha256", "blob_key", "blob_iv", "filename", "mime_type", "size"],
+      "dependentRequired": { "cipher_sha256": ["chunk_size", "chunk_count"] },
       "properties": {
-        "blob_id": { "$ref": "#/$defs/KeyHash" },
+        "blob_id": {
+          "$ref": "#/$defs/KeyHash",
+          "description": "Ciphertext SHA-256, or a preallocated random storage ID when cipher_sha256 is present."
+        },
+        "cipher_sha256": { "$ref": "#/$defs/KeyHash" },
         "blob_url": {
           "type": "string",
           "description": "Optional HTTPS direct download URL or sender-hosted presigned GET URL for pull-based dataset distribution (private/loopback IPs forbidden)."

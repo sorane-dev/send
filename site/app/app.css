@@ -295,8 +295,18 @@ input[type="search"] {
   border-top: 1px solid var(--border);
 }
 .composer input {
+  flex: 1;
+  min-width: 0;
   border-radius: 999px;
   padding-left: 1rem;
+}
+.composer select {
+  max-width: 25%;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
 }
 .send-btn {
   width: 2.5rem;

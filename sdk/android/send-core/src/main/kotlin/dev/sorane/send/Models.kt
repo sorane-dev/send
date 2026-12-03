@@ -31,6 +31,7 @@ data class BlobRef(
     val size: Long,
     @SerialName("chunk_size") val chunkSize: Long? = null,
     @SerialName("chunk_count") val chunkCount: Long? = null,
+    @SerialName("cipher_sha256") val cipherSha256: String? = null,
     @SerialName("hosting_mode") val hostingMode: BlobHostingMode? = null,
     @SerialName("blob_url") val blobUrl: String? = null,
 )
@@ -151,3 +152,35 @@ class RelayStatusException(val status: Int, val body: String) :
 
 class QuarantinedException :
     Exception("Blob quarantined: sender trust level below policy")
+
+@Serializable
+data class StorageBucket(
+    val id: String,
+    val label: String,
+    val endpoint: String,
+    val bucket: String,
+    val region: String,
+    val forcePathStyle: Boolean,
+    val maxFileBytes: Long,
+    val active: Boolean,
+)
+
+@Serializable
+data class StorageBuckets(
+    val buckets: List<StorageBucket>,
+    @SerialName("default_id") val defaultId: String? = null,
+)
+
+@Serializable
+internal data class RegisteredStorageBucket(val bucket: StorageBucket)
+
+@Serializable
+data class StorageBucketRegistration(
+    val label: String,
+    val endpoint: String,
+    val bucket: String,
+    val region: String,
+    @SerialName("force_path_style") val forcePathStyle: Boolean? = null,
+    @SerialName("access_key_id") val accessKeyId: String,
+    @SerialName("secret_access_key") val secretAccessKey: String,
+)

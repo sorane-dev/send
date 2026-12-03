@@ -46,6 +46,8 @@ import {
 } from './vc-verifier.js';
 import { isAllowedNotificationEndpoint } from './https-endpoint.js';
 export { isSafeHttpsEndpointUrl } from './https-endpoint.js';
+import { configureCustomStorage, maintainCustomUpload, SHARED_FILE_BYTES, STORAGE_ID, storageProfileSummary,
+  type CustomStorage, type CustomUpload, type StorageRecordStore } from './custom-storage.js';
 import { BodyTooLargeError, readBody, readJsonObject } from './request-body.js';
 import {
   createMemoryDeliveryThreadStore,
@@ -170,6 +172,9 @@ export interface BlobPutLimits {
   recipients?: string[];
   /** Optional expiration timestamp (epoch ms) after which the blob may be pruned. */
   expiresAt?: number;
+  /** Nominal ciphertext part size for a multipart reservation with a fixed layout. */
+  multipartPartBytes?: number;
+  storageId?: string;
 }
 
 /**
@@ -188,11 +193,15 @@ export interface DeliveryBlobMeta {
   recipients: string[];
   sizeBytes: number;
   expiresAt?: number;
+  /** Nominal ciphertext part size for a multipart reservation with a fixed layout. */
+  multipartPartBytes?: number;
+  storageId?: string;
 }
 
 export interface DeliveryBlobStore {
   put(blobId: string, bytes: Uint8Array, owner: string, limits: BlobPutLimits): Promise<BlobPutOutcome>;
   get(blobId: string): Promise<Uint8Array | null>;
+  open?(blobId: string): Promise<ReadableStream<Uint8Array> | null>;
   /** Reserve quota and exclusive ownership for a direct S3 presigned upload without buffering bytes in the worker. */
   reserveBlob?(blobId: string, owner: string, sizeBytes: number, limits: BlobPutLimits): Promise<BlobPutOutcome>;
   /** Return ownership and recipient metadata for presigned download authorization. */
@@ -212,7 +221,11 @@ const MAX_BATCH_ITEMS = 50;
 export const MAX_COSE_BINARY_BYTES = 512 * 1024;
 const MAX_ENVELOPE_CHARS = 700 * 1024;
 const MAX_BLOB_BYTES = 25 * 1024 * 1024;
-export const MAX_PRESIGN_BLOB_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB single PUT limit for S3/R2
+export const MAX_PRESIGN_BLOB_BYTES = 5 * 1024 ** 3;
+const DEFAULT_MULTIPART_BLOB_BYTES = 5 * 1024 ** 4;
+const MAX_MULTIPART_PARTS = 10_000;
+const MAX_MULTIPART_BLOB_BYTES = MAX_MULTIPART_PARTS * MAX_PRESIGN_BLOB_BYTES;
+const MAX_PRESIGN_PARTS_PER_REQUEST = 8;
 // Per uploading key. Keys are free to mint, so this bounds one sender, not the store; the in-memory store has its own ceiling.
 export const MAX_BLOB_BYTES_PER_KEY = 200 * 1024 * 1024;
 export const MAX_SUBSCRIPTIONS_PER_BUCKET = 8;
@@ -221,7 +234,7 @@ export const DEFAULT_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'access-control-allow-headers':
     'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-recipients, x-delivery-oid4vp',
   'cache-control': 'no-store',
@@ -584,7 +597,7 @@ const defaultStore = createMemoryDeliveryRelayStore();
 export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): DeliveryBlobStore {
   const blobs = new Map<
     string,
-    { bytes: Uint8Array; sizeBytes: number; owner: string; recipients: Set<string>; expiresAt?: number }
+    { bytes: Uint8Array; sizeBytes: number; owner: string; recipients: Set<string>; expiresAt?: number; multipartPartBytes?: number; storageId?: string }
   >();
   const ownerBytes = new Map<string, number>();
   let totalBytes = 0;
@@ -625,6 +638,8 @@ export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): Delive
       owner,
       recipients: new Set(limits.recipients ?? []),
       expiresAt: limits.expiresAt,
+      multipartPartBytes: limits.multipartPartBytes,
+      storageId: limits.storageId,
     });
     ownerBytes.set(owner, used + sizeBytes);
     totalBytes += sizeBytes;
@@ -646,6 +661,8 @@ export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): Delive
         recipients: Array.from(entry.recipients),
         sizeBytes: entry.sizeBytes,
         expiresAt: entry.expiresAt,
+        multipartPartBytes: entry.multipartPartBytes,
+        storageId: entry.storageId,
       };
     },
     async get(blobId) {
@@ -800,8 +817,13 @@ export interface DeliveryRelayOptions {
   fetchImpl?: FetchLike;
   nowMs?: () => number;
   blobStore?: DeliveryBlobStore;
+  customStorage?: CustomStorage;
   /** Per-key blob byte cap (defaults to MAX_BLOB_BYTES_PER_KEY). */
   maxBlobBytesPerKey?: number;
+  /** Maximum ciphertext size for a direct relay PUT. */
+  maxDirectBlobBytes?: number;
+  /** Maximum ciphertext size for a multipart upload. */
+  maxMultipartBlobBytes?: number;
   /** S3-compatible endpoint config for worker-bypassing presigned upload/download URLs. */
   s3Presign?: S3PresignConfig;
   /** Maximum object size allowed for presigned uploads (defaults to MAX_PRESIGN_BLOB_BYTES). */
@@ -860,6 +882,12 @@ export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> |
   }
 }
 
+function positiveIntegerEnv(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^[0-9]+$/.test(value.trim())) return undefined;
+  const bytes = Number(value);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+}
+
 export function deliveryRelayOptionsFromEnv(
   env: Record<string, unknown>,
   extra: Pick<
@@ -877,7 +905,7 @@ export function deliveryRelayOptionsFromEnv(
     | 'tenantAuthTokens'
     | 'blindAliasReadToken'
     | 'oidcAudience'
-  > = {},
+  > & { storageRecords?: StorageRecordStore } = {},
 ): DeliveryRelayOptions {
   const jwksRaw = typeof env.VC_TRUSTED_ISSUER_JWKS === 'string' ? env.VC_TRUSTED_ISSUER_JWKS : undefined;
   const issuersRaw = typeof env.TRUSTED_VC_ISSUERS === 'string' ? env.TRUSTED_VC_ISSUERS : undefined;
@@ -903,6 +931,11 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.onWebSocketUpgrade ? { onWebSocketUpgrade: extra.onWebSocketUpgrade } : {}),
     ...(extra.onEphemeralCose ? { onEphemeralCose: extra.onEphemeralCose } : {}),
     ...(s3Presign ? { s3Presign } : {}),
+    customStorage: configureCustomStorage(env, extra.storageRecords),
+    maxBlobBytesPerKey: positiveIntegerEnv(env.BLOB_MAX_BYTES_PER_KEY),
+    maxDirectBlobBytes: positiveIntegerEnv(env.BLOB_MAX_DIRECT_BYTES),
+    maxPresignBlobBytes: positiveIntegerEnv(env.BLOB_MAX_PRESIGN_BYTES),
+    maxMultipartBlobBytes: positiveIntegerEnv(env.BLOB_MAX_MULTIPART_BYTES),
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
@@ -929,19 +962,49 @@ export async function dispatchDeliveryRelay(
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
-  const deleteS3BlobIfConfigured = async (blobId: string): Promise<void> => {
-    if (!options.s3Presign) return;
+  const customStorage = options.customStorage;
+  const fetchS3 = (input: string, init: RequestInit) => (options.fetchImpl ?? fetch)(input, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(120_000),
+    redirect: 'error',
+  });
+  const resolveS3 = async (meta: DeliveryBlobMeta | null | undefined) => meta?.storageId
+    ? (await customStorage?.resolve(meta.owner, meta.storageId, false))?.config
+    : options.s3Presign;
+
+  const deleteS3BlobIfConfigured = async (blobId: string, meta?: DeliveryBlobMeta | null): Promise<boolean> => {
     try {
-      const signed = await signS3Request(options.s3Presign, {
-        method: 'DELETE',
-        key: `blobs/${blobId}`,
-        nowMs,
-      });
-      const fetchFn = options.fetchImpl ?? fetch;
-      await fetchFn(signed.url, { method: 'DELETE', headers: signed.headers });
+      const config = await resolveS3(meta);
+      if (!config) return !meta?.storageId;
+      const signed = await signS3Request(config, { method: 'DELETE', key: `blobs/${blobId}`, nowMs });
+      return (await fetchS3(signed.url, { method: 'DELETE', headers: signed.headers })).ok;
     } catch {
-      // Best-effort S3 cleanup; lifecycle rules cover transient failures.
+      return false;
     }
+  };
+
+  const deleteCustomBlob = async (blobId: string, actor: string, recipientAck: boolean) => {
+    if (!customStorage) return null;
+    const current = await customStorage.upload(blobId);
+    if (!current) return null;
+    const updated = await customStorage.changeUpload(blobId, (upload) => {
+      if (upload.owner !== actor && (!recipientAck || !upload.recipients.includes(actor))) return null;
+      if (upload.state === 'deleting' || upload.state === 'released') return upload;
+      if (upload.state !== 'complete') return null;
+      const acked = [...new Set([...upload.acked, actor])];
+      return { ...upload, acked, state: upload.owner === actor || upload.recipients.every((id) => acked.includes(id))
+        ? 'deleting' : 'complete' };
+    });
+    if (!updated) return 'forbidden' as const;
+    if (updated.state === 'complete') return 'retained' as const;
+    if (updated.state === 'released') {
+      await blobStore.delete(blobId);
+      return 'deleted' as const;
+    }
+    const next = await maintainCustomUpload(customStorage, blobId, (id) => blobStore.delete(id),
+      options.fetchImpl ?? fetch, nowMs);
+    if (next !== null) return 'retry' as const;
+    return 'deleted' as const;
   };
 
   const verifyOid4vpGate = async (
@@ -1007,6 +1070,41 @@ export async function dispatchDeliveryRelay(
     return null;
   };
 
+  if (url.pathname === '/api/delivery/v1/storage/buckets' &&
+      ['GET', 'POST', 'PATCH', 'DELETE'].includes(request.method)) {
+    if (!customStorage) return jsonResponse({ error: 'custom_storage_not_configured' }, 501);
+    const auth = await verifyKeyChallenge(request, store, nowMs);
+    if (!auth.ok) return auth.response;
+    const rootErr = requireRootAuth(auth);
+    if (rootErr) return rootErr;
+    if (request.method === 'GET') {
+      const set = await customStorage.profiles(auth.bucket);
+      return jsonResponse({ buckets: set.profiles.map(storageProfileSummary), default_id: set.defaultId ?? null }, 200);
+    }
+    const body = await readJsonObject(request, 8192).catch((error) => {
+      if (error instanceof BodyTooLargeError) return 'too_large' as const;
+      throw error;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+    if (request.method === 'POST') {
+      const profile = await customStorage.register(auth.bucket, body);
+      return profile
+        ? jsonResponse({ bucket: storageProfileSummary(profile) }, 201)
+        : jsonResponse({ error: 'invalid_storage_profile_or_limit' }, 400);
+    }
+    const id = body.storage_id;
+    if (request.method === 'PATCH' && id === null) {
+      await customStorage.setDefault(auth.bucket, null);
+      return jsonResponse({ ok: true }, 200);
+    }
+    if (typeof id !== 'string' || !STORAGE_ID.test(id)) return jsonResponse({ error: 'invalid_storage_id' }, 400);
+    const ok = request.method === 'PATCH'
+      ? await customStorage.setDefault(auth.bucket, id)
+      : await customStorage.disable(auth.bucket, id);
+    return ok ? jsonResponse({ ok: true }, 200) : jsonResponse({ error: 'storage_not_found' }, 404);
+  }
+
   if (url.pathname === '/api/delivery/v1/blobs/presign-upload' && request.method === 'POST') {
     const auth = await verifyKeyChallenge(request, store, nowMs);
     if (!auth.ok) return auth.response;
@@ -1027,7 +1125,8 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ error: 'invalid_blob_id' }, 400);
     }
     const sizeBytes = typeof body.size_bytes === 'number' ? body.size_bytes : NaN;
-    const maxPresign = options.maxPresignBlobBytes ?? MAX_PRESIGN_BLOB_BYTES;
+    const maxPresign = Math.min(options.maxPresignBlobBytes ?? MAX_PRESIGN_BLOB_BYTES,
+      customStorage ? SHARED_FILE_BYTES + 16 : MAX_PRESIGN_BLOB_BYTES);
     if (!Number.isInteger(sizeBytes) || sizeBytes <= 0) {
       return jsonResponse({ error: 'invalid_size_bytes' }, 400);
     }
@@ -1095,7 +1194,6 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
-    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 64 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -1106,7 +1204,40 @@ export async function dispatchDeliveryRelay(
     const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
     if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
     const totalSize = typeof body.total_size_bytes === 'number' ? body.total_size_bytes : NaN;
-    if (!Number.isInteger(totalSize) || totalSize <= 0) return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+    if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+    if (totalSize > Math.min(options.maxMultipartBlobBytes ?? DEFAULT_MULTIPART_BLOB_BYTES, MAX_MULTIPART_BLOB_BYTES)) {
+      return jsonResponse({ error: 'payload_too_large' }, 413);
+    }
+
+    const partBytes = body.part_size_bytes;
+    if (partBytes !== undefined && (typeof partBytes !== 'number' || !Number.isSafeInteger(partBytes) ||
+        partBytes < 1 || partBytes > MAX_PRESIGN_BLOB_BYTES ||
+        Math.ceil(totalSize / partBytes) > MAX_MULTIPART_PARTS)) {
+      return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+    }
+
+    const requestedId = body.storage_id;
+    if (requestedId !== undefined && (typeof requestedId !== 'string' || !STORAGE_ID.test(requestedId))) {
+      return jsonResponse({ error: 'invalid_storage_id' }, 400);
+    }
+    const storageId = requestedId ?? (await customStorage?.profiles(auth.bucket))?.defaultId;
+    const target = storageId && customStorage ? await customStorage.resolve(auth.bucket, storageId, true) : null;
+    if (storageId && !target) return jsonResponse({ error: 'storage_not_found' }, 404);
+    const config = target?.config ?? options.s3Presign;
+    if (customStorage) {
+      // Fixed layout makes the plaintext ceiling independent of the sender's claims about AEAD overhead.
+      if (typeof partBytes !== 'number' || partBytes <= 16) return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+      const count = Math.ceil(totalSize / partBytes);
+      const plainSize = totalSize - 16 * count;
+      if (plainSize < 0 || Math.max(1, Math.ceil(plainSize / (partBytes - 16))) !== count) {
+        return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+      }
+      if (plainSize > (target?.profile.maxFileBytes ?? SHARED_FILE_BYTES)) {
+        return jsonResponse({ error: 'payload_too_large' }, 413);
+      }
+    }
+
+    if (!config) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
 
     const recipients = Array.isArray(body.recipients)
       ? body.recipients
@@ -1126,41 +1257,72 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ error: 'blob_store_does_not_support_reservation' }, 501);
     }
     const outcome = await blobStore.reserveBlob(blobId, auth.bucket, totalSize, {
-      maxOwnerBytes: options.maxBlobBytesPerKey ?? MAX_BLOB_BYTES_PER_KEY,
+      maxOwnerBytes: options.maxBlobBytesPerKey ?? (target ? 20_000_000_000 : MAX_BLOB_BYTES_PER_KEY),
+      ...(target ? { storageId: target.profile.id } : {}),
       ...(recipients.length > 0 ? { recipients } : {}),
       expiresAt: nowMs + DEFAULT_DELIVERY_TTL_MS,
+      ...(typeof partBytes === 'number' ? { multipartPartBytes: partBytes } : {}),
     });
     if (outcome === 'conflict') return jsonResponse({ error: 'blob_owned_by_another_key' }, 409);
     if (outcome === 'quota') return jsonResponse({ error: 'blob_quota_exceeded' }, 507);
     if (outcome === 'full') return jsonResponse({ error: 'blob_store_full' }, 507);
 
-    const signed = await signS3Request(options.s3Presign, {
-      method: 'POST',
-      key: `blobs/${blobId}`,
-      queryParams: { uploads: '' },
-      nowMs,
-    });
-    const fetchFn = options.fetchImpl ?? fetch;
-    const s3Res = await fetchFn(signed.url, { method: 'POST', headers: signed.headers });
-    if (!s3Res.ok) {
-      await blobStore.delete(blobId);
-      return jsonResponse({ error: 's3_multipart_initiate_failed', status: s3Res.status }, 502);
+    // A second initiation would create another storage upload against the same reservation.
+    if (outcome === 'duplicate') return jsonResponse({ error: 'multipart_blob_already_reserved' }, 409);
+
+    const expiresAt = nowMs + DEFAULT_DELIVERY_TTL_MS;
+    if (target && customStorage) {
+      const created = await customStorage.start(blobId, {
+        blobId, owner: auth.bucket, storageId: target.profile.id, uploadId: '',
+        expiresAt: nowMs + CHALLENGE_TTL_MS,
+        sizeBytes: totalSize, partBytes: Number(partBytes), state: 'starting', hashes: {}, recipients, acked: [],
+      });
+      if (!created) {
+        await blobStore.delete(blobId);
+        return jsonResponse({ error: 'multipart_blob_already_reserved' }, 409);
+      }
     }
-    const xml = await s3Res.text();
-    const match = xml.match(/<UploadId>([^<]+)<\/UploadId>/);
-    if (!match) {
-      await blobStore.delete(blobId);
-      return jsonResponse({ error: 's3_multipart_missing_upload_id' }, 502);
+    try {
+      const signed = await signS3Request(config, {
+        method: 'POST',
+        key: `blobs/${blobId}`,
+        queryParams: { uploads: '' },
+        ...(target ? { headers: { 'x-amz-meta-sorane-blob-id': blobId } } : {}),
+        nowMs,
+      });
+      const s3Res = await fetchS3(signed.url, { method: 'POST', headers: signed.headers });
+      if (s3Res.ok) {
+        const match = (await s3Res.text()).match(/<UploadId>([^<]+)<\/UploadId>/);
+        if (match) {
+          let grant: string | undefined;
+          if (target && customStorage) {
+            const upload = await customStorage.changeUpload(blobId, (current) => current.state === 'starting'
+              ? { ...current, uploadId: match[1], expiresAt, state: 'uploading' } : null);
+            if (!upload) throw new Error('Missing multipart reservation');
+            grant = await customStorage.grant(url.origin, blobId, upload, Math.min(expiresAt, nowMs + CHALLENGE_TTL_MS));
+          }
+          return jsonResponse({
+            ok: true, blob_id: blobId, upload_id: match[1], status: outcome,
+            max_presign_parts: MAX_PRESIGN_PARTS_PER_REQUEST,
+            ...(grant ? { part_grant: grant } : {}),
+          }, 200);
+        }
+      }
+      if (!target) await blobStore.delete(blobId);
+      else if (s3Res.status >= 400 && s3Res.status < 500) {
+        await customStorage?.changeUpload(blobId, (upload) => ({ ...upload, expiresAt: nowMs }));
+      }
+      return jsonResponse({
+        error: s3Res.ok ? 's3_multipart_missing_upload_id' : 's3_multipart_initiate_failed',
+        status: s3Res.status,
+      }, 502);
+    } catch {
+      if (!target) await blobStore.delete(blobId);
+      return jsonResponse({ error: 's3_multipart_initiate_failed' }, 502);
     }
-    return jsonResponse({ ok: true, blob_id: blobId, upload_id: match[1], status: outcome }, 200);
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/multipart/presign-part' && request.method === 'POST') {
-    const auth = await verifyKeyChallenge(request, store, nowMs);
-    if (!auth.ok) return auth.response;
-    const scopeErr = requireDelegatedScope(auth, 'blob:upload');
-    if (scopeErr) return scopeErr;
-    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 16 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -1170,47 +1332,110 @@ export async function dispatchDeliveryRelay(
 
     const blobId = typeof body.blob_id === 'string' ? body.blob_id.trim().toLowerCase() : '';
     const uploadId = typeof body.upload_id === 'string' ? body.upload_id.trim() : '';
-    const partNumber = typeof body.part_number === 'number' ? body.part_number : NaN;
-    const partSizeBytes = typeof body.part_size_bytes === 'number' ? body.part_size_bytes : NaN;
     if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
     if (!uploadId) return jsonResponse({ error: 'invalid_upload_id' }, 400);
-    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
-      return jsonResponse({ error: 'invalid_part_number' }, 400);
+    const batch = body.parts !== undefined;
+    const parts = batch ? body.parts : [body];
+    if (!Array.isArray(parts) || parts.length < 1 || parts.length > MAX_PRESIGN_PARTS_PER_REQUEST) {
+      return jsonResponse({ error: 'invalid_multipart_parts' }, 400);
     }
-    if (!Number.isInteger(partSizeBytes) || partSizeBytes <= 0) {
+
+    const inputs: { number: number; size: number; sha256: string }[] = [];
+    const seen = new Set<number>();
+    for (const entry of parts) {
+      if (!entry || typeof entry !== 'object') return jsonResponse({ error: 'invalid_multipart_parts' }, 400);
+      const number = entry.part_number;
+      const size = entry.part_size_bytes;
+      const sha256 = typeof entry.sha256_base64 === 'string' ? entry.sha256_base64.trim() : '';
+      if (!Number.isSafeInteger(number) || number < 1 || number > MAX_MULTIPART_PARTS || seen.has(number)) {
+        return jsonResponse({ error: 'invalid_part_number' }, 400);
+      }
+      if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PRESIGN_BLOB_BYTES) {
+        return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+      }
+      if (sha256 && !/^[A-Za-z0-9+/]{43}=$/.test(sha256)) {
+        return jsonResponse({ error: 'invalid_sha256_base64' }, 400);
+      }
+      seen.add(number);
+      inputs.push({ number, size, sha256 });
+    }
+
+    const meta = await blobStore.getBlobMeta?.(blobId);
+    const grant = body.part_grant;
+    const upload = meta?.storageId ? await customStorage?.upload(blobId) : null;
+    let actor: string;
+    if (typeof grant === 'string') {
+      if (!customStorage || !upload || upload.uploadId !== uploadId ||
+          !await customStorage.checkGrant(grant, url.origin, blobId, upload, nowMs)) {
+        return jsonResponse({ error: 'invalid_part_grant' }, 401);
+      }
+      actor = upload.owner;
+    } else {
+      const auth = await verifyKeyChallenge(request, store, nowMs);
+      if (!auth.ok) return auth.response;
+      const scopeErr = requireDelegatedScope(auth, 'blob:upload');
+      if (scopeErr) return scopeErr;
+      actor = auth.bucket;
+    }
+    const owner = meta?.owner ?? await blobStore.ownerOf(blobId);
+    if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
+    if (owner !== actor) return jsonResponse({ error: 'forbidden' }, 403);
+    if (meta && inputs.reduce((sum, part) => sum + part.size, 0) > meta.sizeBytes) {
       return jsonResponse({ error: 'invalid_size_bytes' }, 400);
     }
-    const sha256Base64 = typeof body.sha256_base64 === 'string' ? body.sha256_base64.trim() : '';
-    if (sha256Base64 && !/^[A-Za-z0-9+/]{43}=$/.test(sha256Base64)) {
-      return jsonResponse({ error: 'invalid_sha256_base64' }, 400);
-    }
-    const owner = await blobStore.ownerOf(blobId);
-    if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
-    if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
 
-    const presigned = await presignS3Url(options.s3Presign, {
-      method: 'PUT',
-      key: `blobs/${blobId}`,
-      queryParams: { partNumber: String(partNumber), uploadId },
-      expiresInSec: options.presignTtlSec ?? 300,
-      signedHeaders: {
-        'content-length': String(partSizeBytes),
-        ...(sha256Base64 ? { 'x-amz-checksum-sha256': sha256Base64 } : {}),
-      },
-      nowMs,
-    });
-    return jsonResponse(
-      {
+    if (meta?.multipartPartBytes) {
+      const stride = meta.multipartPartBytes;
+      if (inputs.some((part) => part.size !== Math.min(stride, meta.sizeBytes - (part.number - 1) * stride))) {
+        return jsonResponse({ error: 'invalid_size_bytes' }, 400);
+      }
+    }
+
+    const s3Config = await resolveS3(meta);
+    if (!s3Config) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    if (meta?.storageId) {
+      if (!customStorage || !upload || upload.uploadId !== uploadId ||
+          upload.expiresAt <= nowMs || inputs.some((part) => !part.sha256)) {
+        return jsonResponse({ error: 'invalid_multipart_reservation' }, 409);
+      }
+      const updated = await customStorage.changeUpload(blobId, (current) => {
+        if (current.state !== 'uploading' || inputs.some((part) =>
+          current.hashes[part.number] !== undefined && current.hashes[part.number] !== part.sha256)) return null;
+        return { ...current, hashes: { ...current.hashes,
+          ...Object.fromEntries(inputs.map((part) => [part.number, part.sha256])),
+        } };
+      });
+      if (!updated) return jsonResponse({ error: 'multipart_part_conflict' }, 409);
+    }
+    const signedParts = await Promise.all(inputs.map(async (part) => {
+      const presigned = await presignS3Url(s3Config, {
+        method: 'PUT',
+        key: `blobs/${blobId}`,
+        queryParams: { partNumber: String(part.number), uploadId },
+        expiresInSec: options.presignTtlSec ?? 300,
+        signedHeaders: {
+          'content-length': String(part.size),
+          ...(part.sha256 ? { 'x-amz-checksum-sha256': part.sha256 } : {}),
+        },
+        nowMs,
+      });
+      return {
         ok: true,
         blob_id: blobId,
-        part_number: partNumber,
+        part_number: part.number,
         method: 'PUT',
         upload_url: presigned.url,
         required_headers: presigned.signedHeaders,
         expires_at: presigned.expiresAt,
-      },
-      200,
-    );
+      };
+    }));
+    const renewed = typeof grant !== 'string' && upload && customStorage
+      ? await customStorage.grant(url.origin, blobId, upload, Math.min(upload.expiresAt, nowMs + CHALLENGE_TTL_MS))
+      : undefined;
+    return jsonResponse({
+      ...(batch ? { ok: true, parts: signedParts } : signedParts[0]),
+      ...(renewed ? { part_grant: renewed } : {}),
+    }, 200);
   }
 
   if (url.pathname === '/api/delivery/v1/blobs/multipart/complete' && request.method === 'POST') {
@@ -1218,8 +1443,7 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
-    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
-    const body = await readJsonObject(request, 512 * 1024).catch((err) => {
+    const body = await readJsonObject(request, 2 * 1024 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
     });
@@ -1232,24 +1456,62 @@ export async function dispatchDeliveryRelay(
     if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
     if (!uploadId || parts.length === 0) return jsonResponse({ error: 'invalid_multipart_complete' }, 400);
 
-    const owner = await blobStore.ownerOf(blobId);
+    const meta = await blobStore.getBlobMeta?.(blobId);
+    const owner = meta?.owner ?? await blobStore.ownerOf(blobId);
     if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
     if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
 
     const escapeXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const partsXml = parts
-      .map((p) => {
-        const num = Number((p as { part_number?: unknown }).part_number);
-        const etag = String((p as { etag?: unknown }).etag ?? '');
-        if (!Number.isInteger(num) || num < 1 || !etag) return '';
-        return `<Part><PartNumber>${num}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`;
-      })
-      .filter(Boolean)
-      .join('');
-    if (!partsXml) return jsonResponse({ error: 'invalid_multipart_parts' }, 400);
+    if (parts.length > MAX_MULTIPART_PARTS ||
+        (meta?.multipartPartBytes && parts.length !== Math.ceil(meta.sizeBytes / meta.multipartPartBytes)) ||
+        parts.some((part, index) =>
+      !part || part.part_number !== index + 1 || typeof part.etag !== 'string' ||
+      !part.etag || part.etag.length > 128
+    )) return jsonResponse({ error: 'invalid_multipart_parts' }, 400);
+    const partsXml = parts.map((part) =>
+      `<Part><PartNumber>${part.part_number}</PartNumber><ETag>${escapeXml(part.etag)}</ETag></Part>`
+    ).join('');
 
+    const config = await resolveS3(meta);
+    if (!config) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const xmlBody = `<CompleteMultipartUpload>${partsXml}</CompleteMultipartUpload>`;
-    const signed = await signS3Request(options.s3Presign, {
+    const commitTag = await sha256HexBytes(new TextEncoder().encode(xmlBody));
+    const custom = meta?.storageId && customStorage ? customStorage : null;
+
+    const markComplete = async () => {
+      const result = await custom?.changeUpload(blobId, (upload) => {
+        if (upload.commitTag !== commitTag) return null;
+        if (upload.state === 'complete') return upload;
+        return upload.state === 'completing' ? { ...upload, state: 'complete' } : null;
+      });
+      return !custom || result?.state === 'complete';
+    };
+    const storedByS3 = async () => {
+      const head = await signS3Request(config, { method: 'HEAD', key: `blobs/${blobId}`, nowMs });
+      const result = await fetchS3(head.url, { method: 'HEAD', headers: head.headers }).catch(() => null);
+      return result?.ok && result.headers.get('x-amz-meta-sorane-blob-id') === blobId &&
+        result.headers.get('content-length') === String(meta?.sizeBytes);
+    };
+    if (custom) {
+      const prior = await custom.upload(blobId);
+      if (prior?.uploadId !== uploadId || prior.expiresAt <= nowMs) {
+        return jsonResponse({ error: 'invalid_multipart_reservation' }, 409);
+      }
+      if (prior.state === 'complete' && prior.commitTag === commitTag) {
+        return jsonResponse({ ok: true, blob_id: blobId }, 200);
+      }
+      if (prior.state === 'completing' && prior.commitTag === commitTag) {
+        if (await storedByS3() && await markComplete()) return jsonResponse({ ok: true, blob_id: blobId }, 200);
+        return jsonResponse({ error: 's3_multipart_complete_pending' }, 502);
+      }
+      const started = await custom.changeUpload(blobId, (upload) =>
+        upload.state === 'uploading' && upload.uploadId === uploadId && upload.expiresAt > nowMs &&
+        parts.every((part) => upload.hashes[part.part_number] !== undefined)
+          ? { ...upload, state: 'completing', commitTag } : null);
+      if (!started) return jsonResponse({ error: 'invalid_multipart_reservation' }, 409);
+    }
+
+    const signed = await signS3Request(config, {
       method: 'POST',
       key: `blobs/${blobId}`,
       queryParams: { uploadId },
@@ -1257,11 +1519,21 @@ export async function dispatchDeliveryRelay(
       body: xmlBody,
       nowMs,
     });
-    const fetchFn = options.fetchImpl ?? fetch;
-    const s3Res = await fetchFn(signed.url, { method: 'POST', headers: signed.headers, body: xmlBody });
-    if (!s3Res.ok) {
-      return jsonResponse({ error: 's3_multipart_complete_failed', status: s3Res.status }, 502);
+    const s3Res = await fetchS3(signed.url, { method: 'POST', headers: signed.headers, body: xmlBody }).catch(() => null);
+    // S3 may send 200 before it knows whether multipart completion succeeds.
+    const result = s3Res?.ok ? await s3Res.text().catch(() => '') : '';
+    if (!s3Res?.ok || !/<(?:[\w.-]+:)?CompleteMultipartUploadResult[\s/>]/.test(result) ||
+        /<(?:[\w.-]+:)?Error[\s/>]/.test(result)) {
+      if (custom) {
+        if (await storedByS3() && await markComplete()) return jsonResponse({ ok: true, blob_id: blobId }, 200);
+        if (s3Res && (s3Res.status >= 400 && s3Res.status < 500 || /<(?:[\w.-]+:)?Error[\s/>]/.test(result))) {
+          await custom.changeUpload(blobId, (upload) =>
+            upload.state === 'completing' ? { ...upload, state: 'uploading' } : null);
+        }
+      }
+      return jsonResponse({ error: 's3_multipart_complete_failed', status: s3Res?.status }, 502);
     }
+    if (!await markComplete()) return jsonResponse({ error: 'invalid_multipart_reservation' }, 409);
     return jsonResponse({ ok: true, blob_id: blobId }, 200);
   }
 
@@ -1270,7 +1542,6 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:upload');
     if (scopeErr) return scopeErr;
-    if (!options.s3Presign) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     const body = await readJsonObject(request, 16 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -1283,18 +1554,33 @@ export async function dispatchDeliveryRelay(
     if (!HEX_SHA256_RE.test(blobId)) return jsonResponse({ error: 'invalid_blob_id' }, 400);
     if (!uploadId) return jsonResponse({ error: 'invalid_upload_id' }, 400);
 
-    const owner = await blobStore.ownerOf(blobId);
+    const meta = await blobStore.getBlobMeta?.(blobId);
+    const owner = meta?.owner ?? await blobStore.ownerOf(blobId);
     if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
     if (owner !== auth.bucket) return jsonResponse({ error: 'forbidden' }, 403);
 
-    const signed = await signS3Request(options.s3Presign, {
+    const config = await resolveS3(meta);
+    if (!config) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
+    if (meta?.storageId && customStorage) {
+      const started = await customStorage.changeUpload(blobId, (upload) =>
+        upload.uploadId === uploadId && (upload.state === 'uploading' || upload.state === 'aborting')
+          ? { ...upload, state: 'aborting' } : null);
+      if (!started) return jsonResponse({ error: 'invalid_multipart_reservation' }, 409);
+      const next = await maintainCustomUpload(customStorage, blobId, (id) => blobStore.delete(id),
+        options.fetchImpl ?? fetch, nowMs);
+      return next !== null ? jsonResponse({ error: 's3_multipart_abort_failed' }, 502)
+        : jsonResponse({ ok: true, blob_id: blobId, aborted: true }, 200);
+    }
+    const signed = await signS3Request(config, {
       method: 'DELETE',
       key: `blobs/${blobId}`,
       queryParams: { uploadId },
       nowMs,
     });
-    const fetchFn = options.fetchImpl ?? fetch;
-    await fetchFn(signed.url, { method: 'DELETE', headers: signed.headers }).catch(() => undefined);
+    const aborted = await fetchS3(signed.url, { method: 'DELETE', headers: signed.headers }).catch(() => null);
+    if (!aborted?.ok) {
+      return jsonResponse({ error: 's3_multipart_abort_failed' }, 502);
+    }
     await blobStore.delete(blobId);
     return jsonResponse({ ok: true, blob_id: blobId, aborted: true }, 200);
   }
@@ -1306,10 +1592,12 @@ export async function dispatchDeliveryRelay(
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:download');
     if (scopeErr) return scopeErr;
-    if (!options.s3Presign) {
+    const meta = await blobStore.getBlobMeta?.(blobId);
+    if (!meta?.storageId && !options.s3Presign) {
       return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     }
-    const meta = blobStore.getBlobMeta ? await blobStore.getBlobMeta(blobId) : null;
+    const config = await resolveS3(meta);
+    if (!config) return jsonResponse({ error: 's3_presign_not_configured' }, 501);
     if (!meta) {
       const owner = await blobStore.ownerOf(blobId);
       if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
@@ -1319,7 +1607,13 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ error: 'forbidden' }, 403);
     }
 
-    const presigned = await presignS3Url(options.s3Presign, {
+    if (meta?.storageId) {
+      const upload = await customStorage?.upload(blobId);
+      if (upload?.state !== 'complete' || upload.expiresAt <= nowMs) {
+        return jsonResponse({ error: 'blob_not_found' }, 404);
+      }
+    }
+    const presigned = await presignS3Url(config, {
       method: 'GET',
       key: `blobs/${blobId}`,
       expiresInSec: options.presignTtlSec ?? 300,
@@ -1346,7 +1640,9 @@ export async function dispatchDeliveryRelay(
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:upload');
       if (scopeErr) return scopeErr;
-      const rawBuf = await readBody(request, MAX_BLOB_BYTES).catch((err) => {
+      const rawBuf = await readBody(request, Math.min(
+        options.maxDirectBlobBytes ?? MAX_BLOB_BYTES, customStorage ? SHARED_FILE_BYTES + 16 : MAX_BLOB_BYTES,
+      )).catch((err) => {
         if (err instanceof BodyTooLargeError) return 'too_large' as const;
         throw err;
       });
@@ -1392,11 +1688,11 @@ export async function dispatchDeliveryRelay(
           ? await blobStore.canDelete(blobId, auth.bucket)
           : owner === auth.bucket;
       if (!allowed) return jsonResponse({ error: 'forbidden' }, 403);
-      const bytes = await blobStore.get(blobId);
-      if (!bytes) return jsonResponse({ error: 'blob_not_found' }, 404);
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      return new Response(copy.buffer, {
+      const body = blobStore.open
+        ? await blobStore.open(blobId)
+        : await blobStore.get(blobId).then((bytes) => bytes && new Uint8Array(bytes).buffer);
+      if (!body) return jsonResponse({ error: 'blob_not_found' }, 404);
+      return new Response(body, {
         status: 200,
         headers: {
           'content-type': 'application/octet-stream',
@@ -1410,6 +1706,10 @@ export async function dispatchDeliveryRelay(
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'blob:upload', 'inbox:ack');
       if (scopeErr) return scopeErr;
+      const custom = await deleteCustomBlob(blobId, auth.bucket, false);
+      if (custom === 'forbidden') return jsonResponse({ error: 'forbidden' }, 403);
+      if (custom === 'retry') return jsonResponse({ error: 's3_blob_delete_failed' }, 502);
+      if (custom) return jsonResponse({ ok: true, deleted: custom === 'deleted' }, 200);
       const owner = await blobStore.ownerOf(blobId);
       if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
       const allowed = blobStore.canDelete
@@ -2629,11 +2929,17 @@ export async function dispatchDeliveryRelay(
     const removedIds = await store.ackEnvelopes(auth.bucket, ids);
     const removed = removedIds.length;
     let blobsDeleted = 0;
-    if (removed > 0 && Array.isArray(body.blob_ids)) {
+    if (Array.isArray(body.blob_ids)) {
       const blobIds = body.blob_ids
         .filter((id): id is string => typeof id === 'string' && HEX_SHA256_RE.test(id))
         .slice(0, MAX_BATCH_ITEMS);
       for (const blobId of blobIds) {
+        const pending = await customStorage?.upload(blobId);
+        if (pending && (removed > 0 || pending.state === 'deleting' || pending.state === 'released')) {
+          if (await deleteCustomBlob(blobId, auth.bucket, true) === 'deleted') blobsDeleted++;
+          continue;
+        }
+        if (pending || !removed) continue;
         if (blobStore.ackRecipient) {
           const outcome = await blobStore.ackRecipient(blobId, auth.bucket);
           if (outcome === 'deleted') {

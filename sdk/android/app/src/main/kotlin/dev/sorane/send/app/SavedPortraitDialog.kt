@@ -56,7 +56,7 @@ internal fun SavedPortraitDialog(activity: ComponentActivity, store: PasskeyPort
     AlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("保存したIC書類データ") },
+        title = { Text("Saved identity documents") },
         text = {
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
@@ -64,22 +64,22 @@ internal fun SavedPortraitDialog(activity: ComponentActivity, store: PasskeyPort
             ) {
                 val photos = cards?.portraits
                 when {
-                    busy -> Text("パスキーを確認しています。")
-                    photos == null && notice == null -> Text("パスキーで保存データを復号します。")
-                    photos?.isEmpty() == true && cards?.passport == null -> Text("保存したIC書類データはありません。")
+                    busy -> Text("Checking your passkey.")
+                    photos == null && notice == null -> Text("Use your passkey to decrypt the saved data.")
+                    photos?.isEmpty() == true && cards?.passport == null -> Text("No saved identity documents.")
                 }
                 photos?.forEach { (kind, bitmap) ->
                     Text(kind.displayName(), style = MaterialTheme.typography.titleMedium)
                     Image(
                         bitmap = bitmap.asImageBitmap(),
-                        contentDescription = "暗号化して保存した顔写真",
+                        contentDescription = "Encrypted saved portrait",
                         modifier = Modifier.fillMaxWidth().heightIn(max = 160.dp),
                     )
-                    TextButton(onClick = { deletion = kind }) { Text("この写真を削除") }
+                    TextButton(onClick = { deletion = kind }) { Text("Delete this portrait") }
                 }
                 cards?.passport?.let { passport ->
                     CardAttributes(passport, includePortrait = false)
-                    TextButton(onClick = { deletion = PhysicalCardKind.PASSPORT }) { Text("旅券データを削除") }
+                    TextButton(onClick = { deletion = PhysicalCardKind.PASSPORT }) { Text("Delete passport data") }
                 }
                 notice?.let { Text(it) }
             }
@@ -98,25 +98,25 @@ internal fun SavedPortraitDialog(activity: ComponentActivity, store: PasskeyPort
                             } catch (error: CancellationException) {
                                 throw error
                             } catch (error: Exception) {
-                                notice = portraitOperationMessage(error, "表示")
+                                notice = portraitOperationMessage(error, "view")
                             } finally {
                                 busy = false
                             }
                         }
                     },
-                ) { Text("パスキーで開く") }
+                ) { Text("Open with passkey") }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("閉じる") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 
     deletion?.let { kind ->
-        val payload = if (kind == PhysicalCardKind.PASSPORT) "旅券データ" else "顔写真"
+        val payload = if (kind == PhysicalCardKind.PASSPORT) "Passport data" else "portrait"
         AlertDialog(
             onDismissRequest = { deletion = null },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            title = { Text("保存した${payload}を削除") },
-            text = { Text("${kind.displayName()}の保存済みの${payload}を削除します。") },
+            title = { Text("Delete saved ${payload}") },
+            text = { Text("Delete the saved ${payload} for ${kind.displayName()}?") },
             confirmButton = {
                 TextButton(onClick = {
                     deletion = null
@@ -126,24 +126,24 @@ internal fun SavedPortraitDialog(activity: ComponentActivity, store: PasskeyPort
                     scope.launch {
                         try {
                             store.delete(activity, kind)
-                            notice = "${payload}を削除しました。"
+                            notice = "Deleted ${payload}."
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
-                            notice = portraitOperationMessage(error, "削除", payload)
+                            notice = portraitOperationMessage(error, "delete", payload)
                         } finally {
                             busy = false
                         }
                     }
-                }) { Text("削除") }
+                }) { Text("Delete") }
             },
-            dismissButton = { TextButton(onClick = { deletion = null }) { Text("キャンセル") } },
+            dismissButton = { TextButton(onClick = { deletion = null }) { Text("Cancel") } },
         )
     }
 }
 
-internal fun portraitOperationMessage(error: Exception, operation: String, payload: String = "IC書類データ"): String = when (error) {
-    is PasskeyPortraitStore.PromptCancelledException -> "${operation}をキャンセルしました。"
-    is PasskeyPortraitStore.PrfUnavailableException -> "PRFに対応したパスキーが必要です。"
-    else -> "${payload}を${operation}できませんでした。パスキーとアプリの設定を確認してください。"
+internal fun portraitOperationMessage(error: Exception, operation: String, payload: String = "identity document data"): String = when (error) {
+    is PasskeyPortraitStore.PromptCancelledException -> "Cancelled the ${operation} operation."
+    is PasskeyPortraitStore.PrfUnavailableException -> "A PRF-capable passkey is required."
+    else -> "Could not ${operation} ${payload}. Check your passkey and app settings."
 }

@@ -4,7 +4,13 @@
 
 import { base64UrlEncode } from './cose-envelope.js';
 import {
+  blobChunkLayout,
   createSignedManifest,
+  decryptBlobBytes,
+  decryptBlobChunks,
+  DEFAULT_BLOB_CHUNK_SIZE,
+  IncrementalSha256,
+  rechunkBlobStream,
   didJwkFromPublicJwk,
   encryptBlobBytes,
   encryptBlobChunks,
@@ -23,6 +29,7 @@ import {
   type SealedDeliveryEnvelope,
   type SubmissionPolicy,
 } from './delivery-envelope.js';
+import { verifySignedManifest } from './delivery-verify.js';
 import {
   collectFromDropRelay,
   deleteFromDropRelay,
@@ -176,6 +183,57 @@ export async function deliverEnvelopeToRelays(
   };
 }
 
+export interface StorageBucketProfile {
+  id: string;
+  label: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  forcePathStyle: boolean;
+  maxFileBytes: number;
+  active: boolean;
+}
+
+export interface RegisterStorageBucketInput {
+  label: string;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  force_path_style?: boolean;
+  access_key_id: string;
+  secret_access_key: string;
+}
+
+type StorageBucketRequest =
+  | { method: 'GET' }
+  | { method: 'POST'; body: RegisterStorageBucketInput }
+  | { method: 'PATCH'; body: { storage_id: string | null } }
+  | { method: 'DELETE'; body: { storage_id: string } };
+
+type StorageBucketResponse<T> = T extends { method: 'GET' }
+  ? { buckets: StorageBucketProfile[]; default_id: string | null }
+  : T extends { method: 'POST' } ? { bucket: StorageBucketProfile } : { ok: true };
+
+export async function requestStorageBuckets<T extends StorageBucketRequest>(
+  relay: RelayEndpoint,
+  request: T,
+  options: {
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+  },
+): Promise<StorageBucketResponse<T>> {
+  const base = normalizeRelayBase(relay.url);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const auth = await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, fetchImpl);
+  const response = await fetchImpl(`${base}/storage/buckets`, {
+    method: request.method,
+    headers: { ...auth, ...('body' in request ? { 'content-type': 'application/json' } : {}) },
+    ...('body' in request ? { body: JSON.stringify(request.body) } : {}),
+  });
+  if (!response.ok) throw new Error(`Storage bucket request failed: ${response.status}`);
+  return response.json() as Promise<StorageBucketResponse<T>>;
+}
+
 export async function sealAndDeliverDocumentAuto(
   params: {
     senderPrivateJwk: DeliverySigningPrivateJwk;
@@ -184,12 +242,18 @@ export async function sealAndDeliverDocumentAuto(
     docId: string;
     filename: string;
     mimeType: string;
-    bytes: Uint8Array;
     kind?: string;
     oneShotLimitBytes?: number;
     multipartThresholdBytes?: number;
     chunkSize?: number;
-  },
+    concurrency?: number;
+    /** A profile ID from the destination relay, or 'default' to use the sender's profile default. */
+    storageBucketId?: string;
+  } & (
+    | { bytes: Uint8Array; source?: never; size?: never }
+    | { bytes?: never; source: Blob; size?: never }
+    | { bytes?: never; source: Exclude<MultipartPlainSource, Blob>; size: number }
+  ),
   options: {
     mode?: 'fallback' | 'fanout';
     binary?: boolean;
@@ -207,7 +271,14 @@ export async function sealAndDeliverDocumentAuto(
   const auth = { rootPrivateJwk: params.senderPrivateJwk, rootPublicJwk: params.senderPublicJwk };
   const recipientBucket = await keyHashFromDid(params.recipientManifest.subject_did);
 
-  if (params.bytes.byteLength <= oneShotLimit) {
+  const source = params.source;
+  const blob = typeof Blob !== 'undefined' && source instanceof Blob ? source : undefined;
+  const size = params.bytes?.byteLength ?? blob?.size ?? params.size;
+  if (size === undefined || !Number.isSafeInteger(size) || size < 0) {
+    throw new Error('Plaintext size must be a non-negative safe integer');
+  }
+  const oneShot = params.bytes ?? (blob && !params.storageBucketId && size < multipartThreshold ? new Uint8Array(await blob.arrayBuffer()) : undefined);
+  if (!params.storageBucketId && oneShot && size <= oneShotLimit) {
     const sealed = await sealDeliveryEnvelope({
       senderPrivateJwk: params.senderPrivateJwk,
       senderPublicJwk: params.senderPublicJwk,
@@ -217,7 +288,7 @@ export async function sealAndDeliverDocumentAuto(
       payload: {
         kind: params.kind ?? 'document',
         filename: params.filename,
-        body_bytes: base64UrlEncode(params.bytes),
+        body_bytes: base64UrlEncode(oneShot),
       },
     });
     if (sealed.bytes.byteLength <= oneShotLimit) {
@@ -237,12 +308,13 @@ export async function sealAndDeliverDocumentAuto(
     throw new Error('No HTTP relay available for blob offload');
   }
 
+  await verifySignedManifest(params.recipientManifest);
   let blobRef: DeliveryBlobRef;
   let tier: 'presign_single' | 'multipart';
 
-  if (params.bytes.byteLength < multipartThreshold) {
+  if (!params.storageBucketId && oneShot && size < multipartThreshold) {
     tier = 'presign_single';
-    const { encryptedBytes, ref } = await encryptBlobBytes(params.bytes, {
+    const { encryptedBytes, ref } = await encryptBlobBytes(oneShot, {
       filename: params.filename,
       mimeType: params.mimeType,
     });
@@ -253,21 +325,27 @@ export async function sealAndDeliverDocumentAuto(
     });
     blobRef = ref;
   } else {
+    if (params.chunkSize && params.chunkSize + 16 > 64 * 1024 ** 2) {
+      throw new Error('Chunk exceeds the interoperable 64 MiB ciphertext limit');
+    }
     tier = 'multipart';
     blobRef = await uploadEncryptedBlobChunksViaMultipart(
       httpRelays[0],
-      [params.bytes],
+      source ?? [params.bytes!],
       {
         docId: params.docId,
         filename: params.filename,
         mimeType: params.mimeType,
-        totalPlainBytesEstimate: params.bytes.byteLength,
+        totalPlainBytesEstimate: size,
         chunkSize: params.chunkSize,
       },
       {
         fetchImpl: options.fetchImpl,
         auth,
         recipientBuckets: [recipientBucket],
+        concurrency: params.concurrency,
+        singlePass: true,
+        storageBucketId: params.storageBucketId,
       },
     );
   }
@@ -284,11 +362,10 @@ export async function sealAndDeliverDocumentAuto(
       blob_ref: blobRef,
     },
   });
-  const result = await deliverEnvelopeToRelays(params.recipientManifest, sealed, {
-    ...options,
-    binary,
-    auth,
-  });
+  const result = await deliverEnvelopeToRelays({
+    ...params.recipientManifest,
+    relays: [httpRelays[0]],
+  }, sealed, { ...options, binary, auth });
   return { tier, result, blobRef };
 }
 
@@ -1192,6 +1269,7 @@ export async function uploadEncryptedBlobViaPresign(
   };
   const s3Res = await fetchImpl(presignJson.upload_url, {
     method: 'PUT',
+    redirect: 'error',
     headers: { ...(presignJson.required_headers ?? {}) },
     body: bodyCopy.buffer,
   });
@@ -1209,6 +1287,18 @@ export async function downloadEncryptedBlobViaPresign(
     fetchImpl?: FetchLike;
   },
 ): Promise<Uint8Array> {
+  return fetchBlobViaPresign(relays, blobId, options, async (res) => new Uint8Array(await res.arrayBuffer()));
+}
+
+async function fetchBlobViaPresign<T>(
+  relays: RelayEndpoint[],
+  blobId: string,
+  options: {
+    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+  },
+  accept: (response: Response) => Promise<T>,
+): Promise<T> {
   assertBlobId(blobId);
   const fetchImpl = options.fetchImpl ?? fetch;
   const targets = [...relays]
@@ -1240,15 +1330,15 @@ export async function downloadEncryptedBlobViaPresign(
           headers: directChallenge,
         });
         if (directRes.ok) {
-          return new Uint8Array(await directRes.arrayBuffer());
+          return await accept(directRes);
         }
         continue;
       }
       if (!presignRes.ok) continue;
       const { download_url } = (await presignRes.json()) as { download_url: string };
-      const s3Res = await fetchImpl(download_url, { method: 'GET' });
+      const s3Res = await fetchImpl(download_url, { method: 'GET', redirect: 'error' });
       if (s3Res.ok) {
-        return new Uint8Array(await s3Res.arrayBuffer());
+        return await accept(s3Res);
       }
     } catch {
       // Try next mirror relay
@@ -1273,52 +1363,96 @@ function isTrustSufficient(
   return actual === 'vc_attested';
 }
 
-/**
- * Unified blob downloader supporting both recipient-hosted (Push) relays and sender-hosted (Pull) `blob_url`.
- * Enforces quarantine non-interference and HTTPS/SSRF guards before issuing any network request for `blob_url`.
- */
-export async function downloadBlobFromRef(
-  relays: RelayEndpoint[],
-  blobRef: DeliveryBlobRef,
-  options: {
-    auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
-    fetchImpl?: FetchLike;
-    policy?: SubmissionPolicy;
-    senderTrustLevel?: 'vc_attested' | 'idp_verified' | 'self_asserted';
-    userApproved?: boolean;
-  },
-): Promise<Uint8Array> {
-  assertBlobId(blobRef.blob_id);
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const isSenderHosted = blobRef.hosting_mode === 'sender_hosted' || Boolean(blobRef.blob_url);
+export interface BlobDownloadOptions {
+  auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
+  fetchImpl?: FetchLike;
+  policy?: SubmissionPolicy;
+  senderTrustLevel?: 'vc_attested' | 'idp_verified' | 'self_asserted';
+  userApproved?: boolean;
+}
 
-  if (isSenderHosted && blobRef.blob_url) {
+async function fetchBlobFromRef<T>(
+  relays: RelayEndpoint[],
+  ref: DeliveryBlobRef,
+  options: BlobDownloadOptions,
+  accept: (response: Response) => Promise<T>,
+): Promise<T> {
+  assertBlobId(ref.blob_id);
+  if (ref.blob_url) {
     const senderTrust = options.senderTrustLevel ?? 'self_asserted';
-    if (
-      !options.userApproved &&
-      options.policy?.quarantine_unknown_senders &&
-      !isTrustSufficient(options.policy.min_trust_level ?? 'idp_verified', senderTrust)
-    ) {
+    if (!options.userApproved && options.policy?.quarantine_unknown_senders &&
+        !isTrustSufficient(options.policy.min_trust_level ?? 'idp_verified', senderTrust)) {
       throw new BlobQuarantinedError();
     }
-    const safeUrl = validateSafeHttpsUrl(blobRef.blob_url);
-    const res = await fetchImpl(safeUrl.toString(), { method: 'GET' });
-    if (!res.ok) {
-      throw new Error(`Sender-hosted blob fetch failed: ${res.status}`);
-    }
+    const safeUrl = validateSafeHttpsUrl(ref.blob_url);
+    const res = await (options.fetchImpl ?? fetch)(safeUrl.toString(), { method: 'GET', redirect: 'error' });
+    if (!res.ok) throw new Error(`Sender-hosted blob fetch failed: ${res.status}`);
+    return accept(res);
+  }
+  return fetchBlobViaPresign(relays, ref.blob_id, options, accept);
+}
+
+/** Buffered compatibility API for callers that need the encrypted bytes. */
+export async function downloadBlobFromRef(
+  relays: RelayEndpoint[],
+  ref: DeliveryBlobRef,
+  options: BlobDownloadOptions,
+): Promise<Uint8Array> {
+  return fetchBlobFromRef(relays, ref, options, async (res) => {
     const bytes = new Uint8Array(await res.arrayBuffer());
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-    const actualHex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
-    if (actualHex !== blobRef.blob_id) {
-      throw new Error(`Sender-hosted blob digest mismatch: expected ${blobRef.blob_id}, got ${actualHex}`);
+    if (ref.blob_url) {
+      const digest = new IncrementalSha256().update(bytes).digestHex();
+      if (digest !== (ref.cipher_sha256 ?? ref.blob_id)) {
+        throw new Error(`Sender-hosted blob digest mismatch: got ${digest}`);
+      }
     }
     return bytes;
-  }
-
-  return downloadEncryptedBlobViaPresign(relays, blobRef.blob_id, {
-    auth: options.auth,
-    fetchImpl,
   });
+}
+
+/** The destination is closed after verification, or aborted on failure. Use a transactional sink to publish atomically. */
+export async function downloadBlobToWritable(
+  relays: RelayEndpoint[],
+  ref: DeliveryBlobRef,
+  docId: string,
+  destination: WritableStream<Uint8Array>,
+  options: BlobDownloadOptions & { maxChunkBytes?: number },
+): Promise<void> {
+  const writer = destination.getWriter();
+  try {
+    const chunked = ref.chunk_size !== undefined || ref.chunk_count !== undefined;
+    const layout = chunked ? blobChunkLayout(ref) : { chunkSize: ref.size, chunkCount: 1 };
+    const frameSize = Math.min(ref.size, layout.chunkSize) + 16;
+    const maxChunkBytes = options.maxChunkBytes ?? 64 * 1024 ** 2;
+    if (!Number.isSafeInteger(frameSize) || frameSize < 16 ||
+        !Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < frameSize) {
+      throw new Error('Blob requires a larger ciphertext chunk buffer');
+    }
+    const body = await fetchBlobFromRef(relays, ref, options, async (res) => {
+      if (!res.body) throw new Error('Missing blob response body');
+      return res.body;
+    });
+    const fragments = exactLength(byteStream(body), ref.size + 16 * layout.chunkCount);
+    const frames = rechunkBlobStream(fragments, frameSize);
+    async function* encryptedChunks() {
+      for await (const { chunk } of frames) yield chunk;
+    }
+    if (chunked) {
+      for await (const plain of decryptBlobChunks(encryptedChunks(), ref, docId)) {
+        await writer.write(plain);
+      }
+    } else {
+      for await (const encrypted of encryptedChunks()) {
+        await writer.write(await decryptBlobBytes(encrypted, ref, docId));
+      }
+    }
+    await writer.close();
+  } catch (error) {
+    await writer.abort(error).catch(() => undefined);
+    throw error;
+  } finally {
+    writer.releaseLock();
+  }
 }
 
 export interface Oid4vpPullRequest {
@@ -1360,26 +1494,58 @@ export function verifyOid4vpPullResponse(
   return { ok: true };
 }
 
-function blobToChunkStream(blob: Blob, chunkSize: number): AsyncIterable<Uint8Array> {
-  return {
-    async *[Symbol.asyncIterator]() {
-      if (blob.size === 0) {
-        yield new Uint8Array(0);
+async function* byteStream(source: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const reader = source.getReader();
+  let finished = false;
+  try {
+    while (true) {
+      const result = await reader.read();
+      if (result.done) {
+        finished = true;
         return;
       }
-      for (let offset = 0; offset < blob.size; offset += chunkSize) {
-        const slice = blob.slice(offset, Math.min(offset + chunkSize, blob.size));
-        yield new Uint8Array(await slice.arrayBuffer());
-      }
-    },
-  };
+      yield result.value;
+    }
+  } finally {
+    try {
+      if (!finished) await reader.cancel().catch(() => undefined);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+}
+
+async function* exactLength(
+  source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  size: number,
+): AsyncGenerator<Uint8Array> {
+  let remaining = size;
+  for await (const bytes of source) {
+    remaining -= bytes.byteLength;
+    if (remaining < 0) throw new Error('Blob stream exceeds its declared size');
+    yield bytes;
+  }
+  if (remaining !== 0) throw new Error('Blob stream is shorter than its declared size');
 }
 
 export type MultipartPlainSource =
   | AsyncIterable<Uint8Array>
   | Iterable<Uint8Array>
-  | (() => AsyncIterable<Uint8Array> | Iterable<Uint8Array>)
+  | ReadableStream<Uint8Array>
+  | (() => AsyncIterable<Uint8Array> | Iterable<Uint8Array> | ReadableStream<Uint8Array>)
   | Blob;
+
+async function retryMultipartChallenge(input: string, init: RequestInit | undefined, fetchImpl: FetchLike): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchImpl(input, init);
+    if (res.status !== 429 || attempt >= 3) return res;
+    const retryAfter = res.headers.get('retry-after');
+    const delay = retryAfter === null ? NaN : Number(retryAfter);
+    if (!Number.isFinite(delay) || delay < 0 || delay > 60) return res;
+    await res.body?.cancel().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, delay * 1000 + Math.random() * 250));
+  }
+}
 
 export async function uploadEncryptedBlobChunksViaMultipart(
   relay: RelayEndpoint,
@@ -1390,36 +1556,57 @@ export async function uploadEncryptedBlobChunksViaMultipart(
     auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
     recipientBuckets?: string[];
     concurrency?: number;
+    singlePass?: boolean;
+    oid4vpProofHeader?: string;
+    storageBucketId?: string;
   },
 ): Promise<DeliveryBlobRef> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const base = normalizeRelayBase(relay.url);
+  const challengeFetch: FetchLike = (input, init) => input.startsWith(`${base}/challenge?`)
+    ? retryMultipartChallenge(input, init, fetchImpl)
+    : fetchImpl(input, init);
   const recipientBuckets = (options.recipientBuckets ?? []).filter((b) => /^[a-f0-9]{64}$/.test(b));
-  const concurrency = Math.max(1, Math.min(8, Math.floor(options.concurrency ?? 3)));
-  const effectiveChunkSize = meta.chunkSize ?? 5 * 1024 * 1024;
+  const concurrency = options.concurrency ?? 3;
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
+    throw new Error('Multipart concurrency must be an integer from 1 to 8');
+  }
+  const singlePass = options.singlePass === true || options.storageBucketId !== undefined;
+  const size = meta.totalPlainBytesEstimate;
+  const maxParts = 10_000;
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid multipart plaintext size');
+  const chunkSize = meta.chunkSize ?? Math.max(DEFAULT_BLOB_CHUNK_SIZE, Math.ceil(size / maxParts));
+  const chunkCount = Math.max(1, Math.ceil(size / chunkSize));
+  const maxPartSize = 5 * 1024 ** 3;
+  const estimatedCipherBytes = size + 16 * chunkCount;
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0 ||
+      chunkCount > maxParts || chunkSize + 16 > maxPartSize ||
+      !Number.isSafeInteger(estimatedCipherBytes)) {
+    throw new Error('Multipart source exceeds the selected chunk size or S3 part limits');
+  }
 
   const isBlobSource = (s: MultipartPlainSource): s is Blob =>
     typeof Blob !== 'undefined' && s instanceof Blob;
   const isReplayable = typeof plainSource === 'function' || isBlobSource(plainSource);
   const openStream = (): AsyncIterable<Uint8Array> | Iterable<Uint8Array> => {
-    if (typeof plainSource === 'function') return plainSource();
-    if (isBlobSource(plainSource)) {
-      return blobToChunkStream(plainSource, effectiveChunkSize);
-    }
-    return plainSource;
+    if (isBlobSource(plainSource)) return byteStream(plainSource.stream());
+    const input = typeof plainSource === 'function' ? plainSource() : plainSource;
+    return 'getReader' in input ? byteStream(input) : input;
   };
 
-  let ref: DeliveryBlobRef;
+  let ref: DeliveryBlobRef | undefined;
   let totalCipherBytes = 0;
   let bufferedChunks: EncryptedBlobChunk[] | null = null;
   let rawKey: Uint8Array | undefined;
   let noncePrefix: Uint8Array | undefined;
 
-  if (isReplayable) {
+  if (singlePass) {
+    totalCipherBytes = estimatedCipherBytes;
+  } else if (isReplayable) {
     // True constant-memory Pass 1: derive deterministic blob_id & totalCipherBytes without retaining chunks.
     rawKey = crypto.getRandomValues(new Uint8Array(32));
     noncePrefix = crypto.getRandomValues(new Uint8Array(8));
-    const pass1 = encryptBlobChunks(openStream(), { ...meta, rawKey, noncePrefix });
+    const pass1 = encryptBlobChunks(openStream(), { ...meta, chunkSize, rawKey, noncePrefix });
     while (true) {
       const step = await pass1.next();
       if (step.done) {
@@ -1431,7 +1618,7 @@ export async function uploadEncryptedBlobChunksViaMultipart(
   } else {
     // Single-use iterable fallback: buffer encrypted chunks once to know blob_id up front.
     bufferedChunks = [];
-    const gen = encryptBlobChunks(openStream(), meta);
+    const gen = encryptBlobChunks(openStream(), { ...meta, chunkSize });
     while (true) {
       const step = await gen.next();
       if (step.done) {
@@ -1443,133 +1630,184 @@ export async function uploadEncryptedBlobChunksViaMultipart(
     }
   }
 
+  const blobId = ref?.blob_id ?? Array.from(crypto.getRandomValues(new Uint8Array(32)),
+    (byte) => byte.toString(16).padStart(2, '0')).join('');
   const initChallenge = await buildChallengeHeaders(
     options.auth.rootPrivateJwk,
     options.auth.rootPublicJwk,
     base,
-    fetchImpl,
+    challengeFetch,
   );
   const initRes = await fetchImpl(`${base}/blobs/multipart/initiate`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...initChallenge },
+    headers: {
+      'content-type': 'application/json',
+      ...initChallenge,
+      ...(options.oid4vpProofHeader ? { 'x-delivery-oid4vp': options.oid4vpProofHeader } : {}),
+    },
     body: JSON.stringify({
-      blob_id: ref.blob_id,
+      blob_id: blobId,
       total_size_bytes: totalCipherBytes,
+      ...(singlePass ? { part_size_bytes: chunkSize + 16 } : {}),
+      ...(options.storageBucketId && options.storageBucketId !== 'default' ? { storage_id: options.storageBucketId } : {}),
       ...(recipientBuckets.length > 0 ? { recipients: recipientBuckets } : {}),
     }),
   });
   if (!initRes.ok) {
     throw new Error(`Multipart initiate failed: ${initRes.status}`);
   }
-  const { upload_id: uploadId } = (await initRes.json()) as { upload_id: string };
+  const { upload_id: uploadId, max_presign_parts: maxPresignParts, part_grant: initialGrant } = await initRes.json() as {
+    upload_id: string;
+    max_presign_parts?: number;
+    part_grant?: string;
+  };
+  const batchSize = typeof maxPresignParts === 'number' && Number.isSafeInteger(maxPresignParts)
+    ? Math.max(1, Math.min(concurrency, maxPresignParts))
+    : 1;
 
-  const uploadOneChunk = async (chunk: EncryptedBlobChunk): Promise<{ part_number: number; etag: string }> => {
-    const partNumber = chunk.chunkIndex + 1;
-    const partChallenge = await buildChallengeHeaders(
-      options.auth.rootPrivateJwk,
-      options.auth.rootPublicJwk,
-      base,
-      fetchImpl,
-    );
-    const partRes = await fetchImpl(`${base}/blobs/multipart/presign-part`, {
+  interface SignedPart {
+    part_number: number;
+    upload_url: string;
+    required_headers?: Record<string, string>;
+  }
+
+  let partGrant = initialGrant;
+  const signParts = async (chunks: EncryptedBlobChunk[], batch: boolean): Promise<SignedPart[]> => {
+    const parts = chunks.map((chunk) => ({
+      part_number: chunk.chunkIndex + 1,
+      part_size_bytes: chunk.encryptedChunk.byteLength,
+      sha256_base64: chunk.sha256Base64,
+    }));
+    const request = (headers: Record<string, string>, grant?: string) => fetchImpl(`${base}/blobs/multipart/presign-part`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...partChallenge },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({
-        blob_id: ref.blob_id,
-        upload_id: uploadId,
-        part_number: partNumber,
-        part_size_bytes: chunk.encryptedChunk.byteLength,
-        sha256_base64: chunk.sha256Base64,
+        blob_id: blobId, upload_id: uploadId, ...(batch ? { parts } : parts[0]),
+        ...(grant ? { part_grant: grant } : {}),
       }),
     });
-    if (!partRes.ok) {
-      throw new Error(`Presign part ${partNumber} failed: ${partRes.status}`);
+    const currentGrant = partGrant;
+    let res = currentGrant ? await request({}, currentGrant) : undefined;
+    if (res?.status === 401) {
+      await res.body?.cancel().catch(() => undefined);
+      if (partGrant === currentGrant) partGrant = undefined;
+      res = undefined;
     }
-    const { upload_url, required_headers } = (await partRes.json()) as {
-      upload_url: string;
-      required_headers?: Record<string, string>;
-    };
-    const copy = new Uint8Array(chunk.encryptedChunk.byteLength);
-    copy.set(chunk.encryptedChunk);
-    const s3Put = await fetchImpl(upload_url, {
-      method: 'PUT',
-      headers: { ...(required_headers ?? {}) },
-      body: copy.buffer,
-    });
-    if (!s3Put.ok) {
-      throw new Error(`S3 part ${partNumber} PUT failed: ${s3Put.status}`);
+    if (!res) {
+      const headers = await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, challengeFetch);
+      res = await request(headers);
     }
-    const etag = s3Put.headers.get('etag') ?? `"part-${partNumber}"`;
-    return { part_number: partNumber, etag };
+    if (!res.ok) throw new Error(`Presign parts failed: ${res.status}`);
+    const signed = await res.json() as SignedPart & { parts?: SignedPart[]; part_grant?: string };
+    if (signed.part_grant) partGrant = signed.part_grant;
+    if (batch && !Array.isArray(signed.parts)) throw new Error('Missing signed parts');
+    return batch ? signed.parts! : [signed];
+  };
+
+  const uploadPart = async (chunk: EncryptedBlobChunk, signed: SignedPart | undefined) => {
+    const partNumber = chunk.chunkIndex + 1;
+    let url = signed;
+    for (let attempt = 0; ; attempt++) {
+      if (url?.part_number !== partNumber) throw new Error(`Missing signature for part ${partNumber}`);
+      // Keep the same ciphertext buffer across retries, including when a new signature is obtained.
+      const res = await fetchImpl(url.upload_url, {
+        method: 'PUT',
+        redirect: 'error',
+        headers: url.required_headers,
+        body: chunk.encryptedChunk,
+      }).catch((error) => {
+        if (!(error instanceof TypeError) || attempt >= 2) throw error;
+        return null;
+      });
+      if (res?.ok) {
+        const etag = res.headers.get('etag');
+        if (!etag) throw new Error(`Missing ETag for part ${partNumber}; expose ETag in the storage CORS policy`);
+        await res.body?.cancel().catch(() => undefined);
+        return { part_number: partNumber, etag };
+      }
+      if (attempt >= 2 || (res && res.status !== 403 && res.status !== 429 && res.status < 500)) {
+        throw new Error(`S3 part ${partNumber} PUT failed: ${res?.status ?? 'network error'}`);
+      }
+      await res?.body?.cancel().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** attempt + Math.random() * 100));
+      if (res?.status === 403) url = (await signParts([chunk], batchSize > 1))[0];
+    }
   };
 
   const completedParts: Array<{ part_number: number; etag: string }> = [];
+  let generator: ReturnType<typeof encryptBlobChunks> | undefined;
+  let pending: EncryptedBlobChunk[] = [];
+  const flush = async () => {
+    const chunks = pending;
+    pending = [];
+    if (!chunks.length) return;
+    const upload = batchSize > 1
+      ? await signParts(chunks, true).then((signed) => chunks.map((chunk, index) => uploadPart(chunk, signed[index])))
+      : chunks.map(async (chunk) => uploadPart(chunk, (await signParts([chunk], false))[0]));
+    // Let all started PUTs settle before completing or aborting the storage upload.
+    for (const result of await Promise.allSettled(upload)) {
+      if (result.status === 'rejected') throw result.reason;
+      completedParts.push(result.value);
+    }
+  };
+  const enqueue = async (chunk: EncryptedBlobChunk) => {
+    pending.push(chunk);
+    if (pending.length === (batchSize > 1 ? batchSize : concurrency)) await flush();
+  };
+
   try {
-    const chunkSource: AsyncIterable<EncryptedBlobChunk> = bufferedChunks
-      ? {
-          async *[Symbol.asyncIterator]() {
-            for (const c of bufferedChunks!) yield c;
-          },
+    if (bufferedChunks) {
+      for (const chunk of bufferedChunks) await enqueue(chunk);
+    } else {
+      const input = singlePass ? exactLength(openStream(), size) : openStream();
+      generator = encryptBlobChunks(input, { ...meta, chunkSize, rawKey, noncePrefix });
+      while (true) {
+        const step = await generator.next();
+        if (step.done) {
+          if (singlePass) ref = { ...step.value, blob_id: blobId, cipher_sha256: step.value.blob_id };
+          else if (ref?.blob_id !== step.value.blob_id) throw new Error('Multipart source changed between passes');
+          break;
         }
-      : encryptBlobChunks(openStream(), { ...meta, rawKey, noncePrefix });
-
-    // Upload with bounded concurrency so at most `concurrency` encrypted chunks exist in memory simultaneously.
-    const inFlight = new Set<Promise<void>>();
-    let firstError: unknown = null;
-
-    for await (const chunk of chunkSource) {
-      if (firstError) break;
-      const p = uploadOneChunk(chunk)
-        .then((part) => {
-          completedParts.push(part);
-        })
-        .catch((err) => {
-          if (!firstError) firstError = err;
-        })
-        .finally(() => {
-          inFlight.delete(p);
-        });
-      inFlight.add(p);
-      if (inFlight.size >= concurrency) {
-        await Promise.race(inFlight);
+        await enqueue(step.value);
       }
     }
-    await Promise.all(inFlight);
-    if (firstError) throw firstError;
-
+    await flush();
+    if (!ref) throw new Error('Multipart encryption did not produce a blob reference');
     completedParts.sort((a, b) => a.part_number - b.part_number);
 
-    const completeChallenge = await buildChallengeHeaders(
-      options.auth.rootPrivateJwk,
-      options.auth.rootPublicJwk,
-      base,
-      fetchImpl,
-    );
-    const completeRes = await fetchImpl(`${base}/blobs/multipart/complete`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...completeChallenge },
-      body: JSON.stringify({
-        blob_id: ref.blob_id,
-        upload_id: uploadId,
-        parts: completedParts,
-      }),
-    });
-    if (!completeRes.ok) {
-      throw new Error(`Multipart complete failed: ${completeRes.status}`);
+    for (let attempt = 0; ; attempt++) {
+      const completeChallenge = await buildChallengeHeaders(
+        options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, challengeFetch,
+      );
+      const response = await fetchImpl(`${base}/blobs/multipart/complete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...completeChallenge },
+        body: JSON.stringify({ blob_id: blobId, upload_id: uploadId, parts: completedParts }),
+      }).catch((error) => {
+        if (!initialGrant || !(error instanceof TypeError) || attempt >= 2) throw error;
+        return null;
+      });
+      if (response?.ok) break;
+      if (!initialGrant || attempt >= 2 || (response && response.status !== 502)) {
+        throw new Error(`Multipart complete failed: ${response?.status ?? 'network error'}`);
+      }
+      await response?.body?.cancel().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
     }
     return ref;
   } catch (err) {
+    await generator?.return(ref!).catch(() => undefined);
     const abortChallenge = await buildChallengeHeaders(
       options.auth.rootPrivateJwk,
       options.auth.rootPublicJwk,
       base,
-      fetchImpl,
+      challengeFetch,
     ).catch(() => null);
     if (abortChallenge) {
       await fetchImpl(`${base}/blobs/multipart/abort`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...abortChallenge },
-        body: JSON.stringify({ blob_id: ref.blob_id, upload_id: uploadId }),
+        body: JSON.stringify({ blob_id: blobId, upload_id: uploadId }),
       }).catch(() => undefined);
     }
     throw err;

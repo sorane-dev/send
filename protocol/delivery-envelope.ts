@@ -415,7 +415,7 @@ export async function createSignedManifest(input: {
           ? canonicalPublicP256Jwk(k.publicKeyJwk)
           : k.publicKeyJwk,
     })),
-    ...(input.signingKeys !== undefined
+    ...(input.signingKeys?.length
       ? {
           signing_keys: input.signingKeys.map((sk) => ({
             id: sk.id,
@@ -1003,6 +1003,8 @@ export async function openDeliveryEnvelope<T = unknown>(
 
 export interface DeliveryBlobRef {
   blob_id: string;
+  /** Ciphertext SHA-256 when blob_id is a preallocated multipart storage identifier. */
+  cipher_sha256?: string;
   /** Optional HTTPS direct download URL or sender-hosted presigned GET URL for pull-based distribution. */
   blob_url?: string;
   hosting_mode?: 'recipient_relay' | 'sender_hosted';
@@ -1142,29 +1144,42 @@ export function buildChunkAad(docId: string, chunkIndex: number, isLastChunk: bo
   return encodeCbor(['sorane.blob.chunk.v1', docId, chunkIndex, isLastChunk ? 1 : 0]);
 }
 
-async function* rechunkStream(
+/** Reframe transport fragments with at most one pending chunk and one input fragment. */
+export async function* rechunkBlobStream(
   source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   chunkSize: number,
-): AsyncGenerator<{ chunk: Uint8Array; isLast: boolean }> {
+): AsyncGenerator<{ chunk: Uint8Array<ArrayBuffer>; isLast: boolean }> {
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw new Error('Invalid blob chunk size');
   let pending = new Uint8Array(0);
+  let filled = 0;
   for await (const piece of source) {
-    if (piece.byteLength === 0) continue;
-    const combined = new Uint8Array(pending.byteLength + piece.byteLength);
-    combined.set(pending, 0);
-    combined.set(piece, pending.byteLength);
-    pending = combined;
-    while (pending.byteLength > chunkSize) {
-      yield { chunk: pending.subarray(0, chunkSize), isLast: false };
-      pending = pending.subarray(chunkSize);
+    let offset = 0;
+    while (offset < piece.byteLength) {
+      if (filled === chunkSize) {
+        yield { chunk: pending, isLast: false };
+        pending = new Uint8Array(0);
+        filled = 0;
+      }
+      if (filled === 0 && piece.byteLength - offset >= chunkSize) {
+        pending = new Uint8Array(piece.subarray(offset, offset + chunkSize));
+        offset += chunkSize;
+        filled = chunkSize;
+        continue;
+      }
+      if (pending.byteLength === 0) pending = new Uint8Array(chunkSize);
+      const take = Math.min(chunkSize - filled, piece.byteLength - offset);
+      pending.set(piece.subarray(offset, offset + take), filled);
+      filled += take;
+      offset += take;
     }
   }
-  yield { chunk: pending, isLast: true };
+  yield { chunk: pending.subarray(0, filled), isLast: true };
 }
 
 export interface EncryptedBlobChunk {
   chunkIndex: number;
   isLast: boolean;
-  encryptedChunk: Uint8Array;
+  encryptedChunk: Uint8Array<ArrayBuffer>;
   sha256Base64: string;
   sha256Hex: string;
 }
@@ -1205,7 +1220,7 @@ export async function* encryptBlobChunks(
   let totalPlainBytes = 0;
   let chunkIndex = 0;
 
-  for await (const { chunk, isLast } of rechunkStream(plainStream, chunkSize)) {
+  for await (const { chunk, isLast } of rechunkBlobStream(plainStream, chunkSize)) {
     plainHasher.update(chunk);
     totalPlainBytes += chunk.byteLength;
     const iv = deriveChunkIv(noncePrefix, chunkIndex);
@@ -1214,11 +1229,11 @@ export async function* encryptBlobChunks(
       await crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
         key,
-        toArrayBuffer(chunk),
+        chunk,
       ),
     );
     cipherHasher.update(encryptedChunk);
-    const chunkDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encryptedChunk)));
+    const chunkDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', encryptedChunk));
     const sha256Base64 = btoa(String.fromCharCode(...chunkDigest));
     const sha256HexStr = Array.from(chunkDigest, (b) => b.toString(16).padStart(2, '0')).join('');
     yield {
@@ -1244,14 +1259,25 @@ export async function* encryptBlobChunks(
   };
 }
 
+export function blobChunkLayout(ref: DeliveryBlobRef): { chunkSize: number; chunkCount: number } {
+  const chunkSize = ref.chunk_size;
+  const chunkCount = ref.chunk_count;
+  if (typeof chunkSize !== 'number' || !Number.isSafeInteger(chunkSize) || chunkSize <= 0 ||
+      typeof chunkCount !== 'number' || !Number.isSafeInteger(chunkCount) || chunkCount <= 0 ||
+      chunkCount > 0x100000000 || !Number.isSafeInteger(ref.size) || ref.size < 0 ||
+      chunkCount !== Math.max(1, Math.ceil(ref.size / chunkSize)) ||
+      !Number.isSafeInteger(chunkSize + 16) || !Number.isSafeInteger(ref.size + 16 * chunkCount)) {
+    throw new Error('Invalid DeliveryBlobRef chunk layout');
+  }
+  return { chunkSize, chunkCount };
+}
+
 export async function* decryptBlobChunks(
   encryptedChunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   ref: DeliveryBlobRef,
   docId: string,
 ): AsyncGenerator<Uint8Array> {
-  if (typeof ref.chunk_size !== 'number' || typeof ref.chunk_count !== 'number') {
-    throw new Error('DeliveryBlobRef is missing chunk_size / chunk_count');
-  }
+  const { chunkSize, chunkCount } = blobChunkLayout(ref);
   const rawKey = base64UrlDecode(ref.blob_key);
   const noncePrefix = base64UrlDecode(ref.blob_iv);
   const key = await crypto.subtle.importKey(
@@ -1266,10 +1292,14 @@ export async function* decryptBlobChunks(
   let chunkIndex = 0;
 
   for await (const encChunk of encryptedChunks) {
-    if (chunkIndex >= ref.chunk_count) {
+    if (chunkIndex >= chunkCount) {
       throw new Error(`Unexpected extra chunk at index ${chunkIndex} (expected ${ref.chunk_count})`);
     }
-    const isLast = chunkIndex === ref.chunk_count - 1;
+    const isLast = chunkIndex === chunkCount - 1;
+    const expectedBytes = isLast ? ref.size - chunkIndex * chunkSize : chunkSize;
+    if (encChunk.byteLength !== expectedBytes + 16) {
+      throw new Error(`Invalid ciphertext size at chunk ${chunkIndex}`);
+    }
     const iv = deriveChunkIv(noncePrefix, chunkIndex);
     const aad = buildChunkAad(docId, chunkIndex, isLast);
     cipherHasher.update(encChunk);
@@ -1285,12 +1315,13 @@ export async function* decryptBlobChunks(
     chunkIndex += 1;
   }
 
-  if (chunkIndex !== ref.chunk_count) {
+  if (chunkIndex !== chunkCount) {
     throw new Error(`Truncated blob stream: expected ${ref.chunk_count} chunks, got ${chunkIndex}`);
   }
   const actualBlobId = cipherHasher.digestHex();
-  if (actualBlobId !== ref.blob_id) {
-    throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);
+  const expectedDigest = ref.cipher_sha256 ?? ref.blob_id;
+  if (actualBlobId !== expectedDigest) {
+    throw new Error(`Encrypted blob hash mismatch: expected ${expectedDigest}, got ${actualBlobId}`);
   }
   const actualPlainSha256 = plainHasher.digestHex();
   if (actualPlainSha256 !== ref.plain_sha256) {
@@ -1339,11 +1370,11 @@ export async function decryptBlobBytes(
   ref: DeliveryBlobRef,
   docId?: string,
 ): Promise<Uint8Array> {
-  if (typeof ref.chunk_size === 'number' && typeof ref.chunk_count === 'number') {
+  if (ref.chunk_size !== undefined || ref.chunk_count !== undefined) {
     if (!docId) {
       throw new Error('docId is required to decrypt chunked blob');
     }
-    const encChunkStride = ref.chunk_size + 16; // AES-GCM 16-byte tag per chunk
+    const encChunkStride = blobChunkLayout(ref).chunkSize + 16; // AES-GCM 16-byte tag per chunk
     const chunks: Uint8Array[] = [];
     for (let offset = 0; offset < encryptedBytes.byteLength; offset += encChunkStride) {
       chunks.push(encryptedBytes.subarray(offset, Math.min(offset + encChunkStride, encryptedBytes.byteLength)));
@@ -1358,6 +1389,7 @@ export async function decryptBlobBytes(
     return concatBytes(...plainChunks);
   }
 
+  if (ref.cipher_sha256 !== undefined) throw new Error('cipher_sha256 requires chunked AEAD');
   const actualBlobId = await sha256Hex(encryptedBytes);
   if (actualBlobId !== ref.blob_id) {
     throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);

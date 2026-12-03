@@ -473,6 +473,8 @@ pub enum BlobHostingMode {
 #[serde(deny_unknown_fields)]
 pub struct BlobRef {
     pub blob_id: BlobId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cipher_sha256: Option<Digest32>,
     pub plain_sha256: PlainSha256,
     pub blob_key: String,
     pub blob_iv: String,

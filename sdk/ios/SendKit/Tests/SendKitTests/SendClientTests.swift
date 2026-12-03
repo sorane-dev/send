@@ -249,6 +249,40 @@ final class SendClientTests: XCTestCase {
         try await client.ackEnvelope(recipient: bob, envelopeId: inbox[0].envelopeId)
     }
 
+    func testDownloadVerifiesMultipleChunksWithSeparateStorageID() async throws {
+        let session = makeMockSession()
+        let client = SendClient(relayBase: "https://relay.example/api/delivery/v1", session: session)
+        let recipient = try SendIdentity.generate()
+        let docId = "swift-blob"
+        let cipher = ChunkEncryptorSession(docId: docId, chunkSize: 4)
+        let first = try cipher.encryptChunk(plainChunk: Data("abcd".utf8), isLast: false)
+        let second = try cipher.encryptChunk(plainChunk: Data("ef".utf8), isLast: true)
+        let original = try JSONDecoder().decode(BlobRef.self,
+            from: Data(cipher.finish(filename: "data.bin", mimeType: "application/octet-stream").utf8))
+        let reference = BlobRef(
+            blobId: String(repeating: "ac", count: 32), plainSha256: original.plainSha256,
+            blobKey: original.blobKey, blobIv: original.blobIv, filename: original.filename,
+            mimeType: original.mimeType, size: original.size, chunkSize: original.chunkSize,
+            chunkCount: original.chunkCount, cipherSha256: original.blobId
+        )
+        MockURLProtocol.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let data: Data
+            if url.path.hasSuffix("/challenge") {
+                data = Data(#"{"nonce":"test-nonce"}"#.utf8)
+            } else if url.path.hasSuffix("/presign-download") {
+                data = Data(#"{"download_url":"https://storage.example/object"}"#.utf8)
+            } else {
+                XCTAssertEqual(url.host, "storage.example")
+                data = first + second
+            }
+            return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), data)
+        }
+        defer { MockURLProtocol.handler = nil }
+        let plain = try await client.downloadBlobFromRef(recipient: recipient, blobRef: reference, docId: docId)
+        XCTAssertEqual(plain, Data("abcdef".utf8))
+    }
+
     func testDownloadBlobQuarantineNonInterference() async throws {
         let bob = try SendIdentity.generate()
         var networkCalled = false
@@ -377,9 +411,9 @@ final class SendClientTests: XCTestCase {
     }
 
     func testChunkedEncryptAndDecryptRoundtrip() throws {
-        let encryptor = ChunkEncryptorSession(docId: "doc_ios_1", chunkSize: 16)
-        let c0 = try encryptor.encryptChunk(plainChunk: Data("Hello ".utf8), isLast: false)
-        let c1 = try encryptor.encryptChunk(plainChunk: Data("SendKit!".utf8), isLast: true)
+        let encryptor = ChunkEncryptorSession(docId: "doc_ios_1", chunkSize: 8)
+        let c0 = try encryptor.encryptChunk(plainChunk: Data("Hello Se".utf8), isLast: false)
+        let c1 = try encryptor.encryptChunk(plainChunk: Data("ndKit!".utf8), isLast: true)
         let blobRefJson = try encryptor.finish(filename: "msg.txt", mimeType: "text/plain")
 
         let decryptor = try ChunkDecryptorSession.fromBlobRefJson(blobRefJson: blobRefJson, docId: "doc_ios_1")

@@ -58,10 +58,10 @@ internal fun PhysicalCardPanel(activity: ComponentActivity) {
     var saving by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     Button(onClick = { open = true }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-        Text("ICカード・パスポートを読む")
+        Text("Scan ID card or passport")
     }
-    TextButton(onClick = { savedOpen = true }, enabled = !saving) { Text("保存したIC書類データ") }
-    if (saving) Text("パスキーで書類データを保護しています。")
+    TextButton(onClick = { savedOpen = true }, enabled = !saving) { Text("Saved identity documents") }
+    if (saving) Text("Protecting document data with a passkey.")
     notice?.let { Text(it) }
     if (open) PhysicalCardDialog(
         activity = activity,
@@ -74,11 +74,11 @@ internal fun PhysicalCardPanel(activity: ComponentActivity) {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     store.savePassport(activity, passport)
-                    notice = "旅券データを暗号化して保存しました。"
+                    notice = "Passport data encrypted and saved."
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    notice = portraitOperationMessage(error, "保存", "旅券データ")
+                    notice = portraitOperationMessage(error, "Save", "Passport data")
                 } finally {
                     saving = false
                 }
@@ -91,11 +91,11 @@ internal fun PhysicalCardPanel(activity: ComponentActivity) {
             scope.launch {
                 try {
                     store.save(activity, kind, portrait)
-                    notice = "顔写真を暗号化して保存しました。"
+                    notice = "Portrait encrypted and saved."
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    notice = portraitOperationMessage(error, "保存")
+                    notice = portraitOperationMessage(error, "Save")
                 } finally {
                     saving = false
                 }
@@ -150,7 +150,7 @@ private fun PhysicalCardDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("IC書類の読み取り") },
+        title = { Text("Scan an identity document") },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
@@ -178,7 +178,7 @@ private fun PhysicalCardDialog(
                         FilterChip(
                             selected = collectPassportEvidence,
                             onClick = { collectPassportEvidence = !collectPassportEvidence },
-                            label = { Text("保存用の旅券データも読む") },
+                            label = { Text("Read passport data for saving") },
                         )
                     }
                     if (kind != PhysicalCardKind.PASSPORT && availability == null && !reading) {
@@ -190,7 +190,7 @@ private fun PhysicalCardDialog(
                                 licencePin2 = ""
                                 failure = null
                             },
-                            label = { Text("顔写真も読み取る") },
+                            label = { Text("Read the portrait") },
                         )
                     }
                     if (kind == PhysicalCardKind.DRIVING_LICENCE && !reading && availability == null && !blocked) {
@@ -202,21 +202,21 @@ private fun PhysicalCardDialog(
                                 licencePin2 = ""
                                 failure = null
                             },
-                            label = { Text("暗証番号を設定していない免許証") },
+                            label = { Text("Licence issued without PINs") },
                         )
                     }
                     when {
                         reading -> {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("書類を端末のNFC読み取り位置に重ね、完了するまで動かさないでください。")
+                            Text("Hold the document against the NFC antenna until the scan finishes.")
                         }
                         availability == Reason.NFC_DISABLED -> {
-                            Text("NFCが無効です。設定から有効にしてください。")
+                            Text("NFC is off. Enable it in Settings.")
                             TextButton(onClick = { activity.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }) {
-                                Text("NFC設定")
+                                Text("NFC settings")
                             }
                         }
-                        availability != null -> Text("この端末ではNFC読み取りを利用できません。")
+                        availability != null -> Text("NFC scanning is unavailable on this device.")
                         !blocked && !licenceWithoutPin -> {
                             val passport = kind == PhysicalCardKind.PASSPORT
                             val cardCodeB = kind == PhysicalCardKind.MY_NUMBER_CARD && includePortrait
@@ -232,21 +232,21 @@ private fun PhysicalCardDialog(
                                 label = {
                                     Text(when (kind) {
                                         PhysicalCardKind.MY_NUMBER_CARD ->
-                                            if (cardCodeB) "照合番号B（14桁）" else "券面事項入力補助用暗証番号（4桁）"
-                                        PhysicalCardKind.DRIVING_LICENCE -> "運転免許証の暗証番号1（4桁）"
-                                        PhysicalCardKind.PASSPORT -> "MRZの下段（44文字）"
+                                            if (cardCodeB) "Access number B (14 digits)" else "Card data entry PIN (4 digits)"
+                                        PhysicalCardKind.DRIVING_LICENCE -> "Driving licence PIN 1 (4 digits)"
+                                        PhysicalCardKind.PASSPORT -> "Bottom MRZ line (44 characters)"
                                     })
                                 },
                                 isError = passport && accessCode.length == 44 && !kind.acceptsAccessCode(accessCode),
                                 supportingText = when {
                                     cardCodeB -> ({
-                                        Text("券面の生年月日（和暦6桁）、カードの有効期限の西暦4桁、セキュリティコード4桁を順に入力してください。")
+                                        Text("Enter the six-digit Japanese-era birth date, four-digit Gregorian expiry year, and four-digit security code in that order.")
                                     })
                                     passport -> ({
                                         if (accessCode.length == 44 && !kind.acceptsAccessCode(accessCode)) {
-                                            Text("MRZの検査数字が一致しません。券面の下段を確認してください。")
+                                            Text("The MRZ check digits do not match. Check the bottom line on the document.")
                                         } else {
-                                            Text("顔写真のページ下部にある2行のうち、下の行を < も含めて入力してください。")
+                                            Text("Enter the lower of the two lines on the photo page, including all < characters.")
                                         }
                                     })
                                     else -> null
@@ -264,7 +264,7 @@ private fun PhysicalCardDialog(
                                 OutlinedTextField(
                                     value = licencePin2,
                                     onValueChange = { licencePin2 = it.filter { digit -> digit in '0'..'9' }.take(4) },
-                                    label = { Text("運転免許証の暗証番号2（4桁）") },
+                                    label = { Text("Driving licence PIN 2 (4 digits)") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                     visualTransformation = PasswordVisualTransformation(),
@@ -287,10 +287,10 @@ private fun PhysicalCardDialog(
                 } else {
                     result?.let { CardAttributes(it, includePortrait) }
                     if (result?.hasPassportEvidence == true) {
-                        Text("顔写真と発行者署名を含む旅券データを保存できます。保存済みの旅券データは更新されます。")
+                        Text("You can save passport data including the portrait and issuer signature. This replaces any saved passport.")
                     }
                     if (result?.portrait != null) {
-                        Text("書類の種類ごとに1枚保存します。同じ種類の保存済み写真は更新されます。")
+                        Text("One portrait is stored per document type. Saving another replaces the previous one.")
                     }
                 }
             }
@@ -299,9 +299,9 @@ private fun PhysicalCardDialog(
             val selected = result
             val portrait = selected?.portrait
             if (selected?.hasPassportEvidence == true) {
-                Button(onClick = { onSavePassport(selected) }) { Text("旅券データを暗号化して保存") }
+                Button(onClick = { onSavePassport(selected) }) { Text("Encrypt and save passport data") }
             } else if (selected != null && portrait != null) {
-                Button(onClick = { onSave(selected.kind, portrait) }) { Text("暗号化して保存") }
+                Button(onClick = { onSave(selected.kind, portrait) }) { Text("Encrypt and save") }
             } else if (selected == null && availability == null && !blocked) {
                 val input = if (licenceWithoutPin) null else accessCode
                 val pin2 = licencePin2.takeIf { kind == PhysicalCardKind.DRIVING_LICENCE && includePortrait && !licenceWithoutPin }
@@ -327,11 +327,11 @@ private fun PhysicalCardDialog(
                         job = readJob
                         readJob.start()
                     },
-                ) { Text("読み取りを開始") }
+                ) { Text("Start scan") }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(if (reading) "キャンセル" else "閉じる") }
+            TextButton(onClick = onDismiss) { Text(if (reading) "Cancel" else "Close") }
         },
     )
 }
@@ -339,31 +339,31 @@ private fun PhysicalCardDialog(
 @Composable
 internal fun CardAttributes(data: PhysicalCardData, includePortrait: Boolean) {
     Text(data.kind.displayName(), style = MaterialTheme.typography.titleMedium)
-    Text("ICチップの記録を読み取りました。発行元と本人の確認は行っていません。")
+    Text("Chip data read. Issuer and holder verification were not performed.")
     val portrait = data.portrait
     if (portrait != null) {
         Image(
             bitmap = portrait.asImageBitmap(),
-            contentDescription = "ICチップに記録された顔写真",
+            contentDescription = "Portrait from document chip",
             modifier = Modifier.fillMaxWidth().heightIn(max = 176.dp),
         )
     } else if (includePortrait) {
-        Text("顔写真を表示できませんでした。")
+        Text("Could not display the portrait.")
     }
     val passport = data.kind == PhysicalCardKind.PASSPORT
     val licence = data.kind == PhysicalCardKind.DRIVING_LICENCE
-    CardField(if (licence) "氏名（交付時）" else "氏名", data.name)
-    CardField(if (passport) "生年月日（YYMMDD）" else "生年月日", data.dateOfBirth)
-    data.address?.let { CardField(if (licence) "住所（交付時）" else "住所", it) }
+    CardField(if (licence) "Name at issuance" else "Name", data.name)
+    CardField(if (passport) "Date of birth (YYMMDD)" else "Date of birth", data.dateOfBirth)
+    data.address?.let { CardField(if (licence) "Address at issuance" else "Address", it) }
     val sex = when (data.sex) {
-        "M" -> "男"
-        "F" -> "女"
-        "X" -> "その他"
+        "M" -> "Male"
+        "F" -> "Female"
+        "X" -> "Other"
         else -> null
     }
-    sex?.let { CardField("性別", it) }
-    data.nationality?.let { CardField("国籍", it) }
-    data.expiryDate?.let { CardField(if (passport) "有効期限（YYMMDD）" else "有効期限", it) }
+    sex?.let { CardField("Sex", it) }
+    data.nationality?.let { CardField("Nationality", it) }
+    data.expiryDate?.let { CardField(if (passport) "Expiry date (YYMMDD)" else "Expiry date", it) }
 }
 
 @Composable
@@ -373,30 +373,30 @@ private fun CardField(label: String, value: String) {
 }
 
 internal fun PhysicalCardKind.displayName(): String = when (this) {
-    PhysicalCardKind.MY_NUMBER_CARD -> "マイナンバーカード"
-    PhysicalCardKind.DRIVING_LICENCE -> "IC運転免許証"
-    PhysicalCardKind.PASSPORT -> "ICパスポート"
+    PhysicalCardKind.MY_NUMBER_CARD -> "My Number Card"
+    PhysicalCardKind.DRIVING_LICENCE -> "IC driving licence"
+    PhysicalCardKind.PASSPORT -> "Electronic passport"
 }
 
 private fun PhysicalCardReadException.description(myNumberCodeB: Boolean): String {
     val credential = when {
-        myNumberCodeB -> "照合番号B"
-        failedPinNumber != null -> "暗証番号$failedPinNumber"
-        else -> "暗証番号"
+        myNumberCodeB -> "Access number B"
+        failedPinNumber != null -> "PIN $failedPinNumber"
+        else -> "PIN"
     }
     return when (reason) {
-        Reason.INVALID_ACCESS_CODE -> "読み取りに使う入力を確認してください。"
-        Reason.NFC_UNAVAILABLE -> "この端末ではNFC読み取りを利用できません。"
-        Reason.NFC_DISABLED -> "端末の設定でNFCを有効にしてください。"
-        Reason.TIMED_OUT -> "読み取り時間を過ぎました。書類を用意してから開始してください。"
-        Reason.WRONG_CARD -> "選択した種類と異なる書類です。"
-        Reason.INCORRECT_PIN -> remainingAttempts?.let { "${credential}が違います。残り${it}回です。" }
-            ?: "${credential}が違います。連続して失敗するとロックされます。"
-        Reason.PIN_REQUIRED -> "この免許証は暗証番号1が必要です。"
-        Reason.PIN_BLOCKED -> "${credential}がロックされています。発行元にお問い合わせください。"
-        Reason.CONNECTION_LOST -> "書類との接続が切れました。書類が動かないように重ね直してください。"
-        Reason.UNSUPPORTED_PASSPORT -> "このパスポートのICチップの認証方式には対応していません。"
-        Reason.PASSPORT_ACCESS_FAILED -> "パスポートを読み取れませんでした。MRZと書類を確認してください。"
-        Reason.INVALID_CARD_DATA -> "ICチップから必要な情報を取得できませんでした。"
+        Reason.INVALID_ACCESS_CODE -> "Check the information used to access the document."
+        Reason.NFC_UNAVAILABLE -> "NFC scanning is unavailable on this device."
+        Reason.NFC_DISABLED -> "Enable NFC in device settings."
+        Reason.TIMED_OUT -> "The scan timed out. Have the document ready before starting."
+        Reason.WRONG_CARD -> "The document does not match the selected type."
+        Reason.INCORRECT_PIN -> remainingAttempts?.let { "Incorrect ${credential}. Attempts remaining: ${it}." }
+            ?: "Incorrect ${credential}. Repeated attempts can lock the document."
+        Reason.PIN_REQUIRED -> "This driving licence requires PIN 1."
+        Reason.PIN_BLOCKED -> "${credential} is locked. Contact the issuer."
+        Reason.CONNECTION_LOST -> "The document disconnected. Hold it still against the NFC antenna and try again."
+        Reason.UNSUPPORTED_PASSPORT -> "This passport chip authentication method is unsupported."
+        Reason.PASSPORT_ACCESS_FAILED -> "Could not read the passport. Check the MRZ and the document."
+        Reason.INVALID_CARD_DATA -> "The chip did not provide the required information."
     }
 }

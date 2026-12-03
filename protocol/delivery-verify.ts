@@ -661,7 +661,7 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
     updated_at: manifest.updated_at,
     expires_at: manifest.expires_at,
     encryption_keys: manifest.encryption_keys.map(canonicalManifestEncryptionKey),
-    ...(manifest.signing_keys !== undefined
+    ...(manifest.signing_keys?.length
       ? {
           signing_keys: manifest.signing_keys.map((sk) => ({
             id: sk.id,

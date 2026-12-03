@@ -5,10 +5,17 @@
 
 import { createServer } from 'node:http';
 import { mkdirSync } from 'node:fs';
-import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { mkdir, open, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import { DELIVERY_INBOX_PAGE_SIZE, deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+
+function toByteStream(readable) {
+  return Readable.toWeb(readable, { strategy: { size: (chunk) => chunk.byteLength } });
+}
 
 /**
  * @param {string} dbPath
@@ -411,6 +418,8 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       const metaPayload = {
         owner,
         size: sizeBytes,
+        ...(limits.storageId ? { storageId: limits.storageId } : {}),
+        ...(limits.multipartPartBytes ? { multipartPartBytes: limits.multipartPartBytes } : {}),
         ...(Array.isArray(limits.recipients) && limits.recipients.length > 0 ? { recipients: limits.recipients } : {}),
         ...(typeof limits.expiresAt === 'number' ? { expiresAt: limits.expiresAt } : {}),
       };
@@ -437,6 +446,8 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
         owner: meta.owner,
         recipients: Array.isArray(meta.recipients) ? meta.recipients : [],
         sizeBytes: Number(meta.size) || 0,
+        ...(meta.storageId ? { storageId: meta.storageId } : {}),
+        ...(meta.multipartPartBytes ? { multipartPartBytes: meta.multipartPartBytes } : {}),
         ...(typeof meta.expiresAt === 'number' ? { expiresAt: meta.expiresAt } : {}),
       };
     },
@@ -446,6 +457,15 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
         return new Uint8Array(buf);
       } catch {
         return null;
+      }
+    },
+    async open(blobId) {
+      try {
+        const file = await open(safePath(blobId), 'r');
+        return toByteStream(file.createReadStream());
+      } catch (error) {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
       }
     },
     async ownerOf(blobId) {
@@ -511,15 +531,6 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       return removed;
     },
   };
-}
-
-async function readIncomingBody(req) {
-  if (req.method === 'GET' || req.method === 'HEAD') return undefined;
-  const chunks = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return new Uint8Array(Buffer.concat(chunks));
 }
 
 export function createSqliteNotificationStore(dbPath) {
@@ -627,8 +638,29 @@ export function startContainerServer(options = {}) {
   const notificationStore = createSqliteNotificationStore(dbPath);
   const receiptStore = createSqliteReceiptStore(dbPath);
   const blobStore = createFileBlobStore(blobDir);
+  const storageDb = new DatabaseSync(dbPath);
+  storageDb.exec(`
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS delivery_storage_records (
+      scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL, maintenance_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS delivery_storage_due ON delivery_storage_records(maintenance_at, scope);
+  `);
+  const readStorage = storageDb.prepare('SELECT revision, json FROM delivery_storage_records WHERE scope = ?');
+  const createStorage = storageDb.prepare('INSERT OR IGNORE INTO delivery_storage_records VALUES (?, 1, ?, ?)');
+  const updateStorage = storageDb.prepare(
+    'UPDATE delivery_storage_records SET revision = revision + 1, json = ?, maintenance_at = ? WHERE scope = ? AND revision = ?',
+  );
   const relayOptions = {
     ...deliveryRelayOptionsFromEnv(process.env, {
+      storageRecords: {
+        async read(scope) { return readStorage.get(scope) ?? null; },
+        async write(scope, revision, json) {
+          const due = storageMaintenanceAt(scope, json);
+          const result = revision === 0 ? createStorage.run(scope, json, due) : updateStorage.run(json, due, scope, revision);
+          return result.changes === 1;
+        },
+      },
       blobStore,
       notificationStore,
       receiptStore,
@@ -638,6 +670,32 @@ export function startContainerServer(options = {}) {
     }),
     threadStore,
   };
+
+  const dueStorage = storageDb.prepare(`
+    SELECT scope, revision FROM delivery_storage_records
+    WHERE maintenance_at <= ? ORDER BY maintenance_at, scope LIMIT 64
+  `);
+  const rescheduleStorage = storageDb.prepare(
+    'UPDATE delivery_storage_records SET maintenance_at = ? WHERE scope = ? AND revision = ?',
+  );
+  let runningMaintenance;
+  const timer = relayOptions.customStorage && setInterval(() => {
+    if (runningMaintenance) return;
+    runningMaintenance = (async () => {
+      for (const item of dueStorage.all(Date.now())) {
+        let next = Date.now() + 60_000;
+        try {
+          next = await maintainCustomUpload(relayOptions.customStorage, item.scope.slice('blob:'.length),
+            (blobId) => blobStore.delete(blobId));
+        } finally {
+          rescheduleStorage.run(next, item.scope, item.revision);
+        }
+      }
+    })().catch((error) => {
+      console.error('Storage maintenance failed:', error instanceof Error ? error.name : 'unknown error');
+    }).finally(() => { runningMaintenance = undefined; });
+  }, 30_000);
+  timer?.unref?.();
 
   const server = createServer(async (req, res) => {
     const host = req.headers.host ?? `127.0.0.1:${port}`;
@@ -655,14 +713,13 @@ export function startContainerServer(options = {}) {
         if (typeof v === 'string') headers.set(k, v);
         else if (Array.isArray(v)) headers.set(k, v.join(', '));
       }
-      const bodyBytes = await readIncomingBody(req);
-      const bodyInit = bodyBytes
-        ? bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength)
-        : undefined;
+      const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+      // Cancelling a bounded request body must leave the socket open for the HTTP error response.
+      const input = hasBody ? Readable.from(req.iterator({ destroyOnReturn: false }), { objectMode: false }) : null;
       const webReq = new Request(url, {
         method: req.method ?? 'GET',
         headers,
-        body: bodyInit,
+        ...(input ? { body: toByteStream(input), duplex: 'half' } : {}),
       });
       const webRes = await dispatchDeliveryRelay(webReq, store, relayOptions);
       if (!webRes) {
@@ -676,28 +733,26 @@ export function startContainerServer(options = {}) {
         outHeaders[key] = value;
       });
       res.writeHead(webRes.status, outHeaders);
-      if (webRes.body && (webRes.headers.get('content-type') ?? '').includes('text/event-stream')) {
-        res.flushHeaders?.();
-        const reader = webRes.body.getReader();
-        req.on('close', () => {
-          reader.cancel().catch(() => {});
-        });
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          res.write(Buffer.from(value));
-        }
+      if (webRes.body) {
+        if ((webRes.headers.get('content-type') ?? '').includes('text/event-stream')) res.flushHeaders();
+        await pipeline(Readable.fromWeb(webRes.body), res);
+      } else {
         res.end();
+      }
+    } catch (err) {
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
         return;
       }
-      res.end(Buffer.from(await webRes.arrayBuffer()));
-    } catch (err) {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'internal_error', detail: err instanceof Error ? err.message : String(err) }));
     }
   });
 
   server.on('close', () => {
+    if (timer) clearInterval(timer);
+    if (runningMaintenance) void runningMaintenance.finally(() => storageDb.close());
+    else storageDb.close();
     receiptStore.close();
     notificationStore.close();
     threadStore.close();

@@ -183,7 +183,7 @@ export async function presignS3Url(
 export async function signS3Request(
   config: S3PresignConfig,
   options: {
-    method: 'GET' | 'PUT' | 'DELETE' | 'POST';
+    method: 'GET' | 'HEAD' | 'PUT' | 'DELETE' | 'POST';
     key: string;
     queryParams?: Record<string, string>;
     headers?: Record<string, string>;

@@ -3,12 +3,12 @@
   "info": {
     "title": "Distributed Document Delivery Relay API",
     "version": "1.0.0",
-    "description": "Portable zero-knowledge relay, directory service, blob store, and bidirectional thread API for Distributed Document Delivery v2 (/api/delivery/v1)."
+    "description": "Evaluation API for Sorane Send, a working prototype for cryptographic agility in distributed document delivery. Relay capabilities vary by adapter. Use synthetic documents and test credentials."
   },
   "servers": [
     {
       "url": "/api/delivery/v1",
-      "description": "Relative relay base path (Cloudflare Workers, Firebase Functions, or Government Cloud container)"
+      "description": "Relative base path for a relay evaluation deployment"
     }
   ],
   "components": {
@@ -31,6 +31,19 @@
       }
     },
     "schemas": {
+      "StorageBucketRegistration": {
+        "type": "object",
+        "required": ["label", "endpoint", "bucket", "region", "access_key_id", "secret_access_key"],
+        "properties": {
+          "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "endpoint": { "type": "string", "format": "uri" },
+          "bucket": { "type": "string" },
+          "region": { "type": "string" },
+          "force_path_style": { "type": "boolean", "default": true },
+          "access_key_id": { "type": "string", "writeOnly": true },
+          "secret_access_key": { "type": "string", "writeOnly": true }
+        }
+      },
       "ErrorResponse": {
         "type": "object",
         "required": ["error"],
@@ -283,6 +296,62 @@
         }
       }
     },
+    "/storage/buckets": {
+      "get": {
+        "summary": "List S3 profiles and default for the authenticated root identity",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "buckets and default_id. Profiles contain no credentials." },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "501": { "description": "custom_storage_not_configured" }
+        }
+      },
+      "post": {
+        "summary": "Register a private S3-compatible bucket",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StorageBucketRegistration" } } }
+        },
+        "responses": {
+          "201": { "description": "Created bucket profile. Credentials are omitted." },
+          "400": { "description": "invalid_json | invalid_storage_profile_or_limit" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "413": { "description": "payload_too_large" },
+          "501": { "description": "custom_storage_not_configured" }
+        }
+      },
+      "patch": {
+        "summary": "Set or clear the sender's default storage profile",
+        "description": "Supply storage_id or null to clear the default.",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Updated default" },
+          "400": { "description": "invalid_json | invalid_storage_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "404": { "description": "storage_not_found" },
+          "413": { "description": "payload_too_large" },
+          "501": { "description": "custom_storage_not_configured" }
+        }
+      },
+      "delete": {
+        "summary": "Disable a profile for new uploads while preserving access to existing blobs",
+        "description": "Supply storage_id in the JSON body.",
+        "security": [{ "DeliveryKeyChallenge": [] }],
+        "responses": {
+          "200": { "description": "Disabled profile" },
+          "400": { "description": "invalid_json | invalid_storage_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "404": { "description": "storage_not_found" },
+          "413": { "description": "payload_too_large" },
+          "501": { "description": "custom_storage_not_configured" }
+        }
+      }
+    },
     "/blobs/presign-upload": {
       "post": {
         "summary": "Issue S3-compatible Presigned PUT URL for direct client-to-storage encrypted blob upload (worker-bypassing)",
@@ -304,13 +373,15 @@
       "post": {
         "summary": "Initiate S3-compatible multipart upload with quota reservation",
         "security": [{ "DeliveryKeyChallenge": [] }],
-        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
+        "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce. Supply total_size_bytes in ciphertext bytes and optional part_size_bytes to reserve a fixed part layout. Custom storage requires this layout and accepts storage_id to select an active profile owned by the sender.",
         "responses": {
-          "200": { "description": "Multipart upload_id issued" },
-          "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes" },
+          "200": { "description": "Multipart upload_id issued with max_presign_parts when supported and part_grant for custom storage" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes | invalid_storage_id" },
           "401": { "description": "unauthorized | oid4vp_verification_failed" },
           "403": { "description": "oid4vp_required" },
-          "409": { "description": "blob_owned_by_another_key" },
+          "404": { "description": "storage_not_found" },
+          "409": { "description": "blob_owned_by_another_key | multipart_blob_already_reserved" },
+          "413": { "description": "payload_too_large" },
           "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
           "502": { "description": "s3_multipart_initiate_failed | s3_multipart_missing_upload_id" },
           "507": { "description": "blob_quota_exceeded | blob_store_full" }
@@ -319,14 +390,16 @@
     },
     "/blobs/multipart/presign-part": {
       "post": {
-        "summary": "Issue Presigned PUT URL for a single multipart upload part",
+        "summary": "Issue presigned PUT URLs for one or more multipart upload parts",
+        "description": "Send part_number, part_size_bytes and sha256_base64 at the top level, or send them in a parts array when the relay advertises max_presign_parts. Both forms include blob_id and upload_id. A custom upload can authenticate this operation with its short-lived part_grant in the body. A fresh key challenge can renew an expired grant.",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "responses": {
-          "200": { "description": "Presigned part PUT URL" },
-          "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id | invalid_part_number | invalid_size_bytes | invalid_sha256_base64" },
+          "200": { "description": "Presigned part PUT URL or ordered array of signed parts" },
+          "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id | invalid_multipart_parts | invalid_part_number | invalid_size_bytes | invalid_sha256_base64" },
           "401": { "description": "unauthorized" },
           "403": { "description": "forbidden" },
           "404": { "description": "blob_not_found" },
+          "409": { "description": "invalid_multipart_reservation | multipart_part_conflict" },
           "501": { "description": "s3_presign_not_configured" }
         }
       }
@@ -342,7 +415,8 @@
           "403": { "description": "forbidden" },
           "404": { "description": "blob_not_found" },
           "501": { "description": "s3_presign_not_configured" },
-          "502": { "description": "s3_multipart_complete_failed" }
+          "409": { "description": "invalid_multipart_reservation" },
+          "502": { "description": "s3_multipart_complete_failed | s3_multipart_complete_pending" }
         }
       }
     },
@@ -356,7 +430,8 @@
           "401": { "description": "unauthorized" },
           "403": { "description": "forbidden" },
           "404": { "description": "blob_not_found" },
-          "501": { "description": "s3_presign_not_configured" }
+          "501": { "description": "s3_presign_not_configured" },
+          "502": { "description": "s3_multipart_abort_failed" }
         }
       }
     },
@@ -378,7 +453,7 @@
     },
     "/blobs/{blob_id}": {
       "put": {
-        "summary": "Upload content-addressed encrypted blob (max 25 MiB per blob, 200 MiB per owner key)",
+        "summary": "Upload content-addressed encrypted blob (default 25 MiB per blob, 200 MiB per owner key)",
         "security": [{ "DeliveryKeyChallenge": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },

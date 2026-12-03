@@ -1,11 +1,35 @@
 # Send
 
-Send is the Sorane distributed document delivery relay and client protocol.
-The product overview and developer guides are available at
-[send.sorane.dev](https://send.sorane.dev). The relay implements `/api/delivery/v1`
-for signed endpoint manifests, recipient
-discovery, encrypted envelopes and blobs, and delivery threads. The client
-seals and opens encrypted documents.
+**English** · [日本語](docs/README-ja.md)
+
+**Sorane Send is a working prototype for cryptographic agility in distributed
+document delivery.** It is not production-ready. Use synthetic data and test
+keys when evaluating the public demo, clients, and relays.
+
+The prototype exercises algorithm selection across signed endpoint manifests,
+COSE envelopes, and relays. It uses X-Wing as the preferred key encapsulation
+mechanism, includes a P-256 fallback for recipients with only classical keys,
+and uses ES256 by default for signing. The TypeScript library exercises
+SLH-DSA and FN-DSA as experimental signature options. Algorithm availability
+varies by implementation. [Protocol design](docs/design/distributed-document-delivery.md)
+
+The relay implements `/api/delivery/v1` for signed endpoint manifests, recipient
+discovery, encrypted envelopes and blobs, and delivery threads.
+[Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/)
+
+## Validation status
+
+- Lean 4 checks selected protocol invariants in explicit models, including
+  algorithm selection, recipient binding, storage authorization, and byte
+  accounting. Cross-language and adapter tests exercise the implementations.
+- Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
+  Rust with a simulated S3 service. Android and Swift SDK tests, the Android
+  debug build, the iOS Simulator build, and the Web bucket selection screen
+  were checked.
+- Production readiness still requires independent security review,
+  physical-device transfer testing, 5 GB and 10 GB transfers against each
+  intended S3 provider, and operational validation of concurrent load,
+  failure recovery, and credential rotation.
 
 ## Local development
 
@@ -44,8 +68,58 @@ available.
 The Firebase adapter in [deploy/firebase](deploy/firebase) provides the relay
 and thread stores backed by Firestore. Firebase configuration is in
 [firebase.json](firebase.json). Initialize Firebase for a target project
-before deploying. This adapter uses the relay's in-memory blob store unless
-a persistent blob adapter is supplied.
+before deploying. This adapter stores blob metadata in Firestore and keeps direct-upload blob
+bytes in memory. Configure S3-compatible storage for persistent blob bytes.
+
+## Large files on S3-compatible storage
+
+The TypeScript relay can issue presigned URLs for an existing private S3-compatible
+bucket. Set `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
+`S3_SECRET_ACCESS_KEY`, and `S3_REGION` (the default is `auto`, suitable for R2).
+Path-style URLs are the default. Set `S3_FORCE_PATH_STYLE=false` for endpoints
+that use virtual-hosted bucket names. When sending from a browser, configure CORS
+for the application's origins and signed request headers, and expose `ETag` for
+multipart PUT responses. Configure a bucket lifecycle rule to abort incomplete
+multipart uploads left behind by interrupted clients.
+
+| TypeScript relay environment variable | Default | Applies to |
+| --- | ---: | --- |
+| `BLOB_MAX_DIRECT_BYTES` | 25 MiB | One direct relay PUT, buffered on upload |
+| `BLOB_MAX_PRESIGN_BYTES` | 5 GiB | One presigned PUT, capped at 5 GiB |
+| `BLOB_MAX_MULTIPART_BYTES` | 5 TiB | Declared size of a multipart ciphertext object |
+| `BLOB_MAX_BYTES_PER_KEY` | 200 MiB | Total recorded ciphertext bytes per sending key |
+| `BLOB_MAX_TOTAL_BYTES` | 10 GiB | Total reservations and local blobs for the Node container |
+
+Set limits in positive integer bytes. The multipart, per-key, and
+deployment-wide reservations apply alongside the provider's object and part
+limits. [Amazon S3 multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)
+· [Cloudflare R2 limits](https://developers.cloudflare.com/r2/platform/limits/)
+
+Enabling per-account buckets on Node or Cloudflare Workers sets the shared
+plaintext file limit to 10 MB and the default custom-bucket limit to 5 GB.
+Operators can enable 10 GB for buckets they have verified. These are configured
+limits. The adapter limits in the table apply independently.
+
+The TypeScript client `sealAndDeliverDocumentAuto` accepts a `Blob` or `File` as
+`source`, or a `ReadableStream<Uint8Array>` or byte iterable with its exact
+plaintext `size`. Multipart transfers from these inputs read and encrypt the
+source once. The receiver can use `downloadBlobToWritable` with the opened
+envelope's document ID and blob reference to incrementally validate and decrypt
+the download into a writable destination. Use an output that commits on close
+if partial data must stay unavailable. Use ciphertext chunks of at most 64 MiB
+when interoperating across SDKs. Multipart document
+delivery reserves a storage ID and puts the ciphertext digest in
+`BlobRef.cipher_sha256`. The encrypted envelope carries `blob_ref` at the
+top level and is submitted to the relay that issued the upload reservation.
+
+Android, SendKit, Rust, and Go support the same multipart format and bucket
+management API. Android, SwiftUI SendApp, and the web app can select and manage
+buckets, send attachments, and save downloads after verification. The Rust
+CLI exposes `send-file`, `save-file`, and `storage-*`. The TypeScript CLI
+exposes `file send`, `file save`, and `storage`.
+
+For per-account bucket registration, routing, and upload limits, see the
+[custom storage specification](docs/design/custom-s3-storage.md).
 
 ## Relay security settings
 

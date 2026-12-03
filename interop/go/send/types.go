@@ -360,17 +360,18 @@ func CanonicalSuccessionPayloadBytes(oldDID, newDID string, issuedAt int64) ([]b
 }
 
 type BlobRef struct {
-	BlobID      string `json:"blob_id"`
-	PlainSHA256 string `json:"plain_sha256"`
-	BlobKey     string `json:"blob_key"`
-	BlobIV      string `json:"blob_iv"`
-	Filename    string `json:"filename"`
-	MimeType    string `json:"mime_type"`
-	Size        int64  `json:"size"`
-	ChunkSize   *int64 `json:"chunk_size,omitempty"`
-	ChunkCount  *int64 `json:"chunk_count,omitempty"`
-	HostingMode string `json:"hosting_mode,omitempty"`
-	BlobURL     string `json:"blob_url,omitempty"`
+	BlobID       string `json:"blob_id"`
+	CipherSHA256 string `json:"cipher_sha256,omitempty"`
+	PlainSHA256  string `json:"plain_sha256"`
+	BlobKey      string `json:"blob_key"`
+	BlobIV       string `json:"blob_iv"`
+	Filename     string `json:"filename"`
+	MimeType     string `json:"mime_type"`
+	Size         int64  `json:"size"`
+	ChunkSize    *int64 `json:"chunk_size,omitempty"`
+	ChunkCount   *int64 `json:"chunk_count,omitempty"`
+	HostingMode  string `json:"hosting_mode,omitempty"`
+	BlobURL      string `json:"blob_url,omitempty"`
 }
 
 type ReceiptProof struct {

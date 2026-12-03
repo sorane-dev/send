@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
 import SendKit
+import UniformTypeIdentifiers
 
 @MainActor
 public final class SendViewModel: ObservableObject {
@@ -14,6 +15,9 @@ public final class SendViewModel: ObservableObject {
     @Published public var statusMessage: String?
     @Published public var errorMessage: String?
     @Published public var isBusy: Bool = false
+    @Published public var storageBuckets: StorageBuckets?
+    @Published public var selectedStorageId: String?
+    @Published public var downloadedAttachments: [String: URL] = [:]
 
     private let identityStore: IdentityStore
     private let tofuVaultStore: TofuVaultStore
@@ -110,6 +114,95 @@ public final class SendViewModel: ObservableObject {
             self.messageText = ""
             self.statusMessage = "Sent envelope \(res.envelopeId.prefix(12))..."
         }
+    }
+
+    public func sendAttachment(_ url: URL) async {
+        guard let identity else { return }
+        let recipient = recipientInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !recipient.isEmpty else { return }
+        await runTask("Sending attachment…") {
+            let useScope = url.startAccessingSecurityScopedResource()
+            defer { if useScope { url.stopAccessingSecurityScopedResource() } }
+            let key = await self.tofuVault.get(alias: recipient)?.keyHash ?? recipient
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            _ = try await self.makeClient().sendFile(sender: identity, recipientKeyHash: key, file: url,
+                                                     mimeType: mime, storageId: self.selectedStorageId)
+            self.statusMessage = "Attachment sent"
+        }
+    }
+
+    public func downloadAttachment(_ item: InboxItem) async {
+        guard let identity else { return }
+        await runTask("Downloading and verifying attachment…") {
+            let filename: String
+            switch item.payload.body {
+            case let .blob(ref): filename = ref.filename
+            case .inline: filename = item.payload.filename ?? "attachment.bin"
+            default: return
+            }
+            let sanitized = filename.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+            let name = sanitized.flatMap { [".", ".."].contains($0) ? nil : $0 } ?? "attachment.bin"
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let destination = directory.appendingPathComponent(name)
+            do {
+                switch item.payload.body {
+                case let .blob(ref):
+                    try await self.makeClient().downloadBlob(recipient: identity, blobRef: ref, docId: item.docId, destination: destination)
+                case let .inline(bytes):
+                    let base64 = bytes.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                    guard let data = Data(base64Encoded: base64 + String(repeating: "=", count: (4 - base64.count % 4) % 4)) else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    try data.write(to: destination, options: .atomic)
+                default: return
+                }
+                let previous = self.downloadedAttachments.updateValue(destination, forKey: item.envelopeId)
+                if let previous { try? FileManager.default.removeItem(at: previous.deletingLastPathComponent()) }
+                self.statusMessage = "Attachment verified"
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }
+    }
+
+    public func saveStorageBucket(_ registration: StorageBucketRegistration) async {
+        guard let identity else { return }
+        await runTask("Registering storage bucket…") {
+            _ = try await self.makeClient().registerStorageBucket(identity: identity, input: registration)
+            try await self.reloadStorageBuckets(identity)
+        }
+    }
+
+    public func loadStorageBuckets() async {
+        guard let identity else { return }
+        await runTask("Loading storage buckets…") { try await self.reloadStorageBuckets(identity) }
+    }
+
+    public func setDefaultStorageBucket(_ id: String?) async {
+        guard let identity else { return }
+        await runTask("Updating default bucket…") {
+            try await self.makeClient().setDefaultStorageBucket(identity: identity, id: id)
+            try await self.reloadStorageBuckets(identity)
+        }
+    }
+
+    public func disableStorageBucket(_ id: String) async {
+        guard let identity else { return }
+        await runTask("Disabling storage bucket…") {
+            try await self.makeClient().disableStorageBucket(identity: identity, id: id)
+            try await self.reloadStorageBuckets(identity)
+        }
+    }
+
+    private func reloadStorageBuckets(_ identity: SendIdentity) async throws {
+        let buckets = try await makeClient().storageBuckets(identity: identity)
+        storageBuckets = buckets
+        if let id = selectedStorageId, !buckets.buckets.contains(where: { $0.id == id && $0.active }) {
+            selectedStorageId = nil
+        }
+        statusMessage = "Storage buckets updated"
     }
 
     public func refreshInbox() async {

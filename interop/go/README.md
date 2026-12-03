@@ -4,6 +4,19 @@ Independent, minimal-dependency Go 1.24+ implementation of the **Sorane Send v2*
 cryptographic envelope protocol and Relay API (`/api/delivery/v1`) client, built to
 verify specification portability and cross-language interoperability.
 
+This client is part of the Sorane Send cryptographic agility working prototype.
+Evaluate it with synthetic documents and test credentials.
+[Validation status](../../README.md#validation-status)
+
+## File transfers
+
+`Client.SendFile` accepts an `io.Reader` and the exact plaintext size.
+`Client.DownloadBlobToWriter` verifies chunks and both final hashes. Write to
+a temporary destination and publish the file after the method succeeds.
+`StorageBuckets`, `RegisterStorageBucket`, `SetDefaultStorageBucket`, and
+`DisableStorageBucket` manage per-account buckets on Node and Cloudflare
+Worker relays. [Storage specification](../../docs/design/custom-s3-storage.md)
+
 ## Cryptography & Dependencies
 
 All cryptographic primitives use **Go 1.24 standard library packages only** (zero

@@ -1,6 +1,10 @@
 package dev.sorane.send.app
 
 import android.net.Uri
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
+import dev.sorane.send.StorageBucketRegistration
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,6 +76,7 @@ import dev.sorane.send.InboxItem
 fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
     val state by viewModel.uiState.collectAsState()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showStorage by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(state.statusMessage, state.errorMessage) {
@@ -82,6 +87,8 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
         }
     }
 
+    if (showStorage) StorageBucketDialog(state, viewModel) { showStorage = false }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -89,7 +96,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                 actions = {
                     if (selectedTab == 0) {
                         IconButton(onClick = { viewModel.refreshInbox() }) {
-                            Icon(Icons.Default.Refresh, contentDescription = "受信トレイを更新")
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh inbox")
                         }
                     }
                 },
@@ -102,19 +109,19 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Default.Inbox, contentDescription = null) },
-                    label = { Text("受信") },
+                    label = { Text("Inbox") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null) },
-                    label = { Text("送信") },
+                    label = { Text("Send") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Icon(Icons.Default.Key, contentDescription = null) },
-                    label = { Text("本人情報") },
+                    label = { Text("Identity") },
                 )
             }
         },
@@ -132,6 +139,8 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                 0 -> InboxTab(
                     items = state.inbox,
                     ackedIds = state.ackedIds,
+                    savedIds = state.savedAttachments,
+                    onSave = viewModel::saveAttachment,
                     onRefresh = { viewModel.refreshInbox() },
                     onAck = { viewModel.ackEnvelope(it) },
                     onPresentOid4vp = { senderDid, reqJson ->
@@ -141,7 +150,8 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                 1 -> SendTab(
                     state = state,
                     onSendText = { to, msg -> viewModel.sendText(to, msg) },
-                    onSendFile = { to, uri -> viewModel.sendUriAttachment(to, uri) },
+                    onSendFile = viewModel::sendUriAttachment,
+                    onStorage = { showStorage = true; viewModel.loadStorageBuckets() },
                 )
                 2 -> IdentityTab(
                     state = state,
@@ -159,10 +169,18 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
 private fun InboxTab(
     items: List<InboxItem>,
     ackedIds: Set<String>,
+    savedIds: Set<String>,
+    onSave: (InboxItem, Uri) -> Unit,
     onRefresh: () -> Unit,
     onAck: (String) -> Unit,
     onPresentOid4vp: (String, String) -> Unit,
 ) {
+    var pendingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val item = items.find { it.envelopeId == pendingId }
+        if (item != null && uri != null) onSave(item, uri)
+        pendingId = null
+    }
     if (items.isEmpty()) {
         Column(
             modifier = Modifier
@@ -171,12 +189,12 @@ private fun InboxTab(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("受信したメッセージはありません", style = MaterialTheme.typography.titleMedium)
+            Text("Your inbox is empty", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             Button(onClick = onRefresh) {
                 Icon(Icons.Default.Refresh, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("受信トレイを更新")
+                Text("Refresh inbox")
             }
         }
         return
@@ -225,8 +243,19 @@ private fun InboxTab(
                     ) {
                         if (item.payload.kind == "oid4vp.request" && payloadBody is DeliveryBody.Text) {
                             Button(onClick = { onPresentOid4vp(item.senderDid, payloadBody.text) }) {
-                                Text("デジタル資格情報を提示")
+                                Text("Present digital credential")
                             }
+                        }
+                        val filename = when (payloadBody) {
+                            is DeliveryBody.Blob -> payloadBody.blobRef.filename
+                            is DeliveryBody.Inline -> item.payload.filename ?: "attachment.bin"
+                            else -> null
+                        }
+                        if (filename != null) {
+                            OutlinedButton(onClick = {
+                                pendingId = item.envelopeId
+                                savePicker.launch(filename.substringAfterLast('/').substringAfterLast('\\').ifBlank { "attachment.bin" })
+                            }) { Text("Save") }
                         }
                         if (isAcked) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -236,11 +265,11 @@ private fun InboxTab(
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("受領済み", style = MaterialTheme.typography.labelLarge)
+                                Text("Acknowledged", style = MaterialTheme.typography.labelLarge)
                             }
                         } else {
-                            OutlinedButton(onClick = { onAck(item.envelopeId) }) {
-                                Text("受領通知を送る")
+                            OutlinedButton(onClick = { onAck(item.envelopeId) }, enabled = filename == null || item.envelopeId in savedIds) {
+                                Text("Acknowledge")
                             }
                         }
                     }
@@ -254,16 +283,18 @@ private fun InboxTab(
 private fun SendTab(
     state: SendUiState,
     onSendText: (String, String) -> Unit,
-    onSendFile: (String, Uri) -> Unit,
+    onSendFile: (String, Uri, String?) -> Unit,
+    onStorage: () -> Unit,
 ) {
     var recipient by rememberSaveable { mutableStateOf("") }
     var messageText by rememberSaveable { mutableStateOf("") }
+    var storageId by rememberSaveable(state.relayUrl) { mutableStateOf<String?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
     ) { uri: Uri? ->
         if (uri != null && recipient.isNotBlank()) {
-            onSendFile(recipient, uri)
+            onSendFile(recipient, uri, storageId?.takeIf { id -> state.buckets?.buckets?.any { it.id == id && it.active } == true })
         }
     }
 
@@ -277,13 +308,22 @@ private fun SendTab(
         OutlinedTextField(
             value = recipient,
             onValueChange = { recipient = it },
-            label = { Text("宛先（鍵ハッシュ・別名・web:ドメイン）") },
+            label = { Text("Recipient (key hash, alias, or web:domain)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
 
+        OutlinedButton(onClick = onStorage, enabled = !state.isLoading) { Text("Manage S3 buckets") }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AssistChip(onClick = { storageId = null }, label = { Text(if (storageId == null) "✓ Default" else "Default") })
+            state.buckets?.buckets?.filter { it.active }?.forEach { bucket ->
+                AssistChip(onClick = { storageId = bucket.id },
+                    label = { Text(if (storageId == bucket.id) "✓ ${bucket.label}" else bucket.label) })
+            }
+        }
+
         if (state.tofuEntries.isNotEmpty()) {
-            Text("登録済みの宛先", style = MaterialTheme.typography.labelMedium)
+            Text("Saved recipients", style = MaterialTheme.typography.labelMedium)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -302,7 +342,7 @@ private fun SendTab(
         OutlinedTextField(
             value = messageText,
             onValueChange = { messageText = it },
-            label = { Text("暗号化するメッセージ") },
+            label = { Text("Message to encrypt") },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(160.dp),
@@ -319,7 +359,7 @@ private fun SendTab(
             ) {
                 Icon(Icons.Default.AttachFile, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("ファイルを送る")
+                Text("Send file")
             }
             Button(
                 onClick = {
@@ -331,7 +371,7 @@ private fun SendTab(
             ) {
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("メッセージを送る")
+                Text("Send message")
             }
         }
     }
@@ -362,7 +402,7 @@ private fun IdentityTab(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("暗号鍵（ES256 + X-Wing）", style = MaterialTheme.typography.titleSmall)
+                Text("Keys (ES256 + X-Wing)", style = MaterialTheme.typography.titleSmall)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "KeyHash: ${state.keyHash}",
@@ -391,7 +431,7 @@ private fun IdentityTab(
         OutlinedTextField(
             value = relayInput,
             onValueChange = { relayInput = it },
-            label = { Text("リレーの URL") },
+            label = { Text("Relay URL") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
@@ -400,14 +440,14 @@ private fun IdentityTab(
                 onClick = { onUpdateRelay(relayInput) },
                 modifier = Modifier.weight(1f),
             ) {
-                Text("リレーを保存")
+                Text("Save relay")
             }
             Button(
                 onClick = onPublishManifest,
                 enabled = !state.isLoading,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("宛先情報を公開")
+                Text("Publish manifest")
             }
         }
 
@@ -416,23 +456,23 @@ private fun IdentityTab(
         PhysicalCardPanel(activity)
         val uriHandler = LocalUriHandler.current
         TextButton(onClick = { uriHandler.openUri("https://send.sorane.dev/android/privacy/") }) {
-            Text("プライバシーポリシー")
+            Text("Privacy policy")
         }
 
         HorizontalDivider()
 
-        Text("宛先検索用の別名", style = MaterialTheme.typography.titleSmall)
+        Text("Discovery alias", style = MaterialTheme.typography.titleSmall)
         OutlinedTextField(
             value = aliasInput,
             onValueChange = { aliasInput = it },
-            label = { Text("別名（例 alice）") },
+            label = { Text("Alias (e.g. alice)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
         OutlinedTextField(
             value = displayNameInput,
             onValueChange = { displayNameInput = it },
-            label = { Text("表示名（任意）") },
+            label = { Text("Display name (optional)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
@@ -441,7 +481,55 @@ private fun IdentityTab(
             enabled = aliasInput.isNotBlank() && !state.isLoading,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("別名を登録")
+            Text("Register alias")
         }
     }
+}
+
+@Composable
+private fun StorageBucketDialog(state: SendUiState, viewModel: SendViewModel, onClose: () -> Unit) {
+    var label by remember { mutableStateOf("") }
+    var endpoint by remember { mutableStateOf("") }
+    var bucket by remember { mutableStateOf("") }
+    var region by remember { mutableStateOf("") }
+    var accessKey by remember { mutableStateOf("") }
+    var secretKey by remember { mutableStateOf("") }
+    var pathStyle by remember { mutableStateOf(true) }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("S3 buckets") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.buckets?.buckets?.filter { it.active }?.forEach { profile ->
+                    Text("${profile.label} · ${profile.maxFileBytes / 1_000_000_000} GB")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(enabled = !state.isLoading && state.buckets?.defaultId != profile.id,
+                            onClick = { viewModel.setDefaultStorageBucket(profile.id) }) { Text("Set as default") }
+                        OutlinedButton(enabled = !state.isLoading,
+                            onClick = { viewModel.disableStorageBucket(profile.id) }) { Text("Disable") }
+                    }
+                }
+                if (state.buckets?.defaultId != null) {
+                    OutlinedButton(enabled = !state.isLoading,
+                        onClick = { viewModel.setDefaultStorageBucket(null) }) { Text("Clear default") }
+                }
+                OutlinedTextField(label, { label = it }, label = { Text("Display name") })
+                OutlinedTextField(endpoint, { endpoint = it }, label = { Text("HTTPS endpoint") })
+                OutlinedTextField(bucket, { bucket = it }, label = { Text("Bucket name") })
+                OutlinedTextField(region, { region = it }, label = { Text("Region") })
+                OutlinedTextField(accessKey, { accessKey = it }, label = { Text("Access key") })
+                OutlinedTextField(secretKey, { secretKey = it }, label = { Text("Secret access key") },
+                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                androidx.compose.material3.FilterChip(selected = pathStyle, onClick = { pathStyle = !pathStyle },
+                    label = { Text("Use path-style signing") })
+                Button(enabled = !state.isLoading && listOf(label, endpoint, bucket, region, accessKey, secretKey).all { it.isNotBlank() },
+                    onClick = {
+                        viewModel.addStorageBucket(StorageBucketRegistration(label, endpoint, bucket, region, pathStyle, accessKey, secretKey))
+                        accessKey = ""
+                        secretKey = ""
+                    }) { Text("Register") }
+            }
+        },
+        confirmButton = { OutlinedButton(onClick = onClose) { Text("Close") } },
+    )
 }

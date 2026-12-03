@@ -28,6 +28,25 @@ class SendClientTest {
     }
 
     @Test
+    fun downloadVerifiesMultipleChunksWithSeparateStorageId() = runTest {
+        val client = SendClient(server.url("/").toString())
+        val identity = SendIdentity.generate()
+        val docId = "android-blob"
+        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 4uL)
+        val first = cipher.encryptChunk("abcd".encodeToByteArray(), false)
+        val second = cipher.encryptChunk("ef".encodeToByteArray(), true)
+        val hashed = kotlinx.serialization.json.Json.decodeFromString<BlobRef>(cipher.finish("data.bin", "application/octet-stream"))
+        cipher.close()
+        val reference = hashed.copy(blobId = "ac".repeat(32), cipherSha256 = hashed.blobId)
+        server.enqueue(MockResponse().setBody("""{"nonce":"test-nonce"}"""))
+        server.enqueue(MockResponse().setBody("""{"download_url":"${server.url("/encrypted")}"}"""))
+        server.enqueue(MockResponse().setChunkedBody(okio.Buffer().write(first).write(second), 3))
+        val output = java.io.ByteArrayOutputStream()
+        client.downloadBlobTo(identity, reference, docId, output)
+        assertEquals("abcdef", output.toString(Charsets.UTF_8.name()))
+    }
+
+    @Test
     fun endToEndSendAndFetchInboxWithRealCryptoFfi() = runTest {
         val manifests = mutableMapOf<String, String>()
         var storedEnvelopeBytes: ByteArray? = null
