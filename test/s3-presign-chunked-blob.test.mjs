@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   IncrementalSha256,
+  createSignedManifest,
   decryptBlobBytes,
   decryptBlobChunks,
   didJwkFromPublicJwk,
   encryptBlobBytes,
   encryptBlobChunks,
+  generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
 } from '../protocol/delivery-envelope.js';
@@ -15,14 +17,19 @@ import {
   ackInboxEnvelopes,
   buildChallengeHeaders,
   downloadEncryptedBlobViaPresign,
+  downloadBlobToWritable,
+  requestStorageBuckets,
+  sealAndDeliverDocumentAuto,
   uploadEncryptedBlobChunksViaMultipart,
   uploadEncryptedBlobViaPresign,
 } from '../protocol/delivery-client.js';
 import {
   createMemoryBlobStore,
   createMemoryDeliveryRelayStore,
+  deliveryRelayOptionsFromEnv,
   dispatchDeliveryRelay,
 } from '../worker/delivery-relay.js';
+import { configureCustomStorage } from '../worker/custom-storage.js';
 import { presignS3Url } from '../worker/s3-presign.js';
 
 test('IncrementalSha256 matches FIPS 180-4 vectors across arbitrary chunk boundaries', async () => {
@@ -159,10 +166,14 @@ test('AWS SigV4 presignS3Url produces valid query-authenticated URL with checksu
   assert.match(parsed.searchParams.get('X-Amz-Signature') ?? '', /^[a-f0-9]{64}$/);
 });
 
-function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
+function createMockS3AndRelayFetch(store, blobStore, s3Presign, options = {}) {
   const s3Objects = new Map();
   const multipartUploads = new Map();
+  const objectMetadata = new Map();
   const s3DeletedKeys = [];
+  const presignBatches = [];
+  const presignRequests = [];
+  const partAttempts = new Map();
   let uploadSeq = 0;
 
   const s3Origin = new URL(s3Presign.endpoint).origin;
@@ -172,10 +183,10 @@ function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
     const url = new URL(req.url);
 
     if (url.origin === s3Origin) {
-      const key = url.pathname.replace(new RegExp(`^/${s3Presign.bucket}/`), '');
+      const key = options.allBuckets ? url.pathname.slice(1) : url.pathname.replace(new RegExp(`^/${s3Presign.bucket}/`), '');
       if (req.method === 'POST' && url.searchParams.has('uploads')) {
         const uploadId = `up-${++uploadSeq}`;
-        multipartUploads.set(uploadId, { key, parts: new Map() });
+        multipartUploads.set(uploadId, { key, parts: new Map(), blobId: req.headers.get('x-amz-meta-sorane-blob-id') });
         return new Response(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`, {
           status: 200,
           headers: { 'content-type': 'application/xml' },
@@ -187,13 +198,25 @@ function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
         const buf = new Uint8Array(await req.arrayBuffer());
         const up = multipartUploads.get(uploadId);
         if (!up) return new Response('NoSuchUpload', { status: 404 });
+        const previous = partAttempts.get(partNumber);
+        partAttempts.set(partNumber, buf);
+        if (options.failFirstPart && partNumber === 1 && !previous) {
+          await options.onFirstPart?.(presignRequests[0].body);
+          return new Response(null, { status: 503 });
+        }
+        if (previous) assert.deepEqual(buf, previous);
         up.parts.set(partNumber, buf);
         return new Response('', { status: 200, headers: { etag: `"etag-${partNumber}"` } });
+      }
+      if (req.method === 'DELETE' && url.searchParams.has('uploadId')) {
+        const aborted = multipartUploads.delete(url.searchParams.get('uploadId'));
+        return new Response(null, { status: aborted ? 204 : 404 });
       }
       if (req.method === 'POST' && url.searchParams.has('uploadId')) {
         const uploadId = url.searchParams.get('uploadId');
         const up = multipartUploads.get(uploadId);
         if (!up) return new Response('NoSuchUpload', { status: 404 });
+        if (options.failComplete) return new Response('<Error><Code>InternalError</Code></Error>');
         const ordered = Array.from(up.parts.entries()).sort((a, b) => a[0] - b[0]);
         const total = ordered.reduce((acc, [, b]) => acc + b.byteLength, 0);
         const combined = new Uint8Array(total);
@@ -203,7 +226,9 @@ function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
           off += b.byteLength;
         }
         s3Objects.set(up.key, combined);
+        if (up.blobId) objectMetadata.set(up.key, up.blobId);
         multipartUploads.delete(uploadId);
+        if (options.loseCompleteResponse) return new Response(null, { status: 503 });
         return new Response('<CompleteMultipartUploadResult/>', { status: 200 });
       }
       if (req.method === 'PUT') {
@@ -220,6 +245,14 @@ function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
         s3Objects.set(key, buf);
         return new Response('', { status: 200 });
       }
+      if (req.method === 'HEAD') {
+        const obj = s3Objects.get(key);
+        const blobId = objectMetadata.get(key);
+        return obj ? new Response(null, { headers: {
+          'content-length': String(obj.byteLength),
+          ...(blobId ? { 'x-amz-meta-sorane-blob-id': blobId } : {}),
+        } }) : new Response(null, { status: 404 });
+      }
       if (req.method === 'GET') {
         const obj = s3Objects.get(key);
         if (!obj) return new Response('NoSuchKey', { status: 404 });
@@ -228,21 +261,27 @@ function createMockS3AndRelayFetch(store, blobStore, s3Presign) {
       if (req.method === 'DELETE') {
         s3Objects.delete(key);
         s3DeletedKeys.push(key);
-        return new Response('', { status: 204 });
+        return new Response(null, { status: 204 });
       }
     }
 
+    if (url.pathname.endsWith('/multipart/presign-part')) {
+      const body = await req.clone().json();
+      presignBatches.push(body.parts?.length ?? 1);
+      presignRequests.push({ body, headers: req.headers });
+    }
     const res = await dispatchDeliveryRelay(req, store, {
       blobStore,
       s3Presign,
       fetchImpl,
       maxBlobBytesPerKey: 256 * 1024,
+      ...options.relay,
     });
     assert.ok(res, `Unhandled route: ${req.url}`);
     return res;
   };
 
-  return { fetchImpl, s3Objects, s3DeletedKeys };
+  return { fetchImpl, s3Objects, s3DeletedKeys, presignBatches, presignRequests, multipartUploads };
 }
 
 test('S3 presigned upload/download enforces key ownership, recipient authorization, quota, and S3 cleanup on ACK', async () => {
@@ -394,4 +433,229 @@ test('Container createFileBlobStore supports reserveBlob, getBlobMeta, quota enf
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Auto delivery reads a non-replayable stream once and verifies a fragmented download before closing', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const blobStore = createMemoryBlobStore();
+  const s3 = createMockS3AndRelayFetch(store, blobStore, {
+    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'send-blobs',
+    accessKeyId: 'test-key', secretAccessKey: 'test-secret',
+  });
+  const sender = await generateSigningKeyPair();
+  const recipient = await generateSigningKeyPair();
+  const encryption = await generateEncryptionKeyPair();
+  const relay = { priority: 1, url: 'https://relay.mock.local/api/delivery/v1', provider: 'cloudflare' };
+  const plaintext = Uint8Array.from({ length: 53 }, (_, index) => index);
+  let opened = 0;
+  let offset = 0;
+  const sent = await sealAndDeliverDocumentAuto({
+    senderPrivateJwk: sender.privateJwk,
+    senderPublicJwk: sender.publicJwk,
+    recipientManifest: await createSignedManifest({
+      rootPrivateJwk: recipient.privateJwk,
+      rootPublicJwk: recipient.publicJwk,
+      encryptionKeys: [{ id: encryption.id, alg: encryption.alg, publicKeyJwk: encryption.publicJwk }],
+      relays: [relay],
+      seq: 1,
+    }),
+    docId: 'streaming', filename: 'stream.bin', mimeType: 'application/octet-stream',
+    source: () => {
+      assert.equal(++opened, 1);
+      return new ReadableStream({
+        pull(controller) {
+          if (offset === plaintext.length) return controller.close();
+          const end = Math.min(offset + 7, plaintext.length);
+          controller.enqueue(plaintext.subarray(offset, end));
+          offset = end;
+        },
+      }, { highWaterMark: 0 });
+    },
+    size: plaintext.length,
+    chunkSize: 10,
+    concurrency: 3,
+  }, { fetchImpl: s3.fetchImpl });
+  const ref = sent.blobRef;
+  assert.equal(sent.tier, 'multipart');
+  assert.equal(opened, 1);
+  assert.deepEqual(s3.presignBatches, [3, 3]);
+  assert.notEqual(ref.blob_id, ref.cipher_sha256);
+  assert.equal(ref.cipher_sha256, new IncrementalSha256().update(s3.s3Objects.get(`blobs/${ref.blob_id}`)).digestHex());
+
+  const options = {
+    auth: { rootPrivateJwk: recipient.privateJwk, rootPublicJwk: recipient.publicJwk },
+    fetchImpl: async (input, init) => {
+      if (new URL(input).origin !== 'https://s3.mock.local') return s3.fetchImpl(input, init);
+      const encrypted = s3.s3Objects.get(`blobs/${ref.blob_id}`);
+      let offset = 0;
+      const response = new Response(new ReadableStream({
+        pull(controller) {
+          if (offset === encrypted.length) return controller.close();
+          const end = Math.min(offset + 7, encrypted.length);
+          controller.enqueue(encrypted.subarray(offset, end));
+          offset = end;
+        },
+      }));
+      response.arrayBuffer = () => assert.fail('Chunked download must stream the body');
+      return response;
+    },
+  };
+  const chunks = [];
+  let closed = false;
+  await downloadBlobToWritable([relay], ref, 'streaming', new WritableStream({
+    write(chunk) { chunks.push(chunk); },
+    close() { closed = true; },
+  }), options);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(plaintext));
+  assert.ok(closed);
+
+  let aborted = false;
+  await assert.rejects(downloadBlobToWritable([relay], { ...ref, cipher_sha256: '0'.repeat(64) }, 'streaming',
+    new WritableStream({
+      abort() { aborted = true; },
+      close() { assert.fail('An unverified stream must not close the destination'); },
+    }), options), /Encrypted blob hash mismatch/);
+  assert.ok(aborted);
+});
+
+test('Multipart limits reject before storage and upload errors abort the reservation', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const blobStore = createMemoryBlobStore();
+  const s3 = createMockS3AndRelayFetch(store, blobStore, {
+    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'send-blobs',
+    accessKeyId: 'test-key', secretAccessKey: 'test-secret',
+  }, {
+    failComplete: true,
+    relay: deliveryRelayOptionsFromEnv({ BLOB_MAX_MULTIPART_BYTES: '100', BLOB_MAX_BYTES_PER_KEY: '1000' }),
+  });
+  const sender = await generateSigningKeyPair();
+  const relay = { priority: 1, url: 'https://relay.mock.local/api/delivery/v1', provider: 'cloudflare' };
+  const options = {
+    fetchImpl: s3.fetchImpl,
+    auth: { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
+    singlePass: true,
+  };
+  const meta = { docId: 'failed-stream', filename: 'stream.bin', mimeType: 'application/octet-stream' };
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, () => {
+    assert.fail('The source should stay unopened when the relay rejects the declared size');
+  }, { ...meta, totalPlainBytesEstimate: 100 }, options), /initiate failed: 413/);
+
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, new Blob([new Uint8Array(30)]),
+    { ...meta, totalPlainBytesEstimate: 31 }, options), /shorter than its declared size/);
+  assert.equal(s3.multipartUploads.size, 0);
+
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, new Blob([new Uint8Array(30)]),
+    { ...meta, totalPlainBytesEstimate: 30 }, options), /complete failed: 502/);
+  assert.equal(s3.multipartUploads.size, 0);
+  assert.equal(s3.s3Objects.size, 0);
+});
+
+test('Custom buckets are account-scoped, pin routing through default changes, and reuse part authentication', async () => {
+  const records = new Map();
+  const key = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  const customStorage = configureCustomStorage({
+    S3_CUSTOM_STORAGE_KEY: key,
+    S3_CUSTOM_ENDPOINTS: 'https://s3.mock.local',
+    S3_CUSTOM_VERIFIED_10GB_BUCKETS: 'https://s3.mock.local/second-bucket',
+  }, {
+    async read(scope) { return records.get(scope) ?? null; },
+    async write(scope, expected, json) {
+      if ((records.get(scope)?.revision ?? 0) !== expected) return false;
+      records.set(scope, { revision: expected + 1, json });
+      return true;
+    },
+  });
+  const relay = { priority: 1, url: 'https://relay.mock.local/api/delivery/v1', provider: 'cloudflare' };
+  const blobStore = createMemoryBlobStore(24_000_000_000);
+  const s3 = createMockS3AndRelayFetch(createMemoryDeliveryRelayStore(), blobStore, {
+    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'shared',
+    accessKeyId: 'test-key', secretAccessKey: 'test-secret',
+  }, {
+    allBuckets: true,
+    failFirstPart: true,
+    loseCompleteResponse: true,
+    relay: { customStorage, s3Presign: undefined, maxBlobBytesPerKey: undefined },
+    async onFirstPart(body) {
+      const changed = await s3.fetchImpl(`${relay.url}/blobs/multipart/presign-part`, {
+        method: 'POST',
+        body: JSON.stringify({ ...body, parts: [{
+          ...body.parts[0], sha256_base64: Buffer.alloc(32).toString('base64'),
+        }] }),
+      });
+      assert.equal(changed.status, 409);
+      const wrongUpload = await s3.fetchImpl(`${relay.url}/blobs/multipart/presign-part`, {
+        method: 'POST', body: JSON.stringify({ ...body, upload_id: 'wrong-upload-id' }),
+      });
+      assert.equal(wrongUpload.status, 401);
+    },
+  });
+
+  const [sender, recipient, stranger] = await Promise.all(Array.from({ length: 3 }, async () => {
+    const pair = await generateSigningKeyPair();
+    return { rootPrivateJwk: pair.privateJwk, rootPublicJwk: pair.publicJwk };
+  }));
+  const options = { auth: sender, fetchImpl: s3.fetchImpl };
+  const recipientBucket = await keyHashFromDid(didJwkFromPublicJwk(recipient.rootPublicJwk));
+  const registration = {
+    label: 'First', endpoint: 'https://s3.mock.local', bucket: 'first-bucket', region: 'auto',
+    access_key_id: 'first-key', secret_access_key: 'first-secret',
+  };
+  const { bucket: first } = await requestStorageBuckets(relay, { method: 'POST', body: registration }, options);
+  const { bucket: second } = await requestStorageBuckets(relay, {
+    method: 'POST', body: { ...registration, label: 'Second', bucket: 'second-bucket' },
+  }, options);
+  assert.equal(first.maxFileBytes, 5_000_000_000);
+  assert.equal(second.maxFileBytes, 10_000_000_000);
+  assert.doesNotMatch(JSON.stringify([...records.values()]), /first-secret|first-key/);
+  assert.doesNotMatch(JSON.stringify(first), /credentials|first-secret|first-key/);
+  const strangerOptions = { fetchImpl: s3.fetchImpl, auth: stranger };
+  assert.deepEqual(await requestStorageBuckets(relay, { method: 'GET' }, strangerOptions), { buckets: [], default_id: null });
+  await assert.rejects(requestStorageBuckets(relay, { method: 'PATCH', body: { storage_id: first.id } }, strangerOptions), /404/);
+  await requestStorageBuckets(relay, { method: 'PATCH', body: { storage_id: first.id } }, options);
+
+  const data = new Uint8Array(35).fill(71);
+  const meta = { docId: 'pinned', filename: 'stream.bin', mimeType: 'application/octet-stream',
+    totalPlainBytesEstimate: data.length, chunkSize: 10 };
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, [data], meta,
+    { ...strangerOptions, storageBucketId: first.id }), /initiate failed: 404/);
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, () => {
+    assert.fail('Read occurred before storage admission');
+  }, { ...meta, totalPlainBytesEstimate: 10_000_001, chunkSize: 5 * 1024 * 1024 },
+    { ...strangerOptions, singlePass: true }), /initiate failed: 413/);
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, () => {
+    assert.fail('Read occurred before storage admission');
+  }, { ...meta, totalPlainBytesEstimate: 5_000_000_001, chunkSize: 32 * 1024 * 1024 },
+    { ...options, storageBucketId: first.id }), /initiate failed: 413/);
+
+  // Admit the 10 GB layout without allocating the file. An empty producer then exercises authenticated abort.
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, () => [],
+    { ...meta, totalPlainBytesEstimate: 10_000_000_000, chunkSize: 32 * 1024 * 1024 },
+    { ...options, storageBucketId: second.id }), /shorter than its declared size/);
+  assert.equal(s3.multipartUploads.size, 0);
+  await assert.rejects(uploadEncryptedBlobChunksViaMultipart(relay, () => {
+    assert.fail('Read occurred before storage admission');
+  }, { ...meta, totalPlainBytesEstimate: 10_000_000_001, chunkSize: 32 * 1024 * 1024 },
+    { ...options, storageBucketId: second.id }), /initiate failed: 413/);
+
+  const ref = await uploadEncryptedBlobChunksViaMultipart(relay, [data], meta,
+    { ...options, storageBucketId: 'default', recipientBuckets: [recipientBucket] });
+  const path = `first-bucket/blobs/${ref.blob_id}`;
+  assert.ok(s3.s3Objects.has(path));
+  assert.ok(s3.presignRequests.every(({ body, headers }) => body.part_grant && !headers.has('x-delivery-nonce')));
+  await requestStorageBuckets(relay, { method: 'PATCH', body: { storage_id: second.id } }, options);
+  await requestStorageBuckets(relay, { method: 'DELETE', body: { storage_id: first.id } }, options);
+
+  const chunks = [];
+  await downloadBlobToWritable([relay], ref, meta.docId, new WritableStream({
+    write(chunk) { chunks.push(chunk); },
+  }), { fetchImpl: s3.fetchImpl, auth: recipient });
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(data));
+  await assert.rejects(downloadBlobToWritable([relay], ref, meta.docId,
+    new WritableStream(), strangerOptions), /Unable to download/);
+
+  const headers = await buildChallengeHeaders(sender.rootPrivateJwk, sender.rootPublicJwk, relay.url, s3.fetchImpl);
+  const deleted = await s3.fetchImpl(`${relay.url}/blobs/${ref.blob_id}`, { method: 'DELETE', headers });
+  assert.equal(deleted.status, 200);
+  assert.ok(s3.s3DeletedKeys.includes(path));
+  assert.equal(s3.s3Objects.has(path), false);
 });

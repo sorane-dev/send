@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import SwiftUI
+import UniformTypeIdentifiers
 import SendKit
 
 public struct SendAppScreen: View {
     @ObservedObject var viewModel: SendViewModel
+    @State private var showFilePicker = false
+    @State private var showStorage = false
 
     public init(viewModel: SendViewModel) {
         self.viewModel = viewModel
@@ -50,6 +53,19 @@ public struct SendAppScreen: View {
                         Task { await viewModel.sendTextMessage() }
                     }
                     .disabled(viewModel.isBusy || viewModel.identity == nil)
+                    Picker("Attachment storage", selection: $viewModel.selectedStorageId) {
+                        Text("Default").tag(String?.none)
+                        ForEach(viewModel.storageBuckets?.buckets.filter(\.active) ?? []) { profile in
+                            Text(profile.label).tag(Optional(profile.id))
+                        }
+                    }
+                    Button("Send Attachment…") { showFilePicker = true }
+                        .disabled(viewModel.isBusy || viewModel.identity == nil || viewModel.recipientInput.isEmpty)
+                    Button("Manage S3 Buckets") {
+                        showStorage = true
+                        Task { await viewModel.loadStorageBuckets() }
+                    }
+                    .disabled(viewModel.isBusy || viewModel.identity == nil)
                 }
 
                 Section("Inbox (\(viewModel.inbox.count))") {
@@ -80,9 +96,20 @@ public struct SendAppScreen: View {
                             case let .json(type):
                                 Text("Payload: \(type)")
                             }
+                            if isAttachment(item) {
+                                if let file = viewModel.downloadedAttachments[item.envelopeId] {
+                                    ShareLink("Save or Share", item: file)
+                                } else {
+                                    Button("Download Attachment") {
+                                        Task { await viewModel.downloadAttachment(item) }
+                                    }
+                                    .disabled(viewModel.isBusy)
+                                }
+                            }
                             Button("Acknowledge") {
                                 Task { await viewModel.ackItem(item) }
                             }
+                            .disabled(isAttachment(item) && viewModel.downloadedAttachments[item.envelopeId] == nil)
                             .font(.caption)
                         }
                         .padding(.vertical, 4)
@@ -101,6 +128,75 @@ public struct SendAppScreen: View {
                 }
             }
             .navigationTitle("Sorane Send")
+            .onChange(of: viewModel.relayUrl) { _ in
+                viewModel.selectedStorageId = nil
+                viewModel.storageBuckets = nil
+            }
+            .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.item]) { result in
+                switch result {
+                case let .success(url): Task { await viewModel.sendAttachment(url) }
+                case let .failure(error): viewModel.errorMessage = error.localizedDescription
+                }
+            }
+            .sheet(isPresented: $showStorage) { StorageBucketScreen(viewModel: viewModel) }
+        }
+    }
+    private func isAttachment(_ item: InboxItem) -> Bool {
+        switch item.payload.body {
+        case .blob, .inline: true
+        default: false
+        }
+    }
+}
+
+private struct StorageBucketScreen: View {
+    @ObservedObject var viewModel: SendViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var label = ""
+    @State private var endpoint = ""
+    @State private var bucket = ""
+    @State private var region = ""
+    @State private var accessKey = ""
+    @State private var secretKey = ""
+    @State private var pathStyle = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Registered Buckets") {
+                    ForEach(viewModel.storageBuckets?.buckets.filter(\.active) ?? []) { profile in
+                        LabeledContent(profile.label, value: "\(profile.maxFileBytes / 1_000_000_000) GB")
+                        Button("Set as Default") { Task { await viewModel.setDefaultStorageBucket(profile.id) } }
+                            .disabled(viewModel.isBusy || viewModel.storageBuckets?.defaultId == profile.id)
+                        Button("Disable Bucket", role: .destructive) { Task { await viewModel.disableStorageBucket(profile.id) } }
+                            .disabled(viewModel.isBusy)
+                    }
+                    if viewModel.storageBuckets?.defaultId != nil {
+                        Button("Clear Default") { Task { await viewModel.setDefaultStorageBucket(nil) } }
+                            .disabled(viewModel.isBusy)
+                    }
+                }
+                Section("Register Bucket") {
+                    TextField("Label", text: $label)
+                    TextField("HTTPS Endpoint", text: $endpoint)
+                    TextField("Bucket Name", text: $bucket)
+                    TextField("Region", text: $region)
+                    TextField("Access Key ID", text: $accessKey)
+                    SecureField("Secret Access Key", text: $secretKey)
+                    Toggle("Path-Style Signing", isOn: $pathStyle)
+                    Button("Register") {
+                        let input = StorageBucketRegistration(label: label, endpoint: endpoint, bucket: bucket, region: region,
+                                                              forcePathStyle: pathStyle, accessKeyId: accessKey, secretAccessKey: secretKey)
+                        accessKey = ""
+                        secretKey = ""
+                        Task { await viewModel.saveStorageBucket(input) }
+                    }
+                    .disabled(viewModel.isBusy || [label, endpoint, bucket, region, accessKey, secretKey].contains(where: \.isEmpty))
+                }
+                if let error = viewModel.errorMessage { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("S3 Storage")
+            .toolbar { Button("Done") { dismiss() } }
         }
     }
 }

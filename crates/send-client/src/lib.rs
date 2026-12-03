@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Strict, compact Rust client library for Sorane Send eDelivery.
 
+mod storage;
+pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
+
 use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -349,6 +352,7 @@ pub struct DelegatedSessionInfo {
 pub struct SendClient {
     http: reqwest::Client,
     ssrf_http: reqwest::Client,
+    blob_http: reqwest::Client,
     relay_base: String,
 }
 
@@ -380,9 +384,16 @@ impl SendClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build SSRF-guarded HTTP client");
+        let blob_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("failed to build direct storage HTTP client");
         Self {
             http: reqwest::Client::new(),
             ssrf_http,
+            blob_http,
             relay_base: base,
         }
     }
@@ -900,6 +911,29 @@ impl SendClient {
         policy: Option<&PullPolicy>,
         sender_trust: TrustLevel,
     ) -> Result<Vec<u8>, ClientError> {
+        let mut plain = Vec::new();
+        self.download_blob_to_writer(
+            recipient,
+            blob_ref,
+            doc_id,
+            policy,
+            sender_trust,
+            &mut plain,
+        )
+        .await?;
+        Ok(plain)
+    }
+
+    /// Writes authenticated chunks as they arrive. Publish the output only after success.
+    pub async fn download_blob_to_writer(
+        &self,
+        recipient: &IdentityBundle,
+        blob_ref: &BlobRef,
+        doc_id: &str,
+        policy: Option<&PullPolicy>,
+        sender_trust: TrustLevel,
+        mut destination: impl std::io::Write,
+    ) -> Result<(), ClientError> {
         // Quarantine non-interference: block before any URL inspection or network call.
         if let Some(p) = policy
             && p.quarantine_unknown_senders
@@ -951,27 +985,61 @@ impl SendClient {
         let dl_client = if is_sender_hosted {
             &self.ssrf_http
         } else {
-            &self.http
+            &self.blob_http
         };
-        let resp = dl_client.get(&download_url).send().await?;
+        let mut resp = dl_client.get(&download_url).send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {
                 status: status.as_u16(),
-                body: resp.text().await.unwrap_or_default(),
+                body: String::new(),
             });
         }
-        let enc_bytes = resp.bytes().await?;
+
+        if blob_ref.chunk_size.is_none() && blob_ref.chunk_count.is_none() {
+            use send_crypto::chunked::{MAX_BLOB_CHUNK_SIZE, decrypt_single_blob};
+            if blob_ref.size > MAX_BLOB_CHUNK_SIZE {
+                return Err(ChunkCryptoError::InvalidLayout.into());
+            }
+            let expected = blob_ref.size as usize + 16;
+            let mut buffer = Vec::new();
+            while let Some(bytes) = resp.chunk().await? {
+                if buffer.len() + bytes.len() > expected {
+                    return Err(ChunkCryptoError::InvalidLayout.into());
+                }
+                buffer.extend_from_slice(&bytes);
+            }
+            destination.write_all(&decrypt_single_blob(&buffer, blob_ref)?)?;
+            destination.flush()?;
+            return Ok(());
+        }
         let mut dec = ChunkDecryptor::from_ref(blob_ref, doc_id)?;
-        let plain = if blob_ref.chunk_count == Some(1) {
-            dec.decrypt_chunk(&enc_bytes)?
-        } else {
-            return Err(ClientError::Malformed(
-                "multi-chunk single-blob download requires chunk framing".into(),
-            ));
-        };
+        let chunk_size = blob_ref.chunk_size.expect("validated chunk size");
+        let mut remaining = blob_ref.size;
+        let mut frame = Vec::with_capacity(chunk_size as usize + 16);
+        let mut frames_left = blob_ref.chunk_count.expect("validated chunk count");
+        while let Some(bytes) = resp.chunk().await? {
+            let mut input = bytes.as_ref();
+            while !input.is_empty() {
+                if frames_left == 0 {
+                    return Err(ChunkCryptoError::InvalidLayout.into());
+                }
+                let plain_size = remaining.min(chunk_size);
+                let needed = plain_size as usize + 16 - frame.len();
+                let take = needed.min(input.len());
+                frame.extend_from_slice(&input[..take]);
+                input = &input[take..];
+                if take == needed {
+                    destination.write_all(&dec.decrypt_chunk(&frame)?)?;
+                    frame.clear();
+                    remaining -= plain_size;
+                    frames_left -= 1;
+                }
+            }
+        }
         dec.finish()?;
-        Ok(plain)
+        destination.flush()?;
+        Ok(())
     }
 
     /// Resolves `https://<domain>/.well-known/sorane-send.json` with SSRF guard

@@ -7,6 +7,10 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sorane.send.InboxItem
+import dev.sorane.send.DeliveryBody
+import dev.sorane.send.StorageBuckets
+import dev.sorane.send.StorageBucketRegistration
+import java.io.File
 import dev.sorane.send.Oid4vpRequestPayload
 import dev.sorane.send.SendClient
 import dev.sorane.send.SendIdentity
@@ -31,6 +35,8 @@ data class SendUiState(
     val inbox: List<InboxItem> = emptyList(),
     val ackedIds: Set<String> = emptySet(),
     val tofuEntries: List<TofuEntry> = emptyList(),
+    val buckets: StorageBuckets? = null,
+    val savedAttachments: Set<String> = emptySet(),
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -75,7 +81,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = newUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return
         if (!BuildConfig.DEBUG && !trimmed.startsWith("https://", ignoreCase = true)) {
-            _uiState.update { it.copy(errorMessage = "リレーには HTTPS の URL を指定してください。") }
+            _uiState.update { it.copy(errorMessage = "Enter an HTTPS URL for the relay.") }
             return
         }
         prefs.edit().putString(KEY_RELAY_URL, trimmed).apply()
@@ -83,6 +89,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 relayUrl = trimmed,
+                buckets = null,
                 statusMessage = "Relay URL updated",
                 errorMessage = null,
             )
@@ -122,29 +129,75 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun sendUriAttachment(recipientInput: String, uri: Uri) {
+    fun sendUriAttachment(recipientInput: String, uri: Uri, storageId: String?) {
         val target = recipientInput.trim()
         if (target.isEmpty()) return
         runAction("Attachment sent") {
             val resolver = getApplication<Application>().contentResolver
+            val keyHash = resolveRecipientKeyHash(target)
             val mimeType = resolver.getType(uri) ?: "application/octet-stream"
             val filename = queryFileName(uri) ?: "attachment.bin"
-            val bytes = withContext(Dispatchers.IO) {
-                resolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IllegalStateException("Cannot open selected file")
-            }
-            val keyHash = resolveRecipientKeyHash(target)
-            val result = client.sendInline(
-                sender = identity,
-                recipientKeyHash = keyHash,
-                bytes = bytes,
-                contentType = mimeType,
-                filename = filename,
-            )
-            _uiState.update {
-                it.copy(statusMessage = "Sent '$filename' (${result.envelopeId.take(12)}...)")
+            withContext(Dispatchers.IO) {
+                val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
+                    if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+                } ?: resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                require(size != null && size >= 0) { "Could not determine the file size" }
+                resolver.openInputStream(uri)?.use { source ->
+                    client.sendFile(identity, keyHash, source, size, filename, mimeType, storageId)
+                } ?: error("Could not open the file")
             }
         }
+    }
+
+    fun saveAttachment(item: InboxItem, destination: Uri) = runAction("Attachment saved") {
+        val app = getApplication<Application>()
+        withContext(Dispatchers.IO) {
+            try {
+                when (val body = item.payload.body) {
+                    is DeliveryBody.Inline -> app.contentResolver.openOutputStream(destination, "wt")?.use {
+                        it.write(java.util.Base64.getUrlDecoder().decode(body.bytesB64))
+                    } ?: error("Could not open the destination")
+                    is DeliveryBody.Blob -> {
+                        val temp = File.createTempFile("send-attachment-", ".tmp", app.cacheDir)
+                        try {
+                            temp.outputStream().use { client.downloadBlobTo(identity, body.blobRef, item.docId, it) }
+                            app.contentResolver.openOutputStream(destination, "wt")?.use { output ->
+                                temp.inputStream().use { it.copyTo(output) }
+                            } ?: error("Could not open the destination")
+                        } finally {
+                            temp.delete()
+                        }
+                    }
+                    else -> error("No attachment found")
+                }
+            } catch (error: Exception) {
+                runCatching { app.contentResolver.delete(destination, null, null) }
+                throw error
+            }
+        }
+        _uiState.update { it.copy(savedAttachments = it.savedAttachments + item.envelopeId) }
+    }
+
+    fun loadStorageBuckets() = runAction("Storage buckets updated") { reloadStorageBuckets() }
+
+    fun addStorageBucket(input: StorageBucketRegistration) = runAction("Storage bucket registered") {
+        client.registerStorageBucket(identity, input)
+        reloadStorageBuckets()
+    }
+
+    fun setDefaultStorageBucket(id: String?) = runAction("Default storage bucket updated") {
+        client.setDefaultStorageBucket(identity, id)
+        reloadStorageBuckets()
+    }
+
+    fun disableStorageBucket(id: String) = runAction("Storage bucket disabled") {
+        client.disableStorageBucket(identity, id)
+        reloadStorageBuckets()
+    }
+
+    private suspend fun reloadStorageBuckets() {
+        val buckets = client.storageBuckets(identity)
+        _uiState.update { it.copy(buckets = buckets) }
     }
 
     fun refreshInbox() {

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1b1c1f">
-  <meta name="description" content="Sorane Send — Signal 風シンプル E2EE メッセージング PWA">
+  <meta name="description" content="Sorane Send — Web client for cryptographic agility evaluation">
   <title>Sorane Send</title>
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./app.css">
@@ -18,16 +18,17 @@
     <div class="onboard-card">
       <div class="onboard-logo" aria-hidden="true">S</div>
       <h1>Sorane Send</h1>
-      <p class="muted">サーバーに依存しない E2EE メッセージング</p>
+      <p class="muted">Working prototype for cryptographic agility</p>
+      <p class="small muted">Evaluate with synthetic data and test keys. Keep confidential and personal information out of the demo.</p>
       <div class="field">
-        <label for="onboard-name">あなたの表示名</label>
-        <input id="onboard-name" type="text" placeholder="例: 田中 太郎" value="Sorane User" autocomplete="name">
+        <label for="onboard-name">Your display name</label>
+        <input id="onboard-name" type="text" placeholder="Example: Alex" value="Sorane User" autocomplete="name">
       </div>
-      <button type="button" id="btn-start" class="btn primary full">はじめる</button>
+      <button type="button" id="btn-start" class="btn primary full">Get started</button>
       <div class="onboard-links">
-        <button type="button" id="btn-onboard-passkey" class="link-btn">Passkey で既存アカウントを復元</button>
+        <button type="button" id="btn-onboard-passkey" class="link-btn">Restore account with a passkey</button>
         <label class="link-btn">
-          バックアップファイルから復元
+          Restore from a backup file
           <input id="input-onboard-import" type="file" accept="application/json" hidden>
         </label>
       </div>
@@ -39,43 +40,46 @@
     <!-- Left Pane: Chat List -->
     <aside id="sidebar" class="sidebar">
       <header class="pane-header">
-        <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
-        <span class="pane-title">チャット</span>
+        <div class="me-badge" id="me-avatar" title="Open settings">S</div>
+        <span class="pane-title">Chats</span>
         <div class="icon-actions">
-          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AI エージェント委任・承認" aria-label="AI エージェント">🤖<span id="approval-badge" class="badge hidden">0</span></button>
-          <button type="button" id="btn-open-new-chat" class="icon-btn" title="新しいチャット" aria-label="新しいチャット">＋</button>
-          <button type="button" id="btn-open-settings" class="icon-btn" title="設定・共有" aria-label="設定">⚙</button>
+          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="Agent delegation and approvals" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
+          <button type="button" id="btn-open-new-chat" class="icon-btn" title="New chat" aria-label="New chat">＋</button>
+          <button type="button" id="btn-open-settings" class="icon-btn" title="Settings and sharing" aria-label="Settings">⚙</button>
         </div>
       </header>
       <div class="search-wrap">
-        <input id="chat-search" type="search" placeholder="検索...">
+        <input id="chat-search" type="search" placeholder="Search...">
       </div>
-      <ul id="chat-list" class="chat-list" aria-label="チャット一覧"></ul>
+      <ul id="chat-list" class="chat-list" aria-label="Chats"></ul>
     </aside>
 
     <!-- Right Pane: Active Conversation -->
     <main id="chat-pane" class="chat-pane">
       <div id="empty-chat" class="empty-chat">
         <div class="empty-icon" aria-hidden="true">🔒</div>
-        <p>左の一覧から相手を選ぶか、<strong>＋</strong> から新しい相手を追加してください。</p>
-        <p class="muted small">すべてのメッセージは端末内で COSE 暗号化されます。</p>
+        <p>Choose a contact, or select <strong>＋</strong> to add one.</p>
+        <p class="muted small">Messages are encrypted with COSE on your device.</p>
       </div>
 
       <div id="active-chat" class="active-chat hidden">
         <header class="pane-header chat-header">
-          <button type="button" id="btn-back-list" class="icon-btn mobile-only" aria-label="一覧へ戻る">←</button>
+          <button type="button" id="btn-back-list" class="icon-btn mobile-only" aria-label="Back to chats">←</button>
           <div class="chat-peer-info">
-            <strong id="peer-name">相手</strong>
-            <span id="peer-trust" class="trust-pill">🔒 TOFU 保護済み</span>
+            <strong id="peer-name">Recipient</strong>
+            <span id="peer-trust" class="trust-pill">🔒 Trust on first use</span>
           </div>
-          <button type="button" id="btn-sync-inbox" class="icon-btn" title="新着を受信" aria-label="新着を受信">↻</button>
+          <button type="button" id="btn-sync-inbox" class="icon-btn" title="Check inbox" aria-label="Check inbox">↻</button>
         </header>
 
         <div id="messages" class="messages" aria-live="polite"></div>
 
         <form id="composer-form" class="composer">
-          <input id="composer-input" type="text" placeholder="メッセージを入力..." autocomplete="off">
-          <button type="submit" id="btn-send" class="send-btn" aria-label="送信">➤</button>
+          <input id="composer-input" type="text" placeholder="Write a message..." autocomplete="off">
+          <input type="file" id="composer-file" hidden>
+          <button type="button" id="btn-attach" class="btn">Attach</button>
+          <select id="composer-storage" aria-label="Attachment storage"><option value="">Default</option></select>
+          <button type="submit" id="btn-send" class="send-btn" aria-label="Send">➤</button>
         </form>
       </div>
     </main>
@@ -85,20 +89,20 @@
   <dialog id="modal-new-chat" class="modal">
     <form method="dialog" class="modal-card" id="form-new-chat">
       <header class="modal-head">
-        <h2>新しいチャット</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="閉じる">✕</button>
+        <h2>New chat</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="Close">✕</button>
       </header>
-      <p class="muted small">相手の共有リンク（<code>send://...</code>）、<code>acct:user@domain</code>、または <code>web:domain</code> を入力してください。</p>
+      <p class="muted small">Enter a shared <code>send://...</code> link, <code>acct:user@domain</code>, or <code>web:domain</code>.</p>
       <div class="field">
-        <label for="new-peer-query">相手の ID / リンク</label>
-        <input id="new-peer-query" type="text" placeholder="send://v1/... または acct:alice@example.org" required>
+        <label for="new-peer-query">Recipient ID or link</label>
+        <input id="new-peer-query" type="text" placeholder="send://v1/... or acct:alice@example.org" required>
       </div>
       <div class="field">
-        <label for="new-peer-label">表示名（任意）</label>
-        <input id="new-peer-label" type="text" placeholder="例: Alice">
+        <label for="new-peer-label">Display name (optional)</label>
+        <input id="new-peer-label" type="text" placeholder="Example: Alice">
       </div>
       <div class="modal-actions">
-        <button type="submit" class="btn primary full">チャットを開始</button>
+        <button type="submit" class="btn primary full">Start chat</button>
       </div>
     </form>
   </dialog>
@@ -107,53 +111,70 @@
   <dialog id="modal-settings" class="modal">
     <div class="modal-card">
       <header class="modal-head">
-        <h2>設定と鍵の保護</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-settings" aria-label="閉じる">✕</button>
+        <h2>Settings and key protection</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-settings" aria-label="Close">✕</button>
       </header>
+      <p class="small muted">Evaluation prototype. Use synthetic data and test keys.<a href="https://github.com/sorane-dev/send#validation-status">Validation status</a></p>
+
 
       <div class="setting-block">
-        <h3>自分の共有リンク</h3>
-        <p class="muted small">このリンクを相手に送ると、すぐチャットを始められます。</p>
+        <h3>Your sharing link</h3>
+        <p class="muted small">Share this link so a contact can start a chat with you.</p>
         <div class="copy-row">
           <input id="settings-send-uri" type="text" readonly>
-          <button type="button" id="btn-copy-uri" class="btn primary">コピー</button>
+          <button type="button" id="btn-copy-uri" class="btn primary">Copy</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>Passkey で他端末と鍵を同期</h3>
+        <h3>Sync keys across devices with a passkey</h3>
         <p id="passkey-hint" class="muted small"></p>
         <div class="btn-row">
-          <button type="button" id="btn-passkey-protect" class="btn primary">Passkey で保護</button>
-          <button type="button" id="btn-passkey-restore" class="btn">Passkey から復元</button>
+          <button type="button" id="btn-passkey-protect" class="btn primary">Protect with a passkey</button>
+          <button type="button" id="btn-passkey-restore" class="btn">Restore from a passkey</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>バックアップファイル（Passkey 非対応端末向け）</h3>
+        <h3>Backup file for devices without passkey support</h3>
         <div class="field">
-          <input id="settings-passphrase" type="password" placeholder="バックアップ用パスフレーズ">
+          <input id="settings-passphrase" type="password" placeholder="Backup passphrase">
         </div>
         <div class="btn-row">
-          <button type="button" id="btn-export-backup" class="btn">バックアップ保存</button>
+          <button type="button" id="btn-export-backup" class="btn">Save backup</button>
           <label class="btn">
-            バックアップ読込
+            Load backup
             <input id="input-import-backup" type="file" accept="application/json" hidden>
           </label>
         </div>
       </div>
 
+      <details class="dev-details" id="storage-details">
+        <summary>S3 storage</summary>
+        <div id="storage-buckets"></div>
+        <form id="storage-form" autocomplete="off">
+          <div class="field"><label>Display name <input name="label" required></label></div>
+          <div class="field"><label>HTTPS endpoint <input name="endpoint" type="url" required></label></div>
+          <div class="field"><label>Bucket name <input name="bucket" required></label></div>
+          <div class="field"><label>Region <input name="region" required></label></div>
+          <div class="field"><label>Access key <input name="access_key_id" required></label></div>
+          <div class="field"><label>Secret access key <input name="secret_access_key" type="password" required></label></div>
+          <label><input type="checkbox" name="force_path_style" checked> Use path-style signing</label>
+          <button type="submit" class="btn">Register bucket</button>
+        </form>
+      </details>
+
       <details class="dev-details">
-        <summary>詳細・開発者情報</summary>
+        <summary>Advanced settings</summary>
         <div class="field">
-          <label for="settings-relay-url">リレー URL</label>
+          <label for="settings-relay-url">Relay URL</label>
           <input id="settings-relay-url" type="url" value="https://send.sorane.dev">
         </div>
         <div class="field">
-          <label for="settings-keyhash">KeyHash (正規 ID)</label>
+          <label for="settings-keyhash">Key hash</label>
           <input id="settings-keyhash" type="text" readonly>
         </div>
-        <button type="button" id="btn-republish-manifest" class="btn">Manifest を再公開</button>
+        <button type="button" id="btn-republish-manifest" class="btn">Republish manifest</button>
       </details>
     </div>
   </dialog>
@@ -162,49 +183,49 @@
   <dialog id="modal-agents" class="modal modal-wide">
     <div class="modal-card">
       <header class="modal-head">
-        <h2>🤖 AI エージェント委任・人間承認 (Profile E)</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-agents" aria-label="閉じる">✕</button>
+        <h2>🤖 Agent delegation and human approval (Profile E)</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-agents" aria-label="Close">✕</button>
       </header>
 
       <div class="setting-block">
-        <h3>人間承認キュー（Passkey / ルート鍵 副署）</h3>
-        <p class="muted small">AI エージェントからの送信承認依頼（<code>agent.approval.request</code>）を検証し、<code>ApprovalAttestation</code> に副署します。</p>
+        <h3>Human approval queue</h3>
+        <p class="muted small">Review <code>agent.approval.request</code> messages and countersign an <code>ApprovalAttestation</code>.</p>
         <div id="approval-list" class="approval-list"></div>
         <details class="dev-details">
-          <summary>オフライン / CLI の承認依頼 JSON を手動読込</summary>
+          <summary>Import an offline or CLI approval request</summary>
           <textarea id="input-approval-json" class="code-area" placeholder='{"kind":"agent.approval.request","recipient_did":"did:jwk:...","doc_sha256":"...","delegation_digest":"..."}'></textarea>
           <div class="btn-row" style="margin-top:0.45rem;">
-            <button type="button" id="btn-import-approval" class="btn small-btn">承認キューに追加</button>
+            <button type="button" id="btn-import-approval" class="btn small-btn">Add to approval queue</button>
           </div>
         </details>
         <div id="approval-result-wrap" class="hidden" style="margin-top:0.65rem;">
-          <label for="approval-output" class="muted small">署名済み <code>ApprovalAttestation</code> JSON</label>
+          <label for="approval-output" class="muted small">Signed <code>ApprovalAttestation</code> JSON</label>
           <textarea id="approval-output" class="code-area" readonly></textarea>
           <div class="btn-row" style="margin-top:0.4rem;">
-            <button type="button" id="btn-copy-approval" class="btn primary small-btn">承認証明をコピー</button>
+            <button type="button" id="btn-copy-approval" class="btn primary small-btn">Copy approval</button>
           </div>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>委任済み AI エージェント一覧</h3>
-        <p class="muted small">Manifest に登録中の代理鍵。失効すると <code>seq++</code> で即時無効化されます。</p>
+        <h3>Delegated agents</h3>
+        <p class="muted small">Active agent keys in the manifest. Revocation advances its sequence number.</p>
         <div id="delegated-agent-list" class="agent-list"></div>
       </div>
 
       <div class="setting-block">
-        <h3>新しい AI エージェントに代理権限を付与</h3>
+        <h3>Grant agent permissions</h3>
         <form id="form-grant-agent">
           <div class="field">
-            <label for="grant-agent-did">エージェント DID (<code>did:jwk:...</code>)</label>
+            <label for="grant-agent-did">Agent DID (<code>did:jwk:...</code>)</label>
             <input id="grant-agent-did" type="text" placeholder="did:jwk:eyJrdHkiOiJFQyIs..." required>
           </div>
           <div class="field">
-            <label for="grant-agent-label">エージェント識別ラベル</label>
-            <input id="grant-agent-label" type="text" placeholder="例: invoice-triage-bot" required>
+            <label for="grant-agent-label">Agent label</label>
+            <input id="grant-agent-label" type="text" placeholder="Example: invoice-triage-bot" required>
           </div>
           <div class="field">
-            <label>許可スコープ（最小権限）</label>
+            <label>Allowed scopes</label>
             <div class="scope-grid" id="grant-scopes">
               <label><input type="checkbox" value="inbox:read" checked> <code>inbox:read</code></label>
               <label><input type="checkbox" value="envelope:draft" checked> <code>envelope:draft</code></label>
@@ -217,23 +238,23 @@
           </div>
           <label class="check-row">
             <input id="grant-require-hitl" type="checkbox" checked>
-            送信 (<code>envelope:send</code>) 時に人間承認 (<code>ApprovalAttestation</code>) を必須化
+            Require human approval (<code>ApprovalAttestation</code>) for <code>envelope:send</code>
           </label>
           <div class="field">
-            <label for="grant-ttl-hours">有効期限 (時間)</label>
+            <label for="grant-ttl-hours">Validity in hours</label>
             <input id="grant-ttl-hours" type="text" value="24" inputmode="numeric">
           </div>
           <div class="field">
-            <label for="grant-allowed-recipients">宛先制限（任意・カンマ区切り）</label>
-            <input id="grant-allowed-recipients" type="text" placeholder="例: corp:jp:*, did:jwk:...">
+            <label for="grant-allowed-recipients">Allowed recipients (optional, comma-separated)</label>
+            <input id="grant-allowed-recipients" type="text" placeholder="Example: corp:jp:*, did:jwk:...">
           </div>
-          <button type="submit" class="btn primary full">委任 VC を発行＆Manifest に登録</button>
+          <button type="submit" class="btn primary full">Issue delegation and register it in the manifest</button>
         </form>
         <div id="delegation-result-wrap" class="hidden" style="margin-top:0.75rem;">
           <p class="kv-meta">delegation_digest: <span id="delegation-digest-out"></span></p>
           <textarea id="delegation-vc-output" class="code-area" readonly></textarea>
           <div class="btn-row" style="margin-top:0.4rem;">
-            <button type="button" id="btn-copy-delegation-vc" class="btn primary small-btn">委任 VC JSON をコピー</button>
+            <button type="button" id="btn-copy-delegation-vc" class="btn primary small-btn">Copy delegation credential JSON</button>
           </div>
         </div>
       </div>

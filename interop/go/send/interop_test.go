@@ -378,7 +378,7 @@ while (!step.done) {
   tsBlobChunks.push(Buffer.from(step.value.encryptedChunk).toString('base64'));
   step = await gen.next();
 }
-const tsBlobRef = step.value;
+const tsBlobRef = { ...step.value, blob_id: '1'.repeat(64), cipher_sha256: step.value.blob_id };
 
 const tsReceipt = await issueRecipientReceiptCredential({
   envelopeId: tsSealedXWing.envelopeId,
@@ -428,6 +428,7 @@ process.stdout.write(JSON.stringify({
 		TSSuccession    send.KeySuccessionCert         `json:"ts_succession"`
 	}
 
+	goBlobRef.CipherSHA256, goBlobRef.BlobID = goBlobRef.BlobID, strings.Repeat("2", 64)
 	runNodeScript(t, root, script, map[string]any{
 		"now":                now,
 		"go_sender_did":      goSender.DID,

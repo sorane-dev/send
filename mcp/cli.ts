@@ -2,7 +2,17 @@
 // Sorane Send Principal & AI Agent Delegation CLI + MCP launcher.
 // Supports structured JSON output for deterministic automation and HITL workflows.
 
-import { readFileSync } from 'node:fs';
+import { openAsBlob, readFileSync } from 'node:fs';
+import { link, open, rm } from 'node:fs/promises';
+import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  collectInboxFromRelays,
+  downloadBlobToWritable,
+  requestStorageBuckets,
+  sealAndDeliverDocumentAuto,
+  type RegisterStorageBucketInput,
+} from '../protocol/delivery-client.js';
 import {
   computeDelegationDigest,
   isDelegationScope,
@@ -16,6 +26,9 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
+  openDeliveryEnvelope,
+  type DeliveryBlobRef,
+  type EndpointManifest,
   type ManifestEncryptionKey,
   type ManifestSigningKey,
 } from '../protocol/delivery-envelope.js';
@@ -79,6 +92,9 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         usage: [
           'principal init --name <name> --relay <url>',
           'manifest publish --principal <name> [--relay <url>]',
+          'file send --principal <name> --recipient <key_hash> --file <path> [--storage <id>]',
+          'file save --principal <name> --envelope <id> --output <path>',
+          'storage list|register|default|disable --principal <name> [--input <registration.json>] [--storage <id>]',
           'agent init --profile <name> --relay <url> [--with-decrypt-key]',
           'delegate grant --principal <p> --agent-profile <a> --label <label> --scopes <csv> [--ttl-hours 24] [--allow-recipients <csv>] [--allow-oid4vp-claims <csv>] [--allow-statutory-mynumber] [--require-approval <csv>] [--grant-decrypt] [--publish]',
           'delegate list --principal <p>',
@@ -91,6 +107,91 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         ],
       },
     };
+  }
+
+  if (cmd === 'storage' || cmd === 'file') {
+    const required = (flag: string) => {
+      const value = getFlag(rest, flag);
+      if (!value) throw new Error(`Missing ${flag}`);
+      return value;
+    };
+    const principal = loadPrincipalProfile(required('--principal'), baseDir);
+    const relay = [...principal.relays].sort((a, b) => a.priority - b.priority)[0];
+    if (!relay) throw new Error('Principal has no relay');
+    const relayBase = relay.url.replace(/\/+$/, '');
+    const auth = { rootPrivateJwk: principal.signingPrivateJwk, rootPublicJwk: principal.signingPublicJwk };
+    const storageId = getFlag(rest, '--storage');
+    if (cmd === 'storage') {
+      if (sub === 'list') return { code: 0, output: await requestStorageBuckets(relay, { method: 'GET' }, { auth }) };
+      if (sub === 'register') {
+        const body = JSON.parse(readFileSync(required('--input'), 'utf8')) as RegisterStorageBucketInput;
+        return { code: 0, output: await requestStorageBuckets(relay, { method: 'POST', body }, { auth }) };
+      }
+      if (sub === 'default') {
+        return { code: 0, output: await requestStorageBuckets(relay, { method: 'PATCH', body: { storage_id: storageId ?? null } }, { auth }) };
+      }
+      if (sub === 'disable') {
+        return { code: 0, output: await requestStorageBuckets(relay, { method: 'DELETE', body: { storage_id: required('--storage') } }, { auth }) };
+      }
+    }
+    if (cmd === 'file' && sub === 'send') {
+      const recipient = required('--recipient');
+      if (!/^[a-f0-9]{64}$/.test(recipient)) throw new Error('Invalid recipient key hash');
+      const response = await fetch(`${relayBase}/manifests/${recipient}`);
+      if (!response.ok) throw new Error(`Recipient manifest request failed: ${response.status}`);
+      const manifest = await response.json() as EndpointManifest;
+      if (await keyHashFromDid(manifest.subject_did) !== recipient) throw new Error('Recipient manifest key mismatch');
+      const first = [...manifest.relays].sort((a, b) => a.priority - b.priority)[0];
+      if (first?.url.replace(/\/+$/, '') !== relayBase) throw new Error('Select the recipient relay before sending a file');
+      const path = required('--file');
+      const sent = await sealAndDeliverDocumentAuto({
+        senderPrivateJwk: auth.rootPrivateJwk,
+        senderPublicJwk: auth.rootPublicJwk,
+        recipientManifest: manifest,
+        docId: randomUUID(),
+        source: await openAsBlob(path),
+        filename: basename(path),
+        mimeType: 'application/octet-stream',
+        storageBucketId: storageId ?? 'default',
+      });
+      return { code: sent.result.succeeded.length ? 0 : 1, output: sent.result };
+    }
+    if (cmd === 'file' && sub === 'save') {
+      const envelope = required('--envelope');
+      const output = required('--output');
+      const inbox = await collectInboxFromRelays([relay], auth.rootPrivateJwk, auth.rootPublicJwk);
+      const item = inbox.items.find((entry) => entry.envelope_id === envelope);
+      if (!item) throw new Error('Envelope not found');
+      const opened = await openDeliveryEnvelope<{
+        blob_ref?: DeliveryBlobRef; body_bytes?: string; body?: { bytes_b64?: string };
+      }>(item.envelope, {
+        recipientPrivateJwk: principal.encryptionKeys.map((key) => key.privateJwk),
+        recipientDid: principal.did,
+      });
+      const temporary = `${output}.${randomUUID()}.tmp`;
+      const file = await open(temporary, 'wx', 0o600);
+      try {
+        if (opened.payload.blob_ref) {
+          await downloadBlobToWritable([relay], opened.payload.blob_ref, opened.docId,
+            new WritableStream({
+              async write(chunk) { await file.writeFile(chunk); },
+              async close() { await file.sync(); },
+            }), { auth });
+        } else {
+          const inline = opened.payload.body_bytes ?? opened.payload.body?.bytes_b64;
+          if (typeof inline !== 'string') throw new Error('Envelope has no attachment');
+          await file.writeFile(Buffer.from(inline, 'base64url'));
+          await file.sync();
+        }
+        await file.close();
+        await link(temporary, output);
+      } finally {
+        await file.close().catch(() => {});
+        await rm(temporary, { force: true });
+      }
+      return { code: 0, output: { saved: output } };
+    }
+    throw new Error(`Unknown ${cmd} command`);
   }
 
   if (cmd === 'principal' && sub === 'init') {

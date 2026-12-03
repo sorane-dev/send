@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 )
 
 const DefaultBlobChunkSize int64 = 5 * 1024 * 1024 // 5 MiB
@@ -152,7 +153,11 @@ func NewChunkDecryptor(ref *BlobRef, docID string) (*ChunkDecryptor, error) {
 	if ref == nil || ref.ChunkCount == nil || *ref.ChunkCount <= 0 {
 		return nil, ErrChunkInvalidMaterial
 	}
-	if err := ValidateDigest32(ref.BlobID); err != nil {
+	cipherDigest := ref.CipherSHA256
+	if cipherDigest == "" {
+		cipherDigest = ref.BlobID
+	}
+	if err := ValidateDigest32(cipherDigest); err != nil {
 		return nil, ErrChunkInvalidMaterial
 	}
 	if err := ValidateDigest32(ref.PlainSHA256); err != nil {
@@ -182,7 +187,7 @@ func NewChunkDecryptor(ref *BlobRef, docID string) (*ChunkDecryptor, error) {
 		gcm:                 gcm,
 		noncePrefix:         prefix,
 		docID:               docID,
-		expectedBlobID:      ref.BlobID,
+		expectedBlobID:      cipherDigest,
 		expectedPlainSHA256: ref.PlainSHA256,
 		expectedChunks:      *ref.ChunkCount,
 		plainHasher:         sha256.New(),
@@ -324,4 +329,57 @@ func DecryptBlobBytes(encrypted []byte, ref *BlobRef, docID string) ([]byte, err
 		return nil, ErrChunkPlainHashMismatch
 	}
 	return plain, nil
+}
+
+func writeBlobChunk(dst io.Writer, plain []byte) error {
+	n, err := dst.Write(plain)
+	if err == nil && n != len(plain) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func decryptBlobToWriter(src io.Reader, dst io.Writer, ref *BlobRef, docID string) error {
+	if ref.ChunkSize == nil || ref.ChunkCount == nil || ref.Size < 0 {
+		return ErrChunkInvalidMaterial
+	}
+	size, count := *ref.ChunkSize, *ref.ChunkCount
+	if size <= 0 || size > 64*1024*1024 || count > 1<<32-1 {
+		return ErrChunkInvalidMaterial
+	}
+	expected := ref.Size / size
+	if ref.Size%size != 0 {
+		expected++
+	}
+	if count != max(1, expected) {
+		return ErrChunkInvalidMaterial
+	}
+	dec, err := NewChunkDecryptor(ref, docID)
+	if err != nil {
+		return err
+	}
+	frame := make([]byte, min(size, ref.Size)+16)
+	remaining := ref.Size
+	for range count {
+		plainSize := min(size, remaining)
+		part := frame[:plainSize+16]
+		if _, err := io.ReadFull(src, part); err != nil {
+			return err
+		}
+		plain, err := dec.DecryptChunk(part)
+		if err != nil {
+			return err
+		}
+		if err := writeBlobChunk(dst, plain); err != nil {
+			return err
+		}
+		remaining -= plainSize
+	}
+	if _, err := io.ReadFull(src, frame[:1]); err != io.EOF {
+		if err == nil {
+			return ErrChunkExtra
+		}
+		return err
+	}
+	return dec.Finish()
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
+import CryptoKit
 
 public final class SendClient: @unchecked Sendable {
     private let session: URLSession
@@ -176,11 +177,12 @@ public final class SendClient: @unchecked Sendable {
         recipientKeyHash: String,
         contentType: String,
         payload: DeliveryPayload,
-        docSha256: String? = nil
+        docSha256: String? = nil,
+        docId: String = UUID().uuidString.lowercased(),
+        blobRelay: String? = nil
     ) async throws -> SendResult {
         let manifestJson = try await getManifestJson(keyHash: recipientKeyHash)
         let nowSec = UInt64(Date().timeIntervalSince1970)
-        let docId = "doc_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))"
         let payloadData = try encoder.encode(payload)
         guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
             throw SendClientError.encodingError("Failed to encode payload")
@@ -202,15 +204,20 @@ public final class SendClient: @unchecked Sendable {
         }
 
         let relayUrls = extractRelayUrls(fromManifestJson: manifestJson)
+        if let blobRelay, blobRelay != relayBase || !relayUrls.contains(blobRelay) {
+            throw SendClientError.malformedResponse("Blob relay is missing from the manifest")
+        }
+        let submitAuth = blobRelay == nil ? [:] : try await authHeaders(for: sender)
         var lastError: Error?
 
-        for base in relayUrls {
+        for base in blobRelay.map({ [$0] }) ?? relayUrls {
             guard let url = URL(string: "\(base)/submit") else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/cose", forHTTPHeaderField: "Content-Type")
             req.setValue(recipientKeyHash, forHTTPHeaderField: "x-delivery-recipient-bucket")
             req.httpBody = sealed.coseBytes
+            for (name, value) in submitAuth { req.setValue(value, forHTTPHeaderField: name) }
 
             do {
                 let (data, response) = try await session.data(for: req)
@@ -428,6 +435,210 @@ public final class SendClient: @unchecked Sendable {
 
     // MARK: - Blobs
 
+    public func storageBuckets(identity: SendIdentity) async throws -> StorageBuckets {
+        let data = try await authenticatedRequest(identity, "GET", "storage/buckets")
+        return try decoder.decode(StorageBuckets.self, from: data)
+    }
+
+    public func registerStorageBucket(identity: SendIdentity, input: StorageBucketRegistration) async throws -> StorageBucket {
+        let data = try await authenticatedRequest(identity, "POST", "storage/buckets", encoder.encode(input))
+        return try decoder.decode(RegisteredStorageBucket.self, from: data).bucket
+    }
+
+    public func setDefaultStorageBucket(identity: SendIdentity, id: String?) async throws {
+        let data = try JSONSerialization.data(withJSONObject: ["storage_id": id as Any? ?? NSNull()])
+        _ = try await authenticatedRequest(identity, "PATCH", "storage/buckets", data)
+    }
+
+    public func disableStorageBucket(identity: SendIdentity, id: String) async throws {
+        let data = try JSONSerialization.data(withJSONObject: ["storage_id": id])
+        _ = try await authenticatedRequest(identity, "DELETE", "storage/buckets", data)
+    }
+
+    private func authenticatedRequest(_ identity: SendIdentity, _ method: String, _ path: String, _ body: Data? = nil, authenticate: Bool = true) async throws -> Data {
+        guard let url = URL(string: "\(relayBase)/\(path)") else {
+            throw SendClientError.unsafeURL("Invalid relay URL")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        if authenticate {
+            for (name, value) in try await authHeaders(for: identity) {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+        }
+        let (data, response) = try await session.data(for: request)
+        try ensureSuccess(response: response, data: data)
+        return data
+    }
+
+    public func sendFile(
+        sender: SendIdentity,
+        recipientKeyHash: String,
+        file: URL,
+        mimeType: String = "application/octet-stream",
+        storageId: String? = nil
+    ) async throws -> SendResult {
+        guard let length = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              let source = InputStream(url: file) else {
+            throw SendClientError.malformedResponse("Unable to open attachment")
+        }
+        return try await sendStream(sender: sender, recipientKeyHash: recipientKeyHash, source: source,
+                                    length: length, filename: file.lastPathComponent,
+                                    mimeType: mimeType, storageId: storageId)
+    }
+
+    public func sendStream(
+        sender: SendIdentity, recipientKeyHash: String, source: InputStream, length: Int,
+        filename: String, mimeType: String = "application/octet-stream", storageId: String? = nil
+    ) async throws -> SendResult {
+        let manifest = try await getManifestJson(keyHash: recipientKeyHash)
+        try verifyManifest(manifestJson: manifest, nowSec: UInt64(Date().timeIntervalSince1970))
+        guard (extractRelayUrls(fromManifestJson: manifest).first ?? relayBase) == relayBase else {
+            throw SendClientError.malformedResponse("Select the recipient relay before sending a file")
+        }
+        guard length >= 0, UInt64(length) <= 10_000_000_000 else {
+            throw SendClientError.malformedResponse("Invalid file size")
+        }
+        source.open()
+        defer { source.close() }
+        func read(_ count: Int) throws -> Data {
+            if count == 0 { return Data() }
+            var data = Data(count: count)
+            let length = try data.withUnsafeMutableBytes { raw -> Int in
+                let buffer = raw.bindMemory(to: UInt8.self)
+                guard let start = buffer.baseAddress else { return 0 }
+                var offset = 0
+                while offset < count {
+                    let result = source.read(start.advanced(by: offset), maxLength: count - offset)
+                    if result == 0 { break }
+                    if result < 0 { throw source.streamError ?? CocoaError(.fileReadUnknown) }
+                    offset += result
+                }
+                return offset
+            }
+            data.count = length
+            return data
+        }
+        let chunkSize = 5 * 1024 * 1024
+        let count = max(1, (length + chunkSize - 1) / chunkSize)
+        let docId = UUID().uuidString.lowercased()
+        let blobId = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+
+        func multipart(_ operation: String, _ body: [String: Any], authenticate: Bool = true) async throws -> [String: Any] {
+            let input = try JSONSerialization.data(withJSONObject: body)
+            let data = try await authenticatedRequest(sender, "POST", "blobs/multipart/" + operation, input, authenticate: authenticate)
+            return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        }
+        var initBody: [String: Any] = [
+            "blob_id": blobId, "total_size_bytes": length + 16 * count,
+            "part_size_bytes": chunkSize + 16, "recipients": [recipientKeyHash],
+        ]
+        initBody["storage_id"] = storageId
+        let initialized = try await multipart("initiate", initBody)
+        guard let uploadId = initialized["upload_id"] as? String else {
+            throw SendClientError.malformedResponse("Missing upload ID")
+        }
+        var grant = initialized["part_grant"] as? String
+        func presign(_ body: [String: Any]) async throws -> [String: Any] {
+            if let token = grant {
+                var granted = body
+                granted["part_grant"] = token
+                do {
+                    let result = try await multipart("presign-part", granted, authenticate: false)
+                    grant = result["part_grant"] as? String ?? grant
+                    return result
+                } catch SendClientError.relayStatus(status: 401, body: _) {
+                    grant = nil
+                }
+            }
+            let result = try await multipart("presign-part", body)
+            grant = result["part_grant"] as? String
+            return result
+        }
+        let upload = ["blob_id": blobId, "upload_id": uploadId]
+        let encryptor = ChunkEncryptorSession(docId: docId, chunkSize: UInt64(chunkSize))
+        let ref: BlobRef
+        do {
+            var remaining = length
+            var completed: [[String: Any]] = []
+            for part in 1...count {
+                try Task.checkCancellation()
+                let size = min(remaining, chunkSize)
+                let plain = try read(size)
+                guard plain.count == size else {
+                    throw SendClientError.malformedResponse("Attachment size changed")
+                }
+                remaining -= size
+                let encrypted = try encryptor.encryptChunk(plainChunk: plain, isLast: part == count)
+                var signBody: [String: Any] = upload
+                signBody["part_number"] = part
+                signBody["part_size_bytes"] = encrypted.count
+                signBody["sha256_base64"] = Data(SHA256.hash(data: encrypted)).base64EncodedString()
+                for attempt in 0...2 {
+                    let signed = try await presign(signBody)
+                    guard let raw = signed["upload_url"] as? String, let url = URL(string: raw) else {
+                        throw SendClientError.malformedResponse("Missing upload URL")
+                    }
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "PUT"
+                    for (name, value) in signed["required_headers"] as? [String: String] ?? [:] {
+                        request.setValue(value, forHTTPHeaderField: name)
+                    }
+                    do {
+                        let (data, response) = try await session.upload(for: request, from: encrypted, delegate: BlobNoRedirect())
+                        try ensureSuccess(response: response, data: data)
+                        guard let etag = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag") else {
+                            throw SendClientError.malformedResponse("Missing ETag")
+                        }
+                        completed.append(["part_number": part, "etag": etag])
+                        break
+                    } catch {
+                        if attempt == 2 || Task.isCancelled { throw error }
+                        try await Task.sleep(for: .milliseconds(200 << attempt))
+                    }
+                }
+            }
+            guard try read(1).isEmpty else {
+                throw SendClientError.malformedResponse("Attachment size changed")
+            }
+            let original = try decoder.decode(BlobRef.self, from: Data(encryptor.finish(filename: filename, mimeType: mimeType).utf8))
+            var body: [String: Any] = upload
+            body["parts"] = completed
+            for attempt in 0...2 {
+                do {
+                    _ = try await multipart("complete", body)
+                    break
+                } catch {
+                    let retry: Bool
+                    if case SendClientError.relayStatus(status: 502, body: _) = error {
+                        retry = true
+                    } else {
+                        retry = error is URLError && !Task.isCancelled
+                    }
+                    if !retry || attempt == 2 { throw error }
+                    try await Task.sleep(for: .milliseconds(250 << attempt))
+                }
+            }
+            ref = BlobRef(blobId: blobId, plainSha256: original.plainSha256, blobKey: original.blobKey,
+                          blobIv: original.blobIv, filename: original.filename, mimeType: original.mimeType,
+                          size: original.size, chunkSize: original.chunkSize, chunkCount: original.chunkCount,
+                          cipherSha256: original.blobId)
+        } catch {
+            let request = try? JSONSerialization.data(withJSONObject: upload)
+            if let request {
+                _ = try? await Task.detached {
+                    try await self.authenticatedRequest(sender, "POST", "blobs/multipart/abort", request)
+                }.value
+            }
+            throw error
+        }
+        return try await sendPayload(sender: sender, recipientKeyHash: recipientKeyHash, contentType: "application/json",
+                                     payload: DeliveryPayload(kind: "document", filename: ref.filename, body: .blob(ref)),
+                                     docId: docId, blobRelay: relayBase)
+    }
+
     public func downloadBlobFromRef(
         recipient: SendIdentity,
         blobRef: BlobRef,
@@ -436,6 +647,38 @@ public final class SendClient: @unchecked Sendable {
         policy: PullPolicy? = nil,
         senderTrust: TrustLevel = .unknown
     ) async throws -> Data {
+        var output = Data()
+        try await readBlob(recipient: recipient, blobRef: blobRef, docId: docId,
+                           enforceSsrf: enforceSsrf, policy: policy, senderTrust: senderTrust) {
+            output.append($0)
+        }
+        return output
+    }
+
+    /// Writes to a temporary file and moves it into place after verification.
+    public func downloadBlob(
+        recipient: SendIdentity, blobRef: BlobRef, docId: String, destination: URL,
+        policy: PullPolicy? = nil, senderTrust: TrustLevel = .unknown
+    ) async throws {
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let file = try FileHandle(forWritingTo: temporary)
+        defer { try? file.close() }
+        try await readBlob(recipient: recipient, blobRef: blobRef, docId: docId,
+                           enforceSsrf: true, policy: policy, senderTrust: senderTrust) {
+            try file.write(contentsOf: $0)
+        }
+        try file.close()
+        try FileManager.default.moveItem(at: temporary, to: destination)
+    }
+
+    private func readBlob(
+        recipient: SendIdentity, blobRef: BlobRef, docId: String, enforceSsrf: Bool,
+        policy: PullPolicy?, senderTrust: TrustLevel, write: (Data) throws -> Void
+    ) async throws {
         if let policy,
            policy.quarantineUnknownSenders,
            senderTrust.rank < policy.minTrustLevel.rank
@@ -474,25 +717,64 @@ public final class SendClient: @unchecked Sendable {
         guard let dlUrl = URL(string: downloadUrlStr) else {
             throw SendClientError.unsafeURL("Invalid blob download URL")
         }
-        let (encBytes, dlResp) = try await session.data(from: dlUrl)
-        try ensureSuccess(response: dlResp, data: encBytes)
-
-        let blobRefData = try encoder.encode(blobRef)
-        guard let blobRefJson = String(data: blobRefData, encoding: .utf8) else {
-            throw SendClientError.encodingError("Failed to encode BlobRef")
+        if blobRef.chunkSize == nil, blobRef.chunkCount == nil, blobRef.cipherSha256 == nil {
+            guard blobRef.size <= 64 * 1024 * 1024,
+                  let key = decodeBase64UrlUnpadded(blobRef.blobKey), key.count == 32,
+                  let iv = decodeBase64UrlUnpadded(blobRef.blobIv), iv.count == 12 else {
+                throw SendClientError.malformedResponse("Invalid single-shot blob")
+            }
+            let (bytes, response) = try await session.bytes(for: URLRequest(url: dlUrl), delegate: BlobNoRedirect())
+            try ensureSuccess(response: response, data: Data())
+            let expected = Int(blobRef.size) + 16
+            var encrypted = Data()
+            for try await byte in bytes {
+                guard encrypted.count < expected else { throw SendClientError.malformedResponse("Unexpected trailing blob bytes") }
+                encrypted.append(byte)
+            }
+            guard encrypted.count == expected,
+                  SHA256.hash(data: encrypted).map({ String(format: "%02x", $0) }).joined() == blobRef.blobId else {
+                throw SendClientError.malformedResponse("Encrypted blob hash mismatch")
+            }
+            let sealed = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: iv),
+                                              ciphertext: encrypted.dropLast(16), tag: encrypted.suffix(16))
+            let plain = try AES.GCM.open(sealed, using: SymmetricKey(data: key))
+            guard SHA256.hash(data: plain).map({ String(format: "%02x", $0) }).joined() == blobRef.plainSha256 else {
+                throw SendClientError.malformedResponse("Plaintext hash mismatch")
+            }
+            try write(plain)
+            return
         }
-        guard blobRef.chunkCount == nil || blobRef.chunkCount == 1 else {
-            throw SendClientError.malformedResponse("Multi-chunk single-blob download requires chunk framing")
+        guard let chunkSize = blobRef.chunkSize, (1...64 * 1024 * 1024).contains(chunkSize) else {
+            throw SendClientError.malformedResponse("Invalid blob chunk size")
         }
-
-        do {
-            let dec = try ChunkDecryptorSession.fromBlobRefJson(blobRefJson: blobRefJson, docId: docId)
-            let plain = try dec.decryptChunk(encChunk: encBytes)
-            try dec.finish()
-            return plain
-        } catch {
-            throw SendClientError.ffiError(error.localizedDescription)
+        let count = max(1, blobRef.size / chunkSize + (blobRef.size % chunkSize == 0 ? 0 : 1))
+        guard count <= UInt32.max, blobRef.chunkCount == count else {
+            throw SendClientError.malformedResponse("Invalid blob chunk count")
         }
+        let blobRefJson = String(decoding: try encoder.encode(blobRef), as: UTF8.self)
+        let dec = try ChunkDecryptorSession.fromBlobRefJson(blobRefJson: blobRefJson, docId: docId)
+        let (bytes, response) = try await session.bytes(for: URLRequest(url: dlUrl), delegate: BlobNoRedirect())
+        try ensureSuccess(response: response, data: Data())
+        var source = bytes.makeAsyncIterator()
+        var remaining = blobRef.size
+        for _ in 0..<count {
+            try Task.checkCancellation()
+            let partSize = min(remaining, chunkSize)
+            var encrypted = Data()
+            encrypted.reserveCapacity(Int(partSize + 16))
+            for _ in 0..<(partSize + 16) {
+                guard let byte = try await source.next() else {
+                    throw SendClientError.malformedResponse("Truncated blob")
+                }
+                encrypted.append(byte)
+            }
+            try write(dec.decryptChunk(encChunk: encrypted))
+            remaining -= partSize
+        }
+        guard try await source.next() == nil else {
+            throw SendClientError.malformedResponse("Unexpected trailing blob bytes")
+        }
+        try dec.finish()
     }
 
     // MARK: - Helpers
@@ -542,5 +824,12 @@ public final class SendClient: @unchecked Sendable {
             base64.append(String(repeating: "=", count: 4 - rem))
         }
         return Data(base64Encoded: base64)
+    }
+}
+
+private final class BlobNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

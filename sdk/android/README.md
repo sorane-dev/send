@@ -2,6 +2,22 @@
 
 Kotlin-first SDK for Sorane Send (`:send-core` + `:send-android`) backed by a minimal Rust FFI (`crates/send-crypto-ffi`) via UniFFI for X-Wing (ML-KEM-768 + X25519), COSE_Sign1/COSE_Encrypt, chunked AES-256-GCM, and VC receipts.
 
+This SDK and the internal-test app are part of the Sorane Send cryptographic
+agility working prototype. Use synthetic documents and test credentials on an
+evaluation relay. [Validation status](../../README.md#validation-status)
+
+## File transfers
+
+The app's Send tab offers file selection and S3 bucket management. The Inbox
+lets recipients save an attachment after verification. The Kotlin SDK accepts
+a known-size `InputStream` in `SendClient.sendFile` and exposes
+`downloadBlobTo` for an `OutputStream`. Write to a temporary destination and
+publish the result after the method succeeds.
+
+Use a Node or Cloudflare Worker relay for per-account S3 configuration. The SDK
+exposes `storageBuckets`, `registerStorageBucket`, `setDefaultStorageBucket`,
+and `disableStorageBucket`. [Storage specification](../../docs/design/custom-s3-storage.md)
+
 ## Architecture
 
 - **`crates/send-crypto-ffi`**: Thin UniFFI wrapper over `send-crypto` and `send-types` (pure Rust, no network/DB dependencies).
@@ -10,7 +26,7 @@ Kotlin-first SDK for Sorane Send (`:send-core` + `:send-android`) backed by a mi
 
 ## Reading physical identity documents
 
-On an NFC-enabled Android device, open **本人情報 → ICカード・パスポートを読む**, select the document, and enter the access information shown below. Tap **読み取りを開始** and hold the document against the phone's NFC antenna until the result appears.
+On an NFC-enabled Android device, open **Identity → Scan ID card or passport**, select the document, and enter the access information shown below. Tap **Start scan** and hold the document against the phone's NFC antenna until the result appears.
 
 | Document | Access information | Fields shown |
 | --- | --- | --- |
@@ -97,7 +113,7 @@ Run the physical document tests with `gradle :send-android:testDebugUnitTest`. T
 
 The Play listing name is **soraneSend**, the package is `dev.sorane.send`, and the default listing language is Japanese (`ja-JP`). Select Japan as the country for closed testing and use email lists or Google Groups for invited testers. Internal testing does not enforce country restrictions. [Google Play testing tracks](https://support.google.com/googleplay/android-developer/answer/9845334)
 
-The release App Bundle targets Android 16 (API 36), supports ARM64, ARMv7 and x86-64 and uses the HTTPS production relay by default. Build the three Rust libraries as shown above, then supply the paths to the dedicated PKCS#12 upload key and its password file. Keep both outside source control. The key alias is `soranesend-upload`.
+The release App Bundle targets Android 16 (API 36), supports ARM64, ARMv7 and x86-64 and uses the HTTPS public evaluation relay by default. Build the three Rust libraries as shown above, then supply the paths to the dedicated PKCS#12 upload key and its password file. Keep both outside source control. The key alias is `soranesend-upload`.
 
 ```bash
 export SEND_ANDROID_UPLOAD_KEYSTORE=/absolute/path/to/soranesend-upload.p12
@@ -150,14 +166,30 @@ existing internal track, checks the digest reported by Play, and reports
 distribution only when Play returns the published state. If Play has accepted
 an edit but is still processing the release, check its status before retrying.
 
-### Japanese listing draft
+### English listing draft
 
 The [brand PNG](branding/sorane-send-512.png), [editable logo](branding/sorane-send.svg), and Android launcher drawable have the same rounded blue tile and transparent corners as Sorane Docs. Use the [full-square Play icon](branding/play-icon-512.png) for the store listing. Google Play applies its own corner radius to that listing asset.
 
 **Short description**
 
-暗号化した文書の送受信と、IC書類の端末内読み取り。
+Evaluate encrypted document delivery and on-device NFC document reading.
 
 **Full description**
 
-soraneSend は、文書やメッセージを暗号化して指定した宛先へ送るアプリです。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。
+soraneSend is a working prototype for cryptographic agility. Use test keys and
+synthetic files to evaluate encrypted messaging, verified attachment downloads,
+and per-account S3 storage. Use evaluation credentials for the NFC data-handling
+flow. The app reads supported Japanese My Number Cards, standalone IC driving
+licences, and electronic passports on NFC-capable devices. Selected portraits
+or passport chip data can be encrypted and saved on the device using a passkey.
+The app does not send data read from identity documents to the delivery relay.
+
+### Japanese listing draft
+
+**Short description**
+
+暗号化文書の送受信とIC書類の端末内読み取りを評価する試作アプリ。
+
+**Full description**
+
+soraneSend は、暗号アジリティーを検証する working prototype です。文書配信の評価には合成ファイルとテスト鍵を使ってください。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。

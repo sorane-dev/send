@@ -12,6 +12,9 @@ import {
   buildChallengeHeaders,
   collectInboxFromRelays,
   deliverEnvelopeToRelays,
+  downloadBlobToWritable,
+  requestStorageBuckets,
+  sealAndDeliverDocumentAuto,
 } from './protocol/delivery-client.js';
 import {
   DEFAULT_PUBLIC_RELAY_URL,
@@ -79,7 +82,7 @@ function loadState() {
 }
 
 function formatTime(ts) {
-  return new Date(ts).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
+  return new Date(ts).toLocaleTimeString('en', { hour: '2-digit', minute: '2-digit' });
 }
 
 function getRelayApiBase(relayUrl) {
@@ -99,7 +102,7 @@ async function publishManifest(identity) {
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(identity.manifest),
   });
-  if (!res.ok) throw new Error(`Manifest 公開失敗 (${res.status})`);
+  if (!res.ok) throw new Error(`Manifest publication failed (${res.status})`);
 }
 
 async function fetchManifest(relays, keyHash) {
@@ -158,7 +161,7 @@ function renderChatList() {
     const li = document.createElement('li');
     li.className = 'muted small';
     li.style.padding = '1rem';
-    li.textContent = q ? '一致する相手がいません' : '「＋」から相手を追加してください';
+    li.textContent = q ? 'No matching contacts' : 'Select ＋ to add a contact';
     list.appendChild(li);
     return;
   }
@@ -183,7 +186,7 @@ function renderChatList() {
     nameEl.textContent = display;
     const prevEl = document.createElement('div');
     prevEl.className = 'chat-preview';
-    prevEl.textContent = last ? last.text : 'タップしてメッセージを送信';
+    prevEl.textContent = last ? last.text : 'Select to send a message';
 
     meta.append(nameEl, prevEl);
     li.append(avatar, meta);
@@ -223,6 +226,23 @@ function renderActiveChat() {
     time.className = 'msg-time';
     time.textContent = formatTime(m.ts);
     bubble.append(body, time);
+    if (m.dir === 'in' && m.attachment) {
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'btn';
+      save.textContent = 'Save attachment';
+      save.addEventListener('click', async () => {
+        save.disabled = true;
+        try {
+          await saveAttachment(m.attachment);
+        } catch (error) {
+          if (error.name !== 'AbortError') toast(error.message, 'err');
+        } finally {
+          save.disabled = false;
+        }
+      });
+      bubble.appendChild(save);
+    }
     box.appendChild(bubble);
   }
   box.scrollTop = box.scrollHeight;
@@ -261,16 +281,16 @@ async function startNewAccount() {
 
   try {
     await publishManifest(state.identity);
-    toast('準備が完了しました');
+    toast('Your identity is ready');
   } catch {
-    toast('鍵を作成しました（リレー公開は後ほど設定から行えます）');
+    toast('Keys created. You can publish them later from Settings.');
   }
 }
 
 function pinContact({ keyHash, did, alias, label, relays, manifest }) {
   const existing = state.contacts[keyHash];
   if (existing && existing.did !== did) {
-    throw new Error('TOFU 警告: 相手の鍵が以前と異なります');
+    throw new Error('The recipient key differs from the key you pinned');
   }
   state.contacts[keyHash] = {
     keyHash,
@@ -292,9 +312,9 @@ async function resolveNewChat(e) {
   let contact;
   if (query.startsWith('send://v1/')) {
     const parsed = parseSendUri(query);
-    if (!parsed.did) throw new Error('send:// リンクに did が含まれていません');
+    if (!parsed.did) throw new Error('The send:// link is missing a DID');
     const kh = await keyHashFromDid(parsed.did);
-    if (kh !== parsed.keyHash) throw new Error('リンクの鍵ハッシュが一致しません');
+    if (kh !== parsed.keyHash) throw new Error('The link key hash does not match');
     const relays = (parsed.relays.length ? parsed.relays : [DEFAULT_PUBLIC_RELAY_URL]).map((url, idx) => ({
       priority: idx + 1,
       url,
@@ -319,13 +339,13 @@ async function resolveNewChat(e) {
   } else if (query.startsWith('web:')) {
     const domain = query.slice('web:'.length).trim();
     const res = await fetch(`https://${domain}/.well-known/sorane-send.json`);
-    if (!res.ok) throw new Error(`ドメインの解決に失敗 (${res.status})`);
+    if (!res.ok) throw new Error(`Could not resolve the domain (${res.status})`);
     const d = await res.json();
     const relays = Array.isArray(d.relays) ? d.relays : [];
     const manifest = await fetchManifest(relays, d.key_hash);
     contact = { keyHash: d.key_hash, did: d.did, alias: query, label, relays, manifest };
   } else {
-    throw new Error('send://... または acct:user@domain / web:domain を入力してください');
+    throw new Error('Enter a send:// link, acct:user@domain, or web:domain');
   }
 
   pinContact(contact);
@@ -333,7 +353,153 @@ async function resolveNewChat(e) {
   $('new-peer-label').value = '';
   $('modal-new-chat').close();
   openChat(contact.keyHash);
-  toast('相手を追加しました');
+  toast('Contact added');
+}
+
+function storageContext(identity) {
+  return {
+    relay: { priority: 1, url: getRelayApiBase(identity.relayUrl), provider: 'custom' },
+    auth: { rootPrivateJwk: identity.signing.privateJwk, rootPublicJwk: identity.signing.publicJwk },
+  };
+}
+
+async function refreshStorageBuckets() {
+  if (!state.identity) return;
+  const { relay, auth } = storageContext(state.identity);
+  const { buckets, default_id } = await requestStorageBuckets(relay, { method: 'GET' }, { auth });
+  const chooser = $('composer-storage');
+  const selected = chooser.value;
+  chooser.replaceChildren(new Option('Default', ''));
+  const list = $('storage-buckets');
+  list.replaceChildren();
+  const mutate = async (method, storage_id) => {
+    await requestStorageBuckets(relay, { method, body: { storage_id } }, { auth });
+    await refreshStorageBuckets();
+  };
+  const button = (label, action) => {
+    const element = document.createElement('button');
+    element.type = 'button';
+    element.className = 'btn';
+    element.textContent = label;
+    element.addEventListener('click', () => action().catch((error) => toast(error.message, 'err')));
+    return element;
+  };
+  for (const profile of buckets.filter((item) => item.active)) {
+    chooser.add(new Option(profile.label, profile.id));
+    const row = document.createElement('div');
+    const title = document.createElement('p');
+    title.textContent = `${profile.label} · ${profile.maxFileBytes / 1_000_000_000} GB`;
+    row.append(title);
+    if (profile.id === default_id) {
+      row.append(button('Clear default', () => mutate('PATCH', null)));
+    } else {
+      row.append(button('Set as default', () => mutate('PATCH', profile.id)));
+    }
+    row.append(button('Disable', () => mutate('DELETE', profile.id)));
+    list.append(row);
+  }
+  if ([...chooser.options].some((option) => option.value === selected)) chooser.value = selected;
+}
+
+async function sendAttachment(file) {
+  const identity = state.identity;
+  const peer = state.contacts[state.activePeer];
+  if (!identity || !peer) return;
+  if (!peer.manifest) peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
+  if (!peer.manifest) throw new Error('Recipient public key not found');
+  const { relay, auth } = storageContext(identity);
+  const primary = [...peer.manifest.relays].sort((a, b) => a.priority - b.priority)[0];
+  if (!primary || getRelayApiBase(primary.url) !== relay.url) {
+    throw new Error('Choose the recipient’s relay before sending an attachment');
+  }
+  const { result } = await sealAndDeliverDocumentAuto({
+    senderPrivateJwk: auth.rootPrivateJwk,
+    senderPublicJwk: auth.rootPublicJwk,
+    recipientManifest: peer.manifest,
+    docId: crypto.randomUUID(),
+    source: file,
+    filename: file.name,
+    mimeType: file.type || 'application/octet-stream',
+    storageBucketId: $('composer-storage').value || 'default',
+  });
+  if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+  (state.messages[peer.keyHash] ||= []).push({
+    id: result.envelopeId, dir: 'out', text: file.name, ts: Date.now(),
+  });
+  saveState();
+  renderChatList();
+  renderActiveChat();
+}
+
+function attachmentFileName(name) {
+  const part = name.split(/[\\/]/).at(-1);
+  return part && part !== '.' && part !== '..' ? part : 'attachment.bin';
+}
+
+async function saveAttachment(attachment) {
+  const identity = state.identity;
+  if (!identity) return;
+  const { relay, auth } = storageContext(identity);
+  const filename = attachmentFileName(attachment.name);
+  const write = async (output) => {
+    if (attachment.ref) {
+      return downloadBlobToWritable([relay], attachment.ref, attachment.docId, output, {
+        auth,
+      });
+    }
+    const writer = output.getWriter();
+    try {
+      const data = Uint8Array.from(atob(attachment.inline.replace(/-/g, '+').replace(/_/g, '/')), (char) => char.charCodeAt(0));
+      await writer.write(data);
+      await writer.close();
+    } catch (error) {
+      await writer.abort(error).catch(() => {});
+      throw error;
+    } finally {
+      writer.releaseLock();
+    }
+  };
+  if (typeof window.showSaveFilePicker === 'function') {
+    const selected = await window.showSaveFilePicker({ suggestedName: filename });
+    await write(await selected.createWritable());
+    return;
+  }
+  if (!attachment.ref) {
+    const chunks = [];
+    await write(new WritableStream({ write(chunk) { chunks.push(chunk); } }));
+    downloadFile(new Blob(chunks), filename);
+    return;
+  }
+  const root = await navigator.storage?.getDirectory?.();
+  if (!root) throw new Error('This browser cannot save large files');
+  const now = Date.now();
+  for await (const name of root.keys()) {
+    const time = /^send-download-(\d{13})-[0-9a-f-]+$/.exec(name)?.[1];
+    if (time && now - Number(time) > 24 * 60 * 60 * 1000) {
+      await root.removeEntry(name).catch(() => {});
+    }
+  }
+  const temp = `send-download-${now}-${crypto.randomUUID()}`;
+  const entry = await root.getFileHandle(temp, { create: true });
+  try {
+    await write(await entry.createWritable());
+    downloadFile(await entry.getFile(), filename, () => root.removeEntry(temp).catch(() => {}));
+  } catch (error) {
+    await root.removeEntry(temp).catch(() => {});
+    throw error;
+  }
+}
+
+function downloadFile(file, filename, cleanup) {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    cleanup?.();
+  }, 60 * 60 * 1000);
 }
 
 async function sendMessage(e) {
@@ -346,7 +512,7 @@ async function sendMessage(e) {
   if (!peer.manifest) {
     peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
     if (!peer.manifest) {
-      throw new Error('相手の公開鍵 (Manifest) がリレーに見つかりません');
+      throw new Error('Recipient manifest not found at the relay');
     }
     saveState();
   }
@@ -359,12 +525,12 @@ async function sendMessage(e) {
     recipientManifest: peer.manifest,
     docId: crypto.randomUUID(),
     contentType: 'application/json',
-    payload: { body: text, sent_at: new Date(ts).toISOString() },
+    payload: { kind: 'text', body: { type: 'text', text } },
   });
 
   const result = await deliverEnvelopeToRelays(peer.manifest, sealed, { mode: 'fallback' });
   if (result.succeeded.length === 0) {
-    throw new Error(result.failed[0]?.error || '送信に失敗しました');
+    throw new Error(result.failed[0]?.error || 'Delivery failed');
   }
 
   state.messages[peer.keyHash] = state.messages[peer.keyHash] || [];
@@ -413,13 +579,18 @@ async function syncInbox() {
       }
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
-        const text = opened.payload?.body ?? JSON.stringify(opened.payload);
+        const ref = opened.payload?.blob_ref;
+        const inline = opened.payload?.body_bytes ?? opened.payload?.body?.bytes_b64;
+        const attachment = ref ? { name: ref.filename, ref, docId: opened.docId }
+          : typeof inline === 'string' ? { name: opened.payload.filename || 'attachment.bin', inline }
+          : undefined;
+        const text = attachment?.name ?? opened.payload?.body?.text ?? opened.payload?.body ?? JSON.stringify(opened.payload);
         let actorBadge = '';
         if (opened.verifiedActor?.kind === 'delegated_agent') {
           const lbl = opened.verifiedActor.agentLabel || 'AI Agent';
           actorBadge = opened.verifiedActor.humanApproved
-            ? `🤖 AI 代理 (${lbl}) · ✅ 人間承認済み`
-            : `🤖 AI 代理 (${lbl})`;
+            ? `AI agent (${lbl}) · Human approved`
+            : `AI agent (${lbl})`;
         }
         list.push({
           id: item.envelope_id,
@@ -427,6 +598,7 @@ async function syncInbox() {
           text: String(text),
           ts: (item.received_at || Math.floor(Date.now() / 1000)) * 1000,
           ...(actorBadge ? { actorBadge } : {}),
+          ...(attachment ? { attachment } : {}),
         });
         added++;
       }
@@ -439,9 +611,9 @@ async function syncInbox() {
   renderActiveChat();
   renderAgentManagement();
   if (approvalAdded > 0) {
-    toast(`承認依頼 ${approvalAdded} 件・メッセージ ${added} 件を受信しました`);
+    toast(`Received ${approvalAdded} approval requests and ${added} messages`);
   } else {
-    toast(added > 0 ? `${added} 件のメッセージを受信しました` : '新着はありません');
+    toast(added > 0 ? `Received ${added} messages` : 'No new messages');
   }
 }
 
@@ -456,7 +628,7 @@ async function verifyPrincipalPresenceIfPasskeyProtected() {
       return 'passkey_prf';
     }
   } catch (err) {
-    throw new Error(`Passkey 本人確認に失敗しました: ${err?.message || err}`);
+    throw new Error(`Passkey verification failed: ${err?.message || err}`);
   }
   return 'local_key';
 }
@@ -475,7 +647,7 @@ function renderAgentManagement() {
     if (state.pendingApprovals.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted small';
-      empty.textContent = '保留中の承認依頼はありません。';
+      empty.textContent = 'No pending approval requests.';
       approvalList.appendChild(empty);
     } else {
       for (const req of state.pendingApprovals) {
@@ -485,7 +657,7 @@ function renderAgentManagement() {
         const head = document.createElement('div');
         head.className = 'agent-card-head';
         const title = document.createElement('strong');
-        title.textContent = req.agent_label ? `🤖 ${req.agent_label}` : '🤖 代理送信の承認依頼';
+        title.textContent = req.agent_label ? `🤖 ${req.agent_label}` : 'Agent delivery approval request';
         const reqId = document.createElement('span');
         reqId.className = 'scope-chip';
         reqId.textContent = req.request_id;
@@ -516,14 +688,14 @@ function renderAgentManagement() {
         const btnApprove = document.createElement('button');
         btnApprove.type = 'button';
         btnApprove.className = 'btn primary small-btn';
-        btnApprove.textContent = '承認して副署';
+        btnApprove.textContent = 'Approve and countersign';
         btnApprove.addEventListener('click', () => {
           handleApproveRequest(req.request_id).catch((e) => toast(e.message, 'err'));
         });
         const btnReject = document.createElement('button');
         btnReject.type = 'button';
         btnReject.className = 'btn danger small-btn';
-        btnReject.textContent = '却下';
+        btnReject.textContent = 'Reject';
         btnReject.addEventListener('click', () => handleRejectRequest(req.request_id));
         actions.append(btnApprove, btnReject);
         card.appendChild(actions);
@@ -539,7 +711,7 @@ function renderAgentManagement() {
     if (agents.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted small';
-      empty.textContent = '登録済みの AI エージェントはありません。';
+      empty.textContent = 'No registered agents.';
       agentList.appendChild(empty);
     } else {
       for (const ag of agents) {
@@ -549,11 +721,11 @@ function renderAgentManagement() {
         const head = document.createElement('div');
         head.className = 'agent-card-head';
         const title = document.createElement('strong');
-        title.textContent = `${ag.agentLabel} (${ag.id})${ag.expired ? ' [期限切れ]' : ''}`;
+        title.textContent = `${ag.agentLabel} (${ag.id})${ag.expired ? ' [expired]' : ''}`;
         const btnRevoke = document.createElement('button');
         btnRevoke.type = 'button';
         btnRevoke.className = 'btn danger small-btn';
-        btnRevoke.textContent = '失効 (seq++)';
+        btnRevoke.textContent = 'Revoke';
         btnRevoke.addEventListener('click', () => {
           handleRevokeAgent(ag.id).catch((e) => toast(e.message, 'err'));
         });
@@ -561,7 +733,7 @@ function renderAgentManagement() {
 
         const didEl = document.createElement('div');
         didEl.className = 'kv-meta';
-        didEl.textContent = ag.actorDid ? `DID: ${ag.actorDid.slice(0, 44)}...` : 'DID: (未設定)';
+        didEl.textContent = ag.actorDid ? `DID: ${ag.actorDid.slice(0, 44)}...` : 'DID unavailable';
 
         const chips = document.createElement('div');
         chips.className = 'scope-chips';
@@ -613,9 +785,9 @@ async function handleGrantAgent(e) {
 
   try {
     await publishManifest(state.identity);
-    toast(`委任 VC を発行し Manifest (seq=${granted.manifest.seq}) を公開しました`);
+    toast(`Delegation issued and manifest published (seq=${granted.manifest.seq})`);
   } catch {
-    toast(`委任 VC を発行しました（Manifest seq=${granted.manifest.seq} はローカル保存済み）`);
+    toast(`Delegation issued. Manifest seq=${granted.manifest.seq} was saved locally.`);
   }
 }
 
@@ -631,24 +803,24 @@ async function handleRevokeAgent(signingKeyId) {
   renderAgentManagement();
   try {
     await publishManifest(state.identity);
-    toast(`${signingKeyId} を失効し Manifest (seq=${revoked.manifest.seq}) を公開しました`);
+    toast(`Revoked ${signingKeyId} and published manifest seq=${revoked.manifest.seq}`);
   } catch {
-    toast(`${signingKeyId} をローカル Manifest (seq=${revoked.manifest.seq}) から削除しました`);
+    toast(`Removed ${signingKeyId} from the local manifest at seq=${revoked.manifest.seq}`);
   }
 }
 
 function handleImportApprovalJson() {
   const rawText = $('input-approval-json').value.trim();
-  if (!rawText) throw new Error('承認依頼 JSON を入力してください');
+  if (!rawText) throw new Error('Enter the approval request JSON');
   let parsed;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    throw new Error('JSON の構文が正しくありません');
+    throw new Error('Invalid JSON');
   }
   const req = parseApprovalRequestPayload(parsed);
   if (!req) {
-    throw new Error('必須フィールド (recipient_did, doc_sha256, delegation_digest) が不足または不正です');
+    throw new Error('Required fields are missing or invalid (recipient_did, doc_sha256, delegation_digest)');
   }
   if (!state.pendingApprovals.some((p) => p.request_id === req.request_id)) {
     state.pendingApprovals.push(req);
@@ -656,7 +828,7 @@ function handleImportApprovalJson() {
   }
   $('input-approval-json').value = '';
   renderAgentManagement();
-  toast(`承認依頼 ${req.request_id} をキューに追加しました`);
+  toast(`Added approval request ${req.request_id} to the queue`);
 }
 
 async function handleApproveRequest(requestId) {
@@ -701,17 +873,17 @@ async function handleApproveRequest(requestId) {
     }
   }
 
-  const via = authMode === 'passkey_prf' ? 'Passkey 本人確認済み' : 'ルート鍵署名済み';
+  const via = authMode === 'passkey_prf' ? 'passkey verified' : 'root key signed';
   toast(sentToAgent
-    ? `承認完了 (${via})・エージェントへ E2EE 返送しました`
-    : `承認完了 (${via})・下の ApprovalAttestation JSON をコピーできます`);
+    ? `Approved (${via}) and sent an encrypted reply to the agent`
+    : `Approved (${via}). Copy the ApprovalAttestation JSON below.`);
 }
 
 function handleRejectRequest(requestId) {
   state.pendingApprovals = state.pendingApprovals.filter((p) => p.request_id !== requestId);
   saveState();
   renderAgentManagement();
-  toast(`承認依頼 ${requestId} を却下しました`);
+  toast(`Rejected approval request ${requestId}`);
 }
 
 async function protectWithPasskey() {
@@ -724,14 +896,14 @@ async function protectWithPasskey() {
   });
   const created = await createPasskeyWithPrf(state.identity.displayName);
   if (!created.prfSupported || !created.prfSecret) {
-    throw new Error('この端末/ブラウザの Passkey は PRF 拡張に未対応です。下のバックアップ保存をご利用ください。');
+    throw new Error('Passkey PRF is unavailable on this device or browser. Use the backup option below.');
   }
   const wrapped = await wrapVaultWithPrfSecret(created.prfSecret, payload, {
     credentialId: created.credentialId,
     rpId: location.hostname,
   });
   localStorage.setItem(STORAGE_VAULT, JSON.stringify(wrapped));
-  toast('Passkey で鍵を保護しました');
+  toast('Keys protected by your passkey');
 }
 
 async function restoreWithPasskey() {
@@ -739,7 +911,7 @@ async function restoreWithPasskey() {
   const envelope = raw ? JSON.parse(raw) : null;
   const res = await evaluatePasskeyPrf(envelope?.credentialId);
   if (!envelope) {
-    throw new Error('このブラウザに暗号化 Vault がありません。別の端末からバックアップ読込後に Passkey で復元できます。');
+    throw new Error('No encrypted vault was found in this browser. Import a backup before restoring with a passkey.');
   }
   const plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
   const parsed = JSON.parse(plaintext);
@@ -750,13 +922,13 @@ async function restoreWithPasskey() {
   saveState();
   renderShell();
   $('modal-settings').close();
-  toast('Passkey から復元しました');
+  toast('Restored from a passkey');
 }
 
 async function exportBackup() {
   if (!state.identity) return;
   const pass = $('settings-passphrase').value;
-  if (!pass) throw new Error('バックアップ用パスフレーズを入力してください');
+  if (!pass) throw new Error('Enter your backup passphrase');
   const payload = JSON.stringify({
     identity: state.identity,
     contacts: state.contacts,
@@ -769,7 +941,7 @@ async function exportBackup() {
   a.href = URL.createObjectURL(blob);
   a.download = `sorane-send-backup-${state.identity.keyHash.slice(0, 8)}.json`;
   a.click();
-  toast('バックアップを保存しました');
+  toast('Backup saved');
 }
 
 async function importBackupFile(file) {
@@ -780,7 +952,7 @@ async function importBackupFile(file) {
     const res = await evaluatePasskeyPrf(envelope.credentialId);
     plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
   } else {
-    const pass = $('settings-passphrase')?.value || prompt('バックアップのパスフレーズを入力してください');
+    const pass = $('settings-passphrase')?.value || prompt('Enter your backup passphrase');
     if (!pass) return;
     plaintext = await unwrapVaultWithPassphrase(pass, envelope);
   }
@@ -792,7 +964,7 @@ async function importBackupFile(file) {
   saveState();
   renderShell();
   $('modal-settings').close();
-  toast('バックアップから復元しました');
+  toast('Restored from backup');
 }
 
 function init() {
@@ -800,8 +972,8 @@ function init() {
   renderShell();
 
   $('passkey-hint').textContent = isWebAuthnSupported()
-    ? `WebAuthn 利用可能 (RP ID: ${location.hostname || 'localhost'})。同期済み Passkey で同じ鍵を復元できます。`
-    : 'この環境では WebAuthn を利用できません（下のバックアップをご利用ください）。';
+    ? `WebAuthn is available (RP ID: ${location.hostname || 'localhost'}). Use a synced passkey to restore your keys.`
+    : 'WebAuthn is unavailable. Use the backup option below.';
 
   $('btn-start').addEventListener('click', () => startNewAccount().catch((e) => toast(e.message, 'err')));
   $('btn-onboard-passkey').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
@@ -830,6 +1002,44 @@ function init() {
 
   $('form-new-chat').addEventListener('submit', (e) => resolveNewChat(e).catch((err) => toast(err.message, 'err')));
   $('composer-form').addEventListener('submit', (e) => sendMessage(e).catch((err) => toast(err.message, 'err')));
+  $('btn-attach').addEventListener('click', () => $('composer-file').click());
+  $('composer-file').addEventListener('change', async (event) => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    $('btn-attach').disabled = true;
+    try {
+      toast('Sending attachment');
+      await sendAttachment(file);
+      toast('Attachment sent');
+    } catch (error) {
+      toast(error.message, 'err');
+    } finally {
+      $('btn-attach').disabled = false;
+    }
+  });
+  $('storage-details').addEventListener('toggle', () => {
+    if ($('storage-details').open) refreshStorageBuckets().catch((error) => toast(error.message, 'err'));
+  });
+  $('storage-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!state.identity) return;
+    const form = event.currentTarget;
+    const body = Object.fromEntries(new FormData(form));
+    body.force_path_style = form.elements.force_path_style.checked;
+    const { relay, auth } = storageContext(state.identity);
+    form.querySelector('button[type="submit"]').disabled = true;
+    try {
+      await requestStorageBuckets(relay, { method: 'POST', body }, { auth });
+      form.reset();
+      await refreshStorageBuckets();
+    } catch (error) {
+      toast(error.message, 'err');
+    } finally {
+      form.elements.secret_access_key.value = '';
+      form.querySelector('button[type="submit"]').disabled = false;
+    }
+  });
   $('btn-sync-inbox').addEventListener('click', () => syncInbox().catch((err) => toast(err.message, 'err')));
 
   $('form-grant-agent').addEventListener('submit', (e) => handleGrantAgent(e).catch((err) => toast(err.message, 'err')));
@@ -842,16 +1052,16 @@ function init() {
   });
   $('btn-copy-delegation-vc').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('delegation-vc-output').value);
-    toast('委任 VC JSON をコピーしました');
+    toast('Delegation credential JSON copied');
   });
   $('btn-copy-approval').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('approval-output').value);
-    toast('承認証明 JSON をコピーしました');
+    toast('Approval JSON copied');
   });
 
   $('btn-copy-uri').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('settings-send-uri').value);
-    toast('共有リンクをコピーしました');
+    toast('Sharing link copied');
   });
   $('btn-passkey-protect').addEventListener('click', () => protectWithPasskey().catch((e) => toast(e.message, 'err')));
   $('btn-passkey-restore').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
@@ -864,7 +1074,7 @@ function init() {
     if (!state.identity) return;
     state.identity.relayUrl = $('settings-relay-url').value.trim() || DEFAULT_PUBLIC_RELAY_URL;
     saveState();
-    publishManifest(state.identity).then(() => toast('Manifest を再公開しました')).catch((e) => toast(e.message, 'err'));
+    publishManifest(state.identity).then(() => toast('Manifest republished')).catch((e) => toast(e.message, 'err'));
   });
 
   if ('serviceWorker' in navigator) {

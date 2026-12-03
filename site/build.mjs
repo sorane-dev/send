@@ -5,16 +5,24 @@ import { dirname } from 'node:path';
 const root = new URL('../', import.meta.url);
 const repository = 'https://github.com/sorane-dev/send';
 const schemas = 'docs/schemas/';
+const validationStatus = `${repository}#validation-status`;
+const evaluationNotice = `<p><strong>評価用の working prototype</strong>です。本番運用や機密データの取扱いには使わず、合成データとテスト鍵で評価してください。<a href="${validationStatus}">検証範囲</a></p>`;
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
 const localBase = 'http://localhost:8080' + base;
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
-function page(title, description, content, current = '') {
-  const nav = (path, label) => `<a href="${path}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
+function page(title, description, content, current = '/', locale = 'ja') {
+  const route = (path) => locale === 'ja' && path !== '/app/' ? '/ja' + path : path;
+  const nav = (path, label) => `<a href="${route(path)}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
+  const ja = locale === 'ja';
+  if (ja) {
+    content = content.replace(/href="(\/(?:|developers\/|developers\/phase4\/|developers\/reference\/|android\/privacy\/))"/g,
+      (_, path) => `href="${route(path)}"`);
+  }
   return `<!doctype html>
-<html lang="ja">
+<html lang="${locale}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -23,24 +31,25 @@ function page(title, description, content, current = '') {
   <link rel="stylesheet" href="/assets/site.css">
 </head>
 <body>
-  <a class="skip" href="#main">本文へ移動</a>
+  <a class="skip" href="#main">${ja ? '本文へ移動' : 'Skip to content'}</a>
   <header class="site-head"><div class="shell header-inner">
-    <a class="brand" href="/"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
-    <nav aria-label="メインメニュー">
-      ${nav('/app/', 'Web クライアント')}
-      ${nav('/developers/', '開発者ガイド')}
-      ${nav('/developers/phase4/', 'Phase 4 統合ガイド')}
-      ${nav('/developers/reference/', 'API リファレンス')}
+    <a class="brand" href="${route('/')}"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
+    <nav aria-label="${ja ? 'メインメニュー' : 'Main navigation'}">
+      ${nav('/app/', ja ? 'Web クライアント' : 'Web app')}
+      ${nav('/developers/', ja ? '開発者ガイド' : 'Developer guide')}
+      ${nav('/developers/phase4/', ja ? 'Phase 4 統合ガイド' : 'Integration guide')}
+      ${nav('/developers/reference/', ja ? 'API リファレンス' : 'API reference')}
+      <a href="${ja ? current : '/ja' + current}" lang="${ja ? 'en' : 'ja'}" hreflang="${ja ? 'en' : 'ja'}">${ja ? 'English' : '日本語'}</a>
       <a href="${repository}">GitHub</a>
     </nav>
   </div></header>
   ${content}
   <footer class="site-foot"><div class="shell footer-inner">
     <small>Sorane Send</small>
-    <nav aria-label="関連資料">
-      <a href="${repository}/blob/main/docs/design/distributed-document-delivery.md">プロトコル設計</a>
-      <a href="${repository}/blob/main/docs/formal/delivery/README.md">Lean 4 形式検証</a>
-      <a href="${repository}#origin-and-license">ライセンス</a>
+    <nav aria-label="${ja ? '関連資料' : 'Related documentation'}">
+      <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
+      <a href="${repository}/blob/main/docs/formal/delivery/README${ja ? '-ja' : ''}.md">${ja ? 'Lean 4 形式検証' : 'Lean 4 models'}</a>
+      <a href="${repository}#origin-and-license">${ja ? 'ライセンス' : 'License'}</a>
     </nav>
   </div></footer>
 </body>
@@ -48,12 +57,13 @@ function page(title, description, content, current = '') {
 `;
 }
 
-const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は暗号化した文書・大容量データ・リアルタイム通知・WebRTC シグナリングを届ける分散型の配信基盤です。', `
+const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は分散文書配信の暗号アジリティーを検証する working prototype です。', `
   <main id="main">
     <section class="hero"><div class="shell hero-inner">
       <div>
         <h1>暗号化した文書を、<br>宛先へ。</h1>
-        <p class="intro">Sorane Send は、COSE Sign-then-Encrypt（PQC X-Wing）による文書・大容量データ・WebSocket リアルタイム通知・WebRTC シグナリングに使える分散型配信基盤です。構成に応じて、外部の本人確認と連携できます。</p>
+        <p class="intro">Sorane Send は、分散文書配信の暗号アジリティー（crypto agility）を検証する working prototype です。署名付き Manifest と COSE 封筒を使い、X-Wing を優先する鍵選択や実装間の相互運用を試せます。</p>
+        <p>本番品質には達していません。公開デモでは合成データとテスト鍵を使ってください。<a href="${validationStatus}">検証範囲</a></p>
         <div class="actions">
           <a class="button" href="/developers/">開発者ガイド</a>
           <a class="button secondary" href="/developers/phase4/">Phase 4 統合ガイド</a>
@@ -63,8 +73,8 @@ const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'So
       <figure class="flow">
         <figcaption>文書・データが届くまで</figcaption>
         <ol>
-          <li><strong>送信側</strong><span>宛先の鍵で COSE 暗号化（512 KiB 超は S3 直接 PUT）</span></li>
-          <li class="relay"><strong>Send リレー</strong><span>ゼロ知識で封筒・着信通知・証跡 VC を処理</span></li>
+          <li><strong>送信側</strong><span>宛先の鍵で COSE 暗号化。大容量の添付は S3 に直接 PUT</span></li>
+          <li class="relay"><strong>Send リレー</strong><span>暗号化した封筒を預かり、着信通知と受領証跡を処理</span></li>
           <li><strong>受信側</strong><span>手元の鍵で復号し、受領証明 VC を返却</span></li>
         </ol>
       </figure>
@@ -73,7 +83,7 @@ const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'So
       <h2>アプリに分散配信を組み込む</h2>
       <div class="columns">
         <article><h3>Core + Optional Profiles</h3><p>最小構成の COSE 配送・S3 Presign から始め、Directory・WebSocket/WebRTC・eDelivery VC・OID4VP を必要な層だけ組み込めます。</p></article>
-        <article><h3>512 KiB ワンショット &amp; GB 級 S3</h3><p>512 KiB 以下は生バイナリ COSE で 1 発送信、大容量は Worker 非経由の S3 Presign / 2 パス定数メモリ Multipart で安全に配送します。</p></article>
+        <article><h3>ストリーミング添付</h3><p>マルチパート送信では一度だけ読み取りながら暗号化し、署名付き URL を使って S3 に直接送ります。受信側はチャンクと全体のハッシュを検証して保存します。</p></article>
         <article><h3>Push / Pull 両対応 &amp; OID4VP</h3><p>決まった窓口への Push と、送信者 S3 から本人確認（OID4VP）後に渡す Pull 配布の両方を同一プロトコルで扱えます。</p></article>
       </div>
     </div></section>
@@ -87,9 +97,10 @@ const guide = page('開発者ガイド | Sorane Send', '合成データで Soran
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>開発者ガイド</h1>
-      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。他プロジェクトからの本格的な組み込み（Web・モバイル・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP）は <a href="/developers/phase4/">Phase 4 統合ガイド</a> を参照してください。</p>
+      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。他プロジェクトでの組み込み評価（Web・モバイル・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP）は <a href="/developers/phase4/">Phase 4 統合ガイド</a> を参照してください。</p>
     </header>
     <div class="doc">
+      ${evaluationNotice}
       <section>
         <h2>ローカルリレーを起動する</h2>
         <pre><code>git clone ${repository}.git
@@ -112,13 +123,13 @@ npm start</code></pre>
       </section>
       <section>
         <h2>アプリから接続する</h2>
-        <p>本番リレーのベース URL は <code>https://send.sorane.dev${base}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
+        <p>公開評価用リレーのベース URL は <code>https://send.sorane.dev${base}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
         <p>Inbox・Blob 取得や受領確認では鍵の所有証明（<code>GET /challenge</code> → <code>COSE_Sign1</code> 署名、大容量 PQC 署名は <code>POST /auth/session</code> で短命 Bearer トークン交換）が必要です。</p>
         <p><a href="/developers/phase4/">Phase 4 統合ガイド（他プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a></p>
       </section>
       <section>
         <h2>リレーを運用する</h2>
-        <p>Cloudflare Workers（DO SQLite + R2）、SQLite コンテナ（ガバメントクラウド対応）、Firebase（Firestore）の 3 アダプタが同一契約で動作します。</p>
+        <p>Cloudflare Workers、Node コンテナ、Firebase、Rust リレーを評価できます。利用者別 S3 は Node と Cloudflare Workers で評価できます。通知や本人確認などの対応範囲はアダプターによって異なります。</p>
         <p><a href="${repository}#local-development">起動方法と永続化の設定</a></p>
       </section>
     </div>
@@ -132,6 +143,7 @@ const phase4Guide = page('Phase 4 統合ガイド | Sorane Send', 'Sorane Send �
       <p><a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="/developers/spec/delivery-relay-v1.openapi.json">Relay OpenAPI 3.1</a> · <a href="${repository}/blob/main/docs/formal/delivery/README.md">Lean 4 形式検証スイート</a></p>
     </header>
     <div class="doc">
+      ${evaluationNotice}
       <section>
         <h2>1. Core と Optional Profiles（段階導入の指針）</h2>
         <p>外部プロジェクトはまず <strong>Core</strong> のみ実装して相互運用でき、要件に応じて Profile A〜D を独立に追加できます。</p>
@@ -150,37 +162,34 @@ const phase4Guide = page('Phase 4 統合ガイド | Sorane Send', 'Sorane Send �
 
       <section>
         <h2>2. 3 段階ペイロード配信と Push / Pull 両対応（Core）</h2>
-        <p>封筒とバイナリはサイズと用途に応じて 3 段階で自動切替します（<code>deliverPayloadAdaptive</code> / <code>uploadEncryptedBlobChunksViaMultipart</code> / <code>downloadBlobFromRef</code>）。</p>
+        <p>封筒とバイナリはサイズと用途に応じて 3 段階で自動切替します（<code>sealAndDeliverDocumentAuto</code> / <code>uploadEncryptedBlobChunksViaMultipart</code> / <code>downloadBlobToWritable</code>）。</p>
         <table>
           <thead><tr><th>圧縮後サイズ</th><th>推奨経路</th><th>暗号・フォーマット仕様</th></tr></thead>
           <tbody>
             <tr><td><code>&lt;= 512 KiB</code></td><td><strong>COSE ワンショット</strong>（<code>POST /submit</code> または WS バイナリフレーム）</td><td>HTTP バイナリ送信は <code>Content-Type: application/cose</code> + <code>x-delivery-recipient-bucket</code>（Base64URL 膨張ゼロ）。JSON <code>sdd1:</code> 送信時はリレーが <code>SHA-256(cose_bytes) === envelope_id</code> を強制検証（不一致は <code>400 envelope_hash_mismatch</code>）。QR/Dead Drop 縮退時は <code>&lt;= 64 KiB</code>。</td></tr>
             <tr><td><code>&gt; 512 KiB</code> かつ <code>&lt; 10 MiB</code></td><td><strong>単発 S3 Presigned PUT</strong>（<code>POST /blobs/presign-upload</code>）</td><td>12-byte <code>blob_iv</code> による単一 <code>AES-256-GCM</code>。Worker を経由せず S3/R2 へ直接 PUT し、封筒には <code>BlobRef</code> のみ格納。</td></tr>
-            <tr><td><code>&gt;= 10 MiB</code></td><td><strong>2 パス定数メモリ Multipart + チャンク AEAD</strong>（<code>/blobs/multipart/*</code>）</td><td>固定チャンク（5 MiB〜16 MiB）ごとに IV = <code>blob_iv_prefix(8B) || chunk_index(4B BE)</code>、AAD = <code>CBOR(["sorane.blob.chunk.v1", doc_id, chunk_index, is_last])</code> で暗号化。<code>Blob</code> / <code>File</code> またはストリームファクトリを渡すと Pass 1 で <code>blob_id</code> 算出、Pass 2 で最大 <code>concurrency</code>（既定 3）並列 PUT → <code>part_number</code> 昇順ソートして <code>complete</code>。</td></tr>
+            <tr><td><code>&gt;= 10 MiB</code></td><td><strong>ストリーミング Multipart + チャンク AEAD</strong>（<code>/blobs/multipart/*</code>）</td><td>固定チャンク（既定 5 MiB。入力サイズに応じて拡大）ごとに IV = <code>blob_iv_prefix(8B) || chunk_index(4B BE)</code>、AAD = <code>CBOR(["sorane.blob.chunk.v1", doc_id, chunk_index, is_last])</code> で暗号化。<code>Blob</code> / <code>File</code> またはサイズ付きストリームを一回読み、最大 <code>concurrency</code>（既定 3）並列で PUT。暗号文の SHA-256 を封筒に保存。</td></tr>
           </tbody>
         </table>
 
+        <p>利用者別 S3 を有効にした場合、共有ストレージの平文上限は 10 MB、カスタムバケットの既定は 5 GB です。検証済みバケットに 10 GB を許可できます。保存先を指定した送信ではサイズにかかわらずマルチパートを使います。<a href="${repository}/blob/main/docs/design/custom-s3-storage.md">設定とプロバイダーの検証範囲</a></p>
         <h3>受信者ホスト型（Push）と送信者ホスト型（Pull / <code>blob_url</code>）</h3>
         <ul>
           <li><strong>受信者ホスト型（Push / 窓口受付）</strong>: 受信者 Manifest のリレーに対し <code>POST /blobs/presign-upload</code>（<code>recipients</code> に受信者バケット配列を明示）で直接 PUT。受信側は <code>GET /blobs/:id/presign-download</code>（または鍵署名付きフォールバック <code>GET /blobs/:id</code>）で取得し、<code>POST /inbox/ack</code> 時に参照カウント 0 で自動削除。</li>
-          <li><strong>送信者ホスト型（Pull / データセット配布）</strong>: 送信者が自前 S3 等に暗号化 Blob を置き、<code>BlobRef</code> に <code>hosting_mode: "sender_hosted"</code> と短命 HTTPS <code>blob_url</code> を入れて COSE 封筒で伝達。受信クライアントは <code>downloadBlobFromRef</code> を使用し、未確認送信者からの自動フェッチを遮断（<code>BlobQuarantinedError</code>）・<code>https:</code> かつ非プライベート IP 検証・<code>SHA-256 === blob_id</code> 照合を行う。送信者側の削除は受信者から返る <code>RecipientReceiptCredential</code> 確認後＋ S3 ライフサイクル TTL で実施。</li>
+          <li><strong>送信者ホスト型（Pull / データセット配布）</strong>: 送信者が自前 S3 等に暗号化 Blob を置き、<code>BlobRef</code> に <code>hosting_mode: "sender_hosted"</code> と短命 HTTPS <code>blob_url</code> を入れて COSE 封筒で伝達。受信クライアントは <code>downloadBlobToWritable</code> を使用し、未確認送信者からの自動フェッチを遮断（<code>BlobQuarantinedError</code>）・<code>https:</code> かつ非プライベート IP 検証・暗号文ハッシュ照合を行う。送信者側の削除は受信者から返る <code>RecipientReceiptCredential</code> 確認後＋ S3 ライフサイクル TTL で実施。</li>
         </ul>
         <pre><code>import {
-  deliverPayloadAdaptive,
-  downloadBlobFromRef,
-  uploadEncryptedBlobChunksViaMultipart,
+  sealAndDeliverDocumentAuto,
+  downloadBlobToWritable,
 } from '@sorane-dev/send/protocol/delivery-client.js';
 
-// 1) ブラウザ File / Blob を 2 パス定数メモリ・3 並列で Multipart アップロード
-const blobRef = await uploadEncryptedBlobChunksViaMultipart(
-  relay,
-  fileBlob, // Blob / File または () =&gt; AsyncIterable&lt;Uint8Array&gt;
-  { docId: 'dataset-2026', filename: fileBlob.name, mimeType: fileBlob.type, totalPlainBytesEstimate: fileBlob.size },
-  { auth: senderAuth, recipientBuckets: [recipientBucket], concurrency: 3 },
-);
+await sealAndDeliverDocumentAuto({
+  senderPrivateJwk, senderPublicJwk, recipientManifest, docId,
+  filename: file.name, mimeType: file.type || 'application/octet-stream',
+  source: file, // または source: file.stream(), size: file.size
+});
 
-// 2) 受信側：Push / Pull を透過的に取得（未確認送信者の blob_url はネットワーク未アクセスで検疫拒否）
-const encryptedBytes = await downloadBlobFromRef(relays, opened.payload.blob_ref, {
+await downloadBlobToWritable(relays, opened.payload.blob_ref, opened.docId, destination, {
   auth: recipientAuth,
   policy: { quarantine_unknown_senders: true, min_trust_level: 'idp_verified' },
   senderTrustLevel: resolvedSender.trust_level,
@@ -314,7 +323,8 @@ const reference = page('API リファレンス | Sorane Send', 'Sorane Send の 
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>API リファレンス</h1>
-      <p>本番ベース URL <code>https://send.sorane.dev${base}</code> · ローカルリレー <code>${localBase}</code></p>
+      ${evaluationNotice}
+      <p>公開評価用リレーのベース URL <code>https://send.sorane.dev${base}</code> · ローカルリレー <code>${localBase}</code></p>
       <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a> · <a href="/developers/phase4/">Phase 4 統合ガイド</a></p>
       <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。COSE ワンショット上限は生バイナリ <code>512 KiB</code>（JSON <code>sdd1:</code> 文字列 <code>700 KiB</code>）、S3 Presigned PUT は最大 <code>5 GiB</code>（<code>10 MiB</code> 以上は Multipart + チャンク AEAD 推奨）、フォールバック <code>PUT /blobs/:id</code> は <code>25 MiB</code> までです。超過時は <code>413</code>、保存枠超過時は <code>507</code>、通知購読数上限（8 件）超過時は <code>429</code> が返ります。</p>
     </header>
@@ -341,12 +351,116 @@ const androidPrivacy = page('プライバシーポリシー | soraneSend', 'sora
       <p>利用者が開始したときだけ、NFC で本人確認書類の IC チップを読み取ります。書類に応じて、氏名、生年月日、住所、性別、国籍、有効期限、顔写真を画面に表示します。カード情報と照合に用いた入力はリレーへ送信しません。個人番号（マイナンバー）のファイルは読み取りません。</p>
       <p>旅券の保存用読み取りでは、顔写真、旅券番号、発行者の電子署名など、旅券のICチップに記録されたデータを取得します。指紋と虹彩のデータグループは対象外です。利用者が保存を選んだカードの顔写真と旅券データは、パスキーのPRFに基づく鍵で暗号化して端末内に保存します。保存済みデータはアプリ内で削除できます。アプリのデータを消去した場合も削除されます。パスキーの管理や同期には、利用者が選んだ認証情報プロバイダーの取り扱いが適用されます。</p>
       <h2>文書配信</h2>
-      <p>文書・メッセージ・受領通知を送信すると、暗号化データと配信に必要な識別子・通信情報が、設定したリレーと宛先のシステムに送られます。標準リレーは受領確認時に配信データを削除し、受領確認がない配信データは標準で30日間保持します。宛先のリレーや利用者が設定した別のリレーには、その運営者の取り扱いが適用されます。</p>
+      <p>文書・メッセージ・受領通知を送信すると、暗号化データと配信に必要な識別子・通信情報が、設定したリレーと宛先のシステムに送られます。標準リレーは受領確認済みの封筒を受信箱から削除し、受領確認がない封筒は原則として30日間保持します。共有添付は全宛先の受領確認後に削除対象となります。宛先のリレーや利用者が設定した別のリレーには、その運営者の取り扱いが適用されます。</p>
       <p>公開を選んだ暗号鍵・宛先情報や、登録した別名と表示名は、宛先の検索に利用されます。標準リレーへの接続には、サービス運用のため通信メタデータが記録される場合があります。</p>
+      <p>利用者がカスタム S3 バケットを登録すると、署名 URL を発行するために接続先リレーへアクセス資格情報を送信します。リレーは保存した資格情報を暗号化します。添付ファイルの暗号文は選択したストレージとクライアントの間で転送され、ストレージには運営者の取り扱いが適用されます。</p>
       <h2>お問い合わせ</h2>
       <p>プライバシーや公開情報の削除に関するお問い合わせは、<a href="${repository}/issues/new">soraneSend の問い合わせ窓口</a>へお寄せください。投稿欄は公開されています。顔写真、書類番号、暗証番号、文書本文などは投稿しないでください。</p>
     </div>
+  </main>`, '/android/privacy/');
+
+const english = (title, description, content, path = '/') => page(title, description, content, path, 'en');
+const noticeEn = `<p><strong>Working prototype for cryptographic agility.</strong> Use synthetic documents and test keys. Production readiness has not been established. <a href="${validationStatus}">Validation status</a></p>`;
+const protocolDesign = `${repository}/blob/main/docs/design/distributed-document-delivery.md`;
+const storageDesign = `${repository}/blob/main/docs/design/custom-s3-storage.md`;
+const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a></p>`;
+
+const homeEn = english('Sorane Send — Cryptographic agility for document delivery',
+  'A working prototype for cryptographic agility in distributed document delivery.', `
+  <main id="main">
+    <section class="hero"><div class="shell hero-inner">
+      <div>
+        <h1>Test cryptographic agility in document delivery</h1>
+        <p class="intro">Sorane Send explores how distributed clients choose recipient keys, exchange encrypted documents, and verify delivery evidence across implementations. It uses signed manifests and COSE envelopes with X-Wing as the preferred key encapsulation mechanism.</p>
+        ${noticeEn}
+        <div class="actions"><a class="button" href="/developers/">Run the local demo</a><a class="button secondary" href="/app/">Open the Web app</a></div>
+      </div>
+      <figure class="flow"><figcaption>Delivery path</figcaption><ol>
+        <li><strong>Sender</strong><span>Verifies the recipient manifest and seals the document.</span></li>
+        <li class="relay"><strong>Relay</strong><span>Queues the envelope and authorizes access to offloaded ciphertext.</span></li>
+        <li><strong>Recipient</strong><span>Verifies the sender, decrypts the document, and can acknowledge receipt.</span></li>
+      </ol></figure>
+    </div></section>
+    <section class="section"><div class="shell"><h2>What to evaluate</h2><div class="columns">
+      <article><h3>Algorithm selection</h3><p>Test X-Wing and classical recipient keys, or try the experimental signature algorithms exposed by TypeScript.</p></article>
+      <article><h3>Streaming attachments</h3><p>Encrypt each part once, upload directly to private S3-compatible storage, and verify both hashes before saving.</p></article>
+      <article><h3>Cross-client delivery</h3><p>Use the Web, Android, and Swift apps or the TypeScript, Go, and Rust SDKs.</p></article>
+    </div></div></section>
   </main>`);
+
+const guideEn = english('Developer Guide | Sorane Send', 'Run a local relay and send a synthetic document.', `
+  <main id="main" class="shell">
+    <header class="doc-head"><h1>Developer Guide</h1><p>Send a synthetic document through a local relay and verify receipt.</p>${noticeEn}</header>
+    <div class="doc">
+      <section><h2>Start a relay</h2><p>Use Node.js 22.</p><pre><code>git clone ${repository}.git
+cd send
+npm ci
+npm run build
+npm start</code></pre><p>The relay listens on <code>${localBase}</code>. Run <code>npm run dev:worker</code> to evaluate the Cloudflare adapter locally.</p></section>
+      <section><h2>Deliver a test document</h2><pre><code>node examples/quickstart.mjs</code></pre><p>The example registers and verifies a manifest, seals a document, opens it as the recipient, and acknowledges delivery.</p></section>
+      <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>https://send.sorane.dev${base}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures can use short-lived sessions.</p>
+      <p>See the <a href="/developers/phase4/">integration guide</a> for storage, authorization, notifications, and receipts.</p></section>
+      <section><h2>Choose an adapter</h2><p>Worker, Node, Firebase, and Rust adapters expose different optional capabilities. Evaluate per-account S3 with Node or Cloudflare Workers. Firebase direct upload keeps the bytes in memory.</p><p><a href="${repository}#local-development">Configuration and SDKs</a></p></section>
+    </div>
+  </main>`, '/developers/');
+
+const phase4En = english('Integration Guide | Sorane Send', 'Integrate an evaluation client or relay with Sorane Send.', `
+  <main id="main" class="shell">
+    <header class="doc-head"><h1>Integration Guide</h1><p>Phase 4 contracts for Web, native, and service clients.</p>${noticeEn}${schemasEn}</header>
+    <div class="doc">
+      <section><h2>Identity and envelope delivery</h2><p>Resolve the recipient, verify the signed manifest and trust binding, and select the preferred supported encryption algorithm. Use X-Wing when available and wrap only to keys of the selected algorithm. Bind the document and recipient in the COSE envelope.</p><p>Submit with <code>application/cose</code> and <code>x-delivery-recipient-bucket</code>, or use the JSON COSE wrapper. The relay verifies the envelope ID. Authenticate inbox and acknowledgement operations with a challenge proof or a scoped session.</p></section>
+      <section><h2>Streaming files and per-account storage</h2><p>The automatic TypeScript client attempts an inline envelope within the 512 KiB binary budget, can offload eligible files through a single signed PUT, and uses multipart for large streams or a selected storage profile. Multipart reserves a random <code>blob_id</code>, encrypts each part once, and places <code>cipher_sha256</code> and <code>plain_sha256</code> in the signed <code>blob_ref</code>. Submit through the relay that issued the reservation.</p>
+      <p>With per-account storage enabled, the shared plaintext limit is 10 MB and the default custom limit is 5 GB. Operators can enable 10 GB for a bucket they have verified. Browser access requires CORS support and an exposed <code>ETag</code>. <a href="${storageDesign}">Setup and validation scope</a></p>
+      <pre><code>await sealAndDeliverDocumentAuto({
+  senderPrivateJwk, senderPublicJwk, recipientManifest, docId,
+  filename: file.name, mimeType: file.type || 'application/octet-stream',
+  source: file, // or source: file.stream(), size: file.size
+  storageBucketId: 'default',
+});
+await downloadBlobToWritable(relays, opened.payload.blob_ref, opened.docId, destination, {
+  auth: recipientAuth,
+});</code></pre>
+      <p>Stage writer output until verification succeeds. For sender-hosted Pull, apply trust and quarantine policy before contacting the HTTPS URL. Validate the destination and both hashes.</p></section>
+      <section><h2>Realtime, evidence, and identity</h2><ul>
+      <li>Authenticate inbox streaming with the adapter's supported transport. Browser WebSocket clients send the proof in the initial frame. Keep tokens out of query strings.</li>
+      <li>Use the relay's configured notification allowlist. Relay delivery and submission receipts attest to relay actions. A recipient receipt attests to recipient verification.</li>
+      <li>Configure trusted issuers before evaluating OID4VP. Test nonce, holder binding, replay prevention, and policy rejection with test credentials. Issuance and some Pull decisions stay with external components.</li>
+      <li>Agent sessions require explicit delegated scopes and the latest principal manifest. Apply a countersignature when the grant requires human approval.</li>
+      </ul><p><a href="${protocolDesign}">Protocol profiles and adapter boundaries</a></p></section>
+    </div>
+  </main>`, '/developers/phase4/');
+
+const entriesEn = entries.replaceAll('(非推奨・互換用)', '(deprecated)')
+  .replaceAll('認証 ', 'Authentication ')
+  .replaceAll('レスポンス', 'Responses')
+  .replaceAll('OpenAPI 定義', 'OpenAPI operation');
+
+const referenceEn = english('API Reference | Sorane Send', 'Sorane Send relay endpoints and OpenAPI definitions.', `
+  <main id="main" class="shell">
+    <header class="doc-head"><h1>API Reference</h1>${noticeEn}
+      <p>Public evaluation relay <code>https://send.sorane.dev${base}</code> · Local relay <code>${localBase}</code></p>${schemasEn}
+      <p>Error responses include a machine-readable <code>error</code>. Adapter configuration and provider limits apply to blob operations. See <a href="${storageDesign}">storage limits</a> for per-account settings.</p>
+    </header>
+    <div class="doc ref-grid"><nav class="ref-nav" aria-label="Relay endpoints"><ul>${listing}</ul></nav><div>${entriesEn}</div></div>
+  </main>`, '/developers/reference/');
+
+const notFoundEn = english('Page not found | Sorane Send', 'The requested page was not found.', `
+  <main id="main" class="shell doc-head"><h1>Page not found</h1><p><a href="/">Go to the homepage</a></p></main>`);
+
+const androidPrivacyEn = english('Privacy Policy | soraneSend', 'How the soraneSend Android app handles data.', `
+  <main id="main" class="shell">
+    <header class="doc-head"><h1>soraneSend Privacy Policy</h1><p>How the soraneSend Android app provided by Sorane handles data.</p></header>
+    <div class="doc">
+      <h2>Reading and storing identity documents</h2>
+      <p>The app reads identity-document chips using NFC only when you start a scan. Depending on the document, fields displayed may include the name, date of birth, address, sex, nationality, expiry date, and portrait. Card information and the input used to access the chip stay on the device. The app does not read the Japanese Individual Number file.</p>
+      <p>When saving passport data, the app reads chip data such as the portrait, passport number, and issuer's digital signature. It excludes fingerprint and iris data groups. If you choose to save a portrait or passport data, the app encrypts it on the device with a key derived from a passkey PRF. You can delete it from the app, and clearing the app's data also removes it. Your credential provider handles passkey management and synchronization under its own policies.</p>
+      <h2>Document delivery</h2>
+      <p>Sending a document, message, or receipt passes encrypted data and the identifiers and network information needed for delivery to the configured relay and destination system. The default relay removes acknowledged envelopes from the inbox and ordinarily retains unacknowledged envelopes for 30 days. Shared attachments are eligible for deletion after all recipients acknowledge them. Other relays are subject to their operators' policies.</p>
+      <p>Discovery uses the public keys and destination details you choose to publish, as well as registered aliases and display names. The default relay may log network metadata to operate the service.</p>
+      <p>When you register a custom S3 bucket, its access credentials are sent to the configured relay so it can sign upload and download requests. The relay encrypts stored credentials. Encrypted attachment content is transferred to and from the selected storage provider, whose policies apply.</p>
+      <h2>Contact</h2><p>For privacy questions or public-information removal, use the <a href="${repository}/issues/new">soraneSend contact channel</a>. Issues are public. Keep portraits, document numbers, PINs, and document contents out of issue reports.</p>
+    </div>
+  </main>`, '/android/privacy/');
 
 async function output(path, write) {
   const target = new URL('dist/' + path, root);
@@ -372,12 +486,17 @@ const assetLinks = androidSigners.length ? output(assetLinksPath, (target) => wr
 await Promise.all([
   assetLinks,
   ...Object.entries({
-    'index.html': home,
-    'developers/index.html': guide,
-    'developers/phase4/index.html': phase4Guide,
-    'developers/reference/index.html': reference,
-    '404.html': notFound,
-    'android/privacy/index.html': androidPrivacy,
+    'index.html': homeEn,
+    'developers/index.html': guideEn,
+    'developers/phase4/index.html': phase4En,
+    'developers/reference/index.html': referenceEn,
+    '404.html': notFoundEn,
+    'android/privacy/index.html': androidPrivacyEn,
+    'ja/index.html': home,
+    'ja/developers/index.html': guide,
+    'ja/developers/phase4/index.html': phase4Guide,
+    'ja/developers/reference/index.html': reference,
+    'ja/android/privacy/index.html': androidPrivacy,
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       '/\n' +
@@ -389,6 +508,8 @@ await Promise.all([
       '/developers/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/android/privacy/*\n' +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/ja/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/assets/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +

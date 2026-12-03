@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Compact CLI for Sorane Send (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-*`, `audit-verify`).
 
-use send_client::{IdentityBundle, SendClient};
+use base64ct::{Base64UrlUnpadded, Encoding};
+use send_client::{FileUpload, IdentityBundle, SendClient, StorageBucketRegistration};
 use send_crypto::delegation::{
     compute_delegation_digest, issue_delegation_credential, verify_audit_chain_v2,
     verify_delegation_credential,
@@ -13,6 +14,9 @@ use send_types::{
     AgentDelegationCredential, DelegationConstraints, DelegationScope, DeliveryBody, DidJwk,
     EnvelopeId, KeyHash, OrgOpenAuditEntryV2, PublicJwk,
 };
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,6 +46,12 @@ fn print_usage() {
   send-client keygen <keyfile.json>
   send-client manifest <keyfile.json> <relay_base_url> [seq]
   send-client send <keyfile.json> <relay_base_url> <recipient_key_hash> <text>
+  send-client send-file <keyfile.json> <relay_base_url> <recipient_key_hash> <file> [storage_id]
+  send-client save-file <keyfile.json> <relay_base_url> <envelope_id> <output>
+  send-client storage-list <keyfile.json> <relay_base_url>
+  send-client storage-register <keyfile.json> <relay_base_url> <registration.json>
+  send-client storage-default <keyfile.json> <relay_base_url> [storage_id]
+  send-client storage-disable <keyfile.json> <relay_base_url> <storage_id>
   send-client inbox <keyfile.json> <relay_base_url>
   send-client ack <keyfile.json> <relay_base_url> <envelope_id>
   send-client alias-bind <keyfile.json> <relay_base_url> <alias> [display_name]
@@ -104,6 +114,113 @@ async fn main() -> ExitCode {
                     })
                 );
             }
+            "send-file" => {
+                let identity =
+                    IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
+                let client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
+                let recipient = args.get(4).ok_or("missing recipient key hash")?.parse()?;
+                let path = Path::new(args.get(5).ok_or("missing attachment")?);
+                let file = File::open(path)?;
+                let filename = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("invalid filename")?;
+                let result = client
+                    .send_file(
+                        &identity,
+                        &recipient,
+                        FileUpload {
+                            filename,
+                            mime_type: "application/octet-stream",
+                            size: file.metadata()?.len(),
+                            source: file,
+                            storage_id: args.get(6).map(String::as_str),
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::json!({"envelope_id": result.envelope_id}));
+            }
+            "save-file" => {
+                let identity =
+                    IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
+                let client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
+                let id: EnvelopeId = args.get(4).ok_or("missing envelope ID")?.parse()?;
+                let output = Path::new(args.get(5).ok_or("missing output path")?);
+                let item = client
+                    .fetch_inbox(&identity)
+                    .await?
+                    .into_iter()
+                    .find(|item| item.envelope_id == id)
+                    .ok_or("envelope not found")?;
+                let temporary =
+                    output.with_extension(format!("send-{}-{}.tmp", std::process::id(), now_ms()));
+                let mut options = OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(&temporary)?;
+                let result: Result<(), Box<dyn std::error::Error>> = async {
+                    match &item.payload.body {
+                        DeliveryBody::Blob { blob_ref } => {
+                            client
+                                .download_blob_to_writer(
+                                    &identity,
+                                    blob_ref,
+                                    &item.doc_id,
+                                    None,
+                                    send_types::TrustLevel::SelfAsserted,
+                                    &mut file,
+                                )
+                                .await?
+                        }
+                        DeliveryBody::Inline { bytes_b64 } => {
+                            file.write_all(&Base64UrlUnpadded::decode_vec(bytes_b64)?)?
+                        }
+                        _ => return Err("envelope has no attachment".into()),
+                    }
+                    file.sync_all()?;
+                    std::fs::hard_link(&temporary, output)?;
+                    Ok(())
+                }
+                .await;
+                drop(file);
+                let _ = std::fs::remove_file(&temporary);
+                result?;
+                println!("{}", serde_json::json!({"saved": output}));
+            }
+            "storage-list" | "storage-register" | "storage-default" | "storage-disable" => {
+                let identity =
+                    IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
+                let client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
+                let value = args.get(4).map(String::as_str);
+                match args[1].as_str() {
+                    "storage-register" => {
+                        let raw = std::fs::read(value.ok_or("missing registration JSON")?)?;
+                        let registration: StorageBucketRegistration = serde_json::from_slice(&raw)?;
+                        let profile = client
+                            .register_storage_bucket(&identity, &registration)
+                            .await?;
+                        println!("{}", serde_json::to_string(&profile)?);
+                    }
+                    "storage-default" => {
+                        client.set_default_storage_bucket(&identity, value).await?;
+                        println!("{{\"ok\":true}}");
+                    }
+                    "storage-disable" => {
+                        client
+                            .disable_storage_bucket(&identity, value.ok_or("missing storage ID")?)
+                            .await?;
+                        println!("{{\"ok\":true}}");
+                    }
+                    _ => println!(
+                        "{}",
+                        serde_json::to_string(&client.storage_buckets(&identity).await?)?
+                    ),
+                }
+            }
             "inbox" => {
                 let path = args.get(2).ok_or("missing <keyfile.json>")?;
                 let relay = args.get(3).ok_or("missing <relay_base_url>")?;
@@ -122,6 +239,11 @@ async fn main() -> ExitCode {
                             "sender_did": it.sender_did,
                             "kind": it.payload.kind,
                             "text": text,
+                            "filename": it.payload.filename,
+                            "size": match &it.payload.body {
+                                DeliveryBody::Blob { blob_ref } => Some(blob_ref.size),
+                                _ => None,
+                            },
                             "received_at": it.received_at,
                         })
                     })

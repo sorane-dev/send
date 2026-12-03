@@ -564,8 +564,18 @@ pub fn seal_delivery_envelope(
         doc_sha256,
     )?;
 
+    let mut wire =
+        serde_json::to_value(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let object = wire.as_object_mut().expect("serialized delivery payload");
+    if let send_types::DeliveryBody::Blob { blob_ref } = &payload.body {
+        object.remove("body");
+        object.insert(
+            "blob_ref".into(),
+            serde_json::to_value(blob_ref).map_err(|e| CoseError::Malformed(e.to_string()))?,
+        );
+    }
     let payload_json =
-        serde_json::to_vec(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
+        serde_json::to_vec(&wire).map_err(|e| CoseError::Malformed(e.to_string()))?;
     let sign1_bytes = sign_cose_sign1(
         &payload_json,
         sender,
@@ -960,8 +970,29 @@ pub fn open_delivery_envelope(
     if inner_sender != Some(sender_did.as_str()) {
         return Err(CoseError::InvalidSignature);
     }
-    let payload: DeliveryPayload = serde_json::from_slice(&verified.payload)
+    let mut wire: serde_json::Value = serde_json::from_slice(&verified.payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    if let Some(object) = wire.as_object_mut() {
+        if let Some(reference) = object.remove("blob_ref") {
+            if object.contains_key("body") || object.contains_key("body_bytes") {
+                return Err(CoseError::Malformed("ambiguous delivery payload".into()));
+            }
+            object.insert(
+                "body".into(),
+                serde_json::json!({"type": "blob", "blob_ref": reference}),
+            );
+        } else if let Some(bytes) = object.remove("body_bytes") {
+            if object.contains_key("body") {
+                return Err(CoseError::Malformed("ambiguous delivery payload".into()));
+            }
+            object.insert(
+                "body".into(),
+                serde_json::json!({"type": "inline", "bytes_b64": bytes}),
+            );
+        }
+    }
+    let payload: DeliveryPayload =
+        serde_json::from_value(wire).map_err(|e| CoseError::Malformed(e.to_string()))?;
     if let Some(exp) = payload.expires_at
         && exp < now_sec
     {

@@ -352,6 +352,7 @@ public struct BlobRef: Codable, Equatable, Sendable {
     public let size: UInt64
     public let chunkSize: UInt64?
     public let chunkCount: UInt64?
+    public let cipherSha256: String?
     public let hostingMode: String?
     public let blobUrl: String?
 
@@ -365,6 +366,7 @@ public struct BlobRef: Codable, Equatable, Sendable {
         case size
         case chunkSize = "chunk_size"
         case chunkCount = "chunk_count"
+        case cipherSha256 = "cipher_sha256"
         case hostingMode = "hosting_mode"
         case blobUrl = "blob_url"
     }
@@ -379,6 +381,7 @@ public struct BlobRef: Codable, Equatable, Sendable {
         size: UInt64,
         chunkSize: UInt64? = nil,
         chunkCount: UInt64? = nil,
+        cipherSha256: String? = nil,
         hostingMode: String? = nil,
         blobUrl: String? = nil
     ) {
@@ -391,6 +394,7 @@ public struct BlobRef: Codable, Equatable, Sendable {
         self.size = size
         self.chunkSize = chunkSize
         self.chunkCount = chunkCount
+        self.cipherSha256 = cipherSha256
         self.hostingMode = hostingMode
         self.blobUrl = blobUrl
     }
@@ -495,5 +499,51 @@ public enum AnyCodableValue: Codable, Equatable, Sendable {
             throw SendClientError.encodingError("Invalid UTF-8 JSON string")
         }
         return try JSONDecoder().decode(AnyCodableValue.self, from: data)
+    }
+}
+
+public struct StorageBucket: Codable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let endpoint: String
+    public let bucket: String
+    public let region: String
+    public let forcePathStyle: Bool
+    public let maxFileBytes: UInt64
+    public let active: Bool
+}
+
+public struct StorageBuckets: Codable, Sendable {
+    public let buckets: [StorageBucket]
+    public let defaultId: String?
+    enum CodingKeys: String, CodingKey { case buckets; case defaultId = "default_id" }
+}
+
+struct RegisteredStorageBucket: Codable { let bucket: StorageBucket }
+
+public struct StorageBucketRegistration: Codable, Sendable {
+    public let label: String
+    public let endpoint: String
+    public let bucket: String
+    public let region: String
+    public let forcePathStyle: Bool?
+    public let accessKeyId: String
+    public let secretAccessKey: String
+    enum CodingKeys: String, CodingKey {
+        case label, endpoint, bucket, region
+        case forcePathStyle = "force_path_style"
+        case accessKeyId = "access_key_id"
+        case secretAccessKey = "secret_access_key"
+    }
+
+    public init(label: String, endpoint: String, bucket: String, region: String,
+                forcePathStyle: Bool? = nil, accessKeyId: String, secretAccessKey: String) {
+        self.label = label
+        self.endpoint = endpoint
+        self.bucket = bucket
+        self.region = region
+        self.forcePathStyle = forcePathStyle
+        self.accessKeyId = accessKeyId
+        self.secretAccessKey = secretAccessKey
     }
 }

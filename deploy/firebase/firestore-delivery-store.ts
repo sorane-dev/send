@@ -453,6 +453,7 @@ export function createFirestoreBlobStore(
     return {
       owner: d.owner,
       sizeBytes: Number(d.size ?? 0),
+      ...(typeof d.multipart_part_bytes === 'number' ? { multipartPartBytes: d.multipart_part_bytes } : {}),
       recipients: Array.isArray(d.recipients) ? d.recipients.map(String) : [],
       ...(typeof d.expires_at === 'number' ? { expiresAt: d.expires_at } : {}),
     };
@@ -480,6 +481,7 @@ export function createFirestoreBlobStore(
       await blobsCol().doc(blobId).set({
         owner: ownerBucket,
         size: sizeBytes,
+        ...(limits.multipartPartBytes ? { multipart_part_bytes: limits.multipartPartBytes } : {}),
         recipients: limits?.recipients ? [...new Set(limits.recipients)] : [],
         ...(limits?.expiresAt !== undefined ? { expires_at: limits.expiresAt } : {}),
       });

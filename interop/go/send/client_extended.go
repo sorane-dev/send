@@ -3,9 +3,7 @@ package send
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -294,112 +292,106 @@ func (c *Client) DownloadBlobFromRef(
 	policy *PullPolicy,
 	senderTrust TrustLevel,
 ) ([]byte, error) {
-	// Quarantine non-interference: reject before any URL inspection or network call.
-	if policy != nil && policy.QuarantineUnknownSenders && senderTrust < policy.MinTrustLevel {
-		return nil, ErrQuarantined
-	}
-	if err := ValidateDigest32(ref.BlobID); err != nil {
+	var plain bytes.Buffer
+	if err := c.DownloadBlobToWriter(ctx, recipient, ref, docID, policy, senderTrust, &plain); err != nil {
 		return nil, err
 	}
+	return plain.Bytes(), nil
+}
 
-	var encBytes []byte
-	isSenderHosted := ref.HostingMode == "sender_hosted" || ref.BlobURL != ""
-	if isSenderHosted {
-		if ref.BlobURL == "" {
-			return nil, errors.New("send: sender_hosted ref missing blob_url")
+// DownloadBlobToWriter writes authenticated chunks. Publish the output only after success.
+func (c *Client) DownloadBlobToWriter(ctx context.Context, recipient *Identity, ref BlobRef, docID string, policy *PullPolicy, senderTrust TrustLevel, dst io.Writer) error {
+	if policy != nil && policy.QuarantineUnknownSenders && senderTrust < policy.MinTrustLevel {
+		return ErrQuarantined
+	}
+	if err := ValidateDigest32(ref.BlobID); err != nil {
+		return err
+	}
+	resp, err := c.openBlobDownload(ctx, recipient, ref)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &RelayStatusError{Status: resp.StatusCode}
+	}
+	if ref.ChunkCount == nil && ref.ChunkSize == nil && ref.CipherSHA256 == "" {
+		if ref.Size < 0 || ref.Size > 64*1024*1024 {
+			return ErrChunkInvalidMaterial
 		}
-		if _, err := ValidateHTTPSURL(ref.BlobURL); err != nil {
-			return nil, err
-		}
-		ssrfClient := NewSSRFSafeHTTPClient(60 * time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ref.BlobURL, nil)
+		encrypted, err := io.ReadAll(io.LimitReader(resp.Body, ref.Size+17))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		resp, err := ssrfClient.Do(req)
+		if int64(len(encrypted)) != ref.Size+16 {
+			return ErrChunkInvalidMaterial
+		}
+		plain, err := DecryptBlobBytes(encrypted, &ref, docID)
 		if err != nil {
+			return err
+		}
+		return writeBlobChunk(dst, plain)
+	}
+	return decryptBlobToWriter(resp.Body, dst, &ref, docID)
+}
+
+func (c *Client) openBlobDownload(ctx context.Context, recipient *Identity, ref BlobRef) (*http.Response, error) {
+	client := c.httpClient()
+	downloadURL := ref.BlobURL
+	if ref.HostingMode == "sender_hosted" || downloadURL != "" {
+		if _, err := ValidateHTTPSURL(downloadURL); err != nil {
 			return nil, err
 		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024*1024))
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, &RelayStatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
-		}
-		sum := sha256.Sum256(body)
-		if hex.EncodeToString(sum[:]) != ref.BlobID {
-			return nil, fmt.Errorf("send: sender_hosted blob digest mismatch")
-		}
-		encBytes = body
+		client = NewSSRFSafeHTTPClient(0)
 	} else {
-		// Try presign-download first, falling back to direct GET /blobs/:id when 404/501.
+		base := c.RelayBase + "/blobs/" + ref.BlobID
 		headers, err := c.BuildChallengeHeaders(ctx, recipient.Signing)
 		if err != nil {
 			return nil, err
 		}
-		presignReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.RelayBase+"/blobs/"+ref.BlobID+"/presign-download", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/presign-download", nil)
 		if err != nil {
 			return nil, err
 		}
-		presignReq.Header = headers
-		presignResp, err := c.httpClient().Do(presignReq)
+		req.Header = headers
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}
-		if presignResp.StatusCode == http.StatusNotFound || presignResp.StatusCode == http.StatusNotImplemented {
-			presignResp.Body.Close()
-			encBytes, err = c.DownloadBlob(ctx, recipient.Signing, ref.BlobID)
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+			resp.Body.Close()
+			headers, err = c.BuildChallengeHeaders(ctx, recipient.Signing)
 			if err != nil {
 				return nil, err
 			}
-		} else {
-			var pr struct {
-				DownloadURL string `json:"download_url"`
-			}
-			if err := readJSONResponse(presignResp, &pr); err != nil {
-				return nil, err
-			}
-			if pr.DownloadURL == "" {
-				return nil, errors.New("send: presign-download missing download_url")
-			}
-			dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.DownloadURL, nil)
+			req, err = http.NewRequestWithContext(ctx, http.MethodGet, base, nil)
 			if err != nil {
 				return nil, err
 			}
-			dlResp, err := c.httpClient().Do(dlReq)
-			if err != nil {
-				return nil, err
-			}
-			defer dlResp.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(dlResp.Body, 64*1024*1024))
-			if err != nil {
-				return nil, err
-			}
-			if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
-				return nil, &RelayStatusError{Status: dlResp.StatusCode, Body: strings.TrimSpace(string(body))}
-			}
-			encBytes = body
+			req.Header = headers
+			return streamBlobResponse(client, req)
 		}
+		var result struct {
+			DownloadURL string `json:"download_url"`
+		}
+		if err := readJSONResponse(resp, &result); err != nil {
+			return nil, err
+		}
+		if result.DownloadURL == "" {
+			return nil, errors.New("send: presign-download missing download_url")
+		}
+		downloadURL = result.DownloadURL
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	return streamBlobResponse(client, req)
+}
 
-	if ref.ChunkCount != nil && *ref.ChunkCount > 1 {
-		return nil, errors.New("send: multi-chunk single-blob download requires chunk framing")
-	}
-	if ref.ChunkCount != nil && *ref.ChunkCount == 1 {
-		dec, err := NewChunkDecryptor(&ref, docID)
-		if err != nil {
-			return nil, err
-		}
-		plain, err := dec.DecryptChunk(encBytes)
-		if err != nil {
-			return nil, err
-		}
-		if err := dec.Finish(); err != nil {
-			return nil, err
-		}
-		return plain, nil
-	}
-	return DecryptBlobBytes(encBytes, &ref, docID)
+func streamBlobResponse(client *http.Client, req *http.Request) (*http.Response, error) {
+	storage := *client
+	storage.Timeout = 0
+	storage.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return storage.Do(req)
 }
