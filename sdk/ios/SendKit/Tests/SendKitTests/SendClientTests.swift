@@ -26,6 +26,27 @@ private final class MockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private func readRequestBody(_ req: URLRequest) -> Data {
+    if let body = req.httpBody {
+        return body
+    }
+    guard let stream = req.httpBodyStream else {
+        return Data()
+    }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    let bufSize = 4096
+    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
+    defer { buf.deallocate() }
+    while stream.hasBytesAvailable {
+        let read = stream.read(buf, maxLength: bufSize)
+        if read <= 0 { break }
+        data.append(buf, count: read)
+    }
+    return data
+}
+
 final class SendClientTests: XCTestCase {
     private func makeMockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -102,7 +123,7 @@ final class SendClientTests: XCTestCase {
 
             if method == "PUT", path.hasPrefix("/manifests/") {
                 let bucket = String(path.dropFirst("/manifests/".count))
-                storedManifests[bucket] = req.httpBody ?? Data()
+                storedManifests[bucket] = readRequestBody(req)
                 return ok(Data("{}".utf8))
             }
             if method == "GET", path.hasPrefix("/manifests/") {
@@ -111,7 +132,7 @@ final class SendClientTests: XCTestCase {
             }
             if method == "POST", path == "/submit" {
                 let eid = String(format: "%064x", storedEnvelopes.count + 1)
-                storedEnvelopes.append((eid, req.httpBody ?? Data()))
+                storedEnvelopes.append((eid, readRequestBody(req)))
                 return ok(Data("{\"envelope_id\":\"\(eid)\"}".utf8))
             }
             if method == "GET", path == "/challenge" {
@@ -133,7 +154,7 @@ final class SendClientTests: XCTestCase {
                 return ok(data)
             }
             if method == "POST", path == "/inbox/ack" {
-                let bodyStr = String(data: req.httpBody ?? Data(), encoding: .utf8) ?? ""
+                let bodyStr = String(data: readRequestBody(req), encoding: .utf8) ?? ""
                 XCTAssertTrue(bodyStr.contains("RecipientReceiptCredential"))
                 return ok(Data("{\"acked\":1}".utf8))
             }
