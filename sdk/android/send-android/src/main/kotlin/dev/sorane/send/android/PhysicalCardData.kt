@@ -31,6 +31,11 @@ class PhysicalCardData internal constructor(
     val sex: String? = null,
     val nationality: String? = null,
     val expiryDate: String? = null,
+    /**
+     * For My Number Card reads: true when the 4-digit input-support PIN (EF0011) is active,
+     * false when it is disabled/blocked (e.g. face-auth My Number Card), or null if not probed/unknown.
+     */
+    val myNumberInputPinAvailable: Boolean? = null,
 ) {
     /** Locally decoded face image when a portrait was requested and present. */
     var portrait: Bitmap? = null
@@ -152,6 +157,7 @@ internal fun readJapaneseCard(
     if (!kind.acceptsAccessCode(pin, includePortrait, licencePin2)) {
         throw PhysicalCardReadException(PhysicalCardReadException.Reason.INVALID_ACCESS_CODE)
     }
+    var myNumberInputPinAvailable: Boolean? = null
     val bytes = when (kind) {
         PhysicalCardKind.MY_NUMBER_CARD -> with(card) {
             selectApplication(apdu(0xd3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x08))
@@ -160,9 +166,15 @@ internal fun readJapaneseCard(
             } else {
                 selectFile(0x0011)
                 verifyPin(checkNotNull(pin))
+                myNumberInputPinAvailable = true
             }
             // EF0002 contains the basic attributes. Do not access the individual-number file.
-            readBinary(shortFileId = 2)
+            val basicAttributes = readBinary(shortFileId = 2)
+            if (includePortrait) {
+                // Non-fatal read-only retry-counter check on EF0011 to detect face-auth / PIN-disabled cards.
+                myNumberInputPinAvailable = probeMyNumberInputPinAvailability()
+            }
+            basicAttributes
         }
         PhysicalCardKind.DRIVING_LICENCE -> with(card) {
             val df1 = licenceAid(1)
@@ -186,7 +198,7 @@ internal fun readJapaneseCard(
     }
     val attributes = try {
         when (kind) {
-            PhysicalCardKind.MY_NUMBER_CARD -> parseMyNumberAttributes(bytes)
+            PhysicalCardKind.MY_NUMBER_CARD -> parseMyNumberAttributes(bytes, myNumberInputPinAvailable)
             else -> parseDrivingLicenceAttributes(bytes)
         }
     } finally {
@@ -198,6 +210,37 @@ internal fun readJapaneseCard(
         PhysicalCardKind.PASSPORT -> error("Expected a Japanese IC card")
     }
     return JapaneseCardRead(attributes, portrait)
+}
+
+/**
+ * Read-only ISO 7816-4 status check of EF0011 (4-digit input-support PIN) inside the already-selected
+ * My Number Card input-support application. Sends an empty VERIFY (00 20 00 80) which never decrements
+ * the retry counter. Returns false when the PIN is disabled/blocked (e.g., face-auth My Number Card),
+ * true when active, or null if undetermined.
+ */
+private fun CardTransport.probeMyNumberInputPinAvailability(): Boolean? {
+    val selectSw = try {
+        exchange(apdu(0, 0xa4, 2, 0x0c, 2, 0x00, 0x11)).statusWord()
+    } catch (error: PhysicalCardReadException) {
+        if (error.reason == PhysicalCardReadException.Reason.INVALID_CARD_DATA) return null
+        throw error
+    }
+    when (selectSw) {
+        OK -> Unit
+        0x6a82, 0x6983, 0x6984 -> return false
+        else -> return null
+    }
+    val statusSw = try {
+        exchange(apdu(0, 0x20, 0, 0x80)).statusWord()
+    } catch (error: PhysicalCardReadException) {
+        if (error.reason == PhysicalCardReadException.Reason.INVALID_CARD_DATA) return null
+        throw error
+    }
+    return when {
+        statusSw == 0x63c0 || statusSw == 0x6983 || statusSw == 0x6984 -> false
+        statusSw == OK || (statusSw and 0xfff0 == 0x63c0 && statusSw and 0x0f > 0) -> true
+        else -> null
+    }
 }
 
 private fun licenceAid(file: Int): ByteArray =
@@ -285,7 +328,10 @@ private fun decode(data: ByteArray, from: Int, to: Int, charset: Charset): Strin
         .decode(ByteBuffer.wrap(data, from, to - from))
         .toString().trim()
 
-internal fun parseMyNumberAttributes(data: ByteArray): PhysicalCardData {
+internal fun parseMyNumberAttributes(
+    data: ByteArray,
+    myNumberInputPinAvailable: Boolean? = null,
+): PhysicalCardData {
     var name: String? = null
     var birth: String? = null
     var address: String? = null
@@ -313,6 +359,7 @@ internal fun parseMyNumberAttributes(data: ByteArray): PhysicalCardData {
         birth ?: invalidCardData(),
         address = address,
         sex = sex,
+        myNumberInputPinAvailable = myNumberInputPinAvailable,
     )
 }
 

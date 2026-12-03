@@ -9,11 +9,14 @@ struct PhysicalCardSheet: View {
     @State private var accessCode: String = ""
     @State private var licencePin2: String = ""
     @State private var includePortrait: Bool = false
+    @State private var collectPassportEvidence: Bool = true
+    @State private var myNumberAttestedUnavailable: Bool = false
     @State private var isReading: Bool = false
     @State private var cardData: PhysicalCardData?
     @State private var errorMessage: String?
 
     private let reader = PhysicalCardReader()
+    private let deviceSupport = PhysicalCardImportPolicy.detectCurrentDeviceSupport()
 
     var body: some View {
         NavigationStack {
@@ -28,8 +31,15 @@ struct PhysicalCardSheet: View {
                         accessCode = ""
                         licencePin2 = ""
                         includePortrait = false
+                        myNumberAttestedUnavailable = false
                         cardData = nil
                         errorMessage = nil
+                    }
+
+                    if selectedKind == .myNumberCard {
+                        Text(preScanMyNumberPolicyNote)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -47,6 +57,7 @@ struct PhysicalCardSheet: View {
                     case .passport:
                         TextField("44-char MRZ Line 2", text: $accessCode)
                             .autocorrectionDisabled()
+                        Toggle("Read passport data for saving", isOn: $collectPassportEvidence)
                     }
                 }
 
@@ -80,6 +91,33 @@ struct PhysicalCardSheet: View {
                             LabeledContent("Passport Evidence", value: "Captured")
                         }
                     }
+
+                    if data.portraitData != nil || data.hasPassportEvidence {
+                        let decision = PhysicalCardImportPolicy.evaluate(
+                            kind: data.kind,
+                            deviceSupport: deviceSupport,
+                            cardData: data,
+                            userAttestedUnavailable: myNumberAttestedUnavailable
+                        )
+                        Section("Local Storage Eligibility") {
+                            if data.kind == .myNumberCard {
+                                Text(postScanMyNumberPolicyNote(for: decision))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                if decision.requiresUserAttestation || decision.reason == .userAttestedUnavailable {
+                                    Toggle(
+                                        "My device or card cannot use カード代替電磁的記録 (e.g. unsupported OS/model, under 15, face-auth card, or no signing certificate)",
+                                        isOn: $myNumberAttestedUnavailable
+                                    )
+                                }
+                            } else {
+                                Text("Driving licences and electronic passports are eligible for local encrypted vault storage on all devices.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            LabeledContent("Eligible for Vault Save", value: decision.allowed ? "Yes" : "Requires confirmation")
+                        }
+                    }
                 }
 
                 if let errorMessage {
@@ -95,6 +133,28 @@ struct PhysicalCardSheet: View {
         }
     }
 
+    private var preScanMyNumberPolicyNote: String {
+        if deviceSupport == .unsupported {
+            return "This device does not support iPhone My Number Card attribute credentials (カード代替電磁的記録). Local My Number Card import is enabled."
+        }
+        return "Use iPhone My Number Card (カード代替電磁的記録) in Apple Wallet when available. Local My Number Card saving is intended for users whose device or card cannot use it (e.g. unsupported OS/model, under 15, face-auth card, or no signing certificate)."
+    }
+
+    private func postScanMyNumberPolicyNote(for decision: CardImportDecision) -> String {
+        switch decision.reason {
+        case .deviceUnsupported:
+            return "Local saving is enabled because this device does not support iPhone My Number Card attribute credentials (カード代替電磁的記録)."
+        case .cardHolderUnder15:
+            return "Local saving is enabled because card holders under 15 cannot add カード代替電磁的記録."
+        case .faceAuthOrPinDisabledCard:
+            return "Local saving is enabled because this card's 4-digit PIN is disabled or locked (e.g. face-auth My Number Card)."
+        case .requiresAttestation, .userAttestedUnavailable:
+            return "This device may support iPhone My Number Card (カード代替電磁的記録). Prefer Apple Wallet when supported; only confirm below if your device or card cannot use カード代替電磁的記録."
+        case .alwaysAllowedDocument:
+            return "Eligible for local encrypted vault storage."
+        }
+    }
+
     private var canStart: Bool {
         let pin1 = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
@@ -105,16 +165,21 @@ struct PhysicalCardSheet: View {
     private func startRead() async {
         isReading = true
         errorMessage = nil
+        myNumberAttestedUnavailable = false
         defer { isReading = false }
         let pin1 = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
         do {
-            cardData = try await reader.read(
-                kind: selectedKind,
-                accessCode: pin1,
-                includePortrait: includePortrait,
-                licencePin2: pin2
-            )
+            if selectedKind == .passport && collectPassportEvidence, let mrz = pin1 {
+                cardData = try await reader.readPassportForStorage(mrzLine: mrz)
+            } else {
+                cardData = try await reader.read(
+                    kind: selectedKind,
+                    accessCode: pin1,
+                    includePortrait: includePortrait,
+                    licencePin2: pin2
+                )
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
