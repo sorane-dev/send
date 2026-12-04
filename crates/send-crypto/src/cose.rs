@@ -1846,21 +1846,38 @@ mod tests {
         // Missing or wrong call_id must fail AAD verification
         let mut open_opts = OpenEnvelopeOptions::new(now + 5);
         assert!(
-            open_delivery_envelope_with_manifest(&call_cose, &[&rec_xwing], &recipient.did, &open_opts)
-                .is_err()
+            open_delivery_envelope_with_manifest(
+                &call_cose,
+                &[&rec_xwing],
+                &recipient.did,
+                &open_opts
+            )
+            .is_err()
         );
         open_opts.call_id = Some("call-wrong");
         assert!(
-            open_delivery_envelope_with_manifest(&call_cose, &[&rec_xwing], &recipient.did, &open_opts)
-                .is_err()
+            open_delivery_envelope_with_manifest(
+                &call_cose,
+                &[&rec_xwing],
+                &recipient.did,
+                &open_opts
+            )
+            .is_err()
         );
 
         // Matching call_id opens cleanly
         open_opts.call_id = Some("call-2026-xyz");
-        let opened_call =
-            open_delivery_envelope_with_manifest(&call_cose, &[&rec_xwing], &recipient.did, &open_opts)
-                .unwrap();
-        assert_eq!(opened_call.envelope.payload.call_id.as_deref(), Some("call-2026-xyz"));
+        let opened_call = open_delivery_envelope_with_manifest(
+            &call_cose,
+            &[&rec_xwing],
+            &recipient.did,
+            &open_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            opened_call.envelope.payload.call_id.as_deref(),
+            Some("call-2026-xyz")
+        );
     }
 
     #[test]

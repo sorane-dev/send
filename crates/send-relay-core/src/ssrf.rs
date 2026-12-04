@@ -34,9 +34,8 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
 
 fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     let seg = ip.segments();
-    let embedded_v4 = |hi: u16, lo: u16| {
-        Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
-    };
+    let embedded_v4 =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
     let is_nat64 = seg[0] == 0x0064
         && seg[1] == 0xff9b
         && (seg[2] == 1

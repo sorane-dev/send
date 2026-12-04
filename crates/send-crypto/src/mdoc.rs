@@ -111,9 +111,7 @@ impl EphemeralP256JweKey {
         if epk.get("kty").and_then(|v| v.as_str()) != Some("EC")
             || epk.get("crv").and_then(|v| v.as_str()) != Some("P-256")
         {
-            return Err(CoseError::Malformed(
-                "JWE epk must be EC P-256".into(),
-            ));
+            return Err(CoseError::Malformed("JWE epk must be EC P-256".into()));
         }
         let epk_x = epk
             .get("x")
@@ -601,7 +599,11 @@ pub fn verify_device_response(
         };
         match map_get(&mso_map, "docType") {
             Some(Value::Text(mso_doc_type)) if mso_doc_type == doc_type => {}
-            _ => return Err(CoseError::Malformed("MSO docType missing or mismatch".into())),
+            _ => {
+                return Err(CoseError::Malformed(
+                    "MSO docType missing or mismatch".into(),
+                ));
+            }
         }
         if let Some(Value::Text(alg)) = map_get(&mso_map, "digestAlgorithm")
             && alg != "SHA-256"
@@ -918,9 +920,9 @@ pub fn validate_dcql_policy(
                 .ok_or_else(|| CoseError::Malformed("claim_name must be string".into()))?;
             let mut is_my_number = is_individual_number_claim(name);
             for seg in &path[1..] {
-                let s = seg
-                    .as_str()
-                    .ok_or_else(|| CoseError::Malformed("claim path segment must be string".into()))?;
+                let s = seg.as_str().ok_or_else(|| {
+                    CoseError::Malformed("claim path segment must be string".into())
+                })?;
                 if is_individual_number_claim(s) {
                     is_my_number = true;
                 }
@@ -1139,7 +1141,11 @@ pub fn verify_oid4vp_request_jwt(
                 let s = item
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| CoseError::Malformed("OID4VP JAR aud entries must be non-empty strings".into()))?;
+                    .ok_or_else(|| {
+                        CoseError::Malformed(
+                            "OID4VP JAR aud entries must be non-empty strings".into(),
+                        )
+                    })?;
                 if first.is_none() {
                     first = Some(s.to_string());
                 }
@@ -1151,9 +1157,7 @@ pub fn verify_oid4vp_request_jwt(
     if let Some(exp_aud) = expected_aud {
         let matched = match aud_val {
             Some(serde_json::Value::String(s)) => s == exp_aud,
-            Some(serde_json::Value::Array(arr)) => {
-                arr.iter().any(|v| v.as_str() == Some(exp_aud))
-            }
+            Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(exp_aud)),
             _ => false,
         };
         if !matched {
@@ -2099,13 +2103,8 @@ mod tests {
             namespace: "org.iso.18013.5.1.jp".into(),
             claim_name: "family_name".into(),
         }];
-        let dcql = build_dcql_query(
-            "id1",
-            "org.iso.18013.5.1.jp.MyNumberCard",
-            &claims,
-            None,
-        )
-        .unwrap();
+        let dcql =
+            build_dcql_query("id1", "org.iso.18013.5.1.jp.MyNumberCard", &claims, None).unwrap();
         let jwt = sign_oid4vp_request_jwt(
             &verifier,
             verifier.did.as_str(),

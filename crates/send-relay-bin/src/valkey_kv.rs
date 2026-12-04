@@ -547,23 +547,22 @@ impl ValkeyKvBackend {
     async fn command(&self, args: &[&str]) -> Result<RespValue, StoreError> {
         let mut guard = self.stream.lock().await;
         if guard.is_none() {
-            let tcp = tokio::time::timeout(VALKEY_IO_TIMEOUT, TcpStream::connect(&self.conn_info.addr))
-                .await
-                .map_err(|_| StoreError::Internal("Valkey connect timed out".into()))?
-                .map_err(|e| StoreError::Internal(format!("Valkey connect failed: {e}")))?;
+            let tcp =
+                tokio::time::timeout(VALKEY_IO_TIMEOUT, TcpStream::connect(&self.conn_info.addr))
+                    .await
+                    .map_err(|_| StoreError::Internal("Valkey connect timed out".into()))?
+                    .map_err(|e| StoreError::Internal(format!("Valkey connect failed: {e}")))?;
             let _ = tcp.set_nodelay(true);
             let io = if let Some(ref connector) = self.conn_info.tls {
                 let server_name = ServerName::try_from(self.conn_info.host.clone())
                     .map_err(|e| StoreError::Internal(format!("invalid Valkey TLS host: {e}")))?;
-                let tls_stream = tokio::time::timeout(
-                    VALKEY_IO_TIMEOUT,
-                    connector.connect(server_name, tcp),
-                )
-                .await
-                .map_err(|_| StoreError::Internal("Valkey TLS handshake timed out".into()))?
-                .map_err(|e| {
-                    StoreError::Internal(format!("Valkey TLS handshake failed: {e}"))
-                })?;
+                let tls_stream =
+                    tokio::time::timeout(VALKEY_IO_TIMEOUT, connector.connect(server_name, tcp))
+                        .await
+                        .map_err(|_| StoreError::Internal("Valkey TLS handshake timed out".into()))?
+                        .map_err(|e| {
+                            StoreError::Internal(format!("Valkey TLS handshake failed: {e}"))
+                        })?;
                 ValkeyStream::Tls(Box::new(tls_stream))
             } else {
                 ValkeyStream::Plain(tcp)

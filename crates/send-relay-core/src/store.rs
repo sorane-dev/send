@@ -948,10 +948,7 @@ impl RelayStore for MemoryRelayStore {
         Ok(())
     }
 
-    async fn get_account(
-        &self,
-        subject: &str,
-    ) -> Result<Option<AccountBindingRecord>, StoreError> {
+    async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
         Ok(self.state.lock().unwrap().accounts.get(subject).cloned())
     }
 

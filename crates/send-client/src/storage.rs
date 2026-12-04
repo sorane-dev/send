@@ -323,9 +323,7 @@ impl SendClient {
     ) -> Result<String, ClientError> {
         // Convert once into a template RequestBuilder holding a refcounted in-memory Body so
         // retries perform O(1) zero-copy clones instead of copying the 5 MiB chunk per attempt.
-        let template = storage
-            .put("http://placeholder.invalid")
-            .body(ciphertext);
+        let template = storage.put("http://placeholder.invalid").body(ciphertext);
         for attempt in 0..3 {
             let mut signed = None;
             if let Some(token) = grant.as_ref() {

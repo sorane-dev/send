@@ -498,8 +498,11 @@ pub fn verify_x5chain_p256_jwk(
     for pem in &trusted_iaca_pems {
         trusted_roots_der.extend(decode_pem_certificates(pem)?);
     }
-    let leaf_jwk =
-        verify_x5chain_and_extract_leaf_p256_jwk(&x5chain_der, &trusted_roots_der, Some(now_unix_sec))?;
+    let leaf_jwk = verify_x5chain_and_extract_leaf_p256_jwk(
+        &x5chain_der,
+        &trusted_roots_der,
+        Some(now_unix_sec),
+    )?;
     Ok(serde_json::to_string(&leaf_jwk)?)
 }
 

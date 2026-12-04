@@ -856,7 +856,14 @@ pub fn verify_knock_upgrade(
     policy_passed: bool,
     now_sec: u64,
 ) -> Result<(), SocialGraphError> {
-    verify_knock_upgrade_with_principal_manifest(req, resp, target_trust, policy_passed, now_sec, None)
+    verify_knock_upgrade_with_principal_manifest(
+        req,
+        resp,
+        target_trust,
+        policy_passed,
+        now_sec,
+        None,
+    )
 }
 
 pub fn verify_knock_upgrade_with_principal_manifest(
@@ -1254,10 +1261,7 @@ mod tests {
         )
         .unwrap();
         let upgrade_json = serde_json::to_value(&upgrade).unwrap();
-        assert_eq!(
-            upgrade_json["bound_responder_did"],
-            responder.did.as_str()
-        );
+        assert_eq!(upgrade_json["bound_responder_did"], responder.did.as_str());
         assert!(
             verify_multi_use_invite_upgrade(&multi.invitation, &upgrade, &responder.did, now)
                 .is_ok()

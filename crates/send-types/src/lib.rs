@@ -1204,9 +1204,7 @@ mod tests {
         let text_payload = DeliveryPayload {
             kind: "webrtc.offer".into(),
             filename: None,
-            body: DeliveryBody::Text {
-                text: "v=0".into(),
-            },
+            body: DeliveryBody::Text { text: "v=0".into() },
             call_id: Some("call-1".into()),
             expires_at: Some(1_800_000_100),
             act: None,
@@ -1286,8 +1284,14 @@ mod tests {
         );
 
         let custom_role: EncryptionKeyRole = serde_json::from_str("\"legal_counsel\"").unwrap();
-        assert_eq!(custom_role, EncryptionKeyRole::Other("legal_counsel".into()));
-        assert_eq!(serde_json::to_string(&custom_role).unwrap(), "\"legal_counsel\"");
+        assert_eq!(
+            custom_role,
+            EncryptionKeyRole::Other("legal_counsel".into())
+        );
+        assert_eq!(
+            serde_json::to_string(&custom_role).unwrap(),
+            "\"legal_counsel\""
+        );
         assert!(serde_json::from_str::<EncryptionKeyRole>("\"\"").is_err());
 
         assert_eq!(

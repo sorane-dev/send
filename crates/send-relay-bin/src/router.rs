@@ -241,7 +241,10 @@ async fn check_rate_limit(
     now_ms: u64,
 ) -> Result<(), Response> {
     if !limiter.allow(key, now_ms) {
-        return Err(err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded"));
+        return Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+        ));
     }
     match state
         .store
@@ -249,7 +252,10 @@ async fn check_rate_limit(
         .await
     {
         Ok(true) => Ok(()),
-        Ok(false) => Err(err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")),
+        Ok(false) => Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+        )),
         Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
     }
 }
@@ -409,7 +415,8 @@ async fn get_attestation(
 ) -> Response {
     let ms = now_ms();
     let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) = check_rate_limit(&state, &limiter, &opts, &format!("attestation:{ip}"), ms).await
+    if let Err(r) =
+        check_rate_limit(&state, &limiter, &opts, &format!("attestation:{ip}"), ms).await
     {
         return r;
     }
@@ -916,10 +923,7 @@ fn verify_es256_jwt_with_jwks(
     }
     let payload_val: serde_json::Value =
         serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_jwt")?;
-    let claims = payload_val
-        .as_object()
-        .cloned()
-        .ok_or("malformed_jwt")?;
+    let claims = payload_val.as_object().cloned().ok_or("malformed_jwt")?;
     let iss = claims
         .get("iss")
         .and_then(|v| v.as_str())
@@ -971,7 +975,8 @@ fn verify_sd_jwt_presentation(
     }
     let disclosures = &segments[1..segments.len() - 1];
 
-    let (issuer, mut claims) = verify_es256_jwt_with_jwks(issuer_jwt, trusted_issuer_jwks, now_sec)?;
+    let (issuer, mut claims) =
+        verify_es256_jwt_with_jwks(issuer_jwt, trusted_issuer_jwks, now_sec)?;
 
     // Check _sd_alg if present (only sha-256 supported)
     if let Some(alg) = claims.get("_sd_alg").and_then(|v| v.as_str())
@@ -1209,7 +1214,10 @@ fn s3_config_from_bucket(rec: &StorageBucketRecord) -> S3PresignConfig {
 }
 
 fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
-    match prefix.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+    match prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty())
+    {
         Some(p) => format!("{p}/blobs/{}", blob_id.0),
         None => format!("blobs/{}", blob_id.0),
     }
@@ -1220,7 +1228,10 @@ async fn resolve_s3_config(
     owner: &KeyHash,
     requested_storage_id: Option<&str>,
 ) -> Result<(S3PresignConfig, Option<String>), Response> {
-    if let Some(raw_id) = requested_storage_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_id) = requested_storage_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !is_valid_storage_id(raw_id) {
             return Err(err_json(StatusCode::BAD_REQUEST, "invalid_storage_id"));
         }
@@ -1360,15 +1371,8 @@ async fn post_presign_upload(
         signed_headers.insert("x-amz-checksum-sha256".into(), csum);
     }
     let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
-    let Ok(signed) = presign_s3_url(
-        &s3,
-        "PUT",
-        &key,
-        300,
-        &BTreeMap::new(),
-        &signed_headers,
-        ms,
-    ) else {
+    let Ok(signed) = presign_s3_url(&s3, "PUT", &key, 300, &BTreeMap::new(), &signed_headers, ms)
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
     Json(serde_json::json!({
@@ -1766,9 +1770,7 @@ async fn post_multipart_complete(
     };
     let ok = s3_res.status().is_success();
     let resp_text = s3_res.text().await.unwrap_or_default();
-    if !ok
-        || !resp_text.contains("CompleteMultipartUploadResult")
-        || resp_text.contains("<Error>")
+    if !ok || !resp_text.contains("CompleteMultipartUploadResult") || resp_text.contains("<Error>")
     {
         return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_complete_failed");
     }
@@ -1957,7 +1959,12 @@ async fn post_storage_bucket(
         created_at: ms,
         updated_at: ms,
     };
-    if state.store.put_storage_bucket(record.clone()).await.is_err() {
+    if state
+        .store
+        .put_storage_bucket(record.clone())
+        .await
+        .is_err()
+    {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
     (
@@ -2329,7 +2336,10 @@ async fn dispatch_webhook_notifications(
         let client = opts.http_client.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if resolve_and_validate_https_url(endpoint.as_str()).await.is_err() {
+            if resolve_and_validate_https_url(endpoint.as_str())
+                .await
+                .is_err()
+            {
                 return;
             }
             let mut req = client
@@ -2462,9 +2472,14 @@ async fn post_submit(
             (req.recipient_bucket, parsed)
         };
 
-    if let Err(resp) =
-        enforce_oid4vp_push_policy(&state, &opts, &recipient_bucket, &headers, sender_auth.as_ref())
-            .await
+    if let Err(resp) = enforce_oid4vp_push_policy(
+        &state,
+        &opts,
+        &recipient_bucket,
+        &headers,
+        sender_auth.as_ref(),
+    )
+    .await
     {
         return resp;
     }
@@ -2936,11 +2951,7 @@ async fn get_inbox_stream(
         .into_response()
 }
 
-async fn handle_ws(
-    socket: WebSocket,
-    state: AppState,
-    pre_auth: Option<(DidJwk, KeyHash, bool)>,
-) {
+async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk, KeyHash, bool)>) {
     let (mut sender, mut receiver) = socket.split();
     let (b, can_send) = if let Some((_, b, can_send)) = pre_auth {
         (b, can_send)
@@ -3463,9 +3474,9 @@ async fn post_bind_account_oidc(
     };
     let aud_ok = match claims.get("aud") {
         Some(serde_json::Value::String(s)) => s == &expected_aud,
-        Some(serde_json::Value::Array(arr)) => {
-            arr.iter().any(|v| v.as_str() == Some(expected_aud.as_str()))
-        }
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str() == Some(expected_aud.as_str())),
         _ => false,
     };
     if !aud_ok {
@@ -3681,184 +3692,178 @@ async fn post_bind_alias(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let (alias_key, trust_level, attestation, force_overwrite) = if matches!(
-        req.provider.as_deref(),
-        Some("github" | "gitlab")
-    ) {
-        let provider = req.provider.as_deref().unwrap();
-        let Some(token) = req
-            .access_token
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_alias_bind_request");
-        };
-        let Ok(profile) = fetch_git_profile(
-            &opts.http_client,
-            provider,
-            token,
-            req.host.as_deref(),
-            &opts.allowed_git_hosts,
-        )
-        .await
-        else {
-            return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
-        };
-        let Some(derived) = normalize_alias_key(&profile.subject) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
-        };
-        if let Some(ref want) = requested_alias
-            && want != &derived
-        {
-            return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
-        }
-        if display_name.is_none() {
-            display_name = Some(profile.display_name);
-        }
-        (
-            derived,
-            TrustLevel::IdpVerified,
-            AliasAttestation {
-                kind: "git_oauth".into(),
-                provider: Some(profile.provider),
-                issuer: None,
-                subject: Some(profile.subject),
-                format: None,
-                verified_at: ms,
-                credential_digest: None,
-            },
-            true,
-        )
-    } else if req.trust_level == Some(TrustLevel::VcAttested) {
-        let Some(alias_key) = requested_alias else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
-        };
-        let Some(att_obj) = req.attestation.as_ref().and_then(|v| v.as_object()) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
-        };
-        let sd_jwt = att_obj
-            .get("sd_jwt")
-            .or_else(|| att_obj.get("credential"))
-            .or_else(|| att_obj.get("presentation"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if sd_jwt.is_empty() {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
-        }
-        let mut audiences = vec![state.relay_public_url.clone()];
-        if let Some(origin) = origin_from_url(&state.relay_public_url)
-            && !audiences.contains(&origin)
-        {
-            audiences.push(origin);
-        }
-        let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
-        let Ok(verified) = verify_sd_jwt_presentation(
-            sd_jwt,
-            &auth_did,
-            &aud_refs,
-            &opts.trusted_issuer_jwks,
-            &[],
-            sec,
-        ) else {
-            return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed");
-        };
-        match state
-            .store
-            .consume_challenge(&verified.kb_nonce, &auth_bucket, ms)
+    let (alias_key, trust_level, attestation, force_overwrite) =
+        if matches!(req.provider.as_deref(), Some("github" | "gitlab")) {
+            let provider = req.provider.as_deref().unwrap();
+            let Some(token) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias_bind_request");
+            };
+            let Ok(profile) = fetch_git_profile(
+                &opts.http_client,
+                provider,
+                token,
+                req.host.as_deref(),
+                &opts.allowed_git_hosts,
+            )
             .await
-        {
-            Ok(true) => {}
-            Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed"),
-            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-        }
-        if let Some(expected_corp) = alias_key.strip_prefix("corp:jp:") {
-            let claimed_corp: String = verified
-                .claims
-                .get("corporate_number")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .chars()
-                .filter(|c| c.is_ascii_digit())
-                .collect();
-            if claimed_corp != expected_corp {
+            else {
+                return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
+            };
+            let Some(derived) = normalize_alias_key(&profile.subject) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            if let Some(ref want) = requested_alias
+                && want != &derived
+            {
                 return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
             }
-        } else if let Some(expected_dom) = alias_key.strip_prefix("web:") {
-            let claimed_dom = verified
-                .claims
-                .get("domain")
-                .or_else(|| verified.claims.get("org_domain"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            if claimed_dom != expected_dom {
-                return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+            if display_name.is_none() {
+                display_name = Some(profile.display_name);
             }
-        }
-        if display_name.is_none() {
-            display_name = verified
-                .claims
-                .get("name")
-                .or_else(|| verified.claims.get("organization_name"))
+            (
+                derived,
+                TrustLevel::IdpVerified,
+                AliasAttestation {
+                    kind: "git_oauth".into(),
+                    provider: Some(profile.provider),
+                    issuer: None,
+                    subject: Some(profile.subject),
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                true,
+            )
+        } else if req.trust_level == Some(TrustLevel::VcAttested) {
+            let Some(alias_key) = requested_alias else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            let Some(att_obj) = req.attestation.as_ref().and_then(|v| v.as_object()) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
+            };
+            let sd_jwt = att_obj
+                .get("sd_jwt")
+                .or_else(|| att_obj.get("credential"))
+                .or_else(|| att_obj.get("presentation"))
                 .and_then(|v| v.as_str())
-                .map(String::from);
-        }
-        if org_domain.is_none() {
-            org_domain = verified
-                .claims
-                .get("org_domain")
-                .or_else(|| verified.claims.get("domain"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_ascii_lowercase());
-        }
-        (
-            alias_key,
-            TrustLevel::VcAttested,
-            AliasAttestation {
-                kind: "vc".into(),
-                provider: None,
-                issuer: Some(verified.issuer),
-                subject: Some(verified.credential_digest.clone()),
-                format: Some("sd-jwt".into()),
-                verified_at: ms,
-                credential_digest: Some(verified.credential_digest),
-            },
-            false,
-        )
-    } else {
-        let Some(alias_key) = requested_alias else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+                .unwrap_or("");
+            if sd_jwt.is_empty() {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
+            }
+            let mut audiences = vec![state.relay_public_url.clone()];
+            if let Some(origin) = origin_from_url(&state.relay_public_url)
+                && !audiences.contains(&origin)
+            {
+                audiences.push(origin);
+            }
+            let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
+            let Ok(verified) = verify_sd_jwt_presentation(
+                sd_jwt,
+                &auth_did,
+                &aud_refs,
+                &opts.trusted_issuer_jwks,
+                &[],
+                sec,
+            ) else {
+                return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed");
+            };
+            match state
+                .store
+                .consume_challenge(&verified.kb_nonce, &auth_bucket, ms)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed"),
+                Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+            }
+            if let Some(expected_corp) = alias_key.strip_prefix("corp:jp:") {
+                let claimed_corp: String = verified
+                    .claims
+                    .get("corporate_number")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                if claimed_corp != expected_corp {
+                    return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                }
+            } else if let Some(expected_dom) = alias_key.strip_prefix("web:") {
+                let claimed_dom = verified
+                    .claims
+                    .get("domain")
+                    .or_else(|| verified.claims.get("org_domain"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if claimed_dom != expected_dom {
+                    return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                }
+            }
+            if display_name.is_none() {
+                display_name = verified
+                    .claims
+                    .get("name")
+                    .or_else(|| verified.claims.get("organization_name"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if org_domain.is_none() {
+                org_domain = verified
+                    .claims
+                    .get("org_domain")
+                    .or_else(|| verified.claims.get("domain"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase());
+            }
+            (
+                alias_key,
+                TrustLevel::VcAttested,
+                AliasAttestation {
+                    kind: "vc".into(),
+                    provider: None,
+                    issuer: Some(verified.issuer),
+                    subject: Some(verified.credential_digest.clone()),
+                    format: Some("sd-jwt".into()),
+                    verified_at: ms,
+                    credential_digest: Some(verified.credential_digest),
+                },
+                false,
+            )
+        } else {
+            let Some(alias_key) = requested_alias else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            if req
+                .trust_level
+                .is_some_and(|level| level != TrustLevel::SelfAsserted)
+                || req.kb_jwt.is_some()
+                || req.attestation.is_some()
+                || alias_key.starts_with("github:")
+                || alias_key.starts_with("gitlab:")
+                || alias_key.starts_with("google:")
+                || alias_key.starts_with("corp:jp:")
+            {
+                return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
+            }
+            if is_blind_alias(&alias_key) && tenant_id.is_none() {
+                return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
+            }
+            (
+                alias_key,
+                TrustLevel::SelfAsserted,
+                AliasAttestation {
+                    kind: "self_asserted".into(),
+                    provider: None,
+                    issuer: None,
+                    subject: None,
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                false,
+            )
         };
-        if req
-            .trust_level
-            .is_some_and(|level| level != TrustLevel::SelfAsserted)
-            || req.kb_jwt.is_some()
-            || req.attestation.is_some()
-            || alias_key.starts_with("github:")
-            || alias_key.starts_with("gitlab:")
-            || alias_key.starts_with("google:")
-            || alias_key.starts_with("corp:jp:")
-        {
-            return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
-        }
-        if is_blind_alias(&alias_key) && tenant_id.is_none() {
-            return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
-        }
-        (
-            alias_key,
-            TrustLevel::SelfAsserted,
-            AliasAttestation {
-                kind: "self_asserted".into(),
-                provider: None,
-                issuer: None,
-                subject: None,
-                format: None,
-                verified_at: ms,
-                credential_digest: None,
-            },
-            false,
-        )
-    };
 
     if is_blind_alias(&alias_key) && tenant_id.is_none() {
         return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
@@ -4038,12 +4043,7 @@ async fn get_resolve_alias(
     let Some(rec) = rec_opt else {
         return err_json(StatusCode::NOT_FOUND, "alias_not_found");
     };
-    let manifest = state
-        .store
-        .get_manifest(&rec.key_hash)
-        .await
-        .ok()
-        .flatten();
+    let manifest = state.store.get_manifest(&rec.key_hash).await.ok().flatten();
     Json(serde_json::json!({
         "alias_key": rec.alias_key,
         "did": rec.did,
@@ -5464,13 +5464,7 @@ mod tests {
         for (k, v) in &hdrs_a4 {
             req_put = req_put.header(*k, v);
         }
-        let (st_put, _) = call_json(
-            &app,
-            req_put
-                .body(Body::from(&fb_bytes[..]))
-                .unwrap(),
-        )
-        .await;
+        let (st_put, _) = call_json(&app, req_put.body(Body::from(&fb_bytes[..])).unwrap()).await;
         assert_eq!(st_put, StatusCode::CREATED);
 
         // Recipient Bob can download

@@ -846,10 +846,7 @@ impl RelayStore for SqliteRelayStore {
         Ok(())
     }
 
-    async fn get_account(
-        &self,
-        subject: &str,
-    ) -> Result<Option<AccountBindingRecord>, StoreError> {
+    async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
             .query_row(

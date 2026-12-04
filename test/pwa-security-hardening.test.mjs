@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
@@ -115,8 +117,13 @@ test('PWA static security invariants: strict CSP, zero inline styles, Lean count
 });
 
 test('PWA runtime security behaviors: passkey vault strips privateJwk & fails closed, manifest keyHash & seq rollback, paginated inbox sync with subkey open/ACK/approval guard, safe backup import, and manifest republish', async () => {
-  // Verify dist/app/app.js exists (site build ran) or test against dist/app/app.js
+  // Ensure dist/app/app.js exists (auto-build via site/build.mjs if running on a clean checkout)
   const distAppPath = new URL('../dist/app/app.js', import.meta.url);
+  if (!existsSync(distAppPath)) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('../site/build.mjs', import.meta.url))], {
+      stdio: 'pipe',
+    });
+  }
   assert.ok(existsSync(distAppPath), 'dist/app/app.js must be built via npm run build:site');
 
   // Set up minimal browser globals for importing dist/app/app.js

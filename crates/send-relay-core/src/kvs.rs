@@ -572,11 +572,7 @@ impl<K: KvBackend, O: ObjectStore> KvRelayStore<K, O> {
         Ok(())
     }
 
-    async fn reconcile_owner_quota(
-        &self,
-        owner_hex: &str,
-        now_ms: u64,
-    ) -> Result<(), StoreError> {
+    async fn reconcile_owner_quota(&self, owner_hex: &str, now_ms: u64) -> Result<(), StoreError> {
         let pk = format!("owner_blob#{owner_hex}");
         let mut live_bytes: i64 = 0;
         let mut last_sk: Option<String> = None;
@@ -611,14 +607,7 @@ impl<K: KvBackend, O: ObjectStore> KvRelayStore<K, O> {
             let cur = self.kv.get(&quota_pk, "_", now_ms).await?;
             if self
                 .kv
-                .compare_and_swap(
-                    &quota_pk,
-                    "_",
-                    cur.map_or(0, |i| i.rev),
-                    &val,
-                    now_ms,
-                    None,
-                )
+                .compare_and_swap(&quota_pk, "_", cur.map_or(0, |i| i.rev), &val, now_ms, None)
                 .await?
             {
                 return Ok(());
@@ -1770,10 +1759,7 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         ))
     }
 
-    async fn get_account(
-        &self,
-        subject: &str,
-    ) -> Result<Option<AccountBindingRecord>, StoreError> {
+    async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
         let Some(item) = self
             .kv
             .get(
