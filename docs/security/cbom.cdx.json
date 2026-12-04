@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:8258c69c-36e4-5a59-b545-ded768d5729c",
+  "serialNumber": "urn:uuid:2fc06245-999d-59ab-a1e1-b1a2435e133c",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -2015,7 +2015,7 @@
       "bom-ref": "vendor:noble-fn-dsa",
       "group": "noble",
       "name": "noble-post-quantum-fn-dsa-bundle",
-      "version": "vendored-sha256-1727931bd707",
+      "version": "vendored-sha256-8fec1daf34a8",
       "description": "Vendored ESM bundle of @noble/post-quantum FN-DSA-512 / Falcon-512 (FIPS 206 draft) with @noble/curves and @noble/ciphers",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2027,7 +2027,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "1727931bd707f566fec188e0c94973a53b50fd8f2fc05e6254d8ef64bc2ab08c"
+          "content": "8fec1daf34a8e874c3a4b790851cbd58fb96b8e28d164370deced19620db630d"
         }
       ],
       "externalReferences": [
@@ -2069,7 +2069,7 @@
       "bom-ref": "vendor:noble-slh-dsa",
       "group": "noble",
       "name": "noble-post-quantum-slh-dsa-bundle",
-      "version": "vendored-sha256-4c6cc20d4b70",
+      "version": "vendored-sha256-6c431f863b4e",
       "description": "Vendored ESM bundle of @noble/post-quantum SLH-DSA-SHA2-128f (FIPS 205)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2081,7 +2081,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4c6cc20d4b70db52a2807b10f73d50c3259a2644d3ba3908e2fb3835dc7a3a72"
+          "content": "6c431f863b4eb2c6073331eca2c533733351059d35243e29623d5edbba04b94a"
         }
       ],
       "externalReferences": [
@@ -2123,7 +2123,7 @@
       "bom-ref": "vendor:noble-xwing",
       "group": "noble",
       "name": "noble-post-quantum-xwing-bundle",
-      "version": "vendored-sha256-cc819e5b2f59",
+      "version": "vendored-sha256-d2f8d6f0e049",
       "description": "Vendored ESM bundle of @noble/post-quantum (ML-KEM-768 + X-Wing hybrid) and @noble/curves (X25519)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2135,7 +2135,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "cc819e5b2f5915b1c857a366aa612bbe1eeae852bdda6b15a4239f46e8f9b75c"
+          "content": "d2f8d6f0e0490861174abc57f6fbde46668f114bce70eff0fe06500ff8b5c5ab"
         }
       ],
       "externalReferences": [
