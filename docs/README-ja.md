@@ -61,13 +61,13 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
 | **Web PWA** | [`site/app/`](../site/app/index.html) | `dist/app/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル） |
 | **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー、委任管理 CLI、7 種の運用 Skill |
-| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 13 モジュール（`SocialGraph.lean` の 25 定理および `KvsStateless.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
+| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 14 モジュール（`SocialGraph.lean` の 25 定理および `KvsStateless.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
 
 ---
 
 ## 検証済みの範囲
 
-- Lean 4 により **13 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合）をモデル上で機械検証しています。
+- Lean 4 により **14 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` のアルゴリズムライフサイクルと Fire Drill）をモデル上で機械検証しています。
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
 
@@ -82,6 +82,7 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 ## 設計書・仕様一覧
 
 - [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)
+- [全層暗号アジリティーと予行演習（Fire Drill）](design/crypto-agility-and-fire-drill-ja.md)
 - [DID 管理モデル・Pairwise Spam 対策・Social Graph 設計書](design/did-management-and-social-graph-ja.md)
 - [DID 名前解決設計書](design/did-name-resolution-ja.md)
 - [KVS バックエンド・Immutable コンテナ・Confidential Computing](design/kvs-stateless-containers-ja.md)

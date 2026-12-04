@@ -5,6 +5,9 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import {
   COSE_ALG_A256GCM,
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
   COSE_ALG_ECDH_ES_HKDF_256,
   COSE_ALG_ES256,
   COSE_ALG_FN_DSA_512,
@@ -74,10 +77,13 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
   assert.deepEqual(schema.$defs.CoseAlgId.enum, [
     COSE_ALG_ES256,
     COSE_ALG_A256GCM,
+    COSE_ALG_CHACHA20_POLY1305,
     COSE_ALG_ECDH_ES_HKDF_256,
     COSE_ALG_XWING,
     COSE_ALG_SLH_DSA_SHA2_128F,
     COSE_ALG_FN_DSA_512,
+    COSE_ALG_CAMELLIA_256_GCM,
+    COSE_ALG_AES_CAMELLIA_CASCADE,
   ]);
 
   const expectedPaths = [

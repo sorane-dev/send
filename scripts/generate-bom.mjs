@@ -629,20 +629,22 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/delivery-verify.ts', symbol: 'SIGNING_ALG_SLH_DSA_SHA2_128F' },
           { location: 'protocol/delivery-envelope.ts', symbol: 'COSE_ALG_SLH_DSA_SHA2_128F' },
           { location: 'protocol/vendor/slh-dsa.mjs', symbol: 'slh_dsa_sha2_128f' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'SlhDsaSha2_128fKeyPair' },
         ],
       },
       properties: [
         { name: 'send:cose-alg', value: '-65538' },
         { name: 'send:standard', value: 'FIPS-205' },
         { name: 'send:pqc-category', value: 'pqc-signature' },
-        { name: 'send:rust-parity', value: 'typescript-only' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'primitive-verified' },
       ],
     },
     {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:fn-dsa-512',
       name: 'FN-DSA-512 (Falcon-512)',
-      description: 'NIST FIPS 206 (draft) FFT over NTRU-Lattice Digital Signature Algorithm (COSE alg -65539). Optional compact PQC signing algorithm supported in TypeScript protocol.',
+      description: 'NIST FIPS 206 (draft) FFT over NTRU-Lattice Digital Signature Algorithm (COSE alg -65539). TypeScript uses Falcon Round 3 (1281B sk, compressed variable-length sig) while Rust fn-dsa 0.4.0 uses FIPS 206 draft (1345B sk, 666B padded sig, domain separation); cross-language wire interop awaits final FIPS 206.',
       cryptoProperties: {
         assetType: 'algorithm',
         algorithmProperties: {
@@ -660,13 +662,15 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/delivery-verify.ts', symbol: 'SIGNING_ALG_FN_DSA_512' },
           { location: 'protocol/delivery-envelope.ts', symbol: 'COSE_ALG_FN_DSA_512' },
           { location: 'protocol/vendor/fn-dsa.mjs', symbol: 'falcon512' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'FnDsa512KeyPair' },
         ],
       },
       properties: [
         { name: 'send:cose-alg', value: '-65539' },
         { name: 'send:standard', value: 'FIPS-206-draft' },
         { name: 'send:pqc-category', value: 'pqc-signature' },
-        { name: 'send:rust-parity', value: 'typescript-only' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'experimental-draft-divergence' },
       ],
     },
     {
@@ -894,13 +898,141 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       evidence: {
         occurrences: [
           { location: 'protocol/vendor/xwing.mjs', symbol: 'ml_kem768_x25519' },
+          { location: 'protocol/crypto-agility.ts', symbol: 'sha3_256' },
           { location: 'crates/send-crypto/src/cose.rs', symbol: 'Sha3_256' },
         ],
       },
       properties: [
         { name: 'send:standard', value: 'FIPS-202' },
         { name: 'send:pqc-category', value: 'quantum-safe-hash' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
         { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:camellia-256-gcm',
+      name: 'Camellia-256-GCM',
+      description: 'RFC 3713 / ISO/IEC 18033-3 / CRYPTREC 256-bit Camellia Feistel block cipher in NIST SP 800-38D GCM mode (COSE private-use alg -65540, and SPN x Feistel cascade -65541). PoC software implementation providing structural diversity alongside AES-256-GCM.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '1.2.392.200011.61.1.1.1.4',
+        algorithmProperties: {
+          primitive: 'ae',
+          parameterSetIdentifier: '256',
+          mode: 'gcm',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['encrypt', 'decrypt', 'tag'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'camellia256GcmEncrypt' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'camellia256_gcm_encrypt' },
+        ],
+      },
+      properties: [
+        { name: 'send:cose-alg', value: '-65540' },
+        { name: 'send:standard', value: 'RFC-3713' },
+        { name: 'send:pqc-category', value: 'quantum-safe-symmetric' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'primitive-verified' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:chacha20-poly1305',
+      name: 'ChaCha20-Poly1305',
+      description: 'RFC 8439 ChaCha20-Poly1305 ARX stream AEAD (COSE alg 24). Non-block-cipher alternative for symmetric cryptographic agility.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '1.2.840.113549.1.9.16.3.18',
+        algorithmProperties: {
+          primitive: 'ae',
+          parameterSetIdentifier: '256',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['encrypt', 'decrypt', 'tag'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'chacha20Poly1305Encrypt' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'AeadAlg::ChaCha20Poly1305' },
+        ],
+      },
+      properties: [
+        { name: 'send:cose-alg', value: '24' },
+        { name: 'send:standard', value: 'RFC-8439' },
+        { name: 'send:pqc-category', value: 'quantum-safe-symmetric' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'primitive-verified' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:kmac256',
+      name: 'KMAC256',
+      description: 'NIST SP 800-185 KMAC256 Keccak-based PRF/KDF used for SHA-3-only KEK derivation and AES x Camellia cascade subkey expansion.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.2.20',
+        algorithmProperties: {
+          primitive: 'kdf',
+          parameterSetIdentifier: '256',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keyderive', 'tag'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'kmac256' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'kmac256' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'NIST-SP-800-185' },
+        { name: 'send:pqc-category', value: 'quantum-safe-kdf' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'primitive-verified' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:hkdf-sha3-256',
+      name: 'HKDF-SHA3-256',
+      description: 'RFC 5869 HKDF instantiated with HMAC-SHA3-256 for SHA-3-only KEK derivation.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'kdf',
+          parameterSetIdentifier: '256',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keyderive'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'hkdfSha3_256' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'KdfAlg::HkdfSha3_256' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'RFC-5869' },
+        { name: 'send:pqc-category', value: 'quantum-safe-kdf' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'primitive-verified' },
       ],
     },
     {

@@ -100,13 +100,13 @@ optional profiles independently:
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
 | **Web PWA** | [`site/app/`](site/app/index.html) | Static browser client built to `dist/app/` with Passkey PRF vault, S3 bucket management, and HITL delegation modal |
 | **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server, principal/agent/delegation CLI, 7 operational Agent Skills |
-| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 13 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
+| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 14 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
 
 ---
 
 ## Validation status
 
-- Lean 4 checks selected protocol invariants in explicit models across **13
+- Lean 4 checks selected protocol invariants in explicit models across **14
   modules**, including algorithm selection and HNDL exclusivity, recipient
   binding, directory non-interference, BCP survivability, atomic-step
   interleaving & split-phase TOCTOU analysis, Dolev-Yao adversary bounds,
@@ -115,7 +115,9 @@ optional profiles independently:
   S3 storage, **25 zero-`sorry` theorems** in
   [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean),
   and 5-cloud stateless KVS / Claim Check / delimiter-aware TEE attestation
-  binding in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean).
+  binding in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean),
+  plus algorithm lifecycle and Fire Drill invariants in
+  [`DeliverySpec/CryptoAgility.lean`](docs/formal/delivery/DeliverySpec/CryptoAgility.lean).
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
@@ -264,6 +266,7 @@ assumed the full inbox would be returned in one response.
 ## Protocol
 
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
+- [Full-stack cryptographic agility & Crypto-Break Fire Drill design](docs/design/crypto-agility-and-fire-drill.md)
 - [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)
 - [DID and name resolution design](docs/design/did-name-resolution.md)
 - [KVS backend, immutable containers, and Confidential Computing design](docs/design/kvs-stateless-containers.md)
@@ -273,6 +276,22 @@ assumed the full inbox would be returned in one response.
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 formal specification](docs/formal/delivery/README.md)
+
+### Cryptographic agility & cross-SDK interoperability matrix
+
+| Algorithm | COSE Alg | Standard Status | TS | Rust | Go | Cross-SDK Interop |
+| --- | ---: | --- | :---: | :---: | :---: | --- |
+| `X-Wing` (ML-KEM-768 + X25519) | `-65537` | IETF draft (hybrid KEM) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ECDH-ES+HKDF-256` (P-256 fallback) | `-29` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `AES-256-GCM` (SPN) | `3` | FIPS 197 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `Camellia-256-GCM` (Feistel) | `-65540` | RFC 3713 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ChaCha20-Poly1305` (ARX) | `24` | RFC 8439 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `AES256GCM+Camellia256GCM` (Cascade) | `-65541` | Experimental hybrid | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `SHA-256` / `SHA3-256` / `KMAC256` | — | FIPS 180-4 / 202 / SP 800-185 | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ES256` (ECDSA P-256) | `-7` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go); lifecycle-governed (`verify-only` / `denied` Fire Drill) |
+| `SLH-DSA-SHA2-128f` | `-65538` | FIPS 205 (Final) | Yes | Yes | — | Byte-identical keygen/verify (TS ↔ Rust) |
+| `SLH-DSA-SHAKE-128f` | — | FIPS 205 (Final) | — | Yes | — | Verified in Rust (SHA-2-free) |
+| `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
 
 The interoperable client modules are in [protocol](protocol) (including
 [`social-graph.ts`](protocol/social-graph.ts) and standalone discovery / Passkey

@@ -66,9 +66,42 @@ import {
   type VerifiedActor,
 } from './agent-delegation.js';
 import { ml_kem768_x25519 } from './vendor/xwing.mjs';
+import {
+  AEAD_ALG_AES_256_GCM,
+  AEAD_BY_ALG_NAME,
+  AEAD_BY_COSE_ALG,
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
+  COSE_HEADER_KDF_ALG,
+  DEFAULT_AGILITY_POLICY,
+  HASH_ALG_SHA256,
+  KDF_ALG_HKDF_SHA256,
+  KDF_BY_ALG_NAME,
+  KDF_BY_COSE_ID,
+  aeadAlgFamilies,
+  canMintState,
+  canVerifyState,
+  computeTaggedDigest,
+  effectiveLifecycleState,
+  hashAlgFamilies,
+  kdfAlgFamilies,
+  kemAlgFamilies,
+  selectBestAlgorithmByPolicy,
+  signingAlgFamilies,
+  type AeadAlgName,
+  type AgilityPolicy,
+  type CryptoCapabilities,
+  type HashAlgName,
+  type KdfAlgName,
+  type TaggedDigest,
+} from './crypto-agility.js';
 
 export {
   COSE_ALG_A256GCM,
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
   COSE_ALG_ECDH_ES_HKDF_256,
   COSE_ALG_ES256,
   COSE_ALG_FN_DSA_512,
@@ -154,10 +187,20 @@ export interface DeliveryEnvelopeContext {
   callId?: string;
 }
 
+export interface SelectedCryptoSuite {
+  kem: string;
+  signing: string;
+  aead: AeadAlgName;
+  kdf: KdfAlgName;
+  hash: HashAlgName;
+}
+
 export interface SealedDeliveryEnvelope {
   envelope: string;
   envelopeId: string;
   bytes: Uint8Array;
+  selectedSuite?: SelectedCryptoSuite;
+  envelopeDigest?: TaggedDigest;
 }
 
 export interface OpenedDeliveryEnvelope<T = unknown> {
@@ -169,6 +212,8 @@ export interface OpenedDeliveryEnvelope<T = unknown> {
   issuedAt: number;
   payload: T;
   verifiedActor?: VerifiedActor;
+  aeadAlg?: AeadAlgName;
+  kdfAlg?: KdfAlgName;
 }
 
 const SDD_PREFIX = 'sdd1:';
@@ -388,6 +433,7 @@ export async function createSignedManifest(input: {
   signingKeys?: ManifestSigningKey[];
   successor?: KeySuccessionCert;
   submissionPolicy?: SubmissionPolicy;
+  cryptoCapabilities?: CryptoCapabilities;
   relays: RelayEndpoint[];
   now?: number;
   ttlSeconds?: number;
@@ -431,6 +477,7 @@ export async function createSignedManifest(input: {
       : {}),
     ...(input.successor !== undefined ? { successor: input.successor } : {}),
     ...(input.submissionPolicy !== undefined ? { submission_policy: input.submissionPolicy } : {}),
+    ...(input.cryptoCapabilities !== undefined ? { crypto_capabilities: input.cryptoCapabilities } : {}),
     relays: [...input.relays].sort((a, b) => a.priority - b.priority),
   };
   const coseSig = await signCoseSign1(canonicalManifestPayloadBytes(body), input.rootPrivateJwk, {
@@ -492,25 +539,18 @@ function buildDeliveryExternalAad(ctx: DeliveryEnvelopeContext): Uint8Array {
   return encodeCbor(fields);
 }
 
-async function deriveKekFromSharedSecret(
+async function deriveRawKekFromSharedSecret(
   sharedSecret: Uint8Array | ArrayBuffer,
   recipProtectedBytes: Uint8Array,
-): Promise<CryptoKey> {
-  const hkdfKey = await crypto.subtle.importKey(
-    'raw',
-    sharedSecret instanceof Uint8Array ? toArrayBuffer(sharedSecret) : sharedSecret,
-    'HKDF',
-    false,
-    ['deriveKey'],
-  );
+  kdfAlg: KdfAlgName = KDF_ALG_HKDF_SHA256,
+): Promise<Uint8Array> {
+  const provider = KDF_BY_ALG_NAME.get(kdfAlg);
+  if (!provider) {
+    throw new Error(`Unsupported KDF algorithm: ${kdfAlg}`);
+  }
+  const ikm = sharedSecret instanceof Uint8Array ? sharedSecret : new Uint8Array(sharedSecret);
   const info = encodeCbor(['sorane.delivery.kek.v2', recipProtectedBytes]);
-  return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: toArrayBuffer(info) },
-    hkdfKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
+  return provider.deriveBytes(ikm, new Uint8Array(32), info, 32);
 }
 
 interface KemProvider {
@@ -521,15 +561,17 @@ interface KemProvider {
   encapsulate(
     recipientPublicJwk: Record<string, unknown>,
     recipProtectedBytes: Uint8Array,
+    kdfAlg?: KdfAlgName,
   ): Promise<{
-    kek: CryptoKey;
+    kekRaw: Uint8Array;
     unprotectedKeyHeader: unknown;
   }>;
   decapsulate(
     recipientPrivateJwk: DeliveryPrivateJwk,
     recipUnprotected: Map<number | string, unknown>,
     recipProtectedBytes: Uint8Array,
-  ): Promise<CryptoKey>;
+    kdfAlg?: KdfAlgName,
+  ): Promise<Uint8Array>;
 }
 
 const KEM_PROVIDERS: KemProvider[] = [
@@ -540,17 +582,17 @@ const KEM_PROVIDERS: KemProvider[] = [
     matchesPrivateKey(jwk): jwk is XWingJwk {
       return jwk.kty === 'AKP' && jwk.alg === ENCRYPTION_ALG_XWING && typeof jwk.priv === 'string' && jwk.priv.length > 0;
     },
-    async encapsulate(recipientPublicJwk, recipProtectedBytes) {
+    async encapsulate(recipientPublicJwk, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
       const canonical = canonicalPublicXWingJwk(recipientPublicJwk);
       const pubBytes = base64UrlDecode(canonical.pub);
       const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(pubBytes);
-      const kek = await deriveKekFromSharedSecret(sharedSecret, recipProtectedBytes);
+      const kekRaw = await deriveRawKekFromSharedSecret(sharedSecret, recipProtectedBytes, kdfAlg);
       return {
-        kek,
+        kekRaw,
         unprotectedKeyHeader: cipherText,
       };
     },
-    async decapsulate(recipientPrivateJwk, recipUnprotected, recipProtectedBytes) {
+    async decapsulate(recipientPrivateJwk, recipUnprotected, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
       if (recipientPrivateJwk.kty !== 'AKP' || recipientPrivateJwk.alg !== ENCRYPTION_ALG_XWING || !recipientPrivateJwk.priv) {
         throw new Error('Private key is not an X-Wing AKP key');
       }
@@ -563,7 +605,7 @@ const KEM_PROVIDERS: KemProvider[] = [
         throw new Error('Missing or invalid X-Wing ciphertext');
       }
       const sharedSecret = ml_kem768_x25519.decapsulate(cipherText, privBytes);
-      return deriveKekFromSharedSecret(sharedSecret, recipProtectedBytes);
+      return deriveRawKekFromSharedSecret(sharedSecret, recipProtectedBytes, kdfAlg);
     },
   },
   {
@@ -573,7 +615,7 @@ const KEM_PROVIDERS: KemProvider[] = [
     matchesPrivateKey(jwk): jwk is P256Jwk {
       return jwk.kty === 'EC' && jwk.crv === 'P-256' && typeof jwk.d === 'string' && jwk.d.length > 0;
     },
-    async encapsulate(recipientPublicJwk, recipProtectedBytes) {
+    async encapsulate(recipientPublicJwk, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
       const canonical = canonicalPublicP256Jwk(recipientPublicJwk);
       const recipPub = await crypto.subtle.importKey(
         'jwk',
@@ -593,13 +635,13 @@ const KEM_PROVIDERS: KemProvider[] = [
         eph.privateKey,
         256,
       );
-      const kek = await deriveKekFromSharedSecret(sharedBits, recipProtectedBytes);
+      const kekRaw = await deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
       return {
-        kek,
+        kekRaw,
         unprotectedKeyHeader: coseKeyFromP256Jwk(ephPubJwk),
       };
     },
-    async decapsulate(recipientPrivateJwk, recipUnprotected, recipProtectedBytes) {
+    async decapsulate(recipientPrivateJwk, recipUnprotected, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
       if (recipientPrivateJwk.kty !== 'EC' || recipientPrivateJwk.crv !== 'P-256' || !recipientPrivateJwk.d) {
         throw new Error('Private key is not a P-256 ECDH key');
       }
@@ -626,7 +668,7 @@ const KEM_PROVIDERS: KemProvider[] = [
         recipientPrivKey,
         256,
       );
-      return deriveKekFromSharedSecret(sharedBits, recipProtectedBytes);
+      return deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
     },
   },
 ];
@@ -637,6 +679,13 @@ const KEM_BY_ALG_NAME = new Map<string, KemProvider>(
 const KEM_BY_COSE_ALG = new Map<number, KemProvider>(
   KEM_PROVIDERS.map((p) => [p.coseAlgId, p]),
 );
+
+function signingAlgOfPrivateJwk(jwk: DeliverySigningPrivateJwk): DeliverySigningAlg {
+  if (jwk.kty === 'EC' && jwk.crv === 'P-256') return SIGNING_ALG_ES256;
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) return SIGNING_ALG_SLH_DSA_SHA2_128F;
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) return SIGNING_ALG_FN_DSA_512;
+  throw new Error('Unsupported signing private key JWK');
+}
 
 export async function sealDeliveryEnvelope(input: {
   senderPrivateJwk: DeliverySigningPrivateJwk;
@@ -650,9 +699,48 @@ export async function sealDeliveryEnvelope(input: {
   docSha256?: string;
   callId?: string;
   now?: number;
+  agilityPolicy?: AgilityPolicy;
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
   await verifySignedManifest(input.recipientManifest, now);
+
+  const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
+  const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);
+  if (input.agilityPolicy && !canMintState(effectiveLifecycleState(policy, signingAlgFamilies(signingAlg)))) {
+    throw new Error(`Signing algorithm ${signingAlg} is not permitted for minting under active agility policy`);
+  }
+
+  const candidateAeads: readonly AeadAlgName[] = input.recipientManifest.crypto_capabilities?.aead?.length
+    ? input.recipientManifest.crypto_capabilities.aead
+    : [AEAD_ALG_AES_256_GCM];
+  const chosenAeadAlg = selectBestAlgorithmByPolicy(policy, candidateAeads, aeadAlgFamilies);
+  if (!chosenAeadAlg) {
+    throw new Error('No permitted AEAD algorithm found in recipient manifest capabilities');
+  }
+  const aeadProvider = AEAD_BY_ALG_NAME.get(chosenAeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported AEAD algorithm: ${chosenAeadAlg}`);
+  }
+
+  const candidateKdfs: readonly KdfAlgName[] = input.recipientManifest.crypto_capabilities?.kdf?.length
+    ? input.recipientManifest.crypto_capabilities.kdf
+    : [KDF_ALG_HKDF_SHA256];
+  const chosenKdfAlg = selectBestAlgorithmByPolicy(policy, candidateKdfs, kdfAlgFamilies);
+  if (!chosenKdfAlg) {
+    throw new Error('No permitted KDF algorithm found in recipient manifest capabilities');
+  }
+  const kdfProvider = KDF_BY_ALG_NAME.get(chosenKdfAlg);
+  if (!kdfProvider) {
+    throw new Error(`Unsupported KDF algorithm: ${chosenKdfAlg}`);
+  }
+
+  const candidateHashes: readonly HashAlgName[] = input.recipientManifest.crypto_capabilities?.hash?.length
+    ? input.recipientManifest.crypto_capabilities.hash
+    : [HASH_ALG_SHA256];
+  const chosenHashAlg = selectBestAlgorithmByPolicy(policy, candidateHashes, hashAlgFamilies);
+  if (!chosenHashAlg) {
+    throw new Error('No permitted hash algorithm found in recipient manifest capabilities');
+  }
 
   const senderPublic = input.senderPublicJwk ?? canonicalPublicJwk(input.senderPrivateJwk as unknown as Record<string, unknown>);
   const senderDid = input.senderDid ?? didJwkFromPublicJwk(senderPublic);
@@ -680,24 +768,11 @@ export async function sealDeliveryEnvelope(input: {
 
   const compressedSign1 = await compressPayload(sign1Bytes);
   const cekRaw = crypto.getRandomValues(new Uint8Array(32));
-  const cekKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(cekRaw),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  );
 
-  const encProtectedBytes = encodeCbor(new Map<number | string, number>([[1, COSE_ALG_A256GCM]]));
+  const encProtectedBytes = encodeCbor(new Map<number | string, number>([[1, aeadProvider.coseAlgId]]));
   const encIv = crypto.getRandomValues(new Uint8Array(12));
   const encAad = encodeCbor(['Encrypt', encProtectedBytes, externalAad]);
-  const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(encIv), additionalData: toArrayBuffer(encAad) },
-      cekKey,
-      toArrayBuffer(compressedSign1),
-    ),
-  );
+  const ciphertext = await aeadProvider.encrypt(cekRaw, encIv, compressedSign1, encAad);
 
   const activeEncryptionKeys = input.recipientManifest.encryption_keys.filter(
     (keyEntry) => (keyEntry as ManifestEncryptionKey & { status?: string }).status !== 'retiring',
@@ -710,7 +785,13 @@ export async function sealDeliveryEnvelope(input: {
       keyEntry,
       provider: KEM_BY_ALG_NAME.get(keyEntry.alg),
     }))
-    .filter((item): item is { keyEntry: ManifestEncryptionKey; provider: KemProvider } => Boolean(item.provider))
+    .filter((item): item is { keyEntry: ManifestEncryptionKey; provider: KemProvider } => {
+      if (!item.provider) return false;
+      if (input.agilityPolicy && !canMintState(effectiveLifecycleState(policy, kemAlgFamilies(item.provider.algName)))) {
+        return false;
+      }
+      return true;
+    })
     .sort((a, b) => b.provider.priority - a.provider.priority);
 
   if (supportedEntries.length === 0) {
@@ -724,24 +805,21 @@ export async function sealDeliveryEnvelope(input: {
   const strongestAlg = supportedEntries[0].provider.algName;
   const recipients: unknown[] = [];
   for (const { keyEntry, provider } of supportedEntries.filter((entry) => entry.provider.algName === strongestAlg)) {
-    const recipProtected = encodeCbor(
-      new Map<number | string, number | Uint8Array>([
-        [1, provider.coseAlgId],
-        [4, new TextEncoder().encode(keyEntry.id)],
-      ]),
-    );
+    const recipProtectedMap = new Map<number | string, number | Uint8Array>([
+      [1, provider.coseAlgId],
+      [4, new TextEncoder().encode(keyEntry.id)],
+    ]);
+    if (chosenKdfAlg !== KDF_ALG_HKDF_SHA256) {
+      recipProtectedMap.set(COSE_HEADER_KDF_ALG, kdfProvider.coseKdfId);
+    }
+    const recipProtected = encodeCbor(recipProtectedMap);
     const wrapIv = crypto.getRandomValues(new Uint8Array(12));
-    const { kek, unprotectedKeyHeader } = await provider.encapsulate(
+    const { kekRaw, unprotectedKeyHeader } = await provider.encapsulate(
       keyEntry.publicKeyJwk as Record<string, unknown>,
       recipProtected,
+      chosenKdfAlg,
     );
-    const wrappedCek = new Uint8Array(
-      await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: toArrayBuffer(wrapIv), additionalData: toArrayBuffer(recipProtected) },
-        kek,
-        toArrayBuffer(cekRaw),
-      ),
-    );
+    const wrappedCek = await aeadProvider.encrypt(kekRaw, wrapIv, cekRaw, recipProtected);
     const recipUnprotected = new Map<number | string, unknown>([
       [-1, unprotectedKeyHeader],
       [5, wrapIv],
@@ -764,11 +842,20 @@ export async function sealDeliveryEnvelope(input: {
     recipients as never,
   ]);
   const coseBytes = concatBytes(encodeHeader(6, COSE_ENCRYPT_TAG), body);
-  const envelopeId = await sha256Hex(coseBytes);
+  const envelopeDigest = await computeTaggedDigest(coseBytes, chosenHashAlg, input.agilityPolicy);
+  const envelopeId = chosenHashAlg === HASH_ALG_SHA256 ? envelopeDigest.value : await sha256Hex(coseBytes);
   return {
     envelope: `${SDD_PREFIX}${base64UrlEncode(coseBytes)}`,
     envelopeId,
     bytes: coseBytes,
+    selectedSuite: {
+      kem: strongestAlg,
+      signing: signingAlg,
+      aead: chosenAeadAlg,
+      kdf: chosenKdfAlg,
+      hash: chosenHashAlg,
+    },
+    envelopeDigest,
   };
 }
 
@@ -786,6 +873,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     nowMs?: number;
     docSha256?: string;
     callId?: string;
+    agilityPolicy?: AgilityPolicy;
   },
 ): Promise<OpenedDeliveryEnvelope<T>> {
   let coseBytes: Uint8Array;
@@ -812,8 +900,16 @@ export async function openDeliveryEnvelope<T = unknown>(
     throw new Error('Malformed COSE_Encrypt fields');
   }
   const encProtectedMap = decodeCborExact(encProtectedBytes).value;
-  if (!(encProtectedMap instanceof Map) || encProtectedMap.get(1) !== COSE_ALG_A256GCM) {
+  const encAlgId = encProtectedMap instanceof Map ? encProtectedMap.get(1) : undefined;
+  const aeadProvider = typeof encAlgId === 'number' ? AEAD_BY_COSE_ALG.get(encAlgId) : undefined;
+  if (!aeadProvider) {
     throw new Error('Unsupported COSE_Encrypt content encryption algorithm');
+  }
+  if (
+    input.agilityPolicy
+    && !canVerifyState(effectiveLifecycleState(input.agilityPolicy, aeadProvider.families))
+  ) {
+    throw new Error(`COSE_Encrypt AEAD algorithm ${aeadProvider.algName} is denied by active agility policy`);
   }
 
   const senderDid = encUnprotected.get('sender_did');
@@ -843,6 +939,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     : [input.recipientPrivateJwk];
 
   let cekRaw: Uint8Array | null = null;
+  let usedKdfAlg: KdfAlgName = KDF_ALG_HKDF_SHA256;
   for (const recip of recipients) {
     if (!Array.isArray(recip) || recip.length !== 3) continue;
     const [recipProtected, recipUnprotected, wrappedCek] = recip;
@@ -871,6 +968,19 @@ export async function openDeliveryEnvelope<T = unknown>(
       // Unknown future KEM algorithm: skip for forward compatibility.
       continue;
     }
+    const rawKdfId = recipProtectedMap.get(COSE_HEADER_KDF_ALG);
+    const kdfProvider = typeof rawKdfId === 'number'
+      ? KDF_BY_COSE_ID.get(rawKdfId)
+      : KDF_BY_ALG_NAME.get(KDF_ALG_HKDF_SHA256);
+    if (!kdfProvider) continue;
+    if (input.agilityPolicy) {
+      if (!canVerifyState(effectiveLifecycleState(input.agilityPolicy, kemAlgFamilies(provider.algName)))) {
+        continue;
+      }
+      if (!canVerifyState(effectiveLifecycleState(input.agilityPolicy, kdfProvider.families))) {
+        continue;
+      }
+    }
     const rawKid = recipProtectedMap.get(4);
     const recipKid = rawKid instanceof Uint8Array ? new TextDecoder().decode(rawKid) : null;
 
@@ -878,13 +988,9 @@ export async function openDeliveryEnvelope<T = unknown>(
       if (!provider.matchesPrivateKey(privKey)) continue;
       if (recipKid && privKey.kid && privKey.kid !== recipKid) continue;
       try {
-        const kek = await provider.decapsulate(privKey, recipUnprotected, recipProtected);
-        const unwrapped = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: toArrayBuffer(wrapIv), additionalData: toArrayBuffer(recipProtected) },
-          kek,
-          toArrayBuffer(wrappedCek),
-        );
-        cekRaw = new Uint8Array(unwrapped);
+        const kekRaw = await provider.decapsulate(privKey, recipUnprotected, recipProtected, kdfProvider.algName);
+        cekRaw = await aeadProvider.decrypt(kekRaw, wrapIv, wrappedCek, recipProtected);
+        usedKdfAlg = kdfProvider.algName;
         break;
       } catch {
         // Try next key or COSE_recipient entry
@@ -905,20 +1011,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     callId: input.callId,
   });
   const encAad = encodeCbor(['Encrypt', encProtectedBytes, externalAad]);
-  const cekKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(cekRaw),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
-  const decryptedCompressed = new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(encIv), additionalData: toArrayBuffer(encAad) },
-      cekKey,
-      toArrayBuffer(ciphertext),
-    ),
-  );
+  const decryptedCompressed = await aeadProvider.decrypt(cekRaw, encIv, ciphertext, encAad);
   const sign1Bytes = await decompressPayload(decryptedCompressed);
 
   const effectiveNowMs = input.nowMs ?? (input.now !== undefined ? input.now * 1000 : Date.now());
@@ -948,7 +1041,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     senderPublicJwk = subkey.publicKeyJwk;
     matchedSubkey = subkey;
   }
-  const verified = await verifyCoseSign1(sign1Bytes, senderPublicJwk, externalAad);
+  const verified = await verifyCoseSign1(sign1Bytes, senderPublicJwk, externalAad, input.agilityPolicy);
   const innerSenderDid = verified.unprotected.get('sender_did');
   const issuedAt = verified.unprotected.get('iat');
   if (innerSenderDid !== senderDid || typeof issuedAt !== 'number') {
@@ -1026,6 +1119,8 @@ export async function openDeliveryEnvelope<T = unknown>(
     issuedAt,
     payload: normalizedPayload as T,
     verifiedActor,
+    aeadAlg: aeadProvider.algName,
+    kdfAlg: usedKdfAlg,
   };
 }
 

@@ -2,6 +2,25 @@
 // Runtime-neutral verification module for Distributed Document Delivery v2.
 // Compatible with both Browser DOM and Cloudflare Workers TypeScript environments.
 
+import {
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
+  canMintState,
+  canVerifyState,
+  effectiveLifecycleState,
+  signingAlgFamilies,
+  type AgilityPolicy,
+  type CryptoCapabilities,
+} from './crypto-agility.js';
+
+export {
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
+};
+export type { AgilityPolicy, CryptoCapabilities };
+
 export const ENCRYPTION_ALG_XWING = 'X-Wing';
 export const ENCRYPTION_ALG_ECDH_P256 = 'ECDH-ES+HKDF-256';
 
@@ -160,6 +179,7 @@ export interface EndpointManifest {
   signing_keys?: ManifestSigningKey[];
   successor?: KeySuccessionCert;
   submission_policy?: SubmissionPolicy;
+  crypto_capabilities?: CryptoCapabilities;
   relays: RelayEndpoint[];
   proof: string;
 }
@@ -528,10 +548,24 @@ const COSE_SIGN1_VERIFIERS = new Map<number, CoseSign1Verifier>([
   ],
 ]);
 
+function signingAlgNameFromCoseAlg(alg: number): string | null {
+  switch (alg) {
+    case COSE_ALG_ES256:
+      return SIGNING_ALG_ES256;
+    case COSE_ALG_SLH_DSA_SHA2_128F:
+      return SIGNING_ALG_SLH_DSA_SHA2_128F;
+    case COSE_ALG_FN_DSA_512:
+      return SIGNING_ALG_FN_DSA_512;
+    default:
+      return null;
+  }
+}
+
 export async function verifyCoseSign1(
   coseBytes: Uint8Array,
   signingPublicJwk: DeliveryPublicJwk | Record<string, unknown>,
   externalAad: Uint8Array = new Uint8Array(0),
+  agilityPolicy?: AgilityPolicy,
 ): Promise<{
   payload: Uint8Array;
   alg: number;
@@ -562,6 +596,12 @@ export async function verifyCoseSign1(
   const verifier = COSE_SIGN1_VERIFIERS.get(alg);
   if (!verifier) {
     throw new Error(`Unsupported COSE_Sign1 algorithm: ${String(alg)}`);
+  }
+  if (agilityPolicy) {
+    const algName = signingAlgNameFromCoseAlg(alg);
+    if (!algName || !canVerifyState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(algName)))) {
+      throw new Error(`COSE_Sign1 algorithm ${algName ?? String(alg)} is denied by active agility policy`);
+    }
   }
   const rawKid = protectedMap.get(4);
   const kid = rawKid instanceof Uint8Array ? new TextDecoder().decode(rawKid) : null;
@@ -649,6 +689,7 @@ export async function verifyKeySuccessionCert(
   cert: KeySuccessionCert,
   expectedOldDid?: string,
   expectedNewDid?: string,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<KeySuccessionCert> {
   if (!cert || typeof cert !== 'object') {
     throw new Error('Invalid KeySuccessionCert');
@@ -678,14 +719,30 @@ export async function verifyKeySuccessionCert(
   const newPublicJwk = publicJwkFromDidJwk(cert.new_did);
   const expectedBytes = canonicalSuccessionPayloadBytes(cert.old_did, cert.new_did, cert.issued_at);
 
-  const oldVerified = await verifyCoseSign1(base64UrlDecodeBytes(cert.old_sig), oldPublicJwk);
+  const oldVerified = await verifyCoseSign1(
+    base64UrlDecodeBytes(cert.old_sig),
+    oldPublicJwk,
+    new Uint8Array(0),
+    agilityPolicy,
+  );
   if (
     oldVerified.payload.length !== expectedBytes.length
     || oldVerified.payload.some((b, i) => b !== expectedBytes[i])
   ) {
     throw new Error('Succession old_sig payload mismatch');
   }
-  const newVerified = await verifyCoseSign1(base64UrlDecodeBytes(cert.new_sig), newPublicJwk);
+  const newVerified = await verifyCoseSign1(
+    base64UrlDecodeBytes(cert.new_sig),
+    newPublicJwk,
+    new Uint8Array(0),
+    agilityPolicy,
+  );
+  if (agilityPolicy) {
+    const newAlgName = signingAlgNameFromCoseAlg(newVerified.alg);
+    if (!newAlgName || !canMintState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(newAlgName)))) {
+      throw new Error(`Succession new_sig algorithm ${newAlgName ?? String(newVerified.alg)} is not permitted for minting`);
+    }
+  }
   if (
     newVerified.payload.length !== expectedBytes.length
     || newVerified.payload.some((b, i) => b !== expectedBytes[i])
@@ -755,6 +812,15 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
             ...(manifest.submission_policy.blocked_agent_payload_kinds !== undefined
               ? { blocked_agent_payload_kinds: manifest.submission_policy.blocked_agent_payload_kinds }
               : {}),
+          },
+        }
+      : {}),
+    ...(manifest.crypto_capabilities !== undefined
+      ? {
+          crypto_capabilities: {
+            ...(manifest.crypto_capabilities.aead !== undefined ? { aead: manifest.crypto_capabilities.aead } : {}),
+            ...(manifest.crypto_capabilities.hash !== undefined ? { hash: manifest.crypto_capabilities.hash } : {}),
+            ...(manifest.crypto_capabilities.kdf !== undefined ? { kdf: manifest.crypto_capabilities.kdf } : {}),
           },
         }
       : {}),
