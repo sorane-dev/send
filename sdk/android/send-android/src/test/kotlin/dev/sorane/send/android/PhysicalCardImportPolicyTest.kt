@@ -145,4 +145,37 @@ class PhysicalCardImportPolicyTest {
         assertFalse(PhysicalCardImportPolicy.isUnder15("not-a-date", today))
         assertFalse(PhysicalCardImportPolicy.isUnder15("", today))
     }
+
+    @Test
+    fun individualNumberSubmissionOptInAllowsLocalStorageWhenNumberPresent() {
+        val withNumber = PhysicalCardData(
+            kind = PhysicalCardKind.MY_NUMBER_CARD,
+            name = "空音 太郎",
+            dateOfBirth = "1992-05-14",
+            myNumberInputPinAvailable = true,
+            individualNumber = "123456789012",
+        )
+        val allowed = PhysicalCardImportPolicy.evaluate(
+            kind = PhysicalCardKind.MY_NUMBER_CARD,
+            deviceSupport = CardSubstituteDeviceSupport.MAY_BE_SUPPORTED,
+            cardData = withNumber,
+            userAttestedUnavailable = false,
+            today = today,
+            forIndividualNumberSubmission = true,
+        )
+        assertTrue(allowed.allowed)
+        assertEquals(CardImportEligibilityReason.INDIVIDUAL_NUMBER_SUBMISSION_OPT_IN, allowed.reason)
+
+        val withoutNumber = myNumberCard(dob = "1992-05-14", inputPinAvailable = true)
+        val stillRequires = PhysicalCardImportPolicy.evaluate(
+            kind = PhysicalCardKind.MY_NUMBER_CARD,
+            deviceSupport = CardSubstituteDeviceSupport.MAY_BE_SUPPORTED,
+            cardData = withoutNumber,
+            userAttestedUnavailable = false,
+            today = today,
+            forIndividualNumberSubmission = true,
+        )
+        assertFalse(stillRequires.allowed)
+        assertEquals(CardImportEligibilityReason.REQUIRES_ATTESTATION, stillRequires.reason)
+    }
 }

@@ -111,4 +111,24 @@ final class PortraitVaultCipherTests: XCTestCase {
         let opened = try PortraitVaultCipher.open(envelope: env, prf: prf)
         XCTAssertEqual(opened[.myNumberCard], Data([9, 8, 7]))
     }
+
+    func testSpv3MetadataRoundtripAndTamperRejection() throws {
+        let portrait = Data("synthetic-png".utf8)
+        let meta = Data(#"{"MY_NUMBER_CARD":{"name":"空音 太郎","individualNumber":"123456789012"}}"#.utf8)
+        let sealed = try PortraitVaultCipher.sealPayload(
+            credentialId: credentialId,
+            prf: prf,
+            photos: [.myNumberCard: portrait],
+            metadataJson: meta
+        )
+        let env = try PortraitVaultCipher.parse(sealed)
+        let payload = try PortraitVaultCipher.openPayload(envelope: env, prf: prf)
+        XCTAssertEqual(payload.records[.myNumberCard], portrait)
+        XCTAssertEqual(payload.metadataJson, meta)
+
+        var tampered = sealed
+        tampered[tampered.count - 1] ^= 0x80
+        let tamperedEnv = try PortraitVaultCipher.parse(tampered)
+        XCTAssertThrowsError(try PortraitVaultCipher.openPayload(envelope: tamperedEnv, prf: prf))
+    }
 }

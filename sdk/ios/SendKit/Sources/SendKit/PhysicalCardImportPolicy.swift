@@ -29,6 +29,10 @@ public enum CardImportEligibilityReason: String, Equatable, Sendable {
     /// User explicitly attested that カード代替電磁的記録 is unavailable on their device or card.
     case userAttestedUnavailable = "USER_ATTESTED_UNAVAILABLE"
 
+    /// User explicitly opted in to store the 12-digit Individual Number (個人番号) locally for
+    /// statutory submission scenarios not covered by カード代替電磁的記録.
+    case individualNumberSubmissionOptIn = "INDIVIDUAL_NUMBER_SUBMISSION_OPT_IN"
+
     /// Device may support カード代替電磁的記録 and neither automatic exemption nor attestation applies.
     case requiresAttestation = "REQUIRES_ATTESTATION"
 }
@@ -48,7 +52,8 @@ public struct CardImportDecision: Equatable, Sendable {
 /// Hybrid local-import eligibility policy matching Android `PhysicalCardImportPolicy.kt`:
 /// - Driving licence and electronic passport: unrestricted for all users.
 /// - My Number Card: automatically allowed when the device or card clearly cannot use
-///   カード代替電磁的記録 (e.g. unsupported OS/model, under-15 card, or face-auth / PIN-disabled card);
+///   カード代替電磁的記録 (e.g. unsupported OS/model, under-15 card, or face-auth / PIN-disabled card),
+///   or when explicitly storing the 12-digit Individual Number for statutory submission workflows;
 ///   otherwise requires explicit user attestation.
 public enum PhysicalCardImportPolicy {
     private static let minIosMajor = 18
@@ -135,7 +140,8 @@ public enum PhysicalCardImportPolicy {
         cardData: PhysicalCardData? = nil,
         userAttestedUnavailable: Bool = false,
         today: Date = Date(),
-        calendar: Calendar = Self.utcGregorianCalendar()
+        calendar: Calendar = Self.utcGregorianCalendar(),
+        forIndividualNumberSubmission: Bool = false
     ) -> CardImportDecision {
         if kind != .myNumberCard {
             return CardImportDecision(
@@ -166,6 +172,13 @@ public enum PhysicalCardImportPolicy {
                     requiresUserAttestation: false
                 )
             }
+        }
+        if forIndividualNumberSubmission, let num = cardData?.individualNumber, !num.isEmpty {
+            return CardImportDecision(
+                allowed: true,
+                reason: .individualNumberSubmissionOptIn,
+                requiresUserAttestation: false
+            )
         }
         if userAttestedUnavailable {
             return CardImportDecision(

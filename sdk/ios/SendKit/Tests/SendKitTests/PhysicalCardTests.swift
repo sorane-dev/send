@@ -253,4 +253,31 @@ final class PhysicalCardTests: XCTestCase {
         XCTAssertEqual(parsed.name, "Test")
         XCTAssertEqual(parsed.dateOfBirth, "1990-01-15")
     }
+
+    func testMyNumberReadsIndividualNumberWhenOptedIn() throws {
+        let attributes = tlv(
+            0xFF20,
+            tlv(0xDF22, Data("空音 太郎".utf8)) + tlv(0xDF24, Data("19920514".utf8))
+        )
+        let ef0001 = tlv(0x10, tlv(0x01, Data("123456789012".utf8)))
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (selectFile(0x11), success()),
+            (verify("1234"), success()),
+            (Data([0x00, 0xB0, 0x82, 0x00, 0x00]), success(attributes)),
+            (Data([0x00, 0xB0, 0x81, 0x00, 0x00]), success(ef0001))
+        )
+        let result = try readJapaneseCard(
+            kind: .myNumberCard,
+            pin: "1234",
+            card: card,
+            includePortrait: false,
+            licencePin2: nil,
+            includeIndividualNumber: true,
+            myNumberInputPin: nil
+        )
+        XCTAssertEqual(result.attributes.name, "空音 太郎")
+        XCTAssertEqual(result.attributes.individualNumber, "123456789012")
+        card.assertComplete()
+    }
 }

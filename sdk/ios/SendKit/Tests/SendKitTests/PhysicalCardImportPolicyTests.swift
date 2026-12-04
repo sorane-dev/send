@@ -196,4 +196,45 @@ final class PhysicalCardImportPolicyTests: XCTestCase {
         XCTAssertFalse(PhysicalCardImportPolicy.isUnder15(dateOfBirthIso: "invalid", today: today, calendar: calendar))
         XCTAssertFalse(PhysicalCardImportPolicy.isUnder15(dateOfBirthIso: "2025-02-31", today: today, calendar: calendar))
     }
+
+    func testIndividualNumberSubmissionOptInAndSpv3CardSave() async throws {
+        let today = date(2026, 12, 3)
+        let cardWithNumber = PhysicalCardData(
+            kind: .myNumberCard,
+            name: "空音 太郎",
+            dateOfBirth: "1992-05-14",
+            address: "東京都千代田区〇〇 1-2-3",
+            sex: "M",
+            myNumberInputPinAvailable: true,
+            individualNumber: "123456789012",
+            portraitData: Data([0x89, 0x50, 0x4E, 0x47])
+        )
+        let decision = PhysicalCardImportPolicy.evaluate(
+            kind: .myNumberCard,
+            deviceSupport: .mayBeSupported,
+            cardData: cardWithNumber,
+            userAttestedUnavailable: false,
+            today: today,
+            calendar: calendar,
+            forIndividualNumberSubmission: true
+        )
+        XCTAssertTrue(decision.allowed)
+        XCTAssertEqual(decision.reason, .individualNumberSubmissionOptIn)
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spv3-test-\(UUID().uuidString).vault")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let store = PhysicalCardVaultStore(
+            fileURL: tempFile,
+            prfProvider: MockPrfProvider(),
+            deviceSupportProvider: { .mayBeSupported },
+            nowProvider: { today }
+        )
+        try await store.saveCard(cardWithNumber, forIndividualNumberSubmission: true)
+        let loaded = try await store.loadCards()
+        XCTAssertEqual(loaded.profiles[.myNumberCard]?.name, "空音 太郎")
+        XCTAssertEqual(loaded.profiles[.myNumberCard]?.individualNumber, "123456789012")
+        XCTAssertEqual(loaded.portraits[.myNumberCard], Data([0x89, 0x50, 0x4E, 0x47]))
+    }
 }

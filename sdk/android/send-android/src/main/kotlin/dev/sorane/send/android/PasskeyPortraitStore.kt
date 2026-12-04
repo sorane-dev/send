@@ -33,24 +33,75 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 
-/** Local vault for two card photos and one passport record. */
+/** Local vault for identity document cards (portraits, attributes, optional Individual Number, and passport evidence). */
 class PasskeyPortraitStore(context: Context) {
     private val appContext = context.applicationContext
     private val file = File(context.noBackupFilesDir, "physical-card-portraits.v1")
+    private val indexPrefs = appContext.getSharedPreferences("sorane_wallet_card_index", Context.MODE_PRIVATE)
 
     class PrfUnavailableException : Exception()
     class PromptCancelledException : Exception()
     class ImportNotEligibleException(val decision: CardImportDecision) : Exception(decision.reason.name)
 
+    /** Non-PII summary used to render locked card silhouettes before Passkey authentication. */
+    data class StoredCardSummary(
+        val kind: PhysicalCardKind,
+        val hasPortrait: Boolean,
+        val hasIndividualNumber: Boolean,
+        val hasPassportEvidence: Boolean,
+    )
+
+    /** Decrypted card details held in memory only while the user is viewing the unlocked wallet. */
+    data class SavedCardProfile(
+        val kind: PhysicalCardKind,
+        val name: String? = null,
+        val dateOfBirth: String? = null,
+        val address: String? = null,
+        val sex: String? = null,
+        val nationality: String? = null,
+        val expiryDate: String? = null,
+        val individualNumber: String? = null,
+        val portrait: Bitmap? = null,
+        val hasPassportEvidence: Boolean = false,
+    )
+
+    fun hasVaultFile(): Boolean = file.exists()
+
+    /** Returns non-PII card presence summaries for the locked Wallet view. */
+    fun storedCardIndex(): List<StoredCardSummary> {
+        if (!file.exists()) return emptyList()
+        val raw = indexPrefs.getString(KEY_INDEX_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val kind = runCatching { PhysicalCardKind.valueOf(obj.getString("kind")) }.getOrNull()
+                        ?: continue
+                    add(
+                        StoredCardSummary(
+                            kind = kind,
+                            hasPortrait = obj.optBoolean("hasPortrait", false),
+                            hasIndividualNumber = obj.optBoolean("hasIndividualNumber", false),
+                            hasPassportEvidence = obj.optBoolean("hasPassportEvidence", false),
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     fun checkImportEligibility(
         kind: PhysicalCardKind,
         cardData: PhysicalCardData? = null,
         userAttestedCardSubstituteUnavailable: Boolean = false,
+        forIndividualNumberSubmission: Boolean = false,
     ): CardImportDecision = PhysicalCardImportPolicy.evaluate(
         kind = kind,
         deviceSupport = PhysicalCardImportPolicy.detectAndroidDeviceSupport(appContext),
         cardData = cardData,
         userAttestedUnavailable = userAttestedCardSubstituteUnavailable,
+        forIndividualNumberSubmission = forIndividualNumberSubmission,
     )
 
     suspend fun save(
@@ -59,20 +110,82 @@ class PasskeyPortraitStore(context: Context) {
         portrait: Bitmap,
         cardData: PhysicalCardData? = null,
         userAttestedCardSubstituteUnavailable: Boolean = false,
+        forIndividualNumberSubmission: Boolean = false,
     ) {
         require(kind != PhysicalCardKind.PASSPORT)
-        val decision = checkImportEligibility(kind, cardData, userAttestedCardSubstituteUnavailable)
+        val decision = checkImportEligibility(
+            kind = kind,
+            cardData = cardData,
+            userAttestedCardSubstituteUnavailable = userAttestedCardSubstituteUnavailable,
+            forIndividualNumberSubmission = forIndividualNumberSubmission,
+        )
         if (!decision.allowed) {
             throw ImportNotEligibleException(decision)
         }
-        accessVault(activity, create = true) { credential, prf, photos ->
+        accessVaultPayload(activity, create = true) { credential, prf, payload ->
             val encoded = PortraitBuffer()
             try {
                 check(portrait.compress(Bitmap.CompressFormat.PNG, 100, encoded))
-                photos.put(kind, encoded.toByteArray())?.fill(0)
-                writeVault(PortraitVaultCipher.seal(credential, prf, photos))
+                payload.records.put(kind, encoded.toByteArray())?.fill(0)
+                val metaMap = decodeMetadataMap(payload.metadataJson)
+                if (cardData != null) {
+                    metaMap[kind] = cardDataToJson(cardData)
+                }
+                val newMetaBytes = encodeMetadataMap(metaMap)
+                try {
+                    writeVault(PortraitVaultCipher.sealPayload(credential, prf, payload.records, newMetaBytes))
+                    persistNonPiiIndex(payload.records, metaMap)
+                } finally {
+                    newMetaBytes?.fill(0)
+                }
             } finally {
                 encoded.clear()
+            }
+        }
+    }
+
+    /**
+     * Encrypts and saves a My Number Card or Driving Licence (attributes, optional portrait,
+     * and optional Individual Number) into the Passkey PRF-protected vault (`SPV3`).
+     */
+    suspend fun saveCard(
+        activity: Activity,
+        cardData: PhysicalCardData,
+        userAttestedCardSubstituteUnavailable: Boolean = false,
+        forIndividualNumberSubmission: Boolean = false,
+    ) {
+        if (cardData.kind == PhysicalCardKind.PASSPORT) {
+            savePassport(activity, cardData)
+            return
+        }
+        val decision = checkImportEligibility(
+            kind = cardData.kind,
+            cardData = cardData,
+            userAttestedCardSubstituteUnavailable = userAttestedCardSubstituteUnavailable,
+            forIndividualNumberSubmission = forIndividualNumberSubmission,
+        )
+        if (!decision.allowed) {
+            throw ImportNotEligibleException(decision)
+        }
+        accessVaultPayload(activity, create = true) { credential, prf, payload ->
+            val portrait = cardData.portrait
+            if (portrait != null) {
+                val encoded = PortraitBuffer()
+                try {
+                    check(portrait.compress(Bitmap.CompressFormat.PNG, 100, encoded))
+                    payload.records.put(cardData.kind, encoded.toByteArray())?.fill(0)
+                } finally {
+                    encoded.clear()
+                }
+            }
+            val metaMap = decodeMetadataMap(payload.metadataJson)
+            metaMap[cardData.kind] = cardDataToJson(cardData)
+            val newMetaBytes = encodeMetadataMap(metaMap)
+            try {
+                writeVault(PortraitVaultCipher.sealPayload(credential, prf, payload.records, newMetaBytes))
+                persistNonPiiIndex(payload.records, metaMap)
+            } finally {
+                newMetaBytes?.fill(0)
             }
         }
     }
@@ -80,10 +193,12 @@ class PasskeyPortraitStore(context: Context) {
     suspend fun savePassport(activity: Activity, passport: PhysicalCardData) {
         val evidence = checkNotNull(passport.passportEvidence).copyOf()
         try {
-            accessVault(activity, create = true) { credential, prf, records ->
+            accessVaultPayload(activity, create = true) { credential, prf, payload ->
                 // The operation's finally block clears every map entry.
-                records.put(PhysicalCardKind.PASSPORT, evidence)?.fill(0)
-                writeVault(PortraitVaultCipher.seal(credential, prf, records))
+                payload.records.put(PhysicalCardKind.PASSPORT, evidence)?.fill(0)
+                val metaMap = decodeMetadataMap(payload.metadataJson)
+                writeVault(PortraitVaultCipher.sealPayload(credential, prf, payload.records, payload.metadataJson))
+                persistNonPiiIndex(payload.records, metaMap)
             }
         } finally {
             evidence.fill(0)
@@ -93,18 +208,49 @@ class PasskeyPortraitStore(context: Context) {
     class SavedCards(
         val portraits: Map<PhysicalCardKind, Bitmap>,
         val passport: PhysicalCardData?,
+        val profiles: Map<PhysicalCardKind, SavedCardProfile> = emptyMap(),
     )
 
     suspend fun load(activity: Activity): Map<PhysicalCardKind, Bitmap> =
-        accessVault(activity, create = false) { _, _, records -> decodePhotos(records) }.orEmpty()
+        accessVaultPayload(activity, create = false) { _, _, payload -> decodePhotos(payload.records) }.orEmpty()
 
     suspend fun loadCards(activity: Activity): SavedCards =
-        accessVault(activity, create = false) { _, _, records ->
-            SavedCards(
-                decodePhotos(records),
-                records[PhysicalCardKind.PASSPORT]?.let { inspectPassportEvidence(it).toCardData() },
-            )
-        } ?: SavedCards(emptyMap(), null)
+        accessVaultPayload(activity, create = false) { _, _, payload ->
+            val portraits = decodePhotos(payload.records)
+            val passport = payload.records[PhysicalCardKind.PASSPORT]?.let { inspectPassportEvidence(it).toCardData() }
+            val metaMap = decodeMetadataMap(payload.metadataJson)
+            persistNonPiiIndex(payload.records, metaMap)
+            val profiles = linkedMapOf<PhysicalCardKind, SavedCardProfile>()
+            for (kind in listOf(PhysicalCardKind.MY_NUMBER_CARD, PhysicalCardKind.DRIVING_LICENCE)) {
+                val meta = metaMap[kind]
+                val photo = portraits[kind]
+                if (meta != null || photo != null) {
+                    profiles[kind] = SavedCardProfile(
+                        kind = kind,
+                        name = meta?.optString("name")?.takeIf { it.isNotBlank() },
+                        dateOfBirth = meta?.optString("dateOfBirth")?.takeIf { it.isNotBlank() },
+                        address = meta?.optString("address")?.takeIf { it.isNotBlank() },
+                        sex = meta?.optString("sex")?.takeIf { it.isNotBlank() },
+                        expiryDate = meta?.optString("expiryDate")?.takeIf { it.isNotBlank() },
+                        individualNumber = meta?.optString("individualNumber")?.takeIf { it.isNotBlank() },
+                        portrait = photo,
+                    )
+                }
+            }
+            if (passport != null) {
+                profiles[PhysicalCardKind.PASSPORT] = SavedCardProfile(
+                    kind = PhysicalCardKind.PASSPORT,
+                    name = passport.name,
+                    dateOfBirth = passport.dateOfBirth,
+                    sex = passport.sex,
+                    nationality = passport.nationality,
+                    expiryDate = passport.expiryDate,
+                    portrait = passport.portrait,
+                    hasPassportEvidence = true,
+                )
+            }
+            SavedCards(portraits, passport, profiles)
+        } ?: SavedCards(emptyMap(), null, emptyMap())
 
     private fun decodePhotos(records: Map<PhysicalCardKind, ByteArray>): Map<PhysicalCardKind, Bitmap> =
         records.filterKeys { it != PhysicalCardKind.PASSPORT }.mapValues { (_, encoded) ->
@@ -115,18 +261,75 @@ class PasskeyPortraitStore(context: Context) {
         }
 
     suspend fun delete(activity: Activity, kind: PhysicalCardKind) {
-        accessVault(activity, create = false) { credential, prf, photos ->
-            photos.remove(kind)?.let { removed ->
-                removed.fill(0)
-                writeVault(PortraitVaultCipher.seal(credential, prf, photos))
+        accessVaultPayload(activity, create = false) { credential, prf, payload ->
+            val removedBin = payload.records.remove(kind)
+            removedBin?.fill(0)
+            val metaMap = decodeMetadataMap(payload.metadataJson)
+            val removedMeta = metaMap.remove(kind)
+            if (removedBin != null || removedMeta != null) {
+                val newMetaBytes = encodeMetadataMap(metaMap)
+                try {
+                    writeVault(PortraitVaultCipher.sealPayload(credential, prf, payload.records, newMetaBytes))
+                    persistNonPiiIndex(payload.records, metaMap)
+                } finally {
+                    newMetaBytes?.fill(0)
+                }
             }
         }
     }
 
-    private suspend fun <T> accessVault(
+    private fun cardDataToJson(cardData: PhysicalCardData): JSONObject = JSONObject().apply {
+        put("name", cardData.name)
+        put("dateOfBirth", cardData.dateOfBirth)
+        cardData.address?.let { put("address", it) }
+        cardData.sex?.let { put("sex", it) }
+        cardData.nationality?.let { put("nationality", it) }
+        cardData.expiryDate?.let { put("expiryDate", it) }
+        cardData.individualNumber?.let { put("individualNumber", it) }
+    }
+
+    private fun decodeMetadataMap(raw: ByteArray?): MutableMap<PhysicalCardKind, JSONObject> {
+        val result = mutableMapOf<PhysicalCardKind, JSONObject>()
+        if (raw == null || raw.isEmpty()) return result
+        val root = JSONObject(raw.decodeToString())
+        for (kind in PhysicalCardKind.entries) {
+            val obj = root.optJSONObject(kind.name)
+            if (obj != null) result[kind] = obj
+        }
+        return result
+    }
+
+    private fun encodeMetadataMap(map: Map<PhysicalCardKind, JSONObject>): ByteArray? {
+        if (map.isEmpty()) return null
+        val root = JSONObject()
+        map.forEach { (kind, obj) -> root.put(kind.name, obj) }
+        return root.toString().encodeToByteArray()
+    }
+
+    private fun persistNonPiiIndex(
+        records: Map<PhysicalCardKind, ByteArray>,
+        metaMap: Map<PhysicalCardKind, JSONObject>,
+    ) {
+        val arr = JSONArray()
+        for (kind in PhysicalCardKind.entries) {
+            val hasRecord = records.containsKey(kind)
+            val meta = metaMap[kind]
+            if (!hasRecord && meta == null) continue
+            arr.put(
+                JSONObject()
+                    .put("kind", kind.name)
+                    .put("hasPortrait", kind != PhysicalCardKind.PASSPORT && hasRecord)
+                    .put("hasIndividualNumber", !meta?.optString("individualNumber").isNullOrBlank())
+                    .put("hasPassportEvidence", kind == PhysicalCardKind.PASSPORT && hasRecord),
+            )
+        }
+        indexPrefs.edit().putString(KEY_INDEX_JSON, arr.toString()).apply()
+    }
+
+    private suspend fun <T> accessVaultPayload(
         activity: Activity,
         create: Boolean,
-        operation: (String, ByteArray, MutableMap<PhysicalCardKind, ByteArray>) -> T,
+        operation: (String, ByteArray, PortraitVaultCipher.VaultPayload) -> T,
     ): T? = mutex.withLock {
         val envelope = withContext(Dispatchers.IO) { readVault() }
         if (envelope == null && !create) return@withLock null
@@ -141,12 +344,13 @@ class PasskeyPortraitStore(context: Context) {
         }
         try {
             withContext(Dispatchers.IO) {
-                val photos = envelope?.let { PortraitVaultCipher.open(it, prf) } ?: mutableMapOf()
+                val payload = envelope?.let { PortraitVaultCipher.openPayload(it, prf) }
+                    ?: PortraitVaultCipher.VaultPayload(mutableMapOf(), null)
                 try {
                     ensureActive()
-                    operation(credential, prf, photos)
+                    operation(credential, prf, payload)
                 } finally {
-                    photos.values.forEach { it.fill(0) }
+                    payload.clear()
                 }
             }
         } finally {
@@ -185,6 +389,7 @@ class PasskeyPortraitStore(context: Context) {
     }
 
     private companion object {
+        const val KEY_INDEX_JSON = "stored_card_index_v1"
         val mutex = Mutex()
     }
 }

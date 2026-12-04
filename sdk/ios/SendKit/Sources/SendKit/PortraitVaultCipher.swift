@@ -27,15 +27,17 @@ public enum PortraitVaultError: Error, Equatable, LocalizedError {
     }
 }
 
-/// Wire-compatible encrypted vault (`SPV1` / `SPV2`) for local portrait & passport evidence storage,
-/// matching Android `PortraitVaultCipher.kt`.
+/// Wire-compatible encrypted vault (`SPV1` / `SPV2` / `SPV3`) for local portrait, card attributes,
+/// optional Individual Number, and passport evidence storage, matching Android `PortraitVaultCipher.kt`.
 public enum PortraitVaultCipher {
     public static let maxPhotoBytes = 5 * 1024 * 1024
     public static let maxPassportBytes = 2 * 1024 * 1024
-    public static let maxFileBytes = 2 * maxPhotoBytes + maxPassportBytes + 2048
+    public static let maxMetadataBytes = 256 * 1024
+    public static let maxFileBytes = 2 * maxPhotoBytes + maxPassportBytes + maxMetadataBytes + 4096
 
     private static let magicV1: UInt32 = 0x5350_5631 // SPV1
     private static let magicV2: UInt32 = 0x5350_5632 // SPV2
+    private static let magicV3: UInt32 = 0x5350_5633 // SPV3
     private static let saltBytes = 32
     private static let nonceBytes = 12
     private static let tagBytes = 16
@@ -49,6 +51,16 @@ public enum PortraitVaultCipher {
         public let nonce: Data
         public let headerSize: Int
         public let bytes: Data
+    }
+
+    public struct VaultPayload: Sendable {
+        public var records: [PhysicalCardKind: Data]
+        public var metadataJson: Data?
+
+        public init(records: [PhysicalCardKind: Data] = [:], metadataJson: Data? = nil) {
+            self.records = records
+            self.metadataJson = metadataJson
+        }
     }
 
     public static func validCredentialId(_ id: String) -> Bool {
@@ -67,7 +79,7 @@ public enum PortraitVaultCipher {
             throw PortraitVaultError.invalidEnvelope
         }
         let magic = readUInt32BE(bytes, at: 0)
-        guard magic == magicV1 || magic == magicV2 else {
+        guard magic == magicV1 || magic == magicV2 || magic == magicV3 else {
             throw PortraitVaultError.invalidEnvelope
         }
         let idSize = Int(readUInt16BE(bytes, at: 4))
@@ -102,6 +114,15 @@ public enum PortraitVaultCipher {
         prf: Data,
         photos: [PhysicalCardKind: Data]
     ) throws -> Data {
+        try sealPayload(credentialId: credentialId, prf: prf, photos: photos, metadataJson: nil)
+    }
+
+    public static func sealPayload(
+        credentialId: String,
+        prf: Data,
+        photos: [PhysicalCardKind: Data],
+        metadataJson: Data?
+    ) throws -> Data {
         guard validCredentialId(credentialId) else {
             throw PortraitVaultError.invalidCredentialId
         }
@@ -113,8 +134,20 @@ public enum PortraitVaultCipher {
                 throw PortraitVaultError.recordTooLarge
             }
         }
+        if let meta = metadataJson {
+            guard (1...maxMetadataBytes).contains(meta.count) else {
+                throw PortraitVaultError.recordTooLarge
+            }
+        }
 
-        let magic = photos[.passport] != nil ? magicV2 : magicV1
+        let magic: UInt32
+        if metadataJson != nil {
+            magic = magicV3
+        } else if photos[.passport] != nil {
+            magic = magicV2
+        } else {
+            magic = magicV1
+        }
         let kinds = recordKinds(magic)
 
         var plaintext = Data()
@@ -122,6 +155,14 @@ public enum PortraitVaultCipher {
             if let record = photos[kind] {
                 appendUInt32BE(UInt32(record.count), to: &plaintext)
                 plaintext.append(record)
+            } else {
+                appendUInt32BE(0, to: &plaintext)
+            }
+        }
+        if magic == magicV3 {
+            if let meta = metadataJson {
+                appendUInt32BE(UInt32(meta.count), to: &plaintext)
+                plaintext.append(meta)
             } else {
                 appendUInt32BE(0, to: &plaintext)
             }
@@ -153,6 +194,15 @@ public enum PortraitVaultCipher {
     }
 
     public static func open(envelope: Envelope, prf: Data) throws -> [PhysicalCardKind: Data] {
+        var payload = try openPayload(envelope: envelope, prf: prf)
+        if var meta = payload.metadataJson, !meta.isEmpty {
+            meta.resetBytes(in: 0..<meta.count)
+        }
+        payload.metadataJson = nil
+        return payload.records
+    }
+
+    public static func openPayload(envelope: Envelope, prf: Data) throws -> VaultPayload {
         guard prf.count == 32 else {
             throw PortraitVaultError.invalidPrf
         }
@@ -178,6 +228,7 @@ public enum PortraitVaultCipher {
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
 
         var result: [PhysicalCardKind: Data] = [:]
+        var metadataJson: Data? = nil
         var offset = 0
         for kind in recordKinds(envelope.magic) {
             guard plaintext.count - offset >= 4 else {
@@ -193,10 +244,24 @@ public enum PortraitVaultCipher {
                 offset += size
             }
         }
+        if envelope.magic == magicV3 {
+            guard plaintext.count - offset >= 4 else {
+                throw PortraitVaultError.invalidEnvelope
+            }
+            let metaSize = Int(readUInt32BE(plaintext, at: offset))
+            offset += 4
+            guard metaSize >= 0, metaSize <= maxMetadataBytes, metaSize <= (plaintext.count - offset) else {
+                throw PortraitVaultError.invalidEnvelope
+            }
+            if metaSize > 0 {
+                metadataJson = plaintext.subdata(in: offset..<(offset + metaSize))
+                offset += metaSize
+            }
+        }
         guard offset == plaintext.count else {
             throw PortraitVaultError.invalidEnvelope
         }
-        return result
+        return VaultPayload(records: result, metadataJson: metadataJson)
         #else
         throw PortraitVaultError.unsupportedPlatform
         #endif
@@ -216,7 +281,7 @@ public enum PortraitVaultCipher {
     #endif
 
     private static func recordKinds(_ magic: UInt32) -> [PhysicalCardKind] {
-        magic == magicV2 ? portraitKinds + [.passport] : portraitKinds
+        (magic == magicV2 || magic == magicV3) ? portraitKinds + [.passport] : portraitKinds
     }
 
     private static func recordLimit(_ kind: PhysicalCardKind) -> Int {

@@ -80,4 +80,27 @@ class PortraitVaultCipherTest {
             PortraitVaultCipher.parse(byteArrayOf(1, 2, 3))
         }
     }
+
+    @Test
+    fun spv3SealsAndOpensCardMetadataAlongsidePortraitsAndPassport() {
+        val portrait = "synthetic-png".encodeToByteArray()
+        val passport = "synthetic-cbor".encodeToByteArray()
+        val meta = """{"MY_NUMBER_CARD":{"name":"空音 太郎","individualNumber":"123456789012"}}""".encodeToByteArray()
+        val sealed = PortraitVaultCipher.sealPayload(
+            credentialId = credentialId,
+            prf = prf,
+            photos = mapOf(myNumber to portrait, PhysicalCardKind.PASSPORT to passport),
+            metadataJson = meta,
+        )
+        val envelope = PortraitVaultCipher.parse(sealed)
+        val opened = PortraitVaultCipher.openPayload(envelope, prf)
+        assertArrayEquals(portrait, opened.records[myNumber])
+        assertArrayEquals(passport, opened.records[PhysicalCardKind.PASSPORT])
+        assertArrayEquals(meta, opened.metadataJson)
+
+        val tampered = sealed.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 0x80).toByte() }
+        assertThrows(AEADBadTagException::class.java) {
+            PortraitVaultCipher.openPayload(PortraitVaultCipher.parse(tampered), prf)
+        }
+    }
 }

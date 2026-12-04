@@ -41,6 +41,12 @@ enum class CardImportEligibilityReason {
     /** User explicitly attested that カード代替電磁的記録 is unavailable on their device or card. */
     USER_ATTESTED_UNAVAILABLE,
 
+    /**
+     * User explicitly opted in to store the 12-digit Individual Number (個人番号) locally for
+     * statutory submission scenarios not covered by カード代替電磁的記録.
+     */
+    INDIVIDUAL_NUMBER_SUBMISSION_OPT_IN,
+
     /** Device may support カード代替電磁的記録 and neither automatic exemption nor attestation applies. */
     REQUIRES_ATTESTATION,
 }
@@ -56,7 +62,8 @@ data class CardImportDecision(
  * - Driving licence and electronic passport: unrestricted for all users.
  * - My Number Card: automatically allowed when the device or card clearly cannot use
  *   カード代替電磁的記録 (e.g., Android 機能限定版 / non-StrongBox device, under-15 card,
- *   or face-auth / PIN-disabled card); otherwise requires explicit user attestation.
+ *   or face-auth / PIN-disabled card), or when explicitly storing the 12-digit Individual Number
+ *   for statutory submission workflows; otherwise requires explicit user attestation.
  */
 object PhysicalCardImportPolicy {
     private const val MIN_CARD_SUBSTITUTE_SDK_INT = Build.VERSION_CODES.S // Android 12 (API 31)
@@ -93,6 +100,7 @@ object PhysicalCardImportPolicy {
         cardData: PhysicalCardData? = null,
         userAttestedUnavailable: Boolean = false,
         today: LocalDate = LocalDate.now(),
+        forIndividualNumberSubmission: Boolean = false,
     ): CardImportDecision {
         if (kind != PhysicalCardKind.MY_NUMBER_CARD) {
             return CardImportDecision(
@@ -123,6 +131,13 @@ object PhysicalCardImportPolicy {
                     requiresUserAttestation = false,
                 )
             }
+        }
+        if (forIndividualNumberSubmission && !cardData?.individualNumber.isNullOrBlank()) {
+            return CardImportDecision(
+                allowed = true,
+                reason = CardImportEligibilityReason.INDIVIDUAL_NUMBER_SUBMISSION_OPT_IN,
+                requiresUserAttestation = false,
+            )
         }
         if (userAttestedUnavailable) {
             return CardImportDecision(
