@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fxamacker/cbor/v2"
 )
@@ -124,27 +126,54 @@ type OID4VPVerifierSession struct {
 
 // IsIndividualNumberClaim returns true if claimName identifies Japanese My Number (Individual Number).
 func IsIndividualNumberClaim(claimName string) bool {
-	norm := strings.ToLower(strings.TrimSpace(claimName))
-	norm = strings.ReplaceAll(norm, "-", "_")
+	trimmed := strings.TrimSpace(claimName)
+	if strings.Contains(trimmed, "個人番号") || strings.Contains(trimmed, "マイナンバー") {
+		return true
+	}
+	var sb strings.Builder
+	sb.Grow(len(trimmed) + 4)
+	var prev rune
+	for i, r := range trimmed {
+		if i > 0 && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			sb.WriteByte('_')
+		}
+		sb.WriteRune(unicode.ToLower(r))
+		prev = r
+	}
+	norm := strings.ReplaceAll(sb.String(), "-", "_")
 	norm = strings.ReplaceAll(norm, ".", "_")
 	if idx := strings.LastIndex(norm, ":"); idx >= 0 {
 		norm = norm[idx+1:]
 	}
+	compact := strings.ReplaceAll(norm, "_", "")
 	switch norm {
-	case "individual_number", "my_number", "mynumber", "personal_number", "kojin_bango":
+	case "individual_number", "my_number", "personal_number", "kojin_bango":
 		return true
 	}
-	return strings.HasSuffix(norm, "_individual_number") || strings.HasSuffix(norm, "_my_number")
+	switch compact {
+	case "individualnumber", "mynumber", "personalnumber", "kojinbango":
+		return true
+	}
+	return strings.HasSuffix(norm, "_individual_number") ||
+		strings.HasSuffix(norm, "_my_number") ||
+		strings.HasSuffix(norm, "_personal_number") ||
+		strings.HasSuffix(norm, "_kojin_bango")
 }
 
 // BuildStrictDCQLQuery builds a data-minimized DCQL query enumerating only requested claims.
-// Requests including Individual Number are rejected unless statutoryBasis is valid.
+// Wildcard claims are rejected and requests including Individual Number require a valid statutoryBasis.
 func BuildStrictDCQLQuery(queryID, docType string, claims []DCQLClaimSpec, statutoryBasis *StatutoryBasis) (string, error) {
 	if len(claims) == 0 {
 		return "", errors.New("send: dcql_query must explicitly list at least one claim")
 	}
 	for _, c := range claims {
-		if IsIndividualNumberClaim(c.ClaimName) {
+		if strings.TrimSpace(c.Namespace) == "" || strings.TrimSpace(c.ClaimName) == "" {
+			return "", errors.New("send: dcql claim namespace and claim_name must be non-empty")
+		}
+		if strings.Contains(c.Namespace, "*") || strings.Contains(c.ClaimName, "*") {
+			return "", errors.New("send: wildcard claims are forbidden in strict DCQL queries")
+		}
+		if IsIndividualNumberClaim(c.Namespace) || IsIndividualNumberClaim(c.ClaimName) {
 			if err := statutoryBasis.Validate(); err != nil {
 				return "", fmt.Errorf("send: individual_number claim requires explicit statutory_basis: %w", err)
 			}
@@ -166,7 +195,7 @@ func BuildStrictDCQLQuery(queryID, docType string, claims []DCQLClaimSpec, statu
 			},
 		},
 	}
-	raw, err := json.Marshal(doc)
+	raw, err := marshalJSONNoEscape(doc)
 	if err != nil {
 		return "", err
 	}
@@ -198,20 +227,26 @@ func ValidateDCQLPolicy(dcqlJSON string, isSignedRequest bool, statutoryBasis *S
 			if len(c.Path) < 2 {
 				return nil, errors.New("send: mdoc dcql claim path must contain [namespace, claim_name]")
 			}
-			ns, ok1 := c.Path[0].(string)
-			name, ok2 := c.Path[1].(string)
-			if !ok1 || !ok2 {
-				return nil, errors.New("send: dcql claim path entries must be strings")
-			}
-			if IsIndividualNumberClaim(name) {
-				if !isSignedRequest {
-					return nil, errors.New("send: individual_number cannot be requested in an unsigned OID4VP request")
+			pathStrs := make([]string, len(c.Path))
+			for i, rawSeg := range c.Path {
+				seg, ok := rawSeg.(string)
+				if !ok || strings.TrimSpace(seg) == "" {
+					return nil, errors.New("send: dcql claim path entries must be non-empty strings")
 				}
-				if err := statutoryBasis.Validate(); err != nil {
-					return nil, fmt.Errorf("send: individual_number request rejected: %w", err)
+				if strings.Contains(seg, "*") {
+					return nil, errors.New("send: wildcard claims are forbidden in strict DCQL queries")
 				}
+				if IsIndividualNumberClaim(seg) {
+					if !isSignedRequest {
+						return nil, errors.New("send: individual_number cannot be requested in an unsigned OID4VP request")
+					}
+					if err := statutoryBasis.Validate(); err != nil {
+						return nil, fmt.Errorf("send: individual_number request rejected: %w", err)
+					}
+				}
+				pathStrs[i] = seg
 			}
-			out = append(out, DCQLClaimSpec{Namespace: ns, ClaimName: name})
+			out = append(out, DCQLClaimSpec{Namespace: pathStrs[0], ClaimName: pathStrs[1]})
 		}
 	}
 	return out, nil
@@ -297,7 +332,7 @@ func EncryptJWECompactECDHES(recipientJWK PublicJWK, plaintext []byte) (string, 
 	if recipientJWK.Kid != "" {
 		header["kid"] = recipientJWK.Kid
 	}
-	hdrJSON, err := json.Marshal(header)
+	hdrJSON, err := marshalJSONNoEscape(header)
 	if err != nil {
 		return "", err
 	}
@@ -581,16 +616,17 @@ func verifyMdocCOSESign1(coseVal any, detachedPayload []byte, pub PublicJWK) ([]
 	}
 
 	var payload []byte
-	switch pv := arr[2].(type) {
-	case []byte:
-		payload = pv
-	case nil:
-		if detachedPayload == nil {
-			return nil, nil, errors.New("send: COSE_Sign1 missing payload")
+	if detachedPayload != nil {
+		if arr[2] != nil {
+			return nil, nil, errors.New("send: COSE_Sign1 must have null payload when detached payload is required")
 		}
 		payload = detachedPayload
-	default:
-		return nil, nil, errors.New("send: invalid COSE_Sign1 payload type")
+	} else {
+		pv, ok := arr[2].([]byte)
+		if !ok {
+			return nil, nil, errors.New("send: COSE_Sign1 missing embedded payload")
+		}
+		payload = pv
 	}
 
 	sigStruct, err := EncodeCBOR([]any{"Signature1", prot, []byte{}, payload})
@@ -827,17 +863,26 @@ func VerifyMdocDeviceResponse(deviceResponseCBOR, sessionTranscriptCBOR []byte, 
 		}
 
 		var validFrom, validUntil string
-		if vm, ok := msoMap["validityInfo"].(map[any]any); ok {
-			if vf, err := cborUnwrapTag(vm["validFrom"], 0); err == nil {
-				if s, ok := vf.(string); ok {
-					validFrom = s
+		readMdocTime := func(v any) string {
+			if t, ok := v.(time.Time); ok {
+				return t.UTC().Format(time.RFC3339Nano)
+			}
+			if inner, err := cborUnwrapTag(v, 0); err == nil {
+				if t, ok := inner.(time.Time); ok {
+					return t.UTC().Format(time.RFC3339Nano)
+				}
+				if s, ok := inner.(string); ok {
+					return s
 				}
 			}
-			if vu, err := cborUnwrapTag(vm["validUntil"], 0); err == nil {
-				if s, ok := vu.(string); ok {
-					validUntil = s
-				}
+			if s, ok := v.(string); ok {
+				return s
 			}
+			return ""
+		}
+		if vm, err := mdocAsMap(msoMap["validityInfo"], "validityInfo"); err == nil {
+			validFrom = readMdocTime(vm["validFrom"])
+			validUntil = readMdocTime(vm["validUntil"])
 		}
 
 		verified = append(verified, VerifiedMdocDocument{
@@ -865,14 +910,29 @@ func VerifyMdocDeviceResponseStrict(
 	}
 	for _, doc := range docs {
 		if nowRFC3339 != "" {
-			if doc.ValidFrom != "" && nowRFC3339 < doc.ValidFrom {
+			nowT, err := time.Parse(time.RFC3339Nano, nowRFC3339)
+			if err != nil {
+				return nil, fmt.Errorf("send: invalid nowRFC3339 timestamp: %w", err)
+			}
+			if doc.ValidFrom == "" || doc.ValidUntil == "" {
+				return nil, errors.New("send: mdoc missing required validityInfo validFrom/validUntil")
+			}
+			vfT, err := time.Parse(time.RFC3339Nano, doc.ValidFrom)
+			if err != nil {
+				return nil, fmt.Errorf("send: invalid mdoc validFrom timestamp: %w", err)
+			}
+			vuT, err := time.Parse(time.RFC3339Nano, doc.ValidUntil)
+			if err != nil {
+				return nil, fmt.Errorf("send: invalid mdoc validUntil timestamp: %w", err)
+			}
+			if nowT.Before(vfT) {
 				return nil, errors.New("send: mdoc not yet valid")
 			}
-			if doc.ValidUntil != "" && nowRFC3339 > doc.ValidUntil {
+			if nowT.After(vuT) {
 				return nil, errors.New("send: mdoc expired")
 			}
 		}
-		if len(allowedClaims) > 0 {
+		if allowedClaims != nil {
 			for ns, items := range doc.Claims {
 				for claimName := range items {
 					ok := false
@@ -903,6 +963,10 @@ func CreateOID4VPVerifierSession(
 	if err != nil {
 		return nil, err
 	}
+	var allowedCopy []DCQLClaimSpec
+	if allowedClaims != nil {
+		allowedCopy = append([]DCQLClaimSpec{}, allowedClaims...)
+	}
 	return &OID4VPVerifierSession{
 		SessionID:         sessionID,
 		VerifierDID:       verifierDID,
@@ -911,7 +975,7 @@ func CreateOID4VPVerifierSession(
 		ClientID:          clientID,
 		BoundNonce:        DeriveBoundNonce(verifierDID, expectedHolderDID, sessionID, saltHex),
 		EphemeralJWEKey:   jweKey,
-		AllowedClaims:     append([]DCQLClaimSpec(nil), allowedClaims...),
+		AllowedClaims:     allowedCopy,
 		StatutoryBasis:    statutoryBasis,
 		ExpiresAt:         expiresAt,
 	}, nil
@@ -1051,7 +1115,8 @@ func (s *OID4VPVerifierSession) VerifyAndConsumeWithIACARoots(
 	)
 }
 
-// SignOID4VPRequestJWT signs an OpenID4VP 1.0 JAR (RFC 9101) Request Object with ES256 (`typ: "oauth-authz-req+jwt"`).
+// SignOID4VPRequestJWT signs an OpenID4VP 1.0 JAR (RFC 9101) Request Object with ES256
+// (`typ: "oauth-authz-req+jwt"`, `iss: client_id`).
 func SignOID4VPRequestJWT(
 	signer *ES256SigningKey,
 	clientID, nonce, dcqlQueryJSON, responseURI string,
@@ -1065,8 +1130,8 @@ func SignOID4VPRequestJWT(
 	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(nonce) == "" {
 		return "", errors.New("send: client_id and nonce are required")
 	}
-	var dcqlObj any
-	if err := json.Unmarshal([]byte(dcqlQueryJSON), &dcqlObj); err != nil {
+	var dcqlObj map[string]any
+	if err := json.Unmarshal([]byte(dcqlQueryJSON), &dcqlObj); err != nil || dcqlObj == nil {
 		return "", fmt.Errorf("send: invalid dcql_query_json: %w", err)
 	}
 	if nowSec == 0 {
@@ -1083,7 +1148,7 @@ func SignOID4VPRequestJWT(
 		"jwk": signer.PublicJWK,
 	}
 	claims := map[string]any{
-		"iss":           signer.DID,
+		"iss":           clientID,
 		"client_id":     clientID,
 		"response_type": "vp_token",
 		"response_mode": "dc_api.jwt",
@@ -1130,9 +1195,12 @@ func SignOID4VPRequestJWT(
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-// VerifyOID4VPRequestJWT verifies an ES256 JAR (`oauth-authz-req+jwt`) against expectedSignerDID and returns parsed claims.
+// VerifyOID4VPRequestJWT verifies an ES256 JAR (`oauth-authz-req+jwt`) against expectedSignerDID:
+// validates `alg == "ES256"`, `typ == "oauth-authz-req+jwt"`, header `jwk` consistency (if present),
+// ES256 signature, `iss == client_id` (both non-empty), non-empty `nonce`, non-expired required `exp`,
+// non-future `iat`, and object `dcql_query`.
 func VerifyOID4VPRequestJWT(jwtCompact, expectedSignerDID string, nowSec int64) (map[string]any, error) {
-	parts := strings.Split(jwtCompact, ".")
+	parts := strings.Split(strings.TrimSpace(jwtCompact), ".")
 	if len(parts) != 3 {
 		return nil, errors.New("send: expected 3-part compact JWS")
 	}
@@ -1141,8 +1209,9 @@ func VerifyOID4VPRequestJWT(jwtCompact, expectedSignerDID string, nowSec int64) 
 		return nil, errors.New("send: invalid JWS header encoding")
 	}
 	var hdr struct {
-		Alg string `json:"alg"`
-		Typ string `json:"typ"`
+		Alg string     `json:"alg"`
+		Typ string     `json:"typ"`
+		JWK *PublicJWK `json:"jwk,omitempty"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return nil, err
@@ -1158,6 +1227,11 @@ func VerifyOID4VPRequestJWT(jwtCompact, expectedSignerDID string, nowSec int64) 
 	if err != nil {
 		return nil, err
 	}
+	if hdr.JWK != nil {
+		if hdr.JWK.Kty != "EC" || hdr.JWK.Crv != "P-256" || hdr.JWK.X != pubJWK.X || hdr.JWK.Y != pubJWK.Y {
+			return nil, errors.New("send: JAR header jwk does not match expected signer")
+		}
+	}
 	if err := VerifyES256(pubJWK, []byte(parts[0]+"."+parts[1]), sigBytes); err != nil {
 		return nil, err
 	}
@@ -1169,11 +1243,36 @@ func VerifyOID4VPRequestJWT(jwtCompact, expectedSignerDID string, nowSec int64) 
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, err
 	}
+	clientID, _ := claims["client_id"].(string)
+	iss, _ := claims["iss"].(string)
+	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(iss) == "" || iss != clientID {
+		return nil, errors.New("send: JAR iss and client_id must be non-empty and match")
+	}
+	nonce, _ := claims["nonce"].(string)
+	if strings.TrimSpace(nonce) == "" {
+		return nil, errors.New("send: JAR missing non-empty nonce")
+	}
 	if nowSec == 0 {
 		nowSec = time.Now().Unix()
 	}
-	if exp, ok := claims["exp"].(float64); ok && int64(exp) <= nowSec {
+	expVal, ok := claims["exp"].(float64)
+	if !ok || math.IsNaN(expVal) || math.IsInf(expVal, 0) {
+		return nil, errors.New("send: JAR missing numeric exp")
+	}
+	if int64(expVal) <= nowSec {
 		return nil, ErrExpired
+	}
+	if iatRaw, exists := claims["iat"]; exists {
+		iatVal, ok := iatRaw.(float64)
+		if !ok || math.IsNaN(iatVal) || math.IsInf(iatVal, 0) {
+			return nil, errors.New("send: JAR invalid numeric iat")
+		}
+		if int64(iatVal) > nowSec+60 {
+			return nil, errors.New("send: JAR iat is in the future")
+		}
+	}
+	if dcql, ok := claims["dcql_query"].(map[string]any); !ok || dcql == nil {
+		return nil, errors.New("send: JAR missing dcql_query object")
 	}
 	return claims, nil
 }

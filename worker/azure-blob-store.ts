@@ -127,7 +127,10 @@ export function createAzureBlobObjectStore(options: AzureBlobStoreOptions): Obje
       ? `${parsedEndpoint.origin}${path}?${cleanSas}`
       : `${parsedEndpoint.origin}${path}`;
     const account = options.accountName ?? '';
-    const canonicalResource = `/${account}${path}`;
+    const hasAccountPrefix = Boolean(
+      account && (basePath === `/${account}` || basePath.startsWith(`/${account}/`)),
+    );
+    const canonicalResource = hasAccountPrefix ? path : `/${account}${path}`;
     return { url, canonicalResource };
   };
 
@@ -178,6 +181,7 @@ export function createAzureBlobObjectStore(options: AzureBlobStoreOptions): Obje
         method: 'PUT',
         headers,
         body: new Uint8Array(bodyBuf),
+        redirect: 'error',
         signal: AbortSignal.timeout(30_000),
       });
       if (!res.ok) {
@@ -192,6 +196,7 @@ export function createAzureBlobObjectStore(options: AzureBlobStoreOptions): Obje
       const res = await fetchImpl(url, {
         method: 'GET',
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(30_000),
       });
       if (res.status === 404) return null;
@@ -208,6 +213,7 @@ export function createAzureBlobObjectStore(options: AzureBlobStoreOptions): Obje
       const res = await fetchImpl(url, {
         method: 'DELETE',
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (res.status === 404) return false;

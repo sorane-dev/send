@@ -5,15 +5,14 @@
 use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
 use crate::mdoc::{
     DcqlClaimSpec, StatutoryBasis, VerifiedMdocDocument, is_individual_number_claim,
-    validate_dcql_policy,
+    validate_dcql_policy, verify_oid4vp_request_jwt,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rand_core::{OsRng, RngCore};
 use send_types::{
     ActorRuntimeMeta, ActorType, AgentDelegationCredential, AgentDelegationSubject,
     ApprovalAttestation, DelegationConstraints, DelegationScope, DeliveryPayload, DidJwk, Digest32,
     EndpointManifest, EnvelopeId, ManifestSigningKey, OrgOpenAuditAction, OrgOpenAuditEntryV2,
-    ReceiptProof, SubmissionPolicy,
+    PublicJwk, ReceiptProof, SubmissionPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,7 +75,20 @@ pub fn parse_rfc3339_utc_ms(s: &str) -> Result<u64, CoseError> {
         .next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| CoseError::Malformed("invalid day".into()))?;
-    if date_it.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return Err(CoseError::Malformed("invalid calendar date".into())),
+    };
+    if date_it.next().is_some() || day == 0 || day > max_day {
         return Err(CoseError::Malformed("invalid calendar date".into()));
     }
 
@@ -492,6 +504,22 @@ fn verify_delegation_inner(
                     ));
                 }
             }
+            if let Some(parent_max_env) = pc.max_envelope_bytes {
+                let child_max_env = subj.constraints.as_ref().and_then(|c| c.max_envelope_bytes);
+                if child_max_env.is_none_or(|c| c > parent_max_env) {
+                    return Err(CoseError::Malformed(
+                        "redelegation_max_envelope_bytes_escalation".into(),
+                    ));
+                }
+            }
+            if let Some(parent_max_blob) = pc.max_blob_bytes {
+                let child_max_blob = subj.constraints.as_ref().and_then(|c| c.max_blob_bytes);
+                if child_max_blob.is_none_or(|c| c > parent_max_blob) {
+                    return Err(CoseError::Malformed(
+                        "redelegation_max_blob_bytes_escalation".into(),
+                    ));
+                }
+            }
         }
         let parent_allow_mynum = parent
             .credential_subject
@@ -584,10 +612,14 @@ pub fn verify_approval_attestation(
     if &attestation.delegation_digest != expected_delegation_digest {
         return Err(CoseError::Malformed("approval_delegation_mismatch".into()));
     }
-    if let Some(doc_hash) = expected_doc_sha256
-        && &attestation.doc_sha256 != doc_hash
-    {
+    let Some(doc_hash) = expected_doc_sha256 else {
+        return Err(CoseError::Malformed("missing_expected_doc_sha256".into()));
+    };
+    if &attestation.doc_sha256 != doc_hash {
         return Err(CoseError::Malformed("approval_doc_sha256_mismatch".into()));
+    }
+    if attestation.approved_at == 0 {
+        return Err(CoseError::Malformed("invalid_approval_timestamp".into()));
     }
     let mut val =
         serde_json::to_value(attestation).map_err(|e| CoseError::Malformed(e.to_string()))?;
@@ -809,7 +841,7 @@ pub fn verify_delegated_actor_for_envelope(
         ));
     }
 
-    let manifest_scopes = subkey.scopes.as_deref().filter(|s| !s.is_empty());
+    let manifest_scopes = subkey.scopes.as_deref();
     let effective_scopes = compute_effective_scopes(manifest_scopes, &verified.scopes);
     let action_scope = required_action.unwrap_or(DelegationScope::EnvelopeSend);
     if !effective_scopes.contains(&action_scope) {
@@ -839,6 +871,15 @@ pub fn verify_delegated_actor_for_envelope(
                 payload.kind
             )));
         }
+        if let Some(max_blob) = constraints.max_blob_bytes
+            && let send_types::DeliveryBody::Blob { blob_ref } = &payload.body
+            && blob_ref.size > max_blob
+        {
+            return Err(CoseError::Manifest(format!(
+                "blob size {} exceeds delegated max_blob_bytes ({max_blob})",
+                blob_ref.size
+            )));
+        }
     }
 
     let requires_approval = recipient_submission_policy
@@ -855,6 +896,16 @@ pub fn verify_delegated_actor_for_envelope(
             Some(hex_str) if !hex_str.is_empty() => Some(Digest32::from_str(hex_str)?),
             _ => None,
         };
+        let approved_at_sec = if approval.approved_at > 10_000_000_000 {
+            approval.approved_at / 1000
+        } else {
+            approval.approved_at
+        };
+        if approved_at_sec > now_sec.saturating_add(300)
+            || now_sec.saturating_sub(approved_at_sec) > 86_400
+        {
+            return Err(CoseError::Expired);
+        }
         verify_approval_attestation(
             approval,
             sender_did,
@@ -983,7 +1034,7 @@ pub fn redact_sensitive_mdoc_claims_for_llm(
             for (claim_name, val) in ns_claims {
                 if is_individual_number_claim(claim_name) {
                     let mut rnd = [0u8; 12];
-                    OsRng.fill_bytes(&mut rnd);
+                    getrandom::fill(&mut rnd).expect("OS randomness unavailable");
                     let vault_ref = format!("pii_{}", hex::encode(rnd));
                     isolated_pii.push(IsolatedPiiRecord {
                         vault_ref: vault_ref.clone(),
@@ -1037,23 +1088,72 @@ pub struct Oid4vpHolderTriageResult {
     pub action_hint: String,
 }
 
+fn dcql_mentions_individual_number(dcql_json: &str) -> bool {
+    if let Ok(val) = serde_json::from_str::<Value>(dcql_json)
+        && let Some(creds) = val.get("credentials").and_then(|v| v.as_array())
+    {
+        for cred in creds {
+            if let Some(claims) = cred.get("claims").and_then(|v| v.as_array()) {
+                for claim in claims {
+                    if let Some(path) = claim.get("path").and_then(|v| v.as_array()) {
+                        for seg in path.iter().skip(1) {
+                            if seg.as_str().is_some_and(is_individual_number_claim) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Holder-side incoming `oid4vp.request` triage matching `protocol/agent-oid4vp.ts::triageIncomingOid4vpRequest`.
 pub fn triage_incoming_oid4vp_request(payload_json: &str) -> Oid4vpHolderTriageResult {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    triage_incoming_oid4vp_request_at(payload_json, now_sec, None)
+}
+
+/// Deterministic variant of `triage_incoming_oid4vp_request` that verifies any attached
+/// `signed_request_jwt` (OID4VP JAR) against `expected_signer_jwk` / client DID and `now_sec`.
+pub fn triage_incoming_oid4vp_request_at(
+    payload_json: &str,
+    now_sec: Option<u64>,
+    expected_signer_jwk: Option<&PublicJwk>,
+) -> Oid4vpHolderTriageResult {
+    let reject = |reason: String,
+                  protocol: String,
+                  client_id: String,
+                  is_signed_request: bool,
+                  requests_individual_number: bool,
+                  has_statutory_basis: bool| Oid4vpHolderTriageResult {
+        policy_valid: false,
+        rejection_reason: Some(reason),
+        protocol,
+        client_id,
+        is_signed_request,
+        requested_claims: Vec::new(),
+        requests_individual_number,
+        has_statutory_basis,
+        escalation_required: true,
+        action_hint: "reject_policy_violation".into(),
+    };
+
     let parsed: Value = match serde_json::from_str(payload_json) {
         Ok(v) => v,
         Err(e) => {
-            return Oid4vpHolderTriageResult {
-                policy_valid: false,
-                rejection_reason: Some(format!("invalid_json: {e}")),
-                protocol: String::new(),
-                client_id: String::new(),
-                is_signed_request: false,
-                requested_claims: Vec::new(),
-                requests_individual_number: false,
-                has_statutory_basis: false,
-                escalation_required: true,
-                action_hint: "reject_policy_violation".into(),
-            };
+            return reject(
+                format!("invalid_json: {e}"),
+                String::new(),
+                String::new(),
+                false,
+                false,
+                false,
+            );
         }
     };
     let protocol = parsed
@@ -1067,12 +1167,15 @@ pub fn triage_incoming_oid4vp_request(payload_json: &str) -> Oid4vpHolderTriageR
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let nonce = parsed
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
     let signed_jwt = parsed
         .get("signed_request_jwt")
         .or_else(|| parsed.get("signedRequestJwt"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty());
-    let is_signed_request = protocol == "openid4vp-v1-signed" && signed_jwt.is_some();
     let dcql_json = match parsed
         .get("dcql_query_json")
         .or_else(|| parsed.get("dcqlQueryJson"))
@@ -1088,14 +1191,103 @@ pub fn triage_incoming_oid4vp_request(payload_json: &str) -> Oid4vpHolderTriageR
         .or_else(|| parsed.get("statutoryBasis"))
         .and_then(|v| serde_json::from_value(v.clone()).ok());
     let has_statutory_basis = statutory_basis.is_some();
+    let requests_my_num_hint = dcql_mentions_individual_number(&dcql_json);
 
+    let mut is_signed_request = false;
+    let mut verified_jar_dcql: Option<String> = None;
+    let mut effective_statutory_basis = statutory_basis.clone();
+
+    if protocol == "openid4vp-v1-signed" && signed_jwt.is_none() {
+        return reject(
+            "missing_signed_request_jwt".into(),
+            protocol,
+            client_id,
+            false,
+            requests_my_num_hint,
+            has_statutory_basis,
+        );
+    }
+
+    if let Some(jwt) = signed_jwt {
+        let expected_cid = (!client_id.trim().is_empty()).then_some(client_id.as_str());
+        let verified_jar = match verify_oid4vp_request_jwt(
+            jwt,
+            expected_signer_jwk,
+            expected_cid,
+            None,
+            nonce,
+            now_sec,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return reject(
+                    format!("invalid_signed_request_jwt: {e}"),
+                    protocol,
+                    client_id,
+                    false,
+                    requests_my_num_hint,
+                    has_statutory_basis,
+                );
+            }
+        };
+        if let Some(ref outer_basis) = statutory_basis
+            && verified_jar.statutory_basis.as_ref() != Some(outer_basis)
+        {
+            return reject(
+                "signed_request_jwt statutory_basis mismatch".into(),
+                protocol,
+                client_id,
+                false,
+                requests_my_num_hint,
+                has_statutory_basis,
+            );
+        }
+        if effective_statutory_basis.is_none() {
+            effective_statutory_basis = verified_jar.statutory_basis;
+        }
+        verified_jar_dcql = Some(verified_jar.dcql_query_json);
+        is_signed_request = protocol == "openid4vp-v1-signed";
+    }
+
+    let effective_has_basis = effective_statutory_basis.is_some();
     match validate_agent_oid4vp_dcql_policy(
         &dcql_json,
         is_signed_request,
-        statutory_basis.as_ref(),
+        effective_statutory_basis.as_ref(),
         None,
     ) {
         Ok(claims) => {
+            if let Some(ref inner_dcql) = verified_jar_dcql {
+                match validate_agent_oid4vp_dcql_policy(
+                    inner_dcql,
+                    is_signed_request,
+                    effective_statutory_basis.as_ref(),
+                    None,
+                ) {
+                    Ok(inner_claims) if inner_claims == claims => {}
+                    Ok(_) => {
+                        return reject(
+                            "signed_request_jwt inner dcql_query does not match outer dcql_query_json"
+                                .into(),
+                            protocol,
+                            client_id,
+                            is_signed_request,
+                            requests_my_num_hint || dcql_mentions_individual_number(inner_dcql),
+                            effective_has_basis,
+                        );
+                    }
+                    Err(e) => {
+                        return reject(
+                            format!("invalid_signed_request_jwt_dcql: {e}"),
+                            protocol,
+                            client_id,
+                            is_signed_request,
+                            requests_my_num_hint || dcql_mentions_individual_number(inner_dcql),
+                            effective_has_basis,
+                        );
+                    }
+                }
+            }
             let requests_individual_number = claims
                 .iter()
                 .any(|c| is_individual_number_claim(&c.claim_name));
@@ -1107,24 +1299,19 @@ pub fn triage_incoming_oid4vp_request(payload_json: &str) -> Oid4vpHolderTriageR
                 is_signed_request,
                 requested_claims: claims,
                 requests_individual_number,
-                has_statutory_basis,
+                has_statutory_basis: effective_has_basis,
                 escalation_required: true,
                 action_hint: "escalate_to_mobile_digital_credentials_api".into(),
             }
         }
-        Err(e) => Oid4vpHolderTriageResult {
-            policy_valid: false,
-            rejection_reason: Some(e.to_string()),
+        Err(e) => reject(
+            e.to_string(),
             protocol,
             client_id,
             is_signed_request,
-            requested_claims: Vec::new(),
-            requests_individual_number: dcql_json.contains("individual_number")
-                || dcql_json.contains("my_number"),
-            has_statutory_basis,
-            escalation_required: true,
-            action_hint: "reject_policy_violation".into(),
-        },
+            requests_my_num_hint,
+            effective_has_basis,
+        ),
     }
 }
 
@@ -1319,5 +1506,116 @@ mod tests {
                 .0,
             0
         );
+    }
+
+    #[test]
+    fn parse_rfc3339_validates_real_calendar_dates() {
+        // Leap years accept Feb 29
+        assert!(parse_rfc3339_utc_ms("2024-02-29T12:00:00Z").is_ok());
+        assert!(parse_rfc3339_utc_ms("2000-02-29T00:00:00Z").is_ok());
+        // Non-leap years reject Feb 29; century non-leap 2100 rejects Feb 29
+        assert!(parse_rfc3339_utc_ms("2025-02-29T12:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_ms("2100-02-29T00:00:00Z").is_err());
+        // Impossible days in month rejected
+        assert!(parse_rfc3339_utc_ms("2026-02-30T00:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_ms("2026-04-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_ms("2026-06-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_ms("2026-01-00T00:00:00Z").is_err());
+        assert!(parse_rfc3339_utc_ms("2026-04-30T23:59:59Z").is_ok());
+    }
+
+    #[test]
+    fn triage_incoming_oid4vp_verifies_jar_signature_and_inner_dcql() {
+        use crate::mdoc::{EphemeralP256JweKey, build_dcql_query, sign_oid4vp_request_jwt};
+
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let eph = EphemeralP256JweKey::generate("eph-triage").unwrap();
+        let basis = StatutoryBasis {
+            law_name: "番号法".into(),
+            provision: "第9条".into(),
+            purpose: "税務手続".into(),
+            authorized_verifier_id: "jp:gov:nta".into(),
+        };
+        let claims = vec![
+            DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "family_name".into(),
+            },
+            DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "individual_number".into(),
+            },
+        ];
+        let dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &claims,
+            Some(&basis),
+        )
+        .unwrap();
+        let jwt = sign_oid4vp_request_jwt(
+            &verifier,
+            verifier.did.as_str(),
+            "nonce-ok",
+            &dcql,
+            &eph.public_jwk,
+            Some(&basis),
+            1_800_000_000,
+            1_800_000_300,
+        )
+        .unwrap();
+
+        // Valid signed JAR passes triage
+        let valid_payload = serde_json::json!({
+            "protocol": "openid4vp-v1-signed",
+            "client_id": verifier.did,
+            "nonce": "nonce-ok",
+            "dcql_query_json": dcql,
+            "signed_request_jwt": jwt,
+            "statutory_basis": basis,
+        })
+        .to_string();
+        let ok = triage_incoming_oid4vp_request_at(&valid_payload, Some(1_800_000_010), None);
+        assert!(ok.policy_valid, "expected valid: {:?}", ok.rejection_reason);
+        assert!(ok.is_signed_request);
+        assert!(ok.requests_individual_number);
+
+        // Fake/bogus JWT string rejected (previous stub accepted any non-empty string)
+        let bogus_payload = serde_json::json!({
+            "protocol": "openid4vp-v1-signed",
+            "client_id": verifier.did,
+            "nonce": "nonce-ok",
+            "dcql_query_json": dcql,
+            "signed_request_jwt": "not.a.validjwt",
+            "statutory_basis": basis,
+        })
+        .to_string();
+        let bad_jwt = triage_incoming_oid4vp_request_at(&bogus_payload, Some(1_800_000_010), None);
+        assert!(!bad_jwt.policy_valid);
+        assert!(!bad_jwt.is_signed_request);
+
+        // Outer dcql_query_json mismatch with JAR inner dcql_query rejected
+        let benign_dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &[DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "family_name".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        let mismatch_payload = serde_json::json!({
+            "protocol": "openid4vp-v1-signed",
+            "client_id": verifier.did,
+            "nonce": "nonce-ok",
+            "dcql_query_json": benign_dcql,
+            "signed_request_jwt": jwt,
+            "statutory_basis": basis,
+        })
+        .to_string();
+        let mismatch =
+            triage_incoming_oid4vp_request_at(&mismatch_payload, Some(1_800_000_010), None);
+        assert!(!mismatch.policy_valid);
     }
 }

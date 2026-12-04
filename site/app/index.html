@@ -191,7 +191,7 @@
       </div>
       <div class="btn-row">
         <button type="button" id="btn-fill-sample-card" class="btn">合成サンプル入力</button>
-        <button type="submit" class="btn primary" style="flex:1;">暗号化して保存</button>
+        <button type="submit" class="btn primary flex-1">暗号化して保存</button>
       </div>
     </form>
   </dialog>
@@ -224,7 +224,7 @@
       <div id="disclosure-dcapi-body" class="hidden">
         <p class="muted small">ブラウザの Digital Credentials API（<code>navigator.credentials.get({ digital })</code>）を通じてOS/ウォレットから署名付きクレデンシャルを提示します。</p>
       </div>
-      <div class="modal-actions" style="margin-top:0.75rem;">
+      <div class="modal-actions mt-md">
         <button type="submit" id="btn-submit-disclosure" class="btn primary full">選択した項目をE2EE送信</button>
       </div>
     </form>
@@ -237,7 +237,7 @@
         <h2>証明書提示をリクエスト</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
       </header>
-      <div class="btn-row" style="margin-bottom:0.75rem;">
+      <div class="btn-row mb-md">
         <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
         <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
         <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
@@ -383,14 +383,14 @@
         <details class="dev-details">
           <summary>Import an offline or CLI approval request</summary>
           <textarea id="input-approval-json" class="code-area" placeholder='{"kind":"agent.approval.request","recipient_did":"did:jwk:...","doc_sha256":"...","delegation_digest":"..."}'></textarea>
-          <div class="btn-row" style="margin-top:0.45rem;">
+          <div class="btn-row mt-sm">
             <button type="button" id="btn-import-approval" class="btn small-btn">Add to approval queue</button>
           </div>
         </details>
-        <div id="approval-result-wrap" class="hidden" style="margin-top:0.65rem;">
+        <div id="approval-result-wrap" class="hidden mt-md">
           <label for="approval-output" class="muted small">Signed <code>ApprovalAttestation</code> JSON</label>
           <textarea id="approval-output" class="code-area" readonly></textarea>
-          <div class="btn-row" style="margin-top:0.4rem;">
+          <div class="btn-row mt-sm">
             <button type="button" id="btn-copy-approval" class="btn primary small-btn">Copy approval</button>
           </div>
         </div>
@@ -445,10 +445,10 @@
           </div>
           <button type="submit" class="btn primary full">Issue delegation and register it in the manifest</button>
         </form>
-        <div id="delegation-result-wrap" class="hidden" style="margin-top:0.75rem;">
+        <div id="delegation-result-wrap" class="hidden mt-lg">
           <p class="kv-meta">delegation_digest: <span id="delegation-digest-out"></span></p>
           <textarea id="delegation-vc-output" class="code-area" readonly></textarea>
-          <div class="btn-row" style="margin-top:0.4rem;">
+          <div class="btn-row mt-sm">
             <button type="button" id="btn-copy-delegation-vc" class="btn primary small-btn">Copy delegation credential JSON</button>
           </div>
         </div>

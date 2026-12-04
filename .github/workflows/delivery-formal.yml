@@ -6,20 +6,16 @@ on:
     paths:
       - 'docs/formal/delivery/**'
       - 'docs/schemas/delivery-*.json'
-      - 'docs/design/distributed-document-delivery.md'
-      - 'docs/design/did-name-resolution.md'
-      - 'docs/design/agent-delegation-and-mcp.md'
-      - 'docs/design/kvs-stateless-containers.md'
+      - 'docs/design/**'
+      - 'test/delivery-schema.test.mjs'
       - '.github/workflows/delivery-formal.yml'
   pull_request:
     branches: [main]
     paths:
       - 'docs/formal/delivery/**'
       - 'docs/schemas/delivery-*.json'
-      - 'docs/design/distributed-document-delivery.md'
-      - 'docs/design/did-name-resolution.md'
-      - 'docs/design/agent-delegation-and-mcp.md'
-      - 'docs/design/kvs-stateless-containers.md'
+      - 'docs/design/**'
+      - 'test/delivery-schema.test.mjs'
       - '.github/workflows/delivery-formal.yml'
 
 permissions: {}
@@ -33,13 +29,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install elan & Lean 4
+      - name: Install pinned elan v4.5.0 (SHA-256 verified) & Lean 4
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
-          sh /tmp/elan-init.sh -y --default-toolchain none
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/elan-install"
+          cd "$RUNNER_TEMP/elan-install"
+          curl --fail --silent --show-error --location --output elan.tar.gz \
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+          tar -xzf elan.tar.gz
+          ./elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Build Lean 4 formal specification
+      - name: Build Lean 4 formal specification & verify zero sorry/axiom/admit
         working-directory: docs/formal/delivery
         run: |
+          set -euo pipefail
           lake build
-          ! grep -rn "sorry" DeliverySpec/ DeliverySpec.lean
+          ! grep -rnE '\b(sorry|axiom)\b' DeliverySpec/ DeliverySpec.lean
+          ! grep -rnE '^\s*([·|]\s*)?(by\s+)?admit(\s*(;|$|--))' DeliverySpec/ DeliverySpec.lean
+
+  schema-verify:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Run JSON Schema & OpenAPI conformance tests
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          node --test test/delivery-schema.test.mjs

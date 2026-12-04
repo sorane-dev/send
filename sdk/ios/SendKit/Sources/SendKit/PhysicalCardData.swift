@@ -1,6 +1,49 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// Securely zeroes a `Data` buffer in-place using `memset_s` (Darwin) or an unoptimized zero loop.
+/// Callers must pass the sole owned `inout Data` binding (never a copied local `var` binding)
+/// so Swift Copy-On-Write does not duplicate the sensitive buffer before wiping.
+@inline(never)
+internal func secureZeroize(_ data: inout Data) {
+    let count = data.count
+    guard count > 0 else { return }
+    data.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        #if canImport(Darwin)
+        _ = memset_s(base, count, 0, count)
+        #else
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<count {
+            bytes[i] = 0
+        }
+        #endif
+    }
+}
+
+@inline(never)
+internal func secureZeroize(_ bytes: inout [UInt8]) {
+    let count = bytes.count
+    guard count > 0 else { return }
+    bytes.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        #if canImport(Darwin)
+        _ = memset_s(base, count, 0, count)
+        #else
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<count {
+            ptr[i] = 0
+        }
+        #endif
+    }
+}
+
 public enum PhysicalCardKind: Int, CaseIterable, Codable, Sendable, Identifiable {
     public var id: Int { rawValue }
     case myNumberCard = 0
@@ -85,10 +128,18 @@ public final class PhysicalCardData: @unchecked Sendable {
     }
 
     public func clearPassportEvidence() {
-        if var ev = passportEvidence {
-            ev.resetBytes(in: 0..<ev.count)
+        if passportEvidence != nil {
+            secureZeroize(&passportEvidence!)
+            passportEvidence = nil
         }
-        passportEvidence = nil
+    }
+
+    public func clearSensitiveData() {
+        clearPassportEvidence()
+        if portraitData != nil {
+            secureZeroize(&portraitData!)
+            portraitData = nil
+        }
     }
 }
 
@@ -159,10 +210,11 @@ extension CardTransport {
     }
 
     func verifyPin(_ pin: String, reference: UInt8 = 0x80, pinNumber: Int? = nil) throws {
-        let pinBytes = Array(pin.utf8)
+        var pinBytes = Array(pin.utf8)
+        defer { secureZeroize(&pinBytes) }
         var cmd = Data([0x00, 0x20, 0x00, reference, UInt8(pinBytes.count)])
         cmd.append(contentsOf: pinBytes)
-        defer { cmd.resetBytes(in: 0..<cmd.count) }
+        defer { secureZeroize(&cmd) }
         let res = try exchange(cmd)
         let sw = try statusWord(of: res)
         if sw == statusOK {
@@ -188,18 +240,12 @@ extension CardTransport {
             let low = UInt8(offset & 0xFF)
             var cmd = Data([0x00, 0xB0, high, low, 0x00])
             var response = try exchange(cmd)
-            defer {
-                if !response.isEmpty {
-                    response.resetBytes(in: response.startIndex..<response.endIndex)
-                }
-            }
+            defer { secureZeroize(&response) }
             var requested = 256
             if (try statusWord(of: response) >> 8) == 0x6C, let le = response.last {
                 cmd[4] = le
                 requested = le == 0 ? 256 : Int(le)
-                if !response.isEmpty {
-                    response.resetBytes(in: response.startIndex..<response.endIndex)
-                }
+                secureZeroize(&response)
                 response = try exchange(cmd)
             }
             let sw = try statusWord(of: response)
@@ -291,10 +337,10 @@ public func readJapaneseCard(
         throw PhysicalCardReadError(reason: .invalidCardData)
     }
 
-    defer { rawBytes.resetBytes(in: 0..<rawBytes.count) }
+    defer { secureZeroize(&rawBytes) }
     let individualNumber: String?
     if var ef01 = individualNumberRaw {
-        defer { ef01.resetBytes(in: 0..<ef01.count) }
+        defer { secureZeroize(&ef01) }
         individualNumber = try parseMyNumberIndividualNumber(ef01)
     } else {
         individualNumber = nil
@@ -384,7 +430,7 @@ private func readMyNumberPortrait(card: CardTransport, codeB: String) throws -> 
     try card.verifyPin(codeB)
     try card.selectFile(2)
     var raw = try card.readBinary(maxLength: 16_384)
-    defer { raw.resetBytes(in: 0..<raw.count) }
+    defer { secureZeroize(&raw) }
     return try extractPortrait(from: raw, photoTag: 0xDF27, maxSize: 12_288)
 }
 
@@ -395,7 +441,7 @@ private func readLicencePortrait(card: CardTransport, pin2: String) throws -> Da
     try card.selectApplication(licenceAid(2))
     try card.selectFile(1)
     var raw = try card.readBinary()
-    defer { raw.resetBytes(in: 0..<raw.count) }
+    defer { secureZeroize(&raw) }
     return try extractPortrait(from: raw, photoTag: 0x5F40, maxSize: 2000)
 }
 
@@ -579,11 +625,7 @@ private func licenceText(_ data: Data, from: Int, to: Int) throws -> String {
         throw PhysicalCardReadError(reason: .invalidCardData)
     }
     var euc = Data()
-    defer {
-        if !euc.isEmpty {
-            euc.resetBytes(in: 0..<euc.count)
-        }
-    }
+    defer { secureZeroize(&euc) }
     var i = from
     while i < to {
         let row = data[i]

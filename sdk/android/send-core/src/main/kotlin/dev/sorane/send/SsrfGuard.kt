@@ -74,10 +74,12 @@ object SsrfGuard {
     }
 
     internal fun isBlockedHostname(host: String): Boolean =
-        host == "localhost" ||
+        host.isEmpty() ||
+            host == "localhost" ||
             host.endsWith(".localhost") ||
             host.endsWith(".local") ||
-            host.endsWith(".internal")
+            host.endsWith(".internal") ||
+            (!host.contains('.') && !host.contains(':'))
 
     internal fun isBlockedAddress(addr: InetAddress): Boolean {
         if (addr.isAnyLocalAddress ||
@@ -124,6 +126,10 @@ object SsrfGuard {
         }
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // 64:ff9b::/96 (well-known NAT64) and 64:ff9b:1::/48 (local-use NAT64)
+        if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
         // fc00::/7 (Unique Local Address)
         if ((b0 and 0xFE) == 0xFC) return true
         // fe80::/10 (Link-Local)

@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:2fc42682-d81f-5f49-ae84-c9084acc0e3e",
+  "serialNumber": "urn:uuid:2fc06245-999d-59ab-a1e1-b1a2435e133c",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -119,6 +119,121 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:camellia-256-gcm",
+      "name": "Camellia-256-GCM",
+      "description": "RFC 3713 / ISO/IEC 18033-3 / CRYPTREC 256-bit Camellia Feistel block cipher in NIST SP 800-38D GCM mode (COSE private-use alg -65540, and SPN x Feistel cascade -65541). PoC software implementation providing structural diversity alongside AES-256-GCM.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.392.200011.61.1.1.1.4",
+        "algorithmProperties": {
+          "primitive": "ae",
+          "parameterSetIdentifier": "256",
+          "mode": "gcm",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "camellia256GcmEncrypt"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "camellia256_gcm_encrypt"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65540"
+        },
+        {
+          "name": "send:standard",
+          "value": "RFC-3713"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-symmetric"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:chacha20-poly1305",
+      "name": "ChaCha20-Poly1305",
+      "description": "RFC 8439 ChaCha20-Poly1305 ARX stream AEAD (COSE alg 24). Non-block-cipher alternative for symmetric cryptographic agility.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "1.2.840.113549.1.9.16.3.18",
+        "algorithmProperties": {
+          "primitive": "ae",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "chacha20Poly1305Encrypt"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "AeadAlg::ChaCha20Poly1305"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "24"
+        },
+        {
+          "name": "send:standard",
+          "value": "RFC-8439"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-symmetric"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:ecdh-es-p256",
       "name": "ECDH-ES-P256 (ECDH-ES+HKDF-256)",
       "description": "NIST P-256 Ephemeral-Static ECDH key agreement (COSE alg -29). Legacy/fallback KEM used only when recipient manifest lacks an X-Wing key; never co-wrapped with X-Wing to preserve HNDL security.",
@@ -208,6 +323,14 @@
             "symbol": "signCoseSign1WithP256"
           },
           {
+            "location": "protocol/oid4vp-mdoc.ts",
+            "symbol": "verifyMdocDeviceResponse"
+          },
+          {
+            "location": "protocol/social-graph.ts",
+            "symbol": "signChannelInvitation"
+          },
+          {
             "location": "worker/delivery-relay.ts",
             "symbol": "ECDSA"
           },
@@ -230,6 +353,14 @@
           {
             "location": "crates/send-crypto/src/receipt.rs",
             "symbol": "issue_receipt_credential"
+          },
+          {
+            "location": "crates/send-crypto/src/mdoc.rs",
+            "symbol": "verify_mdoc_device_response"
+          },
+          {
+            "location": "crates/send-crypto/src/x509.rs",
+            "symbol": "verify_x5chain_to_iaca"
           }
         ]
       },
@@ -252,7 +383,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:fn-dsa-512",
       "name": "FN-DSA-512 (Falcon-512)",
-      "description": "NIST FIPS 206 (draft) FFT over NTRU-Lattice Digital Signature Algorithm (COSE alg -65539). Optional compact PQC signing algorithm supported in TypeScript protocol.",
+      "description": "NIST FIPS 206 (draft) FFT over NTRU-Lattice Digital Signature Algorithm (COSE alg -65539). TypeScript uses Falcon Round 3 (1281B sk, compressed variable-length sig) while Rust fn-dsa 0.4.0 uses FIPS 206 draft (1345B sk, 666B padded sig, domain separation); cross-language wire interop awaits final FIPS 206.",
       "cryptoProperties": {
         "assetType": "algorithm",
         "algorithmProperties": {
@@ -282,6 +413,10 @@
           {
             "location": "protocol/vendor/fn-dsa.mjs",
             "symbol": "falcon512"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "FnDsa512KeyPair"
           }
         ]
       },
@@ -299,8 +434,12 @@
           "value": "pqc-signature"
         },
         {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
           "name": "send:rust-parity",
-          "value": "typescript-only"
+          "value": "experimental-draft-divergence"
         }
       ]
     },
@@ -355,6 +494,56 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:hkdf-sha3-256",
+      "name": "HKDF-SHA3-256",
+      "description": "RFC 5869 HKDF instantiated with HMAC-SHA3-256 for SHA-3-only KEK derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "hkdfSha3_256"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "KdfAlg::HkdfSha3_256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-5869"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-kdf"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
         }
       ]
     },
@@ -415,6 +604,58 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:kmac256",
+      "name": "KMAC256",
+      "description": "NIST SP 800-185 KMAC256 Keccak-based PRF/KDF used for SHA-3-only KEK derivation and AES x Camellia cascade subkey expansion.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.20",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "kmac256"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "kmac256"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "NIST-SP-800-185"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-kdf"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
         }
       ]
     },
@@ -927,6 +1168,10 @@
             "symbol": "ml_kem768_x25519"
           },
           {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "sha3_256"
+          },
+          {
             "location": "crates/send-crypto/src/cose.rs",
             "symbol": "Sha3_256"
           }
@@ -940,6 +1185,10 @@
         {
           "name": "send:pqc-category",
           "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
         },
         {
           "name": "send:rust-parity",
@@ -982,6 +1231,10 @@
           {
             "location": "protocol/vendor/slh-dsa.mjs",
             "symbol": "slh_dsa_sha2_128f"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "SlhDsaSha2_128fKeyPair"
           }
         ]
       },
@@ -999,8 +1252,12 @@
           "value": "pqc-signature"
         },
         {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
           "name": "send:rust-parity",
-          "value": "typescript-only"
+          "value": "primitive-verified"
         }
       ]
     },
@@ -1409,10 +1666,19 @@
       "evidence": {
         "occurrences": [
           {
+            "location": "protocol/oid4vp-mdoc.ts"
+          },
+          {
             "location": "worker/vc-verifier.ts"
           },
           {
             "location": "worker/oidc-provider.ts"
+          },
+          {
+            "location": "crates/send-crypto/src/mdoc.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/x509.rs"
           },
           {
             "location": "crates/send-relay-core/src/directory.rs"
@@ -1509,7 +1775,7 @@
       "group": "@sorane-dev",
       "name": "send-protocol-ts",
       "version": "0.1.0",
-      "description": "TypeScript/WebCrypto Delivery v2 client protocol (COSE Sign-then-Encrypt, X-Wing/P-256 KEM, SLH-DSA/FN-DSA/ES256, chunked AEAD, Passkey PRF vault, alias normalization)",
+      "description": "TypeScript/WebCrypto Delivery v2 client protocol (COSE Sign-then-Encrypt, X-Wing/P-256 KEM, SLH-DSA/FN-DSA/ES256, chunked AEAD, Passkey PRF vault, OID4VP mDOC/X.509, Social Graph, Profile E delegation, alias normalization)",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -1534,6 +1800,18 @@
           },
           {
             "location": "protocol/findability.ts"
+          },
+          {
+            "location": "protocol/oid4vp-mdoc.ts"
+          },
+          {
+            "location": "protocol/social-graph.ts"
+          },
+          {
+            "location": "protocol/agent-delegation.ts"
+          },
+          {
+            "location": "protocol/agent-oid4vp.ts"
           }
         ]
       },
@@ -1617,11 +1895,44 @@
     },
     {
       "type": "library",
+      "bom-ref": "pkg:cargo/send-crypto-ffi@0.1.0",
+      "name": "send-crypto-ffi",
+      "version": "0.1.0",
+      "purl": "pkg:cargo/send-crypto-ffi@0.1.0",
+      "description": "UniFFI mobile cryptography bindings for iOS (Swift) and Android (Kotlin), exposing send-crypto plus ICAO 9303 NFC passport PACE/BAC reader",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "crates/send-crypto-ffi/src/lib.rs"
+          },
+          {
+            "location": "crates/send-crypto-ffi/src/passport.rs"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "cargo"
+        },
+        {
+          "name": "send:runtime",
+          "value": "rust-uniffi"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "pkg:cargo/send-crypto@0.1.0",
       "name": "send-crypto",
       "version": "0.1.0",
       "purl": "pkg:cargo/send-crypto@0.1.0",
-      "description": "Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4)",
+      "description": "Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, encrypted vault)",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -1640,6 +1951,21 @@
           },
           {
             "location": "crates/send-crypto/src/sigv4.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/mdoc.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/x509.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/social_graph.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/delegation.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/vault.rs"
           }
         ]
       },
@@ -1660,7 +1986,7 @@
       "name": "send-relay-bin",
       "version": "0.1.0",
       "purl": "pkg:cargo/send-relay-bin@0.1.0",
-      "description": "Rust Axum relay server (COSE verification, HMAC-SHA256 webhooks, S3 SigV4, WebSocket/SSE)",
+      "description": "Rust Axum relay server (COSE verification, HMAC-SHA256 webhooks, S3 SigV4, OID4VP SD-JWT verification, WebSocket/SSE)",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -1689,7 +2015,7 @@
       "bom-ref": "vendor:noble-fn-dsa",
       "group": "noble",
       "name": "noble-post-quantum-fn-dsa-bundle",
-      "version": "vendored-sha256-1727931bd707",
+      "version": "vendored-sha256-8fec1daf34a8",
       "description": "Vendored ESM bundle of @noble/post-quantum FN-DSA-512 / Falcon-512 (FIPS 206 draft) with @noble/curves and @noble/ciphers",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -1701,7 +2027,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "1727931bd707f566fec188e0c94973a53b50fd8f2fc05e6254d8ef64bc2ab08c"
+          "content": "8fec1daf34a8e874c3a4b790851cbd58fb96b8e28d164370deced19620db630d"
         }
       ],
       "externalReferences": [
@@ -1743,7 +2069,7 @@
       "bom-ref": "vendor:noble-slh-dsa",
       "group": "noble",
       "name": "noble-post-quantum-slh-dsa-bundle",
-      "version": "vendored-sha256-4c6cc20d4b70",
+      "version": "vendored-sha256-6c431f863b4e",
       "description": "Vendored ESM bundle of @noble/post-quantum SLH-DSA-SHA2-128f (FIPS 205)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -1755,7 +2081,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4c6cc20d4b70db52a2807b10f73d50c3259a2644d3ba3908e2fb3835dc7a3a72"
+          "content": "6c431f863b4eb2c6073331eca2c533733351059d35243e29623d5edbba04b94a"
         }
       ],
       "externalReferences": [
@@ -1797,7 +2123,7 @@
       "bom-ref": "vendor:noble-xwing",
       "group": "noble",
       "name": "noble-post-quantum-xwing-bundle",
-      "version": "vendored-sha256-cc819e5b2f59",
+      "version": "vendored-sha256-d2f8d6f0e049",
       "description": "Vendored ESM bundle of @noble/post-quantum (ML-KEM-768 + X-Wing hybrid) and @noble/curves (X25519)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -1809,7 +2135,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "cc819e5b2f5915b1c857a366aa612bbe1eeae852bdda6b15a4239f46e8f9b75c"
+          "content": "d2f8d6f0e0490861174abc57f6fbde46668f114bce70eff0fe06500ff8b5c5ab"
         }
       ],
       "externalReferences": [
@@ -1945,6 +2271,16 @@
       ]
     },
     {
+      "ref": "pkg:cargo/send-crypto-ffi@0.1.0",
+      "dependsOn": [
+        "crypto:proto:icao-9303-passport-access",
+        "pkg:cargo/send-crypto@0.1.0"
+      ],
+      "provides": [
+        "crypto:proto:icao-9303-passport-access"
+      ]
+    },
+    {
       "ref": "pkg:cargo/send-crypto@0.1.0",
       "dependsOn": [
         "crypto:alg:aes-256-gcm",
@@ -1996,6 +2332,7 @@
         "module:ts-protocol",
         "module:ts-worker",
         "pkg:cargo/send-client@0.1.0",
+        "pkg:cargo/send-crypto-ffi@0.1.0",
         "pkg:cargo/send-crypto@0.1.0",
         "pkg:cargo/send-relay-bin@0.1.0"
       ]

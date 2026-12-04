@@ -431,12 +431,22 @@ func (c *Client) SendPayload(
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	var callID string
+	switch p := payload.(type) {
+	case DeliveryPayload:
+		callID = p.CallID
+	case *DeliveryPayload:
+		if p != nil {
+			callID = p.CallID
+		}
+	}
 	sealed, err := SealDeliveryEnvelope(SealEnvelopeRequest{
 		Sender:            sender.Signing,
 		RecipientManifest: manifest,
 		DocID:             docID,
 		ContentType:       contentType,
 		Payload:           payload,
+		CallID:            callID,
 		NowSec:            time.Now().Unix(),
 	})
 	if err != nil {
@@ -467,14 +477,12 @@ func (c *Client) SendPayload(
 	return nil, lastErr
 }
 
-// SendText sends a UTF-8 text payload using binary application/cose submission.
+// SendText sends a UTF-8 text payload in canonical flat DeliveryPayload wire format
+// using binary application/cose submission.
 func (c *Client) SendText(ctx context.Context, sender *Identity, recipientKeyHash, text string) (*SendResult, error) {
-	payload := map[string]any{
-		"kind": "text",
-		"body": map[string]any{
-			"type": "text",
-			"text": text,
-		},
+	payload := DeliveryPayload{
+		Kind: "text",
+		Text: text,
 	}
 	return c.SendPayload(ctx, sender, recipientKeyHash, "", "text/plain; charset=utf-8", payload, true)
 }
@@ -904,6 +912,9 @@ func (c *Client) FetchInboxWithToken(
 			})
 			if err != nil {
 				return nil, fmt.Errorf("send: failed to open envelope %s: %w", it.EnvelopeID, err)
+			}
+			if it.EnvelopeID != "" && opened.EnvelopeID != it.EnvelopeID {
+				return nil, fmt.Errorf("send: inbox envelope_id mismatch: relay reported %s, decrypted %s", it.EnvelopeID, opened.EnvelopeID)
 			}
 			out = append(out, InboxItem{
 				EnvelopeID:  opened.EnvelopeID,

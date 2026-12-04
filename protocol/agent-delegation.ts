@@ -565,6 +565,18 @@ export async function verifyAgentDelegationCredential(
     if (childAllowMyNum && !parentAllowMyNum) {
       return fail('redelegation_statutory_individual_number_escalation');
     }
+    if (parentRes.constraints?.max_envelope_bytes !== undefined) {
+      const childMaxEnv = subj.constraints?.max_envelope_bytes;
+      if (childMaxEnv === undefined || childMaxEnv > parentRes.constraints.max_envelope_bytes) {
+        return fail('redelegation_max_envelope_bytes_escalation');
+      }
+    }
+    if (parentRes.constraints?.max_blob_bytes !== undefined) {
+      const childMaxBlob = subj.constraints?.max_blob_bytes;
+      if (childMaxBlob === undefined || childMaxBlob > parentRes.constraints.max_blob_bytes) {
+        return fail('redelegation_max_blob_bytes_escalation');
+      }
+    }
     depth = parentRes.depth + 1;
   } else if (vc.issuer !== subj.principal_did) {
     return fail('root_delegation_issuer_must_equal_principal');
@@ -634,6 +646,8 @@ export async function verifyApprovalAttestation(
     recipientDid: string;
     docSha256?: string;
     delegationDigest: string;
+    nowSec?: number;
+    maxAgeSec?: number;
   },
 ): Promise<{ valid: boolean; reason?: string }> {
   if (!attestation || typeof attestation !== 'object') return { valid: false, reason: 'missing_approval' };
@@ -649,11 +663,25 @@ export async function verifyApprovalAttestation(
   if (attestation.delegation_digest !== expected.delegationDigest) {
     return { valid: false, reason: 'approval_delegation_mismatch' };
   }
-  if (expected.docSha256 && attestation.doc_sha256 !== expected.docSha256) {
-    return { valid: false, reason: 'approval_doc_sha256_mismatch' };
-  }
   if (!HEX_SHA256_RE.test(attestation.doc_sha256)) {
     return { valid: false, reason: 'invalid_approval_doc_sha256' };
+  }
+  if (!expected.docSha256) {
+    return { valid: false, reason: 'missing_expected_doc_sha256' };
+  }
+  if (attestation.doc_sha256 !== expected.docSha256) {
+    return { valid: false, reason: 'approval_doc_sha256_mismatch' };
+  }
+  if (typeof attestation.approved_at !== 'number' || !Number.isFinite(attestation.approved_at) || attestation.approved_at <= 0) {
+    return { valid: false, reason: 'invalid_approval_timestamp' };
+  }
+  const nowSec = expected.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAgeSec = expected.maxAgeSec ?? 86_400;
+  if (attestation.approved_at > nowSec + 300) {
+    return { valid: false, reason: 'approval_timestamp_in_future' };
+  }
+  if (nowSec - attestation.approved_at > maxAgeSec) {
+    return { valid: false, reason: 'approval_expired' };
   }
   try {
     const pubJwk = publicJwkFromDidJwk(attestation.approved_by_did);
@@ -784,6 +812,8 @@ export async function verifyDelegatedActorForEnvelope(params: {
   subkey: ManifestSigningKey;
   payload: unknown;
   docSha256?: string;
+  envelopeBytesLen?: number;
+  blobSizeBytes?: number;
   senderManifest: EndpointManifest;
   recipientSubmissionPolicy?: SubmissionPolicy;
   requiredAction?: DelegationScope;
@@ -809,12 +839,19 @@ export async function verifyDelegatedActorForEnvelope(params: {
   if (params.recipientSubmissionPolicy?.allow_delegated_agents === false) {
     throw new Error('Recipient submission_policy disallows delegated AI agent submissions');
   }
-  const payloadKind = typeof payloadObj?.kind === 'string' ? payloadObj.kind : undefined;
+  const payloadKind = typeof payloadObj?.kind === 'string' && payloadObj.kind.trim()
+    ? payloadObj.kind.trim()
+    : undefined;
   if (
-    payloadKind
-    && params.recipientSubmissionPolicy?.blocked_agent_payload_kinds?.includes(payloadKind)
+    params.recipientSubmissionPolicy?.blocked_agent_payload_kinds
+    && params.recipientSubmissionPolicy.blocked_agent_payload_kinds.length > 0
   ) {
-    throw new Error(`Payload kind "${payloadKind}" is blocked for delegated agents by recipient policy`);
+    if (!payloadKind) {
+      throw new Error('Delegated agent payload missing required kind under blocked_agent_payload_kinds policy');
+    }
+    if (params.recipientSubmissionPolicy.blocked_agent_payload_kinds.includes(payloadKind)) {
+      throw new Error(`Payload kind "${payloadKind}" is blocked for delegated agents by recipient policy`);
+    }
   }
 
   // Delegated agent subkeys MUST include a valid ActorClaim and AgentDelegationCredential.
@@ -870,12 +907,31 @@ export async function verifyDelegatedActorForEnvelope(params: {
   }
 
   if (
-    payloadKind
-    && verifiedDelegation.constraints?.allowed_payload_kinds
+    verifiedDelegation.constraints?.allowed_payload_kinds
     && verifiedDelegation.constraints.allowed_payload_kinds.length > 0
-    && !verifiedDelegation.constraints.allowed_payload_kinds.includes(payloadKind)
   ) {
-    throw new Error(`Payload kind "${payloadKind}" is not permitted by AgentDelegationCredential constraints`);
+    if (!payloadKind || !verifiedDelegation.constraints.allowed_payload_kinds.includes(payloadKind)) {
+      throw new Error(`Payload kind "${String(payloadKind)}" is not permitted by AgentDelegationCredential constraints`);
+    }
+  }
+
+  if (
+    verifiedDelegation.constraints?.max_envelope_bytes !== undefined
+    && params.envelopeBytesLen !== undefined
+    && params.envelopeBytesLen > verifiedDelegation.constraints.max_envelope_bytes
+  ) {
+    throw new Error(
+      `Envelope size ${params.envelopeBytesLen} exceeds delegated max_envelope_bytes (${verifiedDelegation.constraints.max_envelope_bytes})`,
+    );
+  }
+  if (
+    verifiedDelegation.constraints?.max_blob_bytes !== undefined
+    && params.blobSizeBytes !== undefined
+    && params.blobSizeBytes > verifiedDelegation.constraints.max_blob_bytes
+  ) {
+    throw new Error(
+      `Blob size ${params.blobSizeBytes} exceeds delegated max_blob_bytes (${verifiedDelegation.constraints.max_blob_bytes})`,
+    );
   }
 
   const requiresApproval = Boolean(
@@ -890,6 +946,7 @@ export async function verifyDelegatedActorForEnvelope(params: {
       recipientDid: params.recipientDid,
       docSha256: params.docSha256,
       delegationDigest: verifiedDelegation.digest,
+      nowSec: params.nowSec,
     });
     if (!approvalCheck.valid) {
       throw new Error(`Invalid human ApprovalAttestation: ${approvalCheck.reason ?? 'unknown'}`);

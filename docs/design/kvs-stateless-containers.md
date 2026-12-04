@@ -52,9 +52,8 @@ Cloudflare deployments achieve serverless persistence without a standing RDB via
   - `oid4vp_nonces` is never purged in `purge_expired`.
   - Synchronous `Mutex<Connection>` blocks Tokio worker threads; `axum::serve` lacks graceful shutdown.
   - Feature parity gaps vs. TS: Threads API missing, `/storage/buckets` is a `501` stub, `DELETE /blobs/{blob_id}` missing, issuer-backed OID4VP verification missing.
-- **Existing Firestore adapter ([`deploy/firebase/firestore-delivery-store.ts`](../../deploy/firebase/firestore-delivery-store.ts))**:
-  - `putManifest`, `consumeChallenge`, `putEnvelopes`, `appendMessage`, `reserveBlob`, and `ackRecipient` do not run inside `runTransaction` (TOCTOU races).
-  - `StorageRecordStore` not wired, fallback blob bytes stored in an in-memory `Map`, relies on `array-contains` and full owner queries.
+- **Legacy Firebase Functions adapter (removed)**:
+  - The legacy `deploy/firebase/firestore-delivery-store.ts` / `firebase.json` adapter lacked transactional `runTransaction` guards (TOCTOU races), stored fallback blobs in an in-memory `Map`, and relied on `array-contains`. It has been removed and consolidated onto the stateless KVS Firestore drivers (`worker/firestore-kv.ts` and `crates/send-relay-bin/src/firestore_kv.rs`) deployed on Cloud Run (`deploy/gcp/`).
 
 ---
 
@@ -71,9 +70,9 @@ Every cloud container deployment (Node and Rust) conforms to this contract. Loca
 5. **Realtime Delivery Boundary (Profile B)**:
    - Cluster-wide notifications rely on **Web Push / CloudEvents Webhook + `GET /inbox` polling**.
    - `GET /inbox/stream` (SSE / WebSocket) and `POST /inbox/ephemeral` default to best-effort intra-instance fanout; cross-instance live streaming and WebRTC signaling are enabled only when an optional Pub/Sub backend (e.g., Valkey / Redis) is configured.
-6. **Minimal Container Images**:
-   - Node containers pin Node 22 LTS with zero runtime dependencies (or strictly separated cloud SDKs / direct REST).
-   - Rust containers ship as statically linked binaries with `rustls` on distroless/scratch non-root images.
+6. **Minimal Digest-Pinned Container Images**:
+   - Node container ([`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)): digest-pinned `node:25-alpine` (`USER node`, zero runtime npm dependencies; compatible with `package.json` Node 22+ baseline).
+   - Rust container ([`deploy/rust/Dockerfile`](../../deploy/rust/Dockerfile)): digest-pinned `debian:bookworm-slim` (`USER send`, `rustls`, `ca-certificates`); distroless/scratch static builds remain an optional hardening profile for TEE deployments.
 
 ---
 
@@ -170,15 +169,15 @@ To keep the protocol's one-shot COSE ceiling (`512 KiB` binary / `700 KiB` `sdd1
 ## 6. Five-Cloud Rollout Plan (In Priority Order)
 
 ### 6.1 Phase 1 (Reference Implementation): Google Cloud
-- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node 22 and Rust distroless verified).
+- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node `node:25-alpine` and Rust `debian:bookworm-slim` verified, deployed by immutable `@sha256:` image digest).
 - **KVS**: **Cloud Firestore (Native Mode)** using a single collection `sdd_kv`.
   - Document ID: `${encodeKey(pk)}__${encodeKey(sk)}`.
   - Fields: `{ pk, sk, rev, val, expireAt? }`.
-  - **Only one composite index**: `(pk ASC, sk ASC)`, and **one TTL policy** on `expireAt`.
+  - **Two composite indexes** ([`deploy/gcp/firestore.indexes.json`](../../deploy/gcp/firestore.indexes.json)): `(pk ASC, sk ASC)` and `(pk ASC, sk DESC)`, plus **one TTL policy** on `expireAt`.
   - All conditional ops (`put_if_absent`, `compare_and_swap`, `get_and_delete`, `atomic_add_bounded`) run inside Firestore transactions (`runTransaction` / REST `beginTransaction` + `commit`).
   - Rust connects via lightweight Firestore REST API v1 + GCP metadata server OAuth2 tokens (avoiding heavy gRPC stacks).
 - **Object Storage**: **GCS** via S3-compatible XML API + HMAC credentials, reusing existing SigV4 presign/multipart code.
-- **Secrets & Maintenance**: Secret Manager + Cloud Scheduler calling `POST /internal/maintenance/storage` with Cloud Run OIDC IAM authentication.
+- **Secrets & Maintenance**: Secret Manager + Cloud Scheduler calling `POST /internal/maintenance/storage` with Cloud Run OIDC IAM authentication (`--oidc-service-account-email`).
 
 ### 6.2 Phase 2: AWS
 - **Compute**: ECS Fargate / App Runner / Lambda Web Adapter.
@@ -220,29 +219,29 @@ While COSE E2EE already hides document contents and blob ciphertexts from cloud 
 | **3. Blind Directory & OID4VP verifier** | Host-side authz bypass or scraping of `vp_token` identity claims from memory/logs | Hardware measurement attests verifier integrity and isolates PII verification from cloud infrastructure (Sovereign Cloud requirements) |
 
 ### 7.2 Why Rust (`send-relay-bin`)
-- **Minimal TCB**: A statically linked Rust binary + `rustls` on distroless/scratch minimizes attack surface and image measurement compared to a Node.js/V8 runtime.
+- **Minimal TCB**: A compiled Rust binary + `rustls` on minimal non-root images (`debian:bookworm-slim` default; optional distroless/scratch for TEE) minimizes attack surface and image measurement compared to a Node.js/V8 runtime.
 - **Deterministic zeroization**: `zeroize` / `ZeroizeOnDrop` deterministically wipes decrypted S3 credentials, signing keys, and OID4VP claims upon drop (impossible to guarantee in garbage-collected runtimes).
 - **End-to-end verifiable stack**: Connects existing **Lean 4 proofs → SLSA Build Level 3 → CycloneDX SBOM/CBOM → PQC (X-Wing) COSE** directly to **TEE Remote Attestation**.
 
 ### 7.3 Architecture Integration (Same Binary for Standard & TEE)
-1. **Baseline hardening (always on)**: `ZeroizeOnDrop` for secrets, non-root read-only distroless/scratch image, strict no-secret/no-PII logging.
+1. **Baseline hardening (always on)**: `ZeroizeOnDrop` for secrets, digest-pinned non-root image, strict no-secret/no-PII logging.
 2. **Attestation-gated key release (`TEE_KEY_PROVIDER`)**: Targeting **Google Confidential Space / Confidential GKE** first, the Rust binary presents its TEE OIDC attestation token to Workload Identity Federation, which releases Cloud KMS decryption access for `S3_CUSTOM_STORAGE_KEY` and wrapped `relaySigningKey` only when the image digest matches a signed SLSA L3 release and debug mode is disabled.
-3. **Remote Attestation endpoint (optional extension)**: When TEE mode is enabled, `GET /api/delivery/v1/attestation?nonce=<hex>` returns the hardware Quote (SEV-SNP / TDX) binding `report_data = SHA-256("sorane.relay.attestation.v1" || relay_issuer_did || nonce)`, allowing clients to verify both hardware authenticity and binary provenance before trusting receipts or registering custom S3 buckets.
+3. **Remote Attestation endpoint (optional extension)**: When TEE mode is enabled, `GET /api/delivery/v1/attestation?nonce=<hex>` returns the hardware Quote (SEV-SNP / TDX) binding `report_data = SHA-256("sorane.relay.attestation.v1:" || relay_issuer_did || ":" || nonce)` (delimiter-free nonce, matching [`crates/send-relay-core/src/tee.rs`](../../crates/send-relay-core/src/tee.rs) and [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean)), allowing clients to verify both hardware authenticity and binary provenance before trusting receipts or registering custom S3 buckets.
 4. **TLS termination scope**: Behind managed LBs (such as Cloud Run), TLS terminates at the LB so TEE protects keys, verifier logic, and in-memory claims while HTTP metadata transits the LB. Tenants requiring TEE-terminated TLS to protect traffic metadata can deploy the same binary on Confidential VM / Confidential GKE (or AWS Nitro Enclaves) with direct `rustls` TLS termination.
 
 ---
 
 ## 8. Implementation Status and Verification
 
-All phases (Phases 0–3, Lean 4 formal proofs, and the zero-cost Google Cloud Run deployment kit) are implemented:
+All phases (Phases 0–3, full Rust ↔ TS relay parity, Lean 4 formal proofs, and the zero-cost Google Cloud Run deployment kit) are implemented:
 
-1. **Phase 0 — Core statelessness & bug fixes (TS + Rust) — Completed (PR #23)**: Externalized sessions, `jti`, and rate limiting from TS/Rust cores; brought Rust to feature parity (Threads, Custom Storage, `DELETE /blobs/{blob_id}`, delegated session persistence, `zeroize`, graceful shutdown) and fixed SQLite/Node bugs (`busy_timeout`, `blob_data` leak, `oid4vp_nonces` TTL, `X-Forwarded-Proto`, inbox/thread caps).
-2. **Phase 1 — Google Cloud reference implementation (Node + Rust + Firestore + GCS) — Completed (PR #23, #26)**: Implemented `KvBackend`, shared `KvRelayStore` ([`worker/kvs-store.ts`](../../worker/kvs-store.ts), [`crates/send-relay-core/src/kvs.rs`](../../crates/send-relay-core/src/kvs.rs)), Firestore REST transactional driver ([`worker/firestore-kv.ts`](../../worker/firestore-kv.ts), [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)), S3-compatible `ObjectStore`, `POST /internal/maintenance/storage`, and the free-tier Cloud Run deployment script ([`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh), [`deploy/gcp/README.md`](../../deploy/gcp/README.md)).
+1. **Phase 0 — Core statelessness & Rust/TS parity — Completed**: Externalized sessions, `jti`, and rate limiting from TS/Rust cores; brought Rust (`crates/send-relay-bin`) to full parity with the TS relay & OpenAPI (Threads, server-side S3 multipart, custom `/storage/buckets` CRUD, real SD-JWT OID4VP verification, `/accounts/*`, CORS, `SHA-256` fallback blob verification, `DELETE /blobs/{blob_id}`, delegated session persistence, `zeroize`, graceful shutdown) and fixed SQLite/Node bugs (`busy_timeout`, `blob_data` leak, `oid4vp_nonces` TTL, `X-Forwarded-Proto`, inbox/thread caps).
+2. **Phase 1 — Google Cloud reference implementation (Node + Rust + Firestore + GCS) — Completed (PR #23, #26)**: Implemented `KvBackend`, shared `KvRelayStore` ([`worker/kvs-store.ts`](../../worker/kvs-store.ts), [`crates/send-relay-core/src/kvs.rs`](../../crates/send-relay-core/src/kvs.rs)), Firestore REST transactional driver ([`worker/firestore-kv.ts`](../../worker/firestore-kv.ts), [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)), S3-compatible `ObjectStore`, `POST /internal/maintenance/storage`, and the free-tier Cloud Run deployment script with OIDC Scheduler auth and digest-pinned deployment ([`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh), [`deploy/gcp/README.md`](../../deploy/gcp/README.md)). Removed the legacy `deploy/firebase/` adapter.
 3. **Phase 2 — Rust Confidential Computing (Google first) — Completed (PR #23, #25)**: Implemented Google Confidential Space Unix-socket OIDC attestation, Cloud KMS + STS WIF secret unwrap (`ZeroizedSecret`), and `GET /api/delivery/v1/attestation` in [`crates/send-relay-core/src/tee.rs`](../../crates/send-relay-core/src/tee.rs) and [`crates/send-relay-bin/src/tee_gcp.rs`](../../crates/send-relay-bin/src/tee_gcp.rs).
 4. **Phase 3 — Rollout to remaining 4 clouds (Node + Rust) — Completed (PR #25 + native Rust TLS/RSA parity)**:
    - **AWS**: SigV4 DynamoDB driver ([`worker/dynamodb-kv.ts`](../../worker/dynamodb-kv.ts), [`crates/send-relay-bin/src/dynamodb_kv.rs`](../../crates/send-relay-bin/src/dynamodb_kv.rs)) + [`deploy/aws/dynamodb-table.json`](../../deploy/aws/dynamodb-table.json).
    - **Sakura / generic**: Valkey Lua driver ([`worker/valkey-kv.ts`](../../worker/valkey-kv.ts), [`crates/send-relay-bin/src/valkey_kv.rs`](../../crates/send-relay-bin/src/valkey_kv.rs) — both Node and Rust support plain TCP and native `valkeys://` TLS) + [`deploy/sakura/valkey.conf`](../../deploy/sakura/valkey.conf).
    - **OCI**: OCI NoSQL driver ([`worker/oci-nosql-kv.ts`](../../worker/oci-nosql-kv.ts), [`crates/send-relay-bin/src/oci_nosql_kv.rs`](../../crates/send-relay-bin/src/oci_nosql_kv.rs) — both Node and Rust support native RSA-SHA256 HTTP Signatures and Bearer/sidecar auth) + [`deploy/oci/nosql-table.ddl`](../../deploy/oci/nosql-table.ddl).
    - **Azure**: Cosmos DB Serverless driver ([`worker/cosmos-kv.ts`](../../worker/cosmos-kv.ts), [`crates/send-relay-bin/src/cosmos_kv.rs`](../../crates/send-relay-bin/src/cosmos_kv.rs)) + Azure Blob Storage adapter ([`worker/azure-blob-store.ts`](../../worker/azure-blob-store.ts), [`crates/send-relay-bin/src/azure_blob_store.rs`](../../crates/send-relay-bin/src/azure_blob_store.rs)) + [`deploy/azure/cosmos-container.json`](../../deploy/azure/cosmos-container.json).
-5. **Verification — Completed**: Conformance and Node ↔ Rust cross-runtime interoperability tests cover all five clouds ([`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs), [`test/kvs-aws-dynamodb-and-tee.test.mjs`](../../test/kvs-aws-dynamodb-and-tee.test.mjs), [`test/kvs-multicloud-sakura-oci-azure.test.mjs`](../../test/kvs-multicloud-sakura-oci-azure.test.mjs), plus Rust in-process mock server tests). [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) machine-checks 11 theorems with zero `sorry` in CI (`delivery-formal.yml`).
+5. **Verification — Completed**: Conformance and Node ↔ Rust cross-runtime interoperability tests cover all five clouds ([`test/kvs-stateless-containers.test.mjs`](../../test/kvs-stateless-containers.test.mjs), [`test/kvs-aws-dynamodb-and-tee.test.mjs`](../../test/kvs-aws-dynamodb-and-tee.test.mjs), [`test/kvs-multicloud-sakura-oci-azure.test.mjs`](../../test/kvs-multicloud-sakura-oci-azure.test.mjs), plus Rust in-process mock server tests). [`DeliverySpec/KvsStateless.lean`](../formal/delivery/DeliverySpec/KvsStateless.lean) machine-checks 12 theorems (including concrete `Digest32` and delimiter-aware key/TEE `report_data` proofs) with zero `sorry`/`axiom` in CI (`delivery-formal.yml`).
 

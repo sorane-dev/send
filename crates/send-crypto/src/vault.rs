@@ -7,7 +7,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use hmac::{Hmac, Mac};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroize;
@@ -18,6 +17,7 @@ pub const VAULT_SCHEMA_V1: &str = "sorane.send.vault.v1";
 /// OWASP 2023+ recommendation for PBKDF2-HMAC-SHA256.
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 600_000;
 const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncryptedVaultEnvelope {
@@ -70,7 +70,7 @@ pub fn encrypt_vault_bytes(
     encrypt_vault_bytes_with_iterations(plaintext, passphrase, DEFAULT_PBKDF2_ITERATIONS)
 }
 
-/// Encrypts plaintext bytes with an explicit PBKDF2 iteration count (minimum 100,000).
+/// Encrypts plaintext bytes with an explicit PBKDF2 iteration count (`100_000..=2_000_000`).
 pub fn encrypt_vault_bytes_with_iterations(
     plaintext: &[u8],
     passphrase: &str,
@@ -81,15 +81,15 @@ pub fn encrypt_vault_bytes_with_iterations(
             "vault passphrase must not be empty".into(),
         ));
     }
-    if iterations < MIN_PBKDF2_ITERATIONS {
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
         return Err(CoseError::Malformed(format!(
-            "PBKDF2 iterations must be at least {MIN_PBKDF2_ITERATIONS}"
+            "PBKDF2 iterations must be within {MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS}"
         )));
     }
     let mut salt = [0u8; 32];
-    OsRng.fill_bytes(&mut salt);
+    getrandom::fill(&mut salt).expect("OS randomness unavailable");
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).expect("OS randomness unavailable");
 
     let mut key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, iterations);
     let aad = vault_aad(VAULT_SCHEMA_V1, "PBKDF2-HMAC-SHA256", iterations, &salt);
@@ -134,9 +134,9 @@ pub fn decrypt_vault_bytes(
             env.kdf
         )));
     }
-    if env.iterations < MIN_PBKDF2_ITERATIONS {
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&env.iterations) {
         return Err(CoseError::Malformed(format!(
-            "vault PBKDF2 iterations below minimum ({MIN_PBKDF2_ITERATIONS})"
+            "vault PBKDF2 iterations out of allowed range ({MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS})"
         )));
     }
     let salt = Base64UrlUnpadded::decode_vec(&env.salt)
@@ -188,5 +188,18 @@ mod tests {
         let mut tampered = env.clone();
         tampered.iterations += 1;
         assert!(decrypt_vault_bytes(&tampered, "correct-horse-battery").is_err());
+
+        // Excessive iterations rejected immediately on both encrypt & decrypt (CPU DoS protection)
+        assert!(
+            encrypt_vault_bytes_with_iterations(
+                secret,
+                "correct-horse-battery",
+                MAX_PBKDF2_ITERATIONS + 1
+            )
+            .is_err()
+        );
+        let mut dos_env = env;
+        dos_env.iterations = MAX_PBKDF2_ITERATIONS + 1;
+        assert!(decrypt_vault_bytes(&dos_env, "correct-horse-battery").is_err());
     }
 }

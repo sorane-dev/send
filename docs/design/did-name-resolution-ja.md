@@ -137,12 +137,12 @@ flowchart LR
 
 ### 6.1 永続ストア構成（4 系統）
 
-`DeliveryRelayStore`（`bindAlias`, `getAliasBinding`, `deleteAliasBinding`）は以下の 4 実装すべてで共通化されている。
+`DeliveryRelayStore`（`bindAlias`, `getAliasBinding`, `deleteAliasBinding`）は以下の 4 系統すべてで共通化されている（旧 Firebase Functions アダプタ `deploy/firebase/` は廃止され、ステートレス KVS へ一本化）。
 
-- **In-Memory（テスト・デフォルト）**: [`worker/delivery-relay.ts`](../../worker/delivery-relay.ts)
+- **In-Memory（テスト・デフォルト）**: [`worker/delivery-relay.ts`](../../worker/delivery-relay.ts) / [`crates/send-relay-core/src/store.rs`](../../crates/send-relay-core/src/store.rs)
 - **Cloudflare Durable Object SQLite**: [`worker/index.ts`](../../worker/index.ts)（`delivery_aliases` テーブル、`alias:<aliasKey>` シャード）
-- **Firebase Firestore**: [`deploy/firebase/firestore-delivery-store.ts`](../../deploy/firebase/firestore-delivery-store.ts)（`sdd_aliases` コレクション）
-- **Container `node:sqlite`**: [`deploy/container/server.mjs`](../../deploy/container/server.mjs)（`delivery_aliases` テーブル）
+- **5 クラウドステートレス KVS（Cloud Run + Firestore / DynamoDB / Valkey / OCI NoSQL / Cosmos DB）**: [`worker/kvs-store.ts`](../../worker/kvs-store.ts)・[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts) および Rust [`crates/send-relay-core/src/kvs.rs`](../../crates/send-relay-core/src/kvs.rs)・[`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)（`alias#<b64u(alias_key)>`）
+- **Container `node:sqlite` / Rust SQLite**: [`deploy/container/server.mjs`](../../deploy/container/server.mjs) / [`crates/send-relay-bin/src/sqlite_store.rs`](../../crates/send-relay-bin/src/sqlite_store.rs)（`delivery_aliases` テーブル）
 
 ---
 
@@ -152,7 +152,7 @@ flowchart LR
 - **Step 1（表記揺らぎ正規化・ブラインド導出）**:
   - [`protocol/alias-normalization.ts`](../../protocol/alias-normalization.ts) / [`protocol/alias-resolver.ts`](../../protocol/alias-resolver.ts)
 - **Step 2（Relay API & 永続ストア）**:
-  - [`worker/delivery-relay.ts`](../../worker/delivery-relay.ts) / [`worker/index.ts`](../../worker/index.ts) / [`deploy/firebase/firestore-delivery-store.ts`](../../deploy/firebase/firestore-delivery-store.ts) / [`deploy/container/server.mjs`](../../deploy/container/server.mjs)
+  - [`worker/delivery-relay.ts`](../../worker/delivery-relay.ts) / [`worker/index.ts`](../../worker/index.ts) / [`worker/kvs-store.ts`](../../worker/kvs-store.ts) / [`worker/firestore-kv.ts`](../../worker/firestore-kv.ts) / [`deploy/container/server.mjs`](../../deploy/container/server.mjs) / [`crates/send-relay-bin/src/router.rs`](../../crates/send-relay-bin/src/router.rs)
 - **Step 3（Vault TOFU キャッシュ & 名寄せ統合）**:
   - [`protocol/alias-vault.ts`](../../protocol/alias-vault.ts) / [`www/sorane-delivery-bridge.js`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/www/sorane-delivery-bridge.js) / [`protocol/delivery-ui.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/www/spot/delivery-ui.ts)
 - **検証テスト**:

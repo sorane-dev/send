@@ -461,6 +461,12 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   margin-bottom: 0.25rem;
   font-weight: 600;
 }
+.mt-sm { margin-top: 0.45rem; }
+.mt-md { margin-top: 0.65rem; }
+.mt-lg { margin-top: 0.75rem; }
+.empty-list-note { padding: 1rem; }
+.trust-pill.trust-verified { color: var(--ok); }
+.trust-pill.trust-warn { color: var(--danger); }
 
 /* Messenger × Wallet Navigation & Panels */
 .mode-tabs {
@@ -775,6 +781,15 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   border-color: rgba(244, 63, 94, 0.45);
   background: rgba(244, 63, 94, 0.08);
 }
+.flex-1 { flex: 1; }
+.mt-xs { margin-top: 0.45rem; }
+.mt-md { margin-top: 0.75rem; }
+.mb-md { margin-bottom: 0.75rem; }
+.text-ok { color: var(--ok); }
+.text-soft { opacity: 0.85; }
+.fw-600 { font-weight: 600; }
+.inline-reveal { display: inline-flex; align-items: center; gap: 0.35rem; }
+.id-card-mynumber-top { display: flex; justify-content: space-between; align-items: center; }
 
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; }

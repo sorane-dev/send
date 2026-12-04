@@ -376,7 +376,7 @@ const opened = await openDeliveryEnvelope(inJson.items[0].envelope, {
   recipientDid: input.ts_did,
   expectedSenderDid: input.rust_did,
 });
-assert.equal(opened.payload.body.text, input.msg_rust_to_ts);
+assert.equal(opened.payload.text ?? opened.payload.body?.text, input.msg_rust_to_ts);
 
 const recVc = await issueRecipientReceiptCredential({
   envelopeId: inJson.items[0].envelope_id,
@@ -414,7 +414,7 @@ const sealedToRust = await sealDeliveryEnvelope({
   contentType: 'text/plain; charset=utf-8',
   payload: {
     kind: 'text',
-    body: { type: 'text', text: input.msg_ts_to_rust },
+    text: input.msg_ts_to_rust,
   },
 });
 const delivRes = await deliverEnvelopeToRelays(rustManifest, sealedToRust, {
@@ -489,7 +489,7 @@ const opened = await openDeliveryEnvelope(json.items[0].envelope, {
   recipientDid: input.ts_did,
   expectedSenderDid: input.go_did,
 });
-assert.equal(opened.payload.body.text, input.expected_text);
+assert.equal(opened.payload.text ?? opened.payload.body?.text, input.expected_text);
 
 const ackHdr = await buildChallengeHeaders(input.ts_sign_priv, input.ts_sign_pub, base);
 const ackRes = await fetch(base + '/inbox/ack', {
@@ -506,7 +506,7 @@ const sealed = await sealDeliveryEnvelope({
   recipientManifest: goMan,
   docId: 'doc-ts-to-go',
   contentType: 'text/plain; charset=utf-8',
-  payload: { kind: 'text', body: { type: 'text', text: 'Hello Go from TS!' } },
+  payload: { kind: 'text', text: 'Hello Go from TS!' },
 });
 const deliv = await deliverEnvelopeToRelays(goMan, sealed, {
   binary: false,

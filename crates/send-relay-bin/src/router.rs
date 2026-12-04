@@ -3,8 +3,9 @@
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -13,21 +14,23 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use send_crypto::cose::{
-    Es256SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_key_succession,
-    verify_signed_manifest,
+    Es256SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_es256_jwk,
+    verify_key_succession, verify_signed_manifest,
 };
 use send_crypto::delegation::{compute_effective_scopes, verify_delegation_credential};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
-use send_crypto::sigv4::{S3PresignConfig, presign_s3_url};
-use send_relay_core::directory::{is_blind_alias, is_reserved_alias_prefix, normalize_alias_key};
-use send_relay_core::ssrf::validate_notification_url;
+use send_crypto::sigv4::{S3PresignConfig, presign_s3_url, sign_s3_request_with_query};
+use send_relay_core::directory::{
+    is_blind_alias, normalize_alias_key, verify_oid4vp_kb_jwt_strict,
+};
+use send_relay_core::ssrf::{resolve_and_validate_https_url, validate_notification_url};
 use send_relay_core::store::{
-    AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobOutcome, CHALLENGE_TTL_MS,
-    DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryThreadMessage,
+    AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobOutcome,
+    CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryThreadMessage,
     DeliveryThreadMessageKind, DeliveryThreadRecord, DeliveryThreadStatus, INBOX_PAGE_SIZE,
     MAX_COSE_BINARY_BYTES, MAX_ENVELOPES_PER_BUCKET, MAX_FALLBACK_BLOB_BYTES,
     MAX_PRESIGN_BLOB_BYTES, MAX_THREAD_PARTICIPANTS, NotificationChannel, NotificationSubscription,
-    RelayStore, ThreadAppendOutcome, ThreadCreateOutcome,
+    RelayStore, StorageBucketRecord, StoreError, ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use send_relay_core::stream::{StreamEvent, StreamHub};
 use send_relay_core::tee::TeeAttestationProvider;
@@ -35,7 +38,7 @@ use send_relay_core::verify_challenge_credentials;
 use send_types::{
     AgentDelegationCredential, AliasAttestation, AliasBindingRecord, BlobId, DelegationScope,
     DeliveryReceiptCredential, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeyHash,
-    KeySuccessionCert, TrustLevel,
+    KeySuccessionCert, PublicJwk, TrustLevel,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -45,6 +48,11 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_stream::wrappers::ReceiverStream;
+
+const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 64;
+const MAX_MULTIPART_PARTS: u32 = 10_000;
+const MAX_ACK_ITEMS: usize = 50;
+const MAX_SUCCESSION_ALIASES: usize = 64;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -58,12 +66,28 @@ pub struct AppState {
     pub notification_hosts: HashSet<String>,
 }
 
+pub fn default_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("build relay reqwest client")
+}
+
 #[derive(Clone)]
 pub struct RouterOptions {
     pub storage_kind: String,
     pub immutable: bool,
     pub maintenance_auth_token: Option<String>,
     pub tee_provider: Option<Arc<dyn TeeAttestationProvider>>,
+    pub tenant_auth_tokens: HashMap<String, String>,
+    pub trusted_issuer_jwks: HashMap<String, Vec<PublicJwk>>,
+    pub allowed_git_hosts: HashSet<String>,
+    pub oidc_audience: Option<String>,
+    pub rate_limit_per_min: u32,
+    pub trust_proxy: bool,
+    pub http_client: reqwest::Client,
 }
 
 impl Default for RouterOptions {
@@ -73,6 +97,16 @@ impl Default for RouterOptions {
             immutable: false,
             maintenance_auth_token: None,
             tee_provider: None,
+            tenant_auth_tokens: HashMap::new(),
+            trusted_issuer_jwks: HashMap::new(),
+            allowed_git_hosts: ["github.com", "gitlab.com"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            oidc_audience: None,
+            rate_limit_per_min: 120,
+            trust_proxy: false,
+            http_client: default_http_client(),
         }
     }
 }
@@ -149,9 +183,8 @@ fn now_iso(ms: u64) -> String {
 }
 
 fn random_hex(bytes_len: usize) -> String {
-    use rand_core::{OsRng, RngCore};
     let mut buf = vec![0u8; bytes_len];
-    OsRng.fill_bytes(&mut buf);
+    getrandom::fill(&mut buf).expect("OS randomness unavailable");
     hex::encode(buf)
 }
 
@@ -170,6 +203,87 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
+    if trust_proxy {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return cf.to_owned();
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            && let Some(rightmost) = xff.split(',').map(str::trim).rfind(|s| !s.is_empty())
+        {
+            return rightmost.to_owned();
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.to_owned();
+        }
+    }
+    "direct".to_owned()
+}
+
+async fn check_rate_limit(
+    state: &AppState,
+    limiter: &RateLimiter,
+    opts: &RouterOptions,
+    key: &str,
+    now_ms: u64,
+) -> Result<(), Response> {
+    if !limiter.allow(key, now_ms) {
+        return Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+        ));
+    }
+    match state
+        .store
+        .admit_rate_limit(key, opts.rate_limit_per_min, now_ms)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(err_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+        )),
+        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+    }
+}
+
+async fn cors_and_security_headers(req: HttpRequest<axum::body::Body>, next: Next) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = resp.headers_mut();
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-recipients, x-delivery-oid4vp, x-delivery-oid4vp-nonce, x-delivery-oid4vp-kb-jwt",
+        ),
+    );
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
 async fn authenticate_headers(
@@ -197,14 +311,22 @@ async fn authenticate_headers(
                 Ok(m) => m,
                 Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
             };
-            let active = manifest.as_ref().and_then(|m| {
+            let Some(active) = manifest.as_ref().and_then(|m| {
                 m.signing_keys.iter().find(|sk| {
                     sk.id == sess.signing_key_id
                         && sk.actor_did.as_ref().is_none_or(|ad| ad == &sess.actor_did)
                         && sk.expires_at.is_none_or(|exp| exp > now_sec)
                 })
-            });
-            if active.is_none() {
+            }) else {
+                let _ = state.store.delete_delegated_session(token).await;
+                return Err(err_json(StatusCode::UNAUTHORIZED, "delegation_revoked"));
+            };
+            let sess_scopes_vec: Vec<DelegationScope> = sess.scopes.iter().copied().collect();
+            let live_scopes: HashSet<DelegationScope> =
+                compute_effective_scopes(active.scopes.as_deref(), &sess_scopes_vec)
+                    .into_iter()
+                    .collect();
+            if live_scopes.is_empty() {
                 let _ = state.store.delete_delegated_session(token).await;
                 return Err(err_json(StatusCode::UNAUTHORIZED, "delegation_revoked"));
             }
@@ -215,7 +337,7 @@ async fn authenticate_headers(
                     actor_did: sess.actor_did,
                     actor_bucket: sess.actor_bucket,
                     delegation_digest: sess.delegation_digest,
-                    scopes: sess.scopes,
+                    scopes: live_scopes,
                 }),
             });
         }
@@ -285,9 +407,18 @@ struct AttestationQuery {
 
 async fn get_attestation(
     State(state): State<AppState>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Query(q): Query<AttestationQuery>,
 ) -> Response {
+    let ms = now_ms();
+    let ip = extract_client_ip(&headers, opts.trust_proxy);
+    if let Err(r) =
+        check_rate_limit(&state, &limiter, &opts, &format!("attestation:{ip}"), ms).await
+    {
+        return r;
+    }
     let Some(ref provider) = opts.tee_provider else {
         return err_json(StatusCode::NOT_FOUND, "tee_attestation_not_enabled");
     };
@@ -301,7 +432,7 @@ async fn get_attestation(
         return err_json(StatusCode::BAD_REQUEST, "invalid_attestation_nonce");
     }
     match provider
-        .attest(state.relay_key.did.as_str(), nonce, now_ms())
+        .attest(state.relay_key.did.as_str(), nonce, ms)
         .await
     {
         Ok(report) => Json(report).into_response(),
@@ -388,11 +519,22 @@ struct ChallengeQuery {
 async fn get_challenge(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<RateLimiter>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Query(q): Query<ChallengeQuery>,
 ) -> Response {
     let ms = now_ms();
-    if !limiter.allow(&format!("challenge:{}", q.recipient_bucket), ms) {
-        return err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded");
+    let ip = extract_client_ip(&headers, opts.trust_proxy);
+    if let Err(r) = check_rate_limit(
+        &state,
+        &limiter,
+        &opts,
+        &format!("challenge:{ip}:{}", q.recipient_bucket),
+        ms,
+    )
+    .await
+    {
+        return r;
     }
     let nonce = random_hex(16);
     let exp = ms + CHALLENGE_TTL_MS;
@@ -581,6 +723,7 @@ async fn post_auth_session(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
     Json(serde_json::json!({
+        "ok": true,
         "token": token,
         "did": did,
         "recipient_bucket": bucket,
@@ -604,6 +747,23 @@ async fn put_manifest(
     if actual_hash != key_hash {
         return err_json(StatusCode::BAD_REQUEST, "key_hash_mismatch");
     }
+    if let Ok(Some(existing)) = state.store.get_manifest(&key_hash).await {
+        if existing.subject_did != manifest.subject_did {
+            return err_json(StatusCode::FORBIDDEN, "existing_subject_did_mismatch");
+        }
+        if let Some(ref existing_succ) = existing.successor {
+            let same_succ = manifest.successor.as_ref().is_some_and(|s| {
+                s.old_did == existing_succ.old_did
+                    && s.new_did == existing_succ.new_did
+                    && s.issued_at == existing_succ.issued_at
+                    && s.old_sig == existing_succ.old_sig
+                    && s.new_sig == existing_succ.new_sig
+            });
+            if !same_succ {
+                return err_json(StatusCode::CONFLICT, "manifest_already_succeeded");
+            }
+        }
+    }
     match state.store.put_manifest(&key_hash, &manifest).await {
         Ok(true) => {
             Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
@@ -625,7 +785,11 @@ async fn get_manifest(State(state): State<AppState>, Path(key_hash): Path<KeyHas
 #[derive(Deserialize)]
 struct ManifestSuccessionReq {
     cert: KeySuccessionCert,
+    #[serde(default)]
+    old_manifest: Option<EndpointManifest>,
     new_manifest: EndpointManifest,
+    #[serde(default)]
+    alias_keys: Vec<String>,
 }
 
 async fn post_manifest_succeed(
@@ -645,27 +809,496 @@ async fn post_manifest_succeed(
     if req.new_manifest.subject_did != req.cert.new_did {
         return err_json(StatusCode::BAD_REQUEST, "new_did_mismatch");
     }
-    let sec = now_ms() / 1000;
+    let Ok(new_key_hash) = key_hash_from_did(&req.new_manifest.subject_did) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_new_did");
+    };
+    let ms = now_ms();
+    let sec = ms / 1000;
     if verify_signed_manifest(&req.new_manifest, sec).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest_signature");
     }
-    if let Ok(Some(existing)) = state.store.get_manifest(&key_hash).await
-        && existing.subject_did != req.cert.old_did
-        && existing.subject_did != req.cert.new_did
+    if req.alias_keys.len() > MAX_SUCCESSION_ALIASES {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_alias_keys");
+    }
+    if let Some(ref old_manifest) = req.old_manifest {
+        if verify_signed_manifest(old_manifest, sec).is_err() {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_old_manifest_signature");
+        }
+        if old_manifest.subject_did != req.cert.old_did {
+            return err_json(StatusCode::BAD_REQUEST, "old_manifest_did_mismatch");
+        }
+        if let Some(ref succ) = old_manifest.successor
+            && (succ.old_did != req.cert.old_did
+                || succ.new_did != req.cert.new_did
+                || succ.issued_at != req.cert.issued_at
+                || succ.old_sig != req.cert.old_sig
+                || succ.new_sig != req.cert.new_sig)
+        {
+            return err_json(StatusCode::BAD_REQUEST, "old_manifest_successor_mismatch");
+        }
+        match state.store.put_manifest(&key_hash, old_manifest).await {
+            Ok(true) => {}
+            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
+    }
+    match state
+        .store
+        .put_manifest(&new_key_hash, &req.new_manifest)
+        .await
     {
-        return err_json(StatusCode::FORBIDDEN, "existing_subject_did_mismatch");
+        Ok(true) => {}
+        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
-    match state.store.put_manifest(&key_hash, &req.new_manifest).await {
-        Ok(true) => Json(serde_json::json!({
-            "ok": true,
-            "key_hash": key_hash,
-            "new_did": req.cert.new_did,
-            "seq": req.new_manifest.seq,
-        }))
-        .into_response(),
-        Ok(false) => err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+
+    let mut migrated_aliases = Vec::new();
+    let mut seen_aliases = HashSet::new();
+    for raw_alias in &req.alias_keys {
+        let Some(norm) = normalize_alias_key(raw_alias) else {
+            continue;
+        };
+        if !seen_aliases.insert(norm.clone()) {
+            continue;
+        }
+        if let Ok(Some(mut existing)) = state.store.get_alias(&norm).await
+            && existing.key_hash == key_hash
+        {
+            existing.did = req.cert.new_did.clone();
+            existing.key_hash = new_key_hash;
+            existing.updated_at = ms;
+            if state.store.force_bind_alias(existing).await.is_ok() {
+                migrated_aliases.push(norm);
+            }
+        }
     }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "key_hash": key_hash,
+        "old_key_hash": key_hash,
+        "new_key_hash": new_key_hash,
+        "new_did": req.cert.new_did,
+        "seq": req.new_manifest.seq,
+        "new_seq": req.new_manifest.seq,
+        "migrated_aliases": migrated_aliases,
+    }))
+    .into_response()
+}
+
+struct VerifiedSdJwt {
+    issuer: String,
+    claims: serde_json::Map<String, serde_json::Value>,
+    kb_nonce: String,
+    credential_digest: String,
+}
+
+fn origin_from_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{host}:{p}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Some(origin)
+}
+
+fn verify_es256_jwt_with_jwks(
+    jwt: &str,
+    trusted_issuer_jwks: &HashMap<String, Vec<PublicJwk>>,
+    now_sec: u64,
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), &'static str> {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        return Err("malformed_jwt");
+    }
+    let header_bytes = Base64UrlUnpadded::decode_vec(parts[0]).map_err(|_| "malformed_jwt")?;
+    let payload_bytes = Base64UrlUnpadded::decode_vec(parts[1]).map_err(|_| "malformed_jwt")?;
+    let sig_bytes = Base64UrlUnpadded::decode_vec(parts[2]).map_err(|_| "malformed_jwt")?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| "malformed_jwt")?;
+    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err("unsupported_jwt_alg");
+    }
+    let payload_val: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_jwt")?;
+    let claims = payload_val.as_object().cloned().ok_or("malformed_jwt")?;
+    let iss = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .ok_or("missing_issuer")?
+        .to_owned();
+    let keys = trusted_issuer_jwks
+        .get(&iss)
+        .filter(|v| !v.is_empty())
+        .ok_or("untrusted_issuer")?;
+    if let Some(exp) = claims.get("exp").and_then(|v| v.as_u64())
+        && exp <= now_sec
+    {
+        return Err("jwt_expired");
+    }
+    if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_u64())
+        && nbf > now_sec.saturating_add(60)
+    {
+        return Err("jwt_not_yet_valid");
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let verified = keys
+        .iter()
+        .any(|jwk| verify_es256_jwk(jwk, signing_input.as_bytes(), &sig_bytes).is_ok());
+    if !verified {
+        return Err("invalid_issuer_signature");
+    }
+    Ok((iss, claims))
+}
+
+fn verify_sd_jwt_presentation(
+    sd_jwt: &str,
+    expected_holder_did: &DidJwk,
+    expected_audiences: &[&str],
+    trusted_issuer_jwks: &HashMap<String, Vec<PublicJwk>>,
+    accepted_vc_types: &[String],
+    now_sec: u64,
+) -> Result<VerifiedSdJwt, &'static str> {
+    if trusted_issuer_jwks.is_empty() {
+        return Err("oid4vp_verifier_unavailable");
+    }
+    let segments: Vec<&str> = sd_jwt.split('~').collect();
+    if segments.len() < 2 {
+        return Err("malformed_sd_jwt");
+    }
+    let issuer_jwt = segments[0];
+    let kb_jwt = *segments.last().unwrap_or(&"");
+    if kb_jwt.is_empty() {
+        return Err("missing_kb_jwt");
+    }
+    let disclosures = &segments[1..segments.len() - 1];
+
+    let (issuer, mut claims) =
+        verify_es256_jwt_with_jwks(issuer_jwt, trusted_issuer_jwks, now_sec)?;
+
+    // Check _sd_alg if present (only sha-256 supported)
+    if let Some(alg) = claims.get("_sd_alg").and_then(|v| v.as_str())
+        && alg != "sha-256"
+    {
+        return Err("unsupported_sd_alg");
+    }
+
+    // Validate accepted_vc_types if configured
+    if !accepted_vc_types.is_empty() {
+        let vct = claims
+            .get("vct")
+            .and_then(|v| v.as_str())
+            .or_else(|| claims.get("type").and_then(|v| v.as_str()));
+        let Some(vct_str) = vct else {
+            return Err("vc_type_not_accepted");
+        };
+        if !accepted_vc_types.iter().any(|t| t == vct_str) {
+            return Err("vc_type_not_accepted");
+        }
+    }
+
+    // Holder binding check: cnf.jwk must match expected_holder_did
+    let cnf_jwk_val = claims
+        .get("cnf")
+        .and_then(|c| c.get("jwk"))
+        .ok_or("missing_cnf_jwk")?;
+    let cnf_jwk: PublicJwk =
+        serde_json::from_value(cnf_jwk_val.clone()).map_err(|_| "invalid_cnf_jwk")?;
+    let holder_jwk = expected_holder_did
+        .decode_public_jwk()
+        .map_err(|_| "invalid_holder_did")?;
+    let cnf_canon = cnf_jwk
+        .canonical_json_bytes()
+        .map_err(|_| "invalid_cnf_jwk")?;
+    let holder_canon = holder_jwk
+        .canonical_json_bytes()
+        .map_err(|_| "invalid_holder_did")?;
+    if cnf_canon != holder_canon {
+        return Err("holder_key_mismatch");
+    }
+
+    // Merge verified SD-JWT disclosures safely (no duplicate disclosures, no reserved/security claim overwrite)
+    let sd_digests: HashSet<String> = claims
+        .get("_sd")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen_digests = HashSet::new();
+    const PROTECTED_CLAIMS: &[&str] = &[
+        "iss",
+        "sub",
+        "aud",
+        "exp",
+        "nbf",
+        "iat",
+        "jti",
+        "cnf",
+        "vct",
+        "_sd",
+        "_sd_alg",
+        "__proto__",
+        "constructor",
+        "prototype",
+    ];
+    for disc in disclosures {
+        if disc.is_empty() {
+            continue;
+        }
+        let digest = Base64UrlUnpadded::encode_string(&Sha256::digest(disc.as_bytes()));
+        if !sd_digests.contains(&digest) || !seen_digests.insert(digest) {
+            return Err("invalid_sd_disclosure");
+        }
+        let raw = Base64UrlUnpadded::decode_vec(disc).map_err(|_| "invalid_sd_disclosure")?;
+        let arr: Vec<serde_json::Value> =
+            serde_json::from_slice(&raw).map_err(|_| "invalid_sd_disclosure")?;
+        if arr.len() != 3 {
+            return Err("invalid_sd_disclosure");
+        }
+        let Some(name) = arr[1].as_str() else {
+            return Err("invalid_sd_disclosure");
+        };
+        if PROTECTED_CLAIMS.contains(&name) || claims.contains_key(name) {
+            return Err("disallowed_sd_claim");
+        }
+        claims.insert(name.to_owned(), arr[2].clone());
+    }
+
+    // Compute sd_hash over everything before kb_jwt (including trailing '~')
+    let prefix_len = sd_jwt.len() - kb_jwt.len();
+    let sd_jwt_without_kb = &sd_jwt[..prefix_len];
+    let sd_hash = Base64UrlUnpadded::encode_string(&Sha256::digest(sd_jwt_without_kb.as_bytes()));
+
+    // Extract nonce from kb_jwt payload for strict verification + one-time consumption
+    let kb_parts: Vec<&str> = kb_jwt.split('.').collect();
+    if kb_parts.len() != 3 {
+        return Err("malformed_kb_jwt");
+    }
+    let kb_payload_bytes =
+        Base64UrlUnpadded::decode_vec(kb_parts[1]).map_err(|_| "malformed_kb_jwt")?;
+    let kb_claims: serde_json::Value =
+        serde_json::from_slice(&kb_payload_bytes).map_err(|_| "malformed_kb_jwt")?;
+    let kb_nonce = kb_claims
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("missing_kb_nonce")?
+        .to_owned();
+
+    verify_oid4vp_kb_jwt_strict(
+        kb_jwt,
+        expected_holder_did,
+        expected_audiences,
+        &kb_nonce,
+        Some(&sd_hash),
+        Some(now_sec),
+    )?;
+
+    let credential_digest = hex::encode(Sha256::digest(sd_jwt_without_kb.as_bytes()));
+    Ok(VerifiedSdJwt {
+        issuer,
+        claims,
+        kb_nonce,
+        credential_digest,
+    })
+}
+
+async fn enforce_oid4vp_push_policy(
+    state: &AppState,
+    opts: &RouterOptions,
+    recipient_bucket: &KeyHash,
+    headers: &HeaderMap,
+    sender_auth: Option<&AuthContext>,
+) -> Result<(), Response> {
+    let manifest = match state.store.get_manifest(recipient_bucket).await {
+        Ok(Some(m)) => m,
+        Ok(None) => return Ok(()),
+        Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+    };
+    let Some(policy) = manifest
+        .submission_policy
+        .as_ref()
+        .filter(|p| p.require_oid4vp)
+    else {
+        return Ok(());
+    };
+    let Some(presentation) = headers
+        .get("x-delivery-oid4vp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let code = if opts.trusted_issuer_jwks.is_empty() {
+            "oid4vp_verifier_unavailable"
+        } else {
+            "oid4vp_required"
+        };
+        return Err(err_json(StatusCode::FORBIDDEN, code));
+    };
+    let Some(auth) = sender_auth else {
+        return Err(err_json(
+            StatusCode::UNAUTHORIZED,
+            "sender_auth_required_for_oid4vp",
+        ));
+    };
+    if opts.trusted_issuer_jwks.is_empty() {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "oid4vp_verifier_unavailable",
+        ));
+    }
+    let ms = now_ms();
+    let mut audiences: Vec<String> = vec![state.relay_public_url.clone()];
+    if let Some(origin) = origin_from_url(&state.relay_public_url)
+        && !audiences.contains(&origin)
+    {
+        audiences.push(origin);
+    }
+    let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
+    let verified = verify_sd_jwt_presentation(
+        presentation,
+        &auth.did,
+        &aud_refs,
+        &opts.trusted_issuer_jwks,
+        &policy.accepted_vc_types,
+        ms / 1000,
+    )
+    .map_err(|_| err_json(StatusCode::UNAUTHORIZED, "oid4vp_verification_failed"))?;
+
+    match state
+        .store
+        .consume_challenge(&verified.kb_nonce, &auth.bucket, ms)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(err_json(StatusCode::UNAUTHORIZED, "oid4vp_nonce_invalid")),
+        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+    }
+}
+
+fn is_valid_storage_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn storage_bucket_summary(rec: &StorageBucketRecord) -> serde_json::Value {
+    serde_json::json!({
+        "storage_id": rec.storage_id,
+        "endpoint": rec.endpoint,
+        "region": rec.region,
+        "bucket": rec.bucket,
+        "prefix": rec.prefix,
+        "path_style": rec.path_style,
+        "is_default": rec.is_default,
+        "label": rec.label,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    })
+}
+
+fn s3_config_from_bucket(rec: &StorageBucketRecord) -> S3PresignConfig {
+    S3PresignConfig {
+        endpoint: rec.endpoint.clone(),
+        region: rec.region.clone(),
+        bucket: rec.bucket.clone(),
+        access_key_id: rec.access_key_id.clone(),
+        secret_access_key: rec.secret_access_key.clone(),
+        force_path_style: rec.path_style,
+    }
+}
+
+fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
+    match prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty())
+    {
+        Some(p) => format!("{p}/blobs/{}", blob_id.0),
+        None => format!("blobs/{}", blob_id.0),
+    }
+}
+
+async fn resolve_s3_config(
+    state: &AppState,
+    owner: &KeyHash,
+    requested_storage_id: Option<&str>,
+) -> Result<(S3PresignConfig, Option<String>), Response> {
+    if let Some(raw_id) = requested_storage_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_storage_id(raw_id) {
+            return Err(err_json(StatusCode::BAD_REQUEST, "invalid_storage_id"));
+        }
+        match state.store.get_storage_bucket(owner, raw_id).await {
+            Ok(Some(rec)) => return Ok((s3_config_from_bucket(&rec), rec.prefix)),
+            Ok(None) => return Err(err_json(StatusCode::NOT_FOUND, "storage_not_found")),
+            Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+        }
+    }
+    if let Ok(buckets) = state.store.list_storage_buckets(owner).await
+        && let Some(def) = buckets.into_iter().find(|b| b.is_default)
+    {
+        return Ok((s3_config_from_bucket(&def), def.prefix));
+    }
+    match &state.s3_presign {
+        Some(cfg) => Ok((cfg.clone(), None)),
+        None => Err(err_json(
+            StatusCode::NOT_IMPLEMENTED,
+            "s3_presign_not_configured",
+        )),
+    }
+}
+
+async fn s3_delete_blob_best_effort(
+    client: &reqwest::Client,
+    s3: &S3PresignConfig,
+    key: &str,
+    ms: u64,
+) {
+    let Ok(signed) = sign_s3_request_with_query(
+        s3,
+        "DELETE",
+        key,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[],
+        ms,
+    ) else {
+        return;
+    };
+    let mut req = client.delete(signed.url);
+    for (k, v) in signed.headers {
+        req = req.header(k, v);
+    }
+    let _ = req.send().await;
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim())
 }
 
 #[derive(Deserialize)]
@@ -676,33 +1309,14 @@ struct PresignUploadReq {
     sha256_base64: Option<String>,
     #[serde(default)]
     recipients: Vec<KeyHash>,
-}
-
-async fn enforce_oid4vp_push_policy(
-    state: &AppState,
-    recipient_bucket: &KeyHash,
-) -> Result<(), Response> {
-    match state.store.get_manifest(recipient_bucket).await {
-        Ok(Some(manifest))
-            if manifest
-                .submission_policy
-                .as_ref()
-                .is_some_and(|policy| policy.require_oid4vp) =>
-        {
-            // A holder-key signature alone cannot satisfy an issuer-backed presentation policy.
-            Err(err_json(
-                StatusCode::FORBIDDEN,
-                "oid4vp_verifier_unavailable",
-            ))
-        }
-        Ok(_) => Ok(()),
-        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
-    }
+    #[serde(default)]
+    storage_id: Option<String>,
 }
 
 async fn post_presign_upload(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<PresignUploadReq>,
 ) -> Response {
@@ -715,12 +1329,15 @@ async fn post_presign_upload(
     }
     let caller = auth.bucket;
     for rec in &req.recipients {
-        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
+        if let Err(resp) =
+            enforce_oid4vp_push_policy(&state, &opts, rec, &headers, Some(&auth)).await
+        {
             return resp;
         }
     }
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
+    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
     if req.size_bytes == 0 || req.size_bytes > MAX_PRESIGN_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_size_bytes");
@@ -752,15 +1369,9 @@ async fn post_presign_upload(
     if let Some(csum) = req.sha256_base64 {
         signed_headers.insert("x-amz-checksum-sha256".into(), csum);
     }
-    let Ok(signed) = presign_s3_url(
-        s3,
-        "PUT",
-        &format!("blobs/{}", req.blob_id.0),
-        300,
-        &BTreeMap::new(),
-        &signed_headers,
-        ms,
-    ) else {
+    let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
+    let Ok(signed) = presign_s3_url(&s3, "PUT", &key, 300, &BTreeMap::new(), &signed_headers, ms)
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
     Json(serde_json::json!({
@@ -788,9 +1399,6 @@ async fn get_presign_download(
         return r;
     }
     let caller = auth.bucket;
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
-    };
     let meta = match state.store.get_blob_meta(&blob_id).await {
         Ok(Some(m)) => m,
         Ok(None) => return err_json(StatusCode::NOT_FOUND, "blob_not_found"),
@@ -799,10 +1407,15 @@ async fn get_presign_download(
     if meta.owner != caller && !meta.recipients.contains(&caller) {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
+    let (s3, prefix) = match resolve_s3_config(&state, &meta.owner, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let key = s3_key_for_blob(&blob_id, prefix.as_deref());
     let Ok(signed) = presign_s3_url(
-        s3,
+        &s3,
         "GET",
-        &format!("blobs/{}", blob_id.0),
+        &key,
         300,
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -826,27 +1439,66 @@ struct MultipartInitReq {
     #[serde(alias = "total_size_bytes")]
     size_bytes: u64,
     #[serde(default)]
+    part_size_bytes: Option<u64>,
+    #[serde(default)]
     recipients: Vec<KeyHash>,
     #[serde(default)]
     storage_id: Option<String>,
 }
 
 #[derive(Deserialize)]
+struct MultipartPartSpec {
+    part_number: u32,
+    #[serde(default)]
+    part_size_bytes: Option<u64>,
+    #[serde(default)]
+    sha256_base64: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct MultipartPartReq {
     blob_id: BlobId,
     upload_id: String,
+    #[serde(default)]
+    part_number: Option<u32>,
+    #[serde(default)]
+    part_size_bytes: Option<u64>,
+    #[serde(default)]
+    sha256_base64: Option<String>,
+    #[serde(default)]
+    parts: Option<Vec<MultipartPartSpec>>,
+    #[serde(default)]
+    storage_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MultipartCompletePart {
     part_number: u32,
+    etag: String,
 }
 
 #[derive(Deserialize)]
 struct MultipartCompleteReq {
     blob_id: BlobId,
     upload_id: String,
+    #[serde(default)]
+    parts: Vec<MultipartCompletePart>,
+    #[serde(default)]
+    storage_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MultipartAbortReq {
+    blob_id: BlobId,
+    upload_id: String,
+    #[serde(default)]
+    storage_id: Option<String>,
 }
 
 async fn post_multipart_init(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<MultipartInitReq>,
 ) -> Response {
@@ -858,24 +1510,27 @@ async fn post_multipart_init(
         return r;
     }
     let caller = auth.bucket;
-    if req
-        .storage_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "custom_storage_not_configured");
-    }
     for rec in &req.recipients {
-        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
+        if let Err(resp) =
+            enforce_oid4vp_push_policy(&state, &opts, rec, &headers, Some(&auth)).await
+        {
             return resp;
         }
     }
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
-    };
     if req.size_bytes == 0 || req.size_bytes > MAX_PRESIGN_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_size_bytes");
     }
+    if let Some(ps) = req.part_size_bytes
+        && (ps == 0
+            || ps > MAX_PRESIGN_BLOB_BYTES
+            || req.size_bytes.div_ceil(ps) > MAX_MULTIPART_PARTS as u64)
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_size_bytes");
+    }
+    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let ms = now_ms();
     match state
         .store
@@ -892,31 +1547,54 @@ async fn post_multipart_init(
         Ok(BlobOutcome::Conflict) => {
             return err_json(StatusCode::CONFLICT, "blob_owned_by_another_key");
         }
+        Ok(BlobOutcome::Duplicate) => {
+            return err_json(StatusCode::CONFLICT, "multipart_blob_already_reserved");
+        }
         Ok(BlobOutcome::QuotaExceeded) => {
             return err_json(StatusCode::INSUFFICIENT_STORAGE, "blob_quota_exceeded");
         }
-        Ok(_) => {}
+        Ok(BlobOutcome::Stored) => {}
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
+
     let mut query = BTreeMap::new();
     query.insert("uploads".into(), String::new());
-    let Ok(signed) = presign_s3_url(
-        s3,
-        "POST",
-        &format!("blobs/{}", req.blob_id.0),
-        300,
-        &query,
-        &BTreeMap::new(),
-        ms,
-    ) else {
+    let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
+    let Ok(signed) =
+        sign_s3_request_with_query(&s3, "POST", &key, &query, &BTreeMap::new(), &[], ms)
+    else {
+        let _ = state.store.delete_blob(&req.blob_id).await;
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
+
+    let mut s3_req = opts.http_client.post(&signed.url);
+    for (k, v) in &signed.headers {
+        s3_req = s3_req.header(k, v);
+    }
+    let s3_res = match s3_req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = state.store.delete_blob(&req.blob_id).await;
+            return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_initiate_failed");
+        }
+    };
+    let status_ok = s3_res.status().is_success();
+    let body_text = s3_res.text().await.unwrap_or_default();
+    if !status_ok {
+        let _ = state.store.delete_blob(&req.blob_id).await;
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_initiate_failed");
+    }
+    let Some(upload_id) = extract_xml_tag(&body_text, "UploadId").filter(|s| !s.is_empty()) else {
+        let _ = state.store.delete_blob(&req.blob_id).await;
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_missing_upload_id");
+    };
+
     Json(serde_json::json!({
         "ok": true,
         "blob_id": req.blob_id,
-        "method": "POST",
-        "init_url": signed.url,
-        "expires_at": signed.expires_at_ms,
+        "upload_id": upload_id,
+        "status": "reserved",
+        "max_presign_parts": MAX_PRESIGN_PARTS_PER_REQUEST,
     }))
     .into_response()
 }
@@ -935,11 +1613,8 @@ async fn post_multipart_part_url(
         return r;
     }
     let caller = auth.bucket;
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
-    };
-    if req.part_number == 0 || req.part_number > 10_000 || req.upload_id.trim().is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+    if req.upload_id.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_upload_id");
     }
     let meta = match state.store.get_blob_meta(&req.blob_id).await {
         Ok(Some(m)) => m,
@@ -949,34 +1624,86 @@ async fn post_multipart_part_url(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let mut query = BTreeMap::new();
-    query.insert("partNumber".into(), req.part_number.to_string());
-    query.insert("uploadId".into(), req.upload_id);
-    let Ok(signed) = presign_s3_url(
-        s3,
-        "PUT",
-        &format!("blobs/{}", req.blob_id.0),
-        900,
-        &query,
-        &BTreeMap::new(),
-        now_ms(),
-    ) else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
-    Json(serde_json::json!({
-        "ok": true,
-        "blob_id": req.blob_id,
-        "part_number": req.part_number,
-        "method": "PUT",
-        "upload_url": signed.url,
-        "expires_at": signed.expires_at_ms,
-    }))
-    .into_response()
+
+    let is_batch = req.parts.is_some();
+    let specs: Vec<MultipartPartSpec> = match req.parts {
+        Some(list) => list,
+        None => match req.part_number {
+            Some(n) => vec![MultipartPartSpec {
+                part_number: n,
+                part_size_bytes: req.part_size_bytes,
+                sha256_base64: req.sha256_base64,
+            }],
+            None => return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params"),
+        },
+    };
+    if specs.is_empty() || specs.len() > MAX_PRESIGN_PARTS_PER_REQUEST {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_parts");
+    }
+
+    let mut seen_parts = HashSet::new();
+    let mut sum_bytes: u64 = 0;
+    for spec in &specs {
+        if spec.part_number == 0
+            || spec.part_number > MAX_MULTIPART_PARTS
+            || !seen_parts.insert(spec.part_number)
+        {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_part_number");
+        }
+        if let Some(sz) = spec.part_size_bytes {
+            if sz == 0 || sz > MAX_PRESIGN_BLOB_BYTES {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_size_bytes");
+            }
+            sum_bytes = sum_bytes.saturating_add(sz);
+        }
+    }
+    if sum_bytes > meta.size_bytes {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_size_bytes");
+    }
+
+    let ms = now_ms();
+    let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
+    let mut signed_parts = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut query = BTreeMap::new();
+        query.insert("partNumber".into(), spec.part_number.to_string());
+        query.insert("uploadId".into(), req.upload_id.clone());
+        let mut signed_headers = BTreeMap::new();
+        if let Some(sz) = spec.part_size_bytes {
+            signed_headers.insert("content-length".into(), sz.to_string());
+        }
+        if let Some(csum) = spec.sha256_base64.filter(|s| !s.trim().is_empty()) {
+            signed_headers.insert("x-amz-checksum-sha256".into(), csum);
+        }
+        let Ok(signed) = presign_s3_url(&s3, "PUT", &key, 900, &query, &signed_headers, ms) else {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
+        };
+        signed_parts.push(serde_json::json!({
+            "ok": true,
+            "blob_id": req.blob_id,
+            "part_number": spec.part_number,
+            "method": "PUT",
+            "upload_url": signed.url,
+            "required_headers": signed.signed_headers,
+            "expires_at": signed.expires_at_ms,
+        }));
+    }
+
+    if is_batch {
+        Json(serde_json::json!({ "ok": true, "parts": signed_parts })).into_response()
+    } else {
+        Json(signed_parts.into_iter().next().unwrap()).into_response()
+    }
 }
 
 async fn post_multipart_complete(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<MultipartCompleteReq>,
 ) -> Response {
@@ -988,11 +1715,16 @@ async fn post_multipart_complete(
         return r;
     }
     let caller = auth.bucket;
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
-    };
-    if req.upload_id.trim().is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+    if req.upload_id.trim().is_empty() || req.parts.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_complete");
+    }
+    if req.parts.len() > MAX_MULTIPART_PARTS as usize {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_parts");
+    }
+    for (idx, part) in req.parts.iter().enumerate() {
+        if part.part_number as usize != idx + 1 || part.etag.is_empty() || part.etag.len() > 128 {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_parts");
+        }
     }
     let meta = match state.store.get_blob_meta(&req.blob_id).await {
         Ok(Some(m)) => m,
@@ -1002,25 +1734,50 @@ async fn post_multipart_complete(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
+    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for part in &req.parts {
+        xml.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+            part.part_number,
+            xml_escape(&part.etag)
+        ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+
     let mut query = BTreeMap::new();
     query.insert("uploadId".into(), req.upload_id);
-    let Ok(signed) = presign_s3_url(
-        s3,
-        "POST",
-        &format!("blobs/{}", req.blob_id.0),
-        300,
-        &query,
-        &BTreeMap::new(),
-        now_ms(),
-    ) else {
+    let mut extra = BTreeMap::new();
+    extra.insert("content-type".into(), "application/xml".into());
+    let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
+    let Ok(signed) =
+        sign_s3_request_with_query(&s3, "POST", &key, &query, &extra, xml.as_bytes(), now_ms())
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
+
+    let mut s3_req = opts.http_client.post(&signed.url).body(xml);
+    for (k, v) in &signed.headers {
+        s3_req = s3_req.header(k, v);
+    }
+    let Ok(s3_res) = s3_req.send().await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_complete_failed");
+    };
+    let ok = s3_res.status().is_success();
+    let resp_text = s3_res.text().await.unwrap_or_default();
+    if !ok || !resp_text.contains("CompleteMultipartUploadResult") || resp_text.contains("<Error>")
+    {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_complete_failed");
+    }
+
     Json(serde_json::json!({
         "ok": true,
         "blob_id": req.blob_id,
-        "method": "POST",
-        "complete_url": signed.url,
-        "expires_at": signed.expires_at_ms,
+        "completed": true,
     }))
     .into_response()
 }
@@ -1028,8 +1785,9 @@ async fn post_multipart_complete(
 async fn post_multipart_abort(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
-    Json(req): Json<MultipartCompleteReq>,
+    Json(req): Json<MultipartAbortReq>,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -1039,11 +1797,8 @@ async fn post_multipart_abort(
         return r;
     }
     let caller = auth.bucket;
-    let Some(s3) = &state.s3_presign else {
-        return err_json(StatusCode::NOT_IMPLEMENTED, "s3_presign_not_configured");
-    };
     if req.upload_id.trim().is_empty() {
-        return err_json(StatusCode::BAD_REQUEST, "invalid_multipart_params");
+        return err_json(StatusCode::BAD_REQUEST, "invalid_upload_id");
     }
     let meta = match state.store.get_blob_meta(&req.blob_id).await {
         Ok(Some(m)) => m,
@@ -1053,32 +1808,71 @@ async fn post_multipart_abort(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
+    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let mut query = BTreeMap::new();
     query.insert("uploadId".into(), req.upload_id);
-    let Ok(signed) = presign_s3_url(
-        s3,
-        "DELETE",
-        &format!("blobs/{}", req.blob_id.0),
-        300,
-        &query,
-        &BTreeMap::new(),
-        now_ms(),
-    ) else {
+    let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
+    let Ok(signed) =
+        sign_s3_request_with_query(&s3, "DELETE", &key, &query, &BTreeMap::new(), &[], now_ms())
+    else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
+    let mut s3_req = opts.http_client.delete(&signed.url);
+    for (k, v) in &signed.headers {
+        s3_req = s3_req.header(k, v);
+    }
+    let Ok(s3_res) = s3_req.send().await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_abort_failed");
+    };
+    if !s3_res.status().is_success() && s3_res.status() != reqwest::StatusCode::NOT_FOUND {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_multipart_abort_failed");
+    }
     let _ = state.store.delete_blob(&req.blob_id).await;
     Json(serde_json::json!({
         "ok": true,
         "aborted": true,
         "blob_id": req.blob_id,
-        "method": "DELETE",
-        "abort_url": signed.url,
-        "expires_at": signed.expires_at_ms,
     }))
     .into_response()
 }
 
-async fn handle_storage_buckets(
+#[derive(Deserialize)]
+struct StorageBucketCreateReq {
+    #[serde(default)]
+    storage_id: Option<String>,
+    endpoint: String,
+    #[serde(default = "default_s3_region")]
+    region: String,
+    bucket: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default = "default_true")]
+    path_style: bool,
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn default_s3_region() -> String {
+    "auto".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct StorageBucketIdReq {
+    storage_id: Option<String>,
+}
+
+async fn get_storage_buckets(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
@@ -1090,12 +1884,231 @@ async fn handle_storage_buckets(
     if let Err(r) = auth.require_root() {
         return r;
     }
-    err_json(StatusCode::NOT_IMPLEMENTED, "custom_storage_not_configured")
+    let Ok(list) = state.store.list_storage_buckets(&auth.bucket).await else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    };
+    let default_id = list
+        .iter()
+        .find(|b| b.is_default)
+        .map(|b| b.storage_id.clone());
+    let buckets: Vec<_> = list.iter().map(storage_bucket_summary).collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "buckets": buckets,
+        "default_id": default_id,
+    }))
+    .into_response()
+}
+
+async fn post_storage_bucket(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(req): Json<StorageBucketCreateReq>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let storage_id = req
+        .storage_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("bkt_{}", random_hex(8)));
+    if !is_valid_storage_id(&storage_id)
+        || req.bucket.trim().is_empty()
+        || req.access_key_id.trim().is_empty()
+        || req.secret_access_key.trim().is_empty()
+        || validate_notification_url(&req.endpoint).is_err()
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
+    }
+    let Ok(existing_list) = state.store.list_storage_buckets(&auth.bucket).await else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    };
+    let already_exists = existing_list.iter().any(|b| b.storage_id == storage_id);
+    if !already_exists && existing_list.len() >= 16 {
+        return err_json(StatusCode::BAD_REQUEST, "storage_bucket_limit_exceeded");
+    }
+    let ms = now_ms();
+    if req.is_default {
+        for mut b in existing_list {
+            if b.is_default && b.storage_id != storage_id {
+                b.is_default = false;
+                b.updated_at = ms;
+                let _ = state.store.put_storage_bucket(b).await;
+            }
+        }
+    }
+    let record = StorageBucketRecord {
+        storage_id,
+        owner: auth.bucket,
+        endpoint: req.endpoint.trim().trim_end_matches('/').to_owned(),
+        region: req.region.trim().to_owned(),
+        bucket: req.bucket.trim().to_owned(),
+        prefix: req.prefix.map(|p| p.trim_matches('/').to_owned()),
+        path_style: req.path_style,
+        access_key_id: req.access_key_id.trim().to_owned(),
+        secret_access_key: req.secret_access_key,
+        is_default: req.is_default,
+        label: req.label,
+        created_at: ms,
+        updated_at: ms,
+    };
+    if state
+        .store
+        .put_storage_bucket(record.clone())
+        .await
+        .is_err()
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "bucket": storage_bucket_summary(&record),
+        })),
+    )
+        .into_response()
+}
+
+async fn patch_storage_bucket(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(req): Json<StorageBucketIdReq>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let Ok(list) = state.store.list_storage_buckets(&auth.bucket).await else {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    };
+    let ms = now_ms();
+    let Some(target_id) = req.storage_id else {
+        for mut b in list {
+            if b.is_default {
+                b.is_default = false;
+                b.updated_at = ms;
+                let _ = state.store.put_storage_bucket(b).await;
+            }
+        }
+        return Json(serde_json::json!({ "ok": true })).into_response();
+    };
+    if !is_valid_storage_id(&target_id) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_id");
+    }
+    if !list.iter().any(|b| b.storage_id == target_id) {
+        return err_json(StatusCode::NOT_FOUND, "storage_not_found");
+    }
+    for mut b in list {
+        let should_be_default = b.storage_id == target_id;
+        if b.is_default != should_be_default {
+            b.is_default = should_be_default;
+            b.updated_at = ms;
+            let _ = state.store.put_storage_bucket(b).await;
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "default_id": target_id })).into_response()
+}
+
+async fn delete_storage_bucket_body(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+    Json(req): Json<StorageBucketIdReq>,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let Some(storage_id) = req.storage_id.filter(|s| is_valid_storage_id(s)) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_id");
+    };
+    match state
+        .store
+        .delete_storage_bucket(&auth.bucket, &storage_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "storage_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+async fn get_storage_bucket_by_id(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Path(storage_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    if !is_valid_storage_id(&storage_id) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_id");
+    }
+    match state
+        .store
+        .get_storage_bucket(&auth.bucket, &storage_id)
+        .await
+    {
+        Ok(Some(rec)) => Json(serde_json::json!({
+            "ok": true,
+            "bucket": storage_bucket_summary(&rec),
+        }))
+        .into_response(),
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "storage_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
+async fn delete_storage_bucket_by_id(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Path(storage_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    if !is_valid_storage_id(&storage_id) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_id");
+    }
+    match state
+        .store
+        .delete_storage_bucket(&auth.bucket, &storage_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
+        Ok(false) => err_json(StatusCode::NOT_FOUND, "storage_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
 }
 
 async fn put_fallback_blob(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
     body: Bytes,
@@ -1111,6 +2124,10 @@ async fn put_fallback_blob(
     if body.is_empty() || body.len() > MAX_FALLBACK_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_blob_size");
     }
+    let actual_hash: [u8; 32] = Sha256::digest(&body).into();
+    if actual_hash != *blob_id.0.as_bytes() {
+        return err_json(StatusCode::BAD_REQUEST, "blob_hash_mismatch");
+    }
     let mut recipients = Vec::new();
     if let Some(hdr) = headers
         .get("x-delivery-recipients")
@@ -1124,7 +2141,9 @@ async fn put_fallback_blob(
         }
     }
     for rec in &recipients {
-        if let Err(resp) = enforce_oid4vp_push_policy(&state, rec).await {
+        if let Err(resp) =
+            enforce_oid4vp_push_policy(&state, &opts, rec, &headers, Some(&auth)).await
+        {
             return resp;
         }
     }
@@ -1156,14 +2175,18 @@ async fn put_fallback_blob(
         .await
         .is_err()
     {
+        let _ = state.store.delete_blob(&blob_id).await;
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
-    Json(serde_json::json!({
-        "ok": true,
-        "blob_id": blob_id,
-        "size_bytes": body.len(),
-    }))
-    .into_response()
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "blob_id": blob_id,
+            "size_bytes": body.len(),
+        })),
+    )
+        .into_response()
 }
 
 async fn get_fallback_blob(
@@ -1203,6 +2226,7 @@ async fn get_fallback_blob(
 async fn delete_fallback_blob(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
 ) -> Response {
@@ -1213,13 +2237,28 @@ async fn delete_fallback_blob(
     if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload, DelegationScope::InboxAck]) {
         return r;
     }
+    let owner_opt = state
+        .store
+        .get_blob_meta(&blob_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.owner);
     match state.store.ack_blob_recipient(&blob_id, &auth.bucket).await {
-        Ok(BlobAckOutcome::Deleted) => Json(serde_json::json!({
-            "ok": true,
-            "blob_id": blob_id,
-            "deleted": true,
-        }))
-        .into_response(),
+        Ok(BlobAckOutcome::Deleted) => {
+            if let Some(owner) = owner_opt
+                && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+            {
+                let key = s3_key_for_blob(&blob_id, prefix.as_deref());
+                s3_delete_blob_best_effort(&opts.http_client, &s3, &key, now_ms()).await;
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "blob_id": blob_id,
+                "deleted": true,
+            }))
+            .into_response()
+        }
         Ok(BlobAckOutcome::Retained) => Json(serde_json::json!({
             "ok": true,
             "blob_id": blob_id,
@@ -1253,7 +2292,9 @@ static WEBHOOK_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 
 async fn dispatch_webhook_notifications(
     state: &AppState,
+    opts: &RouterOptions,
     recipient_bucket: &KeyHash,
+    event_type: &str,
     envelope_ids: &[EnvelopeId],
     timestamp_ms: u64,
 ) {
@@ -1268,10 +2309,17 @@ async fn dispatch_webhook_notifications(
         return;
     }
     let payload_bytes = match serde_json::to_vec(&serde_json::json!({
-        "event": "dev.sorane.delivery.inbox.updated",
-        "recipient_bucket": recipient_bucket,
-        "envelope_ids": envelope_ids,
-        "timestamp_ms": timestamp_ms,
+        "specversion": "1.0",
+        "id": format!("evt_{}", random_hex(12)),
+        "source": state.relay_public_url,
+        "type": event_type,
+        "time": now_iso(timestamp_ms),
+        "datacontenttype": "application/json",
+        "data": {
+            "recipient_bucket": recipient_bucket,
+            "envelope_ids": envelope_ids,
+            "timestamp_ms": timestamp_ms,
+        }
     })) {
         Ok(b) => b,
         Err(_) => return,
@@ -1284,27 +2332,34 @@ async fn dispatch_webhook_notifications(
             break;
         };
         let body = payload_bytes.clone();
+        let client = opts.http_client.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let client = match reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
+            if resolve_and_validate_https_url(endpoint.as_str())
+                .await
+                .is_err()
             {
-                Ok(c) => c,
-                Err(_) => return,
-            };
+                return;
+            }
             let mut req = client
                 .post(endpoint)
-                .header("content-type", "application/json");
+                .header("content-type", "application/cloudevents+json");
             if let Some(secret) = sub.webhook_secret.as_deref() {
                 let sig = sign_webhook_hmac_hex(secret, &body);
-                req = req.header("x-delivery-signature-256", format!("sha256={sig}"));
+                let header_val = format!("sha256={sig}");
+                req = req
+                    .header("x-sorane-signature-256", &header_val)
+                    .header("x-delivery-signature-256", header_val);
             }
             let _ = req.body(body).send().await;
         });
     }
+}
+
+#[derive(Deserialize)]
+struct SubmitQuery {
+    #[serde(default)]
+    recipient_bucket: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1323,6 +2378,8 @@ async fn post_submit(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Query(query): Query<SubmitQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1354,13 +2411,22 @@ async fn post_submit(
 
     let (recipient_bucket, items): (KeyHash, Vec<(EnvelopeId, Vec<u8>)>) =
         if ctype == "application/cose" {
-            let Some(bucket_hdr) = headers
+            let bucket_raw = headers
                 .get("x-delivery-recipient-bucket")
                 .and_then(|v| v.to_str().ok())
-            else {
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    query
+                        .recipient_bucket
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let Some(bucket_hdr) = bucket_raw else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
-            let Ok(bucket) = bucket_hdr.trim().parse::<KeyHash>() else {
+            let Ok(bucket) = bucket_hdr.parse::<KeyHash>() else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
             if body.is_empty() {
@@ -1383,7 +2449,11 @@ async fn post_submit(
             }
             let mut parsed = Vec::with_capacity(req.items.len());
             for item in req.items {
-                let Some(b64) = item.envelope.strip_prefix("sdd1:") else {
+                let Some(b64) = item
+                    .envelope
+                    .strip_prefix("sdd1:")
+                    .or_else(|| item.envelope.strip_prefix("spot1:"))
+                else {
                     return err_json(StatusCode::BAD_REQUEST, "invalid_envelope");
                 };
                 let Ok(raw) = Base64UrlUnpadded::decode_vec(b64) else {
@@ -1401,28 +2471,49 @@ async fn post_submit(
             (req.recipient_bucket, parsed)
         };
 
-    if let Err(resp) = enforce_oid4vp_push_policy(&state, &recipient_bucket).await {
+    if let Err(resp) = enforce_oid4vp_push_policy(
+        &state,
+        &opts,
+        &recipient_bucket,
+        &headers,
+        sender_auth.as_ref(),
+    )
+    .await
+    {
         return resp;
     }
 
     let ms = now_ms();
-    if !limiter.allow(&format!("submit:{recipient_bucket}"), ms) {
-        return err_json(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded");
+    let ip = extract_client_ip(&headers, opts.trust_proxy);
+    if let Err(r) = check_rate_limit(
+        &state,
+        &limiter,
+        &opts,
+        &format!("submit:{ip}:{recipient_bucket}"),
+        ms,
+    )
+    .await
+    {
+        return r;
     }
     match state.store.count_inbox(&recipient_bucket).await {
         Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
-            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_full");
+            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
         }
         Ok(_) => {}
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     }
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
-    let Ok((accepted, duplicates)) = state
+    let (accepted, duplicates) = match state
         .store
         .put_envelopes(&recipient_bucket, items, ms)
         .await
-    else {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    {
+        Ok(v) => v,
+        Err(StoreError::InboxQuotaExceeded) => {
+            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+        }
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
     };
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
@@ -1491,7 +2582,15 @@ async fn post_submit(
                 timestamp_ms: ms,
             },
         );
-        dispatch_webhook_notifications(&state, &recipient_bucket, &accepted, ms).await;
+        dispatch_webhook_notifications(
+            &state,
+            &opts,
+            &recipient_bucket,
+            "dev.sorane.delivery.inbox.updated",
+            &accepted,
+            ms,
+        )
+        .await;
     }
 
     Json(serde_json::json!({
@@ -1579,13 +2678,16 @@ struct AckReq {
     blob_ids: Vec<BlobId>,
     #[serde(default)]
     recipient_receipts: HashMap<EnvelopeId, DeliveryReceiptCredential>,
+    #[serde(default)]
+    recipient_receipt: Option<DeliveryReceiptCredential>,
 }
 
 async fn post_inbox_ack(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
-    Json(req): Json<AckReq>,
+    Json(mut req): Json<AckReq>,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -1594,6 +2696,19 @@ async fn post_inbox_ack(
     if let Err(r) = auth.require_scope(&[DelegationScope::InboxAck]) {
         return r;
     }
+    if req.envelope_ids.len() > MAX_ACK_ITEMS || req.blob_ids.len() > MAX_ACK_ITEMS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_ack_items");
+    }
+    if let Some(single_vc) = req.recipient_receipt.take()
+        && let Some(eid_str) = single_vc
+            .credential_subject
+            .get("envelope_id")
+            .and_then(|v| v.as_str())
+        && let Ok(eid) = eid_str.parse::<EnvelopeId>()
+    {
+        req.recipient_receipts.entry(eid).or_insert(single_vc);
+    }
+
     let (caller_did, caller_bucket) = (auth.did.clone(), auth.bucket);
     for (eid, vc) in &req.recipient_receipts {
         let issuer_ok = if let Some(ref d) = auth.delegated {
@@ -1631,19 +2746,33 @@ async fn post_inbox_ack(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
     let removed = removed_ids.len();
+    let ms = now_ms();
     let mut blobs_deleted = 0usize;
     if removed > 0 {
         for bid in &req.blob_ids {
+            let owner_opt = state
+                .store
+                .get_blob_meta(bid)
+                .await
+                .ok()
+                .flatten()
+                .map(|m| m.owner);
             if let Ok(send_relay_core::store::BlobAckOutcome::Deleted) =
                 state.store.ack_blob_recipient(bid, &caller_bucket).await
             {
                 blobs_deleted += 1;
+                if let Some(owner) = owner_opt
+                    && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+                {
+                    let key = s3_key_for_blob(bid, prefix.as_deref());
+                    s3_delete_blob_best_effort(&opts.http_client, &s3, &key, ms).await;
+                }
             }
         }
     }
 
-    let ms = now_ms();
     let mut delivery_receipts = Vec::new();
+    let mut sender_receipt_notify: HashMap<KeyHash, Vec<EnvelopeId>> = HashMap::new();
     if removed > 0 {
         for eid in &removed_ids {
             let mut subject = serde_json::json!({
@@ -1691,9 +2820,21 @@ async fn post_inbox_ack(
                         timestamp_ms: ms,
                     },
                 );
+                sender_receipt_notify.entry(sb).or_default().push(*eid);
             }
             delivery_receipts.push(vc);
         }
+    }
+    for (sb, eids) in sender_receipt_notify {
+        dispatch_webhook_notifications(
+            &state,
+            &opts,
+            &sb,
+            "dev.sorane.delivery.receipt.issued",
+            &eids,
+            ms,
+        )
+        .await;
     }
 
     Json(serde_json::json!({
@@ -1746,7 +2887,11 @@ async fn get_inbox_stream(
                 if let Err(r) = auth.require_scope(&[DelegationScope::InboxRead]) {
                     return r;
                 }
-                Some((auth.did, auth.bucket))
+                let can_send = auth
+                    .delegated
+                    .as_ref()
+                    .is_none_or(|d| d.scopes.contains(&DelegationScope::EnvelopeSend));
+                Some((auth.did, auth.bucket, can_send))
             }
             Err(r) => return r,
         }
@@ -1761,7 +2906,7 @@ async fn get_inbox_stream(
             .on_upgrade(move |socket| handle_ws(socket, state, pre_auth));
     }
 
-    let (_, bucket) = pre_auth.expect("SSE requires pre-authentication");
+    let (_, bucket, _) = pre_auth.expect("SSE requires pre-authentication");
     let Some(rx) = state.stream_hub.subscribe(bucket) else {
         return err_json(StatusCode::TOO_MANY_REQUESTS, "stream_limit_exceeded");
     };
@@ -1805,10 +2950,10 @@ async fn get_inbox_stream(
         .into_response()
 }
 
-async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk, KeyHash)>) {
+async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk, KeyHash, bool)>) {
     let (mut sender, mut receiver) = socket.split();
-    let mut bucket = if let Some((_, b)) = pre_auth {
-        Some(b)
+    let (b, can_send) = if let Some((_, b, can_send)) = pre_auth {
+        (b, can_send)
     } else {
         let Ok(Some(Ok(WsMessage::Text(txt)))) =
             tokio::time::timeout(Duration::from_secs(5), receiver.next()).await
@@ -1834,10 +2979,9 @@ async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk,
                     .into(),
             ))
             .await;
-        Some(b)
+        (b, true)
     };
 
-    let b = bucket.take().unwrap();
     let Some(mut rx) = state.stream_hub.subscribe(b) else {
         return;
     };
@@ -1869,6 +3013,16 @@ async fn handle_ws(socket: WebSocket, state: AppState, pre_auth: Option<(DidJwk,
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(WsMessage::Binary(data))) if data.len() > 32 && data.len() <= 32 + MAX_COSE_BINARY_BYTES => {
+                        if !can_send {
+                            let _ = sender
+                                .send(WsMessage::Text(
+                                    serde_json::json!({ "type": "error", "error": "insufficient_delegation_scope" })
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await;
+                            continue;
+                        }
                         let mut target = [0u8; 32];
                         target.copy_from_slice(&data[..32]);
                         let target_bucket = KeyHash(Digest32::from_bytes(target));
@@ -2010,15 +3164,23 @@ async fn list_subscriptions(
 }
 
 #[derive(Deserialize)]
+struct DeleteSubQuery {
+    #[serde(default)]
+    subscription_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct DeleteSubReq {
-    subscription_id: String,
+    #[serde(default)]
+    subscription_id: Option<String>,
 }
 
 async fn delete_subscription(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Query(q): Query<DeleteSubQuery>,
     headers: HeaderMap,
-    Json(req): Json<DeleteSubReq>,
+    body: Bytes,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -2027,10 +3189,22 @@ async fn delete_subscription(
     if let Err(r) = auth.require_root() {
         return r;
     }
+    let sub_id = q
+        .subscription_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            serde_json::from_slice::<DeleteSubReq>(&body)
+                .ok()
+                .and_then(|r| r.subscription_id)
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(subscription_id) = sub_id else {
+        return err_json(StatusCode::BAD_REQUEST, "missing_subscription_id");
+    };
     let bucket = auth.bucket;
     match state
         .store
-        .delete_subscription(&bucket, &req.subscription_id)
+        .delete_subscription(&bucket, &subscription_id)
         .await
     {
         Ok(true) => Json(serde_json::json!({ "ok": true, "deleted": true })).into_response(),
@@ -2081,9 +3255,344 @@ async fn get_receipt(
     .into_response()
 }
 
+struct GitProfile {
+    provider: String,
+    host: String,
+    username: String,
+    display_name: String,
+    subject: String,
+}
+
+async fn fetch_git_profile(
+    client: &reqwest::Client,
+    provider: &str,
+    access_token: &str,
+    raw_host: Option<&str>,
+    allowed_git_hosts: &HashSet<String>,
+) -> Result<GitProfile, &'static str> {
+    let default_host = match provider {
+        "github" => "github.com",
+        "gitlab" => "gitlab.com",
+        _ => return Err("unsupported_git_provider"),
+    };
+    let host = raw_host
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| default_host.to_owned());
+    if !allowed_git_hosts.contains(&host) {
+        return Err("disallowed_git_host");
+    }
+    let api_url = if provider == "github" {
+        if host == "github.com" {
+            "https://api.github.com/user".to_owned()
+        } else {
+            format!("https://{host}/api/v3/user")
+        }
+    } else {
+        format!("https://{host}/api/v4/user")
+    };
+    if resolve_and_validate_https_url(&api_url).await.is_err() {
+        return Err("disallowed_git_host");
+    }
+    let mut req = client
+        .get(&api_url)
+        .header("user-agent", "sorane-send-relay")
+        .header("accept", "application/json");
+    if provider == "github" {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {access_token}"));
+    } else {
+        req = req.header("PRIVATE-TOKEN", access_token);
+    }
+    let res = req.send().await.map_err(|_| "provider_auth_failed")?;
+    if !res.status().is_success() {
+        return Err("provider_auth_failed");
+    }
+    let json: serde_json::Value = res.json().await.map_err(|_| "provider_auth_failed")?;
+    let username = if provider == "github" {
+        json.get("login").and_then(|v| v.as_str())
+    } else {
+        json.get("username").and_then(|v| v.as_str())
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or("provider_auth_failed")?
+    .to_ascii_lowercase();
+    let display_name = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_owned();
+    let subject = if provider == "github" {
+        format!("github:{username}")
+    } else if host == "gitlab.com" {
+        format!("gitlab:{username}")
+    } else {
+        format!("gitlab:{host}:{username}")
+    };
+    Ok(GitProfile {
+        provider: provider.to_owned(),
+        host,
+        username,
+        display_name,
+        subject,
+    })
+}
+
+#[derive(Deserialize)]
+struct BindAccountReq {
+    provider: String,
+    access_token: String,
+    #[serde(default)]
+    host: Option<String>,
+    manifest: EndpointManifest,
+}
+
+async fn post_bind_account(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Json(req): Json<BindAccountReq>,
+) -> Response {
+    if req.provider != "github" && req.provider != "gitlab" {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_bind_request");
+    }
+    if req.access_token.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_bind_request");
+    }
+    let ms = now_ms();
+    let sec = ms / 1000;
+    if verify_signed_manifest(&req.manifest, sec).is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    };
+    let Ok(profile) = fetch_git_profile(
+        &opts.http_client,
+        &req.provider,
+        &req.access_token,
+        req.host.as_deref(),
+        &opts.allowed_git_hosts,
+    )
+    .await
+    else {
+        return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
+    };
+    match state.store.put_manifest(&key_hash, &req.manifest).await {
+        Ok(true) => {}
+        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let record = AccountBindingRecord {
+        subject: profile.subject.clone(),
+        provider: profile.provider.clone(),
+        host: profile.host,
+        username: profile.username,
+        display_name: profile.display_name.clone(),
+        org_domain: None,
+        did: req.manifest.subject_did.clone(),
+        key_hash,
+        updated_at: ms,
+    };
+    if state.store.bind_account(record.clone()).await.is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    if let Some(alias_key) = normalize_alias_key(&profile.subject) {
+        let _ = state
+            .store
+            .force_bind_alias(AliasBindingRecord {
+                alias_key,
+                did: req.manifest.subject_did,
+                key_hash,
+                trust_level: TrustLevel::IdpVerified,
+                display_name: profile.display_name,
+                org_domain: None,
+                tenant_id: None,
+                attestation: AliasAttestation {
+                    kind: "git_oauth".into(),
+                    provider: Some(profile.provider),
+                    issuer: None,
+                    subject: Some(profile.subject),
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                updated_at: ms,
+            })
+            .await;
+    }
+    Json(serde_json::json!({ "ok": true, "binding": record })).into_response()
+}
+
+#[derive(Deserialize)]
+struct BindOidcAccountReq {
+    provider: String,
+    id_token: String,
+    #[serde(default)]
+    expected_audience: Option<String>,
+    #[serde(default)]
+    expected_nonce: Option<String>,
+    manifest: EndpointManifest,
+}
+
+async fn post_bind_account_oidc(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Json(req): Json<BindOidcAccountReq>,
+) -> Response {
+    if !matches!(
+        req.provider.as_str(),
+        "google" | "gbizid" | "digital-auth" | "oidc"
+    ) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_oidc_bind_request");
+    }
+    if req.id_token.trim().is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_oidc_bind_request");
+    }
+    let expected_aud = match (&opts.oidc_audience, &req.expected_audience) {
+        (Some(pinned), Some(requested)) if requested.trim() != pinned => {
+            return err_json(StatusCode::FORBIDDEN, "oidc_audience_mismatch");
+        }
+        (Some(pinned), _) => pinned.clone(),
+        (None, Some(requested)) if !requested.trim().is_empty() => requested.trim().to_owned(),
+        _ => return err_json(StatusCode::BAD_REQUEST, "invalid_oidc_bind_request"),
+    };
+    let ms = now_ms();
+    let sec = ms / 1000;
+    if verify_signed_manifest(&req.manifest, sec).is_err() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    };
+    let Ok((issuer, claims)) =
+        verify_es256_jwt_with_jwks(&req.id_token, &opts.trusted_issuer_jwks, sec)
+    else {
+        return err_json(StatusCode::UNAUTHORIZED, "oidc_auth_failed");
+    };
+    let aud_ok = match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => s == &expected_aud,
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str() == Some(expected_aud.as_str())),
+        _ => false,
+    };
+    if !aud_ok {
+        return err_json(StatusCode::UNAUTHORIZED, "oidc_auth_failed");
+    }
+    if let Some(ref exp_nonce) = req.expected_nonce
+        && claims.get("nonce").and_then(|v| v.as_str()) != Some(exp_nonce.as_str())
+    {
+        return err_json(StatusCode::UNAUTHORIZED, "oidc_auth_failed");
+    }
+    let Some(sub) = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return err_json(StatusCode::UNAUTHORIZED, "oidc_auth_failed");
+    };
+    let email = claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let org_domain = claims
+        .get("hd")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let display_name = claims
+        .get("name")
+        .and_then(|v| v.as_str())
+        .or(email.as_deref())
+        .unwrap_or(sub)
+        .to_owned();
+    let subject = if req.provider == "google"
+        && let Some(ref em) = email
+    {
+        format!("google:email:{em}")
+    } else {
+        format!("{}:{sub}", req.provider)
+    };
+    match state.store.put_manifest(&key_hash, &req.manifest).await {
+        Ok(true) => {}
+        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let record = AccountBindingRecord {
+        subject: subject.clone(),
+        provider: req.provider.clone(),
+        host: org_domain.clone().unwrap_or_else(|| issuer.clone()),
+        username: email.clone().unwrap_or_else(|| sub.to_owned()),
+        display_name: display_name.clone(),
+        org_domain: org_domain.clone(),
+        did: req.manifest.subject_did.clone(),
+        key_hash,
+        updated_at: ms,
+    };
+    if state.store.bind_account(record.clone()).await.is_err() {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
+    }
+    if let Some(alias_key) = normalize_alias_key(&subject) {
+        let _ = state
+            .store
+            .force_bind_alias(AliasBindingRecord {
+                alias_key,
+                did: req.manifest.subject_did,
+                key_hash,
+                trust_level: TrustLevel::IdpVerified,
+                display_name,
+                org_domain,
+                tenant_id: None,
+                attestation: AliasAttestation {
+                    kind: "oidc".into(),
+                    provider: Some(req.provider),
+                    issuer: Some(issuer),
+                    subject: Some(subject),
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                updated_at: ms,
+            })
+            .await;
+    }
+    Json(serde_json::json!({ "ok": true, "binding": record })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AccountQuery {
+    subject: String,
+}
+
+async fn get_account(State(state): State<AppState>, Query(q): Query<AccountQuery>) -> Response {
+    let subject = q.subject.trim();
+    if subject.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "missing_subject");
+    }
+    match state.store.get_account(subject).await {
+        Ok(Some(binding)) => {
+            let manifest = state
+                .store
+                .get_manifest(&binding.key_hash)
+                .await
+                .ok()
+                .flatten();
+            Json(serde_json::json!({ "binding": binding, "manifest": manifest })).into_response()
+        }
+        Ok(None) => err_json(StatusCode::NOT_FOUND, "account_not_found"),
+        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+}
+
 #[derive(Deserialize)]
 struct BindAliasRequest {
-    alias: String,
+    #[serde(default, alias = "alias")]
+    alias_key: Option<String>,
+    #[serde(default)]
+    manifest: Option<EndpointManifest>,
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
@@ -2093,67 +3602,336 @@ struct BindAliasRequest {
     #[serde(default)]
     tenant_id: Option<String>,
     #[serde(default)]
-    attestation: Option<AliasAttestation>,
+    provider: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    attestation: Option<serde_json::Value>,
     #[serde(default)]
     kb_jwt: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AliasQuery {
-    alias: String,
+    #[serde(default)]
+    alias: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteAliasBody {
+    #[serde(default, alias = "alias")]
+    alias_key: Option<String>,
 }
 
 async fn post_bind_alias(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<BindAliasRequest>,
 ) -> Response {
-    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    let ms = now_ms();
+    let sec = ms / 1000;
+    let (auth_did, auth_bucket) = if let Some(ref manifest) = req.manifest {
+        if verify_signed_manifest(manifest, sec).is_err() {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+        }
+        let Ok(kh) = key_hash_from_did(&manifest.subject_did) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+        };
+        if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
+            let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await
+            {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            if let Err(r) = auth.require_root() {
+                return r;
+            }
+            if auth.did != manifest.subject_did {
+                return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
+            }
+        }
+        (manifest.subject_did.clone(), kh)
+    } else {
+        let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if let Err(r) = auth.require_root() {
+            return r;
+        }
+        (auth.did, auth.bucket)
     };
-    if let Err(r) = auth.require_root() {
-        return r;
+
+    let requested_alias = match req.alias_key.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match normalize_alias_key(raw) {
+            Some(norm) => Some(norm),
+            None => return err_json(StatusCode::BAD_REQUEST, "invalid_alias"),
+        },
+        _ => None,
+    };
+    let tenant_id = req
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut org_domain = req
+        .org_domain
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (alias_key, trust_level, attestation, force_overwrite) =
+        if matches!(req.provider.as_deref(), Some("github" | "gitlab")) {
+            let provider = req.provider.as_deref().unwrap();
+            let Some(token) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias_bind_request");
+            };
+            let Ok(profile) = fetch_git_profile(
+                &opts.http_client,
+                provider,
+                token,
+                req.host.as_deref(),
+                &opts.allowed_git_hosts,
+            )
+            .await
+            else {
+                return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
+            };
+            let Some(derived) = normalize_alias_key(&profile.subject) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            if let Some(ref want) = requested_alias
+                && want != &derived
+            {
+                return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+            }
+            if display_name.is_none() {
+                display_name = Some(profile.display_name);
+            }
+            (
+                derived,
+                TrustLevel::IdpVerified,
+                AliasAttestation {
+                    kind: "git_oauth".into(),
+                    provider: Some(profile.provider),
+                    issuer: None,
+                    subject: Some(profile.subject),
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                true,
+            )
+        } else if req.trust_level == Some(TrustLevel::VcAttested) {
+            let Some(alias_key) = requested_alias else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            let Some(att_obj) = req.attestation.as_ref().and_then(|v| v.as_object()) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
+            };
+            let sd_jwt = att_obj
+                .get("sd_jwt")
+                .or_else(|| att_obj.get("credential"))
+                .or_else(|| att_obj.get("presentation"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if sd_jwt.is_empty() {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_vc_attestation");
+            }
+            let mut audiences = vec![state.relay_public_url.clone()];
+            if let Some(origin) = origin_from_url(&state.relay_public_url)
+                && !audiences.contains(&origin)
+            {
+                audiences.push(origin);
+            }
+            let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
+            let Ok(verified) = verify_sd_jwt_presentation(
+                sd_jwt,
+                &auth_did,
+                &aud_refs,
+                &opts.trusted_issuer_jwks,
+                &[],
+                sec,
+            ) else {
+                return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed");
+            };
+            match state
+                .store
+                .consume_challenge(&verified.kb_nonce, &auth_bucket, ms)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed"),
+                Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+            }
+            if let Some(expected_corp) = alias_key.strip_prefix("corp:jp:") {
+                let claimed_corp: String = verified
+                    .claims
+                    .get("corporate_number")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                if claimed_corp != expected_corp {
+                    return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                }
+            } else if let Some(expected_dom) = alias_key.strip_prefix("web:") {
+                let claimed_dom = verified
+                    .claims
+                    .get("domain")
+                    .or_else(|| verified.claims.get("org_domain"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if claimed_dom != expected_dom {
+                    return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                }
+            }
+            if display_name.is_none() {
+                display_name = verified
+                    .claims
+                    .get("name")
+                    .or_else(|| verified.claims.get("organization_name"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+            }
+            if org_domain.is_none() {
+                org_domain = verified
+                    .claims
+                    .get("org_domain")
+                    .or_else(|| verified.claims.get("domain"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase());
+            }
+            (
+                alias_key,
+                TrustLevel::VcAttested,
+                AliasAttestation {
+                    kind: "vc".into(),
+                    provider: None,
+                    issuer: Some(verified.issuer),
+                    subject: Some(verified.credential_digest.clone()),
+                    format: Some("sd-jwt".into()),
+                    verified_at: ms,
+                    credential_digest: Some(verified.credential_digest),
+                },
+                false,
+            )
+        } else {
+            let Some(alias_key) = requested_alias else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
+            };
+            if req
+                .trust_level
+                .is_some_and(|level| level != TrustLevel::SelfAsserted)
+                || req.kb_jwt.is_some()
+                || req.attestation.is_some()
+                || alias_key.starts_with("github:")
+                || alias_key.starts_with("gitlab:")
+                || alias_key.starts_with("google:")
+                || alias_key.starts_with("corp:jp:")
+            {
+                return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
+            }
+            if is_blind_alias(&alias_key) && tenant_id.is_none() {
+                return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
+            }
+            (
+                alias_key,
+                TrustLevel::SelfAsserted,
+                AliasAttestation {
+                    kind: "self_asserted".into(),
+                    provider: None,
+                    issuer: None,
+                    subject: None,
+                    format: None,
+                    verified_at: ms,
+                    credential_digest: None,
+                },
+                false,
+            )
+        };
+
+    if is_blind_alias(&alias_key) && tenant_id.is_none() {
+        return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
     }
-    let (auth_did, auth_bucket) = (auth.did, auth.bucket);
-    let Some(alias_key) = normalize_alias_key(&req.alias) else {
-        return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
-    };
-    if req
-        .trust_level
-        .is_some_and(|level| level != TrustLevel::SelfAsserted)
-        || req.kb_jwt.is_some()
-        || req.attestation.is_some()
-        || is_reserved_alias_prefix(&alias_key)
-    {
-        return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
+
+    if let Some(ref manifest) = req.manifest {
+        match state.store.put_manifest(&auth_bucket, manifest).await {
+            Ok(true) => {}
+            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
     }
-    let now = now_ms();
-    let attestation = AliasAttestation {
-        kind: "self_asserted".into(),
-        provider: None,
-        issuer: None,
-        subject: None,
-        verified_at: now,
-    };
+
     let record = AliasBindingRecord {
         alias_key: alias_key.clone(),
         did: auth_did,
         key_hash: auth_bucket,
-        trust_level: TrustLevel::SelfAsserted,
-        display_name: req.display_name.unwrap_or(alias_key),
-        org_domain: req.org_domain,
-        tenant_id: req.tenant_id,
+        trust_level,
+        display_name: display_name.unwrap_or(alias_key),
+        org_domain,
+        tenant_id,
         attestation,
-        updated_at: now,
+        updated_at: ms,
     };
-    match state.store.bind_alias(record).await {
-        Ok(AliasBindOutcome::Bound(rec)) => (StatusCode::OK, Json(rec)).into_response(),
-        Ok(AliasBindOutcome::Conflict { .. }) => {
-            err_json(StatusCode::CONFLICT, "alias_already_bound")
+    if force_overwrite {
+        match state.store.force_bind_alias(record).await {
+            Ok(rec) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "alias_key": rec.alias_key,
+                    "did": rec.did,
+                    "key_hash": rec.key_hash,
+                    "trust_level": rec.trust_level,
+                    "display_name": rec.display_name,
+                    "org_domain": rec.org_domain,
+                    "tenant_id": rec.tenant_id,
+                    "attestation": rec.attestation,
+                    "updated_at": rec.updated_at,
+                    "binding": rec,
+                })),
+            )
+                .into_response(),
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
         }
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    } else {
+        match state.store.bind_alias(record).await {
+            Ok(AliasBindOutcome::Bound(rec)) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "alias_key": rec.alias_key,
+                    "did": rec.did,
+                    "key_hash": rec.key_hash,
+                    "trust_level": rec.trust_level,
+                    "display_name": rec.display_name,
+                    "org_domain": rec.org_domain,
+                    "tenant_id": rec.tenant_id,
+                    "attestation": rec.attestation,
+                    "updated_at": rec.updated_at,
+                    "binding": rec,
+                })),
+            )
+                .into_response(),
+            Ok(AliasBindOutcome::Conflict { .. }) => {
+                err_json(StatusCode::CONFLICT, "alias_already_bound")
+            }
+            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
     }
 }
 
@@ -2162,6 +3940,7 @@ async fn delete_bind_alias(
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     headers: HeaderMap,
     Query(q): Query<AliasQuery>,
+    body: Bytes,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -2170,14 +3949,24 @@ async fn delete_bind_alias(
     if let Err(r) = auth.require_root() {
         return r;
     }
+    let raw_alias = q
+        .alias
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            serde_json::from_slice::<DeleteAliasBody>(&body)
+                .ok()
+                .and_then(|b| b.alias_key)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
     let auth_did = auth.did;
-    let Some(alias_key) = normalize_alias_key(&q.alias) else {
+    let Some(alias_key) = normalize_alias_key(&raw_alias) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
     };
     match state.store.delete_alias(&alias_key, &auth_did).await {
         Ok(AliasDeleteOutcome::Deleted) => (
             StatusCode::OK,
-            Json(serde_json::json!({ "deleted": true, "alias_key": alias_key })),
+            Json(serde_json::json!({ "ok": true, "deleted": true, "alias_key": alias_key })),
         )
             .into_response(),
         Ok(AliasDeleteOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "alias_not_found"),
@@ -2191,39 +3980,83 @@ async fn delete_bind_alias(
 async fn get_resolve_alias(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Query(q): Query<AliasQuery>,
 ) -> Response {
-    let Some(alias_key) = normalize_alias_key(&q.alias) else {
+    let raw = q.alias.as_deref().unwrap_or("");
+    let Some(alias_key) = normalize_alias_key(raw) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
     };
-    if is_blind_alias(&alias_key) {
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        let token_ok = match (&state.blind_read_token, bearer) {
-            (Some(expected), Some(actual)) => expected == actual,
-            _ => false,
-        };
-        if !token_ok
-            && authenticate_headers(&state, &delegated_sessions, &headers, None)
-                .await
-                .is_err()
-        {
+    let is_blind = is_blind_alias(&alias_key);
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_key_challenge = headers.contains_key("x-delivery-did")
+        && headers.contains_key("x-delivery-nonce")
+        && headers.contains_key("x-delivery-sig");
+
+    if is_blind && bearer.is_none() && !has_key_challenge {
+        return err_json(StatusCode::UNAUTHORIZED, "blind_alias_requires_tenant_auth");
+    }
+
+    let rec_opt = match state.store.get_alias(&alias_key).await {
+        Ok(v) => v,
+        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    };
+
+    if is_blind {
+        let mut authorized = false;
+        if let Some(tok) = bearer {
+            if let Some(ref global_tok) = state.blind_read_token
+                && constant_time_eq(tok, global_tok)
+            {
+                authorized = true;
+            } else if let Some(ref rec) = rec_opt
+                && let Some(ref tid) = rec.tenant_id
+                && let Some(expected_tok) = opts.tenant_auth_tokens.get(tid)
+                && constant_time_eq(tok, expected_tok)
+            {
+                authorized = true;
+            }
+        } else if has_key_challenge {
+            match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+                Ok(auth) => {
+                    if let Some(ref rec) = rec_opt
+                        && auth.did == rec.did
+                    {
+                        authorized = true;
+                    }
+                }
+                Err(resp) => return resp,
+            }
+        }
+        if !authorized {
             return err_json(StatusCode::UNAUTHORIZED, "blind_alias_requires_tenant_auth");
         }
     }
-    match state.store.get_alias(&alias_key).await {
-        Ok(Some(rec))
-            if rec.trust_level == TrustLevel::SelfAsserted
-                && !is_reserved_alias_prefix(&alias_key) =>
-        {
-            (StatusCode::OK, Json(rec)).into_response()
-        }
-        Ok(_) => err_json(StatusCode::NOT_FOUND, "alias_not_found"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
+
+    let Some(rec) = rec_opt else {
+        return err_json(StatusCode::NOT_FOUND, "alias_not_found");
+    };
+    let manifest = state.store.get_manifest(&rec.key_hash).await.ok().flatten();
+    Json(serde_json::json!({
+        "alias_key": rec.alias_key,
+        "did": rec.did,
+        "key_hash": rec.key_hash,
+        "trust_level": rec.trust_level,
+        "display_name": rec.display_name,
+        "verified_name": rec.display_name,
+        "org_domain": rec.org_domain,
+        "tenant_id": rec.tenant_id,
+        "attestation": rec.attestation,
+        "updated_at": rec.updated_at,
+        "manifest": manifest,
+    }))
+    .into_response()
 }
 
 fn is_valid_thread_token(s: &str) -> bool {
@@ -2510,9 +4343,18 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
-    let limiter = Arc::new(RateLimiter::new(120, 60_000));
+    let limiter = Arc::new(RateLimiter::new(options.rate_limit_per_min.max(1), 60_000));
     let delegated_sessions = Arc::new(DelegatedSessionStore);
     let options = Arc::new(options);
+    let fallback_blob_router = Router::new()
+        .route(
+            "/api/delivery/v1/blobs/{blob_id}",
+            put(put_fallback_blob)
+                .get(get_fallback_blob)
+                .delete(delete_fallback_blob),
+        )
+        .layer(DefaultBodyLimit::max(MAX_FALLBACK_BLOB_BYTES + 1024 * 1024));
+
     Router::new()
         .route("/healthz", get(healthz))
         .route(
@@ -2533,10 +4375,14 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         )
         .route(
             "/api/delivery/v1/storage/buckets",
-            get(handle_storage_buckets)
-                .post(handle_storage_buckets)
-                .patch(handle_storage_buckets)
-                .delete(handle_storage_buckets),
+            get(get_storage_buckets)
+                .post(post_storage_bucket)
+                .patch(patch_storage_bucket)
+                .delete(delete_storage_bucket_body),
+        )
+        .route(
+            "/api/delivery/v1/storage/buckets/{storage_id}",
+            get(get_storage_bucket_by_id).delete(delete_storage_bucket_by_id),
         )
         .route(
             "/api/delivery/v1/blobs/presign-upload",
@@ -2566,12 +4412,7 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             "/api/delivery/v1/blobs/multipart/abort",
             post(post_multipart_abort),
         )
-        .route(
-            "/api/delivery/v1/blobs/{blob_id}",
-            put(put_fallback_blob)
-                .get(get_fallback_blob)
-                .delete(delete_fallback_blob),
-        )
+        .merge(fallback_blob_router)
         .route(
             "/api/delivery/v1/blobs/{blob_id}/presign-download",
             get(get_presign_download),
@@ -2597,11 +4438,18 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_thread_message),
         )
         .route("/api/delivery/v1/threads/list", get(get_threads_list))
+        .route("/api/delivery/v1/accounts", get(get_account))
+        .route("/api/delivery/v1/accounts/bind", post(post_bind_account))
+        .route(
+            "/api/delivery/v1/accounts/bind-oidc",
+            post(post_bind_account_oidc),
+        )
         .route(
             "/api/delivery/v1/aliases/bind",
             post(post_bind_alias).delete(delete_bind_alias),
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
+        .layer(middleware::from_fn(cors_and_security_headers))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
         .layer(Extension(options))
@@ -2785,6 +4633,7 @@ mod tests {
                 body: DeliveryBody::Text {
                     text: "Hello Rust!".into(),
                 },
+                call_id: None,
                 expires_at: None,
                 act: None,
             },
@@ -3343,6 +5192,7 @@ mod tests {
                 body: DeliveryBody::Text {
                     text: "gated".into(),
                 },
+                call_id: None,
                 expires_at: None,
                 act: None,
             },
@@ -3416,8 +5266,40 @@ mod tests {
         assert_eq!(replay_json["error"], "oid4vp_verifier_unavailable");
     }
 
+    async fn spawn_mock_s3_server() -> String {
+        use axum::extract::RawQuery;
+        let s3_router = Router::new().fallback(|method: Method, RawQuery(q): RawQuery| async move {
+            let query = q.unwrap_or_default();
+            if method == Method::POST && query.contains("uploads") {
+                return (
+                    StatusCode::OK,
+                    "<InitiateMultipartUploadResult><UploadId>up_mock_123</UploadId></InitiateMultipartUploadResult>",
+                )
+                    .into_response();
+            }
+            if method == Method::POST && query.contains("uploadId=") {
+                return (
+                    StatusCode::OK,
+                    "<CompleteMultipartUploadResult><ETag>\"etag-final\"</ETag></CompleteMultipartUploadResult>",
+                )
+                    .into_response();
+            }
+            if method == Method::DELETE {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            StatusCode::OK.into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, s3_router).await;
+        });
+        format!("http://{addr}")
+    }
+
     #[tokio::test]
     async fn phase4_multipart_fallback_blob_and_webhook_dispatch() {
+        let s3_endpoint = spawn_mock_s3_server().await;
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
         let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
         let state = AppState {
@@ -3425,7 +5307,7 @@ mod tests {
             stream_hub: StreamHub::new(),
             relay_key,
             s3_presign: Some(S3PresignConfig {
-                endpoint: "https://s3.mock.local".into(),
+                endpoint: s3_endpoint,
                 region: "auto".into(),
                 bucket: "send-blobs".into(),
                 access_key_id: "AKIA_TEST".into(),
@@ -3447,7 +5329,7 @@ mod tests {
         let charlie = Es256SigningKeyPair::generate().unwrap();
         let bob_bucket = key_hash_from_did(&bob.did).unwrap();
 
-        // 1. Multipart init -> part-url (owner 200, non-owner 403) -> complete
+        // 1. Real server-side S3 Multipart init -> part-url (owner 200, non-owner 403) -> complete
         let mp_blob_id = "1".repeat(64);
         let hdrs_a = auth_headers(&app, &alice).await;
         let mut req_init = Request::builder()
@@ -3472,7 +5354,8 @@ mod tests {
         )
         .await;
         assert_eq!(st_init, StatusCode::OK);
-        assert!(init_json["init_url"].as_str().unwrap().contains("uploads="));
+        let upload_id = init_json["upload_id"].as_str().unwrap().to_owned();
+        assert_eq!(upload_id, "up_mock_123");
 
         // Non-owner Bob cannot get part-url
         let hdrs_b = auth_headers(&app, &bob).await;
@@ -3489,7 +5372,7 @@ mod tests {
                 .body(Body::from(
                     serde_json::json!({
                         "blob_id": mp_blob_id,
-                        "upload_id": "up_123",
+                        "upload_id": upload_id,
                         "part_number": 1,
                     })
                     .to_string(),
@@ -3499,7 +5382,7 @@ mod tests {
         .await;
         assert_eq!(st_part_bob, StatusCode::FORBIDDEN);
 
-        // Owner Alice gets part-url and complete_url
+        // Owner Alice gets part-url (single) and completes multipart upload server-side
         let hdrs_a2 = auth_headers(&app, &alice).await;
         let mut req_part = Request::builder()
             .method("POST")
@@ -3514,8 +5397,9 @@ mod tests {
                 .body(Body::from(
                     serde_json::json!({
                         "blob_id": mp_blob_id,
-                        "upload_id": "up_123",
+                        "upload_id": upload_id,
                         "part_number": 1,
+                        "part_size_bytes": 65536,
                     })
                     .to_string(),
                 ))
@@ -3544,7 +5428,8 @@ mod tests {
                 .body(Body::from(
                     serde_json::json!({
                         "blob_id": mp_blob_id,
-                        "upload_id": "up_123",
+                        "upload_id": upload_id,
+                        "parts": [{ "part_number": 1, "etag": "\"etag-1\"" }],
                     })
                     .to_string(),
                 ))
@@ -3552,15 +5437,24 @@ mod tests {
         )
         .await;
         assert_eq!(st_comp, StatusCode::OK);
-        assert!(
-            comp_json["complete_url"]
-                .as_str()
-                .unwrap()
-                .contains("uploadId=up_123")
-        );
+        assert_eq!(comp_json["completed"], true);
 
-        // 2. Fallback Blob PUT & GET ACL
-        let fb_blob_id = "2".repeat(64);
+        // 2. Fallback Blob PUT (SHA-256 verified, 201 Created) & GET ACL
+        let fb_bytes = b"encrypted-fallback-bytes";
+        let fb_blob_id = hex::encode(Sha256::digest(fb_bytes));
+        let wrong_blob_id = "2".repeat(64);
+        let hdrs_bad = auth_headers(&app, &alice).await;
+        let mut req_bad_put = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/delivery/v1/blobs/{wrong_blob_id}"));
+        for (k, v) in &hdrs_bad {
+            req_bad_put = req_bad_put.header(*k, v);
+        }
+        let (st_bad_put, bad_put_json) =
+            call_json(&app, req_bad_put.body(Body::from(&fb_bytes[..])).unwrap()).await;
+        assert_eq!(st_bad_put, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_put_json["error"], "blob_hash_mismatch");
+
         let hdrs_a4 = auth_headers(&app, &alice).await;
         let mut req_put = Request::builder()
             .method("PUT")
@@ -3569,14 +5463,8 @@ mod tests {
         for (k, v) in &hdrs_a4 {
             req_put = req_put.header(*k, v);
         }
-        let (st_put, _) = call_json(
-            &app,
-            req_put
-                .body(Body::from(&b"encrypted-fallback-bytes"[..]))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st_put, StatusCode::OK);
+        let (st_put, _) = call_json(&app, req_put.body(Body::from(&fb_bytes[..])).unwrap()).await;
+        assert_eq!(st_put, StatusCode::CREATED);
 
         // Recipient Bob can download
         let hdrs_b2 = auth_headers(&app, &bob).await;
@@ -3593,7 +5481,7 @@ mod tests {
             .unwrap();
         assert_eq!(res_bob.status(), StatusCode::OK);
         let got_bytes = res_bob.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&got_bytes[..], b"encrypted-fallback-bytes");
+        assert_eq!(&got_bytes[..], fb_bytes);
 
         // Stranger Charlie is forbidden (403)
         let hdrs_c = auth_headers(&app, &charlie).await;
@@ -3790,6 +5678,7 @@ mod tests {
                 body: DeliveryBody::Text {
                     text: "hello agent".into(),
                 },
+                call_id: None,
                 expires_at: None,
                 act: None,
             },
@@ -3999,6 +5888,7 @@ mod tests {
                 body: DeliveryBody::Text {
                     text: "delegated submit".into(),
                 },
+                call_id: None,
                 expires_at: None,
                 act: None,
             },
@@ -4106,6 +5996,7 @@ mod tests {
             ActorType, AgentDelegationSubject, DelegationConstraints, ManifestSigningKey,
         };
 
+        let s3_endpoint = spawn_mock_s3_server().await;
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
         let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
         let state = AppState {
@@ -4113,7 +6004,7 @@ mod tests {
             stream_hub: StreamHub::new(),
             relay_key,
             s3_presign: Some(S3PresignConfig {
-                endpoint: "https://s3.mock.local".into(),
+                endpoint: s3_endpoint,
                 region: "auto".into(),
                 bucket: "send-blobs".into(),
                 access_key_id: "AKIA_TEST".into(),
@@ -4269,7 +6160,7 @@ mod tests {
             "delegation_forbidden_for_root_operation"
         );
 
-        // 2. /storage/buckets returns 501 custom_storage_not_configured for root auth
+        // 2. /storage/buckets CRUD works for root auth and omits secret_access_key
         let root_hdrs = auth_headers(&app, &principal).await;
         let mut root_bkt_req = Request::builder()
             .method("POST")
@@ -4278,12 +6169,29 @@ mod tests {
         for (k, v) in &root_hdrs {
             root_bkt_req = root_bkt_req.header(*k, v);
         }
-        let (st_root_bkt, root_bkt_json) =
-            call_json(&app, root_bkt_req.body(Body::from("{}")).unwrap()).await;
-        assert_eq!(st_root_bkt, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(root_bkt_json["error"], "custom_storage_not_configured");
+        let (st_root_bkt, root_bkt_json) = call_json(
+            &app,
+            root_bkt_req
+                .body(Body::from(
+                    serde_json::json!({
+                        "storage_id": "custom-s3-1",
+                        "endpoint": "https://s3.example.jp",
+                        "region": "ap-northeast-1",
+                        "bucket": "corp-blobs",
+                        "access_key_id": "AKIA_CORP",
+                        "secret_access_key": "SUPER_SECRET_DO_NOT_LEAK",
+                        "label": "Corp S3"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_root_bkt, StatusCode::CREATED);
+        assert_eq!(root_bkt_json["bucket"]["storage_id"], "custom-s3-1");
+        assert!(root_bkt_json["bucket"].get("secret_access_key").is_none());
 
-        // 3. OpenAPI multipart/initiate with storage_id returns 501 custom_storage_not_configured
+        // 3. OpenAPI multipart/initiate with nonexistent storage_id returns 404 storage_not_found
         let blob_id = "e".repeat(64);
         let (st_custom, custom_json) = call_json(
             &app,
@@ -4296,17 +6204,17 @@ mod tests {
                     serde_json::json!({
                         "blob_id": blob_id,
                         "total_size_bytes": 16384,
-                        "storage_id": "custom-s3-1"
+                        "storage_id": "nonexistent-s3"
                     })
                     .to_string(),
                 ))
                 .unwrap(),
         )
         .await;
-        assert_eq!(st_custom, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(custom_json["error"], "custom_storage_not_configured");
+        assert_eq!(st_custom, StatusCode::NOT_FOUND);
+        assert_eq!(custom_json["error"], "storage_not_found");
 
-        // 4. OpenAPI multipart/initiate (with total_size_bytes alias), presign-part, and abort
+        // 4. OpenAPI multipart/initiate (with total_size_bytes alias), batch presign-part, and abort
         let (st_init, init_json) = call_json(
             &app,
             Request::builder()
@@ -4325,7 +6233,8 @@ mod tests {
         )
         .await;
         assert_eq!(st_init, StatusCode::OK);
-        assert!(init_json["init_url"].as_str().unwrap().contains("uploads"));
+        let upload_id = init_json["upload_id"].as_str().unwrap().to_owned();
+        assert_eq!(upload_id, "up_mock_123");
 
         let (st_part, part_json) = call_json(
             &app,
@@ -4337,8 +6246,11 @@ mod tests {
                 .body(Body::from(
                     serde_json::json!({
                         "blob_id": blob_id,
-                        "upload_id": "upload-test-1",
-                        "part_number": 1
+                        "upload_id": upload_id,
+                        "parts": [
+                            { "part_number": 1, "part_size_bytes": 8192 },
+                            { "part_number": 2, "part_size_bytes": 8192 }
+                        ]
                     })
                     .to_string(),
                 ))
@@ -4346,8 +6258,9 @@ mod tests {
         )
         .await;
         assert_eq!(st_part, StatusCode::OK);
+        assert_eq!(part_json["parts"].as_array().unwrap().len(), 2);
         assert!(
-            part_json["upload_url"]
+            part_json["parts"][0]["upload_url"]
                 .as_str()
                 .unwrap()
                 .contains("partNumber=1")
@@ -4363,7 +6276,7 @@ mod tests {
                 .body(Body::from(
                     serde_json::json!({
                         "blob_id": blob_id,
-                        "upload_id": "upload-test-1"
+                        "upload_id": upload_id
                     })
                     .to_string(),
                 ))
@@ -4372,13 +6285,6 @@ mod tests {
         .await;
         assert_eq!(st_abort, StatusCode::OK);
         assert_eq!(abort_json["aborted"], true);
-        assert_eq!(abort_json["method"], "DELETE");
-        assert!(
-            abort_json["abort_url"]
-                .as_str()
-                .unwrap()
-                .contains("uploadId=upload-test-1")
-        );
     }
 
     #[tokio::test]
@@ -4412,6 +6318,7 @@ mod tests {
                     tee_provider: Some(Arc::new(MockTeeAttestationProvider::new(Some(
                         "sha256:dev-image-digest".into(),
                     )))),
+                    ..RouterOptions::default()
                 },
             )
         };
@@ -4497,7 +6404,8 @@ mod tests {
         let alice_token = s_json["token"].as_str().unwrap().to_owned();
 
         // 5. Blob PUT on Replica A -> DELETE by non-owner forbidden -> DELETE by owner on Replica B
-        let blob_id = "f".repeat(64);
+        let blob_bytes = b"stateless-blob-bytes";
+        let blob_id = hex::encode(Sha256::digest(blob_bytes));
         let (st_put, _) = call_json(
             &app_a,
             Request::builder()
@@ -4505,11 +6413,11 @@ mod tests {
                 .uri(format!("/api/delivery/v1/blobs/{blob_id}"))
                 .header("authorization", format!("Bearer {alice_token}"))
                 .header("x-delivery-recipients", bob_bucket.to_string())
-                .body(Body::from("stateless-blob-bytes"))
+                .body(Body::from(&blob_bytes[..]))
                 .unwrap(),
         )
         .await;
-        assert_eq!(st_put, StatusCode::OK);
+        assert_eq!(st_put, StatusCode::CREATED);
 
         let stranger = Es256SigningKeyPair::generate().unwrap();
         let stranger_hdrs = auth_headers(&app_b, &stranger).await;

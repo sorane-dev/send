@@ -3,7 +3,7 @@
 
 use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
 use base64ct::{Base64UrlUnpadded, Encoding};
-use send_types::{DeliveryReceiptCredential, ReceiptProof};
+use send_types::{DeliveryReceiptCredential, DidJwk, ReceiptLevel, ReceiptProof};
 use serde_json::Value;
 
 fn canonicalize_json(val: &Value) -> Value {
@@ -64,6 +64,15 @@ pub fn issue_receipt_credential(
 }
 
 pub fn verify_receipt_credential(vc: &DeliveryReceiptCredential) -> Result<(), CoseError> {
+    verify_receipt_credential_with_issuer(vc, None)
+}
+
+/// Verifies a `DeliveryReceiptCredential` (signature, `@context`, `type`, `verificationMethod`,
+/// optional `receipt_level`, and optional `expected_issuer_did`).
+pub fn verify_receipt_credential_with_issuer(
+    vc: &DeliveryReceiptCredential,
+    expected_issuer_did: Option<&DidJwk>,
+) -> Result<(), CoseError> {
     if !vc
         .context
         .iter()
@@ -75,6 +84,16 @@ pub fn verify_receipt_credential(vc: &DeliveryReceiptCredential) -> Result<(), C
         || vc.vc_type.len() < 2
     {
         return Err(CoseError::Malformed("invalid VC type".into()));
+    }
+    if let Some(expected) = expected_issuer_did
+        && &vc.issuer != expected
+    {
+        return Err(CoseError::InvalidSignature);
+    }
+    if let Some(level_val) = vc.credential_subject.get("receipt_level")
+        && serde_json::from_value::<ReceiptLevel>(level_val.clone()).is_err()
+    {
+        return Err(CoseError::Malformed("invalid receipt_level".into()));
     }
     if vc.proof.proof_type != "CoseSign1Proof2024" {
         return Err(CoseError::Malformed("unsupported proof type".into()));
@@ -122,6 +141,7 @@ mod tests {
     #[test]
     fn receipt_vc_issue_verify_and_reject_tampering() {
         let issuer = Es256SigningKeyPair::generate().unwrap();
+        let other = Es256SigningKeyPair::generate().unwrap();
         let mut vc = issue_receipt_credential(
             "SubmissionReceiptCredential",
             serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 1000 }),
@@ -131,9 +151,42 @@ mod tests {
         )
         .unwrap();
         assert!(verify_receipt_credential(&vc).is_ok());
+        assert!(verify_receipt_credential_with_issuer(&vc, Some(&issuer.did)).is_ok());
+        assert!(verify_receipt_credential_with_issuer(&vc, Some(&other.did)).is_err());
 
         vc.credential_subject =
             serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 9999 });
         assert!(verify_receipt_credential(&vc).is_err());
+    }
+
+    #[test]
+    fn receipt_vc_validates_receipt_level_and_aliases() {
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        for level in ["principal_confirmed", "agent_intake", "agent_accepted"] {
+            let vc = issue_receipt_credential(
+                "RecipientReceiptCredential",
+                serde_json::json!({
+                    "envelope_id": "b".repeat(64),
+                    "receipt_level": level,
+                }),
+                &issuer,
+                "2026-12-02T00:00:00Z",
+                None,
+            )
+            .unwrap();
+            assert!(verify_receipt_credential_with_issuer(&vc, Some(&issuer.did)).is_ok());
+        }
+        let invalid = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "envelope_id": "b".repeat(64),
+                "receipt_level": "principal_accepted",
+            }),
+            &issuer,
+            "2026-12-02T00:00:00Z",
+            None,
+        )
+        .unwrap();
+        assert!(verify_receipt_credential(&invalid).is_err());
     }
 }

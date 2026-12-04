@@ -2,7 +2,7 @@
 
 **English** · [日本語](did-management-and-social-graph-ja.md)
 
-> **Status**: Draft (2-primitive × 3-axis model; Lean 4 formal verification target defined)
+> **Status**: Implemented (2-primitive × 3-axis model implemented across TypeScript `protocol/social-graph.ts`, Rust `crates/send-crypto/src/social_graph.rs`, Go `interop/go/send/social_graph.go`, Android/iOS SDKs, JSON Schema `docs/schemas/delivery-protocol-v2.schema.json`, and 25 zero-`sorry` Lean 4 theorems in `DeliverySpec/SocialGraph.lean`)
 > **Related**: [Distributed Document Delivery](distributed-document-delivery.md) · [DID Name Resolution](did-name-resolution.md) · [AI Agent Delegation and MCP](agent-delegation-and-mcp.md) · [Lean 4 Formal Models](../formal/delivery/README.md)
 
 ---

@@ -5,6 +5,7 @@ import SendKit
 struct PhysicalCardSheet: View {
     @ObservedObject var viewModel: SendViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedKind: PhysicalCardKind
     @State private var accessCode: String = ""
@@ -37,13 +38,10 @@ struct PhysicalCardSheet: View {
                         Text("電子旅券（パスポート）").tag(PhysicalCardKind.passport)
                     }
                     .onChange(of: selectedKind) { next in
-                        accessCode = ""
-                        myNumberPinForEf01 = ""
-                        licencePin2 = ""
+                        wipeSensitiveState()
                         includePortrait = next != .passport
                         includeIndividualNumber = false
                         myNumberAttestedUnavailable = false
-                        cardData = nil
                         errorMessage = nil
                     }
 
@@ -143,6 +141,7 @@ struct PhysicalCardSheet: View {
                                     userAttestedUnavailable: myNumberAttestedUnavailable,
                                     forIndividualNumberSubmission: includeIndividualNumber
                                 )
+                                wipeSensitiveState()
                                 dismiss()
                             }
                         }
@@ -159,10 +158,29 @@ struct PhysicalCardSheet: View {
             .navigationTitle("NFC証明書取り込み")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
+                    Button("閉じる") {
+                        wipeSensitiveState()
+                        dismiss()
+                    }
                 }
             }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    wipeSensitiveState()
+                }
+            }
+            .onDisappear {
+                wipeSensitiveState()
+            }
         }
+    }
+
+    private func wipeSensitiveState() {
+        accessCode = ""
+        myNumberPinForEf01 = ""
+        licencePin2 = ""
+        cardData?.clearSensitiveData()
+        cardData = nil
     }
 
     private var preScanMyNumberPolicyNote: String {
@@ -187,6 +205,13 @@ struct PhysicalCardSheet: View {
         case .alwaysAllowedDocument:
             return "暗号化保存が可能です。"
         }
+    }
+
+    private func wipeSensitiveState() {
+        accessCode = ""
+        licencePin2 = ""
+        cardData?.clearSensitiveData()
+        cardData = nil
     }
 
     private var canStart: Bool {
@@ -220,6 +245,7 @@ struct PhysicalCardSheet: View {
         let readPortrait = selectedKind == .passport ? false : includePortrait
         let readIndividual = selectedKind == .myNumberCard && includeIndividualNumber
         do {
+            cardData?.clearSensitiveData()
             if selectedKind == .passport && collectPassportEvidence, let mrz = pin1 {
                 cardData = try await reader.readPassportForStorage(mrzLine: mrz)
             } else {
@@ -232,6 +258,9 @@ struct PhysicalCardSheet: View {
                     myNumberInputPin: ef01Pin
                 )
             }
+            // Clear PIN/MRZ inputs immediately after reading so secrets do not linger in UI state.
+            accessCode = ""
+            licencePin2 = ""
         } catch {
             errorMessage = error.localizedDescription
         }

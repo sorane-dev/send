@@ -52,8 +52,15 @@ class AndroidSendStorage(context: Context, prefsName: String = "sorane_send_vaul
         prefs.edit().putString(key, value).apply()
     }
 
+    fun loadOid4vpSessionsJson(): String? = prefs.getString(KEY_OID4VP_SESSIONS, null)
+
+    fun saveOid4vpSessionsJson(json: String) {
+        prefs.edit().putString(KEY_OID4VP_SESSIONS, json).apply()
+    }
+
     companion object {
         private const val KEY_IDENTITY = "identity_bundle_json"
         private const val KEY_TOFU_VAULT = "tofu_vault_json"
+        private const val KEY_OID4VP_SESSIONS = "oid4vp_sessions_json"
     }
 }

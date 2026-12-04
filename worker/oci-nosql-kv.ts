@@ -157,6 +157,9 @@ export function createOciNoSqlKvBackend(options: OciNoSqlKvOptions): KvBackend {
   const fetchImpl = options.fetchImpl ?? fetch;
   const endpoint = options.endpoint.replace(/\/+$/, '');
   const tableName = options.tableName ?? 'sdd_kv';
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(tableName)) {
+    throw new Error(`Invalid OCI NoSQL tableName: ${tableName}`);
+  }
   const compartmentId = options.compartmentId;
   const tablePath = `/20190828/tables/${encodeURIComponent(tableName)}/rows`;
 
@@ -181,6 +184,7 @@ export function createOciNoSqlKvBackend(options: OciNoSqlKvOptions): KvBackend {
       method,
       headers,
       ...(body !== undefined ? { body } : {}),
+      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
   };
@@ -361,9 +365,11 @@ export function createOciNoSqlKvBackend(options: OciNoSqlKvOptions): KvBackend {
 
       const out: KvItem[] = [];
       let nextPage: string | null = null;
-      while (out.length < opts.limit) {
-        const qs = nextPage ? `?page=${encodeURIComponent(nextPage)}` : '';
-        const res = await requestOci('POST', `/20190828/query${qs}`, {
+      const pageLimit = Math.min(512, Math.max(opts.limit * 2, opts.limit, 1));
+      for (let page = 0; page < 32 && out.length < opts.limit; page++) {
+        const params = new URLSearchParams({ limit: String(pageLimit) });
+        if (nextPage) params.set('page', nextPage);
+        const res = await requestOci('POST', `/20190828/query?${params.toString()}`, {
           compartmentId,
           statement,
           consistency: 'ABSOLUTE',

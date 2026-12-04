@@ -26,7 +26,133 @@ pub fn encode_cbor(value: &Value) -> Result<Vec<u8>, CborError> {
     Ok(buf)
 }
 
+/// Iteratively scans raw CBOR wire bytes to enforce `MAX_CBOR_DEPTH` and definite-length
+/// encoding *before* `ciborium::from_reader` allocates recursive Rust values (prevents stack overflow DoS).
+fn precheck_cbor_wire(bytes: &[u8]) -> Result<(), CborError> {
+    if bytes.is_empty() {
+        return Err(CborError::Decode("empty CBOR input".into()));
+    }
+    let mut pos = 0usize;
+    // Stack of remaining expected items at each container level (tags count as 1-item wrapper).
+    let mut stack: Vec<usize> = vec![1];
+    while let Some(rem) = stack.last_mut() {
+        if *rem == 0 {
+            stack.pop();
+            continue;
+        }
+        *rem -= 1;
+        if pos >= bytes.len() {
+            return Err(CborError::Decode("unexpected EOF in CBOR".into()));
+        }
+        let ib = bytes[pos];
+        pos += 1;
+        let major = ib >> 5;
+        let ai = ib & 0x1f;
+        if ai == 31 {
+            return Err(CborError::Decode(
+                "indefinite-length CBOR items are forbidden".into(),
+            ));
+        }
+        let arg: u64 = match ai {
+            0..=23 => ai as u64,
+            24 => {
+                if pos + 1 > bytes.len() {
+                    return Err(CborError::Decode("truncated 1-byte CBOR arg".into()));
+                }
+                let v = bytes[pos] as u64;
+                pos += 1;
+                v
+            }
+            25 => {
+                if pos + 2 > bytes.len() {
+                    return Err(CborError::Decode("truncated 2-byte CBOR arg".into()));
+                }
+                let v = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as u64;
+                pos += 2;
+                v
+            }
+            26 => {
+                if pos + 4 > bytes.len() {
+                    return Err(CborError::Decode("truncated 4-byte CBOR arg".into()));
+                }
+                let v = u32::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as u64;
+                pos += 4;
+                v
+            }
+            27 => {
+                if pos + 8 > bytes.len() {
+                    return Err(CborError::Decode("truncated 8-byte CBOR arg".into()));
+                }
+                let v = u64::from_be_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                    bytes[pos + 4],
+                    bytes[pos + 5],
+                    bytes[pos + 6],
+                    bytes[pos + 7],
+                ]);
+                pos += 8;
+                v
+            }
+            _ => return Err(CborError::Decode("invalid CBOR additional info".into())),
+        };
+        match major {
+            0 | 1 | 7 => {}
+            2 | 3 => {
+                let len = usize::try_from(arg)
+                    .map_err(|_| CborError::Decode("CBOR byte/text length overflow".into()))?;
+                if len > bytes.len().saturating_sub(pos) {
+                    return Err(CborError::Decode("CBOR byte/text extends past EOF".into()));
+                }
+                pos += len;
+            }
+            4 => {
+                let count = usize::try_from(arg)
+                    .map_err(|_| CborError::Decode("CBOR array length overflow".into()))?;
+                if stack.len() > MAX_CBOR_DEPTH {
+                    return Err(CborError::DepthExceeded);
+                }
+                if count > 0 {
+                    stack.push(count);
+                }
+            }
+            5 => {
+                let pairs = usize::try_from(arg)
+                    .map_err(|_| CborError::Decode("CBOR map length overflow".into()))?;
+                let items = pairs
+                    .checked_mul(2)
+                    .ok_or_else(|| CborError::Decode("CBOR map item count overflow".into()))?;
+                if stack.len() > MAX_CBOR_DEPTH {
+                    return Err(CborError::DepthExceeded);
+                }
+                if items > 0 {
+                    stack.push(items);
+                }
+            }
+            6 => {
+                if stack.len() > MAX_CBOR_DEPTH {
+                    return Err(CborError::DepthExceeded);
+                }
+                stack.push(1);
+            }
+            _ => unreachable!(),
+        }
+    }
+    if pos != bytes.len() {
+        return Err(CborError::TrailingBytes(bytes.len() - pos));
+    }
+    Ok(())
+}
+
 pub fn decode_cbor_exact(bytes: &[u8]) -> Result<Value, CborError> {
+    precheck_cbor_wire(bytes)?;
     let mut cursor = Cursor::new(bytes);
     let val: Value =
         ciborium::from_reader(&mut cursor).map_err(|e| CborError::Decode(e.to_string()))?;

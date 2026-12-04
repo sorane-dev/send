@@ -5,7 +5,6 @@
   "description": "Distributed document delivery relay and client protocol",
   "license": "MIT OR Apache-2.0",
   "type": "module",
-  "main": "deploy/firebase/index.js",
   "engines": {
     "node": "22"
   },
@@ -13,29 +12,26 @@
     "build": "tsc -p tsconfig.json",
     "check:worker": "wrangler types worker-configuration.d.ts --env-interface CloudflareEnv && tsc -p worker/tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:coverage": "npm run build && mkdir -p artifacts && node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-exclude=\"protocol/vendor/**\" --test-reporter=lcov --test-reporter-destination=artifacts/ts-coverage.lcov --test-reporter=spec --test-reporter-destination=stdout test/*.test.mjs",
+    "metrics": "node scripts/metrics.mjs",
+    "metrics:record": "node scripts/metrics.mjs --record",
     "start": "node deploy/container/server.mjs",
     "dev:worker": "npm run build:site && wrangler dev --local --var DELIVERY_RELAY_ENABLED:true",
-    "build:site": "node site/build.mjs",
+    "build:site": "npm run build && node site/build.mjs",
     "bom:generate": "node scripts/generate-bom.mjs --out-dir bom-out",
     "bom:update-cbom": "node scripts/generate-bom.mjs --out-dir bom-out --write-cbom",
     "bom:check": "node scripts/generate-bom.mjs --check",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"
   },
-  "dependencies": {
-    "firebase-admin": "14.5.1",
-    "firebase-functions": "7.4.0"
-  },
   "devDependencies": {
+    "@types/node": "26.6.11",
     "typescript": "7.0.2",
     "wrangler": "4.170.0"
   },
   "overrides": {
     "miniflare": {
       "ws": "8.23.1"
-    },
-    "firebase-admin": {
-      "@firebase/database-compat": "2.1.7"
     }
   }
 }

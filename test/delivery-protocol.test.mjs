@@ -28,7 +28,7 @@ import {
   createMemoryDeliveryRelayStore,
   dispatchDeliveryRelay,
 } from '../worker/delivery-relay.js';
-import { createFirestoreDeliveryRelayStore } from '../deploy/firebase/firestore-delivery-store.js';
+import { createKvRelayBundle, createMemoryKvBackend } from '../worker/kvs-store.js';
 import { createFileBlobStore, startContainerServer } from '../deploy/container/server.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -235,7 +235,8 @@ test('GitHub and self-hosted GitLab providers bind accounts to key-based DIDs', 
     relays: [{ priority: 1, url: 'https://fb.example/api/delivery/v1', provider: 'firebase' }],
   });
 
-  const bindGl = await dispatchDeliveryRelay(
+  // Unallowlisted self-hosted GitLab host is rejected to prevent OAuth token exfiltration / SSRF.
+  const blockedGl = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -248,6 +249,22 @@ test('GitHub and self-hosted GitLab providers bind accounts to key-based DIDs', 
     }),
     store,
     { fetchImpl: mockFetch },
+  );
+  assert.equal(blockedGl.status, 401);
+
+  const bindGl = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/accounts/bind', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'gitlab',
+        host: 'gitlab.city.lg.jp',
+        access_token: 'gl-tok',
+        manifest: glManifest,
+      }),
+    }),
+    store,
+    { fetchImpl: mockFetch, allowedGitHosts: ['github.com', 'gitlab.com', 'gitlab.city.lg.jp'] },
   );
   assert.equal(bindGl.status, 200);
 
@@ -348,69 +365,8 @@ test('Disaster-resilient multi-cloud fallback, fan-out, and key-challenge inbox 
   assert.equal(ackData.removed, 1);
 });
 
-function createMockFirestore() {
-  const collections = new Map();
-  const getCol = (name) => {
-    let col = collections.get(name);
-    if (!col) {
-      col = new Map();
-      collections.set(name, col);
-    }
-    return col;
-  };
-  const makeQuery = (col, filters = []) => ({
-    where(field, op, value) {
-      return makeQuery(col, [...filters, { field, op, value }]);
-    },
-    orderBy(field, direction = 'asc') {
-      return {
-        where: (f, o, v) => makeQuery(col, [...filters, { field: f, op: o, value: v }]),
-        orderBy: () => makeQuery(col, filters),
-        async get() {
-          const rows = Array.from(col.values()).filter((doc) =>
-            filters.every((f) => (f.op === '>=' ? doc[f.field] >= f.value : doc[f.field] === f.value)),
-          );
-          rows.sort((a, b) => (direction === 'desc' ? b[field] - a[field] : a[field] - b[field]));
-          return { docs: rows.map((d) => ({ data: () => d })) };
-        },
-      };
-    },
-    async get() {
-      const rows = Array.from(col.values()).filter((doc) =>
-        filters.every((f) => (f.op === '>=' ? doc[f.field] >= f.value : doc[f.field] === f.value)),
-      );
-      return { docs: rows.map((d) => ({ data: () => d })) };
-    },
-  });
-
-  return {
-    collection(name) {
-      const col = getCol(name);
-      return {
-        doc(id) {
-          return {
-            async get() {
-              const data = col.get(id);
-              return { exists: data !== undefined, data: () => data };
-            },
-            async set(data) {
-              col.set(id, { ...data });
-            },
-            async delete() {
-              col.delete(id);
-            },
-          };
-        },
-        where(field, op, value) {
-          return makeQuery(col, [{ field, op, value }]);
-        },
-      };
-    },
-  };
-}
-
-test('Firestore DeliveryRelayStore adapter supports manifest, submit, challenge inbox, and ack', async () => {
-  const firestoreStore = createFirestoreDeliveryRelayStore(createMockFirestore());
+test('KVS DeliveryRelayStore adapter supports manifest, submit, challenge inbox, and ack', async () => {
+  const { store: kvsStore } = createKvRelayBundle(createMemoryKvBackend());
   const sender = await generateSigningKeyPair();
   const recipient = await generateSigningKeyPair();
   const recipEnc = await generateEncryptionKeyPair('#fb-enc');
@@ -419,17 +375,17 @@ test('Firestore DeliveryRelayStore adapter supports manifest, submit, challenge 
     rootPublicJwk: recipient.publicJwk,
     seq: 1,
     encryptionKeys: [{ id: recipEnc.id, alg: recipEnc.alg, publicKeyJwk: recipEnc.publicJwk }],
-    relays: [{ priority: 1, url: 'https://fb-node.example/api/delivery/v1', provider: 'firebase' }],
+    relays: [{ priority: 1, url: 'https://kvs-node.example/api/delivery/v1', provider: 'gcp' }],
   });
 
   const keyHash = await keyHashFromDid(recipient.did);
   const putMan = await dispatchDeliveryRelay(
-    new Request(`https://fb-node.example/api/delivery/v1/manifests/${keyHash}`, {
+    new Request(`https://kvs-node.example/api/delivery/v1/manifests/${keyHash}`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(manifest),
     }),
-    firestoreStore,
+    kvsStore,
   );
   assert.equal(putMan.status, 200);
 
@@ -437,15 +393,15 @@ test('Firestore DeliveryRelayStore adapter supports manifest, submit, challenge 
     senderPrivateJwk: sender.privateJwk,
     senderPublicJwk: sender.publicJwk,
     recipientManifest: manifest,
-    docId: 'fb-doc-1',
+    docId: 'kvs-doc-1',
     contentType: 'application/json',
     payload: { ok: true },
   });
 
-  const fbFetch = async (url, init) => dispatchDeliveryRelay(new Request(url, init), firestoreStore);
-  await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback', fetchImpl: fbFetch });
+  const kvsFetch = async (url, init) => dispatchDeliveryRelay(new Request(url, init), kvsStore);
+  await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback', fetchImpl: kvsFetch });
   const collected = await collectInboxFromRelays(manifest.relays, recipient.privateJwk, recipient.publicJwk, {
-    fetchImpl: fbFetch,
+    fetchImpl: kvsFetch,
   });
   assert.equal(collected.items.length, 1);
   assert.equal(collected.items[0].envelope_id, sealed.envelopeId);
@@ -453,17 +409,17 @@ test('Firestore DeliveryRelayStore adapter supports manifest, submit, challenge 
   const ackHeaders = await buildChallengeHeaders(
     recipient.privateJwk,
     recipient.publicJwk,
-    'https://fb-node.example/api/delivery/v1',
-    fbFetch,
+    'https://kvs-node.example/api/delivery/v1',
+    kvsFetch,
   );
-  const ackRes = await fbFetch('https://fb-node.example/api/delivery/v1/inbox/ack', {
+  const ackRes = await kvsFetch('https://kvs-node.example/api/delivery/v1/inbox/ack', {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...ackHeaders },
     body: JSON.stringify({ envelope_ids: [sealed.envelopeId] }),
   });
   assert.equal(ackRes.status, 200);
   const afterAck = await collectInboxFromRelays(manifest.relays, recipient.privateJwk, recipient.publicJwk, {
-    fetchImpl: fbFetch,
+    fetchImpl: kvsFetch,
   });
   assert.equal(afterAck.items.length, 0);
 });
@@ -876,7 +832,11 @@ test('Ad-hoc Dead Drops (github-drop, gitlab-drop, googledrive-drop) sustain del
     payload: { body: '災害時迂回配送テスト' },
   });
 
-  const dropAuth = { githubToken: 'gh-tok', gitlabToken: 'gl-tok' };
+  const dropAuth = {
+    githubToken: 'gh-tok',
+    gitlabToken: 'gl-tok',
+    allowedGitHosts: ['github.com', 'gitlab.com', 'gitlab.city.lg.jp'],
+  };
   // Fan-out: Cloudflare & Firebase fail (503), all 3 ad-hoc drops succeed
   const res = await deliverEnvelopeToRelays(manifest, sealed, {
     mode: 'fanout',

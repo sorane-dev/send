@@ -13,6 +13,8 @@ import {
   verifyChallengeCredentials,
   type AccountBindingRecord,
   type AliasBindingRecord,
+  type AuthSessionRecord,
+  type AuthSessionStore,
   type DeliveryBlobStore,
   type DeliveryEnvelopeInput,
   type DeliveryNotificationStore,
@@ -21,6 +23,7 @@ import {
   type DeliveryRelayStore,
   type DeliveryStoredEnvelope,
   type NotificationSubscriptionRecord,
+  type TenantJwtReplayCache,
 } from './delivery-relay';
 import type {
   DeliveryThreadMessage,
@@ -72,6 +75,17 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_delivery_challenges_expires ON delivery_challenges(expires_at);
+      CREATE TABLE IF NOT EXISTS delivery_sessions (
+        token TEXT PRIMARY KEY,
+        record_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_sessions_expires ON delivery_sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS delivery_jwt_replay (
+        replay_key TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_delivery_jwt_replay_expires ON delivery_jwt_replay(expires_at);
       CREATE TABLE IF NOT EXISTS delivery_envelopes (
         envelope_id TEXT PRIMARY KEY,
         recipient_bucket TEXT NOT NULL,
@@ -661,23 +675,85 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return JSON.parse(String(rows[0].record_json)) as DeliveryReceiptRecord;
   }
 
+  putDeliverySession(token: string, record: AuthSessionRecord, nowMs: number): void {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec('DELETE FROM delivery_sessions WHERE expires_at <= ?1', nowMs);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO delivery_sessions (token, record_json, expires_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(token) DO UPDATE SET record_json = excluded.record_json, expires_at = excluded.expires_at`,
+      token,
+      JSON.stringify(record),
+      record.expiresAt,
+    );
+  }
+
+  getDeliverySession(token: string, nowMs: number): AuthSessionRecord | null {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT record_json, expires_at FROM delivery_sessions WHERE token = ?1 LIMIT 1', token)
+      .toArray();
+    if (rows.length === 0) return null;
+    const expiresAt = Number(rows[0].expires_at);
+    if (expiresAt <= nowMs) {
+      this.ctx.storage.sql.exec('DELETE FROM delivery_sessions WHERE token = ?1', token);
+      return null;
+    }
+    return JSON.parse(String(rows[0].record_json)) as AuthSessionRecord;
+  }
+
+  deleteDeliverySession(token: string): void {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec('DELETE FROM delivery_sessions WHERE token = ?1', token);
+  }
+
+  claimDeliveryTenantJwtJti(replayKey: string, expiresAtMs: number, nowMs: number): boolean {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec('DELETE FROM delivery_jwt_replay WHERE expires_at <= ?1', nowMs);
+    const existing = this.ctx.storage.sql
+      .exec('SELECT 1 FROM delivery_jwt_replay WHERE replay_key = ?1 LIMIT 1', replayKey)
+      .toArray();
+    if (existing.length > 0) return false;
+    this.ctx.storage.sql.exec(
+      'INSERT INTO delivery_jwt_replay (replay_key, expires_at) VALUES (?1, ?2)',
+      replayKey,
+      expiresAtMs,
+    );
+    return true;
+  }
+
   override async fetch(request: Request): Promise<Response> {
     if ((request.headers.get('upgrade') ?? '').toLowerCase() !== 'websocket') {
       return new Response('Expected WebSocket', { status: 426 });
     }
     const rawAuth = request.headers.get('x-ws-auth');
-    const auth = rawAuth ? (JSON.parse(rawAuth) as { did: string; bucket: string }) : null;
+    const auth = rawAuth
+      ? (JSON.parse(rawAuth) as { did: string; bucket: string; delegated?: boolean; scopes?: string[] })
+      : null;
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(
-      auth ? { authenticated: true, did: auth.did, bucket: auth.bucket } : { authenticated: false },
+      auth
+        ? {
+            authenticated: true,
+            did: auth.did,
+            bucket: auth.bucket,
+            delegated: Boolean(auth.delegated),
+            scopes: Array.isArray(auth.scopes) ? auth.scopes : undefined,
+          }
+        : { authenticated: false },
     );
     return new Response(null, { status: 101, webSocket: client });
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const att = (ws.deserializeAttachment() as { authenticated?: boolean; did?: string; bucket?: string } | null) ?? {};
+    const att = (ws.deserializeAttachment() as {
+      authenticated?: boolean;
+      did?: string;
+      bucket?: string;
+      delegated?: boolean;
+      scopes?: string[];
+    } | null) ?? {};
     if (!att.authenticated) {
       if (typeof message !== 'string') {
         ws.close(4001, 'expected_auth_frame');
@@ -700,7 +776,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
           ws.close(4001, 'unauthorized');
           return;
         }
-        ws.serializeAttachment({ authenticated: true, did: check.did, bucket: check.bucket });
+        ws.serializeAttachment({ authenticated: true, did: check.did, bucket: check.bucket, delegated: false });
         ws.send(JSON.stringify({ type: 'auth_ok', bucket: check.bucket }));
       } catch {
         ws.close(4001, 'unauthorized');
@@ -709,6 +785,10 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
 
     if (!(message instanceof ArrayBuffer)) return;
+    if (att.delegated && !(Array.isArray(att.scopes) && att.scopes.includes('envelope:send'))) {
+      ws.close(4003, 'insufficient_delegation_scope');
+      return;
+    }
     if (message.byteLength <= 32 || message.byteLength > 32 + MAX_COSE_BINARY_BYTES) {
       return;
     }
@@ -737,6 +817,30 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
     return sent;
   }
+}
+
+function createDurableSessionStore(namespace: DurableObjectNamespace<DeliveryRelay>): AuthSessionStore {
+  const sessionStub = (token: string) => namespace.get(namespace.idFromName(`session:${token}`));
+  return {
+    put(token, record, nowMs) {
+      return sessionStub(token).putDeliverySession(token, record, nowMs);
+    },
+    get(token, nowMs) {
+      return sessionStub(token).getDeliverySession(token, nowMs);
+    },
+    delete(token) {
+      return sessionStub(token).deleteDeliverySession(token);
+    },
+  };
+}
+
+function createDurableTenantJwtReplayCache(namespace: DurableObjectNamespace<DeliveryRelay>): TenantJwtReplayCache {
+  const replayStub = (key: string) => namespace.get(namespace.idFromName(`jwt-replay:${key}`));
+  return {
+    claim(replayKey, expiresAtMs, nowMs) {
+      return replayStub(replayKey).claimDeliveryTenantJwtJti(replayKey, expiresAtMs, nowMs);
+    },
+  };
 }
 
 function createDurableStorageRecords(namespace: DurableObjectNamespace<DeliveryRelay>): StorageRecordStore {
@@ -822,6 +926,17 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
     return null;
   };
   const ownerOf = async (blobId: string) => (await headMeta(blobId))?.head.customMetadata?.owner ?? null;
+  const listAckKeys = async (blobId: string) => {
+    const ackPrefix = `acks/${blobId}/`;
+    const ackKeys: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix: ackPrefix, cursor });
+      for (const obj of page.objects) ackKeys.push(obj.key);
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    return ackKeys;
+  };
   return {
     async put(blobId, bytes, owner, limits) {
       const current = await ownerOf(blobId);
@@ -890,12 +1005,13 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       };
     },
     async get(blobId) {
-      const obj = await bucket.get(blobId);
+      const obj = (await bucket.get(blobId)) ?? (await bucket.get(s3BlobKey(blobId)));
       if (!obj) return null;
       return new Uint8Array(await obj.arrayBuffer());
     },
     async open(blobId) {
-      return (await bucket.get(blobId))?.body ?? null;
+      const obj = (await bucket.get(blobId)) ?? (await bucket.get(s3BlobKey(blobId)));
+      return obj?.body ?? null;
     },
     ownerOf,
     async canDelete(blobId, callerBucket) {
@@ -912,13 +1028,7 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       const owner = head.customMetadata?.owner;
       const ackPrefix = `acks/${blobId}/`;
       const deleteWithMarkers = async () => {
-        const ackKeys: string[] = [];
-        let cursor: string | undefined;
-        do {
-          const page = await bucket.list({ prefix: ackPrefix, cursor });
-          for (const obj of page.objects) ackKeys.push(obj.key);
-          cursor = page.truncated ? page.cursor : undefined;
-        } while (cursor);
+        const ackKeys = await listAckKeys(blobId);
         const keys = [blobId, reservationKey(blobId), s3BlobKey(blobId), ...(owner ? [marker(owner, blobId)] : []), ...ackKeys];
         await bucket.delete(keys);
       };
@@ -932,14 +1042,9 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       }
       await bucket.put(`${ackPrefix}${callerBucket}`, new Uint8Array(0));
       const acked = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const page = await bucket.list({ prefix: ackPrefix, cursor });
-        for (const obj of page.objects) {
-          acked.add(obj.key.slice(ackPrefix.length));
-        }
-        cursor = page.truncated ? page.cursor : undefined;
-      } while (cursor);
+      for (const k of await listAckKeys(blobId)) {
+        acked.add(k.slice(ackPrefix.length));
+      }
       if (recipients.every((r) => acked.has(r))) {
         await deleteWithMarkers();
         return 'deleted';
@@ -949,7 +1054,8 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
     async delete(blobId) {
       const found = await headMeta(blobId);
       const owner = found?.head.customMetadata?.owner;
-      const keys = [blobId, reservationKey(blobId), s3BlobKey(blobId), ...(owner ? [marker(owner, blobId)] : [])];
+      const ackKeys = await listAckKeys(blobId);
+      const keys = [blobId, reservationKey(blobId), s3BlobKey(blobId), ...(owner ? [marker(owner, blobId)] : []), ...ackKeys];
       await bucket.delete(keys);
       return Boolean(found);
     },
@@ -1058,6 +1164,8 @@ export default {
         threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
         notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
+        sessionStore: createDurableSessionStore(env.DELIVERY_RELAY),
+        tenantJwtReplayCache: createDurableTenantJwtReplayCache(env.DELIVERY_RELAY),
         getRelaySigningKey: () => env.DELIVERY_RELAY
           .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
           .getReceiptSigningKey(),

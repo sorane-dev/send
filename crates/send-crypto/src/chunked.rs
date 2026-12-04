@@ -6,7 +6,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ciborium::Value;
-use rand_core::{OsRng, RngCore};
 use send_types::{BlobId, BlobRef, Digest32, PlainSha256};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -41,7 +40,7 @@ pub struct BlobSymmetricKey([u8; 32]);
 impl BlobSymmetricKey {
     pub fn generate() -> Self {
         let mut k = [0u8; 32];
-        OsRng.fill_bytes(&mut k);
+        getrandom::fill(&mut k).expect("OS randomness unavailable");
         Self(k)
     }
 
@@ -99,7 +98,7 @@ impl ChunkEncryptor {
     pub fn new(doc_id: impl Into<String>, chunk_size: u64) -> Self {
         let key = BlobSymmetricKey::generate();
         let mut nonce_prefix = [0u8; 8];
-        OsRng.fill_bytes(&mut nonce_prefix);
+        getrandom::fill(&mut nonce_prefix).expect("OS randomness unavailable");
         Self::with_key_and_nonce(doc_id, chunk_size, key, nonce_prefix)
     }
 

@@ -4,11 +4,12 @@
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use send_relay_core::store::{
-    AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta, BlobOutcome,
-    DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord, DeliveryThreadMessage,
-    DeliveryThreadRecord, DeliveryThreadStatus, MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES,
-    MAX_THREAD_PARTICIPANTS, NotificationSubscription, PurgeStats, RelayStore, StoreError,
-    StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
+    AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta,
+    BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
+    DeliveryThreadMessage, DeliveryThreadRecord, DeliveryThreadStatus, MAX_ENVELOPES_PER_BUCKET,
+    MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS, NotificationSubscription,
+    PurgeStats, RelayStore, StorageBucketRecord, StoreError, StoredEnvelope, ThreadAppendOutcome,
+    ThreadCreateOutcome,
 };
 use send_types::{
     AliasBindingRecord, BlobId, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
@@ -66,9 +67,10 @@ impl SqliteRelayStore {
             );
             CREATE INDEX IF NOT EXISTS idx_blob_meta_owner ON blob_meta(owner);
             CREATE TABLE IF NOT EXISTS notifications (
-                subscription_id TEXT PRIMARY KEY,
+                subscription_id TEXT NOT NULL,
                 recipient_bucket TEXT NOT NULL,
-                record_json TEXT NOT NULL
+                record_json TEXT NOT NULL,
+                PRIMARY KEY (recipient_bucket, subscription_id)
             );
             CREATE INDEX IF NOT EXISTS idx_notifications_bucket ON notifications(recipient_bucket);
             CREATE TABLE IF NOT EXISTS receipts (
@@ -79,6 +81,16 @@ impl SqliteRelayStore {
                 alias_key TEXT PRIMARY KEY,
                 did TEXT NOT NULL,
                 record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS accounts (
+                subject TEXT PRIMARY KEY,
+                record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS storage_buckets (
+                owner TEXT NOT NULL,
+                storage_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                PRIMARY KEY (owner, storage_id)
             );
             CREATE TABLE IF NOT EXISTS oid4vp_nonces (
                 nonce TEXT PRIMARY KEY,
@@ -315,13 +327,30 @@ impl RelayStore for SqliteRelayStore {
         items: Vec<(EnvelopeId, Vec<u8>)>,
         now_ms: u64,
     ) -> Result<(Vec<EnvelopeId>, Vec<EnvelopeId>), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let mut accepted = Vec::new();
-        let mut duplicates = Vec::new();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         let bucket_hex = recipient_bucket.0.to_hex();
+        let cutoff = now_ms.saturating_sub(DEFAULT_DELIVERY_TTL_MS) as i64;
+        tx.execute(
+            "DELETE FROM envelopes WHERE recipient_bucket = ?1 AND received_at <= ?2",
+            params![bucket_hex, cutoff],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let current_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM envelopes WHERE recipient_bucket = ?1",
+                params![bucket_hex],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut pending = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut duplicates = Vec::new();
         for (id, cose_bytes) in items {
             let id_hex = id.0.to_hex();
-            let exists: Option<i64> = conn
+            let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2",
                     params![bucket_hex, id_hex],
@@ -329,17 +358,26 @@ impl RelayStore for SqliteRelayStore {
                 )
                 .optional()
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
-            if exists.is_some() {
+            if exists.is_some() || !seen.insert(id) {
                 duplicates.push(id);
-                continue;
+            } else {
+                pending.push((id, id_hex, cose_bytes));
             }
-            conn.execute(
+        }
+        if (current_count as usize) + pending.len() > MAX_ENVELOPES_PER_BUCKET {
+            return Err(StoreError::InboxQuotaExceeded);
+        }
+        let mut accepted = Vec::with_capacity(pending.len());
+        for (id, id_hex, cose_bytes) in pending {
+            tx.execute(
                 "INSERT INTO envelopes (envelope_id, recipient_bucket, cose_bytes, received_at) VALUES (?1, ?2, ?3, ?4)",
                 params![id_hex, bucket_hex, cose_bytes, now_ms as i64],
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
             accepted.push(id);
         }
+        tx.commit()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok((accepted, duplicates))
     }
 
@@ -596,8 +634,8 @@ impl RelayStore for SqliteRelayStore {
         let bucket_hex = sub.recipient_bucket.0.to_hex();
         let exists: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM notifications WHERE subscription_id = ?1",
-                params![sub.subscription_id],
+                "SELECT 1 FROM notifications WHERE recipient_bucket = ?1 AND subscription_id = ?2",
+                params![bucket_hex, sub.subscription_id],
                 |r| r.get(0),
             )
             .optional()
@@ -617,7 +655,7 @@ impl RelayStore for SqliteRelayStore {
         let json = serde_json::to_string(&sub).map_err(|e| StoreError::Internal(e.to_string()))?;
         conn.execute(
             "INSERT INTO notifications (subscription_id, recipient_bucket, record_json) VALUES (?1, ?2, ?3)
-             ON CONFLICT(subscription_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json",
+             ON CONFLICT(recipient_bucket, subscription_id) DO UPDATE SET record_json = excluded.record_json",
             params![sub.subscription_id, bucket_hex, json],
         )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -765,6 +803,22 @@ impl RelayStore for SqliteRelayStore {
         Ok(AliasBindOutcome::Bound(record))
     }
 
+    async fn force_bind_alias(
+        &self,
+        record: AliasBindingRecord,
+    ) -> Result<AliasBindingRecord, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO aliases (alias_key, did, record_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(alias_key) DO UPDATE SET did = excluded.did, record_json = excluded.record_json",
+            params![record.alias_key, record.did.as_str(), json],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(record)
+    }
+
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = conn
@@ -777,6 +831,133 @@ impl RelayStore for SqliteRelayStore {
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         json.map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
             .transpose()
+    }
+
+    async fn bind_account(&self, record: AccountBindingRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO accounts (subject, record_json) VALUES (?1, ?2)
+             ON CONFLICT(subject) DO UPDATE SET record_json = excluded.record_json",
+            params![record.subject, json],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM accounts WHERE subject = ?1",
+                params![subject],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        json.map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
+            .transpose()
+    }
+
+    async fn put_storage_bucket(&self, record: StorageBucketRecord) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let owner_hex = record.owner.0.to_hex();
+        if record.is_default {
+            let mut stmt = tx
+                .prepare("SELECT storage_id, record_json FROM storage_buckets WHERE owner = ?1")
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let existing: Vec<(String, String)> = stmt
+                .query_map(params![owner_hex], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| StoreError::Internal(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            drop(stmt);
+            for (sid, raw_json) in existing {
+                if sid == record.storage_id {
+                    continue;
+                }
+                if let Ok(mut rec) = serde_json::from_str::<StorageBucketRecord>(&raw_json)
+                    && rec.is_default
+                {
+                    rec.is_default = false;
+                    if let Ok(updated) = serde_json::to_string(&rec) {
+                        tx.execute(
+                            "UPDATE storage_buckets SET record_json = ?3 WHERE owner = ?1 AND storage_id = ?2",
+                            params![owner_hex, sid, updated],
+                        )
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    }
+                }
+            }
+        }
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO storage_buckets (owner, storage_id, record_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(owner, storage_id) DO UPDATE SET record_json = excluded.record_json",
+            params![owner_hex, record.storage_id, json],
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_storage_buckets(
+        &self,
+        owner: &KeyHash,
+    ) -> Result<Vec<StorageBucketRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record_json FROM storage_buckets WHERE owner = ?1")
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![owner.0.to_hex()], |r| r.get::<_, String>(0))
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let s = r.map_err(|e| StoreError::Internal(e.to_string()))?;
+            out.push(serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string()))?);
+        }
+        out.sort_by_key(|r: &StorageBucketRecord| r.created_at);
+        Ok(out)
+    }
+
+    async fn get_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<Option<StorageBucketRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM storage_buckets WHERE owner = ?1 AND storage_id = ?2",
+                params![owner.0.to_hex(), storage_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        json.map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
+            .transpose()
+    }
+
+    async fn delete_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "DELETE FROM storage_buckets WHERE owner = ?1 AND storage_id = ?2",
+                params![owner.0.to_hex(), storage_id],
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(changed > 0)
     }
 
     async fn delete_alias(

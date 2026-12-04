@@ -440,31 +440,94 @@ theorem cc_envelope_same_id_distinct_buckets_no_collision (s s1 s2 : ClaimCheckS
       simp
 
 -- ============================================================================
--- 5. TEE Remote Attestation `report_data` Binding
+-- 5. Delimiter-Aware Key / Hash Framing & TEE Remote Attestation `report_data`
 -- ============================================================================
 
-structure AttestationInput where
-  domain : String
-  relayIssuerDid : String
-  nonce : String
-  deriving DecidableEq, Repr
+/-- Concrete 32-byte digest representation (`SHA-256` output = 32 octets). -/
+structure Digest32 where
+  bytes : PayloadBytes
+  len_eq : bytes.length = 32
 
-def attestationDomain : String := "sorane.relay.attestation.v1"
+/-- ASCII `':'` (`0x3a = 58`) delimiter used in `crates/send-relay-core/src/tee.rs`. -/
+def colonByte : Nat := 58
 
-def attestationInput (relayIssuerDid nonce : String) : AttestationInput :=
-  { domain := attestationDomain, relayIssuerDid := relayIssuerDid, nonce := nonce }
+/-- ASCII `'/'` (`0x2f = 47`) delimiter used in Claim Check object keys (`envelopes/<bucket>/<envId>`). -/
+def slashByte : Nat := 47
 
-/-- Under a collision-resistant hash `H`, a matching hardware TEE `report_data` digest
-    uniquely binds both the relay's `receipt-issuer` DID and the caller's freshness nonce. -/
+/-- Domain prefix bytes for `"sorane.relay.attestation.v1"`. -/
+def attestationDomainBytes : PayloadBytes :=
+  [115, 111, 114, 97, 110, 101, 46, 114, 101, 108, 97, 121, 46,
+   97, 116, 116, 101, 115, 116, 97, 116, 105, 111, 110, 46, 118, 49]
+
+/-- Exact serialized SHA-256 preimage matching `tee.rs::compute_attestation_report_data`:
+    `ATTESTATION_DOMAIN || ":" || relay_issuer_did || ":" || nonce`. -/
+def attestationPreimage (relayIssuerDid nonce : PayloadBytes) : PayloadBytes :=
+  (attestationDomainBytes ++ [colonByte]) ++ (relayIssuerDid ++ (colonByte :: nonce))
+
+/-- Byte-level Claim Check object key: `"envelopes/" || bucket || "/" || envId`. -/
+def envelopeObjectKeyBytes (bucket envId : PayloadBytes) : PayloadBytes :=
+  [101, 110, 118, 101, 108, 111, 112, 101, 115, slashByte] ++ (bucket ++ (slashByte :: envId))
+
+private theorem list_append_left_cancel {α : Type} :
+    ∀ (p l1 l2 : List α), p ++ l1 = p ++ l2 → l1 = l2
+  | [], _, _, h => h
+  | _ :: ps, l1, l2, h =>
+    list_append_left_cancel ps l1 l2 (List.cons.inj h).2
+
+private theorem list_append_delim_inj {α : Type} (sep : α)
+    (l1 r1 l2 r2 : List α)
+    (h1 : sep ∉ r1) (h2 : sep ∉ r2)
+    (heq : l1 ++ (sep :: r1) = l2 ++ (sep :: r2)) :
+    l1 = l2 ∧ r1 = r2 := by
+  induction l1 generalizing l2 with
+  | nil =>
+    cases l2 with
+    | nil =>
+      exact ⟨rfl, (List.cons.inj heq).2⟩
+    | cons b bs =>
+      have htail : r1 = bs ++ (sep :: r2) := (List.cons.inj heq).2
+      have hmem : sep ∈ r1 := by rw [htail]; simp
+      exact False.elim (h1 hmem)
+  | cons a as ih =>
+    cases l2 with
+    | nil =>
+      have htail : as ++ (sep :: r1) = r2 := (List.cons.inj heq).2
+      have hmem : sep ∈ r2 := by rw [← htail]; simp
+      exact False.elim (h2 hmem)
+    | cons b bs =>
+      have hab : a = b := (List.cons.inj heq).1
+      have htail : as ++ (sep :: r1) = bs ++ (sep :: r2) := (List.cons.inj heq).2
+      subst hab
+      obtain ⟨hl, hr⟩ := ih bs htail
+      subst hl
+      exact ⟨rfl, hr⟩
+
+/-- When `envId` is delimiter-free (`'/' ∉ envId`, e.g. 64-hex SHA-256),
+    `envelopeObjectKeyBytes` is injective on `(bucket, envId)`. -/
+theorem envelopeObjectKeyBytes_injective
+    (b1 b2 e1 e2 : PayloadBytes)
+    (h1 : slashByte ∉ e1) (h2 : slashByte ∉ e2)
+    (hEq : envelopeObjectKeyBytes b1 e1 = envelopeObjectKeyBytes b2 e2) :
+    b1 = b2 ∧ e1 = e2 := by
+  unfold envelopeObjectKeyBytes at hEq
+  have hTail := list_append_left_cancel _ _ _ hEq
+  exact list_append_delim_inj slashByte b1 e1 b2 e2 h1 h2 hTail
+
+/-- Under a collision-resistant 32-byte hash `H : PayloadBytes → Digest32`, a matching hardware
+    TEE `report_data` digest over `ATTESTATION_DOMAIN || ":" || relay_issuer_did || ":" || nonce`
+    uniquely binds BOTH `relay_issuer_did` (even though DIDs contain `":"`) and `nonce`,
+    provided the caller nonce is delimiter-free (`colonByte ∉ nonce`, e.g. base64url/hex). -/
 theorem tee_report_data_binds_issuer_and_nonce
-    (H : AttestationInput → Digest32)
+    (H : PayloadBytes → Digest32)
     (hCR : ∀ a b, H a = H b → a = b)
-    (did1 did2 nonce1 nonce2 : String)
-    (hEq : H (attestationInput did1 nonce1) = H (attestationInput did2 nonce2)) :
+    (did1 did2 nonce1 nonce2 : PayloadBytes)
+    (hNonce1 : colonByte ∉ nonce1)
+    (hNonce2 : colonByte ∉ nonce2)
+    (hEq : H (attestationPreimage did1 nonce1) = H (attestationPreimage did2 nonce2)) :
     did1 = did2 ∧ nonce1 = nonce2 := by
-  have hInp := hCR _ _ hEq
-  unfold attestationInput at hInp
-  cases hInp
-  exact ⟨rfl, rfl⟩
+  have hPre := hCR _ _ hEq
+  unfold attestationPreimage at hPre
+  have hTail := list_append_left_cancel _ _ _ hPre
+  exact list_append_delim_inj colonByte did1 nonce1 did2 nonce2 hNonce1 hNonce2 hTail
 
 end DeliverySpec.KvsStateless

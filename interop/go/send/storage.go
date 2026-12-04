@@ -205,7 +205,7 @@ func (c *Client) SendFile(ctx context.Context, sender *Identity, recipient, file
 	completed = true
 	sealed, err := SealDeliveryEnvelope(SealEnvelopeRequest{
 		Sender: sender.Signing, RecipientManifest: manifest, DocID: docID, ContentType: "application/json",
-		Payload: map[string]any{"kind": "document", "filename": filename, "blob_ref": ref}, NowSec: time.Now().Unix(),
+		Payload: DeliveryPayload{Kind: "document", Filename: filename, BlobRef: &ref}, NowSec: time.Now().Unix(),
 	})
 	if err != nil {
 		return nil, err

@@ -4,8 +4,8 @@
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_client::{FileUpload, IdentityBundle, SendClient, StorageBucketRegistration};
 use send_crypto::delegation::{
-    compute_delegation_digest, issue_delegation_credential, verify_audit_chain_v2,
-    verify_delegation_credential,
+    compute_delegation_digest, format_rfc3339_utc_ms, issue_delegation_credential,
+    verify_audit_chain_v2, verify_delegation_credential,
 };
 use send_crypto::mdoc::{
     DcqlClaimSpec, Oid4vpVerifierSession, StatutoryBasis, validate_dcql_policy,
@@ -25,6 +25,10 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn now_rfc3339() -> String {
+    format_rfc3339_utc_ms(now_ms())
 }
 
 fn parse_scopes_csv(csv: &str) -> Result<Vec<DelegationScope>, Box<dyn std::error::Error>> {
@@ -414,8 +418,12 @@ async fn main() -> ExitCode {
                     });
                 }
                 let now_sec = now_ms() / 1000;
-                let session_id = format!("vp-{now_sec}");
-                let salt_hex = format!("{now_sec:016x}");
+                let mut sid_bytes = [0u8; 8];
+                getrandom::fill(&mut sid_bytes).expect("OS randomness unavailable");
+                let session_id = format!("vp-{now_sec}-{}", hex::encode(sid_bytes));
+                let mut salt_bytes = [0u8; 16];
+                getrandom::fill(&mut salt_bytes).expect("OS randomness unavailable");
+                let salt_hex = hex::encode(salt_bytes);
                 let session = Oid4vpVerifierSession::create(
                     session_id,
                     verifier_did,
@@ -461,7 +469,6 @@ async fn main() -> ExitCode {
                             .and_then(|v| v.get(0))
                             .and_then(|v| v.as_str())
                             .ok_or("decrypted JWE missing vp_token entry")?;
-                        use base64ct::{Base64UrlUnpadded, Encoding};
                         Base64UrlUnpadded::decode_vec(b64)?
                     } else {
                         plain
@@ -474,7 +481,6 @@ async fn main() -> ExitCode {
                         .and_then(|v| v.get(0))
                         .and_then(|v| v.as_str())
                         .ok_or("credential_json missing data.vp_token or data.response")?;
-                    use base64ct::{Base64UrlUnpadded, Encoding};
                     Base64UrlUnpadded::decode_vec(b64)?
                 };
                 let thumbprint = if is_jwe {
@@ -484,13 +490,14 @@ async fn main() -> ExitCode {
                 } else {
                     None
                 };
+                let now_iso = now_rfc3339();
                 let docs = session.verify_and_consume_with_thumbprint(
                     sender_did,
                     &cbor_bytes,
                     &issuer_jwk,
                     thumbprint.as_deref(),
                     now_ms() / 1000,
-                    None,
+                    Some(&now_iso),
                 )?;
                 std::fs::write(session_path, serde_json::to_string_pretty(&session)?)?;
                 println!(

@@ -10,4 +10,5 @@ import DeliverySpec.DataPlaneAndAuthz
 import DeliverySpec.Delegation
 import DeliverySpec.CustomStorage
 import DeliverySpec.SocialGraph
+import DeliverySpec.CryptoAgility
 import DeliverySpec.KvsStateless

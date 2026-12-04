@@ -2,6 +2,25 @@
 // Runtime-neutral verification module for Distributed Document Delivery v2.
 // Compatible with both Browser DOM and Cloudflare Workers TypeScript environments.
 
+import {
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
+  canMintState,
+  canVerifyState,
+  effectiveLifecycleState,
+  signingAlgFamilies,
+  type AgilityPolicy,
+  type CryptoCapabilities,
+} from './crypto-agility.js';
+
+export {
+  COSE_ALG_AES_CAMELLIA_CASCADE,
+  COSE_ALG_CAMELLIA_256_GCM,
+  COSE_ALG_CHACHA20_POLY1305,
+};
+export type { AgilityPolicy, CryptoCapabilities };
+
 export const ENCRYPTION_ALG_XWING = 'X-Wing';
 export const ENCRYPTION_ALG_ECDH_P256 = 'ECDH-ES+HKDF-256';
 
@@ -160,11 +179,12 @@ export interface EndpointManifest {
   signing_keys?: ManifestSigningKey[];
   successor?: KeySuccessionCert;
   submission_policy?: SubmissionPolicy;
+  crypto_capabilities?: CryptoCapabilities;
   relays: RelayEndpoint[];
   proof: string;
 }
 
-type CborValue =
+export type CborValue =
   | number
   | string
   | Uint8Array
@@ -173,18 +193,22 @@ type CborValue =
 
 const COSE_SIGN1_TAG = 18;
 
-function toBuffer(bytes: Uint8Array): ArrayBuffer {
+export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy.buffer;
 }
 
+const toBuffer = toArrayBuffer;
+
 export function base64UrlEncodeBytes(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const CHUNK_SIZE = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    parts.push(String.fromCharCode(...slice));
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return btoa(parts.join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 export function base64UrlDecodeBytes(text: string): Uint8Array {
@@ -197,7 +221,7 @@ export function base64UrlDecodeBytes(text: string): Uint8Array {
   return out;
 }
 
-function concat(chunks: Uint8Array[]): Uint8Array {
+export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, c) => sum + c.length, 0);
   const out = new Uint8Array(total);
   let offset = 0;
@@ -208,49 +232,67 @@ function concat(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function encodeHeader(major: number, len: number): Uint8Array {
+export function encodeHeader(major: number, len: number): Uint8Array {
+  if (!Number.isSafeInteger(len) || len < 0) {
+    throw new Error(`CBOR integer out of safe unsigned range: ${len}`);
+  }
   const mt = major << 5;
   if (len < 24) return new Uint8Array([mt | len]);
   if (len <= 0xff) return new Uint8Array([mt | 24, len]);
   if (len <= 0xffff) return new Uint8Array([mt | 25, len >> 8, len & 0xff]);
+  if (len <= 0xffffffff) {
+    return new Uint8Array([
+      mt | 26,
+      (len >>> 24) & 0xff,
+      (len >>> 16) & 0xff,
+      (len >>> 8) & 0xff,
+      len & 0xff,
+    ]);
+  }
+  const hi = Math.floor(len / 0x100000000);
+  const lo = len >>> 0;
   return new Uint8Array([
-    mt | 26,
-    (len >>> 24) & 0xff,
-    (len >>> 16) & 0xff,
-    (len >>> 8) & 0xff,
-    len & 0xff,
+    mt | 27,
+    (hi >>> 24) & 0xff,
+    (hi >>> 16) & 0xff,
+    (hi >>> 8) & 0xff,
+    hi & 0xff,
+    (lo >>> 24) & 0xff,
+    (lo >>> 16) & 0xff,
+    (lo >>> 8) & 0xff,
+    lo & 0xff,
   ]);
 }
 
-function encodeCbor(value: CborValue): Uint8Array {
+export function encodeCbor(value: CborValue): Uint8Array {
   if (typeof value === 'number') {
-    if (!Number.isInteger(value)) throw new Error('CBOR floats are not supported');
+    if (!Number.isSafeInteger(value)) throw new Error('CBOR floats or unsafe integers are not supported');
     if (value >= 0) return encodeHeader(0, value);
     return encodeHeader(1, -1 - value);
   }
   if (typeof value === 'string') {
     const utf8 = new TextEncoder().encode(value);
-    return concat([encodeHeader(3, utf8.length), utf8]);
+    return concatBytes(encodeHeader(3, utf8.length), utf8);
   }
   if (value instanceof Uint8Array) {
-    return concat([encodeHeader(2, value.length), value]);
+    return concatBytes(encodeHeader(2, value.length), value);
   }
   if (Array.isArray(value)) {
-    return concat([encodeHeader(4, value.length), ...value.map((item) => encodeCbor(item))]);
+    return concatBytes(encodeHeader(4, value.length), ...value.map((item) => encodeCbor(item)));
   }
   if (value instanceof Map) {
     const parts: Uint8Array[] = [encodeHeader(5, value.size)];
     for (const [k, v] of value.entries()) {
       parts.push(encodeCbor(k), encodeCbor(v));
     }
-    return concat(parts);
+    return concatBytes(...parts);
   }
   throw new Error('Unsupported CBOR value');
 }
 
 const MAX_CBOR_DEPTH = 32;
 
-function decodeCborAt(
+export function decodeCborAt(
   buf: Uint8Array,
   offset: number,
   depth = 0,
@@ -273,7 +315,16 @@ function decodeCborAt(
     if (pos + 4 > buf.length) throw new Error('Unexpected end of CBOR integer');
     arg = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
     pos += 4;
-  } else if (ai >= 27) {
+  } else if (ai === 27) {
+    if (pos + 8 > buf.length) throw new Error('Unexpected end of CBOR integer');
+    const hi = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
+    const lo = ((buf[pos + 4] << 24) | (buf[pos + 5] << 16) | (buf[pos + 6] << 8) | buf[pos + 7]) >>> 0;
+    arg = hi * 0x100000000 + lo;
+    if (!Number.isSafeInteger(arg)) {
+      throw new Error('CBOR 64-bit integer exceeds JS safe integer range');
+    }
+    pos += 8;
+  } else if (ai >= 28) {
     throw new Error(`Unsupported CBOR additional info: ${ai}`);
   }
 
@@ -326,7 +377,7 @@ function decodeCborAt(
   }
 }
 
-function decodeCborExact(buf: Uint8Array): { value: unknown; tag?: number } {
+export function decodeCborExact(buf: Uint8Array): { value: unknown; tag?: number } {
   const decoded = decodeCborAt(buf, 0, 0);
   if (decoded.next !== buf.length) {
     throw new Error('Trailing bytes after CBOR payload');
@@ -497,10 +548,24 @@ const COSE_SIGN1_VERIFIERS = new Map<number, CoseSign1Verifier>([
   ],
 ]);
 
+function signingAlgNameFromCoseAlg(alg: number): string | null {
+  switch (alg) {
+    case COSE_ALG_ES256:
+      return SIGNING_ALG_ES256;
+    case COSE_ALG_SLH_DSA_SHA2_128F:
+      return SIGNING_ALG_SLH_DSA_SHA2_128F;
+    case COSE_ALG_FN_DSA_512:
+      return SIGNING_ALG_FN_DSA_512;
+    default:
+      return null;
+  }
+}
+
 export async function verifyCoseSign1(
   coseBytes: Uint8Array,
   signingPublicJwk: DeliveryPublicJwk | Record<string, unknown>,
   externalAad: Uint8Array = new Uint8Array(0),
+  agilityPolicy?: AgilityPolicy,
 ): Promise<{
   payload: Uint8Array;
   alg: number;
@@ -531,6 +596,12 @@ export async function verifyCoseSign1(
   const verifier = COSE_SIGN1_VERIFIERS.get(alg);
   if (!verifier) {
     throw new Error(`Unsupported COSE_Sign1 algorithm: ${String(alg)}`);
+  }
+  if (agilityPolicy) {
+    const algName = signingAlgNameFromCoseAlg(alg);
+    if (!algName || !canVerifyState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(algName)))) {
+      throw new Error(`COSE_Sign1 algorithm ${algName ?? String(alg)} is denied by active agility policy`);
+    }
   }
   const rawKid = protectedMap.get(4);
   const kid = rawKid instanceof Uint8Array ? new TextDecoder().decode(rawKid) : null;
@@ -618,6 +689,7 @@ export async function verifyKeySuccessionCert(
   cert: KeySuccessionCert,
   expectedOldDid?: string,
   expectedNewDid?: string,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<KeySuccessionCert> {
   if (!cert || typeof cert !== 'object') {
     throw new Error('Invalid KeySuccessionCert');
@@ -647,14 +719,30 @@ export async function verifyKeySuccessionCert(
   const newPublicJwk = publicJwkFromDidJwk(cert.new_did);
   const expectedBytes = canonicalSuccessionPayloadBytes(cert.old_did, cert.new_did, cert.issued_at);
 
-  const oldVerified = await verifyCoseSign1(base64UrlDecodeBytes(cert.old_sig), oldPublicJwk);
+  const oldVerified = await verifyCoseSign1(
+    base64UrlDecodeBytes(cert.old_sig),
+    oldPublicJwk,
+    new Uint8Array(0),
+    agilityPolicy,
+  );
   if (
     oldVerified.payload.length !== expectedBytes.length
     || oldVerified.payload.some((b, i) => b !== expectedBytes[i])
   ) {
     throw new Error('Succession old_sig payload mismatch');
   }
-  const newVerified = await verifyCoseSign1(base64UrlDecodeBytes(cert.new_sig), newPublicJwk);
+  const newVerified = await verifyCoseSign1(
+    base64UrlDecodeBytes(cert.new_sig),
+    newPublicJwk,
+    new Uint8Array(0),
+    agilityPolicy,
+  );
+  if (agilityPolicy) {
+    const newAlgName = signingAlgNameFromCoseAlg(newVerified.alg);
+    if (!newAlgName || !canMintState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(newAlgName)))) {
+      throw new Error(`Succession new_sig algorithm ${newAlgName ?? String(newVerified.alg)} is not permitted for minting`);
+    }
+  }
   if (
     newVerified.payload.length !== expectedBytes.length
     || newVerified.payload.some((b, i) => b !== expectedBytes[i])
@@ -724,6 +812,15 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
             ...(manifest.submission_policy.blocked_agent_payload_kinds !== undefined
               ? { blocked_agent_payload_kinds: manifest.submission_policy.blocked_agent_payload_kinds }
               : {}),
+          },
+        }
+      : {}),
+    ...(manifest.crypto_capabilities !== undefined
+      ? {
+          crypto_capabilities: {
+            ...(manifest.crypto_capabilities.aead !== undefined ? { aead: manifest.crypto_capabilities.aead } : {}),
+            ...(manifest.crypto_capabilities.hash !== undefined ? { hash: manifest.crypto_capabilities.hash } : {}),
+            ...(manifest.crypto_capabilities.kdf !== undefined ? { kdf: manifest.crypto_capabilities.kdf } : {}),
           },
         }
       : {}),

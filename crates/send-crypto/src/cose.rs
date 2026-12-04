@@ -19,7 +19,6 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
-use rand_core::{OsRng, RngCore};
 use send_types::{
     DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert,
     MatrixEndpointBinding, PublicJwk, SignedContactCard, WellKnownSendDescriptor,
@@ -622,8 +621,9 @@ fn build_external_aad(
     doc_id: &str,
     content_type: &str,
     doc_sha256: Option<&str>,
+    call_id: Option<&str>,
 ) -> Result<Vec<u8>, CoseError> {
-    let fields = vec![
+    let mut fields = vec![
         Value::Text("sorane.delivery.v2".into()),
         Value::Text(sender_did.as_str().into()),
         Value::Text(recipient_did.as_str().into()),
@@ -631,6 +631,9 @@ fn build_external_aad(
         Value::Text(content_type.into()),
         Value::Text(doc_sha256.unwrap_or("").into()),
     ];
+    if let Some(cid) = call_id {
+        fields.push(Value::Text(cid.into()));
+    }
     Ok(encode_cbor(&Value::Array(fields))?)
 }
 
@@ -640,6 +643,46 @@ pub struct DelegatedSigner<'a> {
     pub signing_key: &'a Es256SigningKeyPair,
     /// Manifest signing subkey id (e.g. `"#agent-1"` or full `"did:jwk:...#agent-1"`).
     pub signing_key_id: &'a str,
+}
+
+/// Options for sealing a delivery envelope with explicit out-of-band AAD bindings (`doc_sha256`, `call_id`).
+pub struct SealEnvelopeOptions<'a> {
+    pub doc_sha256: Option<&'a str>,
+    pub call_id: Option<&'a str>,
+    pub now_sec: u64,
+}
+
+impl<'a> SealEnvelopeOptions<'a> {
+    pub fn new(now_sec: u64) -> Self {
+        Self {
+            doc_sha256: None,
+            call_id: None,
+            now_sec,
+        }
+    }
+}
+
+pub fn seal_delivery_envelope_with_options(
+    sender: &Es256SigningKeyPair,
+    recipient_manifest: &EndpointManifest,
+    doc_id: &str,
+    content_type: &str,
+    payload: &DeliveryPayload,
+    opts: &SealEnvelopeOptions<'_>,
+) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
+    let root_kid = format!("{}#root", sender.did);
+    seal_delivery_envelope_inner(
+        &sender.did,
+        sender,
+        &root_kid,
+        recipient_manifest,
+        doc_id,
+        content_type,
+        payload,
+        opts.doc_sha256,
+        opts.call_id,
+        opts.now_sec,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -669,6 +712,7 @@ pub fn seal_delivery_envelope_with_signer(
         content_type,
         payload,
         doc_sha256,
+        None,
         now_sec,
     )
 }
@@ -692,6 +736,7 @@ pub fn seal_delivery_envelope(
         content_type,
         payload,
         doc_sha256,
+        None,
         now_sec,
     )
 }
@@ -706,6 +751,7 @@ fn seal_delivery_envelope_inner(
     content_type: &str,
     payload: &DeliveryPayload,
     doc_sha256: Option<&str>,
+    call_id: Option<&str>,
     now_sec: u64,
 ) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
     verify_signed_manifest(recipient_manifest, now_sec)?;
@@ -716,20 +762,11 @@ fn seal_delivery_envelope_inner(
         doc_id,
         content_type,
         doc_sha256,
+        call_id,
     )?;
 
-    let mut wire =
-        serde_json::to_value(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
-    let object = wire.as_object_mut().expect("serialized delivery payload");
-    if let send_types::DeliveryBody::Blob { blob_ref } = &payload.body {
-        object.remove("body");
-        object.insert(
-            "blob_ref".into(),
-            serde_json::to_value(blob_ref).map_err(|e| CoseError::Malformed(e.to_string()))?,
-        );
-    }
     let payload_json =
-        serde_json::to_vec(&wire).map_err(|e| CoseError::Malformed(e.to_string()))?;
+        serde_json::to_vec(payload).map_err(|e| CoseError::Malformed(e.to_string()))?;
     let sign1_bytes = sign_cose_sign1(
         &payload_json,
         signing_key,
@@ -747,9 +784,9 @@ fn seal_delivery_envelope_inner(
     let compressed = compress_envelope_payload(&sign1_bytes)?;
 
     let mut cek = [0u8; 32];
-    OsRng.fill_bytes(&mut cek);
+    getrandom::fill(&mut cek).expect("OS randomness unavailable");
     let mut enc_iv = [0u8; 12];
-    OsRng.fill_bytes(&mut enc_iv);
+    getrandom::fill(&mut enc_iv).expect("OS randomness unavailable");
 
     let enc_protected = encode_cbor(&Value::Map(vec![(
         Value::Integer(1.into()),
@@ -809,7 +846,7 @@ fn seal_delivery_envelope_inner(
         let mut kek = derive_kek(&ss, &recip_protected)?;
         ss.zeroize();
         let mut wrap_iv = [0u8; 12];
-        OsRng.fill_bytes(&mut wrap_iv);
+        getrandom::fill(&mut wrap_iv).expect("OS randomness unavailable");
         let kek_cipher = Aes256Gcm::new_from_slice(&kek).map_err(|_| CoseError::CryptoFailed)?;
         let wrapped_cek = kek_cipher
             .encrypt(
@@ -939,6 +976,7 @@ pub struct OpenEnvelopeOptions<'a> {
     pub recipient_submission_policy: Option<&'a send_types::SubmissionPolicy>,
     pub required_action: Option<send_types::DelegationScope>,
     pub doc_sha256: Option<&'a str>,
+    pub call_id: Option<&'a str>,
     pub now_sec: u64,
     pub now_ms: Option<u64>,
 }
@@ -951,6 +989,7 @@ impl<'a> OpenEnvelopeOptions<'a> {
             recipient_submission_policy: None,
             required_action: None,
             doc_sha256: None,
+            call_id: None,
             now_sec,
             now_ms: None,
         }
@@ -1050,6 +1089,18 @@ pub fn open_delivery_envelope_with_manifest(
         Value::Bytes(b) => b,
         _ => return Err(CoseError::Malformed("invalid protected header".into())),
     };
+    let enc_prot_map = match decode_cbor_exact(&enc_protected)? {
+        Value::Map(m) => m,
+        _ => return Err(CoseError::Malformed("invalid protected header map".into())),
+    };
+    let enc_alg_id = enc_prot_map
+        .iter()
+        .find(|(k, _)| k == &Value::Integer(1.into()))
+        .and_then(|(_, v)| v.as_integer())
+        .and_then(|i| i64::try_from(i).ok())
+        .ok_or_else(|| CoseError::Malformed("missing COSE_Encrypt alg".into()))?;
+    let aead_alg = crate::agility::AeadAlg::from_cose_alg_id(enc_alg_id)
+        .ok_or_else(|| CoseError::UnsupportedAlg(format!("COSE_Encrypt alg {enc_alg_id}")))?;
 
     let get_text = |key: &str| -> Result<String, CoseError> {
         enc_unprotected
@@ -1106,6 +1157,20 @@ pub fn open_delivery_envelope_with_manifest(
         else {
             continue;
         };
+        let kdf_alg = match r_pmap
+            .iter()
+            .find(|(k, _)| {
+                matches!(k, Value::Integer(i) if i128::from(*i) == i128::from(crate::agility::COSE_HEADER_KDF_ALG))
+            })
+            .and_then(|(_, v)| v.as_integer())
+            .and_then(|i| i64::try_from(i).ok())
+        {
+            Some(id) => match crate::agility::KdfAlg::from_cose_kdf_id(id) {
+                Some(k) => k,
+                None => continue,
+            },
+            None => crate::agility::KdfAlg::HkdfSha256,
+        };
         let recip_kid = r_pmap
             .iter()
             .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -1127,6 +1192,10 @@ pub fn open_delivery_envelope_with_manifest(
             continue;
         };
 
+        let kek_info = encode_cbor(&Value::Array(vec![
+            Value::Text("sorane.delivery.kek.v2".into()),
+            Value::Bytes(r_prot.clone()),
+        ]))?;
         for priv_key in recipient_keys {
             if let Some(rkid) = recip_kid.as_deref()
                 && !priv_key.id().is_empty()
@@ -1135,18 +1204,12 @@ pub fn open_delivery_envelope_with_manifest(
                 continue;
             }
             if let Ok(mut ss) = decapsulate_with_key(priv_key, alg, kem_key_header)
-                && let Ok(mut kek) = derive_kek(&ss, &r_prot)
+                && let Ok(mut kek) = kdf_alg.derive_32(&ss, &[0u8; 32], &kek_info)
             {
                 ss.zeroize();
-                if let Ok(kek_cipher) = Aes256Gcm::new_from_slice(&kek)
-                    && wrap_iv.len() == 12
-                    && let Ok(plain_cek) = kek_cipher.decrypt(
-                        Nonce::from_slice(wrap_iv),
-                        Payload {
-                            msg: &wrapped_cek,
-                            aad: &r_prot,
-                        },
-                    )
+                if let Ok(wrap_iv_arr) = <[u8; 12]>::try_from(wrap_iv)
+                    && let Ok(plain_cek) =
+                        aead_alg.decrypt(&kek, &wrap_iv_arr, &wrapped_cek, &r_prot)
                     && let Ok(arr32) = <[u8; 32]>::try_from(plain_cek)
                 {
                     kek.zeroize();
@@ -1162,31 +1225,43 @@ pub fn open_delivery_envelope_with_manifest(
     }
 
     let mut cek = cek_opt.ok_or(CoseError::CryptoFailed)?;
+    let enc_prot_val = decode_cbor_exact(&enc_protected)?;
+    let Value::Map(enc_prot_map) = &enc_prot_val else {
+        cek.zeroize();
+        return Err(CoseError::Malformed(
+            "COSE_Encrypt protected header must be a CBOR map".into(),
+        ));
+    };
+    let enc_alg = enc_prot_map
+        .iter()
+        .find(|(k, _)| k == &Value::Integer(1.into()))
+        .and_then(|(_, v)| v.as_integer())
+        .and_then(|i| i128::from(i).try_into().ok());
+    if enc_alg != Some(COSE_ALG_A256GCM) {
+        cek.zeroize();
+        return Err(CoseError::UnsupportedAlg(
+            "outer COSE_Encrypt alg must be A256GCM (3)".into(),
+        ));
+    }
     let external_aad = build_external_aad(
         &sender_did,
         &recipient_did,
         &doc_id,
         &content_type,
         doc_sha256,
+        opts.call_id,
     )?;
     let enc_aad = encode_cbor(&Value::Array(vec![
         Value::Text("Encrypt".into()),
         Value::Bytes(enc_protected),
         Value::Bytes(external_aad.clone()),
     ]))?;
-    if enc_iv.len() != 12 {
+    let Ok(enc_iv_arr) = <[u8; 12]>::try_from(enc_iv.as_slice()) else {
         cek.zeroize();
         return Err(CoseError::Malformed("invalid IV length".into()));
-    }
-    let cipher = Aes256Gcm::new_from_slice(&cek).map_err(|_| CoseError::CryptoFailed)?;
-    let compressed = cipher
-        .decrypt(
-            Nonce::from_slice(&enc_iv),
-            Payload {
-                msg: &ciphertext,
-                aad: &enc_aad,
-            },
-        )
+    };
+    let compressed = aead_alg
+        .decrypt(&cek, &enc_iv_arr, &ciphertext, &enc_aad)
         .map_err(|_| {
             cek.zeroize();
             CoseError::CryptoFailed
@@ -1198,7 +1273,7 @@ pub fn open_delivery_envelope_with_manifest(
     let root_kid = format!("{sender_did}#root");
     let (sender_pub, matched_subkey) = match sign1_kid.as_deref() {
         None => (sender_did.decode_public_jwk()?, None),
-        Some(k) if k == root_kid || k == "#root" => (sender_did.decode_public_jwk()?, None),
+        Some(k) if k == root_kid => (sender_did.decode_public_jwk()?, None),
         Some(k) => {
             let manifest = opts.sender_manifest.ok_or_else(|| {
                 CoseError::Manifest(format!(
@@ -1233,32 +1308,18 @@ pub fn open_delivery_envelope_with_manifest(
         .iter()
         .find(|(k, _)| k == &Value::Text("sender_did".into()))
         .and_then(|(_, v)| v.as_text());
-    if inner_sender != Some(sender_did.as_str()) {
+    let inner_iat = verified
+        .unprotected
+        .iter()
+        .find(|(k, _)| k == &Value::Text("iat".into()))
+        .and_then(|(_, v)| v.as_integer());
+    if inner_sender != Some(sender_did.as_str()) || inner_iat.is_none() {
         return Err(CoseError::InvalidSignature);
     }
-    let mut wire: serde_json::Value = serde_json::from_slice(&verified.payload)
+    let wire_for_hash: serde_json::Value = serde_json::from_slice(&verified.payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    if let Some(object) = wire.as_object_mut() {
-        if let Some(reference) = object.remove("blob_ref") {
-            if object.contains_key("body") || object.contains_key("body_bytes") {
-                return Err(CoseError::Malformed("ambiguous delivery payload".into()));
-            }
-            object.insert(
-                "body".into(),
-                serde_json::json!({"type": "blob", "blob_ref": reference}),
-            );
-        } else if let Some(bytes) = object.remove("body_bytes") {
-            if object.contains_key("body") {
-                return Err(CoseError::Malformed("ambiguous delivery payload".into()));
-            }
-            object.insert(
-                "body".into(),
-                serde_json::json!({"type": "inline", "bytes_b64": bytes}),
-            );
-        }
-    }
-    let payload: DeliveryPayload =
-        serde_json::from_value(wire).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let payload: DeliveryPayload = serde_json::from_slice(&verified.payload)
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
     if let Some(exp) = payload.expires_at
         && exp < now_sec
     {
@@ -1266,11 +1327,19 @@ pub fn open_delivery_envelope_with_manifest(
     }
 
     let actor = if let (Some(subkey), Some(manifest)) = (matched_subkey, opts.sender_manifest) {
-        let blob_sha_hex = match &payload.body {
-            send_types::DeliveryBody::Blob { blob_ref } => Some(blob_ref.plain_sha256.0.to_hex()),
-            _ => None,
+        let fallback_sha_hex = match &payload.body {
+            send_types::DeliveryBody::Blob { blob_ref } => blob_ref.plain_sha256.0.to_hex(),
+            _ => {
+                let mut doc_body = wire_for_hash;
+                if let Some(obj) = doc_body.as_object_mut() {
+                    obj.remove("act");
+                }
+                let canonical = serde_json::to_vec(&doc_body)
+                    .map_err(|e| CoseError::Malformed(e.to_string()))?;
+                hex::encode(Sha256::digest(&canonical))
+            }
         };
-        let effective_doc_sha = doc_sha256.or(blob_sha_hex.as_deref());
+        let effective_doc_sha = doc_sha256.unwrap_or(fallback_sha_hex.as_str());
         crate::delegation::verify_delegated_actor_for_envelope(
             &sender_did,
             &recipient_did,
@@ -1278,7 +1347,7 @@ pub fn open_delivery_envelope_with_manifest(
             sign1_kid.as_deref().unwrap_or(&subkey.id),
             subkey,
             &payload,
-            effective_doc_sha,
+            Some(effective_doc_sha),
             manifest,
             opts.recipient_submission_policy,
             opts.required_action,
@@ -1317,7 +1386,7 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
         #[serde(skip_serializing_if = "Option::is_none")]
         holder_label: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        role: Option<send_types::EncryptionKeyRole>,
+        role: Option<&'a send_types::EncryptionKeyRole>,
         #[serde(rename = "publicKeyJwk")]
         public_key_jwk: send_types::CanonicalPublicJwk<'a>,
     }
@@ -1366,7 +1435,7 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
             status: k.status,
             decrypt_only_until: k.decrypt_only_until,
             holder_label: k.holder_label.as_deref(),
-            role: k.role,
+            role: k.role.as_ref(),
             public_key_jwk: k.public_key_jwk.as_canonical(),
         })
         .collect();
@@ -1721,6 +1790,7 @@ mod tests {
             kind: "webrtc.answer".into(),
             filename: None,
             body: DeliveryBody::Text { text: "v=0".into() },
+            call_id: None,
             expires_at: Some(now + 30),
             act: None,
         };
@@ -1765,6 +1835,65 @@ mod tests {
             open_delivery_envelope(&cose_bytes, &[&rec_xwing], &recipient.did, None, now + 60),
             Err(CoseError::Expired)
         ));
+
+        // WebRTC signaling call_id bound in external AAD (byte-for-byte parity with TS)
+        let call_payload = DeliveryPayload {
+            kind: "webrtc.offer".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: "v=0 offer".into(),
+            },
+            call_id: Some("call-2026-xyz".into()),
+            expires_at: Some(now + 30),
+            act: None,
+        };
+        let mut seal_opts = SealEnvelopeOptions::new(now);
+        seal_opts.call_id = Some("call-2026-xyz");
+        let (_, call_cose) = seal_delivery_envelope_with_options(
+            &sender,
+            &manifest,
+            "doc-call",
+            "application/json",
+            &call_payload,
+            &seal_opts,
+        )
+        .unwrap();
+
+        // Missing or wrong call_id must fail AAD verification
+        let mut open_opts = OpenEnvelopeOptions::new(now + 5);
+        assert!(
+            open_delivery_envelope_with_manifest(
+                &call_cose,
+                &[&rec_xwing],
+                &recipient.did,
+                &open_opts
+            )
+            .is_err()
+        );
+        open_opts.call_id = Some("call-wrong");
+        assert!(
+            open_delivery_envelope_with_manifest(
+                &call_cose,
+                &[&rec_xwing],
+                &recipient.did,
+                &open_opts
+            )
+            .is_err()
+        );
+
+        // Matching call_id opens cleanly
+        open_opts.call_id = Some("call-2026-xyz");
+        let opened_call = open_delivery_envelope_with_manifest(
+            &call_cose,
+            &[&rec_xwing],
+            &recipient.did,
+            &open_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            opened_call.envelope.payload.call_id.as_deref(),
+            Some("call-2026-xyz")
+        );
     }
 
     #[test]
@@ -1906,6 +2035,7 @@ mod tests {
             body: DeliveryBody::Text {
                 text: "draft submission".into(),
             },
+            call_id: None,
             expires_at: None,
             act: Some(ActorClaim {
                 actor_type: ActorType::AiAgent,

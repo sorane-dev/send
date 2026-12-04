@@ -1,14 +1,11 @@
 /node_modules/
 /worker-configuration.d.ts
 /.wrangler/
-/.firebase/
 .env*
 .dev.vars*
 /protocol/*.js
 /worker/*.js
 /mcp/*.js
-/deploy/firebase/*.js
-/firebase-debug*.log
 /dist/
 /target/
 /bom-out/
@@ -17,3 +14,4 @@
 /sdk/android/.kotlin/
 /sdk/android/**/build/
 /sdk/android/send-android/src/main/jniLibs/
+/artifacts/

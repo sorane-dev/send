@@ -52,7 +52,7 @@ jobs:
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
             -czf release-dist/send-client-linux-x86_64.tar.gz -C target/release send-client
           tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -czf release-dist/send-protocol-site.tar.gz protocol worker dist package.json package-lock.json LICENSE-MIT LICENSE-APACHE
+            -czf release-dist/send-protocol-site.tar.gz protocol worker mcp deploy dist package.json package-lock.json LICENSE-MIT LICENSE-APACHE
 
           node scripts/generate-bom.mjs --out-dir release-dist --timestamp "${COMMIT_TS}"
 

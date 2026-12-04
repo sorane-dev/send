@@ -93,27 +93,31 @@ optional profiles independently:
 
 | Stack | Path | Scope |
 | :--- | :--- | :--- |
-| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/firebase`](deploy/firebase) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, Firestore KVS, Cloudflare Worker/DO/R2, Firebase adapters |
-| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & Firestore KVS relay (with TEE foundation), `send-client` CLI, `send-crypto` (including `social_graph`, `delegation`, `mdoc`), UniFFI bindings |
+| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/container/`](deploy/container) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, 5-cloud stateless KVS (`worker/firestore-kv.ts`, DynamoDB, Valkey, OCI NoSQL, Cosmos DB), Cloudflare Worker/DO/R2 |
+| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & 5-cloud stateless KVS relay (full parity with TS/OpenAPI: server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, CORS, SHA-256 fallback blob verification, TEE foundation), `send-client` CLI, `send-crypto` (`social_graph`, `delegation`, `mdoc`, `x509`), UniFFI bindings |
 | **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph, Profile E delegation |
 | **Android / Kotlin SDK & App** | [`sdk/android/`](sdk/android) | Kotlin/Coroutines SDK, Compose app, NFC physical ID/passport reader, Passkey PRF vault, OID4VP/DC API, Social Graph, Profile E HITL |
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
 | **Web PWA** | [`site/app/`](site/app/index.html) | Static browser client built to `dist/app/` with Passkey PRF vault, S3 bucket management, and HITL delegation modal |
 | **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server, principal/agent/delegation CLI, 7 operational Agent Skills |
-| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 11 executable specification modules with zero-`sorry` proofs |
+| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 14 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
 
 ---
 
 ## Validation status
 
-- Lean 4 checks selected protocol invariants in explicit models across 11
-  modules, including algorithm selection and HNDL exclusivity, recipient
-  binding, directory non-interference, BCP survivability, Dolev-Yao adversary
-  bounds, chunked AEAD framing, OID4VP authorization, Profile E delegation and
-  audit chains, custom S3 storage, and **25 zero-`sorry` theorems** in
-  [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean)
-  covering `Invite`/`Knock` establishment, endorsement signatures, 5-state sync
-  convergence, push privacy, and proxy channel delegation.
+- Lean 4 checks selected protocol invariants in explicit models across **14
+  modules**, including algorithm selection and HNDL exclusivity, recipient
+  binding, directory non-interference, BCP survivability, atomic-step
+  interleaving & split-phase TOCTOU analysis, Dolev-Yao adversary bounds,
+  timestamped thread status semilattice, generalized mid-stream chunked AEAD
+  framing, OID4VP authorization, Profile E delegation and audit chains, custom
+  S3 storage, **25 zero-`sorry` theorems** in
+  [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean),
+  and 5-cloud stateless KVS / Claim Check / delimiter-aware TEE attestation
+  binding in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean),
+  plus algorithm lifecycle and Fire Drill invariants in
+  [`DeliverySpec/CryptoAgility.lean`](docs/formal/delivery/DeliverySpec/CryptoAgility.lean).
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
@@ -125,6 +129,14 @@ optional profiles independently:
   physical-device transfer testing, 5 GB and 10 GB transfers against each
   intended S3 provider, and operational validation of concurrent load,
   failure recovery, and credential rotation.
+
+## Project metrics
+
+The charts track first-party implementation and test code size across stacks and multi-stack test coverage (Rust, TypeScript / Node.js, and Go). See the [measurement scope](metrics/README.md) and [dependency inventory](metrics/dependency-inventory.md) for details.
+
+![Codebase growth: implementation and test source lines](metrics/code-size.svg)
+
+![Multi-stack test coverage over time](metrics/coverage.svg)
 
 ## Local development
 
@@ -160,11 +172,13 @@ To deploy the site to the configured Cloudflare account,
 build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
 available.
 
-The Firebase adapter in [deploy/firebase](deploy/firebase) provides the relay
-and thread stores backed by Firestore. Firebase configuration is in
-[firebase.json](firebase.json). Initialize Firebase for a target project
-before deploying. This adapter stores blob metadata in Firestore and keeps direct-upload blob
-bytes in memory. Configure S3-compatible storage for persistent blob bytes.
+Google Cloud / Firestore deployments are consolidated onto the stateless KVS
+container architecture ([`worker/firestore-kv.ts`](worker/firestore-kv.ts) for
+Node.js and [`crates/send-relay-bin/src/firestore_kv.rs`](crates/send-relay-bin/src/firestore_kv.rs)
+for Rust) paired with GCS S3-compatible storage on Cloud Run. The legacy
+Firebase Functions adapter (`deploy/firebase/`, `firebase.json`) has been
+removed; use [`deploy/gcp/deploy-cloud-run.sh`](deploy/gcp/deploy-cloud-run.sh)
+and see [`deploy/gcp/README.md`](deploy/gcp/README.md).
 
 ## Large files on S3-compatible storage
 
@@ -228,10 +242,13 @@ they were signed with.
 Outbound notifications require an explicit list of trusted HTTPS hostnames in
 `DELIVERY_NOTIFICATION_HOSTS` (comma-separated, default HTTPS port, no
 wildcards). Previously registered endpoints outside the list are skipped.
-The Rust relay rejects reserved and verified aliases, and deliveries that
-require OID4VP, until it has an issuer-backed credential verifier. The Rust
-client bounds DEFLATE expansion at 64 MiB and applies a 200× ratio cap with
-a 1 MiB allowance for small messages.
+The Rust relay verifies SD-JWT OID4VP presentations (holder key-binding, nonce,
+audience, and issuer JWKS/trust policy), enforces `SHA-256` content addressing
+on fallback `PUT /blobs/:blob_id`, provides CORS headers, `/accounts/*`,
+server-side S3 multipart orchestration, and custom `/storage/buckets` CRUD in
+parity with the TypeScript relay and OpenAPI specification. The Rust client
+bounds DEFLATE expansion at 64 MiB and applies a 200× ratio cap with a 1 MiB
+allowance for small messages.
 
 The release uses Workers Builds on `sorane-dev/send`'s `main` branch. The Worker
 runs the Node.js 22 tests, type-check and site build before Wrangler deploys.
@@ -249,6 +266,7 @@ assumed the full inbox would be returned in one response.
 ## Protocol
 
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
+- [Full-stack cryptographic agility & Crypto-Break Fire Drill design](docs/design/crypto-agility-and-fire-drill.md)
 - [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)
 - [DID and name resolution design](docs/design/did-name-resolution.md)
 - [KVS backend, immutable containers, and Confidential Computing design](docs/design/kvs-stateless-containers.md)
@@ -258,6 +276,22 @@ assumed the full inbox would be returned in one response.
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 formal specification](docs/formal/delivery/README.md)
+
+### Cryptographic agility & cross-SDK interoperability matrix
+
+| Algorithm | COSE Alg | Standard Status | TS | Rust | Go | Cross-SDK Interop |
+| --- | ---: | --- | :---: | :---: | :---: | --- |
+| `X-Wing` (ML-KEM-768 + X25519) | `-65537` | IETF draft (hybrid KEM) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ECDH-ES+HKDF-256` (P-256 fallback) | `-29` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `AES-256-GCM` (SPN) | `3` | FIPS 197 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `Camellia-256-GCM` (Feistel) | `-65540` | RFC 3713 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ChaCha20-Poly1305` (ARX) | `24` | RFC 8439 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `AES256GCM+Camellia256GCM` (Cascade) | `-65541` | Experimental hybrid | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `SHA-256` / `SHA3-256` / `KMAC256` | — | FIPS 180-4 / 202 / SP 800-185 | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `ES256` (ECDSA P-256) | `-7` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go); lifecycle-governed (`verify-only` / `denied` Fire Drill) |
+| `SLH-DSA-SHA2-128f` | `-65538` | FIPS 205 (Final) | Yes | Yes | — | Byte-identical keygen/verify (TS ↔ Rust) |
+| `SLH-DSA-SHAKE-128f` | — | FIPS 205 (Final) | — | Yes | — | Verified in Rust (SHA-2-free) |
+| `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
 
 The interoperable client modules are in [protocol](protocol) (including
 [`social-graph.ts`](protocol/social-graph.ts) and standalone discovery / Passkey
@@ -271,9 +305,9 @@ integration lives in [Sorane Docs](https://github.com/sorane-dev/docs).
 Strict, single-binary Rust implementations live in the Cargo workspace:
 
 - `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest`, Profile A/B/D/E types)
-- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Social Graph (`Invite`/`Knock`, `ContactVault`, endorsement & proxy channel verification), Profile E delegation/approval/audit-chain v2 crypto, OID4VP/mdoc, SigV4 presigner
-- `crates/send-relay-core`: `RelayStore` trait, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`
-- `crates/send-relay-bin`: Axum + bundled SQLite relay server (`PORT=8080`, `DB_PATH`, `S3_*`, `BLIND_READ_TOKEN`), container build at `deploy/rust/Dockerfile`
+- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Social Graph (`Invite`/`Knock`, `ContactVault`, endorsement & proxy channel verification), Profile E delegation/approval/audit-chain v2 crypto, OID4VP/mdoc (`mdoc`, `x509`), SigV4 presigner
+- `crates/send-relay-core`: `RelayStore` trait, `KvBackend` / `KvsRelayStore`, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`, TEE attestation primitives
+- `crates/send-relay-bin`: Axum + bundled SQLite & 5-cloud stateless KVS relay server (`PORT=8080`, `DB_PATH`, `STORAGE_BACKEND`, `S3_*`, `DELIVERY_BLIND_READ_TOKEN`), full TS/OpenAPI parity (server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, CORS, SHA-256 fallback blob verification), container build at `deploy/rust/Dockerfile`
 - `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `send-file`, `save-file`, `storage-*`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)
 - `crates/send-crypto-ffi`: UniFFI bindings for Android (Kotlin) and iOS (Swift) exposing COSE/X-Wing, chunked AES-GCM, OID4VP/mdoc verification, and Profile E delegation & HITL approval (`AgentDelegationBridge`)
 

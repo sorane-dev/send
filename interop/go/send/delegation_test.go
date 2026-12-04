@@ -164,9 +164,10 @@ func TestProfileEDelegationRedelegationHITLAndAuditChain(t *testing.T) {
 		t.Fatal("expected statutory individual_number escalation to fail")
 	}
 
-	// HITL ApprovalAttestation
+	// HITL ApprovalAttestation (Unix seconds)
+	nowSec := nowMs / 1000
 	docSHA := strings.Repeat("a", 64)
-	approval, err := IssueApprovalAttestation(principal, recipient.DID, docSHA, verifiedParent.Digest, nowMs)
+	approval, err := IssueApprovalAttestation(principal, recipient.DID, docSHA, verifiedParent.Digest, nowSec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,9 +178,9 @@ func TestProfileEDelegationRedelegationHITLAndAuditChain(t *testing.T) {
 		t.Fatal("expected wrong recipient_did to fail approval verification")
 	}
 
-	// Audit v2 hash chain
+	// Audit v2 hash chain (Unix seconds)
 	envID := strings.Repeat("b", 64)
-	e1, err := CreateAuditEntryV2(agentA, 1, GenesisAuditHash, "open", envID, "doc-1", principal.DID, principal.DID+"#agent-a", principal.DID, ActorTypeAiAgent, verifiedParent.Digest, "task-1", nowMs)
+	e1, err := CreateAuditEntryV2(agentA, 1, GenesisAuditHash, "open", envID, "doc-1", principal.DID, principal.DID+"#agent-a", principal.DID, ActorTypeAiAgent, verifiedParent.Digest, "task-1", nowSec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestProfileEDelegationRedelegationHITLAndAuditChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e2, err := CreateAuditEntryV2(agentA, 2, h1, "ack", envID, "doc-1", principal.DID, principal.DID+"#agent-a", principal.DID, ActorTypeAiAgent, verifiedParent.Digest, "task-1", nowMs+1000)
+	e2, err := CreateAuditEntryV2(agentA, 2, h1, "ack", envID, "doc-1", principal.DID, principal.DID+"#agent-a", principal.DID, ActorTypeAiAgent, verifiedParent.Digest, "task-1", nowSec+1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +314,7 @@ func TestProfileEDelegatedEnvelopeAndProfileDxEAndJAR(t *testing.T) {
 	}
 
 	// With HITL approval -> succeeds with VerifiedActor
-	approval, _ := IssueApprovalAttestation(principal, recipient.DID, docSHA, digest, nowMs)
+	approval, _ := IssueApprovalAttestation(principal, recipient.DID, docSHA, digest, nowSec)
 	sealedOK, err := SealDeliveryEnvelope(SealEnvelopeRequest{
 		Sender:             agent,
 		SenderDID:          principal.DID,

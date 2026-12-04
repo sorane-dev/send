@@ -2,19 +2,20 @@
 //! UniFFI bindings exposing `send-crypto` primitives (X-Wing, COSE, chunked AES-GCM, VC receipts)
 //! for Kotlin/Android and Swift/iOS SDKs.
 
-use base64ct::{Base64UrlUnpadded, Encoding};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding};
 use ciborium::Value;
 use send_crypto::cbor::encode_cbor;
 use send_crypto::chunked::{ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
-    COSE_SIGN1_TAG, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
-    open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1, sign_manifest,
-    verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
+    COSE_SIGN1_TAG, EncryptionPrivateKey, Es256SigningKeyPair, OpenEnvelopeOptions,
+    key_hash_from_did, open_delivery_envelope, open_delivery_envelope_with_manifest,
+    seal_delivery_envelope, sign_cose_sign1, sign_manifest, verify_contact_card,
+    verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
 use send_crypto::delegation::{
-    compute_delegation_digest, issue_approval_attestation, issue_delegation_credential,
-    verify_approval_attestation, verify_delegation_credential,
+    VerifiedActor, compute_delegation_digest, issue_approval_attestation,
+    issue_delegation_credential, verify_approval_attestation, verify_delegation_credential,
 };
 use send_crypto::mdoc::{
     DcqlClaimSpec, EphemeralP256JweKey, Oid4vpVerifierSession, StatutoryBasis, build_dcql_query,
@@ -23,12 +24,13 @@ use send_crypto::mdoc::{
     verify_device_response_strict,
 };
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
+use send_crypto::x509::verify_x5chain_and_extract_leaf_p256_jwk;
 use send_types::{
-    AgentDelegationCredential, AgentDelegationSubject, ApprovalAttestation, BlobRef,
-    DeliveryPayload, DeliveryReceiptCredential, DidJwk, Digest32, EncryptionKeyRole,
-    EncryptionKeyStatus, EndpointManifest, KeySuccessionCert, ManifestEncryptionKey,
-    ManifestSigningKey, MatrixEndpointBinding, PublicJwk, RelayEndpoint, SignedContactCard,
-    WellKnownSendDescriptor,
+    ActorRuntimeMeta, ActorType, AgentDelegationCredential, AgentDelegationSubject,
+    ApprovalAttestation, BlobRef, DelegationScope, DeliveryPayload, DeliveryReceiptCredential,
+    DidJwk, Digest32, EncryptionKeyRole, EncryptionKeyStatus, EndpointManifest, KeySuccessionCert,
+    ManifestEncryptionKey, ManifestSigningKey, MatrixEndpointBinding, PublicJwk, RelayEndpoint,
+    SignedContactCard, SubmissionPolicy, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -98,6 +100,63 @@ pub struct OpenedEnvelopeInfo {
     pub doc_id: String,
     pub content_type: String,
     pub payload_json: String,
+    pub verified_actor_json: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum VerifiedActorJson {
+    Principal {
+        principal_did: DidJwk,
+        signing_key_id: String,
+    },
+    DelegatedAgent {
+        principal_did: DidJwk,
+        actor_did: DidJwk,
+        actor_type: ActorType,
+        agent_label: String,
+        signing_key_id: String,
+        delegation_digest: Digest32,
+        effective_scopes: Vec<DelegationScope>,
+        human_approved: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runtime: Option<ActorRuntimeMeta>,
+    },
+}
+
+impl From<VerifiedActor> for VerifiedActorJson {
+    fn from(actor: VerifiedActor) -> Self {
+        match actor {
+            VerifiedActor::Principal {
+                principal_did,
+                signing_key_id,
+            } => Self::Principal {
+                principal_did,
+                signing_key_id,
+            },
+            VerifiedActor::DelegatedAgent {
+                principal_did,
+                actor_did,
+                actor_type,
+                agent_label,
+                signing_key_id,
+                delegation_digest,
+                effective_scopes,
+                human_approved,
+                runtime,
+            } => Self::DelegatedAgent {
+                principal_did,
+                actor_did,
+                actor_type,
+                agent_label,
+                signing_key_id,
+                delegation_digest,
+                effective_scopes,
+                human_approved,
+                runtime,
+            },
+        }
+    }
 }
 
 #[uniffi::export]
@@ -245,6 +304,39 @@ pub fn verify_manifest(manifest_json: &str, now_sec: u64) -> Result<(), CryptoFf
     Ok(())
 }
 
+fn parse_delivery_payload_json(payload_json: &str) -> Result<DeliveryPayload, CryptoFfiError> {
+    if let Ok(payload) = serde_json::from_str::<DeliveryPayload>(payload_json) {
+        return Ok(payload);
+    }
+    // Support flat JSON Schema DeliveryPayload ({ kind, filename?, text?, body_bytes?, blob_ref?, call_id?, expires_at?, act? })
+    // even when send_types::DeliveryPayload expects nested `{ body: { type, ... } }`.
+    let mut obj = match serde_json::from_str::<serde_json::Value>(payload_json)? {
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(CryptoFfiError::InvalidInput {
+                msg: "DeliveryPayload must be a JSON object".into(),
+            });
+        }
+    };
+    if !obj.contains_key("body") {
+        let body = if let Some(blob_ref) = obj.remove("blob_ref") {
+            serde_json::json!({ "type": "blob", "blob_ref": blob_ref })
+        } else if let Some(body_bytes) = obj.remove("body_bytes") {
+            serde_json::json!({ "type": "inline", "bytes_b64": body_bytes })
+        } else if let Some(text) = obj.remove("text") {
+            serde_json::json!({ "type": "text", "text": text })
+        } else {
+            return Err(CryptoFfiError::InvalidInput {
+                msg: "DeliveryPayload missing body, text, body_bytes, or blob_ref".into(),
+            });
+        };
+        // Strip optional flat-schema call_id if send_types has deny_unknown_fields without call_id
+        obj.remove("call_id");
+        obj.insert("body".into(), body);
+    }
+    Ok(serde_json::from_value(serde_json::Value::Object(obj))?)
+}
+
 #[uniffi::export]
 pub fn seal_envelope(
     sender_identity_json: &str,
@@ -257,7 +349,7 @@ pub fn seal_envelope(
 ) -> Result<SealedEnvelope, CryptoFfiError> {
     let sender: IdentityBundleJson = serde_json::from_str(sender_identity_json)?;
     let manifest: EndpointManifest = serde_json::from_str(recipient_manifest_json)?;
-    let payload: DeliveryPayload = serde_json::from_str(payload_json)?;
+    let payload = parse_delivery_payload_json(payload_json)?;
     let (eid, cose_bytes) = seal_delivery_envelope(
         &sender.signing,
         &manifest,
@@ -295,7 +387,123 @@ pub fn open_envelope(
         doc_id: opened.doc_id,
         content_type: opened.content_type,
         payload_json: serde_json::to_string(&opened.payload)?,
+        verified_actor_json: None,
     })
+}
+
+/// Opens a delivery envelope with optional sender `EndpointManifest`, recipient aliases,
+/// `SubmissionPolicy`, and required action so Profile E delegated agents and HITL approvals
+/// are cryptographically verified. Returns `verified_actor_json` describing the verified actor.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn open_envelope_with_manifest(
+    cose_bytes: Vec<u8>,
+    recipient_identity_json: &str,
+    sender_manifest_json: Option<String>,
+    recipient_aliases: Vec<String>,
+    recipient_submission_policy_json: Option<String>,
+    required_action: Option<String>,
+    doc_sha256: Option<String>,
+    now_sec: u64,
+) -> Result<OpenedEnvelopeInfo, CryptoFfiError> {
+    let recipient: IdentityBundleJson = serde_json::from_str(recipient_identity_json)?;
+    let sender_manifest: Option<EndpointManifest> = sender_manifest_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let submission_policy: Option<SubmissionPolicy> = recipient_submission_policy_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let required_scope: Option<DelegationScope> = required_action
+        .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+        .transpose()?;
+    let alias_refs: Vec<&str> = recipient_aliases.iter().map(String::as_str).collect();
+    let mut opts = OpenEnvelopeOptions::new(now_sec);
+    opts.sender_manifest = sender_manifest.as_ref();
+    opts.recipient_aliases = &alias_refs;
+    opts.recipient_submission_policy = submission_policy.as_ref();
+    opts.required_action = required_scope;
+    opts.doc_sha256 = doc_sha256.as_deref();
+    opts.now_ms = Some(now_sec.saturating_mul(1000));
+
+    let opened = open_delivery_envelope_with_manifest(
+        &cose_bytes,
+        &[&recipient.encryption],
+        &recipient.signing.did,
+        &opts,
+    )?;
+    let actor_json = serde_json::to_string(&VerifiedActorJson::from(opened.actor))?;
+    Ok(OpenedEnvelopeInfo {
+        envelope_id: opened.envelope.envelope_id.to_string(),
+        sender_did: opened.envelope.sender_did.as_str().to_string(),
+        recipient_did: opened.envelope.recipient_did.as_str().to_string(),
+        doc_id: opened.envelope.doc_id,
+        content_type: opened.envelope.content_type,
+        payload_json: serde_json::to_string(&opened.envelope.payload)?,
+        verified_actor_json: Some(actor_json),
+    })
+}
+
+fn decode_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, CryptoFfiError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            return Err(CryptoFfiError::InvalidInput {
+                msg: "unterminated PEM certificate block".into(),
+            });
+        };
+        let b64: String = after_begin[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if b64.is_empty() {
+            return Err(CryptoFfiError::InvalidInput {
+                msg: "empty PEM certificate block".into(),
+            });
+        }
+        let der = Base64::decode_vec(&b64).map_err(|_| CryptoFfiError::InvalidInput {
+            msg: "invalid base64 in PEM certificate".into(),
+        })?;
+        certs.push(der);
+        rest = &after_begin[end + END.len()..];
+    }
+    if certs.is_empty() {
+        return Err(CryptoFfiError::InvalidInput {
+            msg: "no PEM CERTIFICATE blocks found".into(),
+        });
+    }
+    Ok(certs)
+}
+
+/// Validates an ISO 18013-5 `x5chain` DER certificate chain (leaf DS certificate first)
+/// against PEM-encoded trusted IACA root certificates using `send_crypto::x509` PKIX + P-256
+/// validation, and returns the verified leaf P-256 `PublicJwk` as JSON.
+#[uniffi::export]
+pub fn verify_x5chain_p256_jwk(
+    x5chain_der: Vec<Vec<u8>>,
+    trusted_iaca_pems: Vec<String>,
+    now_unix_sec: u64,
+) -> Result<String, CryptoFfiError> {
+    if trusted_iaca_pems.is_empty() {
+        return Err(CryptoFfiError::InvalidInput {
+            msg: "trusted_iaca_pems must not be empty".into(),
+        });
+    }
+    let mut trusted_roots_der = Vec::new();
+    for pem in &trusted_iaca_pems {
+        trusted_roots_der.extend(decode_pem_certificates(pem)?);
+    }
+    let leaf_jwk = verify_x5chain_and_extract_leaf_p256_jwk(
+        &x5chain_der,
+        &trusted_roots_der,
+        Some(now_unix_sec),
+    )?;
+    Ok(serde_json::to_string(&leaf_jwk)?)
 }
 
 #[uniffi::export]
@@ -346,18 +554,38 @@ pub fn verify_key_succession_json(cert_json: &str) -> Result<(), CryptoFfiError>
     Ok(())
 }
 
+const MIN_FFI_CHUNK_SIZE: u64 = 1024;
+const MAX_FFI_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+
+struct ChunkEncryptorState {
+    encryptor: ChunkEncryptor,
+    chunk_count: u64,
+    saw_last: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct ChunkEncryptorSession {
-    inner: Mutex<Option<ChunkEncryptor>>,
+    inner: Mutex<Option<ChunkEncryptorState>>,
 }
 
 #[uniffi::export]
 impl ChunkEncryptorSession {
     #[uniffi::constructor]
-    pub fn new(doc_id: String, chunk_size: u64) -> Self {
-        Self {
-            inner: Mutex::new(Some(ChunkEncryptor::new(doc_id, chunk_size))),
+    pub fn new(doc_id: String, chunk_size: u64) -> Result<Self, CryptoFfiError> {
+        if !(MIN_FFI_CHUNK_SIZE..=MAX_FFI_CHUNK_SIZE).contains(&chunk_size) {
+            return Err(CryptoFfiError::InvalidInput {
+                msg: format!(
+                    "chunk_size must be between {MIN_FFI_CHUNK_SIZE} and {MAX_FFI_CHUNK_SIZE}"
+                ),
+            });
         }
+        Ok(Self {
+            inner: Mutex::new(Some(ChunkEncryptorState {
+                encryptor: ChunkEncryptor::new(doc_id, chunk_size),
+                chunk_count: 0,
+                saw_last: false,
+            })),
+        })
     }
 
     pub fn encrypt_chunk(
@@ -371,10 +599,25 @@ impl ChunkEncryptorSession {
             .map_err(|_| CryptoFfiError::InvalidState {
                 msg: "encryptor mutex poisoned".into(),
             })?;
-        let enc = guard.as_mut().ok_or_else(|| CryptoFfiError::InvalidState {
+        let state = guard.as_mut().ok_or_else(|| CryptoFfiError::InvalidState {
             msg: "encryptor already finished".into(),
         })?;
-        Ok(enc.encrypt_chunk(&plain_chunk, is_last)?)
+        if state.saw_last {
+            return Err(CryptoFfiError::InvalidState {
+                msg: "encryptor already processed final chunk".into(),
+            });
+        }
+        if state.chunk_count >= u64::from(u32::MAX) {
+            return Err(CryptoFfiError::InvalidState {
+                msg: "chunk index exceeds u32::MAX".into(),
+            });
+        }
+        let ct = state.encryptor.encrypt_chunk(&plain_chunk, is_last)?;
+        state.chunk_count += 1;
+        if is_last {
+            state.saw_last = true;
+        }
+        Ok(ct)
     }
 
     pub fn finish(&self, filename: String, mime_type: String) -> Result<String, CryptoFfiError> {
@@ -384,10 +627,22 @@ impl ChunkEncryptorSession {
             .map_err(|_| CryptoFfiError::InvalidState {
                 msg: "encryptor mutex poisoned".into(),
             })?;
-        let enc = guard.take().ok_or_else(|| CryptoFfiError::InvalidState {
+        let saw_last = guard
+            .as_ref()
+            .ok_or_else(|| CryptoFfiError::InvalidState {
+                msg: "encryptor already finished".into(),
+            })?
+            .saw_last;
+        if !saw_last {
+            return Err(CryptoFfiError::InvalidState {
+                msg: "cannot finish encryptor before a final chunk (is_last=true) is encrypted"
+                    .into(),
+            });
+        }
+        let state = guard.take().ok_or_else(|| CryptoFfiError::InvalidState {
             msg: "encryptor already finished".into(),
         })?;
-        let blob_ref = enc.finish(filename, mime_type);
+        let blob_ref = state.encryptor.finish(filename, mime_type);
         Ok(serde_json::to_string(&blob_ref)?)
     }
 }
@@ -694,6 +949,9 @@ pub struct VerifiedDelegationFfi {
     pub agent_label: String,
     pub scopes: Vec<String>,
     pub depth: u32,
+    pub constraints_json: Option<String>,
+    /// Delegation expiration timestamp (Unix milliseconds, matching `now_ms`).
+    pub valid_until: Option<u64>,
 }
 
 /// Builds and signs a v2 `EndpointManifest` including delegated AI agent signing keys
@@ -794,12 +1052,20 @@ pub fn verify_agent_delegation_json(
         .scopes
         .into_iter()
         .map(|s| {
-            serde_json::to_value(s)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default()
+            let value = serde_json::to_value(s)?;
+            value
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| CryptoFfiError::InvalidState {
+                    msg: "delegation scope did not serialize to a JSON string".into(),
+                })
         })
-        .collect();
+        .collect::<Result<Vec<_>, CryptoFfiError>>()?;
+    let constraints_json = verified
+        .constraints
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     Ok(VerifiedDelegationFfi {
         delegation_digest: verified.digest.to_hex(),
         principal_did: verified.principal_did.as_str().to_string(),
@@ -808,6 +1074,8 @@ pub fn verify_agent_delegation_json(
         agent_label: verified.agent_label,
         scopes,
         depth: verified.depth,
+        constraints_json,
+        valid_until: Some(verified.valid_until_ms),
     })
 }
 
@@ -946,6 +1214,7 @@ mod tests {
 
         let now = 1_760_000_000;
         let relays = r#"[{"priority":1,"url":"https://relay.example.com","provider":"sorane"}]"#;
+        let alice_manifest = build_and_sign_manifest(&alice, 1, relays, now, 3600).unwrap();
         let bob_manifest = build_and_sign_manifest(&bob, 1, relays, now, 3600).unwrap();
         verify_manifest(&bob_manifest, now + 10).unwrap();
 
@@ -961,16 +1230,56 @@ mod tests {
         )
         .unwrap();
 
-        let opened = open_envelope(sealed.cose_bytes, &bob, None, now + 20).unwrap();
+        let opened = open_envelope(sealed.cose_bytes.clone(), &bob, None, now + 20).unwrap();
         assert_eq!(opened.envelope_id, sealed.envelope_id);
         assert_eq!(opened.doc_id, "doc_123");
         assert!(opened.payload_json.contains("hello from kotlin ffi"));
+
+        let opened_with_manifest = open_envelope_with_manifest(
+            sealed.cose_bytes,
+            &bob,
+            Some(alice_manifest),
+            vec![],
+            None,
+            None,
+            None,
+            now + 20,
+        )
+        .unwrap();
+        let actor_val: serde_json::Value =
+            serde_json::from_str(opened_with_manifest.verified_actor_json.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(actor_val["kind"], "principal");
+
+        // Verify flat JSON Schema DeliveryPayload also seals and opens cleanly through FFI.
+        let flat_payload = r#"{"kind":"chat.message","text":"hello flat schema","call_id":"c-1"}"#;
+        let flat_sealed = seal_envelope(
+            &alice,
+            &bob_manifest,
+            "doc_flat",
+            "text/plain; charset=utf-8",
+            flat_payload,
+            None,
+            now + 10,
+        )
+        .unwrap();
+        let flat_opened = open_envelope(flat_sealed.cose_bytes, &bob, None, now + 20).unwrap();
+        assert!(flat_opened.payload_json.contains("hello flat schema"));
     }
 
     #[test]
-    fn ffi_chunked_roundtrip() {
-        let enc = ChunkEncryptorSession::new("doc_blob_1".into(), 1024);
+    fn ffi_chunked_roundtrip_and_hardening() {
+        assert!(ChunkEncryptorSession::new("doc_small".into(), 512).is_err());
+        assert!(ChunkEncryptorSession::new("doc_huge".into(), 16 * 1024 * 1024 + 1).is_err());
+
+        let enc = ChunkEncryptorSession::new("doc_blob_1".into(), 1024).unwrap();
+        // Finishing before is_last=true must fail.
+        assert!(enc.finish("test.txt".into(), "text/plain".into()).is_err());
+
         let ct = enc.encrypt_chunk(b"secret payload".to_vec(), true).unwrap();
+        // Encrypting after is_last=true must fail.
+        assert!(enc.encrypt_chunk(b"extra".to_vec(), true).is_err());
+
         let blob_ref_json = enc.finish("test.txt".into(), "text/plain".into()).unwrap();
 
         let dec =
@@ -978,6 +1287,44 @@ mod tests {
         let pt = dec.decrypt_chunk(ct).unwrap();
         dec.finish().unwrap();
         assert_eq!(pt, b"secret payload");
+    }
+
+    #[test]
+    fn ffi_verify_x5chain_p256_jwk_roundtrip() {
+        use send_crypto::x509::issue_test_p256_x509_cert;
+
+        let iaca_kp = Es256SigningKeyPair::generate().unwrap();
+        let ds_kp = Es256SigningKeyPair::generate().unwrap();
+        let iaca_der = issue_test_p256_x509_cert(
+            "Test IACA",
+            "Test IACA",
+            &iaca_kp,
+            &iaca_kp,
+            true,
+            "250101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let ds_der = issue_test_p256_x509_cert(
+            "Test DS",
+            "Test IACA",
+            &ds_kp,
+            &iaca_kp,
+            false,
+            "250101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let iaca_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            Base64::encode_string(&iaca_der)
+        );
+        // 2026-06-01T00:00:00Z
+        let now_sec = 1_780_272_000u64;
+        let leaf_jwk_json =
+            verify_x5chain_p256_jwk(vec![ds_der, iaca_der], vec![iaca_pem], now_sec).unwrap();
+        let leaf_jwk: PublicJwk = serde_json::from_str(&leaf_jwk_json).unwrap();
+        assert_eq!(leaf_jwk, ds_kp.public_jwk);
     }
 
     #[test]
@@ -1071,6 +1418,10 @@ mod tests {
         assert_eq!(verified.delegation_digest, issued.delegation_digest);
         assert_eq!(verified.depth, 0);
         assert!(verified.scopes.contains(&"oid4vp:request".to_string()));
+        assert_eq!(verified.valid_until, Some(now_ms + 3_600_000));
+        let constraints_val: serde_json::Value =
+            serde_json::from_str(verified.constraints_json.as_deref().unwrap()).unwrap();
+        assert_eq!(constraints_val["allow_statutory_individual_number"], false);
 
         let doc_sha = "a".repeat(64);
         let approval_json = issue_approval_attestation_json(

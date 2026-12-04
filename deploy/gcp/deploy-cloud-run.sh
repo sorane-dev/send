@@ -6,14 +6,17 @@
 #   PROJECT_ID=my-gcp-project ./deploy/gcp/deploy-cloud-run.sh
 #
 # Optional environment variables:
-#   REGION            (default: asia-northeast1 — Cloud Run Tier 1 & Firestore free tier eligible)
-#   SERVICE_NAME      (default: sorane-send-relay)
-#   RUNTIME           (default: rust | node)
-#   BUILD_MODE        (default: cloudbuild | docker)
-#   GCS_BUCKET        (default: ${PROJECT_ID}-send-blobs)
-#   AR_REPO           (default: sorane-send)
-#   SA_NAME           (default: send-relay-sa)
-#   ENABLE_SCHEDULER  (default: false | true — creates 1 free Cloud Scheduler job for storage maintenance)
+#   REGION                   (default: asia-northeast1 — Cloud Run Tier 1 & Firestore free tier eligible)
+#   SERVICE_NAME             (default: sorane-send-relay)
+#   RUNTIME                  (default: rust | node)
+#   BUILD_MODE               (default: cloudbuild | docker)
+#   GCS_BUCKET               (default: ${PROJECT_ID}-send-blobs)
+#   AR_REPO                  (default: sorane-send)
+#   SA_NAME                  (default: send-relay-sa)
+#   RATE_LIMIT_PER_MIN       (default: 120 — safe non-zero per-client rate limit)
+#   RELAY_SIGNING_KEY_SECRET (optional Secret Manager secret name for RELAY_SIGNING_KEY_JWK)
+#   CLOUDBUILD_DOCKER_IMAGE  (optional digest-pinned gcr.io/cloud-builders/docker@sha256:... image)
+#   ENABLE_SCHEDULER         (default: false | true — creates 1 free Cloud Scheduler job using OIDC auth)
 
 set -euo pipefail
 
@@ -34,6 +37,9 @@ GCS_BUCKET="${GCS_BUCKET:-${PROJECT_ID}-send-blobs}"
 AR_REPO="${AR_REPO:-sorane-send}"
 SA_NAME="${SA_NAME:-send-relay-sa}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+RATE_LIMIT_PER_MIN="${RATE_LIMIT_PER_MIN:-120}"
+RELAY_SIGNING_KEY_SECRET="${RELAY_SIGNING_KEY_SECRET:-}"
+CLOUDBUILD_DOCKER_IMAGE="${CLOUDBUILD_DOCKER_IMAGE:-}"
 ENABLE_SCHEDULER="${ENABLE_SCHEDULER:-false}"
 
 case "${RUNTIME}" in
@@ -52,7 +58,8 @@ case "${RUNTIME}" in
 esac
 
 IMAGE_TAG="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)"
-IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-${RUNTIME}:${IMAGE_TAG}"
+IMAGE_REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/${SERVICE_NAME}-${RUNTIME}"
+IMAGE_URI="${IMAGE_REPO}:${IMAGE_TAG}"
 
 echo "==> Project: ${PROJECT_ID} | Region: ${REGION} | Service: ${SERVICE_NAME} | Runtime: ${RUNTIME}"
 
@@ -154,7 +161,13 @@ ensure_secret_access() {
     --quiet >/dev/null
 }
 
-if ! gcloud secrets describe "${HMAC_KEY_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+secret_has_latest_version() {
+  local secret_name="$1"
+  gcloud secrets versions describe latest --secret="${secret_name}" --project="${PROJECT_ID}" >/dev/null 2>&1
+}
+
+# Verify BOTH HMAC secrets exist and have active versions before skipping creation.
+if ! secret_has_latest_version "${HMAC_ID_SECRET}" || ! secret_has_latest_version "${HMAC_KEY_SECRET}"; then
   HMAC_JSON="$(gcloud storage hmac create "${SA_EMAIL}" --project="${PROJECT_ID}" --format=json)"
   HMAC_ACCESS_ID="$(printf '%s' "${HMAC_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("metadata",{}).get("accessId") or d.get("accessId",""))')"
   HMAC_SECRET_VAL="$(printf '%s' "${HMAC_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("secret",""))')"
@@ -171,11 +184,21 @@ fi
 ensure_secret_access "${HMAC_ID_SECRET}"
 ensure_secret_access "${HMAC_KEY_SECRET}"
 
-if ! gcloud secrets describe "${MAINT_SECRET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  gcloud secrets create "${MAINT_SECRET}" --replication-policy="user-managed" --locations="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null
+if ! secret_has_latest_version "${MAINT_SECRET}"; then
+  gcloud secrets create "${MAINT_SECRET}" --replication-policy="user-managed" --locations="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
   openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add "${MAINT_SECRET}" --data-file=- --project="${PROJECT_ID}" --quiet >/dev/null
 fi
 ensure_secret_access "${MAINT_SECRET}"
+
+SECRETS_ARG="S3_ACCESS_KEY_ID=${HMAC_ID_SECRET}:latest,S3_SECRET_ACCESS_KEY=${HMAC_KEY_SECRET}:latest,MAINTENANCE_AUTH_TOKEN=${MAINT_SECRET}:latest"
+if [[ -n "${RELAY_SIGNING_KEY_SECRET}" ]]; then
+  if ! secret_has_latest_version "${RELAY_SIGNING_KEY_SECRET}"; then
+    echo "ERROR: RELAY_SIGNING_KEY_SECRET '${RELAY_SIGNING_KEY_SECRET}' does not exist or has no active version in Secret Manager." >&2
+    exit 1
+  fi
+  ensure_secret_access "${RELAY_SIGNING_KEY_SECRET}"
+  SECRETS_ARG="${SECRETS_ARG},RELAY_SIGNING_KEY_JWK=${RELAY_SIGNING_KEY_SECRET}:latest"
+fi
 
 echo "==> [6/8] Ensuring Artifact Registry (${AR_REPO}) with 3-version cleanup policy (<=0.5 GB free tier)..."
 if ! gcloud artifacts repositories describe "${AR_REPO}" --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
@@ -193,11 +216,23 @@ gcloud artifacts repositories set-cleanup-policies "${AR_REPO}" \
 
 echo "==> [7/8] Building & pushing container image (${IMAGE_URI}) via ${BUILD_MODE}..."
 if [[ "${BUILD_MODE}" == "cloudbuild" ]]; then
+  if [[ -z "${CLOUDBUILD_DOCKER_IMAGE}" ]]; then
+    BUILDER_DIGEST="$(gcloud container images describe gcr.io/cloud-builders/docker:latest --format='value(image_summary.digest)' 2>/dev/null || true)"
+    if [[ "${BUILDER_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      CLOUDBUILD_DOCKER_IMAGE="gcr.io/cloud-builders/docker@${BUILDER_DIGEST}"
+    else
+      echo "ERROR: Failed to resolve immutable @sha256 digest for gcr.io/cloud-builders/docker. Set CLOUDBUILD_DOCKER_IMAGE=gcr.io/cloud-builders/docker@sha256:<digest>." >&2
+      exit 1
+    fi
+  elif [[ ! "${CLOUDBUILD_DOCKER_IMAGE}" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    echo "ERROR: CLOUDBUILD_DOCKER_IMAGE must be pinned by @sha256 digest (got: ${CLOUDBUILD_DOCKER_IMAGE})" >&2
+    exit 1
+  fi
   TMP_CB="$(mktemp)"
   trap 'rm -f "${TMP_CB}"' EXIT
   cat >"${TMP_CB}" <<EOF
 steps:
-  - name: 'gcr.io/cloud-builders/docker'
+  - name: '${CLOUDBUILD_DOCKER_IMAGE}'
     args: ['build', '-f', '${DOCKERFILE}', '-t', '${IMAGE_URI}', '.']
 images:
   - '${IMAGE_URI}'
@@ -218,9 +253,16 @@ else
   exit 1
 fi
 
-echo "==> [8/8] Deploying Cloud Run service (${SERVICE_NAME}) with scale-to-zero..."
+BUILT_DIGEST="$(gcloud artifacts docker images describe "${IMAGE_URI}" --project="${PROJECT_ID}" --format='value(image_summary.digest)')"
+if [[ ! "${BUILT_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "ERROR: Failed to resolve pushed image SHA-256 digest for ${IMAGE_URI}" >&2
+  exit 1
+fi
+DEPLOY_IMAGE="${IMAGE_REPO}@${BUILT_DIGEST}"
+
+echo "==> [8/8] Deploying Cloud Run service (${SERVICE_NAME}) by digest (${DEPLOY_IMAGE}) with scale-to-zero..."
 gcloud run deploy "${SERVICE_NAME}" \
-  --image="${IMAGE_URI}" \
+  --image="${DEPLOY_IMAGE}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --service-account="${SA_EMAIL}" \
@@ -232,8 +274,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --cpu-throttling \
   --concurrency=80 \
   --timeout=60 \
-  --set-env-vars="STORAGE_BACKEND=firestore,FIRESTORE_PROJECT_ID=${PROJECT_ID},FIRESTORE_DATABASE_ID=(default),FIRESTORE_COLLECTION=sdd_kv,S3_ENDPOINT=https://storage.googleapis.com,S3_BUCKET=${GCS_BUCKET},S3_REGION=auto,S3_FORCE_PATH_STYLE=true,TRUST_PROXY=true" \
-  --set-secrets="S3_ACCESS_KEY_ID=${HMAC_ID_SECRET}:latest,S3_SECRET_ACCESS_KEY=${HMAC_KEY_SECRET}:latest,MAINTENANCE_AUTH_TOKEN=${MAINT_SECRET}:latest" \
+  --set-env-vars="STORAGE_BACKEND=firestore,FIRESTORE_PROJECT_ID=${PROJECT_ID},FIRESTORE_DATABASE_ID=(default),FIRESTORE_COLLECTION=sdd_kv,S3_ENDPOINT=https://storage.googleapis.com,S3_BUCKET=${GCS_BUCKET},S3_REGION=auto,S3_FORCE_PATH_STYLE=true,TRUST_PROXY=true,RATE_LIMIT_PER_MIN=${RATE_LIMIT_PER_MIN}" \
+  --set-secrets="${SECRETS_ARG}" \
   --quiet
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --format='value(status.url)')"
@@ -245,21 +287,29 @@ gcloud run services update "${SERVICE_NAME}" \
 
 if [[ "${ENABLE_SCHEDULER}" == "true" ]]; then
   JOB_NAME="${SERVICE_NAME}-maintenance"
-  MAINT_VAL="$(gcloud secrets versions access latest --secret="${MAINT_SECRET}" --project="${PROJECT_ID}")"
+  # Grant the service account Cloud Run invoker permission and use short-lived Google OIDC tokens
+  # instead of storing a static bearer secret in Cloud Scheduler job headers.
+  gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+    --region="${REGION}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/run.invoker" \
+    --quiet >/dev/null
   gcloud scheduler jobs delete "${JOB_NAME}" --location="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1 || true
   gcloud scheduler jobs create http "${JOB_NAME}" \
     --location="${REGION}" \
     --schedule="0 */6 * * *" \
     --uri="${SERVICE_URL}/internal/maintenance/storage" \
     --http-method=POST \
-    --headers="Authorization=Bearer ${MAINT_VAL}" \
+    --oidc-service-account-email="${SA_EMAIL}" \
+    --oidc-token-audience="${SERVICE_URL}" \
     --project="${PROJECT_ID}" \
     --quiet >/dev/null
-  unset MAINT_VAL
 fi
 
 echo ""
 echo "Deployment complete!"
+echo "  Deployed image: ${DEPLOY_IMAGE}"
 echo "  Relay URL:      ${SERVICE_URL}"
 echo "  Health check:   ${SERVICE_URL}/healthz"
 echo "  Receipt issuer: ${SERVICE_URL}/api/delivery/v1/receipt-issuer"

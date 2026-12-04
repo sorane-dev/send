@@ -47,6 +47,51 @@ theorem chunk_reorder_rejected (c0 c1 : EncryptedChunk) (rest : List EncryptedCh
   have hbeq : (c0.chunkIndex == 0) = false := beq_false_of_ne hne
   simp [hbeq]
 
+theorem verifyChunkStreamAux_rejects_misindexed_chunk
+    (pre suf : List EncryptedChunk) (c : EncryptedChunk)
+    (docId : String) (idx : Nat) (seenLast : Bool)
+    (hne : c.chunkIndex ≠ idx + pre.length) :
+    verifyChunkStreamAux (pre ++ c :: suf) docId idx seenLast = false := by
+  induction pre generalizing idx seenLast with
+  | nil =>
+    simp only [List.nil_append, List.length_nil, Nat.add_zero] at hne ⊢
+    unfold verifyChunkStreamAux
+    cases seenLast with
+    | true => simp
+    | false =>
+      unfold verifyChunk
+      have hbeq : (c.chunkIndex == idx) = false := beq_false_of_ne hne
+      simp [hbeq]
+  | cons p rest ih =>
+    simp only [List.cons_append, List.length_cons] at hne ⊢
+    unfold verifyChunkStreamAux
+    cases seenLast with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      split
+      · have hne' : c.chunkIndex ≠ (idx + 1) + rest.length := by omega
+        exact ih (idx + 1) p.isLast hne'
+      · rfl
+
+/-- Generalized mid-stream chunk reordering / index-mismatch rejection at any position `pre.length`. -/
+theorem chunk_reorder_anywhere_rejected
+    (pre suf : List EncryptedChunk) (c : EncryptedChunk) (docId : String)
+    (hne : c.chunkIndex ≠ pre.length) :
+    verifyChunkStream (pre ++ c :: suf) docId = false := by
+  unfold verifyChunkStream
+  have hne' : c.chunkIndex ≠ 0 + pre.length := by omega
+  exact verifyChunkStreamAux_rejects_misindexed_chunk pre suf c docId 0 false hne'
+
+/-- Swapping any two adjacent chunks mid-stream (`b` before `a` with `b.chunkIndex = pre.length + 1`)
+    is rejected regardless of prefix length. -/
+theorem chunk_midstream_swap_rejected
+    (pre suf : List EncryptedChunk) (a b : EncryptedChunk) (docId : String)
+    (hb : b.chunkIndex = pre.length + 1) :
+    verifyChunkStream (pre ++ b :: a :: suf) docId = false := by
+  apply chunk_reorder_anywhere_rejected pre (a :: suf) b docId
+  omega
+
 theorem truncated_stream_rejected (chunks : List EncryptedChunk) (docId : String)
     (idx : Nat) (hnoLast : ∀ c ∈ chunks, c.isLast = false) :
     verifyChunkStreamAux chunks docId idx false = false := by

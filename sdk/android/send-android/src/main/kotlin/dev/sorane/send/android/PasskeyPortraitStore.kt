@@ -34,10 +34,17 @@ import java.security.SecureRandom
 import java.util.Base64
 
 /** Local vault for identity document cards (portraits, attributes, optional Individual Number, and passport evidence). */
-class PasskeyPortraitStore(context: Context) {
+class PasskeyPortraitStore(
+    context: Context,
+    private val rpId: String = DEFAULT_RP_ID,
+) {
     private val appContext = context.applicationContext
     private val file = File(context.noBackupFilesDir, "physical-card-portraits.v1")
     private val indexPrefs = appContext.getSharedPreferences("sorane_wallet_card_index", Context.MODE_PRIVATE)
+
+    init {
+        require(rpId.isNotBlank()) { "Passkey RP ID must not be blank" }
+    }
 
     class PrfUnavailableException : Exception()
     class PromptCancelledException : Exception()
@@ -333,7 +340,7 @@ class PasskeyPortraitStore(context: Context) {
     ): T? = mutex.withLock {
         val envelope = withContext(Dispatchers.IO) { readVault() }
         if (envelope == null && !create) return@withLock null
-        val passkey = PortraitPasskey(activity)
+        val passkey = PortraitPasskey(activity, rpId)
         val (credential, prf) = try {
             val id = envelope?.credentialId ?: passkey.create()
             id to passkey.evaluate(id)
@@ -388,13 +395,17 @@ class PasskeyPortraitStore(context: Context) {
         fun clear() = buf.fill(0)
     }
 
-    private companion object {
-        const val KEY_INDEX_JSON = "stored_card_index_v1"
-        val mutex = Mutex()
+    companion object {
+        const val DEFAULT_RP_ID = "send.sorane.dev"
+        private const val KEY_INDEX_JSON = "stored_card_index_v1"
+        private val mutex = Mutex()
     }
 }
 
-private class PortraitPasskey(private val activity: Activity) {
+private class PortraitPasskey(
+    private val activity: Activity,
+    private val rpId: String,
+) {
     private val manager = CredentialManager.create(activity)
 
     suspend fun create(): String {
@@ -402,7 +413,7 @@ private class PortraitPasskey(private val activity: Activity) {
         val challenge = randomId()
         val request = JSONObject()
             .put("challenge", challenge)
-            .put("rp", JSONObject().put("id", RP).put("name", "Sorane Send"))
+            .put("rp", JSONObject().put("id", rpId).put("name", "Sorane Send"))
             .put("user", JSONObject()
                 .put("id", randomId()).put("name", "card-photos").put("displayName", "Sorane Send 顔写真"))
             .put("pubKeyCredParams", JSONArray().put(JSONObject().put("type", "public-key").put("alg", -7)))
@@ -422,7 +433,7 @@ private class PortraitPasskey(private val activity: Activity) {
         if (Build.VERSION.SDK_INT < 28) throw PasskeyPortraitStore.PrfUnavailableException()
         val challenge = randomId()
         val request = JSONObject()
-            .put("challenge", challenge).put("rpId", RP).put("userVerification", "required")
+            .put("challenge", challenge).put("rpId", rpId).put("userVerification", "required")
             .put("allowCredentials", JSONArray().put(JSONObject().put("type", "public-key").put("id", credentialId)))
             .put("extensions", JSONObject().put("prf", JSONObject()
                 .put("eval", JSONObject().put("first", encode("sorane.send.android.portrait-vault.prf.v1".encodeToByteArray())))))
@@ -433,7 +444,7 @@ private class PortraitPasskey(private val activity: Activity) {
         require(json.getString("rawId") == credentialId)
         verifyClientData(json, challenge, "webauthn.get")
         val data = decode(json.getJSONObject("response").getString("authenticatorData"))
-        val rpHash = sha256(RP.encodeToByteArray())
+        val rpHash = sha256(rpId.encodeToByteArray())
         require(data.size >= 37 && MessageDigest.isEqual(rpHash, data.copyOfRange(0, 32)))
         // Require user presence and verification in this assertion.
         require(data[32].toInt() and 0x05 == 0x05)
@@ -465,7 +476,6 @@ private class PortraitPasskey(private val activity: Activity) {
     }
 
     private companion object {
-        const val RP = "send.sorane.dev"
         val random = SecureRandom()
         fun randomId(): String = encode(ByteArray(32).also { random.nextBytes(it) })
         fun encode(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)

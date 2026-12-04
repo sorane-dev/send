@@ -88,44 +88,8 @@ import {
   createMemoryDeliveryRelayStore,
   dispatchDeliveryRelay,
 } from '../worker/delivery-relay.js';
-import { createFirestoreDeliveryRelayStore } from '../deploy/firebase/firestore-delivery-store.js';
+import { createKvRelayBundle, createMemoryKvBackend } from '../worker/kvs-store.js';
 import { createSqliteDeliveryRelayStore } from '../deploy/container/server.mjs';
-
-function createMockFirestoreForAliases() {
-  const cols = new Map();
-  const getCol = (name) => {
-    if (!cols.has(name)) cols.set(name, new Map());
-    return cols.get(name);
-  };
-  return {
-    collection(name) {
-      const store = getCol(name);
-      return {
-        doc(id) {
-          return {
-            async get() {
-              const data = store.get(id);
-              return { exists: data !== undefined, data: () => data };
-            },
-            async set(data) {
-              store.set(id, data);
-            },
-            async delete() {
-              store.delete(id);
-            },
-          };
-        },
-        where() {
-          return {
-            where() { return this; },
-            orderBy() { return this; },
-            async get() { return { docs: [] }; },
-          };
-        },
-      };
-    },
-  };
-}
 
 async function signTestJwt(claims, privateJwk, kid = 'k1') {
   const header = { alg: 'ES256', typ: 'JWT', kid };
@@ -277,6 +241,7 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     {
       iss: 'https://gbizid.go.jp',
       sub: 'gbiz-8000012010038',
+      corporate_number: '8000012010038',
       aud: 'sorane-delivery',
       name: 'デジタル庁',
       iat: nowSec - 10,
@@ -284,6 +249,41 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     },
     idpKey.privateJwk,
   );
+  // Reject arbitrary alias takeover using an OIDC token (e.g. claiming github:* or another corp:jp:*)
+  const takeoverRes = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'gbizid',
+        id_token: gbizJwt,
+        expected_audience: 'sorane-delivery',
+        accepted_issuers: ['https://gbizid.go.jp'],
+        alias_key: 'github:victim',
+        manifest: aliceManifest,
+      }),
+    }),
+    store,
+    options,
+  );
+  assert.equal(takeoverRes.status, 403);
+  const wrongCorpRes = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'gbizid',
+        id_token: gbizJwt,
+        expected_audience: 'sorane-delivery',
+        accepted_issuers: ['https://gbizid.go.jp'],
+        alias_key: 'corp:jp:7000012050002',
+        manifest: aliceManifest,
+      }),
+    }),
+    store,
+    options,
+  );
+  assert.equal(wrongCorpRes.status, 403);
   const corpOidcRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/aliases/bind', {
       method: 'POST',
@@ -442,12 +442,12 @@ test('SQLite and Firestore DeliveryRelayStore adapters persist and delete alias 
     sqliteStore.close();
   }
 
-  const fsStore = createFirestoreDeliveryRelayStore(createMockFirestoreForAliases());
-  await fsStore.bindAlias(sampleRecord);
-  const fsLoaded = await fsStore.getAliasBinding(sampleRecord.alias_key);
-  assert.deepEqual(fsLoaded, sampleRecord);
-  assert.equal(await fsStore.deleteAliasBinding(sampleRecord.alias_key), true);
-  assert.equal(await fsStore.getAliasBinding(sampleRecord.alias_key), null);
+  const { store: kvsStore } = createKvRelayBundle(createMemoryKvBackend());
+  await kvsStore.bindAlias(sampleRecord);
+  const kvsLoaded = await kvsStore.getAliasBinding(sampleRecord.alias_key);
+  assert.deepEqual(kvsLoaded, sampleRecord);
+  assert.equal(await kvsStore.deleteAliasBinding(sampleRecord.alias_key), true);
+  assert.equal(await kvsStore.getAliasBinding(sampleRecord.alias_key), null);
 });
 
 import {

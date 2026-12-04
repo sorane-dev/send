@@ -138,6 +138,7 @@ impl AzureBlobObjectStore {
         let base_path = parsed.path().trim_end_matches('/').to_owned();
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(Self {
@@ -166,7 +167,14 @@ impl AzureBlobObjectStore {
             _ => format!("{}{path}", self.origin),
         };
         let account = self.account_name.as_deref().unwrap_or("");
-        let canonical = format!("/{account}{path}");
+        let has_account_prefix = !account.is_empty()
+            && (self.base_path == format!("/{account}")
+                || self.base_path.starts_with(&format!("/{account}/")));
+        let canonical = if has_account_prefix {
+            path
+        } else {
+            format!("/{account}{path}")
+        };
         (url, canonical)
     }
 }

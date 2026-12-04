@@ -126,6 +126,25 @@
         }
       }
     },
+    "/attestation": {
+      "get": {
+        "summary": "Return TEE remote attestation report binding the relay receipt issuer DID and caller nonce",
+        "parameters": [
+          {
+            "name": "nonce",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{8,128}$" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Signed TEE attestation evidence report" },
+          "400": { "description": "invalid_attestation_nonce" },
+          "404": { "description": "tee_attestation_not_enabled" },
+          "429": { "description": "rate_limit_exceeded" }
+        }
+      }
+    },
     "/auth/session": {
       "post": {
         "summary": "Exchange body-signed key challenge (supports large PQC signatures and scoped AI agent delegation) for a 5-minute Bearer session token",
@@ -352,16 +371,46 @@
         }
       }
     },
+    "/storage/buckets/{storage_id}": {
+      "get": {
+        "summary": "Retrieve metadata summary for a registered storage bucket (credentials omitted)",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "parameters": [
+          { "name": "storage_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Storage profile summary" },
+          "400": { "description": "invalid_storage_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "404": { "description": "storage_not_found" }
+        }
+      },
+      "delete": {
+        "summary": "Delete or disable a registered storage bucket by storage_id",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "parameters": [
+          { "name": "storage_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" } }
+        ],
+        "responses": {
+          "200": { "description": "Storage profile removed" },
+          "400": { "description": "invalid_storage_id" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "404": { "description": "storage_not_found" }
+        }
+      }
+    },
     "/blobs/presign-upload": {
       "post": {
         "summary": "Issue S3-compatible Presigned PUT URL for direct client-to-storage encrypted blob upload (worker-bypassing)",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Presigned PUT URL and required signed headers" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes | invalid_sha256_base64" },
           "401": { "description": "unauthorized | oid4vp_verification_failed" },
-          "403": { "description": "oid4vp_required" },
+          "403": { "description": "oid4vp_required | insufficient_delegation_scope" },
           "409": { "description": "blob_owned_by_another_key" },
           "413": { "description": "payload_too_large" },
           "501": { "description": "s3_presign_not_configured | blob_store_does_not_support_reservation" },
@@ -372,13 +421,13 @@
     "/blobs/multipart/initiate": {
       "post": {
         "summary": "Initiate S3-compatible multipart upload with quota reservation",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce. Supply total_size_bytes in ciphertext bytes and optional part_size_bytes to reserve a fixed part layout. Custom storage requires this layout and accepts storage_id to select an active profile owned by the sender.",
         "responses": {
           "200": { "description": "Multipart upload_id issued with max_presign_parts when supported and part_grant for custom storage" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_size_bytes | invalid_storage_id" },
           "401": { "description": "unauthorized | oid4vp_verification_failed" },
-          "403": { "description": "oid4vp_required" },
+          "403": { "description": "oid4vp_required | insufficient_delegation_scope" },
           "404": { "description": "storage_not_found" },
           "409": { "description": "blob_owned_by_another_key | multipart_blob_already_reserved" },
           "413": { "description": "payload_too_large" },
@@ -392,12 +441,12 @@
       "post": {
         "summary": "Issue presigned PUT URLs for one or more multipart upload parts",
         "description": "Send part_number, part_size_bytes and sha256_base64 at the top level, or send them in a parts array when the relay advertises max_presign_parts. Both forms include blob_id and upload_id. A custom upload can authenticate this operation with its short-lived part_grant in the body. A fresh key challenge can renew an expired grant.",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Presigned part PUT URL or ordered array of signed parts" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id | invalid_multipart_parts | invalid_part_number | invalid_size_bytes | invalid_sha256_base64" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" },
           "409": { "description": "invalid_multipart_reservation | multipart_part_conflict" },
           "501": { "description": "s3_presign_not_configured" }
@@ -407,12 +456,12 @@
     "/blobs/multipart/complete": {
       "post": {
         "summary": "Complete S3-compatible multipart upload",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Multipart upload completed" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_multipart_complete | invalid_multipart_parts" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" },
           "501": { "description": "s3_presign_not_configured" },
           "409": { "description": "invalid_multipart_reservation" },
@@ -423,12 +472,12 @@
     "/blobs/multipart/abort": {
       "post": {
         "summary": "Abort S3-compatible multipart upload and release quota reservation",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "Multipart upload aborted" },
           "400": { "description": "invalid_json | invalid_blob_id | invalid_upload_id" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" },
           "501": { "description": "s3_presign_not_configured" },
           "502": { "description": "s3_multipart_abort_failed" }
@@ -438,14 +487,14 @@
     "/blobs/{blob_id}/presign-download": {
       "get": {
         "summary": "Issue S3-compatible Presigned GET URL for authorized owner or recipient",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Presigned GET URL" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" },
           "501": { "description": "s3_presign_not_configured" }
         }
@@ -454,7 +503,7 @@
     "/blobs/{blob_id}": {
       "put": {
         "summary": "Upload content-addressed encrypted blob (default 25 MiB per blob, 200 MiB per owner key)",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
           { "name": "x-delivery-recipients", "in": "header", "required": false, "schema": { "type": "string" } }
@@ -465,35 +514,35 @@
           "201": { "description": "Blob stored" },
           "400": { "description": "empty_blob | blob_hash_mismatch" },
           "401": { "description": "unauthorized | oid4vp_verification_failed" },
-          "403": { "description": "oid4vp_required" },
+          "403": { "description": "oid4vp_required | insufficient_delegation_scope" },
           "409": { "description": "blob_owned_by_another_key" },
           "413": { "description": "payload_too_large" },
           "507": { "description": "blob_quota_exceeded | blob_store_full" }
         }
       },
       "get": {
-        "summary": "Download encrypted blob bytes (fallback; owner or authorized recipient key-challenge required)",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "summary": "Download encrypted blob bytes (fallback; owner or authorized recipient key-challenge or session required)",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Encrypted octet-stream" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" }
         }
       },
       "delete": {
-        "summary": "Delete encrypted blob (owner or authorized recipient key-challenge required)",
-        "security": [{ "DeliveryKeyChallenge": [] }],
+        "summary": "Delete encrypted blob (owner or authorized recipient key-challenge or session required)",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
           { "name": "blob_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Blob deleted" },
           "401": { "description": "unauthorized" },
-          "403": { "description": "forbidden" },
+          "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "blob_not_found" }
         }
       }
@@ -501,12 +550,13 @@
     "/submit": {
       "post": {
         "summary": "Idempotently submit up to 50 encrypted COSE envelopes (sdd1: JSON or application/cose binary up to 512 KiB compressed one-shot); relay MUST verify SHA-256(cose_bytes) === envelope_id",
+        "security": [{}, { "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "description": "If the recipient manifest requires OID4VP, send a verified presentation in x-delivery-oid4vp using a fresh relay-issued nonce.",
         "responses": {
           "200": { "description": "Envelopes accepted or deduplicated" },
           "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope | envelope_hash_mismatch" },
           "401": { "description": "oid4vp_verification_failed" },
-          "403": { "description": "oid4vp_required" },
+          "403": { "description": "oid4vp_required | insufficient_delegation_scope" },
           "413": { "description": "payload_too_large" },
           "429": { "description": "rate_limit_exceeded | inbox_quota_exceeded" }
         }
@@ -580,7 +630,7 @@
         "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
           "200": { "description": "The relay issues delivery receipts only for envelope IDs removed by this acknowledgment." },
-          "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt" },
+          "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt | too_many_ack_items" },
           "401": { "description": "unauthorized | delegation_revoked" },
           "403": { "description": "insufficient_delegation_scope" },
           "413": { "description": "payload_too_large" }
@@ -626,11 +676,14 @@
         }
       },
       "delete": {
-        "summary": "Unregister a notification subscription (root key required)",
+        "summary": "Unregister a notification subscription by query parameter or JSON body (root key required)",
         "security": [{ "DeliveryKeyChallenge": [] }],
+        "parameters": [
+          { "name": "subscription_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
         "responses": {
           "200": { "description": "Subscription deleted" },
-          "400": { "description": "invalid_subscription_id" },
+          "400": { "description": "invalid_subscription_id | missing_subscription_id" },
           "401": { "description": "unauthorized" },
           "403": { "description": "delegation_forbidden_for_root_operation" },
           "404": { "description": "subscription_not_found" }
@@ -670,11 +723,12 @@
         "summary": "Append encrypted message and advance thread state",
         "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "responses": {
-          "200": { "description": "Message appended" },
+          "200": { "description": "Duplicate message idempotently acknowledged" },
+          "201": { "description": "Message appended" },
           "401": { "description": "unauthorized | delegation_revoked" },
           "403": { "description": "forbidden | insufficient_delegation_scope" },
           "404": { "description": "thread_not_found" },
-          "507": { "description": "thread_store_full" }
+          "507": { "description": "thread_full | thread_store_full" }
         }
       }
     },

@@ -55,7 +55,7 @@ type WellKnownSendDescriptor struct {
 func canonicalWellKnownPayload(d *WellKnownSendDescriptor) ([]byte, error) {
 	clone := *d
 	clone.Proof = ""
-	raw, err := json.Marshal(&clone)
+	raw, err := marshalJSONNoEscape(&clone)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func VerifyWellKnownDescriptor(d *WellKnownSendDescriptor) error {
 	return nil
 }
 
-// SendInline sends an inline binary attachment payload compatible with Rust/Android/iOS SDKs.
+// SendInline sends an inline binary attachment payload in canonical flat DeliveryPayload wire format.
 func (c *Client) SendInline(
 	ctx context.Context,
 	sender *Identity,
@@ -139,15 +139,10 @@ func (c *Client) SendInline(
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	payload := map[string]any{
-		"kind": "inline",
-		"body": map[string]any{
-			"type":      "inline",
-			"bytes_b64": base64.RawURLEncoding.EncodeToString(data),
-		},
-	}
-	if filename != "" {
-		payload["filename"] = filename
+	payload := DeliveryPayload{
+		Kind:      "inline",
+		Filename:  filename,
+		BodyBytes: base64.RawURLEncoding.EncodeToString(data),
 	}
 	return c.SendPayload(ctx, sender, recipientKeyHash, "", contentType, payload, true)
 }
@@ -163,16 +158,13 @@ func (c *Client) SendOID4VPRequest(
 	if _, err := ValidateDCQLPolicy(reqPayload.DCQLQueryJSON, isSigned, reqPayload.StatutoryBasis); err != nil {
 		return nil, err
 	}
-	rawJSON, err := json.Marshal(reqPayload)
+	rawJSON, err := marshalJSONNoEscape(reqPayload)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{
-		"kind": "oid4vp.request",
-		"body": map[string]any{
-			"type": "text",
-			"text": string(rawJSON),
-		},
+	payload := DeliveryPayload{
+		Kind: "oid4vp.request",
+		Text: string(rawJSON),
 	}
 	return c.SendPayload(ctx, sender, recipientKeyHash, "", "application/json; charset=utf-8", payload, true)
 }
@@ -184,16 +176,13 @@ func (c *Client) SendOID4VPResponse(
 	recipientKeyHash string,
 	respPayload OID4VPResponsePayload,
 ) (*SendResult, error) {
-	rawJSON, err := json.Marshal(respPayload)
+	rawJSON, err := marshalJSONNoEscape(respPayload)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{
-		"kind": "oid4vp.response",
-		"body": map[string]any{
-			"type": "text",
-			"text": string(rawJSON),
-		},
+	payload := DeliveryPayload{
+		Kind: "oid4vp.response",
+		Text: string(rawJSON),
 	}
 	return c.SendPayload(ctx, sender, recipientKeyHash, "", "application/json; charset=utf-8", payload, true)
 }
@@ -283,7 +272,7 @@ func fetchAndVerifyWellKnown(ctx context.Context, hc *http.Client, rawURL string
 
 // DownloadBlobFromRef downloads and decrypts a blob referenced by ref, supporting both
 // `sender_hosted` (with Quarantine Non-Interference and SSRF Dialer.Control protection)
-// and `relay_hosted` (presign-download with direct `/blobs/:id` fallback).
+// and `recipient_relay` (presign-download with direct `/blobs/:id` fallback).
 func (c *Client) DownloadBlobFromRef(
 	ctx context.Context,
 	recipient *Identity,

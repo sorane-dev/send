@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+pub mod agility;
 pub mod cbor;
 pub mod chunked;
 pub mod cose;

@@ -335,6 +335,23 @@ public final class SendViewModel: ObservableObject {
         }
     }
 
+    public var pullPolicy: PullPolicy = PullPolicy(quarantineUnknownSenders: true, minTrustLevel: .tofu)
+
+    public var isDigitalCredentialPresentationAvailable: Bool {
+        credentialPresenter.isAvailable
+    }
+
+    private func trustLevel(forSenderDid senderDid: String, ownIdentity: SendIdentity) async -> TrustLevel {
+        if senderDid == ownIdentity.did {
+            return .verified
+        }
+        let entries = await tofuVault.allEntries()
+        if entries.contains(where: { $0.did == senderDid }) {
+            return .tofu
+        }
+        return .unknown
+    }
+
     public func downloadAttachment(_ item: InboxItem) async {
         guard let identity else { return }
         await runTask("添付ファイルを復号中…") {
@@ -352,7 +369,15 @@ public final class SendViewModel: ObservableObject {
             do {
                 switch item.payload.body {
                 case let .blob(ref):
-                    try await self.makeClient().downloadBlob(recipient: identity, blobRef: ref, docId: item.docId, destination: destination)
+                    let senderTrust = await self.trustLevel(forSenderDid: item.senderDid, ownIdentity: identity)
+                    try await self.makeClient().downloadBlob(
+                        recipient: identity,
+                        blobRef: ref,
+                        docId: item.docId,
+                        destination: destination,
+                        policy: self.pullPolicy,
+                        senderTrust: senderTrust
+                    )
                 case let .inline(bytes):
                     let base64 = bytes.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
                     guard let data = Data(base64Encoded: base64 + String(repeating: "=", count: (4 - base64.count % 4) % 4)) else {
@@ -479,7 +504,18 @@ public final class SendViewModel: ObservableObject {
     public func ackEnvelope(envelopeId: String) async {
         guard let identity else { return }
         await runTask("受領確認レシートを送信中…") {
-            try await self.makeClient().ackEnvelope(recipient: identity, envelopeId: envelopeId)
+            let matching = self.inbox.first(where: { $0.envelopeId == envelopeId })
+            let blobIds: [String]
+            if case let .blob(ref)? = matching?.payload.body {
+                blobIds = [ref.blobId]
+            } else {
+                blobIds = []
+            }
+            try await self.makeClient().ackEnvelope(
+                recipient: identity,
+                envelopeId: envelopeId,
+                blobIds: blobIds
+            )
             self.updateMessage(id: envelopeId) { $0.acked = true }
             self.statusMessage = "受領確認を送信しました"
         }
@@ -535,6 +571,10 @@ public final class SendViewModel: ObservableObject {
         replyToSenderDid: String
     ) async {
         guard let identity else { return }
+        guard credentialPresenter.isAvailable else {
+            errorMessage = "このビルドではOSネイティブ Digital Credential 提示は利用できません（iOS 18+ IdentityDocumentServices 権限が必要です）。ウォレットからの選択的開示をご利用ください。"
+            return
+        }
         await runTask("OS Wallet から証明書を提示中…") {
             let response = try await self.credentialPresenter.presentCredential(request: request)
             let senderKeyHash = try keyHashFromDidStr(did: replyToSenderDid)

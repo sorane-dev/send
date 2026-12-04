@@ -22,10 +22,10 @@ import {
   verifyOid4vpPullResponse,
 } from '../protocol/delivery-client.js';
 import {
-  createFirestoreBlobStore,
-  createFirestoreNotificationStore,
-  createFirestoreReceiptStore,
-} from '../deploy/firebase/firestore-delivery-store.js';
+  createKvRelayBundle,
+  createMemoryKvBackend,
+  createMemoryObjectStore,
+} from '../worker/kvs-store.js';
 import {
   MAX_SUBSCRIPTIONS_PER_BUCKET,
   createMemoryBlobStore,
@@ -417,59 +417,14 @@ test('GET /inbox/stream rejects query-string tokens on WebSocket upgrade (ws_que
   assert.equal((await wsWithToken?.json()).error, 'ws_query_token_forbidden');
 });
 
-test('Firebase Firestore NotificationStore, ReceiptStore, and BlobStore support full relay parity', async () => {
-  const collections = new Map();
-  const makeQuery = (colMap, filters = []) => ({
-    where(field, op, value) {
-      return makeQuery(colMap, [...filters, { field, op, value }]);
-    },
-    orderBy() {
-      return makeQuery(colMap, filters);
-    },
-    async get() {
-      const docs = [];
-      for (const data of colMap.values()) {
-        const match = filters.every(({ field, op, value }) => {
-          if (op === '==') return data[field] === value;
-          if (op === '>=') return Number(data[field]) >= Number(value);
-          if (op === 'array-contains') return Array.isArray(data[field]) && data[field].includes(value);
-          return false;
-        });
-        if (match) docs.push({ data: () => ({ ...data }) });
-      }
-      return { docs };
-    },
+test('KVS NotificationStore, ReceiptStore, and BlobStore support full relay parity', async () => {
+  const {
+    notificationStore: notifStore,
+    receiptStore,
+    blobStore,
+  } = createKvRelayBundle(createMemoryKvBackend(), {
+    objectStore: createMemoryObjectStore(),
   });
-  const fakeDb = {
-    collection(name) {
-      if (!collections.has(name)) collections.set(name, new Map());
-      const colMap = collections.get(name);
-      return {
-        doc(id) {
-          return {
-            async get() {
-              const val = colMap.get(id);
-              return { exists: val !== undefined, data: () => (val ? { ...val } : undefined) };
-            },
-            async set(data, opts) {
-              const prev = opts?.merge ? (colMap.get(id) ?? {}) : {};
-              colMap.set(id, { ...prev, ...data });
-            },
-            async delete() {
-              colMap.delete(id);
-            },
-          };
-        },
-        where(field, op, value) {
-          return makeQuery(colMap, [{ field, op, value }]);
-        },
-      };
-    },
-  };
-
-  const notifStore = createFirestoreNotificationStore(fakeDb);
-  const receiptStore = createFirestoreReceiptStore(fakeDb);
-  const blobStore = createFirestoreBlobStore(fakeDb);
 
   const alice = 'a'.repeat(64);
   const bob = 'b'.repeat(64);
@@ -498,7 +453,7 @@ test('Firebase Firestore NotificationStore, ReceiptStore, and BlobStore support 
     await blobStore.reserveBlob(blobId, alice, 4096, { maxOwnerBytes: 8192, recipients: [bob, carol] }),
     'stored',
   );
-  assert.equal(await blobStore.reserveBlob(blobId, bob, 4096), 'conflict');
+  assert.equal(await blobStore.reserveBlob(blobId, bob, 4096, { maxOwnerBytes: 8192 }), 'conflict');
   assert.equal(await blobStore.reserveBlob('1'.repeat(64), alice, 5000, { maxOwnerBytes: 8192 }), 'quota');
   assert.deepEqual((await blobStore.getBlobMeta(blobId))?.recipients, [bob, carol]);
   assert.equal(await blobStore.ackRecipient(blobId, bob), 'retained');

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://docs.sorane.dev/schemas/delivery-protocol-v2.schema.json",
+  "$id": "https://send.sorane.dev/schemas/delivery-protocol-v2.schema.json",
   "title": "Distributed Document Delivery v2 Protocol Data Models",
-  "description": "Machine-readable schema for the Sorane Send cryptographic agility working prototype. Defines EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
+  "description": "Machine-readable schema for the Sorane Send cryptographic agility working prototype. Defines EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, Social Graph models (ChannelInvitation, EndorsementAttestation, ContactVaultSnapshot, ChannelRecord), WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
   "$defs": {
     "DidJwk": {
       "type": "string",
@@ -27,8 +27,50 @@
     },
     "CoseAlgId": {
       "type": "integer",
-      "enum": [-7, 3, -29, -65537, -65538, -65539],
-      "description": "-7: ES256, 3: A256GCM, -29: ECDH-ES+HKDF-256, -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512"
+      "enum": [-7, 3, 24, -29, -65537, -65538, -65539, -65540, -65541],
+      "description": "-7: ES256, 3: A256GCM, 24: ChaCha20-Poly1305, -29: ECDH-ES+HKDF-256, -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512, -65540: Camellia-256-GCM, -65541: AES256GCM+Camellia256GCM"
+    },
+    "AeadAlg": {
+      "type": "string",
+      "enum": ["AES-256-GCM", "Camellia-256-GCM", "ChaCha20-Poly1305", "AES256GCM+Camellia256GCM"]
+    },
+    "HashAlg": {
+      "type": "string",
+      "enum": ["sha-256", "sha3-256"]
+    },
+    "KdfAlg": {
+      "type": "string",
+      "enum": ["hkdf-sha256", "hkdf-sha3-256", "kmac256"]
+    },
+    "TaggedDigest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "value"],
+      "properties": {
+        "alg": { "$ref": "#/$defs/HashAlg" },
+        "value": { "$ref": "#/$defs/KeyHash" }
+      }
+    },
+    "CryptoCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "aead": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/AeadAlg" }
+        },
+        "hash": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/HashAlg" }
+        },
+        "kdf": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/KdfAlg" }
+        }
+      }
     },
     "RelayProvider": {
       "type": "string",
@@ -472,6 +514,7 @@
         },
         "successor": { "$ref": "#/$defs/KeySuccessionCert" },
         "submission_policy": { "$ref": "#/$defs/SubmissionPolicy" },
+        "crypto_capabilities": { "$ref": "#/$defs/CryptoCapabilities" },
         "relays": {
           "type": "array",
           "items": { "$ref": "#/$defs/RelayEndpoint" }
@@ -514,13 +557,13 @@
     },
     "DeliveryPayload": {
       "type": "object",
-      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, WebRTC signaling, OID4VCI/OID4VP, or agent A2A messages) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
+      "description": "Inner signed/encrypted payload. Inline one-shot payloads (document, chat, WebRTC signaling, OID4VCI/OID4VP, Social Graph channel messages, or agent A2A messages) MUST fit within 512 KiB compressed; larger binaries offload via blob_ref.",
       "required": ["kind"],
       "properties": {
         "kind": {
           "type": "string",
           "minLength": 1,
-          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye, oid4vci.offer, oid4vci.credential, oid4vp.request, oid4vp.response, agent.task.request, agent.task.progress, agent.task.response, agent.approval.request, agent.approval.response)."
+          "description": "Payload kind (e.g., document, chat.message, webrtc.offer, webrtc.answer, webrtc.ice, webrtc.bye, oid4vci.offer, oid4vci.credential, oid4vp.request, oid4vp.response, channel.knock, channel.accept, channel.invite-upgrade, agent.task.request, agent.task.progress, agent.task.response, agent.approval.request, agent.approval.response)."
         },
         "filename": { "type": "string" },
         "text": { "type": "string" },
@@ -541,9 +584,9 @@
     },
     "AliasKey": {
       "type": "string",
-      "oneOf": [
+      "anyOf": [
         { "pattern": "^github:[a-z0-9._-]+$" },
-        { "pattern": "^gitlab:[a-z0-9.-]+:[a-z0-9._-]+$" },
+        { "pattern": "^gitlab:([a-z0-9.-]+:)?[a-z0-9._-]+$" },
         { "pattern": "^google:email:[^\\s@]+@[^\\s@]+\\.[^\\s@]+$" },
         { "pattern": "^google:hd:[a-z0-9.-]+$" },
         { "pattern": "^corp:jp:[0-9]{13}$" },
@@ -656,7 +699,24 @@
         },
         "issuer": { "$ref": "#/$defs/DidJwk" },
         "validFrom": { "type": "string", "minLength": 1 },
-        "credentialSubject": { "type": "object" },
+        "credentialSubject": {
+          "type": "object",
+          "required": ["envelope_id"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "envelope_id": { "$ref": "#/$defs/KeyHash" },
+            "recipient_bucket": { "$ref": "#/$defs/KeyHash" },
+            "submitted_at": { "type": "integer", "minimum": 0 },
+            "acked_at": { "type": "integer", "minimum": 0 },
+            "received_at": { "type": "integer", "minimum": 0 },
+            "relay_url": { "type": "string", "minLength": 1 },
+            "receipt_level": { "enum": ["principal_confirmed", "agent_intake", "agent_accepted"] },
+            "actor_key_hash": { "$ref": "#/$defs/KeyHash" },
+            "acked_by_actor_key_hash": { "$ref": "#/$defs/KeyHash" },
+            "acted_on_behalf_of": { "$ref": "#/$defs/DidJwk" },
+            "delegation_digest": { "$ref": "#/$defs/KeyHash" }
+          }
+        },
         "evidence": { "type": "object" },
         "proof": {
           "type": "object",
@@ -668,6 +728,216 @@
             "proofValue": { "type": "string", "minLength": 1 }
           }
         }
+      }
+    },
+    "ChannelKind": {
+      "type": "string",
+      "enum": ["relationship", "thread"]
+    },
+    "EstablishmentPrimitive": {
+      "type": "string",
+      "enum": ["invite", "knock"]
+    },
+    "PrivacyTier": {
+      "type": "string",
+      "enum": ["standard", "high"]
+    },
+    "ChannelStatus": {
+      "type": "string",
+      "enum": ["invited", "pending_verification", "active", "archived", "revoked"]
+    },
+    "MuteState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["muted", "updated_at"],
+      "properties": {
+        "muted": { "type": "boolean" },
+        "updated_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "AnchorAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["anchor_did", "proof"],
+      "properties": {
+        "anchor_did": { "$ref": "#/$defs/DidJwk" },
+        "anchor_alias": { "$ref": "#/$defs/AliasKey" },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "EndorsementAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endorser_channel_id", "endorser_did", "proof"],
+      "properties": {
+        "endorser_channel_id": { "type": "string", "minLength": 1 },
+        "endorser_did": { "$ref": "#/$defs/DidJwk" },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ChannelInvitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "invite_nonce",
+        "inviter_channel_did",
+        "inviter_manifest",
+        "kind",
+        "privacy_tier",
+        "expires_at",
+        "max_uses",
+        "requires_verified_anchor",
+        "requires_endorsement",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.channel.invite.v1" },
+        "invite_nonce": { "type": "string", "minLength": 1 },
+        "inviter_channel_did": { "$ref": "#/$defs/DidJwk" },
+        "inviter_manifest": { "$ref": "#/$defs/EndpointManifest" },
+        "kind": { "$ref": "#/$defs/ChannelKind" },
+        "privacy_tier": { "$ref": "#/$defs/PrivacyTier" },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "max_uses": { "type": "integer", "minimum": 1 },
+        "requires_verified_anchor": { "type": "boolean" },
+        "anchor_attestation": { "$ref": "#/$defs/AnchorAttestation" },
+        "requires_endorsement": { "type": "boolean" },
+        "endorsement": { "$ref": "#/$defs/EndorsementAttestation" },
+        "require_oid4vp": { "type": "boolean" },
+        "accepted_vc_types": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ChannelInviteUpgradeResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "invite_nonce",
+        "inviter_channel_did",
+        "upgraded_channel_did",
+        "upgraded_manifest",
+        "bound_responder_did",
+        "issued_at",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.channel.invite-upgrade.v1" },
+        "invite_nonce": { "type": "string", "minLength": 1 },
+        "inviter_channel_did": { "$ref": "#/$defs/DidJwk" },
+        "upgraded_channel_did": { "$ref": "#/$defs/DidJwk" },
+        "upgraded_manifest": { "$ref": "#/$defs/EndpointManifest" },
+        "bound_responder_did": { "$ref": "#/$defs/DidJwk" },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ChannelKnockRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "knock_id",
+        "initiator_did",
+        "initiator_channel_did",
+        "initiator_manifest",
+        "target_anchor_did",
+        "is_sensitive",
+        "created_at",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.channel.knock.v1" },
+        "knock_id": { "type": "string", "minLength": 1 },
+        "initiator_did": { "$ref": "#/$defs/DidJwk" },
+        "initiator_channel_did": { "$ref": "#/$defs/DidJwk" },
+        "initiator_manifest": { "$ref": "#/$defs/EndpointManifest" },
+        "target_anchor_did": { "$ref": "#/$defs/DidJwk" },
+        "is_sensitive": { "type": "boolean" },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "delegation_vc": { "$ref": "#/$defs/AgentDelegationCredential" },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ChannelKnockUpgradeResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "knock_id",
+        "responder_did",
+        "responder_channel_did",
+        "responder_manifest",
+        "bound_initiator_did",
+        "issued_at",
+        "proof"
+      ],
+      "properties": {
+        "schema": { "const": "sorane.delivery.channel.upgrade.v1" },
+        "knock_id": { "type": "string", "minLength": 1 },
+        "responder_did": { "$ref": "#/$defs/DidJwk" },
+        "responder_channel_did": { "$ref": "#/$defs/DidJwk" },
+        "responder_manifest": { "$ref": "#/$defs/EndpointManifest" },
+        "bound_initiator_did": { "$ref": "#/$defs/DidJwk" },
+        "issued_at": { "type": "integer", "minimum": 0 },
+        "proof": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ChannelRecord": {
+      "type": "object",
+      "required": [
+        "channel_id",
+        "contact_id",
+        "kind",
+        "establishment",
+        "status",
+        "privacy_tier",
+        "key_scope",
+        "my_identity",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "channel_id": { "type": "string", "minLength": 1 },
+        "contact_id": { "type": "string", "minLength": 1 },
+        "kind": { "$ref": "#/$defs/ChannelKind" },
+        "establishment": { "$ref": "#/$defs/EstablishmentPrimitive" },
+        "status": { "$ref": "#/$defs/ChannelStatus" },
+        "mute": { "$ref": "#/$defs/MuteState" },
+        "privacy_tier": { "$ref": "#/$defs/PrivacyTier" },
+        "key_scope": { "type": "object" },
+        "owner_principal_did": { "$ref": "#/$defs/DidJwk" },
+        "my_identity": { "type": "object" },
+        "peer_identity": { "type": "object" },
+        "invite_state": { "type": "object" },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "updated_at": { "type": "integer", "minimum": 0 },
+        "revoked_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ContactRecord": {
+      "type": "object",
+      "required": ["contact_id", "display_name", "trust_level", "public_anchors", "created_at", "updated_at"],
+      "properties": {
+        "contact_id": { "type": "string", "minLength": 1 },
+        "display_name": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string" },
+        "trust_level": { "$ref": "#/$defs/TrustLevel" },
+        "public_anchors": { "type": "array", "items": { "type": "object" } },
+        "created_at": { "type": "integer", "minimum": 0 },
+        "updated_at": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ContactVaultSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "contacts", "channels", "updated_at"],
+      "properties": {
+        "schema": { "const": "sorane.delivery.contact-vault.v1" },
+        "contacts": { "type": "array", "items": { "$ref": "#/$defs/ContactRecord" } },
+        "channels": { "type": "array", "items": { "$ref": "#/$defs/ChannelRecord" } },
+        "updated_at": { "type": "integer", "minimum": 0 }
       }
     },
     "WellKnownSendDescriptor": {

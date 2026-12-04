@@ -266,9 +266,35 @@ export async function resolveAliasWithVaultCache(
           };
           if (accData.manifest) {
             await verifySignedManifest(accData.manifest, nowSec);
+            const accDid = accData.manifest.subject_did;
+            if (accData.binding?.did && accData.binding.did !== accDid) {
+              throw new Error('Account binding DID does not match manifest subject_did');
+            }
+            if (existingPinned) {
+              if (existingPinned.did !== accDid && !options.allowDidChange) {
+                const cert = accData.manifest.successor;
+                if (!cert) {
+                  throw new Error(`TOFU DID mismatch for ${aliasKey}: pinned ${existingPinned.did}, got ${accDid}`);
+                }
+                await verifyKeySuccessionCert(cert, existingPinned.did, accDid);
+              }
+              if (existingPinned.did === accDid) {
+                if (accData.manifest.seq < existingPinned.manifest.seq) {
+                  throw new Error(
+                    `Manifest seq rollback for ${aliasKey}: pinned ${existingPinned.manifest.seq}, got ${accData.manifest.seq}`,
+                  );
+                }
+                if (
+                  accData.manifest.seq === existingPinned.manifest.seq
+                  && accData.manifest.proof !== existingPinned.manifest.proof
+                ) {
+                  throw new Error(`Manifest equivocation at seq ${accData.manifest.seq} for ${aliasKey}`);
+                }
+              }
+            }
             const entry: AliasVaultEntry = {
               aliasKey,
-              did: accData.manifest.subject_did,
+              did: accDid,
               manifest: accData.manifest,
               trustLevel: 'idp_verified',
               verifiedName: accData.binding?.display_name ?? aliasKey,

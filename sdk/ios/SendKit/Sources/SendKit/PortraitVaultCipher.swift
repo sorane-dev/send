@@ -167,7 +167,7 @@ public enum PortraitVaultCipher {
                 appendUInt32BE(0, to: &plaintext)
             }
         }
-        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
+        defer { secureZeroize(&plaintext) }
 
         let idBytes = Data(credentialId.utf8)
         let salt = try randomBytes(count: saltBytes)
@@ -225,7 +225,7 @@ public enum PortraitVaultCipher {
         } catch {
             throw PortraitVaultError.decryptionFailed
         }
-        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
+        defer { secureZeroize(&plaintext) }
 
         var result: [PhysicalCardKind: Data] = [:]
         var metadataJson: Data? = nil
