@@ -283,7 +283,6 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const badFile = { async text() { return JSON.stringify({ schema: 'sorane.send.wrapped-vault.v1', kdf: 'pbkdf2-sha256', salt: 'AA', iv: 'AA', ciphertext: 'AA' }); } };
     const vaultBeforeBadImport = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
     await getEl('input-import-backup').dispatch('change', { target: { files: [badFile] } });
-    await new Promise((r) => setTimeout(r, 50));
     assert.equal(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'), vaultBeforeBadImport, 'Failed backup import must NOT clobber STORAGE_VAULT');
 
     // 5. Contact resolution rejects unsafe web: hostnames and manifest seq rollback, and updates #peer-trust
