@@ -1620,6 +1620,389 @@ mod tests {
     }
 
     #[test]
+    fn redelegation_rejects_every_monotonic_constraint_escalation_and_approval_errors() {
+        let now_ms: u64 = 1_796_200_000_000;
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let agent_a = Es256SigningKeyPair::generate().unwrap();
+        let agent_b = Es256SigningKeyPair::generate().unwrap();
+        let stranger = Es256SigningKeyPair::generate().unwrap();
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+
+        let parent_constraints = DelegationConstraints {
+            allowed_recipients: vec![recipient.did.as_str().into()],
+            allowed_payload_kinds: vec!["document".into()],
+            allowed_oid4vp_claims: vec!["org.iso.18013.5.1:age_over_20".into()],
+            allowed_target_anchors: vec!["corp:jp:8000012010038".into()],
+            require_human_countersign_for: vec![DelegationScope::EnvelopeSend],
+            max_delegation_depth: Some(1),
+            max_envelope_bytes: Some(64 * 1024),
+            max_blob_bytes: Some(1024 * 1024),
+            allow_statutory_individual_number: Some(false),
+        };
+
+        // Root delegation signed by non-principal must fail
+        let bad_root = issue_delegation_credential(
+            &stranger,
+            AgentDelegationSubject {
+                id: agent_a.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-a".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "forged-root".into(),
+                scopes: vec![DelegationScope::EnvelopeSend],
+                constraints: Some(parent_constraints.clone()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms - 1_000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_root, now_ms, None, None, None).is_err());
+
+        let root_vc = issue_delegation_credential(
+            &principal,
+            AgentDelegationSubject {
+                id: agent_a.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-a".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "orchestrator".into(),
+                scopes: vec![DelegationScope::InboxRead, DelegationScope::EnvelopeSend],
+                constraints: Some(parent_constraints.clone()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms - 1_000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+
+        let mk_child = |signer: &Es256SigningKeyPair,
+                        constraints: DelegationConstraints,
+                        from_ms: u64,
+                        until_ms: u64| {
+            issue_delegation_credential(
+                signer,
+                AgentDelegationSubject {
+                    id: agent_b.did.clone(),
+                    principal_did: principal.did.clone(),
+                    signing_key_id: "#agent-b".into(),
+                    encryption_key_id: None,
+                    actor_type: ActorType::AiAgent,
+                    agent_label: "child".into(),
+                    scopes: vec![DelegationScope::EnvelopeSend],
+                    constraints: Some(constraints),
+                    min_manifest_seq: None,
+                    parent_delegation: Some(Box::new(root_vc.clone())),
+                },
+                None,
+                from_ms,
+                until_ms,
+            )
+            .unwrap()
+        };
+
+        let valid_child_constraints = DelegationConstraints {
+            max_delegation_depth: Some(0),
+            ..parent_constraints.clone()
+        };
+
+        // 1. Issuer mismatch (signed by stranger instead of agent_a)
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &stranger,
+                    valid_child_constraints.clone(),
+                    now_ms,
+                    now_ms + 1_800_000
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 2. Depth escalation (child max_delegation_depth >= parent's 1)
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        max_delegation_depth: Some(1),
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 3. Validity exceeds parent
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    valid_child_constraints.clone(),
+                    now_ms,
+                    now_ms + 7_200_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 4. Recipient escalation
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        allowed_recipients: vec![stranger.did.as_str().into()],
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 5. Payload kind escalation
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        allowed_payload_kinds: vec!["wire.transfer".into()],
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 6. Dropping HITL requirement
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        require_human_countersign_for: vec![],
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 7. OID4VP claims escalation
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        allowed_oid4vp_claims: vec!["org.iso.18013.5.1:birth_date".into()],
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 8. Target anchor escalation
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        allowed_target_anchors: vec!["corp:jp:7000012050002".into()],
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 9. Envelope & blob byte limit escalations
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        max_envelope_bytes: Some(128 * 1024),
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        max_blob_bytes: Some(10 * 1024 * 1024),
+                        ..valid_child_constraints.clone()
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 10. Statutory individual number escalation
+        assert!(
+            verify_delegation_credential(
+                &mk_child(
+                    &agent_a,
+                    DelegationConstraints {
+                        allow_statutory_individual_number: Some(true),
+                        ..valid_child_constraints
+                    },
+                    now_ms,
+                    now_ms + 1_800_000,
+                ),
+                now_ms,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Approval attestation negative boundaries
+        let doc_hash = Digest32::from_bytes([0x11; 32]);
+        let del_digest = compute_delegation_digest(&root_vc).unwrap();
+        let approval = issue_approval_attestation(
+            &principal,
+            recipient.did.clone(),
+            doc_hash,
+            del_digest,
+            now_ms / 1_000,
+        )
+        .unwrap();
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &stranger.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &stranger.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &Digest32::from_bytes([0x22; 32]),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &recipient.did,
+                None,
+                &del_digest
+            )
+            .is_err()
+        );
+        let mut bad_schema = approval.clone();
+        bad_schema.schema = "wrong".into();
+        assert!(
+            verify_approval_attestation(
+                &bad_schema,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        let mut zero_ts = approval;
+        zero_ts.approved_at = 0;
+        assert!(
+            verify_approval_attestation(
+                &zero_ts,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+    }
+
+
+    #[test]
     fn rfc3339_parser_edge_cases_and_roundtrip_formatting() {
         // Roundtrip formatting for Jan/Feb (month <= 2) and summer months
         for ts in [
@@ -2989,4 +3372,5 @@ mod tests {
         assert!(inherit_basis.policy_valid);
         assert!(inherit_basis.has_statutory_basis);
     }
+
 }

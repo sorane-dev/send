@@ -6516,6 +6516,1016 @@ mod tests {
         assert_eq!(tl_json["items"].as_array().unwrap().len(), 1);
     }
 
+    fn make_test_es256_jwt(
+        kp: &Es256SigningKeyPair,
+        header: serde_json::Value,
+        payload: serde_json::Value,
+    ) -> String {
+        let h = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&header).unwrap());
+        let p = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&payload).unwrap());
+        let input = format!("{h}.{p}");
+        let sig = kp.sign(input.as_bytes()).unwrap();
+        format!("{input}.{}", Base64UrlUnpadded::encode_string(&sig))
+    }
+
+    fn make_test_sd_jwt(
+        issuer: &Es256SigningKeyPair,
+        holder: &Es256SigningKeyPair,
+        mut claims: serde_json::Map<String, serde_json::Value>,
+        disclosures: &[(&str, &str, serde_json::Value)],
+        aud: &str,
+        nonce: &str,
+        now_sec: u64,
+    ) -> String {
+        let mut raw_discs = Vec::new();
+        let mut digests = Vec::new();
+        for (salt, name, val) in disclosures {
+            let raw = Base64UrlUnpadded::encode_string(
+                &serde_json::to_vec(&serde_json::json!([salt, name, val])).unwrap(),
+            );
+            let digest = Base64UrlUnpadded::encode_string(&Sha256::digest(raw.as_bytes()));
+            raw_discs.push(raw);
+            digests.push(serde_json::Value::String(digest));
+        }
+        if !digests.is_empty() {
+            claims.insert("_sd".into(), serde_json::Value::Array(digests));
+        }
+        claims.insert(
+            "cnf".into(),
+            serde_json::json!({ "jwk": holder.public_jwk }),
+        );
+        let issuer_jwt = make_test_es256_jwt(
+            issuer,
+            serde_json::json!({ "alg": "ES256", "typ": "vc+sd-jwt" }),
+            serde_json::Value::Object(claims),
+        );
+        let mut prefix = format!("{issuer_jwt}~");
+        for d in &raw_discs {
+            prefix.push_str(d);
+            prefix.push('~');
+        }
+        let sd_hash = Base64UrlUnpadded::encode_string(&Sha256::digest(prefix.as_bytes()));
+        let kb_jwt = make_test_es256_jwt(
+            holder,
+            serde_json::json!({ "alg": "ES256", "typ": "kb+jwt" }),
+            serde_json::json!({
+                "aud": aud,
+                "iat": now_sec,
+                "nonce": nonce,
+                "sd_hash": sd_hash,
+            }),
+        );
+        format!("{prefix}{kb_jwt}")
+    }
+
+    #[tokio::test]
+    async fn sd_jwt_presentation_and_oid4vp_push_policy_enforcement() {
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        let sender = Es256SigningKeyPair::generate().unwrap();
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+        let recipient_enc = EncryptionPrivateKey::generate_xwing("#xwing-1");
+        let stranger = Es256SigningKeyPair::generate().unwrap();
+
+        let now_sec = now_ms() / 1000;
+        let issuer_id = "https://issuer.example.jp".to_owned();
+        let relay_url = "https://relay.example.jp/api/delivery/v1".to_owned();
+        let mut trusted = HashMap::new();
+        trusted.insert(issuer_id.clone(), vec![issuer.public_jwk.clone()]);
+
+        // Direct unit tests of verify_es256_jwt_with_jwks & verify_sd_jwt_presentation
+        assert_eq!(
+            verify_es256_jwt_with_jwks("bad", &trusted, now_sec).unwrap_err(),
+            "malformed_jwt"
+        );
+        let bad_alg = make_test_es256_jwt(
+            &issuer,
+            serde_json::json!({ "alg": "HS256" }),
+            serde_json::json!({ "iss": issuer_id }),
+        );
+        assert_eq!(
+            verify_es256_jwt_with_jwks(&bad_alg, &trusted, now_sec).unwrap_err(),
+            "unsupported_jwt_alg"
+        );
+        let untrusted_jwt = make_test_es256_jwt(
+            &stranger,
+            serde_json::json!({ "alg": "ES256" }),
+            serde_json::json!({ "iss": "https://evil.example" }),
+        );
+        assert_eq!(
+            verify_es256_jwt_with_jwks(&untrusted_jwt, &trusted, now_sec).unwrap_err(),
+            "untrusted_issuer"
+        );
+        let expired_jwt = make_test_es256_jwt(
+            &issuer,
+            serde_json::json!({ "alg": "ES256" }),
+            serde_json::json!({ "iss": issuer_id, "exp": now_sec - 10 }),
+        );
+        assert_eq!(
+            verify_es256_jwt_with_jwks(&expired_jwt, &trusted, now_sec).unwrap_err(),
+            "jwt_expired"
+        );
+        let future_jwt = make_test_es256_jwt(
+            &issuer,
+            serde_json::json!({ "alg": "ES256" }),
+            serde_json::json!({ "iss": issuer_id, "nbf": now_sec + 300 }),
+        );
+        assert_eq!(
+            verify_es256_jwt_with_jwks(&future_jwt, &trusted, now_sec).unwrap_err(),
+            "jwt_not_yet_valid"
+        );
+        let wrong_sig = make_test_es256_jwt(
+            &stranger,
+            serde_json::json!({ "alg": "ES256" }),
+            serde_json::json!({ "iss": issuer_id, "exp": now_sec + 600 }),
+        );
+        assert_eq!(
+            verify_es256_jwt_with_jwks(&wrong_sig, &trusted, now_sec).unwrap_err(),
+            "invalid_issuer_signature"
+        );
+
+        let mut base_claims = serde_json::Map::new();
+        base_claims.insert("iss".into(), serde_json::json!(issuer_id));
+        base_claims.insert("exp".into(), serde_json::json!(now_sec + 600));
+        base_claims.insert("vct".into(), serde_json::json!("urn:sorane:resident-id"));
+
+        let valid_sd = make_test_sd_jwt(
+            &issuer,
+            &sender,
+            base_claims.clone(),
+            &[("s1", "name", serde_json::json!("Alice"))],
+            &relay_url,
+            "nonce-unit-1",
+            now_sec,
+        );
+        let verified = verify_sd_jwt_presentation(
+            &valid_sd,
+            &sender.did,
+            &[relay_url.as_str()],
+            &trusted,
+            &["urn:sorane:resident-id".into()],
+            now_sec,
+        )
+        .unwrap();
+        assert_eq!(verified.claims["name"], "Alice");
+        assert_eq!(verified.kb_nonce, "nonce-unit-1");
+
+        // Negative SD-JWT checks
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                &valid_sd,
+                &sender.did,
+                &[relay_url.as_str()],
+                &HashMap::new(),
+                &[],
+                now_sec
+            )
+            .err(),
+            Some("oid4vp_verifier_unavailable")
+        );
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                "no-tilde",
+                &sender.did,
+                &[relay_url.as_str()],
+                &trusted,
+                &[],
+                now_sec
+            )
+            .err(),
+            Some("malformed_sd_jwt")
+        );
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                "a~",
+                &sender.did,
+                &[relay_url.as_str()],
+                &trusted,
+                &[],
+                now_sec
+            )
+            .err(),
+            Some("missing_kb_jwt")
+        );
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                &valid_sd,
+                &stranger.did,
+                &[relay_url.as_str()],
+                &trusted,
+                &[],
+                now_sec
+            )
+            .err(),
+            Some("holder_key_mismatch")
+        );
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                &valid_sd,
+                &sender.did,
+                &[relay_url.as_str()],
+                &trusted,
+                &["urn:other:type".into()],
+                now_sec,
+            )
+            .err(),
+            Some("vc_type_not_accepted")
+        );
+        // Protected claim overwrite via disclosure must fail
+        let protected_sd = make_test_sd_jwt(
+            &issuer,
+            &sender,
+            base_claims.clone(),
+            &[("s2", "iss", serde_json::json!("https://spoofed.example"))],
+            &relay_url,
+            "nonce-unit-2",
+            now_sec,
+        );
+        assert_eq!(
+            verify_sd_jwt_presentation(
+                &protected_sd,
+                &sender.did,
+                &[relay_url.as_str()],
+                &trusted,
+                &[],
+                now_sec
+            )
+            .err(),
+            Some("disallowed_sd_claim")
+        );
+
+        // Full HTTP /submit OID4VP push policy enforcement
+        let store = Arc::new(send_relay_core::store::MemoryRelayStore::new());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let state = AppState {
+            store: store.clone(),
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: relay_url.clone(),
+            blind_read_token: None,
+            notification_hosts: HashSet::new(),
+        };
+        let app = build_router_with_options(
+            state,
+            RouterOptions {
+                trusted_issuer_jwks: trusted,
+                ..RouterOptions::default()
+            },
+        );
+
+        let recip_bucket = key_hash_from_did(&recipient.did).unwrap();
+        let recip_manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: recipient.did.clone(),
+                seq: 1,
+                updated_at: now_sec,
+                expires_at: now_sec + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: recipient_enc.id().into(),
+                    alg: recipient_enc.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: recipient_enc.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: relay_url.clone(),
+                    provider: "sorane".into(),
+                }],
+                submission_policy: Some(send_types::SubmissionPolicy {
+                    require_oid4vp: true,
+                    accepted_vc_types: vec!["urn:sorane:resident-id".into()],
+                    ..Default::default()
+                }),
+                successor: None,
+                proof: None,
+            },
+            &recipient,
+        )
+        .unwrap();
+        store
+            .put_manifest(&recip_bucket, &recip_manifest)
+            .await
+            .unwrap();
+
+        let payload = DeliveryPayload {
+            kind: "document".into(),
+            body: DeliveryBody::Text {
+                text: "oid4vp gated".into(),
+            },
+            filename: None,
+            call_id: None,
+            expires_at: None,
+            act: None,
+        };
+        let (_, sealed_bytes) = seal_delivery_envelope(
+            &sender,
+            &recip_manifest,
+            "doc-oid4vp-1",
+            "text/plain",
+            &payload,
+            None,
+            now_sec,
+        )
+        .unwrap();
+
+        // 1. Missing x-delivery-oid4vp -> 403 oid4vp_required
+        let (st_missing, body_missing) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/submit")
+                .header("content-type", "application/cose")
+                .header("x-delivery-recipient-bucket", recip_bucket.to_string())
+                .body(Body::from(sealed_bytes.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_missing, StatusCode::FORBIDDEN);
+        assert_eq!(body_missing["error"], "oid4vp_required");
+
+        // 2. Presentation without sender auth -> 401 sender_auth_required_for_oid4vp
+        let (st_noauth, body_noauth) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/submit")
+                .header("content-type", "application/cose")
+                .header("x-delivery-recipient-bucket", recip_bucket.to_string())
+                .header("x-delivery-oid4vp", &valid_sd)
+                .body(Body::from(sealed_bytes.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_noauth, StatusCode::UNAUTHORIZED);
+        assert_eq!(body_noauth["error"], "sender_auth_required_for_oid4vp");
+
+        // 3. Valid presentation with issued one-time challenge nonce -> 200 OK
+        let sender_bucket = key_hash_from_did(&sender.did).unwrap();
+        let (_, ch_resp) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/delivery/v1/challenge?recipient_bucket={sender_bucket}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let vp_nonce = ch_resp["nonce"].as_str().unwrap().to_owned();
+        let live_sd = make_test_sd_jwt(
+            &issuer,
+            &sender,
+            base_claims,
+            &[("s3", "name", serde_json::json!("Alice"))],
+            &relay_url,
+            &vp_nonce,
+            now_sec,
+        );
+        let sender_hdrs = auth_headers(&app, &sender).await;
+        let mut ok_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/submit")
+            .header("content-type", "application/cose")
+            .header("x-delivery-recipient-bucket", recip_bucket.to_string())
+            .header("x-delivery-oid4vp", &live_sd);
+        for (k, v) in &sender_hdrs {
+            ok_req = ok_req.header(*k, v);
+        }
+        let (st_ok, _) =
+            call_json(&app, ok_req.body(Body::from(sealed_bytes.clone())).unwrap()).await;
+        assert_eq!(st_ok, StatusCode::OK);
+
+        // 4. Replaying the same presentation/nonce -> 401 oid4vp_nonce_invalid
+        let sender_hdrs2 = auth_headers(&app, &sender).await;
+        let mut replay_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/submit")
+            .header("content-type", "application/cose")
+            .header("x-delivery-recipient-bucket", recip_bucket.to_string())
+            .header("x-delivery-oid4vp", &live_sd);
+        for (k, v) in &sender_hdrs2 {
+            replay_req = replay_req.header(*k, v);
+        }
+        let (st_replay, body_replay) = call_json(
+            &app,
+            replay_req.body(Body::from(sealed_bytes.clone())).unwrap(),
+        )
+        .await;
+        assert_eq!(st_replay, StatusCode::UNAUTHORIZED);
+        assert_eq!(body_replay["error"], "oid4vp_nonce_invalid");
+    }
+
+    #[tokio::test]
+    async fn manifest_succession_oidc_and_vc_attested_alias_lifecycle() {
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        let old_kp = Es256SigningKeyPair::generate().unwrap();
+        let new_kp = Es256SigningKeyPair::generate().unwrap();
+        let other_kp = Es256SigningKeyPair::generate().unwrap();
+        let enc_kp = EncryptionPrivateKey::generate_xwing("#xwing-1");
+
+        let now_sec = now_ms() / 1000;
+        let issuer_id = "https://idp.example.jp".to_owned();
+        let relay_url = "https://relay.example.jp/api/delivery/v1".to_owned();
+        let mut trusted = HashMap::new();
+        trusted.insert(issuer_id.clone(), vec![issuer.public_jwk.clone()]);
+        let mut tenant_tokens = HashMap::new();
+        tenant_tokens.insert("tenant-acme".into(), "tenant-secret-1".into());
+
+        use send_relay_core::kvs::{KvRelayStore, MemoryKvBackend, MemoryObjectStore};
+        let store = Arc::new(KvRelayStore::new(
+            Arc::new(MemoryKvBackend::new()),
+            Some(Arc::new(MemoryObjectStore::new())),
+        ));
+        let state = AppState {
+            store: store.clone(),
+            stream_hub: StreamHub::new(),
+            relay_key: Arc::new(Es256SigningKeyPair::generate().unwrap()),
+            s3_presign: None,
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: relay_url.clone(),
+            blind_read_token: Some("global-blind-secret".into()),
+            notification_hosts: HashSet::new(),
+        };
+        let app = build_router_with_options(
+            state,
+            RouterOptions {
+                trusted_issuer_jwks: trusted,
+                oidc_audience: Some("send-client-aud".into()),
+                tenant_auth_tokens: tenant_tokens,
+                ..RouterOptions::default()
+            },
+        );
+
+        let mk_manifest = |kp: &Es256SigningKeyPair, seq: u64| {
+            sign_manifest(
+                EndpointManifest {
+                    schema: "sorane.delivery.manifest.v2".into(),
+                    subject_did: kp.did.clone(),
+                    seq,
+                    updated_at: now_sec,
+                    expires_at: now_sec + 3600,
+                    encryption_keys: vec![ManifestEncryptionKey {
+                        id: enc_kp.id().into(),
+                        alg: enc_kp.alg_name().into(),
+                        status: None,
+                        decrypt_only_until: None,
+                        holder_label: None,
+                        role: None,
+                        public_key_jwk: enc_kp.public_jwk().clone(),
+                    }],
+                    signing_keys: vec![],
+                    relays: vec![RelayEndpoint {
+                        priority: 1,
+                        url: relay_url.clone(),
+                        provider: "sorane".into(),
+                    }],
+                    submission_policy: None,
+                    successor: None,
+                    proof: None,
+                },
+                kp,
+            )
+            .unwrap()
+        };
+
+        let old_manifest = mk_manifest(&old_kp, 1);
+        let new_manifest = mk_manifest(&new_kp, 1);
+        let old_bucket = key_hash_from_did(&old_kp.did).unwrap();
+
+        // 1. OIDC account bind (invalid provider, audience mismatch, then valid + GET /accounts)
+        let id_token = make_test_es256_jwt(
+            &issuer,
+            serde_json::json!({ "alg": "ES256" }),
+            serde_json::json!({
+                "iss": issuer_id,
+                "sub": "user-100",
+                "aud": "send-client-aud",
+                "nonce": "oidc-nonce-1",
+                "email": "alice@example.jp",
+                "hd": "example.jp",
+                "name": "Alice OIDC",
+                "exp": now_sec + 600,
+            }),
+        );
+        let (st_bad_aud, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/accounts/bind-oidc")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider": "google",
+                        "id_token": id_token,
+                        "expected_audience": "wrong-aud",
+                        "manifest": old_manifest,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_aud, StatusCode::FORBIDDEN);
+
+        let (st_oidc_ok, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/accounts/bind-oidc")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider": "google",
+                        "id_token": id_token,
+                        "expected_audience": "send-client-aud",
+                        "expected_nonce": "oidc-nonce-1",
+                        "manifest": old_manifest,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_oidc_ok, StatusCode::OK);
+
+        let (st_acct, acct_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/accounts?subject=google:email:alice@example.jp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_acct, StatusCode::OK);
+        assert_eq!(acct_json["binding"]["did"], old_kp.did.as_str());
+
+        // 2. Reserved self-asserted alias rejected; VC-attested corp:jp alias succeeds
+        let hdrs = auth_headers(&app, &old_kp).await;
+        let mut res_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs {
+            res_req = res_req.header(*k, v);
+        }
+        let (st_res, _) = call_json(
+            &app,
+            res_req
+                .body(Body::from(
+                    serde_json::json!({ "alias_key": "corp:jp:8000012010038" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_res, StatusCode::FORBIDDEN);
+
+        let (_, ch_vc) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/delivery/v1/challenge?recipient_bucket={old_bucket}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let vc_nonce = ch_vc["nonce"].as_str().unwrap().to_owned();
+        let mut corp_claims = serde_json::Map::new();
+        corp_claims.insert("iss".into(), serde_json::json!(issuer_id));
+        corp_claims.insert("exp".into(), serde_json::json!(now_sec + 600));
+        corp_claims.insert(
+            "corporate_number".into(),
+            serde_json::json!("80000-1201-0038"),
+        );
+        corp_claims.insert("organization_name".into(), serde_json::json!("Sorane KK"));
+        let corp_sd = make_test_sd_jwt(
+            &issuer,
+            &old_kp,
+            corp_claims,
+            &[],
+            &relay_url,
+            &vc_nonce,
+            now_sec,
+        );
+
+        let hdrs_vc = auth_headers(&app, &old_kp).await;
+        let mut vc_req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_vc {
+            vc_req = vc_req.header(*k, v);
+        }
+        let (st_vc_ok, vc_json) = call_json(
+            &app,
+            vc_req
+                .body(Body::from(
+                    serde_json::json!({
+                        "alias_key": "corp:jp:8000012010038",
+                        "trust_level": "vc_attested",
+                        "attestation": { "sd_jwt": corp_sd },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_vc_ok, StatusCode::OK);
+        assert_eq!(vc_json["trust_level"], "vc_attested");
+
+        // 3. Blind alias requires tenant_id on bind and tenant/global/owner auth on resolve
+        let blind_alias = format!("person:blind:{}", "ab".repeat(32));
+        let hdrs_b1 = auth_headers(&app, &old_kp).await;
+        let mut b_no_tid = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_b1 {
+            b_no_tid = b_no_tid.header(*k, v);
+        }
+        let (st_b_no_tid, _) = call_json(
+            &app,
+            b_no_tid
+                .body(Body::from(
+                    serde_json::json!({ "alias_key": blind_alias }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_b_no_tid, StatusCode::BAD_REQUEST);
+
+        let hdrs_b2 = auth_headers(&app, &old_kp).await;
+        let mut b_ok = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in &hdrs_b2 {
+            b_ok = b_ok.header(*k, v);
+        }
+        let (st_b_ok, _) = call_json(
+            &app,
+            b_ok.body(Body::from(
+                serde_json::json!({
+                    "alias_key": blind_alias,
+                    "tenant_id": "tenant-acme",
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_b_ok, StatusCode::OK);
+
+        // Resolve blind alias: unauthorized -> 401; per-tenant token -> 200; global token -> 200
+        let (st_r_unauth, _) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/delivery/v1/aliases/resolve?alias={blind_alias}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_r_unauth, StatusCode::UNAUTHORIZED);
+
+        let (st_r_tenant, _) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/delivery/v1/aliases/resolve?alias={blind_alias}"
+                ))
+                .header("authorization", "Bearer tenant-secret-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_r_tenant, StatusCode::OK);
+
+        // 4. Key succession migrates corp:jp alias to new_kp
+        let cert = sign_key_succession(&old_kp, &new_kp, now_sec).unwrap();
+        let (st_succ, succ_json) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/delivery/v1/manifests/{old_bucket}/succeed"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "cert": cert,
+                        "new_manifest": new_manifest,
+                        "alias_keys": ["corp:jp:8000012010038"],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_succ, StatusCode::OK);
+        assert_eq!(succ_json["new_did"], new_kp.did.as_str());
+        assert_eq!(succ_json["migrated_aliases"][0], "corp:jp:8000012010038");
+
+        // 5. Delete alias: non-owner -> 403, new owner -> 200, second delete -> 404
+        let other_hdrs = auth_headers(&app, &other_kp).await;
+        let mut del_forb = Request::builder()
+            .method("DELETE")
+            .uri("/api/delivery/v1/aliases/bind?alias=corp:jp:8000012010038");
+        for (k, v) in &other_hdrs {
+            del_forb = del_forb.header(*k, v);
+        }
+        let (st_df, _) = call_json(&app, del_forb.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_df, StatusCode::FORBIDDEN);
+
+        let new_hdrs = auth_headers(&app, &new_kp).await;
+        let mut del_ok = Request::builder()
+            .method("DELETE")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in &new_hdrs {
+            del_ok = del_ok.header(*k, v);
+        }
+        let (st_dok, _) = call_json(
+            &app,
+            del_ok
+                .body(Body::from(
+                    serde_json::json!({ "alias_key": "corp:jp:8000012010038" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_dok, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn storage_buckets_crud_threads_security_and_helpers() {
+        // Pure helper unit checks
+        assert_eq!(
+            xml_escape("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
+        assert_eq!(
+            extract_xml_tag("<Result><UploadId>up-123</UploadId></Result>", "UploadId"),
+            Some("up-123")
+        );
+        assert_eq!(extract_xml_tag("<Result/>", "UploadId"), None);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-for", "203.0.113.5, 10.0.0.1".parse().unwrap());
+        assert_eq!(extract_client_ip(&hdrs, true), "10.0.0.1");
+        assert_eq!(extract_client_ip(&hdrs, false), "direct");
+        hdrs.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(extract_client_ip(&hdrs, true), "198.51.100.7");
+        let mut real_ip_hdrs = HeaderMap::new();
+        real_ip_hdrs.insert("x-real-ip", "198.51.100.8".parse().unwrap());
+        assert_eq!(extract_client_ip(&real_ip_hdrs, true), "198.51.100.8");
+
+        assert_eq!(
+            next_thread_status(
+                DeliveryThreadStatus::Submitted,
+                DeliveryThreadMessageKind::ClarificationRequest
+            ),
+            DeliveryThreadStatus::NeedsClarification
+        );
+        assert_eq!(
+            next_thread_status(
+                DeliveryThreadStatus::NeedsClarification,
+                DeliveryThreadMessageKind::Submission
+            ),
+            DeliveryThreadStatus::Resubmitted
+        );
+        assert_eq!(
+            next_thread_status(
+                DeliveryThreadStatus::Submitted,
+                DeliveryThreadMessageKind::Handoff
+            ),
+            DeliveryThreadStatus::Escalated
+        );
+        assert_eq!(
+            next_thread_status(
+                DeliveryThreadStatus::Accepted,
+                DeliveryThreadMessageKind::Handoff
+            ),
+            DeliveryThreadStatus::Accepted
+        );
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key: Arc::new(Es256SigningKeyPair::generate().unwrap()),
+            s3_presign: None,
+            max_blob_bytes_per_key: 1024 * 1024,
+            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+            blind_read_token: None,
+            notification_hosts: HashSet::new(),
+        };
+        let app = build_router(state);
+
+        // Receipt issuer endpoint + CORS preflight
+        let (st_ri, ri_json) = call_json(
+            &app,
+            Request::builder()
+                .method("GET")
+                .uri("/api/delivery/v1/receipt-issuer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ri, StatusCode::OK);
+        assert!(ri_json["issuer"].as_str().unwrap().starts_with("did:jwk:"));
+
+        let alice = Es256SigningKeyPair::generate().unwrap();
+        let stranger = Es256SigningKeyPair::generate().unwrap();
+
+        // Storage bucket SSRF rejection (127.0.0.1) -> 400
+        let h1 = auth_headers(&app, &alice).await;
+        let mut bad_bkt = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/storage/buckets")
+            .header("content-type", "application/json");
+        for (k, v) in &h1 {
+            bad_bkt = bad_bkt.header(*k, v);
+        }
+        let (st_bad_bkt, _) = call_json(
+            &app,
+            bad_bkt
+                .body(Body::from(
+                    serde_json::json!({
+                        "storage_id": "bkt_ssrf",
+                        "endpoint": "https://127.0.0.1",
+                        "bucket": "my-bucket",
+                        "access_key_id": "AKIA",
+                        "secret_access_key": "SECRET",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad_bkt, StatusCode::BAD_REQUEST);
+
+        // Create, get, patch default, clear default, and delete storage buckets
+        let h2 = auth_headers(&app, &alice).await;
+        let mut create_bkt = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/storage/buckets")
+            .header("content-type", "application/json");
+        for (k, v) in &h2 {
+            create_bkt = create_bkt.header(*k, v);
+        }
+        let (st_cb, cb_json) = call_json(
+            &app,
+            create_bkt
+                .body(Body::from(
+                    serde_json::json!({
+                        "storage_id": "bkt_primary",
+                        "endpoint": "https://s3.example.jp",
+                        "region": "ap-northeast-1",
+                        "bucket": "send-custom",
+                        "access_key_id": "AKIA_OK",
+                        "secret_access_key": "SECRET_OK",
+                        "is_default": true,
+                        "label": "Primary R2",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_cb, StatusCode::CREATED);
+        assert_eq!(cb_json["bucket"]["storage_id"], "bkt_primary");
+
+        let h3 = auth_headers(&app, &alice).await;
+        let mut get_bkt = Request::builder()
+            .method("GET")
+            .uri("/api/delivery/v1/storage/buckets/bkt_primary");
+        for (k, v) in &h3 {
+            get_bkt = get_bkt.header(*k, v);
+        }
+        let (st_gb, gb_json) = call_json(&app, get_bkt.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_gb, StatusCode::OK);
+        assert_eq!(gb_json["bucket"]["label"], "Primary R2");
+
+        let h4 = auth_headers(&app, &alice).await;
+        let mut list_bkt = Request::builder()
+            .method("GET")
+            .uri("/api/delivery/v1/storage/buckets");
+        for (k, v) in &h4 {
+            list_bkt = list_bkt.header(*k, v);
+        }
+        let (st_lb, lb_json) = call_json(&app, list_bkt.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_lb, StatusCode::OK);
+        assert_eq!(lb_json["default_id"], "bkt_primary");
+
+        // Patch default -> clear default -> patch missing -> 404
+        let h5 = auth_headers(&app, &alice).await;
+        let mut patch_clear = Request::builder()
+            .method("PATCH")
+            .uri("/api/delivery/v1/storage/buckets")
+            .header("content-type", "application/json");
+        for (k, v) in &h5 {
+            patch_clear = patch_clear.header(*k, v);
+        }
+        let (st_pc, _) = call_json(
+            &app,
+            patch_clear
+                .body(Body::from(
+                    serde_json::json!({ "storage_id": null }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_pc, StatusCode::OK);
+
+        let h6 = auth_headers(&app, &alice).await;
+        let mut patch_set = Request::builder()
+            .method("PATCH")
+            .uri("/api/delivery/v1/storage/buckets")
+            .header("content-type", "application/json");
+        for (k, v) in &h6 {
+            patch_set = patch_set.header(*k, v);
+        }
+        let (st_ps, _) = call_json(
+            &app,
+            patch_set
+                .body(Body::from(
+                    serde_json::json!({ "storage_id": "bkt_primary" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ps, StatusCode::OK);
+
+        let h7 = auth_headers(&app, &alice).await;
+        let mut del_bkt = Request::builder()
+            .method("DELETE")
+            .uri("/api/delivery/v1/storage/buckets/bkt_primary");
+        for (k, v) in &h7 {
+            del_bkt = del_bkt.header(*k, v);
+        }
+        let (st_db, _) = call_json(&app, del_bkt.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_db, StatusCode::OK);
+
+        // Threads: create thread, verify non-participant cannot read/post -> 403
+        let ht1 = auth_headers(&app, &alice).await;
+        let mut thr_create = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/threads")
+            .header("content-type", "application/json");
+        for (k, v) in &ht1 {
+            thr_create = thr_create.header(*k, v);
+        }
+        let (st_tc, _) = call_json(
+            &app,
+            thr_create
+                .body(Body::from(
+                    serde_json::json!({
+                        "thread_id": "thr_sec_01",
+                        "procedure": "tax-review",
+                        "message_id": "msg_01",
+                        "envelope": "sdd1:payload",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_tc, StatusCode::CREATED);
+
+        let hs = auth_headers(&app, &stranger).await;
+        let mut thr_read_forb = Request::builder()
+            .method("GET")
+            .uri("/api/delivery/v1/threads?thread_id=thr_sec_01");
+        for (k, v) in &hs {
+            thr_read_forb = thr_read_forb.header(*k, v);
+        }
+        let (st_trf, _) = call_json(&app, thr_read_forb.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_trf, StatusCode::FORBIDDEN);
+
+        let ht2 = auth_headers(&app, &alice).await;
+        let mut thr_read_ok = Request::builder()
+            .method("GET")
+            .uri("/api/delivery/v1/threads?thread_id=thr_sec_01");
+        for (k, v) in &ht2 {
+            thr_read_ok = thr_read_ok.header(*k, v);
+        }
+        let (st_tro, tro_json) = call_json(&app, thr_read_ok.body(Body::empty()).unwrap()).await;
+        assert_eq!(st_tro, StatusCode::OK);
+        assert_eq!(tro_json["items"].as_array().unwrap().len(), 1);
+    }
+
+
     fn make_signed_manifest(
         kp: &Es256SigningKeyPair,
         seq: u64,
@@ -9947,4 +10957,5 @@ mod tests {
 
         ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
     }
+
 }

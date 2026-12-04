@@ -1140,7 +1140,9 @@ export default {
     }
 
     if ((pathname === '/api/delivery/v1/challenge' && request.method === 'GET')
-      || (pathname === '/api/delivery/v1/submit' && request.method === 'POST')) {
+      || (pathname === '/api/delivery/v1/submit' && request.method === 'POST')
+      || (pathname === '/api/delivery/v1/oauth/github/exchange' && request.method === 'POST')
+      || (pathname === '/api/delivery/v1/oauth/github/refresh' && request.method === 'POST')) {
       const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
       const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ip));
       const bytes = new Uint8Array(digest);

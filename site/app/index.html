@@ -35,13 +35,13 @@
     </div>
   </section>
 
-  <!-- 2. Main Signal-like 2-Pane Chat Shell -->
+  <!-- 2. Main 3-Mode Shell (Chat — AI — Wallet) -->
   <div id="app-shell" class="shell hidden">
-    <!-- Left Pane: Chat List -->
+    <!-- Left Pane: Chat List + Mode Navigation -->
     <aside id="sidebar" class="sidebar">
       <header class="pane-header">
         <div class="me-badge" id="me-avatar" title="Open settings">S</div>
-        <span class="pane-title">Chats</span>
+        <span class="pane-title" id="sidebar-title">Chats</span>
         <div class="icon-actions">
           <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="Agent delegation and approvals" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
           <button type="button" id="btn-open-new-chat" class="icon-btn" title="New chat" aria-label="New chat">＋</button>
@@ -52,9 +52,14 @@
         <input id="chat-search" type="search" placeholder="Search...">
       </div>
       <ul id="chat-list" class="chat-list" aria-label="Chats"></ul>
+      <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
+        <button type="button" id="btn-mode-chat" class="mode-btn active" data-mode="chat" aria-pressed="true">💬 Chat</button>
+        <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">✨ AI</button>
+        <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 Wallet</button>
+      </nav>
     </aside>
 
-    <!-- Right Pane: Active Conversation -->
+    <!-- Right Pane: Active Conversation (Chat Mode) -->
     <main id="chat-pane" class="chat-pane">
       <div id="empty-chat" class="empty-chat">
         <div class="empty-icon" aria-hidden="true">🔒</div>
@@ -69,6 +74,7 @@
             <strong id="peer-name">Recipient</strong>
             <span id="peer-trust" class="trust-pill">🔒 Trust on first use</span>
           </div>
+          <button type="button" id="btn-ask-ai-chat" class="icon-btn" title="Ask AI about this conversation" aria-label="Ask AI">✨</button>
           <button type="button" id="btn-sync-inbox" class="icon-btn" title="Check inbox" aria-label="Check inbox">↻</button>
         </header>
 
@@ -83,6 +89,130 @@
         </form>
       </div>
     </main>
+
+    <!-- Right Pane: AI Assistant & Profile E Hub (AI Mode) -->
+    <section id="ai-pane" class="mode-pane hidden" aria-label="AI Assistant">
+      <header class="pane-header ai-header">
+        <div class="ai-header-title">
+          <strong>✨ AI Assistant</strong>
+          <span id="ai-trust-badge" class="trust-badge local">🔒 On-device (Offline)</span>
+        </div>
+        <div class="ai-header-controls">
+          <select id="ai-provider-select" class="ai-select" aria-label="AI provider">
+            <option value="auto">Auto (On-device / Local)</option>
+            <option value="local-search">Local Guide Search (Tier 0)</option>
+            <option value="on-device">Browser Built-in AI (Tier 1)</option>
+            <option value="github-models">GitHub Models BYOAI (Tier 2)</option>
+          </select>
+          <button type="button" id="btn-ai-open-agents" class="btn small-btn">🤖 Agents (Profile E)</button>
+        </div>
+      </header>
+
+      <div id="ai-context-bar" class="ai-context-bar">
+        <div class="ai-context-row">
+          <span class="small muted">Context:</span>
+          <label class="ai-check"><input id="ai-attach-chat" type="checkbox"> Selected chat message (L1)</label>
+          <label class="ai-check"><input id="ai-attach-wallet" type="checkbox"> Wallet metadata only (L2)</label>
+        </div>
+        <div id="ai-cloud-consent-row" class="ai-consent-row hidden">
+          <label class="ai-check warn">
+            <input id="ai-cloud-consent" type="checkbox">
+            I consent to send the selected L1/L2 context to GitHub Models (external cloud)
+          </label>
+        </div>
+      </div>
+
+      <details id="ai-github-panel" class="ai-github-panel">
+        <summary id="ai-github-summary">GitHub App BYOAI (Not connected — optional)</summary>
+        <div class="ai-github-body">
+          <p class="small muted">
+            GitHub App login uses short-lived expiring tokens (<code>models:read</code>) stored in memory only.
+            It is <strong>private and never linked to your <code>did:jwk</code></strong> unless you explicitly verify <code>github:&lt;login&gt;</code> in Wallet.
+          </p>
+          <div class="ai-github-grid">
+            <div class="field">
+              <label for="ai-github-client-id">GitHub App Client ID</label>
+              <input id="ai-github-client-id" type="text" placeholder="Iv1.xxxxxxxxxxxxxxxx">
+            </div>
+            <div class="field">
+              <label for="ai-github-exchange-url">Stateless OAuth Exchange URL (optional, defaults to current relay)</label>
+              <input id="ai-github-exchange-url" type="url" placeholder="https://send.sorane.dev/api/delivery/v1/oauth/github/exchange">
+            </div>
+          </div>
+          <div class="field">
+            <label for="ai-github-model">Model</label>
+            <select id="ai-github-model" class="ai-select">
+              <option value="openai/gpt-4.1-mini">openai/gpt-4.1-mini</option>
+              <option value="openai/gpt-4.1">openai/gpt-4.1</option>
+              <option value="meta/meta-llama-3.1-8b-instruct">meta/meta-llama-3.1-8b-instruct</option>
+            </select>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-github-connect" class="btn primary small-btn">Connect GitHub App (PKCE)</button>
+            <button type="button" id="btn-github-disconnect" class="btn small-btn hidden">Disconnect</button>
+          </div>
+        </div>
+      </details>
+
+      <div id="ai-suggestions" class="ai-suggestions" aria-label="Quick help questions">
+        <button type="button" class="chip-btn" data-ai-prompt="Sorane Send の使い方と did:jwk の仕組みを教えて">使い方・仕組み</button>
+        <button type="button" class="chip-btn" data-ai-prompt="Invite と Knock の違いは？">Invite と Knock</button>
+        <button type="button" class="chip-btn" data-ai-prompt="Passkey バックアップの仕組みを教えて">Passkey 保護</button>
+        <button type="button" class="chip-btn" data-ai-prompt="OID4VP と GitHub 本人確認の違いは？">OID4VP / 本人確認</button>
+        <button type="button" class="chip-btn" data-ai-prompt="Profile E の AI エージェント代理委任と HITL 承認とは？">Profile E 委任</button>
+      </div>
+
+      <div id="ai-messages" class="messages ai-messages" aria-live="polite"></div>
+
+      <form id="ai-form" class="composer">
+        <input id="ai-input" type="text" placeholder="使い方やセキュリティについて質問..." autocomplete="off">
+        <button type="submit" id="btn-ai-send" class="send-btn" aria-label="Ask AI">➤</button>
+      </form>
+    </section>
+
+    <!-- Right Pane: Wallet Mode (Identity, Passkey Vault, GitHub Verification, Credentials) -->
+    <section id="wallet-pane" class="mode-pane hidden" aria-label="Wallet">
+      <header class="pane-header">
+        <strong>🪪 Wallet &amp; Identity</strong>
+        <button type="button" id="btn-wallet-ask-ai" class="btn small-btn">✨ Ask AI</button>
+      </header>
+      <div class="wallet-body">
+        <article class="wallet-card">
+          <h3>Root Anchor Identity (<code>did:jwk</code>)</h3>
+          <p class="small muted">Self-certifying local keypair. Private keys never leave your device or enter AI prompts.</p>
+          <div class="wallet-kv"><span>Display name</span><strong id="wallet-display-name">—</strong></div>
+          <div class="wallet-kv"><span>DID</span><code id="wallet-did">—</code></div>
+          <div class="wallet-kv"><span>Key hash</span><code id="wallet-keyhash">—</code></div>
+          <div class="wallet-kv"><span>Key protection</span><strong id="wallet-passkey-status">Unprotected</strong></div>
+          <div class="btn-row mt-sm">
+            <button type="button" id="btn-wallet-passkey" class="btn primary small-btn">Protect with Passkey</button>
+            <button type="button" id="btn-wallet-settings" class="btn small-btn">Backup &amp; Settings</button>
+          </div>
+        </article>
+
+        <article class="wallet-card">
+          <h3>GitHub Identity Verification (<code>github:&lt;login&gt;</code>)</h3>
+          <p class="small muted">
+            Optional public <code>idp_verified</code> alias binding for your Anchor DID.
+            Kept strictly separate from private GitHub Models BYOAI.
+          </p>
+          <div class="wallet-kv"><span>Status</span><strong id="wallet-github-status">Not bound (private)</strong></div>
+          <div class="btn-row mt-sm">
+            <button type="button" id="btn-wallet-verify-github" class="btn small-btn">Verify &amp; Bind github:&lt;login&gt;</button>
+          </div>
+        </article>
+
+        <article class="wallet-card">
+          <h3>Delegated AI Agents &amp; Credentials</h3>
+          <div class="wallet-kv"><span>Active delegated agents</span><strong id="wallet-agent-count">0</strong></div>
+          <div class="wallet-kv"><span>Pending HITL approvals</span><strong id="wallet-approval-count">0</strong></div>
+          <div class="wallet-kv"><span>OID4VP / SD-JWT VC</span><strong id="wallet-oid4vp-status">Ready (Protocol Profile D)</strong></div>
+          <div class="btn-row mt-sm">
+            <button type="button" id="btn-wallet-open-agents" class="btn small-btn">Manage Agents &amp; Approvals</button>
+          </div>
+        </article>
+      </div>
+    </section>
   </div>
 
   <!-- Modal: New Chat -->

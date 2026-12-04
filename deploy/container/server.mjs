@@ -1098,7 +1098,9 @@ export function startContainerServer(options = {}) {
         rateLimitPerMin > 0
         && rateLimiter
         && ((parsedPathname === '/api/delivery/v1/challenge' && req.method === 'GET')
-          || (parsedPathname === '/api/delivery/v1/submit' && req.method === 'POST'))
+          || (parsedPathname === '/api/delivery/v1/submit' && req.method === 'POST')
+          || (parsedPathname === '/api/delivery/v1/oauth/github/exchange' && req.method === 'POST')
+          || (parsedPathname === '/api/delivery/v1/oauth/github/refresh' && req.method === 'POST'))
       ) {
         const clientKey = resolveClientKey(req, trustProxy);
         const now = options.nowMs ? options.nowMs() : Date.now();

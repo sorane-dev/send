@@ -1436,10 +1436,325 @@ mod tests {
             &approval_json,
             &principal_info.did,
             &recipient_info.did,
-            Some(doc_sha),
+            Some(doc_sha.clone()),
             &issued.delegation_digest,
         )
         .unwrap();
+
+        // Negative boundary cases: expired delegation, wrong principal/actor/key, wrong approval doc/digest
+        assert!(
+            verify_agent_delegation_json(
+                &issued.delegation_vc_json,
+                now_ms + 7_200_000,
+                Some(principal_info.did.clone()),
+                Some(agent_info.did.clone()),
+                Some("#agent-mobile-bot".into()),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_agent_delegation_json(
+                &issued.delegation_vc_json,
+                now_ms,
+                Some(recipient_info.did.clone()),
+                Some(agent_info.did.clone()),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_agent_delegation_json(
+                &issued.delegation_vc_json,
+                now_ms,
+                Some(principal_info.did.clone()),
+                Some(recipient_info.did.clone()),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_agent_delegation_json(
+                &issued.delegation_vc_json,
+                now_ms,
+                Some(principal_info.did.clone()),
+                Some(agent_info.did.clone()),
+                Some("#wrong-key".into()),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_approval_attestation_json(
+                &approval_json,
+                &principal_info.did,
+                &recipient_info.did,
+                Some("b".repeat(64)),
+                &issued.delegation_digest,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_approval_attestation_json(
+                &approval_json,
+                &recipient_info.did,
+                &recipient_info.did,
+                Some(doc_sha),
+                &issued.delegation_digest,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_receipt_discovery_succession_and_error_boundaries() {
+        use send_crypto::cose::{
+            sign_contact_card, sign_key_succession, sign_matrix_binding, sign_well_known_descriptor,
+        };
+
+        let alice_json = generate_identity_json().unwrap();
+        let bob_json = generate_identity_json().unwrap();
+        let alice: IdentityBundleJson = serde_json::from_str(&alice_json).unwrap();
+        let bob: IdentityBundleJson = serde_json::from_str(&bob_json).unwrap();
+        let now = 1_760_000_000u64;
+
+        // sign_challenge + invalid inputs
+        let bucket = key_hash_from_did_str(alice.signing.did.as_str()).unwrap();
+        let challenge_sig = sign_challenge(&alice_json, "nonce-abc", &bucket).unwrap();
+        assert!(!challenge_sig.is_empty());
+        assert!(inspect_identity("not-json").is_err());
+        assert!(key_hash_from_did_str("not-a-did").is_err());
+        assert!(verify_manifest("not-json", now).is_err());
+        assert!(open_envelope(vec![0, 1, 2], &alice_json, None, now).is_err());
+        assert!(verify_x5chain_p256_jwk(vec![], vec![], now).is_err());
+
+        // Delivery receipt issue + verify + tamper rejection
+        let receipt_json = issue_delivery_receipt(
+            &alice_json,
+            "DeliverySubmissionReceipt",
+            r#"{"envelope_id":"env-1","status":"accepted"}"#,
+            "2026-12-03T00:00:00Z",
+        )
+        .unwrap();
+        verify_delivery_receipt(&receipt_json).unwrap();
+        let tampered_receipt = receipt_json.replace("env-1", "env-2");
+        assert!(verify_delivery_receipt(&tampered_receipt).is_err());
+
+        // Well-known descriptor, Matrix binding, Contact card, Key succession
+        let relay_ep = RelayEndpoint {
+            priority: 1,
+            url: "https://relay.example.jp/api/delivery/v1".into(),
+            provider: "sorane".into(),
+        };
+        let desc = sign_well_known_descriptor(
+            WellKnownSendDescriptor {
+                schema: "sorane.send.well-known.v1".into(),
+                did: alice.signing.did.clone(),
+                key_hash: bucket.parse().unwrap(),
+                relays: vec![relay_ep.clone()],
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        let desc_json = serde_json::to_string(&desc).unwrap();
+        verify_well_known_descriptor_json(&desc_json).unwrap();
+        assert!(
+            verify_well_known_descriptor_json(
+                &desc_json.replace("relay.example.jp", "evil.example.jp")
+            )
+            .is_err()
+        );
+
+        let matrix = sign_matrix_binding(
+            MatrixEndpointBinding {
+                schema: "sorane.send.matrix-binding.v1".into(),
+                matrix_id: "@alice:example.jp".into(),
+                did: alice.signing.did.clone(),
+                key_hash: bucket.parse().unwrap(),
+                relays: vec![relay_ep.clone()],
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        let matrix_json = serde_json::to_string(&matrix).unwrap();
+        verify_matrix_binding_json(&matrix_json).unwrap();
+        assert!(
+            verify_matrix_binding_json(
+                &matrix_json.replace("@alice:example.jp", "@bob:example.jp")
+            )
+            .is_err()
+        );
+
+        let card = sign_contact_card(
+            SignedContactCard {
+                schema: "sorane.send.contact-card.v1".into(),
+                did: alice.signing.did.clone(),
+                key_hash: bucket.parse().unwrap(),
+                display_name: Some("Alice".into()),
+                relays: vec![relay_ep],
+                encryption_keys: vec![],
+                issued_at: now,
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        let card_json = serde_json::to_string(&card).unwrap();
+        verify_contact_card_json(&card_json).unwrap();
+        assert!(verify_contact_card_json(&card_json.replace("Alice", "Mallory")).is_err());
+
+        let succ = sign_key_succession(&alice.signing, &bob.signing, now).unwrap();
+        let succ_json = serde_json::to_string(&succ).unwrap();
+        verify_key_succession_json(&succ_json).unwrap();
+        let mut tampered_succ = succ;
+        tampered_succ.issued_at += 1;
+        assert!(
+            verify_key_succession_json(&serde_json::to_string(&tampered_succ).unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_oid4vp_jwe_dcql_jar_and_session_boundaries() {
+        use send_crypto::mdoc::encrypt_jwe_compact_ecdh_es;
+
+        let verifier_json = generate_identity_json().unwrap();
+        let holder_json = generate_identity_json().unwrap();
+        let verifier_info = inspect_identity(&verifier_json).unwrap();
+        let holder_info = inspect_identity(&holder_json).unwrap();
+
+        // Ephemeral JWE keygen, thumbprint, encrypt/decrypt roundtrip, and tamper error
+        let eph = generate_ephemeral_jwe_key("eph-1").unwrap();
+        let thumbprint = compute_jwk_thumbprint_sha256(&eph.public_jwk_json).unwrap();
+        assert_eq!(thumbprint.len(), 43);
+        let eph_pub: PublicJwk = serde_json::from_str(&eph.public_jwk_json).unwrap();
+        let jwe = encrypt_jwe_compact_ecdh_es(&eph_pub, b"vp-token-payload").unwrap();
+        let decrypted = decrypt_oid4vp_jwe(&eph.key_json, &jwe).unwrap();
+        assert_eq!(decrypted, b"vp-token-payload");
+        assert!(decrypt_oid4vp_jwe(&eph.key_json, "bad.jwe.token").is_err());
+
+        // Session transcript
+        let transcript = build_oid4vp_mdoc_transcript(
+            "https://verifier.example.jp",
+            "nonce-123",
+            Some(thumbprint.clone()),
+            "https://verifier.example.jp",
+        )
+        .unwrap();
+        assert!(!transcript.is_empty());
+
+        // DCQL strict builder & policy validation (ordinary vs statutory individual_number)
+        let age_claims = vec![DcqlClaimRecord {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "age_over_20".into(),
+        }];
+        let dcql_json =
+            build_strict_dcql_query("q-age", "org.iso.18013.5.1.mDL", age_claims.clone(), None)
+                .unwrap();
+        let validated = validate_oid4vp_dcql_policy(&dcql_json, true, None).unwrap();
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].claim_name, "age_over_20");
+
+        let mynumber_claims = vec![DcqlClaimRecord {
+            namespace: "jp.go.digital.jmn.1".into(),
+            claim_name: "individual_number".into(),
+        }];
+        // Statutory claim without StatutoryBasis MUST fail
+        assert!(
+            build_strict_dcql_query(
+                "q-mn",
+                "jp.go.digital.jmn.1.Card",
+                mynumber_claims.clone(),
+                None
+            )
+            .is_err()
+        );
+        let basis = StatutoryBasisRecord {
+            law_name: "Number Act".into(),
+            provision: "Art. 9".into(),
+            purpose: "Tax filing".into(),
+            authorized_verifier_id: "gov-tax-01".into(),
+        };
+        let mn_dcql = build_strict_dcql_query(
+            "q-mn",
+            "jp.go.digital.jmn.1.Card",
+            mynumber_claims,
+            Some(basis.clone()),
+        )
+        .unwrap();
+        // Unsigned request with statutory claim MUST fail; signed request with basis succeeds
+        assert!(validate_oid4vp_dcql_policy(&mn_dcql, false, Some(basis.clone())).is_err());
+        let mn_validated =
+            validate_oid4vp_dcql_policy(&mn_dcql, true, Some(basis.clone())).unwrap();
+        assert_eq!(mn_validated.len(), 1);
+
+        // JAR request signing
+        let now = 1_760_000_000u64;
+        let jar = sign_oid4vp_request_jwt_ffi(
+            &verifier_json,
+            "https://verifier.example.jp",
+            "nonce-123",
+            &dcql_json,
+            &eph.public_jwk_json,
+            None,
+            now,
+            now + 300,
+        )
+        .unwrap();
+        assert_eq!(jar.split('.').count(), 3);
+
+        // Verifier session creation & negative checks on malformed CBOR / bad sender / unencrypted
+        let session_json = create_oid4vp_verifier_session_json(
+            "sess-1",
+            &verifier_info.did,
+            &holder_info.did,
+            "https://verifier.example.jp",
+            "https://verifier.example.jp",
+            &"ab".repeat(16),
+            age_claims,
+            None,
+            now + 600,
+        )
+        .unwrap();
+        let issuer_bundle: IdentityBundleJson = serde_json::from_str(&verifier_json).unwrap();
+        let issuer_pub_json = serde_json::to_string(&issuer_bundle.signing.public_jwk).unwrap();
+
+        assert!(extract_x5chain_der(vec![0xff, 0x00]).is_err());
+        assert!(
+            verify_mdoc_device_response(vec![0xff], transcript.clone(), &issuer_pub_json).is_err()
+        );
+        assert!(
+            verify_mdoc_device_response_strict(
+                vec![0xff],
+                transcript,
+                &issuer_pub_json,
+                Some("2026-12-03T00:00:00Z".into()),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_oid4vp_verifier_session_response(
+                &session_json,
+                &verifier_info.did,
+                vec![0xff],
+                &issuer_pub_json,
+                now + 10,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_oid4vp_verifier_session_response_with_encryption(
+                &session_json,
+                &holder_info.did,
+                vec![0xff],
+                &issuer_pub_json,
+                now + 10,
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 
     #[test]
