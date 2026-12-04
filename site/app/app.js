@@ -1471,7 +1471,7 @@ function init() {
   $('btn-export-backup').addEventListener('click', () => exportBackup().catch((e) => toast(e.message, 'err')));
   $('input-import-backup').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
-    if (f) importBackupFile(f).catch((err) => toast(err.message, 'err'));
+    if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
   });
   $('btn-republish-manifest').addEventListener('click', () => {
     republishManifest().catch((e) => toast(e.message, 'err'));
