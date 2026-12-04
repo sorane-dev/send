@@ -520,14 +520,13 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
 
     fun ackEnvelope(envelopeId: String) {
         runAction("受領確認レシートを送信しました") {
-            val matching = _uiState.value.inbox.firstOrNull { it.envelopeId == envelopeId }
+            val matching = _uiState.value.inboxById[envelopeId]
             val blobIds = when (val body = matching?.payload?.body) {
                 is DeliveryBody.Blob -> listOf(body.blobRef.blobId)
                 else -> emptyList()
             }
             client.ackEnvelope(identity, envelopeId, blobIds)
             updateMessage(envelopeId) { it.copy(acked = true) }
-            _uiState.update { it.copy(ackedIds = it.ackedIds + envelopeId) }
         }
     }
 
@@ -755,7 +754,6 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { state ->
                 state.copy(
-                    verifiedOid4vpResults = state.verifiedOid4vpResults + (envelopeId to summary),
                     statusMessage = "mdoc ${ok.documents.size}件の署名を検証しました",
                 )
             }

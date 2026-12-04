@@ -225,9 +225,13 @@ final class PhysicalCardImportPolicyTests: XCTestCase {
             .appendingPathComponent("spv3-test-\(UUID().uuidString).vault")
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
+        let provider = StaticPrfProvider(
+            credentialId: "Y2FyZC1waG90by12YXVsdA",
+            prf: Data((0..<32).map { UInt8($0) })
+        )
         let store = PhysicalCardVaultStore(
             fileURL: tempFile,
-            prfProvider: MockPrfProvider(),
+            prfProvider: provider,
             deviceSupportProvider: { .mayBeSupported },
             nowProvider: { today }
         )

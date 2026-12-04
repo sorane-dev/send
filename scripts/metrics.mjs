@@ -438,6 +438,7 @@ export function parseLcov(lcovText, rootDir = REPO_ROOT) {
     const excluded =
       rel.startsWith('test/') ||
       rel.startsWith('protocol/vendor/') ||
+      rel.startsWith('dist/') ||
       rel.includes('/node_modules/');
     if (!excluded) {
       filesCount++;

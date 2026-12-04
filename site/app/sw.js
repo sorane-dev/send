@@ -10,6 +10,7 @@ const ASSETS = [
   './protocol/agent-delegation.js',
   './protocol/agent-oid4vp.js',
   './protocol/agent-workflow.js',
+  './protocol/ai-assistant.js',
   './protocol/alias-normalization.js',
   './protocol/alias-resolver.js',
   './protocol/alias-vault.js',

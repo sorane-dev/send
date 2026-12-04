@@ -791,11 +791,190 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 .inline-reveal { display: inline-flex; align-items: center; gap: 0.35rem; }
 .id-card-mynumber-top { display: flex; justify-content: space-between; align-items: center; }
 
+/* 3-Mode Navigation (Chat — AI — Wallet) */
+.mode-nav {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.35rem;
+  padding: 0.55rem 0.65rem;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+.mode-btn {
+  padding: 0.5rem 0.4rem;
+  border-radius: 0.55rem;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.84rem;
+}
+.mode-btn:hover { background: var(--surface); color: var(--text); }
+.mode-btn.active {
+  background: var(--surface);
+  border-color: var(--signal-blue);
+  color: var(--text);
+}
+
+/* Shared Right Mode Panes (AI & Wallet) */
+.mode-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--bg);
+}
+.ai-header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.ai-header-title,
+.ai-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.trust-badge {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.trust-badge.local {
+  color: var(--ok);
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+}
+.trust-badge.cloud {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.1);
+}
+.ai-select {
+  padding: 0.35rem 0.55rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.82rem;
+}
+.ai-context-bar {
+  padding: 0.5rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.ai-context-row,
+.ai-consent-row {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+}
+.ai-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text);
+  cursor: pointer;
+}
+.ai-check.warn { color: #fbbf24; font-weight: 600; }
+.ai-github-panel {
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: rgba(36, 38, 43, 0.55);
+  font-size: 0.84rem;
+}
+.ai-github-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+.ai-github-body {
+  margin-top: 0.65rem;
+}
+.ai-github-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.ai-suggestions {
+  display: flex;
+  gap: 0.45rem;
+  padding: 0.6rem 1rem;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+}
+.chip-btn {
+  white-space: nowrap;
+  padding: 0.32rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+.chip-btn:hover { border-color: var(--signal-blue); }
+.ai-messages .bubble { white-space: pre-wrap; max-width: 82%; }
+.ai-meta-tag {
+  font-size: 0.7rem;
+  color: var(--muted);
+  margin-bottom: 0.2rem;
+}
+
+/* Wallet Mode */
+.wallet-body {
+  padding: 1rem;
+  overflow-y: auto;
+  display: grid;
+  gap: 0.9rem;
+  align-content: start;
+}
+.wallet-card {
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  padding: 1rem;
+}
+.wallet-card h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.96rem;
+}
+.wallet-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid rgba(46, 49, 56, 0.7);
+  font-size: 0.84rem;
+}
+.wallet-kv span { color: var(--muted); }
+.wallet-kv code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.76rem;
+  word-break: break-all;
+  text-align: right;
+}
+
 @media (max-width: 720px) {
   .shell { grid-template-columns: 1fr; }
   .shell.chat-open .sidebar { display: none; }
   .shell:not(.chat-open) .chat-pane { display: none; }
-  .shell.wallet-open .sidebar { display: none; }
-  .shell.wallet-open .chat-pane { display: flex; }
+  .shell.mode-ai .sidebar,
+  .shell.mode-wallet .sidebar { height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+  .shell.mode-ai .search-wrap,
+  .shell.mode-ai .chat-list,
+  .shell.mode-wallet .search-wrap,
+  .shell.mode-wallet .chat-list { display: none; }
+  .ai-github-grid { grid-template-columns: 1fr; }
   .mobile-only { display: inline-grid; }
 }
+

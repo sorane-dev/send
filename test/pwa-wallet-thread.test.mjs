@@ -210,8 +210,9 @@ test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and
   const js = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
   const sw = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
 
-  assert.match(html, /id="tab-chats"/);
-  assert.match(html, /id="tab-wallet"/);
+  assert.match(html, /id="btn-mode-chat"/);
+  assert.match(html, /id="btn-mode-wallet"/);
+  assert.match(html, /id="wallet-pane"/);
   assert.match(html, /id="wallet-main"/);
   assert.match(html, /id="wallet-cards-stage"/);
   assert.match(html, /id="modal-add-card"/);
