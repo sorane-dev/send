@@ -20,7 +20,7 @@ hkdf.workspace = true
 hmac.workspace = true
 ml-kem.workspace = true
 p256.workspace = true
-rand_core.workspace = true
+getrandom.workspace = true
 send-types = { version = "0.1.0", path = "../send-types" }
 serde.workspace = true
 serde_json.workspace = true

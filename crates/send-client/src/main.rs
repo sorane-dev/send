@@ -2,7 +2,6 @@
 //! Compact CLI for Sorane Send (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-*`, `audit-verify`).
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rand_core::{OsRng, RngCore};
 use send_client::{FileUpload, IdentityBundle, SendClient, StorageBucketRegistration};
 use send_crypto::delegation::{
     compute_delegation_digest, format_rfc3339_utc_ms, issue_delegation_credential,
@@ -420,10 +419,10 @@ async fn main() -> ExitCode {
                 }
                 let now_sec = now_ms() / 1000;
                 let mut sid_bytes = [0u8; 8];
-                OsRng.fill_bytes(&mut sid_bytes);
+                getrandom::fill(&mut sid_bytes).expect("OS randomness unavailable");
                 let session_id = format!("vp-{now_sec}-{}", hex::encode(sid_bytes));
                 let mut salt_bytes = [0u8; 16];
-                OsRng.fill_bytes(&mut salt_bytes);
+                getrandom::fill(&mut salt_bytes).expect("OS randomness unavailable");
                 let salt_hex = hex::encode(salt_bytes);
                 let session = Oid4vpVerifierSession::create(
                     session_id,

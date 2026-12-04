@@ -12,7 +12,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use camellia::Camellia256;
-use camellia::cipher::{BlockCipherEncrypt, KeyInit as BlockKeyInit};
+use camellia::cipher::BlockCipherEncrypt;
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use fn_dsa::{
     DOMAIN_NONE, FN_DSA_LOGN_512, HASH_ID_RAW, KeyPairGenerator, KeyPairGeneratorStandard,
@@ -20,7 +20,6 @@ use fn_dsa::{
     VerifyingKeyStandard, sign_key_size, signature_size, vrfy_key_size,
 };
 use hkdf::Hkdf;
-use rand_core::RngCore as Rand06RngCore;
 use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Sha3_256;
 use slh_dsa::{
@@ -802,21 +801,21 @@ impl AeadAlg {
 // 4. PQC Signature Providers: SLH-DSA (FIPS 205) & Experimental FN-DSA-512 (FIPS 206 draft)
 // ============================================================================
 
-/// Adapter bridging `rand_core::OsRng` (v0.6) to `fn_dsa::RngCore`.
+/// Adapter from OS randomness to the FN-DSA RNG interface.
 struct FnDsaOsRng;
 impl fn_dsa::CryptoRng for FnDsaOsRng {}
 impl fn_dsa::RngCore for FnDsaOsRng {
     fn next_u32(&mut self) -> u32 {
-        rand_core::OsRng.next_u32()
+        getrandom::u32().expect("OS randomness unavailable")
     }
     fn next_u64(&mut self) -> u64 {
-        rand_core::OsRng.next_u64()
+        getrandom::u64().expect("OS randomness unavailable")
     }
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        rand_core::OsRng.fill_bytes(dest);
+        getrandom::fill(dest).expect("OS randomness unavailable");
     }
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), fn_dsa::RngError> {
-        rand_core::OsRng.fill_bytes(dest);
+        getrandom::fill(dest).expect("OS randomness unavailable");
         Ok(())
     }
 }
@@ -887,7 +886,7 @@ impl SlhDsaSha2_128fKeyPair {
 
     pub fn generate() -> Self {
         let mut seed = [0u8; 48];
-        rand_core::OsRng.fill_bytes(&mut seed);
+        getrandom::fill(&mut seed).expect("OS randomness unavailable");
         let sk = SlhSigningKey::<Sha2_128f>::slh_keygen_internal(
             &seed[0..16],
             &seed[16..32],
@@ -932,7 +931,7 @@ pub struct SlhDsaShake128fKeyPair {
 impl SlhDsaShake128fKeyPair {
     pub fn generate() -> Self {
         let mut seed = [0u8; 48];
-        rand_core::OsRng.fill_bytes(&mut seed);
+        getrandom::fill(&mut seed).expect("OS randomness unavailable");
         let sk = SlhSigningKey::<Shake128f>::slh_keygen_internal(
             &seed[0..16],
             &seed[16..32],

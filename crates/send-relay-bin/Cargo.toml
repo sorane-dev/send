@@ -11,11 +11,11 @@ base64ct.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
-rand_core.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+getrandom.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "query"] }
 ring = "0.17"
 rusqlite.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 send-crypto = { version = "0.1.0", path = "../send-crypto" }
 send-relay-core = { version = "0.1.0", path = "../send-relay-core" }
@@ -24,7 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-stream = { workspace = true }
 url.workspace = true
 webpki-roots = "1"

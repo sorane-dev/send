@@ -11,7 +11,6 @@ use crate::cose::{
 };
 use crate::delegation::{canonical_json_bytes, verify_delegation_credential};
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rand_core::{OsRng, RngCore};
 use send_types::{
     AgentDelegationCredential, DelegationScope, DidJwk, EncryptionKeyRole, EncryptionKeyStatus,
     EndpointManifest, KeyHash, ManifestEncryptionKey, RelayEndpoint, TrustLevel,
@@ -275,7 +274,7 @@ pub struct PushBinding {
 
 fn random_hex(len: usize) -> String {
     let mut bytes = vec![0u8; len];
-    OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

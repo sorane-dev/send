@@ -5,7 +5,6 @@ mod storage;
 pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rand_core::{OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use send_crypto::chunked::{ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
@@ -374,7 +373,7 @@ fn now_ms() -> u64 {
 
 fn random_hex(bytes_len: usize) -> String {
     let mut buf = vec![0u8; bytes_len];
-    OsRng.fill_bytes(&mut buf);
+    getrandom::fill(&mut buf).expect("OS randomness unavailable");
     hex::encode(buf)
 }
 
