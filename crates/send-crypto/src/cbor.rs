@@ -209,11 +209,219 @@ mod tests {
             Err(CborError::TrailingBytes(1))
         ));
 
+        // Multiple trailing bytes
+        let mut with_three_trailing = valid;
+        with_three_trailing.extend_from_slice(&[0x01, 0x02, 0x03]);
+        assert!(matches!(
+            decode_cbor_exact(&with_three_trailing),
+            Err(CborError::TrailingBytes(3))
+        ));
+
         // Map with duplicate key 1: { 1: 10, 1: 20 } -> a2 01 0a 01 14
         let dup_map = [0xa2, 0x01, 0x0a, 0x01, 0x14];
         assert!(matches!(
             decode_cbor_exact(&dup_map),
             Err(CborError::DuplicateMapKey)
+        ));
+
+        // Duplicate key using non-canonical 1-byte int encoding (0x18 0x01 == 1)
+        let dup_non_canonical = [0xa2, 0x01, 0x0a, 0x18, 0x01, 0x14];
+        assert!(matches!(
+            decode_cbor_exact(&dup_non_canonical),
+            Err(CborError::DuplicateMapKey)
+        ));
+
+        // Duplicate text keys in nested map inside an array
+        let dup_nested = [0x81, 0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02];
+        assert!(matches!(
+            decode_cbor_exact(&dup_nested),
+            Err(CborError::DuplicateMapKey)
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_eof_indefinite_and_truncated_args() {
+        // Empty input
+        assert!(matches!(decode_cbor_exact(&[]), Err(CborError::Decode(_))));
+
+        // Unexpected EOF inside array, map, and tag
+        assert!(matches!(
+            decode_cbor_exact(&[0x82, 0x01]),
+            Err(CborError::Decode(_))
+        ));
+        assert!(matches!(
+            decode_cbor_exact(&[0xa1, 0x01]),
+            Err(CborError::Decode(_))
+        ));
+        assert!(matches!(
+            decode_cbor_exact(&[0xc0]),
+            Err(CborError::Decode(_))
+        ));
+
+        // Indefinite-length array, map, byte string, text string (ai == 31)
+        for wire in [
+            &[0x9f, 0xff][..],
+            &[0xbf, 0xff][..],
+            &[0x5f, 0xff][..],
+            &[0x7f, 0xff][..],
+        ] {
+            assert!(matches!(decode_cbor_exact(wire), Err(CborError::Decode(_))));
+        }
+
+        // Truncated 1/2/4/8-byte argument encodings (ai 24..=27)
+        for wire in [
+            &[0x18][..],
+            &[0x19, 0x01][..],
+            &[0x1a, 0x00, 0x01, 0x02][..],
+            &[0x1b, 0x00, 0x01, 0x02, 0x03, 0x04][..],
+        ] {
+            assert!(matches!(decode_cbor_exact(wire), Err(CborError::Decode(_))));
+        }
+
+        // Reserved/invalid additional info values 28, 29, 30
+        for ai in [0x1c, 0x1d, 0x1e] {
+            assert!(matches!(
+                decode_cbor_exact(&[ai]),
+                Err(CborError::Decode(_))
+            ));
+        }
+
+        // Byte string / text string extending past EOF
+        assert!(matches!(
+            decode_cbor_exact(&[0x45, 0x01, 0x02]),
+            Err(CborError::Decode(_))
+        ));
+        assert!(matches!(
+            decode_cbor_exact(&[0x65, b'a', b'b']),
+            Err(CborError::Decode(_))
+        ));
+
+        // Invalid UTF-8 in text string rejected by ciborium
+        assert!(matches!(
+            decode_cbor_exact(&[0x62, 0xff, 0xfe]),
+            Err(CborError::Decode(_))
+        ));
+
+        // Map pair count overflow (usize::MAX * 2)
+        let map_overflow = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(matches!(
+            decode_cbor_exact(&map_overflow),
+            Err(CborError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn handles_all_major_types_arg_widths_and_non_canonical_ints() {
+        // 1/2/4/8-byte unsigned integers including non-canonical encodings
+        assert_eq!(
+            decode_cbor_exact(&[0x18, 0x01]).unwrap(),
+            Value::Integer(1.into())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x18, 0x20]).unwrap(),
+            Value::Integer(32.into())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x19, 0x01, 0x00]).unwrap(),
+            Value::Integer(256.into())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x1a, 0x00, 0x01, 0x00, 0x00]).unwrap(),
+            Value::Integer(65_536.into())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x1b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]).unwrap(),
+            Value::Integer(4_294_967_296u64.into())
+        );
+
+        // Negative integers (major 1)
+        assert_eq!(
+            decode_cbor_exact(&[0x20]).unwrap(),
+            Value::Integer((-1).into())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x38, 0x63]).unwrap(),
+            Value::Integer((-100).into())
+        );
+
+        // Bytes (major 2), text (major 3), empty array/map (major 4/5)
+        assert_eq!(decode_cbor_exact(&[0x40]).unwrap(), Value::Bytes(vec![]));
+        assert_eq!(
+            decode_cbor_exact(&[0x42, 0xde, 0xad]).unwrap(),
+            Value::Bytes(vec![0xde, 0xad])
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x60]).unwrap(),
+            Value::Text(String::new())
+        );
+        assert_eq!(
+            decode_cbor_exact(&[0x62, b'o', b'k']).unwrap(),
+            Value::Text("ok".into())
+        );
+        assert_eq!(decode_cbor_exact(&[0x80]).unwrap(), Value::Array(vec![]));
+        assert_eq!(decode_cbor_exact(&[0xa0]).unwrap(), Value::Map(vec![]));
+
+        // Tag (major 6): Tag 24 wrapping bytes [0x01]
+        let tagged = decode_cbor_exact(&[0xd8, 0x18, 0x41, 0x01]).unwrap();
+        assert_eq!(tagged, Value::Tag(24, Box::new(Value::Bytes(vec![0x01]))));
+
+        // Major 7: false, true, null, f16, f32, f64
+        assert_eq!(decode_cbor_exact(&[0xf4]).unwrap(), Value::Bool(false));
+        assert_eq!(decode_cbor_exact(&[0xf5]).unwrap(), Value::Bool(true));
+        assert_eq!(decode_cbor_exact(&[0xf6]).unwrap(), Value::Null);
+        assert!(matches!(
+            decode_cbor_exact(&[0xf9, 0x3c, 0x00]).unwrap(),
+            Value::Float(f) if (f - 1.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            decode_cbor_exact(&[0xfa, 0x3f, 0x80, 0x00, 0x00]).unwrap(),
+            Value::Float(f) if (f - 1.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            decode_cbor_exact(&[0xfb, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]).unwrap(),
+            Value::Float(f) if (f - 1.0).abs() < 1e-12
+        ));
+    }
+
+    #[test]
+    fn enforces_max_cbor_nesting_depth_for_arrays_maps_and_tags() {
+        // Depth == MAX_CBOR_DEPTH (32) nested arrays with empty innermost array succeeds
+        let mut ok_arr = vec![0x81u8; MAX_CBOR_DEPTH - 1];
+        ok_arr.push(0x80);
+        assert!(decode_cbor_exact(&ok_arr).is_ok());
+
+        // Depth > MAX_CBOR_DEPTH nested arrays rejected by precheck before recursion
+        let mut too_deep_arr = vec![0x81u8; MAX_CBOR_DEPTH + 1];
+        too_deep_arr.push(0x00);
+        assert!(matches!(
+            decode_cbor_exact(&too_deep_arr),
+            Err(CborError::DepthExceeded)
+        ));
+
+        // Depth > MAX_CBOR_DEPTH nested maps rejected
+        let mut too_deep_map = Vec::new();
+        for _ in 0..=MAX_CBOR_DEPTH {
+            too_deep_map.push(0xa1); // map(1)
+            too_deep_map.push(0x01); // key = 1
+        }
+        too_deep_map.push(0x00);
+        assert!(matches!(
+            decode_cbor_exact(&too_deep_map),
+            Err(CborError::DepthExceeded)
+        ));
+
+        // Depth > MAX_CBOR_DEPTH nested tags rejected
+        let mut too_deep_tag = vec![0xc1u8; MAX_CBOR_DEPTH + 1];
+        too_deep_tag.push(0x00);
+        assert!(matches!(
+            decode_cbor_exact(&too_deep_tag),
+            Err(CborError::DepthExceeded)
+        ));
+
+        // Direct validate_cbor_value depth check
+        assert!(matches!(
+            validate_cbor_value(&Value::Null, MAX_CBOR_DEPTH + 1),
+            Err(CborError::DepthExceeded)
         ));
     }
 }

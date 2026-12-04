@@ -1441,4 +1441,641 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn ffi_sign_challenge_receipts_discovery_and_key_succession() {
+        use send_crypto::cose::{
+            sign_contact_card, sign_key_succession, sign_matrix_binding,
+            sign_well_known_descriptor, verify_cose_sign1,
+        };
+
+        let alice_json = generate_identity_json().unwrap();
+        let alice_next_json = generate_identity_json().unwrap();
+        let alice: IdentityBundleJson = serde_json::from_str(&alice_json).unwrap();
+        let alice_next: IdentityBundleJson = serde_json::from_str(&alice_next_json).unwrap();
+        let alice_kh = key_hash_from_did(&alice.signing.did).unwrap();
+
+        // sign_challenge roundtrip
+        let sig_b64 = sign_challenge(&alice_json, "nonce-42", &alice_kh.to_string()).unwrap();
+        let sig_bytes = Base64UrlUnpadded::decode_vec(&sig_b64).unwrap();
+        let verified = verify_cose_sign1(&sig_bytes, &alice.signing.public_jwk, &[]).unwrap();
+        assert_eq!(verified.payload, format!("nonce-42:{alice_kh}").as_bytes());
+
+        // issue_delivery_receipt & verify_delivery_receipt
+        let subject = serde_json::json!({
+            "id": alice.signing.did,
+            "envelope_id": "a".repeat(64),
+            "status": "received",
+            "receipt_level": "principal_confirmed",
+        })
+        .to_string();
+        let vc_json = issue_delivery_receipt(
+            &alice_json,
+            "RecipientReceiptCredential",
+            &subject,
+            "2026-06-01T00:00:00Z",
+        )
+        .unwrap();
+        verify_delivery_receipt(&vc_json).unwrap();
+        // Tampered receipt fails
+        assert!(verify_delivery_receipt(&vc_json.replace("received", "forged")).is_err());
+
+        // verify_well_known_descriptor_json
+        let relays = vec![RelayEndpoint {
+            priority: 1,
+            url: "https://relay.example.com".into(),
+            provider: "sorane".into(),
+        }];
+        let wk = sign_well_known_descriptor(
+            WellKnownSendDescriptor {
+                schema: "sorane.delivery.wellknown.v1".into(),
+                did: alice.signing.did.clone(),
+                key_hash: alice_kh,
+                relays: relays.clone(),
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        let wk_json = serde_json::to_string(&wk).unwrap();
+        verify_well_known_descriptor_json(&wk_json).unwrap();
+        assert!(verify_well_known_descriptor_json("{invalid").is_err());
+
+        // verify_matrix_binding_json
+        let mx = sign_matrix_binding(
+            MatrixEndpointBinding {
+                schema: "dev.sorane.send.endpoint.v1".into(),
+                matrix_id: "@alice:matrix.example".into(),
+                did: alice.signing.did.clone(),
+                key_hash: alice_kh,
+                relays: relays.clone(),
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        verify_matrix_binding_json(&serde_json::to_string(&mx).unwrap()).unwrap();
+
+        // verify_contact_card_json
+        let card = sign_contact_card(
+            SignedContactCard {
+                schema: "sorane.delivery.contact.v1".into(),
+                did: alice.signing.did.clone(),
+                key_hash: alice_kh,
+                display_name: Some("Alice".into()),
+                relays,
+                encryption_keys: vec![],
+                issued_at: 1_780_000_000,
+                proof: None,
+            },
+            &alice.signing,
+        )
+        .unwrap();
+        verify_contact_card_json(&serde_json::to_string(&card).unwrap()).unwrap();
+
+        // verify_key_succession_json
+        let cert = sign_key_succession(&alice.signing, &alice_next.signing, 1_780_000_000).unwrap();
+        let cert_json = serde_json::to_string(&cert).unwrap();
+        verify_key_succession_json(&cert_json).unwrap();
+        let mut tampered_cert = cert;
+        tampered_cert.issued_at += 1;
+        assert!(
+            verify_key_succession_json(&serde_json::to_string(&tampered_cert).unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn ffi_delegated_open_with_manifest_flat_payloads_pem_and_error_conversions() {
+        use send_crypto::cose::{DelegatedSigner, seal_delivery_envelope_with_signer};
+        use send_types::{ActorClaim, DeliveryBody};
+
+        let principal_json = generate_identity_json().unwrap();
+        let agent_json = generate_identity_json().unwrap();
+        let recipient_json = generate_identity_json().unwrap();
+        let principal: IdentityBundleJson = serde_json::from_str(&principal_json).unwrap();
+        let agent: IdentityBundleJson = serde_json::from_str(&agent_json).unwrap();
+        let recipient: IdentityBundleJson = serde_json::from_str(&recipient_json).unwrap();
+
+        let now_sec = 1_780_000_000u64;
+        let now_ms = now_sec * 1_000;
+        let relays = r#"[{"priority":1,"url":"https://relay.example.com","provider":"sorane"}]"#;
+        let recipient_manifest_json =
+            build_and_sign_manifest(&recipient_json, 1, relays, now_sec, 3600).unwrap();
+        let recipient_manifest: EndpointManifest =
+            serde_json::from_str(&recipient_manifest_json).unwrap();
+
+        // build_and_sign_manifest_with_agents with extra_encryption_keys_json
+        let agent_signing_keys = serde_json::json!([{
+            "id": "#agent-1",
+            "alg": "ES256",
+            "actor_type": "ai_agent",
+            "actor_did": agent.signing.did,
+            "agent_label": "ffi-bot",
+            "scopes": ["envelope:send"],
+            "expires_at": now_sec + 3600,
+            "publicKeyJwk": agent.signing.public_jwk,
+        }])
+        .to_string();
+        let extra_enc = serde_json::json!([{
+            "id": "#enc-extra",
+            "alg": agent.encryption.alg_name(),
+            "status": "active",
+            "role": "agent_delegate",
+            "publicKeyJwk": agent.encryption.public_jwk(),
+        }])
+        .to_string();
+        let sender_manifest_json = build_and_sign_manifest_with_agents(
+            &principal_json,
+            1,
+            relays,
+            &agent_signing_keys,
+            Some(extra_enc),
+            now_sec,
+            3600,
+        )
+        .unwrap();
+        verify_manifest(&sender_manifest_json, now_sec + 5).unwrap();
+
+        // Seal envelope as delegated agent and open via open_envelope_with_manifest
+        let subject_json = serde_json::json!({
+            "id": agent.signing.did,
+            "principal_did": principal.signing.did,
+            "signing_key_id": "#agent-1",
+            "actor_type": "ai_agent",
+            "agent_label": "ffi-bot",
+            "scopes": ["envelope:send"],
+        })
+        .to_string();
+        let issued = issue_agent_delegation_json(
+            &principal_json,
+            &subject_json,
+            now_ms - 1000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        let vc: AgentDelegationCredential =
+            serde_json::from_str(&issued.delegation_vc_json).unwrap();
+        let vc_digest: Digest32 = issued.delegation_digest.parse().unwrap();
+
+        let delegated_payload = DeliveryPayload {
+            kind: "text".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: "from delegated ffi".into(),
+            },
+            call_id: None,
+            expires_at: None,
+            act: Some(ActorClaim {
+                actor_did: agent.signing.did.clone(),
+                actor_type: ActorType::AiAgent,
+                on_behalf_of: principal.signing.did.clone(),
+                signing_key_id: "#agent-1".into(),
+                delegation_digest: vc_digest,
+                delegation_vc: Some(vc),
+                human_approval: None,
+                runtime: None,
+            }),
+        };
+        let signer = DelegatedSigner {
+            principal_did: &principal.signing.did,
+            signing_key_id: "#agent-1",
+            signing_key: &agent.signing,
+        };
+        let (_eid, cose_bytes) = seal_delivery_envelope_with_signer(
+            &signer,
+            &recipient_manifest,
+            "doc_del",
+            "text/plain",
+            &delegated_payload,
+            None,
+            now_sec + 5,
+        )
+        .unwrap();
+
+        let policy_json = serde_json::json!({
+            "allow_delegated_agents": true
+        })
+        .to_string();
+        let opened = open_envelope_with_manifest(
+            cose_bytes,
+            &recipient_json,
+            Some(sender_manifest_json),
+            vec!["web:recipient.example".into()],
+            Some(policy_json),
+            Some("envelope:send".into()),
+            None,
+            now_sec + 10,
+        )
+        .unwrap();
+        let actor_val: serde_json::Value =
+            serde_json::from_str(opened.verified_actor_json.as_deref().unwrap()).unwrap();
+        assert_eq!(actor_val["kind"], "delegated_agent");
+        assert_eq!(actor_val["agent_label"], "ffi-bot");
+
+        // Flat payload parser: body_bytes, blob_ref, non-object, and missing body
+        let inline_flat =
+            parse_delivery_payload_json(r#"{"kind":"inline","body_bytes":"AQID"}"#).unwrap();
+        assert!(matches!(inline_flat.body, DeliveryBody::Inline { .. }));
+        let blob_flat_json = serde_json::json!({
+            "kind": "document",
+            "blob_ref": {
+                "blob_id": "a".repeat(64),
+                "blob_key": "AAAA",
+                "blob_iv": "BBBB",
+                "size": 10,
+                "plain_sha256": "b".repeat(64),
+                "filename": "a.bin",
+                "mime_type": "application/octet-stream"
+            }
+        })
+        .to_string();
+        let blob_flat = parse_delivery_payload_json(&blob_flat_json).unwrap();
+        assert!(matches!(blob_flat.body, DeliveryBody::Blob { .. }));
+        assert!(parse_delivery_payload_json("[1,2,3]").is_err());
+        assert!(parse_delivery_payload_json(r#"{"kind":"empty"}"#).is_err());
+
+        // PEM & x5chain error paths
+        assert!(verify_x5chain_p256_jwk(vec![], vec![], now_sec).is_err());
+        assert!(decode_pem_certificates("no pem here").is_err());
+        assert!(decode_pem_certificates("-----BEGIN CERTIFICATE-----\nabc").is_err());
+        assert!(
+            decode_pem_certificates("-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----")
+                .is_err()
+        );
+        assert!(
+            decode_pem_certificates("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----")
+                .is_err()
+        );
+
+        // ChunkEncryptorSession & ChunkDecryptorSession finished-state & ChunkCryptoError paths
+        let enc = ChunkEncryptorSession::new("doc_err".into(), 1024).unwrap();
+        let ct = enc.encrypt_chunk(b"abc".to_vec(), true).unwrap();
+        let bref = enc.finish("a.txt".into(), "text/plain".into()).unwrap();
+        assert!(enc.encrypt_chunk(b"x".to_vec(), true).is_err());
+        assert!(enc.finish("a.txt".into(), "text/plain".into()).is_err());
+
+        let dec = ChunkDecryptorSession::from_blob_ref_json(&bref, "doc_err".into()).unwrap();
+        // Tampered ciphertext triggers ChunkCryptoError -> CryptoFfiError::Crypto
+        let mut bad_ct = ct.clone();
+        bad_ct[0] ^= 0xff;
+        assert!(matches!(
+            dec.decrypt_chunk(bad_ct),
+            Err(CryptoFfiError::Crypto { .. })
+        ));
+        let dec2 = ChunkDecryptorSession::from_blob_ref_json(&bref, "doc_err".into()).unwrap();
+        assert_eq!(dec2.decrypt_chunk(ct).unwrap(), b"abc");
+        dec2.finish().unwrap();
+        assert!(dec2.decrypt_chunk(vec![1, 2, 3]).is_err());
+        assert!(dec2.finish().is_err());
+
+        // TypeError -> CryptoFfiError::InvalidInput
+        assert!(matches!(
+            key_hash_from_did_str("not-a-did"),
+            Err(CryptoFfiError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            inspect_identity("not-json"),
+            Err(CryptoFfiError::InvalidInput { .. })
+        ));
+        let _ = recipient;
+    }
+
+    #[test]
+    fn ffi_oid4vp_jwe_jar_dcql_mdoc_and_session_roundtrip() {
+        use send_crypto::mdoc::encrypt_jwe_compact_ecdh_es;
+
+        let sha256_bytes = |data: &[u8]| -> Vec<u8> {
+            let mut enc = ChunkEncryptor::new("sha", 1024);
+            let _ = enc.encrypt_chunk(data, true).unwrap();
+            enc.finish("x".into(), "y".into())
+                .plain_sha256
+                .0
+                .as_bytes()
+                .to_vec()
+        };
+
+        let verifier_json = generate_identity_json().unwrap();
+        let holder_json = generate_identity_json().unwrap();
+        let verifier_info = inspect_identity(&verifier_json).unwrap();
+        let holder_info = inspect_identity(&holder_json).unwrap();
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        let device = Es256SigningKeyPair::generate().unwrap();
+
+        // 1. Ephemeral JWE key, thumbprint, and encrypt/decrypt
+        let eph = generate_ephemeral_jwe_key("ffi-eph-1").unwrap();
+        let eph_pub: PublicJwk = serde_json::from_str(&eph.public_jwk_json).unwrap();
+        let thumbprint = compute_jwk_thumbprint_sha256(&eph.public_jwk_json).unwrap();
+        assert!(!thumbprint.is_empty());
+        let jwe = encrypt_jwe_compact_ecdh_es(&eph_pub, b"ffi-jwe-plain").unwrap();
+        assert_eq!(
+            decrypt_oid4vp_jwe(&eph.key_json, &jwe).unwrap(),
+            b"ffi-jwe-plain"
+        );
+
+        // 2. DCQL build & validate (with and without statutory basis)
+        let claims = vec![DcqlClaimRecord {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "family_name".into(),
+        }];
+        let basis = StatutoryBasisRecord {
+            law_name: "番号法".into(),
+            provision: "第9条".into(),
+            purpose: "本人確認".into(),
+            authorized_verifier_id: "jp:gov:test".into(),
+        };
+        let dcql_json = build_strict_dcql_query(
+            "mdl",
+            "org.iso.18013.5.1.mDL",
+            claims.clone(),
+            Some(basis.clone()),
+        )
+        .unwrap();
+        let validated = validate_oid4vp_dcql_policy(&dcql_json, true, Some(basis.clone())).unwrap();
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].claim_name, "family_name");
+
+        // 3. sign_oid4vp_request_jwt_ffi
+        let jwt = sign_oid4vp_request_jwt_ffi(
+            &verifier_json,
+            &verifier_info.did,
+            "ffi-nonce-1",
+            &dcql_json,
+            &eph.public_jwk_json,
+            Some(basis.clone()),
+            1_780_000_000,
+            1_780_000_300,
+        )
+        .unwrap();
+        assert_eq!(jwt.split('.').count(), 3);
+
+        // 4. Create session, build mdoc DeviceResponse, verify via raw/strict/session FFI exports
+        let session_json = create_oid4vp_verifier_session_json(
+            "ffi-sess-1",
+            &verifier_info.did,
+            &holder_info.did,
+            "https://verifier.example",
+            &verifier_info.did,
+            "aabbcc",
+            claims.clone(),
+            Some(basis),
+            1_800_000_000,
+        )
+        .unwrap();
+        let session_val: serde_json::Value = serde_json::from_str(&session_json).unwrap();
+        let bound_nonce = session_val["bound_nonce"].as_str().unwrap().to_string();
+        let sess_eph_pub_json =
+            serde_json::to_string(&session_val["ephemeral_jwe_key"]["public_jwk"]).unwrap();
+        let sess_thumbprint = compute_jwk_thumbprint_sha256(&sess_eph_pub_json).unwrap();
+
+        let make_device_response = |transcript: &[u8]| {
+            let PublicJwk::Ec { x, y, .. } = &device.public_jwk else {
+                panic!();
+            };
+            let cose_key = Value::Map(vec![
+                (Value::Integer(1.into()), Value::Integer(2.into())),
+                (Value::Integer((-1).into()), Value::Integer(1.into())),
+                (
+                    Value::Integer((-2).into()),
+                    Value::Bytes(Base64UrlUnpadded::decode_vec(x).unwrap()),
+                ),
+                (
+                    Value::Integer((-3).into()),
+                    Value::Bytes(Base64UrlUnpadded::decode_vec(y).unwrap()),
+                ),
+            ]);
+            let item = Value::Tag(
+                24,
+                Box::new(Value::Bytes(
+                    encode_cbor(&Value::Map(vec![
+                        (Value::Text("digestID".into()), Value::Integer(0.into())),
+                        (Value::Text("random".into()), Value::Bytes(vec![1, 2, 3])),
+                        (
+                            Value::Text("elementIdentifier".into()),
+                            Value::Text("family_name".into()),
+                        ),
+                        (
+                            Value::Text("elementValue".into()),
+                            Value::Text("Sorane".into()),
+                        ),
+                    ]))
+                    .unwrap(),
+                )),
+            );
+            let digest = sha256_bytes(&encode_cbor(&item).unwrap());
+            let mso = Value::Map(vec![
+                (Value::Text("version".into()), Value::Text("1.0".into())),
+                (
+                    Value::Text("digestAlgorithm".into()),
+                    Value::Text("SHA-256".into()),
+                ),
+                (
+                    Value::Text("docType".into()),
+                    Value::Text("org.iso.18013.5.1.mDL".into()),
+                ),
+                (
+                    Value::Text("valueDigests".into()),
+                    Value::Map(vec![(
+                        Value::Text("org.iso.18013.5.1".into()),
+                        Value::Map(vec![(
+                            Value::Integer(0.into()),
+                            Value::Bytes(digest.to_vec()),
+                        )]),
+                    )]),
+                ),
+                (
+                    Value::Text("deviceKeyInfo".into()),
+                    Value::Map(vec![(Value::Text("deviceKey".into()), cose_key)]),
+                ),
+                (
+                    Value::Text("validityInfo".into()),
+                    Value::Map(vec![
+                        (
+                            Value::Text("validFrom".into()),
+                            Value::Text("2025-01-01T00:00:00Z".into()),
+                        ),
+                        (
+                            Value::Text("validUntil".into()),
+                            Value::Text("2030-01-01T00:00:00Z".into()),
+                        ),
+                    ]),
+                ),
+            ]);
+            let mso_wrapped = encode_cbor(&Value::Tag(
+                24,
+                Box::new(Value::Bytes(encode_cbor(&mso).unwrap())),
+            ))
+            .unwrap();
+            let prot = encode_cbor(&Value::Map(vec![(
+                Value::Integer(1.into()),
+                Value::Integer((-7).into()),
+            )]))
+            .unwrap();
+            let issuer_sig = issuer
+                .sign(
+                    &encode_cbor(&Value::Array(vec![
+                        Value::Text("Signature1".into()),
+                        Value::Bytes(prot.clone()),
+                        Value::Bytes(vec![]),
+                        Value::Bytes(mso_wrapped.clone()),
+                    ]))
+                    .unwrap(),
+                )
+                .unwrap();
+            let issuer_auth = Value::Tag(
+                18,
+                Box::new(Value::Array(vec![
+                    Value::Bytes(prot.clone()),
+                    Value::Map(vec![(
+                        Value::Integer(33.into()),
+                        Value::Bytes(vec![0xde, 0xad]),
+                    )]),
+                    Value::Bytes(mso_wrapped),
+                    Value::Bytes(issuer_sig),
+                ])),
+            );
+            let dev_ns = Value::Tag(
+                24,
+                Box::new(Value::Bytes(encode_cbor(&Value::Map(vec![])).unwrap())),
+            );
+            let dev_auth_payload = encode_cbor(&Value::Tag(
+                24,
+                Box::new(Value::Bytes(
+                    encode_cbor(&Value::Array(vec![
+                        Value::Text("DeviceAuthentication".into()),
+                        send_crypto::cbor::decode_cbor_exact(transcript).unwrap(),
+                        Value::Text("org.iso.18013.5.1.mDL".into()),
+                        dev_ns.clone(),
+                    ]))
+                    .unwrap(),
+                )),
+            ))
+            .unwrap();
+            let dev_sig = device
+                .sign(
+                    &encode_cbor(&Value::Array(vec![
+                        Value::Text("Signature1".into()),
+                        Value::Bytes(prot.clone()),
+                        Value::Bytes(vec![]),
+                        Value::Bytes(dev_auth_payload),
+                    ]))
+                    .unwrap(),
+                )
+                .unwrap();
+            let device_sig = Value::Tag(
+                18,
+                Box::new(Value::Array(vec![
+                    Value::Bytes(prot),
+                    Value::Map(vec![]),
+                    Value::Null,
+                    Value::Bytes(dev_sig),
+                ])),
+            );
+            encode_cbor(&Value::Map(vec![
+                (Value::Text("version".into()), Value::Text("1.0".into())),
+                (
+                    Value::Text("documents".into()),
+                    Value::Array(vec![Value::Map(vec![
+                        (
+                            Value::Text("docType".into()),
+                            Value::Text("org.iso.18013.5.1.mDL".into()),
+                        ),
+                        (
+                            Value::Text("issuerSigned".into()),
+                            Value::Map(vec![
+                                (
+                                    Value::Text("nameSpaces".into()),
+                                    Value::Map(vec![(
+                                        Value::Text("org.iso.18013.5.1".into()),
+                                        Value::Array(vec![item]),
+                                    )]),
+                                ),
+                                (Value::Text("issuerAuth".into()), issuer_auth),
+                            ]),
+                        ),
+                        (
+                            Value::Text("deviceSigned".into()),
+                            Value::Map(vec![
+                                (Value::Text("nameSpaces".into()), dev_ns),
+                                (
+                                    Value::Text("deviceAuth".into()),
+                                    Value::Map(vec![(
+                                        Value::Text("deviceSignature".into()),
+                                        device_sig,
+                                    )]),
+                                ),
+                            ]),
+                        ),
+                    ])]),
+                ),
+            ]))
+            .unwrap()
+        };
+
+        let issuer_jwk_json = serde_json::to_string(&issuer.public_jwk).unwrap();
+
+        // Unencrypted transcript path
+        let transcript_plain = build_oid4vp_mdoc_transcript(
+            &verifier_info.did,
+            &bound_nonce,
+            None,
+            "https://verifier.example",
+        )
+        .unwrap();
+        let dr_plain = make_device_response(&transcript_plain);
+
+        let chains = extract_x5chain_der(dr_plain.clone()).unwrap();
+        assert_eq!(chains[0][0], vec![0xde, 0xad]);
+
+        let raw_docs = verify_mdoc_device_response(
+            dr_plain.clone(),
+            transcript_plain.clone(),
+            &issuer_jwk_json,
+        )
+        .unwrap();
+        assert_eq!(raw_docs.len(), 1);
+        assert!(raw_docs[0].claims_json.contains("Sorane"));
+
+        let strict_docs = verify_mdoc_device_response_strict(
+            dr_plain.clone(),
+            transcript_plain,
+            &issuer_jwk_json,
+            Some("2026-06-01T00:00:00Z".into()),
+            Some(claims),
+        )
+        .unwrap();
+        assert_eq!(strict_docs.len(), 1);
+
+        let sess_res = verify_oid4vp_verifier_session_response(
+            &session_json,
+            &holder_info.did,
+            dr_plain,
+            &issuer_jwk_json,
+            1_780_000_010,
+            Some("2026-06-01T00:00:00Z".into()),
+        )
+        .unwrap();
+        assert_eq!(sess_res.documents.len(), 1);
+        assert!(sess_res.updated_session_json.contains("\"consumed\":true"));
+
+        // Encrypted transcript path (with thumbprint)
+        let transcript_enc = build_oid4vp_mdoc_transcript(
+            &verifier_info.did,
+            &bound_nonce,
+            Some(sess_thumbprint),
+            "https://verifier.example",
+        )
+        .unwrap();
+        let dr_enc = make_device_response(&transcript_enc);
+        let sess_enc_res = verify_oid4vp_verifier_session_response_with_encryption(
+            &session_json,
+            &holder_info.did,
+            dr_enc,
+            &issuer_jwk_json,
+            1_780_000_010,
+            Some("2026-06-01T00:00:00Z".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sess_enc_res.documents.len(), 1);
+    }
 }

@@ -2495,4 +2495,1048 @@ mod tests {
             Err(ClientError::Crypto(_))
         ));
     }
+
+    #[tokio::test]
+    async fn client_oid4vp_request_response_extract_and_iaca_verification() {
+        use send_crypto::mdoc::{
+            DcqlClaimSpec, EphemeralP256JweKey, build_dcql_query, build_oid4vp_session_transcript,
+            encrypt_jwe_compact_ecdh_es, jwk_thumbprint_sha256, sign_oid4vp_request_jwt,
+        };
+        use send_crypto::x509::issue_test_p256_x509_cert;
+        use sha2::{Digest, Sha256};
+
+        fn cbor_head(major: u8, n: u64) -> Vec<u8> {
+            let m = major << 5;
+            if n <= 23 {
+                vec![m | (n as u8)]
+            } else if n <= 0xff {
+                vec![m | 24, n as u8]
+            } else if n <= 0xffff {
+                let b = (n as u16).to_be_bytes();
+                vec![m | 25, b[0], b[1]]
+            } else {
+                let b = (n as u32).to_be_bytes();
+                vec![m | 26, b[0], b[1], b[2], b[3]]
+            }
+        }
+        let cbor_uint = |n: u64| cbor_head(0, n);
+        let cbor_neg = |n: i64| cbor_head(1, (-1 - n) as u64);
+        let cbor_bytes = |b: &[u8]| [cbor_head(2, b.len() as u64), b.to_vec()].concat();
+        let cbor_text = |s: &str| [cbor_head(3, s.len() as u64), s.as_bytes().to_vec()].concat();
+        let cbor_array = |items: &[Vec<u8>]| {
+            let mut out = cbor_head(4, items.len() as u64);
+            for it in items {
+                out.extend_from_slice(it);
+            }
+            out
+        };
+        let cbor_map = |entries: &[(Vec<u8>, Vec<u8>)]| {
+            let mut out = cbor_head(5, entries.len() as u64);
+            for (k, v) in entries {
+                out.extend_from_slice(k);
+                out.extend_from_slice(v);
+            }
+            out
+        };
+        let cbor_tag = |tag: u64, inner: &[u8]| [cbor_head(6, tag), inner.to_vec()].concat();
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_base = format!("http://{}/api/delivery/v1", listener.local_addr().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: relay_base.clone(),
+            blind_read_token: None,
+            notification_hosts: Default::default(),
+        };
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let client = SendClient::new(&relay_base);
+        let verifier = IdentityBundle::generate().unwrap();
+        let holder = IdentityBundle::generate().unwrap();
+        client.publish_manifest(&verifier, 1).await.unwrap();
+        client.publish_manifest(&holder, 1).await.unwrap();
+
+        let claims = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "family_name".into(),
+        }];
+        let dcql = build_dcql_query("mdl", "org.iso.18013.5.1.mDL", &claims, None).unwrap();
+        let eph = EphemeralP256JweKey::generate("eph-client").unwrap();
+        let now = now_sec();
+        let jwt = sign_oid4vp_request_jwt(
+            &verifier.signing,
+            verifier.signing.did.as_str(),
+            "nonce-client-1",
+            &dcql,
+            &eph.public_jwk,
+            None,
+            now - 10,
+            now + 600,
+        )
+        .unwrap();
+
+        // 1. Valid signed OID4VP request succeeds
+        let signed_req = Oid4vpRequestPayload {
+            protocol: "openid4vp-v1-signed".into(),
+            nonce: "nonce-client-1".into(),
+            client_id: verifier.signing.did.as_str().into(),
+            dcql_query_json: dcql.clone(),
+            signed_request_jwt: Some(jwt.clone()),
+            ephemeral_public_jwk_json: Some(serde_json::to_string(&eph.public_jwk).unwrap()),
+            statutory_basis: None,
+        };
+        client
+            .send_oid4vp_request(&verifier, &holder.key_hash().unwrap(), &signed_req)
+            .await
+            .unwrap();
+
+        // 2. Outer vs inner DCQL mismatch rejected before network call
+        let other_dcql = build_dcql_query(
+            "mdl",
+            "org.iso.18013.5.1.mDL",
+            &[DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1".into(),
+                claim_name: "given_name".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        let mismatch_req = Oid4vpRequestPayload {
+            dcql_query_json: other_dcql,
+            ..signed_req
+        };
+        assert!(matches!(
+            client
+                .send_oid4vp_request(&verifier, &holder.key_hash().unwrap(), &mismatch_req)
+                .await,
+            Err(ClientError::Malformed(_))
+        ));
+
+        // 3. Valid unsigned benign OID4VP request succeeds
+        let unsigned_ok = Oid4vpRequestPayload {
+            protocol: "openid4vp-v1-unsigned".into(),
+            nonce: "nonce-client-2".into(),
+            client_id: verifier.signing.did.as_str().into(),
+            dcql_query_json: dcql,
+            signed_request_jwt: None,
+            ephemeral_public_jwk_json: None,
+            statutory_basis: None,
+        };
+        client
+            .send_oid4vp_request(&verifier, &holder.key_hash().unwrap(), &unsigned_ok)
+            .await
+            .unwrap();
+
+        // 4. Build IACA-backed DeviceResponse, send via send_oid4vp_response, verify both JWE and plain
+        let iaca = Es256SigningKeyPair::generate().unwrap();
+        let ds = Es256SigningKeyPair::generate().unwrap();
+        let device = Es256SigningKeyPair::generate().unwrap();
+        let iaca_der = issue_test_p256_x509_cert(
+            "Client-IACA",
+            "Client-IACA",
+            &iaca,
+            &iaca,
+            true,
+            "250101000000Z",
+            "350101000000Z",
+        )
+        .unwrap();
+        let ds_der = issue_test_p256_x509_cert(
+            "Client-DS",
+            "Client-IACA",
+            &ds,
+            &iaca,
+            false,
+            "250101000000Z",
+            "350101000000Z",
+        )
+        .unwrap();
+
+        let mut session = Oid4vpVerifierSession::create(
+            "client-sess-1",
+            verifier.signing.did.as_str(),
+            holder.signing.did.as_str(),
+            "https://verifier.example",
+            verifier.signing.did.as_str(),
+            "aabb11",
+            claims.clone(),
+            None,
+            now + 600,
+        )
+        .unwrap();
+
+        let build_dr = |transcript: &[u8]| {
+            let send_types::PublicJwk::Ec { x, y, .. } = &device.public_jwk else {
+                panic!();
+            };
+            let cose_key = cbor_map(&[
+                (cbor_uint(1), cbor_uint(2)),
+                (cbor_neg(-1), cbor_uint(1)),
+                (
+                    cbor_neg(-2),
+                    cbor_bytes(&Base64UrlUnpadded::decode_vec(x).unwrap()),
+                ),
+                (
+                    cbor_neg(-3),
+                    cbor_bytes(&Base64UrlUnpadded::decode_vec(y).unwrap()),
+                ),
+            ]);
+            let item_inner = cbor_map(&[
+                (cbor_text("digestID"), cbor_uint(0)),
+                (cbor_text("random"), cbor_bytes(&[7, 8, 9])),
+                (cbor_text("elementIdentifier"), cbor_text("family_name")),
+                (cbor_text("elementValue"), cbor_text("Sorane")),
+            ]);
+            let item = cbor_tag(24, &cbor_bytes(&item_inner));
+            let d0: [u8; 32] = Sha256::digest(&item).into();
+            let mso = cbor_map(&[
+                (cbor_text("version"), cbor_text("1.0")),
+                (cbor_text("digestAlgorithm"), cbor_text("SHA-256")),
+                (cbor_text("docType"), cbor_text("org.iso.18013.5.1.mDL")),
+                (
+                    cbor_text("valueDigests"),
+                    cbor_map(&[(
+                        cbor_text("org.iso.18013.5.1"),
+                        cbor_map(&[(cbor_uint(0), cbor_bytes(&d0))]),
+                    )]),
+                ),
+                (
+                    cbor_text("deviceKeyInfo"),
+                    cbor_map(&[(cbor_text("deviceKey"), cose_key)]),
+                ),
+                (
+                    cbor_text("validityInfo"),
+                    cbor_map(&[
+                        (cbor_text("validFrom"), cbor_text("2025-01-01T00:00:00Z")),
+                        (cbor_text("validUntil"), cbor_text("2035-01-01T00:00:00Z")),
+                    ]),
+                ),
+            ]);
+            let mso_wrapped = cbor_tag(24, &cbor_bytes(&mso));
+            let prot = cbor_map(&[(cbor_uint(1), cbor_neg(-7))]);
+            let issuer_sig = ds
+                .sign(&cbor_array(&[
+                    cbor_text("Signature1"),
+                    cbor_bytes(&prot),
+                    cbor_bytes(&[]),
+                    cbor_bytes(&mso_wrapped),
+                ]))
+                .unwrap();
+            let issuer_auth = cbor_tag(
+                18,
+                &cbor_array(&[
+                    cbor_bytes(&prot),
+                    cbor_map(&[(cbor_uint(33), cbor_bytes(&ds_der))]),
+                    cbor_bytes(&mso_wrapped),
+                    cbor_bytes(&issuer_sig),
+                ]),
+            );
+            let dev_ns = cbor_tag(24, &cbor_bytes(&cbor_map(&[])));
+            let dev_auth_payload = cbor_tag(
+                24,
+                &cbor_bytes(&cbor_array(&[
+                    cbor_text("DeviceAuthentication"),
+                    transcript.to_vec(),
+                    cbor_text("org.iso.18013.5.1.mDL"),
+                    dev_ns.clone(),
+                ])),
+            );
+            let dev_sig = device
+                .sign(&cbor_array(&[
+                    cbor_text("Signature1"),
+                    cbor_bytes(&prot),
+                    cbor_bytes(&[]),
+                    cbor_bytes(&dev_auth_payload),
+                ]))
+                .unwrap();
+            let device_sig = cbor_tag(
+                18,
+                &cbor_array(&[
+                    cbor_bytes(&prot),
+                    cbor_map(&[]),
+                    vec![0xf6],
+                    cbor_bytes(&dev_sig),
+                ]),
+            );
+            cbor_map(&[
+                (cbor_text("version"), cbor_text("1.0")),
+                (
+                    cbor_text("documents"),
+                    cbor_array(&[cbor_map(&[
+                        (cbor_text("docType"), cbor_text("org.iso.18013.5.1.mDL")),
+                        (
+                            cbor_text("issuerSigned"),
+                            cbor_map(&[
+                                (
+                                    cbor_text("nameSpaces"),
+                                    cbor_map(&[(
+                                        cbor_text("org.iso.18013.5.1"),
+                                        cbor_array(&[item]),
+                                    )]),
+                                ),
+                                (cbor_text("issuerAuth"), issuer_auth),
+                            ]),
+                        ),
+                        (
+                            cbor_text("deviceSigned"),
+                            cbor_map(&[
+                                (cbor_text("nameSpaces"), dev_ns),
+                                (
+                                    cbor_text("deviceAuth"),
+                                    cbor_map(&[(cbor_text("deviceSignature"), device_sig)]),
+                                ),
+                            ]),
+                        ),
+                    ])]),
+                ),
+            ])
+        };
+
+        let tp = jwk_thumbprint_sha256(&session.ephemeral_jwe_key.public_jwk).unwrap();
+        let t_enc = build_oid4vp_session_transcript(
+            &session.client_id,
+            &session.bound_nonce,
+            Some(&tp),
+            &session.expected_origin,
+        )
+        .unwrap();
+        let dr_enc = build_dr(&t_enc);
+        let jwe_json = encrypt_jwe_compact_ecdh_es(
+            &session.ephemeral_jwe_key.public_jwk,
+            serde_json::json!({
+                "vp_token": { "mdl": [Base64UrlUnpadded::encode_string(&dr_enc)] }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let resp_payload = Oid4vpResponsePayload {
+            protocol: "openid4vp-v1-signed".into(),
+            credential_json: serde_json::json!({ "data": { "response": jwe_json } }).to_string(),
+        };
+        client
+            .send_oid4vp_response(&holder, &verifier.key_hash().unwrap(), &resp_payload)
+            .await
+            .unwrap();
+
+        let docs = SendClient::verify_oid4vp_session_response_with_iaca_roots(
+            &mut session,
+            holder.signing.did.as_str(),
+            &resp_payload,
+            std::slice::from_ref(&iaca_der),
+            "mdl",
+            1_780_272_000,
+            Some("2026-06-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(docs.len(), 1);
+
+        // Also test raw CBOR JWE, unencrypted string vp_token, and malformed credential_json
+        let mut session2 = Oid4vpVerifierSession::create(
+            "client-sess-2",
+            verifier.signing.did.as_str(),
+            holder.signing.did.as_str(),
+            "https://verifier.example",
+            verifier.signing.did.as_str(),
+            "ccdd22",
+            claims,
+            None,
+            now + 600,
+        )
+        .unwrap();
+        let t_plain = build_oid4vp_session_transcript(
+            &session2.client_id,
+            &session2.bound_nonce,
+            None,
+            &session2.expected_origin,
+        )
+        .unwrap();
+        let dr_plain = build_dr(&t_plain);
+        let plain_resp = Oid4vpResponsePayload {
+            protocol: "openid4vp-v1-unsigned".into(),
+            credential_json: serde_json::json!({
+                "data": { "vp_token": { "mdl": Base64UrlUnpadded::encode_string(&dr_plain) } }
+            })
+            .to_string(),
+        };
+        let docs2 = SendClient::verify_oid4vp_session_response_with_iaca_roots(
+            &mut session2,
+            holder.signing.did.as_str(),
+            &plain_resp,
+            &[iaca_der],
+            "mdl",
+            1_780_272_000,
+            Some("2026-06-01T00:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(docs2.len(), 1);
+
+        let jwe_raw =
+            encrypt_jwe_compact_ecdh_es(&session2.ephemeral_jwe_key.public_jwk, b"raw-cbor")
+                .unwrap();
+        assert_eq!(
+            SendClient::extract_oid4vp_device_response_cbor(
+                &serde_json::json!({"data":{"response": jwe_raw}}).to_string(),
+                &session2,
+                "mdl"
+            )
+            .unwrap(),
+            b"raw-cbor"
+        );
+        assert!(SendClient::extract_oid4vp_device_response_cbor("{}", &session2, "mdl").is_err());
+        assert!(
+            SendClient::extract_oid4vp_device_response_cbor(r#"{"data":{}}"#, &session2, "mdl")
+                .is_err()
+        );
+        assert!(
+            SendClient::extract_oid4vp_device_response_cbor(
+                r#"{"data":{"vp_token":{"mdl":"!!!"}}}"#,
+                &session2,
+                "mdl"
+            )
+            .is_err()
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn client_receipts_key_succession_delegated_send_and_relay_tofu() {
+        use send_crypto::cose::sign_key_succession;
+        use send_crypto::delegation::{compute_delegation_digest, issue_delegation_credential};
+        use send_types::{ActorClaim, ActorType, DelegationConstraints, ManifestSigningKey};
+
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_base = format!("http://{}/api/delivery/v1", listener.local_addr().unwrap());
+        let state = AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: relay_base.clone(),
+            blind_read_token: None,
+            notification_hosts: Default::default(),
+        };
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let client = SendClient::new(&relay_base);
+        let principal = IdentityBundle::generate().unwrap();
+        let principal_next = IdentityBundle::generate().unwrap();
+        let agent = IdentityBundle::generate().unwrap();
+        let recipient = IdentityBundle::generate().unwrap();
+
+        let now = now_sec();
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: principal.signing.did.clone(),
+                seq: 1,
+                updated_at: now,
+                expires_at: now + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: principal.encryption.id().into(),
+                    alg: principal.encryption.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: principal.encryption.public_jwk().clone(),
+                }],
+                signing_keys: vec![ManifestSigningKey {
+                    id: "#agent-send".into(),
+                    alg: "ES256".into(),
+                    public_key_jwk: agent.signing.public_jwk.clone(),
+                    expires_at: Some(now + 3600),
+                    actor_type: Some(ActorType::AiAgent),
+                    actor_did: Some(agent.signing.did.clone()),
+                    agent_label: Some("sender-bot".into()),
+                    scopes: Some(vec![DelegationScope::EnvelopeSend]),
+                }],
+                successor: None,
+                submission_policy: None,
+                relays: vec![RelayEndpoint {
+                    priority: 1,
+                    url: relay_base.clone(),
+                    provider: "custom".into(),
+                }],
+                proof: None,
+            },
+            &principal.signing,
+        )
+        .unwrap();
+        client.publish_signed_manifest(&manifest).await.unwrap();
+        client.publish_manifest(&recipient, 1).await.unwrap();
+
+        let vc = issue_delegation_credential(
+            &principal.signing,
+            send_types::AgentDelegationSubject {
+                id: agent.signing.did.clone(),
+                principal_did: principal.signing.did.clone(),
+                signing_key_id: "#agent-send".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "sender-bot".into(),
+                scopes: vec![DelegationScope::EnvelopeSend],
+                constraints: Some(DelegationConstraints::default()),
+                min_manifest_seq: Some(1),
+                parent_delegation: None,
+            },
+            None,
+            now_ms() - 1000,
+            now_ms() + 3_600_000,
+        )
+        .unwrap();
+        let vc_digest = compute_delegation_digest(&vc).unwrap();
+        let sess = client
+            .exchange_delegated_session(
+                &agent.signing,
+                &principal.signing.did,
+                &vc,
+                Some(&[DelegationScope::EnvelopeSend]),
+            )
+            .await
+            .unwrap();
+
+        // send_delegated_payload + get_receipts
+        let del_payload = DeliveryPayload {
+            kind: "text".into(),
+            filename: None,
+            body: DeliveryBody::Text {
+                text: "delegated hello".into(),
+            },
+            call_id: None,
+            expires_at: None,
+            act: Some(ActorClaim {
+                actor_did: agent.signing.did.clone(),
+                actor_type: ActorType::AiAgent,
+                on_behalf_of: principal.signing.did.clone(),
+                signing_key_id: "#agent-send".into(),
+                delegation_digest: vc_digest,
+                delegation_vc: Some(vc),
+                human_approval: None,
+                runtime: None,
+            }),
+        };
+        let signer = DelegatedSigner {
+            principal_did: &principal.signing.did,
+            signing_key_id: "#agent-send",
+            signing_key: &agent.signing,
+        };
+        let sent = client
+            .send_delegated_payload(
+                &sess.token,
+                &signer,
+                &recipient.key_hash().unwrap(),
+                &del_payload,
+                "text/plain",
+            )
+            .await
+            .unwrap();
+        assert!(sent.submission_receipt.is_some());
+
+        client
+            .ack_envelope(&recipient, &sent.envelope_id)
+            .await
+            .unwrap();
+        let receipts = client
+            .get_receipts(&recipient.signing, &sent.envelope_id)
+            .await
+            .unwrap();
+        assert!(receipts.is_object());
+
+        // Build KeySuccessionCert for TofuVault error-branch verification
+        let cert = sign_key_succession(&principal.signing, &principal_next.signing, now).unwrap();
+
+        // resolve_with_tofu via relay alias + TofuVault unencrypted save/load + error branches
+        client
+            .bind_alias(&recipient, "local:recip-tofu", Some("Recip"))
+            .await
+            .unwrap();
+        let mut vault = TofuVault::new();
+        let entry = client
+            .resolve_with_tofu(&mut vault, "local:recip-tofu")
+            .await
+            .unwrap();
+        assert_eq!(entry.did, recipient.signing.did);
+
+        let dir = std::env::temp_dir().join(format!("sorane_tofu_plain_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpath = dir.join("tofu.json");
+        vault.save_to_file(&vpath).unwrap();
+        let loaded = TofuVault::load_from_file(&vpath).unwrap();
+        assert_eq!(
+            loaded.get("local:recip-tofu").unwrap().did,
+            recipient.signing.did
+        );
+        // apply_key_succession error paths: missing alias and mismatched old_did
+        assert!(vault.apply_key_succession("unknown", &cert).is_err());
+        assert!(matches!(
+            vault.apply_key_succession("local:recip-tofu", &cert),
+            Err(ClientError::TofuKeyMismatch { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // send_inline roundtrip
+        let inline = client
+            .send_inline(
+                &principal,
+                &recipient.key_hash().unwrap(),
+                b"inline-data",
+                Some("f.bin"),
+                "application/octet-stream",
+            )
+            .await
+            .unwrap();
+        let inbox = client.fetch_inbox(&recipient).await.unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].envelope_id, inline.envelope_id);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn client_mock_http_fallback_blobs_pagination_and_error_paths() {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::get, routing::post};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let alice = IdentityBundle::generate().unwrap();
+        let bob = IdentityBundle::generate().unwrap();
+        let bob_kh = bob.key_hash().unwrap();
+
+        // Prepare single-blob (NIST AES-256-GCM vector: key=0^32, iv=0^12, pt=empty) and chunked-blob ciphertexts
+        let single_ct = hex::decode("530f8afbc74536b9a963b4f1c4cb738b").unwrap();
+        let single_blob_id: [u8; 32] = Sha256::digest(&single_ct).into();
+        let empty_plain_sha: [u8; 32] = Sha256::digest(b"").into();
+        let single_ref = BlobRef {
+            blob_id: send_types::BlobId(send_types::Digest32::from_bytes(single_blob_id)),
+            cipher_sha256: None,
+            plain_sha256: send_types::PlainSha256(send_types::Digest32::from_bytes(
+                empty_plain_sha,
+            )),
+            blob_key: Base64UrlUnpadded::encode_string(&[0u8; 32]),
+            blob_iv: Base64UrlUnpadded::encode_string(&[0u8; 12]),
+            filename: "single.txt".into(),
+            mime_type: "text/plain".into(),
+            size: 0,
+            chunk_size: None,
+            chunk_count: None,
+            hosting_mode: None,
+            blob_url: None,
+        };
+        let (chunked_ref, chunk_list) = encrypt_blob_2pass(
+            &[b"part-a-", b"part-b"],
+            "doc-chunked",
+            "two.bin",
+            "application/octet-stream",
+            7,
+        )
+        .unwrap();
+        let chunked_ct: Vec<u8> = chunk_list.into_iter().flatten().collect();
+
+        // Prepare two sealed envelopes for multi-page inbox pagination
+        let bob_manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: bob.signing.did.clone(),
+                seq: 1,
+                updated_at: now_sec(),
+                expires_at: now_sec() + 3600,
+                encryption_keys: vec![ManifestEncryptionKey {
+                    id: bob.encryption.id().into(),
+                    alg: bob.encryption.alg_name().into(),
+                    status: None,
+                    decrypt_only_until: None,
+                    holder_label: None,
+                    role: None,
+                    public_key_jwk: bob.encryption.public_jwk().clone(),
+                }],
+                signing_keys: vec![],
+                successor: None,
+                submission_policy: None,
+                relays: vec![],
+                proof: None,
+            },
+            &bob.signing,
+        )
+        .unwrap();
+        let make_env = |msg: &str| {
+            let payload = DeliveryPayload {
+                kind: "text".into(),
+                filename: None,
+                body: DeliveryBody::Text { text: msg.into() },
+                call_id: None,
+                expires_at: None,
+                act: None,
+            };
+            seal_delivery_envelope(
+                &alice.signing,
+                &bob_manifest,
+                "doc-p",
+                "text/plain",
+                &payload,
+                None,
+                now_sec(),
+            )
+            .unwrap()
+        };
+        let (eid1, env1) = make_env("page-1");
+        let (eid2, env2) = make_env("page-2");
+        let single_id = single_ref.blob_id.to_string();
+        let chunked_id = chunked_ref.blob_id.to_string();
+        let loop_calls = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new()
+            .route(
+                "/api/delivery/v1/challenge",
+                get(|| async { Json(serde_json::json!({"nonce": "mock-n"})) }),
+            )
+            .route(
+                "/api/delivery/v1/blobs/{id}/presign-download",
+                get({
+                    let single_id = single_id.clone();
+                    let chunked_id = chunked_id.clone();
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let single_id = single_id.clone();
+                        let chunked_id = chunked_id.clone();
+                        async move {
+                            if id == single_id {
+                                StatusCode::NOT_FOUND.into_response()
+                            } else if id == chunked_id {
+                                StatusCode::NOT_IMPLEMENTED.into_response()
+                            } else {
+                                (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/delivery/v1/blobs/{id}",
+                get({
+                    let single_id = single_id.clone();
+                    let single_ct = single_ct.clone();
+                    let chunked_ct = chunked_ct.clone();
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let single_id = single_id.clone();
+                        let single_ct = single_ct.clone();
+                        let chunked_ct = chunked_ct.clone();
+                        async move {
+                            if id == single_id {
+                                single_ct.into_response()
+                            } else {
+                                chunked_ct.into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/delivery/v1/inbox",
+                get({
+                    let env1_s = format!("sdd1:{}", Base64UrlUnpadded::encode_string(&env1));
+                    let env2_s = format!("sdd1:{}", Base64UrlUnpadded::encode_string(&env2));
+                    let eid1_s = eid1.to_string();
+                    let eid2_s = eid2.to_string();
+                    let loop_calls = loop_calls.clone();
+                    move |Query(q): Query<HashMap<String, String>>| {
+                        let env1_s = env1_s.clone();
+                        let env2_s = env2_s.clone();
+                        let eid1_s = eid1_s.clone();
+                        let eid2_s = eid2_s.clone();
+                        let loop_calls = loop_calls.clone();
+                        async move {
+                            if let Some(c) = q.get("cursor") {
+                                if c == "page2" {
+                                    return Json(serde_json::json!({
+                                        "items": [{"envelope_id": eid2_s, "envelope": env2_s, "received_at": 2}],
+                                        "next_cursor": null
+                                    }));
+                                }
+                                // Repeated cursor triggers loop guard
+                                return Json(serde_json::json!({
+                                    "items": [],
+                                    "next_cursor": "stuck"
+                                }));
+                            }
+                            let n = loop_calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 || n == 1 {
+                                Json(serde_json::json!({
+                                    "items": [{"envelope_id": eid1_s, "envelope": env1_s, "received_at": 1}],
+                                    "next_cursor": "page2"
+                                }))
+                            } else {
+                                Json(serde_json::json!({
+                                    "items": [],
+                                    "next_cursor": "stuck"
+                                }))
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/delivery/v1/manifests/{kh}",
+                get({
+                    let m = bob_manifest.clone();
+                    move || {
+                        let m = m.clone();
+                        async move { Json(m) }
+                    }
+                })
+                .put(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "put-err") }),
+            )
+            .route(
+                "/api/delivery/v1/submit",
+                post(|| async { (StatusCode::BAD_GATEWAY, "submit-err") }),
+            )
+            .route(
+                "/api/delivery/v1/aliases/resolve",
+                get(|| async { (StatusCode::NOT_FOUND, "no-alias") }),
+            )
+            .route(
+                "/api/delivery/v1/aliases/bind",
+                post(|| async { (StatusCode::CONFLICT, "taken") }),
+            )
+            .route(
+                "/api/delivery/v1/inbox/ack",
+                post(|| async { (StatusCode::FORBIDDEN, "denied") }),
+            )
+            .route(
+                "/api/delivery/v1/receipts/{eid}",
+                get(|| async { (StatusCode::NOT_FOUND, "none") }),
+            )
+            .route(
+                "/api/delivery/v1/manifests/{kh}/succeed",
+                post({
+                    let alice_kh = alice.key_hash().unwrap().to_string();
+                    move |axum::extract::Path(kh): axum::extract::Path<String>| {
+                        let alice_kh = alice_kh.clone();
+                        async move {
+                            if kh == alice_kh {
+                                Json(serde_json::json!({"ok": true})).into_response()
+                            } else {
+                                (StatusCode::BAD_REQUEST, "bad-cert").into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/bad-wk",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "wk-err") }),
+            )
+            .route(
+                "/empty-wf",
+                get(|| async {
+                    Json(WebFingerResponse {
+                        subject: "acct:x@y".into(),
+                        aliases: vec![],
+                        links: vec![],
+                    })
+                }),
+            )
+            .route(
+                "/_matrix/client/v3/profile/@wrong:ex/dev.sorane.send.endpoint",
+                get(|| async { (StatusCode::NOT_FOUND, "missing") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/api/delivery/v1");
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SendClient::new(&base);
+
+        // 1. RelayHosted fallback 404 (single blob) & 501 (chunked blob) + 500 error
+        let plain_single = client
+            .download_blob_from_ref(&bob, &single_ref, "doc", None, TrustLevel::SelfAsserted)
+            .await
+            .unwrap();
+        assert!(plain_single.is_empty());
+
+        let plain_chunked = client
+            .download_blob_from_ref(
+                &bob,
+                &chunked_ref,
+                "doc-chunked",
+                None,
+                TrustLevel::SelfAsserted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_chunked, b"part-a-part-b");
+
+        let mut bad_blob = single_ref.clone();
+        bad_blob.blob_id = send_types::BlobId(send_types::Digest32::from_bytes([0xff; 32]));
+        assert!(matches!(
+            client
+                .download_blob_from_ref(&bob, &bad_blob, "doc", None, TrustLevel::SelfAsserted)
+                .await,
+            Err(ClientError::RelayStatus { status: 500, .. })
+        ));
+
+        // SenderHosted missing blob_url
+        let mut missing_url = single_ref;
+        missing_url.hosting_mode = Some(BlobHostingMode::SenderHosted);
+        missing_url.blob_url = None;
+        assert!(matches!(
+            client
+                .download_blob_from_ref(&bob, &missing_url, "doc", None, TrustLevel::SelfAsserted)
+                .await,
+            Err(ClientError::Malformed(_))
+        ));
+
+        // 2. Multi-page inbox pagination (both auth & bearer token) + cursor loop guard
+        let page_items = client.fetch_inbox(&bob).await.unwrap();
+        assert_eq!(page_items.len(), 2);
+        let tok_items = client
+            .fetch_inbox_with_token("tok", &bob.encryption, &bob.signing.did)
+            .await
+            .unwrap();
+        assert_eq!(tok_items.len(), 2);
+        // 3rd call hits repeated cursor -> Malformed
+        assert!(matches!(
+            client.fetch_inbox(&bob).await,
+            Err(ClientError::Malformed(_))
+        ));
+
+        // 3. get_manifest subject_did key_hash mismatch (asked for alice's key_hash, got bob's)
+        assert!(matches!(
+            client.get_manifest(&alice.key_hash().unwrap()).await,
+            Err(ClientError::Malformed(_))
+        ));
+
+        // 4. Empty relays fallback in send_payload + RelayStatus 502 error
+        assert!(matches!(
+            client.send_text(&alice, &bob_kh, "fail").await,
+            Err(ClientError::RelayStatus { status: 502, .. })
+        ));
+
+        // 5. Error status coverage across client endpoints
+        assert!(matches!(
+            client.publish_manifest(&alice, 1).await,
+            Err(ClientError::RelayStatus { status: 500, .. })
+        ));
+        assert!(matches!(
+            client.publish_signed_manifest(&bob_manifest).await,
+            Err(ClientError::RelayStatus { status: 500, .. })
+        ));
+        assert!(matches!(
+            client.resolve_alias("missing", Some("tok")).await,
+            Err(ClientError::RelayStatus { status: 404, .. })
+        ));
+        assert!(matches!(
+            client.bind_alias(&alice, "taken", None).await,
+            Err(ClientError::RelayStatus { status: 409, .. })
+        ));
+        assert!(matches!(
+            client.ack_envelope(&bob, &eid1).await,
+            Err(ClientError::RelayStatus { status: 403, .. })
+        ));
+        assert!(matches!(
+            client.get_receipts(&bob.signing, &eid1).await,
+            Err(ClientError::RelayStatus { status: 404, .. })
+        ));
+        let cert = send_crypto::cose::sign_key_succession(&alice.signing, &bob.signing, now_sec())
+            .unwrap();
+        let succ_ok = client
+            .submit_key_succession(&alice.signing, &cert)
+            .await
+            .unwrap();
+        assert_eq!(succ_ok["ok"], true);
+        assert!(matches!(
+            client.submit_key_succession(&bob.signing, &cert).await,
+            Err(ClientError::RelayStatus { status: 400, .. })
+        ));
+
+        // 6. Discovery & SendUri validation error branches
+        assert!(matches!(
+            client
+                .fetch_and_verify_well_known_url(&format!("http://{addr}/bad-wk"))
+                .await,
+            Err(ClientError::RelayStatus { status: 500, .. })
+        ));
+        assert!(matches!(
+            client
+                .fetch_webfinger_from_url(&format!("http://{addr}/empty-wf"), false)
+                .await,
+            Err(ClientError::Malformed(_))
+        ));
+        assert!(matches!(
+            client.resolve_webfinger("not-an-acct").await,
+            Err(ClientError::Malformed(_))
+        ));
+        assert!(matches!(
+            client.resolve_webfinger("acct:bob@127.0.0.1").await,
+            Err(ClientError::Malformed(_))
+        ));
+        assert!(matches!(
+            client.resolve_matrix_id("no-at-sign").await,
+            Err(ClientError::Malformed(_))
+        ));
+        assert!(matches!(
+            client.resolve_matrix_id("@no-colon").await,
+            Err(ClientError::Malformed(_))
+        ));
+        assert!(matches!(
+            client
+                .fetch_and_verify_matrix_profile(&format!("http://{addr}"), "@wrong:ex")
+                .await,
+            Err(ClientError::RelayStatus { status: 404, .. })
+        ));
+
+        let mut vault = TofuVault::new();
+        // SendUri without did -> Malformed; wrong did for key_hash -> Crypto; empty relays -> default
+        let uri_no_did = SendUri {
+            key_hash: bob_kh,
+            did: None,
+            relays: vec![],
+            display_name: None,
+        }
+        .format();
+        assert!(matches!(
+            client.resolve_send_uri(&mut vault, &uri_no_did),
+            Err(ClientError::Malformed(_))
+        ));
+        let uri_wrong_did = SendUri {
+            key_hash: bob_kh,
+            did: Some(alice.signing.did.clone()),
+            relays: vec![],
+            display_name: None,
+        }
+        .format();
+        assert!(matches!(
+            client.resolve_send_uri(&mut vault, &uri_wrong_did),
+            Err(ClientError::Crypto(_))
+        ));
+        let uri_default_relays = SendUri {
+            key_hash: bob_kh,
+            did: Some(bob.signing.did.clone()),
+            relays: vec![],
+            display_name: None,
+        }
+        .format();
+        let default_entry = client
+            .resolve_send_uri(&mut vault, &uri_default_relays)
+            .unwrap();
+        assert_eq!(default_entry.relays[0].url, "https://send.sorane.dev");
+
+        srv.abort();
+    }
 }

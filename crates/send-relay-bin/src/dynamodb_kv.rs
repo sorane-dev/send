@@ -29,59 +29,31 @@ pub struct DynamoDbKvConfig {
 
 impl DynamoDbKvConfig {
     pub fn from_env() -> Option<Self> {
-        let table_env = std::env::var("DYNAMODB_TABLE")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let endpoint_env = std::env::var("DYNAMODB_ENDPOINT")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let non_empty = |k: &str| get(k).filter(|s| !s.trim().is_empty());
+        let table_env = non_empty("DYNAMODB_TABLE");
+        let endpoint_env = non_empty("DYNAMODB_ENDPOINT");
         if table_env.is_none() && endpoint_env.is_none() {
             return None;
         }
         let table_name = table_env.unwrap_or_else(|| "sdd_kv".into());
-        let region = std::env::var("DYNAMODB_REGION")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_REGION")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| {
-                std::env::var("AWS_DEFAULT_REGION")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
+        let region = non_empty("DYNAMODB_REGION")
+            .or_else(|| non_empty("AWS_REGION"))
+            .or_else(|| non_empty("AWS_DEFAULT_REGION"))
             .unwrap_or_else(|| "us-east-1".into());
         let endpoint = endpoint_env
             .unwrap_or_else(|| format!("https://dynamodb.{region}.amazonaws.com"))
             .trim_end_matches('/')
             .to_owned();
 
-        let ak = std::env::var("DYNAMODB_ACCESS_KEY_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_ACCESS_KEY_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        let sk = std::env::var("DYNAMODB_SECRET_ACCESS_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_SECRET_ACCESS_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
-        let session_token = std::env::var("DYNAMODB_SESSION_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_SESSION_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let ak = non_empty("DYNAMODB_ACCESS_KEY_ID").or_else(|| non_empty("AWS_ACCESS_KEY_ID"));
+        let sk =
+            non_empty("DYNAMODB_SECRET_ACCESS_KEY").or_else(|| non_empty("AWS_SECRET_ACCESS_KEY"));
+        let session_token =
+            non_empty("DYNAMODB_SESSION_TOKEN").or_else(|| non_empty("AWS_SESSION_TOKEN"));
 
         let static_credentials = match (ak, sk) {
             (Some(access_key_id), Some(secret_access_key)) => Some(AwsSigV4Credentials {
@@ -92,24 +64,17 @@ impl DynamoDbKvConfig {
             _ => None,
         };
 
-        let container_credentials_uri = std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|rel| {
-                        if rel.starts_with('/') {
-                            format!("http://169.254.170.2{rel}")
-                        } else {
-                            format!("http://169.254.170.2/{rel}")
-                        }
-                    })
+        let container_credentials_uri =
+            non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI").or_else(|| {
+                non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").map(|rel| {
+                    if rel.starts_with('/') {
+                        format!("http://169.254.170.2{rel}")
+                    } else {
+                        format!("http://169.254.170.2/{rel}")
+                    }
+                })
             });
-        let container_auth_token = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let container_auth_token = non_empty("AWS_CONTAINER_AUTHORIZATION_TOKEN");
 
         Some(Self {
             table_name: table_name.trim().to_owned(),
@@ -986,5 +951,439 @@ mod tests {
         assert!(kv.delete_if_rev("p#1", "01", 1).await.unwrap());
         assert!(kv.delete("p#1", "03").await.unwrap());
         assert!(!kv.delete("p#1", "03").await.unwrap());
+    }
+
+    #[test]
+    fn dynamodb_config_from_lookup_and_decode_item_edge_cases() {
+        // Neither table nor endpoint -> None
+        assert!(DynamoDbKvConfig::from_lookup(|_| None).is_none());
+
+        // Table only -> defaults
+        let cfg1 = DynamoDbKvConfig::from_lookup(|k| match k {
+            "DYNAMODB_TABLE" => Some(" my_tbl ".into()),
+            "AWS_DEFAULT_REGION" => Some("eu-west-1".into()),
+            "AWS_ACCESS_KEY_ID" => Some("AK1".into()),
+            "AWS_SECRET_ACCESS_KEY" => Some("SK1".into()),
+            "AWS_SESSION_TOKEN" => Some("TOK1".into()),
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" => Some("v2/credentials/abc".into()),
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN" => Some("Bearer ctok".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg1.table_name, "my_tbl");
+        assert_eq!(cfg1.region, "eu-west-1");
+        assert_eq!(cfg1.endpoint, "https://dynamodb.eu-west-1.amazonaws.com");
+        let sc = cfg1.static_credentials.unwrap();
+        assert_eq!(sc.access_key_id, "AK1");
+        assert_eq!(sc.secret_access_key, "SK1");
+        assert_eq!(sc.session_token.as_deref(), Some("TOK1"));
+        assert_eq!(
+            cfg1.container_credentials_uri.as_deref(),
+            Some("http://169.254.170.2/v2/credentials/abc")
+        );
+        assert_eq!(cfg1.container_auth_token.as_deref(), Some("Bearer ctok"));
+
+        // Endpoint only with leading-slash relative URI & DYNAMODB_* overrides
+        let cfg2 = DynamoDbKvConfig::from_lookup(|k| match k {
+            "DYNAMODB_ENDPOINT" => Some("http://localhost:8000///".into()),
+            "DYNAMODB_REGION" => Some("ap-northeast-1".into()),
+            "AWS_REGION" => Some("us-west-2".into()),
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" => Some("/v2/credentials/def".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg2.table_name, "sdd_kv");
+        assert_eq!(cfg2.region, "ap-northeast-1");
+        assert_eq!(cfg2.endpoint, "http://localhost:8000");
+        assert!(cfg2.static_credentials.is_none());
+        assert_eq!(
+            cfg2.container_credentials_uri.as_deref(),
+            Some("http://169.254.170.2/v2/credentials/def")
+        );
+
+        // Full container URI & AWS_REGION fallback
+        let cfg3 = DynamoDbKvConfig::from_lookup(|k| match k {
+            "DYNAMODB_TABLE" => Some("t".into()),
+            "AWS_REGION" => Some("us-west-2".into()),
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI" => Some("http://127.0.0.1:9999/creds".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg3.region, "us-west-2");
+        assert_eq!(
+            cfg3.container_credentials_uri.as_deref(),
+            Some("http://127.0.0.1:9999/creds")
+        );
+
+        // decode_item rejects rev=0, non-object, and missing required fields
+        assert!(decode_item(&json!(null)).is_none());
+        assert!(
+            decode_item(&json!({
+                "pk": { "S": "a" },
+                "sk": { "S": "b" },
+                "rev": { "N": "0" },
+                "val": { "S": "x" }
+            }))
+            .is_none()
+        );
+        assert!(decode_item(&json!({ "pk": { "S": "a" } })).is_none());
+        let no_ttl = decode_item(&json!({
+            "pk": { "S": "a" },
+            "sk": { "S": "b" },
+            "rev": { "N": "2" },
+            "val": { "S": "x" }
+        }))
+        .unwrap();
+        assert!(no_ttl.expires_at_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamodb_container_credentials_fetch_cache_and_errors() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ok = calls.clone();
+        let app = Router::new()
+            .route(
+                "/ok",
+                get(move |headers: HeaderMap| {
+                    let c = calls_ok.clone();
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer container-tok")
+                        );
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "AccessKeyId": "AKIACONTAINER",
+                                "SecretAccessKey": "SECRETCONTAINER",
+                                "Token": "SESSIONTOK"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/err500",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/missing-ak",
+                get(|| async { Json(json!({ "SecretAccessKey": "S" })) }),
+            )
+            .route(
+                "/missing-sk",
+                get(|| async { Json(json!({ "AccessKeyId": "A" })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mk_backend = |path: &str| {
+            DynamoDbKvBackend::new(DynamoDbKvConfig {
+                table_name: "t".into(),
+                region: "us-east-1".into(),
+                endpoint: format!("http://{addr}"),
+                static_credentials: None,
+                container_credentials_uri: Some(format!("http://{addr}{path}")),
+                container_auth_token: Some("Bearer container-tok".into()),
+            })
+            .unwrap()
+        };
+
+        let ok_kv = mk_backend("/ok");
+        let c1 = ok_kv.credentials().await.unwrap();
+        let c2 = ok_kv.credentials().await.unwrap();
+        assert_eq!(c1.access_key_id, "AKIACONTAINER");
+        assert_eq!(c2.session_token.as_deref(), Some("SESSIONTOK"));
+        // Second call hit the in-memory credential cache
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(mk_backend("/err500").credentials().await.is_err());
+        assert!(mk_backend("/missing-ak").credentials().await.is_err());
+        assert!(mk_backend("/missing-sk").credentials().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dynamodb_errors_pagination_range_modes_and_cas_retry_exhaustion() {
+        #[derive(Clone, Default)]
+        struct FaultState {
+            mode: Arc<std::sync::Mutex<String>>,
+            table: MockTable,
+        }
+
+        async fn fault_handler(
+            State(st): State<FaultState>,
+            headers: HeaderMap,
+            raw_body: String,
+        ) -> (StatusCode, Json<Value>) {
+            let mode = st.mode.lock().unwrap().clone();
+            match mode.as_str() {
+                "http500" => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "__type": "InternalServerError", "message": "boom" })),
+                    );
+                }
+                "throttle400" => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "__type": "ProvisionedThroughputExceededException" })),
+                    );
+                }
+                "always_cond_fail" => {
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim_start_matches(DYNAMO_TARGET_PREFIX);
+                    if action == "PutItem" || action == "UpdateItem" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "__type": "ConditionalCheckFailedException" })),
+                        );
+                    }
+                }
+                "paged_query" => {
+                    let body: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                    let action = headers
+                        .get("x-amz-target")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim_start_matches(DYNAMO_TARGET_PREFIX);
+                    if action == "Query" {
+                        let start_idx: usize = body
+                            .get("ExclusiveStartKey")
+                            .and_then(|k| k["sk"]["S"].as_str())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        // Page 0: malformed item + expired item + live "01"
+                        // Page 1: live "02" + live "03"
+                        return if start_idx == 0 {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "Items": [
+                                        { "pk": { "S": "pg" }, "sk": { "S": "bad" }, "rev": { "N": "0" }, "val": { "S": "x" } },
+                                        { "pk": { "S": "pg" }, "sk": { "S": "00" }, "rev": { "N": "1" }, "val": { "S": "expired" }, "expires_at_ms": { "N": "500" } },
+                                        { "pk": { "S": "pg" }, "sk": { "S": "01" }, "rev": { "N": "1" }, "val": { "S": "first" } }
+                                    ],
+                                    "LastEvaluatedKey": { "pk": { "S": "pg" }, "sk": { "S": "1" } }
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "Items": [
+                                        { "pk": { "S": "pg" }, "sk": { "S": "02" }, "rev": { "N": "1" }, "val": { "S": "second" } },
+                                        { "pk": { "S": "pg" }, "sk": { "S": "03" }, "rev": { "N": "1" }, "val": { "S": "third" } }
+                                    ]
+                                })),
+                            )
+                        };
+                    }
+                }
+                _ => {}
+            }
+            mock_dynamo_handler(State(st.table), headers, raw_body).await
+        }
+
+        let fault_state = FaultState::default();
+        let app = Router::new()
+            .route("/", post(fault_handler))
+            .with_state(fault_state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let kv = DynamoDbKvBackend::new(DynamoDbKvConfig {
+            table_name: "sdd_kv".into(),
+            region: "us-east-1".into(),
+            endpoint: format!("http://{addr}"),
+            static_credentials: Some(AwsSigV4Credentials {
+                access_key_id: "AKIATEST".into(),
+                secret_access_key: "SECRETTEST".into(),
+                session_token: None,
+            }),
+            container_credentials_uri: None,
+            container_auth_token: None,
+        })
+        .unwrap();
+
+        // 1. Compare-and-swap rev=0 delegates to put_if_absent, plus SET expires_at_ms & expired get_and_delete
+        assert!(
+            kv.compare_and_swap("cas", "_", 0, "v1", 1000, Some(2000))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.compare_and_swap("cas", "_", 0, "v2", 1500, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.compare_and_swap("cas", "_", 1, "v2", 1500, Some(2500))
+                .await
+                .unwrap()
+        );
+        assert!(kv.get_and_delete("cas", "_", 3000).await.unwrap().is_none());
+
+        // 2. All query_range Lower/Upper bound combinations
+        for (sk, val) in [("01", "a"), ("02", "b"), ("03", "c"), ("04", "d")] {
+            assert!(kv.put_if_absent("rng", sk, val, 1000, None).await.unwrap());
+        }
+        // None / None
+        let all = kv
+            .query_range("rng", &KvRangeOptions::ascending(10), 1000)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        // None / Some(lte)
+        let up_to = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: None,
+                    gt_sk: None,
+                    lte_sk: Some("02".into()),
+                    ascending: true,
+                    limit: 10,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_to.len(), 2);
+        // gte_sk + gt_sk where gt >= gte (picks Gt) and with lte_sk (ascending stopped_early & descending skip)
+        let gt_lte_asc = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: Some("01".into()),
+                    gt_sk: Some("01".into()),
+                    lte_sk: Some("02".into()),
+                    ascending: true,
+                    limit: 10,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gt_lte_asc.len(), 1);
+        assert_eq!(gt_lte_asc[0].sk, "02");
+
+        let gt_lte_desc = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: None,
+                    gt_sk: Some("01".into()),
+                    lte_sk: Some("02".into()),
+                    ascending: false,
+                    limit: 10,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gt_lte_desc.len(), 1);
+        assert_eq!(gt_lte_desc[0].sk, "02");
+
+        // gte_sk + gt_sk where gt < gte (picks Gte)
+        let gte_wins = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: Some("03".into()),
+                    gt_sk: Some("01".into()),
+                    lte_sk: None,
+                    ascending: true,
+                    limit: 10,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gte_wins.len(), 2);
+        assert_eq!(gte_wins[0].sk, "03");
+
+        // gt_sk only (no lte_sk)
+        let gt_only = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: None,
+                    gt_sk: Some("02".into()),
+                    lte_sk: None,
+                    ascending: true,
+                    limit: 10,
+                },
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gt_only.len(), 2);
+
+        // 3. LastEvaluatedKey pagination + malformed & expired skipping + limit truncation
+        *fault_state.mode.lock().unwrap() = "paged_query".into();
+        let paged = kv
+            .query_range("pg", &KvRangeOptions::ascending(2), 1000)
+            .await
+            .unwrap();
+        assert_eq!(paged.len(), 2);
+        assert_eq!(paged[0].value, "first");
+        assert_eq!(paged[1].value, "second");
+
+        // 4. Error responses: 500 & 400 throttling
+        *fault_state.mode.lock().unwrap() = "http500".into();
+        let err500 = kv.get("k", "_", 1000).await.unwrap_err();
+        assert!(err500.to_string().contains("500"));
+
+        *fault_state.mode.lock().unwrap() = "throttle400".into();
+        let err400 = kv
+            .put_if_absent("k", "_", "v", 1000, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err400
+                .to_string()
+                .contains("ProvisionedThroughputExceededException")
+        );
+
+        // 5. atomic_add_bounded underflow, i64::MAX checked_add overflow, and retry exhaustion
+        *fault_state.mode.lock().unwrap() = String::new();
+        assert_eq!(
+            kv.atomic_add_bounded("ovf", "_", i64::MAX, 0, i64::MAX, 1000, None)
+                .await
+                .unwrap(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("ovf", "_", 1, 0, i64::MAX, 1000, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("under", "_", -1, 0, 10, 1000, None)
+                .await
+                .unwrap(),
+            None
+        );
+
+        *fault_state.mode.lock().unwrap() = "always_cond_fail".into();
+        let exhausted = kv
+            .atomic_add_bounded("contended", "_", 1, 0, 10, 1000, None)
+            .await
+            .unwrap_err();
+        assert!(exhausted.to_string().contains("exceeded retries"));
     }
 }
