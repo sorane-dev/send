@@ -183,9 +183,8 @@ fn now_iso(ms: u64) -> String {
 }
 
 fn random_hex(bytes_len: usize) -> String {
-    use rand_core::{OsRng, RngCore};
     let mut buf = vec![0u8; bytes_len];
-    OsRng.fill_bytes(&mut buf);
+    getrandom::fill(&mut buf).expect("OS randomness unavailable");
     hex::encode(buf)
 }
 
