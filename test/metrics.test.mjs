@@ -136,6 +136,11 @@ test('coverage parsers accurately parse cargo llvm-cov JSON, Node LCOV, and Go c
     'LF:50',
     'LH:50',
     'end_of_record',
+    'TN:',
+    'SF:dist/app/protocol/sample.js',
+    'LF:40',
+    'LH:1',
+    'end_of_record',
   ].join('\n');
   const tsCov = parseLcov(lcov);
   assert.equal(tsCov.files, 1);
