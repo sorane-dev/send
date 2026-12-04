@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Center the 1024-unit source artwork within the adaptive icon safe zone. -->
+    <group
+        android:scaleX="0.075"
+        android:scaleY="0.075"
+        android:translateX="15.6"
+        android:translateY="15.6">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M257,262H767A113,113 0,0 1,880 375V649A113,113 0,0 1,767 762H257A113,113 0,0 1,144 649V375A113,113 0,0 1,257 262Z" />
+        <path
+            android:strokeColor="#D9E4F8"
+            android:strokeWidth="52"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:pathData="M230,356 468,471Q512,496 556,471L794,356" />
+        <path
+            android:fillColor="@color/sorane_brand_blue"
+            android:pathData="M594,469a82,82 0,1 1,-164 0a82,82 0,1 1,164 0ZM470,515h84l18,100q5,22 -19,22h-82q-24,0 -19,-22Z" />
+    </group>
+</vector>
