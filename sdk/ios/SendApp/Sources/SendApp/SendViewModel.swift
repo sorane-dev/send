@@ -504,7 +504,7 @@ public final class SendViewModel: ObservableObject {
     public func ackEnvelope(envelopeId: String) async {
         guard let identity else { return }
         await runTask("受領確認レシートを送信中…") {
-            let matching = self.inbox.first(where: { $0.envelopeId == envelopeId })
+            let matching = self.inboxById[envelopeId]
             let blobIds: [String]
             if case let .blob(ref)? = matching?.payload.body {
                 blobIds = [ref.blobId]

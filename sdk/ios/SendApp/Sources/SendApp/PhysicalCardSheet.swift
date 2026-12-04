@@ -207,13 +207,6 @@ struct PhysicalCardSheet: View {
         }
     }
 
-    private func wipeSensitiveState() {
-        accessCode = ""
-        licencePin2 = ""
-        cardData?.clearSensitiveData()
-        cardData = nil
-    }
-
     private var canStart: Bool {
         let pin1 = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
