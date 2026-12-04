@@ -13,7 +13,6 @@ use p256::ecdh::EphemeralSecret;
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
-use rand_core::OsRng;
 use send_types::{DidJwk, PublicJwk};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -302,7 +301,7 @@ pub fn encrypt_jwe_compact_ecdh_es(
     );
 
     let mut iv = [0u8; 12];
-    rand_core::RngCore::fill_bytes(&mut OsRng, &mut iv);
+    getrandom::fill(&mut iv).expect("OS randomness unavailable");
     let cipher = Aes256Gcm::new_from_slice(&cek).map_err(|_| CoseError::CryptoFailed)?;
     let ct_and_tag = cipher
         .encrypt(

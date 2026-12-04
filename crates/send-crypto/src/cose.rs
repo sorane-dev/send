@@ -19,7 +19,6 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use p256::{PublicKey as P256PublicKey, Sec1Point, SecretKey as P256SecretKey};
-use rand_core::{OsRng, RngCore};
 use send_types::{
     DeliveryPayload, DidJwk, Digest32, EndpointManifest, EnvelopeId, KeySuccessionCert,
     MatrixEndpointBinding, PublicJwk, SignedContactCard, WellKnownSendDescriptor,
@@ -785,9 +784,9 @@ fn seal_delivery_envelope_inner(
     let compressed = compress_envelope_payload(&sign1_bytes)?;
 
     let mut cek = [0u8; 32];
-    OsRng.fill_bytes(&mut cek);
+    getrandom::fill(&mut cek).expect("OS randomness unavailable");
     let mut enc_iv = [0u8; 12];
-    OsRng.fill_bytes(&mut enc_iv);
+    getrandom::fill(&mut enc_iv).expect("OS randomness unavailable");
 
     let enc_protected = encode_cbor(&Value::Map(vec![(
         Value::Integer(1.into()),
@@ -847,7 +846,7 @@ fn seal_delivery_envelope_inner(
         let mut kek = derive_kek(&ss, &recip_protected)?;
         ss.zeroize();
         let mut wrap_iv = [0u8; 12];
-        OsRng.fill_bytes(&mut wrap_iv);
+        getrandom::fill(&mut wrap_iv).expect("OS randomness unavailable");
         let kek_cipher = Aes256Gcm::new_from_slice(&kek).map_err(|_| CoseError::CryptoFailed)?;
         let wrapped_cek = kek_cipher
             .encrypt(

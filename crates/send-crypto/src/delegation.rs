@@ -8,7 +8,6 @@ use crate::mdoc::{
     validate_dcql_policy, verify_oid4vp_request_jwt,
 };
 use base64ct::{Base64UrlUnpadded, Encoding};
-use rand_core::{OsRng, RngCore};
 use send_types::{
     ActorRuntimeMeta, ActorType, AgentDelegationCredential, AgentDelegationSubject,
     ApprovalAttestation, DelegationConstraints, DelegationScope, DeliveryPayload, DidJwk, Digest32,
@@ -1035,7 +1034,7 @@ pub fn redact_sensitive_mdoc_claims_for_llm(
             for (claim_name, val) in ns_claims {
                 if is_individual_number_claim(claim_name) {
                     let mut rnd = [0u8; 12];
-                    OsRng.fill_bytes(&mut rnd);
+                    getrandom::fill(&mut rnd).expect("OS randomness unavailable");
                     let vault_ref = format!("pii_{}", hex::encode(rnd));
                     isolated_pii.push(IsolatedPiiRecord {
                         vault_ref: vault_ref.clone(),

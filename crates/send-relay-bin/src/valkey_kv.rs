@@ -432,12 +432,13 @@ fn build_tls_connector(ca_cert_pem: Option<&str>) -> Result<TlsConnector, StoreE
                 .map_err(|e| StoreError::Internal(format!("invalid Valkey CA cert: {e}")))?;
         }
     }
-    let cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| StoreError::Internal(format!("Valkey TLS config error: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| StoreError::Internal(format!("Valkey TLS config error: {e}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
@@ -1265,13 +1266,14 @@ mod tests {
         let leaf_der = CertificateDer::from(Base64::decode_vec(TEST_LEAF_B64).unwrap());
         let key_der = PrivateKeyDer::try_from(Base64::decode_vec(TEST_KEY_PKCS8_B64).unwrap())
             .expect("valid test PKCS#8 key");
-        let server_cfg =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![leaf_der], key_der)
-                .unwrap();
+        let server_cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_der], key_der)
+        .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

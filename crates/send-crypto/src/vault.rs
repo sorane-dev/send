@@ -7,7 +7,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use hmac::{Hmac, Mac};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroize;
@@ -88,9 +87,9 @@ pub fn encrypt_vault_bytes_with_iterations(
         )));
     }
     let mut salt = [0u8; 32];
-    OsRng.fill_bytes(&mut salt);
+    getrandom::fill(&mut salt).expect("OS randomness unavailable");
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).expect("OS randomness unavailable");
 
     let mut key = pbkdf2_hmac_sha256(passphrase.as_bytes(), &salt, iterations);
     let aad = vault_aad(VAULT_SCHEMA_V1, "PBKDF2-HMAC-SHA256", iterations, &salt);
