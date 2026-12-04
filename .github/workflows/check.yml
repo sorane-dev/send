@@ -121,7 +121,7 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: cargo fetch --locked
       - name: Download coverage artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -135,6 +135,10 @@ jobs:
             --rust-coverage artifacts/rust-coverage.json \
             --ts-coverage artifacts/ts-coverage.lcov \
             --go-coverage artifacts/go-coverage.out \
+            --min-rust-lines 75 \
+            --min-ts-lines 84 \
+            --min-ts-branches 72 \
+            --min-go-statements 78 \
             --output-dir artifacts/metrics
       - name: Record proposed history snapshot for main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

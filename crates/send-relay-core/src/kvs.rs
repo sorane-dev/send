@@ -2419,4 +2419,282 @@ mod tests {
             "key-1"
         );
     }
+
+    #[tokio::test]
+    async fn kv_relay_store_passes_full_contract_suite() {
+        let kv = Arc::new(MemoryKvBackend::new());
+        let objects = Arc::new(MemoryObjectStore::new());
+        let store = KvRelayStore::new(kv, Some(objects));
+        crate::store::tests::run_relay_store_contract_suite(&store, false, true).await;
+    }
+
+    struct FailingObjectStore;
+
+    #[async_trait]
+    impl ObjectStore for FailingObjectStore {
+        async fn put(&self, _key: &str, _bytes: Vec<u8>) -> Result<(), StoreError> {
+            Err(StoreError::Internal(
+                "simulated object store failure".into(),
+            ))
+        }
+        async fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+        async fn delete(&self, _key: &str) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_kv_backend_and_doc_id_encoding_edge_cases() {
+        // Short & >250-char Firestore doc ID encoding
+        let short_id = encode_firestore_doc_id("pk", "sk");
+        assert!(short_id.contains('.'));
+        assert!(!short_id.contains("h_"));
+        let long_pk = "x".repeat(300);
+        let long_id = encode_firestore_doc_id(&long_pk, "sk");
+        assert!(long_id.starts_with("h_"));
+        assert!(long_id.len() < 80);
+
+        let kv = MemoryKvBackend::new();
+        // Missing gets / deletes
+        assert!(kv.get("missing", "_", 100).await.unwrap().is_none());
+        assert!(
+            kv.get_and_delete("missing", "_", 100)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!kv.delete("missing", "_").await.unwrap());
+        assert!(!kv.delete_if_rev("missing", "_", 1).await.unwrap());
+        assert!(
+            kv.query_range("missing", &KvRangeOptions::ascending(10), 100)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // put_if_absent, expiry cleanup on get, overwrite after expiry
+        assert!(
+            kv.put_if_absent("p", "a", "v1", 100, Some(200))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.put_if_absent("p", "a", "v2", 150, Some(300))
+                .await
+                .unwrap()
+        );
+        assert!(kv.get("p", "missing", 150).await.unwrap().is_none());
+        assert!(kv.get("p", "a", 200).await.unwrap().is_none());
+        assert!(
+            kv.put_if_absent("p", "a", "v2", 200, Some(500))
+                .await
+                .unwrap()
+        );
+
+        // compare_and_swap rev=0 live vs absent, rev mismatch, rev match
+        assert!(
+            !kv.compare_and_swap("p", "a", 0, "nope", 250, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.compare_and_swap("p", "b", 0, "vb", 250, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.compare_and_swap("p", "missing", 1, "nope", 250, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kv.compare_and_swap("p", "b", 99, "nope", 250, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.compare_and_swap("p", "b", 1, "vb2", 250, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(kv.get("p", "b", 250).await.unwrap().unwrap().rev, 2);
+
+        // delete_if_rev mismatch vs match
+        assert!(!kv.delete_if_rev("p", "b", 1).await.unwrap());
+        assert!(kv.delete_if_rev("p", "b", 2).await.unwrap());
+
+        // get_and_delete expired vs live
+        assert!(
+            kv.put_if_absent("exp", "1", "v", 100, Some(150))
+                .await
+                .unwrap()
+        );
+        assert!(kv.get_and_delete("exp", "1", 200).await.unwrap().is_none());
+
+        // query_range ascending & descending & bounds & expiry pruning
+        assert!(kv.put_if_absent("rng", "01", "a", 100, None).await.unwrap());
+        assert!(
+            kv.put_if_absent("rng", "02", "b", 100, Some(150))
+                .await
+                .unwrap()
+        );
+        assert!(kv.put_if_absent("rng", "03", "c", 100, None).await.unwrap());
+        assert!(kv.put_if_absent("rng", "04", "d", 100, None).await.unwrap());
+        let desc = kv
+            .query_range(
+                "rng",
+                &KvRangeOptions {
+                    gte_sk: Some("01".into()),
+                    gt_sk: Some("01".into()),
+                    lte_sk: Some("04".into()),
+                    ascending: false,
+                    limit: 2,
+                },
+                200,
+            )
+            .await
+            .unwrap();
+        assert_eq!(desc.len(), 2);
+        assert_eq!(desc[0].sk, "04");
+        assert_eq!(desc[1].sk, "03");
+
+        // All-expired partition pruned on query_range
+        assert!(
+            kv.put_if_absent("allexp", "1", "x", 100, Some(150))
+                .await
+                .unwrap()
+        );
+        assert!(
+            kv.query_range("allexp", &KvRangeOptions::ascending(10), 200)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // atomic_add_bounded: bounds, underflow, overflow
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "_", 5, 0, 10, 100, None)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "_", -6, 0, 10, 100, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            kv.atomic_add_bounded("cnt", "_", i64::MAX, 0, i64::MAX, 100, None)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn kv_relay_store_reconciliation_no_object_store_and_rollback() {
+        let now = current_time_ms();
+        let b1 = KeyHash(Digest32::from_bytes([0xA1; 32]));
+        let b2 = KeyHash(Digest32::from_bytes([0xA2; 32]));
+
+        // 1. Without ObjectStore: put_blob_bytes errors, get_blob_bytes returns None, large envelope stays inline
+        let kv_no_obj = Arc::new(MemoryKvBackend::new());
+        let store_no_obj: KvRelayStore<MemoryKvBackend, MemoryObjectStore> =
+            KvRelayStore::new(kv_no_obj, None).with_inline_envelope_max_bytes(16);
+        let bid = BlobId(Digest32::from_bytes([0xB1; 32]));
+        assert!(
+            store_no_obj
+                .put_blob_bytes(&bid, b"abc".to_vec())
+                .await
+                .is_err()
+        );
+        assert!(store_no_obj.get_blob_bytes(&bid).await.unwrap().is_none());
+        let eid = EnvelopeId(Digest32::from_bytes([0xC1; 32]));
+        let big = vec![0x55; 64];
+        let (acc, _) = store_no_obj
+            .put_envelopes(&b1, vec![(eid, big.clone())], now)
+            .await
+            .unwrap();
+        assert_eq!(acc, vec![eid]);
+        let listed = store_no_obj.list_inbox(&b1, 0, None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].cose_bytes, big);
+
+        // 2. Claim-check object put failure rolls back dedup key & inbox count
+        let kv_fail = Arc::new(MemoryKvBackend::new());
+        let store_fail = KvRelayStore::new(kv_fail, Some(Arc::new(FailingObjectStore)))
+            .with_inline_envelope_max_bytes(8);
+        assert!(
+            store_fail
+                .put_envelopes(&b1, vec![(eid, vec![1; 32])], now)
+                .await
+                .is_err()
+        );
+        assert_eq!(store_fail.count_inbox(&b1).await.unwrap(), 0);
+
+        // 3. Reconcile inbox count after counter drift (stale counter >= max_inbox_envelopes)
+        let kv_rec = Arc::new(MemoryKvBackend::new());
+        let obj_rec = Arc::new(MemoryObjectStore::new());
+        let store_rec = KvRelayStore::new(kv_rec.clone(), Some(obj_rec.clone()))
+            .with_max_inbox_envelopes(2)
+            .with_inline_envelope_max_bytes(16);
+        // Artificially inflate inbox_cnt# to 2 while inbox is actually empty
+        kv_rec
+            .put_if_absent(
+                &format!("inbox_cnt#{}", b1.0.to_hex()),
+                "_",
+                "{\"value\":2}",
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let eid1 = EnvelopeId(Digest32::from_bytes([0xD1; 32]));
+        let (acc_rec, _) = store_rec
+            .put_envelopes(&b1, vec![(eid1, vec![0x77; 48])], now)
+            .await
+            .unwrap();
+        assert_eq!(acc_rec, vec![eid1]);
+        assert_eq!(store_rec.count_inbox(&b1).await.unwrap(), 1);
+
+        // Missing object in ObjectStore is skipped gracefully during list_inbox
+        let obj_key = format!("envelopes/{}/{}", b1.0.to_hex(), eid1.0.to_hex());
+        assert!(obj_rec.delete(&obj_key).await.unwrap());
+        assert!(store_rec.list_inbox(&b1, 0, None).await.unwrap().is_empty());
+
+        // 4. Reconcile owner quota after stale quota# exceeds max_owner_bytes
+        kv_rec
+            .put_if_absent(
+                &format!("quota#{}", b2.0.to_hex()),
+                "_",
+                "{\"value\":500}",
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        // Live owner_blob only has 30 bytes
+        let bid_live = BlobId(Digest32::from_bytes([0xE1; 32]));
+        kv_rec
+            .put_if_absent(
+                &format!("owner_blob#{}", b2.0.to_hex()),
+                &bid_live.0.to_hex(),
+                "{\"size_bytes\":30}",
+                now,
+                None,
+            )
+            .await
+            .unwrap();
+        let bid_new = BlobId(Digest32::from_bytes([0xE2; 32]));
+        assert_eq!(
+            store_rec
+                .reserve_blob(&bid_new, &b2, 50, 100, &[b1], None)
+                .await
+                .unwrap(),
+            BlobOutcome::Stored
+        );
+    }
 }

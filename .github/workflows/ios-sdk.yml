@@ -23,10 +23,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build SendCryptoFfi.xcframework and generate Swift bindings
         run: ./sdk/ios/SendKit/scripts/build-xcframework.sh
-      - name: Run Swift package tests
+      - name: Run Swift package tests with code coverage
         env:
           NSUnbufferedIO: "YES"
-        run: swift test --package-path sdk/ios/SendKit
+        run: |
+          set -euo pipefail
+          swift test --enable-code-coverage --package-path sdk/ios/SendKit
+          mkdir -p artifacts
+          BIN_PATH="$(swift build --package-path sdk/ios/SendKit --show-bin-path)"
+          PROFDATA="${BIN_PATH}/codecov/default.profdata"
+          TEST_BIN="${BIN_PATH}/SendKitPackageTests.xctest/Contents/MacOS/SendKitPackageTests"
+          if [ -f "${PROFDATA}" ] && [ -f "${TEST_BIN}" ]; then
+            xcrun llvm-cov export --summary-only -instr-profile="${PROFDATA}" "${TEST_BIN}" > artifacts/swift-coverage.json
+          fi
+      - name: Upload Swift coverage report
+        if: hashFiles('artifacts/swift-coverage.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swift-coverage-${{ github.run_attempt }}
+          path: artifacts/swift-coverage.json
+          retention-days: 14
       - name: Build SwiftUI SendApp
         run: swift build --package-path sdk/ios/SendApp
       - name: Upload SendCryptoFfi.xcframework artifact

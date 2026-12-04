@@ -2222,4 +2222,895 @@ mod tests {
         .to_string();
         assert!(validate_dcql_policy(&nested_dcql, false, None).is_err());
     }
+
+    #[test]
+    fn jwe_decrypt_and_encrypt_reject_tamper_wrong_key_and_malformed_headers() {
+        let kp1 = EphemeralP256JweKey::generate("eph-1").unwrap();
+        let kp2 = EphemeralP256JweKey::generate("eph-2").unwrap();
+
+        let jwe = encrypt_jwe_compact_ecdh_es(&kp1.public_jwk, b"secret-mdoc").unwrap();
+        assert_eq!(kp1.decrypt_jwe_compact(&jwe).unwrap(), b"secret-mdoc");
+
+        // Wrong recipient key fails decryption
+        assert!(matches!(
+            kp2.decrypt_jwe_compact(&jwe),
+            Err(CoseError::CryptoFailed)
+        ));
+
+        // Tampered ciphertext fails authentication
+        let parts: Vec<&str> = jwe.split('.').collect();
+        let mut ct = Base64UrlUnpadded::decode_vec(parts[3]).unwrap();
+        ct[0] ^= 0x01;
+        let bad_ct = format!(
+            "{}..{}.{}.{}",
+            parts[0],
+            parts[2],
+            Base64UrlUnpadded::encode_string(&ct),
+            parts[4]
+        );
+        assert!(matches!(
+            kp1.decrypt_jwe_compact(&bad_ct),
+            Err(CoseError::CryptoFailed)
+        ));
+
+        // Tampered tag fails authentication
+        let mut tag = Base64UrlUnpadded::decode_vec(parts[4]).unwrap();
+        tag[0] ^= 0x80;
+        let bad_tag = format!(
+            "{}..{}.{}.{}",
+            parts[0],
+            parts[2],
+            parts[3],
+            Base64UrlUnpadded::encode_string(&tag)
+        );
+        assert!(matches!(
+            kp1.decrypt_jwe_compact(&bad_tag),
+            Err(CoseError::CryptoFailed)
+        ));
+
+        // Structural/header error cases
+        assert!(kp1.decrypt_jwe_compact("only.three.parts").is_err());
+        assert!(
+            kp1.decrypt_jwe_compact(&format!(
+                "{}.NONEMPTY.{}.{}.{}",
+                parts[0], parts[2], parts[3], parts[4]
+            ))
+            .is_err()
+        );
+        assert!(kp1.decrypt_jwe_compact("!!!..AA.BB.CC").is_err());
+
+        let make_jwe_with_header = |hdr: serde_json::Value| {
+            let h = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&hdr).unwrap());
+            format!("{h}..{}.{}.{}", parts[2], parts[3], parts[4])
+        };
+        let PublicJwk::Ec { x, y, .. } = &kp2.public_jwk else {
+            panic!();
+        };
+        let valid_epk = serde_json::json!({"kty":"EC","crv":"P-256","x":x,"y":y});
+
+        // Bad alg, missing alg, bad enc, missing enc, missing epk, bad epk crv/coords, bad apu/apv
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(serde_json::json!({})))
+                .is_err()
+        );
+        assert!(matches!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"RSA-OAEP","enc":"A256GCM","epk":valid_epk})
+            )),
+            Err(CoseError::UnsupportedAlg(_))
+        ));
+        assert!(matches!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A192GCM","epk":valid_epk})
+            )),
+            Err(CoseError::UnsupportedAlg(_))
+        ));
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A256GCM"})
+            ))
+            .is_err()
+        );
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A256GCM","epk":{"kty":"OKP","crv":"X25519"}})
+            ))
+            .is_err()
+        );
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A256GCM","epk":{"kty":"EC","crv":"P-256","x":"AA","y":"BB"}})
+            ))
+            .is_err()
+        );
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A256GCM","epk":valid_epk,"apu":123})
+            ))
+            .is_err()
+        );
+        assert!(
+            kp1.decrypt_jwe_compact(&make_jwe_with_header(
+                serde_json::json!({"alg":"ECDH-ES","enc":"A256GCM","epk":valid_epk,"apv":"!!!"})
+            ))
+            .is_err()
+        );
+
+        // Wrong IV length and wrong tag length
+        assert!(
+            kp1.decrypt_jwe_compact(&format!(
+                "{}..{}.{}.{}",
+                parts[0],
+                Base64UrlUnpadded::encode_string(&[0u8; 8]),
+                parts[3],
+                parts[4]
+            ))
+            .is_err()
+        );
+        assert!(
+            kp1.decrypt_jwe_compact(&format!(
+                "{}..{}.{}.{}",
+                parts[0],
+                parts[2],
+                parts[3],
+                Base64UrlUnpadded::encode_string(&[0u8; 8])
+            ))
+            .is_err()
+        );
+
+        // A128GCM + apu + apv happy path
+        let PublicJwk::Ec { x: rx, y: ry, .. } = &kp1.public_jwk else {
+            panic!();
+        };
+        let mut r_uncomp = [0u8; 65];
+        r_uncomp[0] = 0x04;
+        r_uncomp[1..33].copy_from_slice(&Base64UrlUnpadded::decode_vec(rx).unwrap());
+        r_uncomp[33..65].copy_from_slice(&Base64UrlUnpadded::decode_vec(ry).unwrap());
+        let peer_pk =
+            P256PublicKey::from_sec1_point(&Sec1Point::from_bytes(r_uncomp).unwrap()).unwrap();
+        let eph_sk = EphemeralSecret::generate();
+        let eph_pt = eph_sk.public_key().to_sec1_point(false);
+        let shared = eph_sk.diffie_hellman(&peer_pk);
+        let apu_bytes = b"holder-apu";
+        let apv_bytes = b"verifier-apv";
+        let cek128 = concat_kdf_sha256(
+            shared.raw_secret_bytes().as_slice(),
+            b"A128GCM",
+            apu_bytes,
+            apv_bytes,
+            128,
+        );
+        let hdr128 = serde_json::json!({
+            "alg": "ECDH-ES",
+            "enc": "A128GCM",
+            "apu": Base64UrlUnpadded::encode_string(apu_bytes),
+            "apv": Base64UrlUnpadded::encode_string(apv_bytes),
+            "epk": {
+                "kty": "EC",
+                "crv": "P-256",
+                "x": Base64UrlUnpadded::encode_string(eph_pt.x().unwrap().as_slice()),
+                "y": Base64UrlUnpadded::encode_string(eph_pt.y().unwrap().as_slice()),
+            }
+        });
+        let h128_b64 = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&hdr128).unwrap());
+        let iv12 = [7u8; 12];
+        let ct_tag = Aes128Gcm::new_from_slice(&cek128)
+            .unwrap()
+            .encrypt(
+                &Nonce::from(iv12),
+                Payload {
+                    msg: b"a128-ok",
+                    aad: h128_b64.as_bytes(),
+                },
+            )
+            .unwrap();
+        let split = ct_tag.len() - 16;
+        let jwe128 = format!(
+            "{h128_b64}..{}.{}.{}",
+            Base64UrlUnpadded::encode_string(&iv12),
+            Base64UrlUnpadded::encode_string(&ct_tag[..split]),
+            Base64UrlUnpadded::encode_string(&ct_tag[split..]),
+        );
+        assert_eq!(kp1.decrypt_jwe_compact(&jwe128).unwrap(), b"a128-ok");
+
+        // encrypt_jwe_compact_ecdh_es & jwk_thumbprint_sha256 reject non-EC / wrong curve / bad coords
+        let akp_jwk = PublicJwk::Akp {
+            alg: "X-Wing".into(),
+            pub_key: "AAAA".into(),
+            kid: None,
+        };
+        assert!(encrypt_jwe_compact_ecdh_es(&akp_jwk, b"x").is_err());
+        assert!(jwk_thumbprint_sha256(&akp_jwk).is_err());
+        let p384_jwk = PublicJwk::Ec {
+            crv: "P-384".into(),
+            x: "AAAA".into(),
+            y: "BBBB".into(),
+            kid: None,
+        };
+        assert!(encrypt_jwe_compact_ecdh_es(&p384_jwk, b"x").is_err());
+        let short_p256 = PublicJwk::Ec {
+            crv: "P-256".into(),
+            x: "AAAA".into(),
+            y: "BBBB".into(),
+            kid: None,
+        };
+        assert!(encrypt_jwe_compact_ecdh_es(&short_p256, b"x").is_err());
+    }
+
+    #[test]
+    fn jar_verification_rejects_bad_alg_typ_future_iat_claims_and_missing_keys() {
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let other = Es256SigningKeyPair::generate().unwrap();
+        let dcql_obj = serde_json::json!({
+            "credentials": [{
+                "id": "id1",
+                "format": "mso_mdoc",
+                "claims": [{ "path": ["org.iso.18013.5.1", "family_name"] }]
+            }]
+        });
+
+        let sign_raw_jar =
+            |header: serde_json::Value, claims: serde_json::Value, signer: &Es256SigningKeyPair| {
+                let h = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&header).unwrap());
+                let p = Base64UrlUnpadded::encode_string(&serde_json::to_vec(&claims).unwrap());
+                let input = format!("{h}.{p}");
+                let sig = signer.sign(input.as_bytes()).unwrap();
+                format!("{input}.{}", Base64UrlUnpadded::encode_string(&sig))
+            };
+
+        let base_header = || {
+            serde_json::json!({
+                "alg": "ES256",
+                "typ": "oauth-authz-req+jwt",
+                "jwk": verifier.public_jwk,
+            })
+        };
+        let base_claims = |cid: &str| {
+            serde_json::json!({
+                "iss": cid,
+                "client_id": cid,
+                "aud": ["https://holder-a.example", "https://holder-b.example"],
+                "nonce": "n-1",
+                "iat": 1_800_000_000u64,
+                "exp": 1_800_000_300u64,
+                "dcql_query": dcql_obj,
+            })
+        };
+
+        // Structural failures
+        assert!(verify_oid4vp_request_jwt("a.b", None, None, None, None, None).is_err());
+        assert!(verify_oid4vp_request_jwt("a..c", None, None, None, None, None).is_err());
+        assert!(verify_oid4vp_request_jwt("!!!.bbb.ccc", None, None, None, None, None).is_err());
+
+        // Bad alg
+        let bad_alg = sign_raw_jar(
+            serde_json::json!({"alg":"RS256","typ":"oauth-authz-req+jwt"}),
+            base_claims(verifier.did.as_str()),
+            &verifier,
+        );
+        assert!(matches!(
+            verify_oid4vp_request_jwt(&bad_alg, None, None, None, None, Some(1_800_000_010)),
+            Err(CoseError::UnsupportedAlg(_))
+        ));
+
+        // Bad typ
+        let bad_typ = sign_raw_jar(
+            serde_json::json!({"alg":"ES256","typ":"JWT","jwk":verifier.public_jwk}),
+            base_claims(verifier.did.as_str()),
+            &verifier,
+        );
+        assert!(
+            verify_oid4vp_request_jwt(&bad_typ, None, None, None, None, Some(1_800_000_010))
+                .is_err()
+        );
+
+        // iss != client_id & client_id mismatch
+        let mut c = base_claims(verifier.did.as_str());
+        c["iss"] = serde_json::json!("https://other.example");
+        let iss_mismatch = sign_raw_jar(base_header(), c, &verifier);
+        assert!(verify_oid4vp_request_jwt(&iss_mismatch, None, None, None, None, None).is_err());
+
+        // client_id mismatch with expected_client_id
+        let valid_did_jar = sign_raw_jar(
+            base_header(),
+            base_claims(&format!("decentralized_identifier:{}", verifier.did)),
+            &verifier,
+        );
+        assert!(
+            verify_oid4vp_request_jwt(
+                &valid_did_jar,
+                None,
+                Some("https://different.example"),
+                None,
+                None,
+                Some(1_800_000_010)
+            )
+            .is_err()
+        );
+        // decentralized_identifier:did:jwk:... + array aud match succeeds
+        let ok = verify_oid4vp_request_jwt(
+            &valid_did_jar,
+            Some(&verifier.public_jwk),
+            Some(&format!("decentralized_identifier:{}", verifier.did)),
+            Some("https://holder-b.example"),
+            Some("n-1"),
+            Some(1_800_000_010),
+        )
+        .unwrap();
+        assert_eq!(ok.aud.as_deref(), Some("https://holder-a.example"));
+
+        // Mismatched expected_signer_jwk against did:jwk client_id rejected
+        assert!(matches!(
+            verify_oid4vp_request_jwt(
+                &valid_did_jar,
+                Some(&other.public_jwk),
+                None,
+                None,
+                None,
+                Some(1_800_000_010)
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        // Future iat (> now + 300) rejected
+        let mut c = base_claims(verifier.did.as_str());
+        c["iat"] = serde_json::json!(1_800_000_500u64);
+        c["exp"] = serde_json::json!(1_800_000_900u64);
+        let future_iat = sign_raw_jar(base_header(), c, &verifier);
+        assert!(
+            verify_oid4vp_request_jwt(&future_iat, None, None, None, None, Some(1_800_000_010))
+                .is_err()
+        );
+
+        // exp <= iat rejected
+        let mut c = base_claims(verifier.did.as_str());
+        c["exp"] = serde_json::json!(1_800_000_000u64);
+        let bad_exp = sign_raw_jar(base_header(), c, &verifier);
+        assert!(verify_oid4vp_request_jwt(&bad_exp, None, None, None, None, None).is_err());
+
+        // Missing dcql_query rejected
+        let mut c = base_claims(verifier.did.as_str());
+        c.as_object_mut().unwrap().remove("dcql_query");
+        let missing_dcql = sign_raw_jar(base_header(), c, &verifier);
+        assert!(verify_oid4vp_request_jwt(&missing_dcql, None, None, None, None, None).is_err());
+
+        // Invalid aud claim (empty array) & invalid statutory_basis rejected
+        let mut c = base_claims(verifier.did.as_str());
+        c["aud"] = serde_json::json!([]);
+        let empty_aud = sign_raw_jar(base_header(), c, &verifier);
+        assert!(verify_oid4vp_request_jwt(&empty_aud, None, None, None, None, None).is_err());
+
+        let mut c = base_claims(verifier.did.as_str());
+        c["statutory_basis"] = serde_json::json!({
+            "law_name": "",
+            "provision": "p",
+            "purpose": "u",
+            "authorized_verifier_id": "v"
+        });
+        let bad_basis = sign_raw_jar(base_header(), c, &verifier);
+        assert!(verify_oid4vp_request_jwt(&bad_basis, None, None, None, None, None).is_err());
+
+        // Non-DID client_id: with expected_signer_jwk matching/mismatching header jwk, header jwk only, and no key
+        let non_did_jar = sign_raw_jar(base_header(), base_claims("https://v.example"), &verifier);
+        assert!(
+            verify_oid4vp_request_jwt(
+                &non_did_jar,
+                Some(&verifier.public_jwk),
+                None,
+                None,
+                None,
+                Some(1_800_000_010)
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_oid4vp_request_jwt(&non_did_jar, None, None, None, None, Some(1_800_000_010))
+                .is_ok()
+        );
+        assert!(matches!(
+            verify_oid4vp_request_jwt(
+                &non_did_jar,
+                Some(&other.public_jwk),
+                None,
+                None,
+                None,
+                Some(1_800_000_010)
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+        let no_key_jar = sign_raw_jar(
+            serde_json::json!({"alg":"ES256","typ":"oauth-authz-req+jwt"}),
+            base_claims("https://v.example"),
+            &verifier,
+        );
+        assert!(
+            verify_oid4vp_request_jwt(&no_key_jar, None, None, None, None, Some(1_800_000_010))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dcql_individual_number_detection_and_policy_errors() {
+        for sensitive in [
+            "individual_number",
+            "individualNumber",
+            "my-number",
+            "personal.number",
+            "kojin_bango",
+            "jp_individual_number",
+            "ns:my_number",
+            "個人番号",
+            "マイナンバー",
+        ] {
+            assert!(
+                is_individual_number_claim(sensitive),
+                "expected sensitive: {sensitive}"
+            );
+        }
+        assert!(!is_individual_number_claim("family_name"));
+
+        // build_dcql_query empty claims & invalid statutory basis
+        assert!(build_dcql_query("id1", "doc", &[], None).is_err());
+        let empty_basis = StatutoryBasis {
+            law_name: " ".into(),
+            provision: "1".into(),
+            purpose: "p".into(),
+            authorized_verifier_id: "v".into(),
+        };
+        assert!(empty_basis.validate().is_err());
+
+        // validate_dcql_policy malformed inputs
+        for bad in [
+            "{not-json",
+            r#"{}"#,
+            r#"{"credentials":[]}"#,
+            r#"{"credentials":[{"id":"1"}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[]}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[{}]}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[{"path":["only_ns"]}]}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[{"path":[123,"claim"]}]}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[{"path":["ns",123]}]}]}"#,
+            r#"{"credentials":[{"id":"1","claims":[{"path":["ns","ok",123]}]}]}"#,
+        ] {
+            assert!(
+                validate_dcql_policy(bad, true, None).is_err(),
+                "should fail: {bad}"
+            );
+        }
+
+        // Signed request asking for individual_number without statutory basis rejected
+        let mynum_json = serde_json::json!({
+            "credentials": [{
+                "id": "id1",
+                "format": "mso_mdoc",
+                "claims": [{ "path": ["org.iso.18013.5.1.jp", "individual_number"] }]
+            }]
+        })
+        .to_string();
+        assert!(validate_dcql_policy(&mynum_json, true, None).is_err());
+        assert!(validate_dcql_policy(&mynum_json, true, Some(&empty_basis)).is_err());
+    }
+
+    #[test]
+    fn device_response_strict_checks_validity_excess_claims_digests_and_iaca_roots() {
+        use crate::x509::issue_test_p256_x509_cert;
+
+        let iaca = Es256SigningKeyPair::generate().unwrap();
+        let ds = Es256SigningKeyPair::generate().unwrap();
+        let device = Es256SigningKeyPair::generate().unwrap();
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let holder = Es256SigningKeyPair::generate().unwrap();
+
+        let iaca_der = issue_test_p256_x509_cert(
+            "Test-IACA",
+            "Test-IACA",
+            &iaca,
+            &iaca,
+            true,
+            "250101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let ds_der = issue_test_p256_x509_cert(
+            "Test-DS",
+            "Test-IACA",
+            &ds,
+            &iaca,
+            false,
+            "250101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+
+        let item0 = Value::Tag(
+            24,
+            Box::new(Value::Bytes(
+                encode_cbor(&Value::Map(vec![
+                    (Value::Text("digestID".into()), Value::Integer(0.into())),
+                    (Value::Text("random".into()), Value::Bytes(vec![1, 2, 3])),
+                    (
+                        Value::Text("elementIdentifier".into()),
+                        Value::Text("family_name".into()),
+                    ),
+                    (
+                        Value::Text("elementValue".into()),
+                        Value::Text("Sorane".into()),
+                    ),
+                ]))
+                .unwrap(),
+            )),
+        );
+        let item1 = Value::Tag(
+            24,
+            Box::new(Value::Bytes(
+                encode_cbor(&Value::Map(vec![
+                    (Value::Text("digestID".into()), Value::Integer(1.into())),
+                    (Value::Text("random".into()), Value::Bytes(vec![4, 5, 6])),
+                    (
+                        Value::Text("elementIdentifier".into()),
+                        Value::Text("birth_date".into()),
+                    ),
+                    (
+                        Value::Text("elementValue".into()),
+                        Value::Tag(1004, Box::new(Value::Text("2000-01-01".into()))),
+                    ),
+                ]))
+                .unwrap(),
+            )),
+        );
+        let d0: [u8; 32] = Sha256::digest(encode_cbor(&item0).unwrap()).into();
+        let d1: [u8; 32] = Sha256::digest(encode_cbor(&item1).unwrap()).into();
+
+        let build_dr = |items: Vec<Value>,
+                        x5chain: Value,
+                        bad_digest: bool,
+                        valid_from: Option<Value>,
+                        valid_until: Option<Value>,
+                        transcript: &[u8]| {
+            let mut digests = vec![(
+                Value::Integer(0.into()),
+                Value::Bytes(if bad_digest {
+                    vec![0u8; 32]
+                } else {
+                    d0.to_vec()
+                }),
+            )];
+            if items.len() > 1 {
+                digests.push((Value::Integer(1.into()), Value::Bytes(d1.to_vec())));
+            }
+            let mut mso_entries = vec![
+                (Value::Text("version".into()), Value::Text("1.0".into())),
+                (
+                    Value::Text("digestAlgorithm".into()),
+                    Value::Text("SHA-256".into()),
+                ),
+                (
+                    Value::Text("docType".into()),
+                    Value::Text("org.iso.18013.5.1.mDL".into()),
+                ),
+                (
+                    Value::Text("valueDigests".into()),
+                    Value::Map(vec![(
+                        Value::Text("org.iso.18013.5.1".into()),
+                        Value::Map(digests),
+                    )]),
+                ),
+                (
+                    Value::Text("deviceKeyInfo".into()),
+                    Value::Map(vec![(
+                        Value::Text("deviceKey".into()),
+                        public_jwk_to_cose_key(&device.public_jwk),
+                    )]),
+                ),
+            ];
+            if let (Some(vf), Some(vu)) = (valid_from, valid_until) {
+                mso_entries.push((
+                    Value::Text("validityInfo".into()),
+                    Value::Map(vec![
+                        (Value::Text("validFrom".into()), vf),
+                        (Value::Text("validUntil".into()), vu),
+                    ]),
+                ));
+            }
+            let mso_wrapped = encode_cbor(&Value::Tag(
+                24,
+                Box::new(Value::Bytes(encode_cbor(&Value::Map(mso_entries)).unwrap())),
+            ))
+            .unwrap();
+            let protected = encode_cbor(&Value::Map(vec![(
+                Value::Integer(1.into()),
+                Value::Integer((-7).into()),
+            )]))
+            .unwrap();
+            let sig_struct = encode_cbor(&Value::Array(vec![
+                Value::Text("Signature1".into()),
+                Value::Bytes(protected.clone()),
+                Value::Bytes(vec![]),
+                Value::Bytes(mso_wrapped.clone()),
+            ]))
+            .unwrap();
+            let issuer_sig = ds.sign(&sig_struct).unwrap();
+            let issuer_auth = Value::Tag(
+                18,
+                Box::new(Value::Array(vec![
+                    Value::Bytes(protected),
+                    Value::Map(vec![(Value::Integer(33.into()), x5chain)]),
+                    Value::Bytes(mso_wrapped),
+                    Value::Bytes(issuer_sig),
+                ])),
+            );
+            let device_ns = Value::Tag(
+                24,
+                Box::new(Value::Bytes(encode_cbor(&Value::Map(vec![])).unwrap())),
+            );
+            let device_auth_payload = encode_cbor(&Value::Tag(
+                24,
+                Box::new(Value::Bytes(
+                    encode_cbor(&Value::Array(vec![
+                        Value::Text("DeviceAuthentication".into()),
+                        decode_cbor_exact(transcript).unwrap(),
+                        Value::Text("org.iso.18013.5.1.mDL".into()),
+                        device_ns.clone(),
+                    ]))
+                    .unwrap(),
+                )),
+            ))
+            .unwrap();
+            let device_sig = sign_cose_sign1_for_test(&device, None, Some(&device_auth_payload));
+            encode_cbor(&Value::Map(vec![
+                (Value::Text("version".into()), Value::Text("1.0".into())),
+                (
+                    Value::Text("documents".into()),
+                    Value::Array(vec![Value::Map(vec![
+                        (
+                            Value::Text("docType".into()),
+                            Value::Text("org.iso.18013.5.1.mDL".into()),
+                        ),
+                        (
+                            Value::Text("issuerSigned".into()),
+                            Value::Map(vec![
+                                (
+                                    Value::Text("nameSpaces".into()),
+                                    Value::Map(vec![(
+                                        Value::Text("org.iso.18013.5.1".into()),
+                                        Value::Array(items),
+                                    )]),
+                                ),
+                                (Value::Text("issuerAuth".into()), issuer_auth),
+                            ]),
+                        ),
+                        (
+                            Value::Text("deviceSigned".into()),
+                            Value::Map(vec![
+                                (Value::Text("nameSpaces".into()), device_ns),
+                                (
+                                    Value::Text("deviceAuth".into()),
+                                    Value::Map(vec![(
+                                        Value::Text("deviceSignature".into()),
+                                        device_sig,
+                                    )]),
+                                ),
+                            ]),
+                        ),
+                    ])]),
+                ),
+            ]))
+            .unwrap()
+        };
+
+        let allowed = vec![DcqlClaimSpec {
+            namespace: "org.iso.18013.5.1".into(),
+            claim_name: "family_name".into(),
+        }];
+        let mut session = Oid4vpVerifierSession::create(
+            "sess-iaca",
+            verifier.did.as_str(),
+            holder.did.as_str(),
+            "https://verifier.example",
+            verifier.did.as_str(),
+            "salt",
+            allowed.clone(),
+            None,
+            1_800_000_000,
+        )
+        .unwrap();
+        let transcript = build_oid4vp_session_transcript(
+            &session.client_id,
+            &session.bound_nonce,
+            None,
+            &session.expected_origin,
+        )
+        .unwrap();
+
+        // 1. Bad digest fails with InvalidSignature
+        let dr_bad_digest = build_dr(
+            vec![item0.clone()],
+            Value::Bytes(ds_der.clone()),
+            true,
+            Some(Value::Tag(
+                0,
+                Box::new(Value::Text("2026-01-01T00:00:00Z".into())),
+            )),
+            Some(Value::Tag(
+                0,
+                Box::new(Value::Text("2030-01-01T00:00:00Z".into())),
+            )),
+            &transcript,
+        );
+        assert!(matches!(
+            verify_device_response(&dr_bad_digest, &transcript, &ds.public_jwk),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        // 2. Excess claim disclosed beyond allowed_claims fails verify_device_response_strict
+        let dr_excess = build_dr(
+            vec![item0.clone(), item1],
+            Value::Array(vec![
+                Value::Bytes(ds_der.clone()),
+                Value::Bytes(iaca_der.clone()),
+            ]),
+            false,
+            Some(Value::Text("2026-01-01T00:00:00Z".into())),
+            Some(Value::Text("2030-01-01T00:00:00Z".into())),
+            &transcript,
+        );
+        assert!(matches!(
+            verify_device_response_strict(
+                &dr_excess,
+                &transcript,
+                &ds.public_jwk,
+                Some("2026-06-01T00:00:00Z"),
+                Some(&allowed),
+            ),
+            Err(CoseError::Manifest(_))
+        ));
+
+        // 3. Expired and not-yet-valid fail verify_device_response_strict
+        let dr_valid = build_dr(
+            vec![item0.clone()],
+            Value::Array(vec![
+                Value::Bytes(ds_der.clone()),
+                Value::Bytes(iaca_der.clone()),
+            ]),
+            false,
+            Some(Value::Tag(
+                0,
+                Box::new(Value::Text("2026-01-01T00:00:00Z".into())),
+            )),
+            Some(Value::Tag(
+                0,
+                Box::new(Value::Text("2027-01-01T00:00:00Z".into())),
+            )),
+            &transcript,
+        );
+        assert!(matches!(
+            verify_device_response_strict(
+                &dr_valid,
+                &transcript,
+                &ds.public_jwk,
+                Some("2028-01-01T00:00:00Z"),
+                Some(&allowed),
+            ),
+            Err(CoseError::Expired)
+        ));
+        assert!(matches!(
+            verify_device_response_strict(
+                &dr_valid,
+                &transcript,
+                &ds.public_jwk,
+                Some("2025-01-01T00:00:00Z"),
+                Some(&allowed),
+            ),
+            Err(CoseError::Expired)
+        ));
+        assert!(
+            verify_device_response_strict(
+                &dr_valid,
+                &transcript,
+                &ds.public_jwk,
+                Some("not-a-date"),
+                Some(&allowed),
+            )
+            .is_err()
+        );
+
+        // 4. Missing validityInfo when now_rfc3339 is provided fails
+        let dr_no_val = build_dr(
+            vec![item0],
+            Value::Bytes(ds_der),
+            false,
+            None,
+            None,
+            &transcript,
+        );
+        assert!(
+            verify_device_response_strict(
+                &dr_no_val,
+                &transcript,
+                &ds.public_jwk,
+                Some("2026-06-01T00:00:00Z"),
+                Some(&allowed),
+            )
+            .is_err()
+        );
+
+        // 5. extract_x5chain_from_device_response handles single cert and array of certs
+        assert_eq!(
+            extract_x5chain_from_device_response(&dr_no_val).unwrap()[0].len(),
+            1
+        );
+        assert_eq!(
+            extract_x5chain_from_device_response(&dr_valid).unwrap()[0].len(),
+            2
+        );
+
+        // 6. Expired session rejected
+        let mut exp_session = session.clone();
+        assert!(matches!(
+            exp_session.verify_and_consume(
+                holder.did.as_str(),
+                &dr_valid,
+                &ds.public_jwk,
+                1_800_000_001,
+                None
+            ),
+            Err(CoseError::Expired)
+        ));
+
+        // 7. Full verify_and_consume_with_iaca_roots succeeds
+        let docs = session
+            .verify_and_consume_with_iaca_roots(
+                holder.did.as_str(),
+                &dr_valid,
+                &[iaca_der],
+                1_780_272_000, // 2026-06-01
+                Some("2026-06-01T00:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].issuer_cert_chain_der.len(), 2);
+
+        // 8. cbor_to_json & cose_key_to_p256_jwk edge cases
+        assert_eq!(cbor_to_json(&Value::Null), serde_json::Value::Null);
+        assert_eq!(cbor_to_json(&Value::Bool(true)), serde_json::json!(true));
+        assert_eq!(
+            cbor_to_json(&Value::Integer((-42).into())),
+            serde_json::json!(-42)
+        );
+        assert_eq!(cbor_to_json(&Value::Float(1.5)), serde_json::json!(1.5));
+        assert_eq!(
+            cbor_to_json(&Value::Float(f64::NAN)),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            cbor_to_json(&Value::Bytes(vec![1, 2])),
+            serde_json::json!(Base64UrlUnpadded::encode_string(&[1, 2]))
+        );
+        assert_eq!(
+            cbor_to_json(&Value::Array(vec![Value::Integer(1.into())])),
+            serde_json::json!([1])
+        );
+        let mapped = cbor_to_json(&Value::Map(vec![
+            (Value::Text("k".into()), Value::Text("v".into())),
+            (Value::Integer(1.into()), Value::Bool(false)),
+        ]));
+        assert_eq!(mapped["k"], serde_json::json!("v"));
+
+        assert!(cose_key_to_p256_jwk(&Value::Null).is_err());
+        assert!(cose_key_to_p256_jwk(&Value::Map(vec![])).is_err());
+        assert!(matches!(
+            cose_key_to_p256_jwk(&Value::Map(vec![(
+                Value::Integer(1.into()),
+                Value::Integer(1.into())
+            )])),
+            Err(CoseError::UnsupportedAlg(_))
+        ));
+        assert!(matches!(
+            cose_key_to_p256_jwk(&Value::Map(vec![
+                (Value::Integer(1.into()), Value::Integer(2.into())),
+                (Value::Integer((-1).into()), Value::Integer(2.into())),
+            ])),
+            Err(CoseError::UnsupportedAlg(_))
+        ));
+    }
 }

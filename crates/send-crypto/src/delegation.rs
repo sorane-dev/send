@@ -2000,4 +2000,1375 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn rfc3339_parser_edge_cases_and_roundtrip_formatting() {
+        // Roundtrip formatting for Jan/Feb (month <= 2) and summer months
+        for ts in [
+            "1970-01-01T00:00:00Z",
+            "2024-02-29T23:59:59Z",
+            "2026-01-15T08:09:10Z",
+            "2026-07-04T12:34:56Z",
+            "2030-12-31T23:59:59Z",
+        ] {
+            let ms = parse_rfc3339_utc_ms(ts).unwrap();
+            assert_eq!(format_rfc3339_utc_ms(ms), ts);
+        }
+
+        // Fractional seconds parsing (.5 -> 500ms, .05 -> 50ms, .123456 -> 123ms)
+        let base = parse_rfc3339_utc_ms("2026-06-01T00:00:00Z").unwrap();
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-06-01T00:00:00.5Z").unwrap(),
+            base + 500
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-06-01T00:00:00.05Z").unwrap(),
+            base + 50
+        );
+        assert_eq!(
+            parse_rfc3339_utc_ms("2026-06-01T00:00:00.123999Z").unwrap(),
+            base + 123
+        );
+
+        // Malformed timestamps rejected
+        for bad in [
+            "2026-06-01T00:00:00",      // missing Z
+            "2026-06-01 00:00:00Z",     // missing T
+            "xxxx-06-01T00:00:00Z",     // invalid year
+            "2026-xx-01T00:00:00Z",     // invalid month
+            "2026-06-xxT00:00:00Z",     // invalid day
+            "2026-13-01T00:00:00Z",     // month > 12
+            "2026-00-01T00:00:00Z",     // month == 0
+            "2026-06-01-01T00:00:00Z",  // extra date segment
+            "2026-06-01T00:00:00.Z",    // empty fraction
+            "2026-06-01T00:00:00.12aZ", // non-digit fraction
+            "2026-06-01Txx:00:00Z",     // invalid hour
+            "2026-06-01T00:xx:00Z",     // invalid minute
+            "2026-06-01T00:00:xxZ",     // invalid second
+            "2026-06-01T24:00:00Z",     // hour > 23
+            "2026-06-01T00:60:00Z",     // min > 59
+            "2026-06-01T00:00:60Z",     // sec > 59
+            "2026-06-01T00:00:00:00Z",  // extra time segment
+            "1969-12-31T23:59:59Z",     // pre-epoch
+        ] {
+            assert!(parse_rfc3339_utc_ms(bad).is_err(), "should fail: {bad}");
+        }
+    }
+
+    #[test]
+    fn scope_intersection_and_allowed_recipient_matching() {
+        let vc_scopes = vec![
+            DelegationScope::InboxRead,
+            DelegationScope::EnvelopeSend,
+            DelegationScope::InboxRead,
+        ];
+        // None -> preserves deduplicated VC scopes
+        assert_eq!(
+            compute_effective_scopes(None, &vc_scopes),
+            vec![DelegationScope::InboxRead, DelegationScope::EnvelopeSend]
+        );
+        // Some([]) -> empty intersection (deny all)
+        assert!(compute_effective_scopes(Some(&[]), &vc_scopes).is_empty());
+        // Partial intersection
+        assert_eq!(
+            compute_effective_scopes(Some(&[DelegationScope::EnvelopeSend]), &vc_scopes),
+            vec![DelegationScope::EnvelopeSend]
+        );
+
+        // Recipient matching: empty allows all, exact DID, exact alias, wildcard DID & alias, non-match
+        assert!(matches_allowed_recipient("did:jwk:any", &[], &[]));
+        let rules = vec![
+            "did:jwk:exact".to_string(),
+            "web:nta.go.jp".to_string(),
+            "did:jwk:prefix-*".to_string(),
+            "web:gov-*".to_string(),
+        ];
+        assert!(matches_allowed_recipient("did:jwk:exact", &[], &rules));
+        assert!(matches_allowed_recipient(
+            "did:jwk:other",
+            &["web:nta.go.jp"],
+            &rules
+        ));
+        assert!(matches_allowed_recipient("did:jwk:prefix-123", &[], &rules));
+        assert!(matches_allowed_recipient(
+            "did:jwk:other",
+            &["web:gov-tokyo"],
+            &rules
+        ));
+        assert!(!matches_allowed_recipient(
+            "did:jwk:unlisted",
+            &["web:other.example"],
+            &rules
+        ));
+    }
+
+    #[test]
+    fn delegation_vc_validation_and_all_redelegation_attenuation_failures() {
+        let now_ms: u64 = 1_796_200_000_000;
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let agent_a = Es256SigningKeyPair::generate().unwrap();
+        let agent_b = Es256SigningKeyPair::generate().unwrap();
+        let rogue = Es256SigningKeyPair::generate().unwrap();
+
+        let make_subject = |actor: &Es256SigningKeyPair,
+                            constraints: Option<DelegationConstraints>,
+                            parent: Option<AgentDelegationCredential>| {
+            AgentDelegationSubject {
+                id: actor.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-1".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "agent".into(),
+                scopes: vec![DelegationScope::EnvelopeSend, DelegationScope::InboxRead],
+                constraints,
+                min_manifest_seq: Some(1),
+                parent_delegation: parent.map(Box::new),
+            }
+        };
+
+        // issue_delegation_credential rejects invalid window and empty scopes
+        assert!(
+            issue_delegation_credential(
+                &principal,
+                make_subject(&agent_a, None, None),
+                None,
+                now_ms,
+                now_ms
+            )
+            .is_err()
+        );
+        let mut no_scopes = make_subject(&agent_a, None, None);
+        no_scopes.scopes.clear();
+        assert!(
+            issue_delegation_credential(&principal, no_scopes, None, now_ms, now_ms + 1000)
+                .is_err()
+        );
+
+        let parent_constraints = DelegationConstraints {
+            allowed_recipients: vec!["did:jwk:allowed-*".into()],
+            allowed_payload_kinds: vec!["document".into()],
+            allowed_oid4vp_claims: vec!["org.iso.18013.5.1:age_over_20".into()],
+            allowed_target_anchors: vec!["jp:gov:nta".into()],
+            require_human_countersign_for: vec![DelegationScope::EnvelopeSend],
+            max_envelope_bytes: Some(10_000),
+            max_blob_bytes: Some(50_000),
+            max_delegation_depth: Some(2),
+            allow_statutory_individual_number: Some(false),
+        };
+        let root_vc = issue_delegation_credential(
+            &principal,
+            make_subject(&agent_a, Some(parent_constraints.clone()), None),
+            Some("urn:uuid:root-vc".into()),
+            now_ms,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+
+        // Direct field tamper / validation error paths on root_vc
+        let mut bad = root_vc.clone();
+        bad.context = vec!["https://wrong.example".into()];
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.vc_type = vec!["VerifiableCredential".into()];
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.valid_until = bad.valid_from.clone();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        // Not yet valid
+        assert!(verify_delegation_credential(&root_vc, now_ms - 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.credential_subject.agent_label = String::new();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.credential_subject.scopes.clear();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        // Expected principal/actor/signing_key_id mismatches
+        assert!(
+            verify_delegation_credential(&root_vc, now_ms + 1, Some(&rogue.did), None, None)
+                .is_err()
+        );
+        assert!(
+            verify_delegation_credential(&root_vc, now_ms + 1, None, Some(&rogue.did), None)
+                .is_err()
+        );
+        assert!(
+            verify_delegation_credential(&root_vc, now_ms + 1, None, None, Some("#wrong")).is_err()
+        );
+
+        let mut bad = root_vc.clone();
+        bad.proof.proof_type = "WrongProof".into();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.proof.verification_method = format!("{}#root", rogue.did);
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.proof.proof_value = "!!!not-base64!!!".into();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        let mut bad = root_vc.clone();
+        bad.credential_subject.agent_label = "tampered".into();
+        assert!(verify_delegation_credential(&bad, now_ms + 1, None, None, None).is_err());
+
+        // Root VC signed by non-principal rejected
+        let rogue_root = issue_delegation_credential(
+            &rogue,
+            make_subject(&agent_a, None, None),
+            None,
+            now_ms,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&rogue_root, now_ms + 1, None, None, None).is_err());
+
+        // Helper for valid attenuated child constraints
+        let valid_child_constraints = || DelegationConstraints {
+            allowed_recipients: vec!["did:jwk:allowed-1".into()],
+            allowed_payload_kinds: vec!["document".into()],
+            allowed_oid4vp_claims: vec!["org.iso.18013.5.1:age_over_20".into()],
+            allowed_target_anchors: vec!["jp:gov:nta".into()],
+            require_human_countersign_for: vec![DelegationScope::EnvelopeSend],
+            max_envelope_bytes: Some(5_000),
+            max_blob_bytes: Some(25_000),
+            max_delegation_depth: Some(1),
+            allow_statutory_individual_number: Some(false),
+        };
+
+        // 1. Wrong redelegation issuer
+        let bad_issuer = issue_delegation_credential(
+            &rogue,
+            make_subject(
+                &agent_b,
+                Some(valid_child_constraints()),
+                Some(root_vc.clone()),
+            ),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_issuer, now_ms + 1, None, None, None).is_err());
+
+        // 2. Depth exceeded (child_max >= parent_max)
+        let mut c = valid_child_constraints();
+        c.max_delegation_depth = Some(2);
+        let bad_depth = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_depth, now_ms + 1, None, None, None).is_err());
+
+        // 3. Validity window exceeds parent
+        let bad_window = issue_delegation_credential(
+            &agent_a,
+            make_subject(
+                &agent_b,
+                Some(valid_child_constraints()),
+                Some(root_vc.clone()),
+            ),
+            None,
+            now_ms,
+            now_ms + 7_200_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_window, now_ms + 1, None, None, None).is_err());
+
+        // 4. Recipient escalation
+        let mut c = valid_child_constraints();
+        c.allowed_recipients = vec!["did:jwk:unlisted".into()];
+        let bad_recip = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_recip, now_ms + 1, None, None, None).is_err());
+
+        // 5. Payload kind escalation
+        let mut c = valid_child_constraints();
+        c.allowed_payload_kinds = vec!["text".into()];
+        let bad_kind = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_kind, now_ms + 1, None, None, None).is_err());
+
+        // 6. Dropped HITL requirement
+        let mut c = valid_child_constraints();
+        c.require_human_countersign_for.clear();
+        let bad_hitl = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_hitl, now_ms + 1, None, None, None).is_err());
+
+        // 7. OID4VP claims escalation
+        let mut c = valid_child_constraints();
+        c.allowed_oid4vp_claims = vec!["org.iso.18013.5.1:family_name".into()];
+        let bad_claims = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_claims, now_ms + 1, None, None, None).is_err());
+
+        // 8. Target anchor escalation
+        let mut c = valid_child_constraints();
+        c.allowed_target_anchors = vec!["jp:gov:other".into()];
+        let bad_anchor = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_anchor, now_ms + 1, None, None, None).is_err());
+
+        // 9. max_envelope_bytes escalation (higher or None)
+        let mut c = valid_child_constraints();
+        c.max_envelope_bytes = Some(20_000);
+        let bad_env_bytes = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(
+            verify_delegation_credential(&bad_env_bytes, now_ms + 1, None, None, None).is_err()
+        );
+
+        // 10. max_blob_bytes escalation (None when parent has limit)
+        let mut c = valid_child_constraints();
+        c.max_blob_bytes = None;
+        let bad_blob_bytes = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(
+            verify_delegation_credential(&bad_blob_bytes, now_ms + 1, None, None, None).is_err()
+        );
+
+        // 11. allow_statutory_individual_number escalation
+        let mut c = valid_child_constraints();
+        c.allow_statutory_individual_number = Some(true);
+        let bad_mynum = issue_delegation_credential(
+            &agent_a,
+            make_subject(&agent_b, Some(c), Some(root_vc.clone())),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert!(verify_delegation_credential(&bad_mynum, now_ms + 1, None, None, None).is_err());
+
+        // 12. Valid attenuated child passes
+        let good_child = issue_delegation_credential(
+            &agent_a,
+            make_subject(
+                &agent_b,
+                Some(valid_child_constraints()),
+                Some(root_vc.clone()),
+            ),
+            None,
+            now_ms,
+            now_ms + 1_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_delegation_credential(&good_child, now_ms + 1, None, None, None)
+                .unwrap()
+                .depth,
+            1
+        );
+
+        // 13. Chain depth > MAX_REDELEGATION_CHAIN_LENGTH rejected
+        assert!(verify_delegation_inner(&root_vc, now_ms + 1, None, None, None, 6).is_err());
+    }
+
+    #[test]
+    fn approval_attestation_and_audit_chain_error_paths() {
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let other = Es256SigningKeyPair::generate().unwrap();
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+        let doc_hash = Digest32::from_bytes([0x11; 32]);
+        let del_digest = Digest32::from_bytes([0x22; 32]);
+        let other_digest = Digest32::from_bytes([0x33; 32]);
+
+        let approval = issue_approval_attestation(
+            &principal,
+            recipient.did.clone(),
+            doc_hash,
+            del_digest,
+            1_796_200_000,
+        )
+        .unwrap();
+
+        // Invalid schema
+        let mut bad = approval.clone();
+        bad.schema = "wrong".into();
+        assert!(
+            verify_approval_attestation(
+                &bad,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        // Principal mismatch
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &other.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        // Recipient mismatch
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &other.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        // Delegation digest mismatch
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &other_digest
+            )
+            .is_err()
+        );
+        // Missing expected doc_sha256
+        assert!(
+            verify_approval_attestation(
+                &approval,
+                &principal.did,
+                &recipient.did,
+                None,
+                &del_digest
+            )
+            .is_err()
+        );
+        // Zero approved_at timestamp
+        let mut bad = approval.clone();
+        bad.approved_at = 0;
+        assert!(
+            verify_approval_attestation(
+                &bad,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        // Invalid proof base64 & tampered timestamp
+        let mut bad = approval.clone();
+        bad.proof = "!!!".into();
+        assert!(
+            verify_approval_attestation(
+                &bad,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+        let mut bad = approval;
+        bad.approved_at += 1;
+        assert!(
+            verify_approval_attestation(
+                &bad,
+                &principal.did,
+                &recipient.did,
+                Some(&doc_hash),
+                &del_digest
+            )
+            .is_err()
+        );
+
+        // Audit chain v2: seq == 0 rejected, bad schema rejected, genesis mismatch, seq gap, hash break
+        assert!(
+            create_audit_entry_v2(
+                0,
+                GENESIS_AUDIT_HASH,
+                OrgOpenAuditAction::Open,
+                None,
+                None,
+                recipient.did.clone(),
+                &principal,
+                format!("{}#root", principal.did),
+                principal.did.clone(),
+                ActorType::Principal,
+                None,
+                None,
+                None,
+                1_796_200_000,
+            )
+            .is_err()
+        );
+
+        let e1 = create_audit_entry_v2(
+            1,
+            GENESIS_AUDIT_HASH,
+            OrgOpenAuditAction::Open,
+            None,
+            Some("d1".into()),
+            recipient.did.clone(),
+            &principal,
+            format!("{}#root", principal.did),
+            principal.did.clone(),
+            ActorType::Principal,
+            None,
+            None,
+            None,
+            1_796_200_000,
+        )
+        .unwrap();
+        let h1 = compute_audit_entry_hash(&e1).unwrap();
+        let e2_bad_prev = create_audit_entry_v2(
+            2,
+            GENESIS_AUDIT_HASH, // broken hash link (should be h1)
+            OrgOpenAuditAction::Ack,
+            None,
+            Some("d1".into()),
+            recipient.did.clone(),
+            &principal,
+            format!("{}#root", principal.did),
+            principal.did.clone(),
+            ActorType::Principal,
+            None,
+            None,
+            None,
+            1_796_200_001,
+        )
+        .unwrap();
+        let e3_seq_gap = create_audit_entry_v2(
+            3,
+            h1,
+            OrgOpenAuditAction::Ack,
+            None,
+            Some("d1".into()),
+            recipient.did.clone(),
+            &principal,
+            format!("{}#root", principal.did),
+            principal.did.clone(),
+            ActorType::Principal,
+            None,
+            None,
+            None,
+            1_796_200_002,
+        )
+        .unwrap();
+
+        // Wrong genesis hash fails at index 0
+        assert_eq!(
+            verify_audit_chain_v2(std::slice::from_ref(&e1), other_digest)
+                .unwrap_err()
+                .0,
+            0
+        );
+        // Broken prev_entry_hash link fails at index 1
+        assert_eq!(
+            verify_audit_chain_v2(&[e1.clone(), e2_bad_prev], GENESIS_AUDIT_HASH)
+                .unwrap_err()
+                .0,
+            1
+        );
+        // Sequence gap fails at index 1
+        assert_eq!(
+            verify_audit_chain_v2(&[e1.clone(), e3_seq_gap], GENESIS_AUDIT_HASH)
+                .unwrap_err()
+                .0,
+            1
+        );
+        // Invalid schema and invalid base64 proof rejected in verify_audit_entry_v2
+        let mut bad_e = e1.clone();
+        bad_e.schema = "wrong".into();
+        assert!(verify_audit_entry_v2(&bad_e).is_err());
+        let mut bad_e = e1;
+        bad_e.proof = "!!!".into();
+        assert!(verify_audit_entry_v2(&bad_e).is_err());
+    }
+
+    #[test]
+    fn verify_delegated_actor_for_envelope_constraints_policy_and_hitl() {
+        use send_types::{ActorClaim, BlobId, BlobRef, DeliveryBody};
+
+        let now_sec: u64 = 1_796_200_000;
+        let now_ms = now_sec * 1_000;
+        let principal = Es256SigningKeyPair::generate().unwrap();
+        let agent = Es256SigningKeyPair::generate().unwrap();
+        let recipient = Es256SigningKeyPair::generate().unwrap();
+        let other = Es256SigningKeyPair::generate().unwrap();
+
+        let principal_subkey = ManifestSigningKey {
+            id: "#root".into(),
+            alg: "ES256".into(),
+            public_key_jwk: principal.public_jwk.clone(),
+            expires_at: None,
+            actor_type: None,
+            actor_did: None,
+            agent_label: None,
+            scopes: None,
+        };
+        let agent_subkey = ManifestSigningKey {
+            id: "#agent-1".into(),
+            alg: "ES256".into(),
+            public_key_jwk: agent.public_jwk.clone(),
+            expires_at: Some(now_sec + 3600),
+            actor_type: Some(ActorType::AiAgent),
+            actor_did: Some(agent.did.clone()),
+            agent_label: Some("worker".into()),
+            scopes: Some(vec![DelegationScope::EnvelopeSend]),
+        };
+        let manifest = EndpointManifest {
+            schema: "sorane.delivery.manifest.v2".into(),
+            subject_did: principal.did.clone(),
+            seq: 2,
+            updated_at: now_sec,
+            expires_at: now_sec + 3600,
+            encryption_keys: vec![],
+            signing_keys: vec![agent_subkey.clone()],
+            relays: vec![],
+            submission_policy: None,
+            successor: None,
+            proof: None,
+        };
+
+        let plain_payload = DeliveryPayload {
+            kind: "document".into(),
+            filename: None,
+            body: DeliveryBody::Text { text: "hi".into() },
+            call_id: None,
+            expires_at: None,
+            act: None,
+        };
+
+        // 1. Principal without ActorClaim -> VerifiedActor::Principal
+        let p_actor = verify_delegated_actor_for_envelope(
+            &principal.did,
+            &recipient.did,
+            &[],
+            "#root",
+            &principal_subkey,
+            &plain_payload,
+            None,
+            &manifest,
+            None,
+            None,
+            now_sec,
+            Some(now_ms),
+        )
+        .unwrap();
+        assert!(matches!(p_actor, VerifiedActor::Principal { .. }));
+
+        // 2. Recipient policy disallows delegated agents / blocks payload kind
+        let disallow_policy = SubmissionPolicy {
+            allow_delegated_agents: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &plain_payload,
+                None,
+                &manifest,
+                Some(&disallow_policy),
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+        let block_kind_policy = SubmissionPolicy {
+            blocked_agent_payload_kinds: vec!["document".into()],
+            ..Default::default()
+        };
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &plain_payload,
+                None,
+                &manifest,
+                Some(&block_kind_policy),
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // 3. Missing payload.act on delegated subkey rejected
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &plain_payload,
+                None,
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Issue valid delegation VC with recipient, payload kind, max_blob_bytes, and HITL constraints
+        let vc = issue_delegation_credential(
+            &principal,
+            AgentDelegationSubject {
+                id: agent.did.clone(),
+                principal_did: principal.did.clone(),
+                signing_key_id: "#agent-1".into(),
+                encryption_key_id: None,
+                actor_type: ActorType::AiAgent,
+                agent_label: "worker".into(),
+                scopes: vec![DelegationScope::EnvelopeSend],
+                constraints: Some(DelegationConstraints {
+                    allowed_recipients: vec![recipient.did.as_str().into()],
+                    allowed_payload_kinds: vec!["document".into()],
+                    max_blob_bytes: Some(1024),
+                    require_human_countersign_for: vec![DelegationScope::EnvelopeSend],
+                    ..Default::default()
+                }),
+                min_manifest_seq: Some(2),
+                parent_delegation: None,
+            },
+            None,
+            now_ms - 1000,
+            now_ms + 3_600_000,
+        )
+        .unwrap();
+        let vc_digest = compute_delegation_digest(&vc).unwrap();
+        let doc_hash = Digest32::from_bytes([0xaa; 32]);
+        let doc_hash_hex = doc_hash.to_hex();
+        let approval = issue_approval_attestation(
+            &principal,
+            recipient.did.clone(),
+            doc_hash,
+            vc_digest,
+            now_ms, // test ms-epoch branch (> 10_000_000_000)
+        )
+        .unwrap();
+
+        let make_payload = |act: ActorClaim| DeliveryPayload {
+            kind: "document".into(),
+            filename: None,
+            body: DeliveryBody::Text { text: "ok".into() },
+            call_id: None,
+            expires_at: None,
+            act: Some(act),
+        };
+        let valid_act = ActorClaim {
+            actor_did: agent.did.clone(),
+            actor_type: ActorType::AiAgent,
+            on_behalf_of: principal.did.clone(),
+            signing_key_id: "#agent-1".into(),
+            delegation_digest: vc_digest,
+            delegation_vc: Some(vc.clone()),
+            human_approval: Some(approval),
+            runtime: None,
+        };
+
+        // Valid full flow succeeds with human_approved == true
+        let ok = verify_delegated_actor_for_envelope(
+            &principal.did,
+            &recipient.did,
+            &[],
+            "#agent-1",
+            &agent_subkey,
+            &make_payload(valid_act.clone()),
+            Some(&doc_hash_hex),
+            &manifest,
+            None,
+            Some(DelegationScope::EnvelopeSend),
+            now_sec,
+            Some(now_ms),
+        )
+        .unwrap();
+        assert!(matches!(
+            ok,
+            VerifiedActor::DelegatedAgent {
+                human_approved: true,
+                ..
+            }
+        ));
+
+        // Mismatched on_behalf_of, actor_did, signing_key_id, missing delegation_vc, digest mismatch
+        let mut bad_act = valid_act.clone();
+        bad_act.on_behalf_of = other.did.clone();
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(bad_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        let mut bad_act = valid_act.clone();
+        bad_act.actor_did = other.did.clone();
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(bad_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        let mut bad_act = valid_act.clone();
+        bad_act.signing_key_id = "#wrong".into();
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(bad_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        let mut bad_act = valid_act.clone();
+        bad_act.delegation_vc = None;
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(bad_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        let mut bad_act = valid_act.clone();
+        bad_act.delegation_digest = Digest32::from_bytes([0xff; 32]);
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(bad_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Older manifest seq rejected
+        let mut old_manifest = manifest.clone();
+        old_manifest.seq = 1;
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(valid_act.clone()),
+                Some(&doc_hash_hex),
+                &old_manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Empty manifest scopes intersection rejects required action
+        let mut empty_scope_subkey = agent_subkey.clone();
+        empty_scope_subkey.scopes = Some(vec![]);
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &empty_scope_subkey,
+                &make_payload(valid_act.clone()),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Disallowed recipient rejected
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &other.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(valid_act.clone()),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Disallowed payload kind rejected
+        let mut bad_kind_payload = make_payload(valid_act.clone());
+        bad_kind_payload.kind = "text".into();
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &bad_kind_payload,
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // max_blob_bytes violation rejected
+        let big_blob_payload = DeliveryPayload {
+            kind: "document".into(),
+            filename: Some("big.bin".into()),
+            body: DeliveryBody::Blob {
+                blob_ref: Box::new(BlobRef {
+                    blob_id: BlobId(Digest32::from_bytes([1u8; 32])),
+                    blob_key: "AAAA".into(),
+                    blob_iv: "BBBB".into(),
+                    size: 2048,
+                    chunk_size: None,
+                    chunk_count: None,
+                    plain_sha256: send_types::PlainSha256(Digest32::from_bytes([2u8; 32])),
+                    cipher_sha256: None,
+                    filename: "big.bin".into(),
+                    mime_type: "application/octet-stream".into(),
+                    hosting_mode: None,
+                    blob_url: None,
+                }),
+            },
+            call_id: None,
+            expires_at: None,
+            act: Some(valid_act.clone()),
+        };
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &big_blob_payload,
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Missing human_approval when HITL required rejected
+        let mut no_hitl_act = valid_act.clone();
+        no_hitl_act.human_approval = None;
+        assert!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(no_hitl_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            )
+            .is_err()
+        );
+
+        // Stale human_approval (> 86400s old) and future human_approval (> 300s ahead) rejected as Expired
+        let stale_approval = issue_approval_attestation(
+            &principal,
+            recipient.did.clone(),
+            doc_hash,
+            vc_digest,
+            now_sec - 90_000,
+        )
+        .unwrap();
+        let mut stale_act = valid_act.clone();
+        stale_act.human_approval = Some(stale_approval);
+        assert!(matches!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(stale_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            ),
+            Err(CoseError::Expired)
+        ));
+
+        let future_approval = issue_approval_attestation(
+            &principal,
+            recipient.did.clone(),
+            doc_hash,
+            vc_digest,
+            now_sec + 600,
+        )
+        .unwrap();
+        let mut future_act = valid_act;
+        future_act.human_approval = Some(future_approval);
+        assert!(matches!(
+            verify_delegated_actor_for_envelope(
+                &principal.did,
+                &recipient.did,
+                &[],
+                "#agent-1",
+                &agent_subkey,
+                &make_payload(future_act),
+                Some(&doc_hash_hex),
+                &manifest,
+                None,
+                None,
+                now_sec,
+                Some(now_ms),
+            ),
+            Err(CoseError::Expired)
+        ));
+    }
+
+    #[test]
+    fn agent_oid4vp_dcql_policy_redaction_and_triage_edge_cases() {
+        use crate::mdoc::{EphemeralP256JweKey, build_dcql_query, sign_oid4vp_request_jwt};
+
+        // Bare wildcard rejected
+        let wildcard_dcql = serde_json::json!({
+            "credentials": [{
+                "id": "id1",
+                "format": "mso_mdoc",
+                "claims": [{ "path": ["*", "family_name"] }]
+            }]
+        })
+        .to_string();
+        assert!(validate_agent_oid4vp_dcql_policy(&wildcard_dcql, false, None, None).is_err());
+
+        let wildcard_claim = serde_json::json!({
+            "credentials": [{
+                "id": "id1",
+                "format": "mso_mdoc",
+                "claims": [{ "path": ["org.iso.18013.5.1", "*"] }]
+            }]
+        })
+        .to_string();
+        assert!(validate_agent_oid4vp_dcql_policy(&wildcard_claim, false, None, None).is_err());
+
+        // Agent constraints: individual_number blocked unless allow_statutory_individual_number == Some(true)
+        let basis = StatutoryBasis {
+            law_name: "番号法".into(),
+            provision: "第9条".into(),
+            purpose: "税務手続".into(),
+            authorized_verifier_id: "jp:gov:nta".into(),
+        };
+        let mynum_dcql = build_dcql_query(
+            "id1",
+            "org.iso.18013.5.1.jp.MyNumberCard",
+            &[DcqlClaimSpec {
+                namespace: "org.iso.18013.5.1.jp".into(),
+                claim_name: "individual_number".into(),
+            }],
+            Some(&basis),
+        )
+        .unwrap();
+        let deny_constraints = DelegationConstraints {
+            allow_statutory_individual_number: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            validate_agent_oid4vp_dcql_policy(
+                &mynum_dcql,
+                true,
+                Some(&basis),
+                Some(&deny_constraints)
+            )
+            .is_err()
+        );
+
+        // Namespace wildcard pattern ("org.iso.18013.5.1.jp:*") and exact match allowed; unlisted rejected
+        let allow_constraints = DelegationConstraints {
+            allow_statutory_individual_number: Some(true),
+            allowed_oid4vp_claims: vec![" ".into(), "org.iso.18013.5.1.jp:*".into()],
+            ..Default::default()
+        };
+        assert!(
+            validate_agent_oid4vp_dcql_policy(
+                &mynum_dcql,
+                true,
+                Some(&basis),
+                Some(&allow_constraints)
+            )
+            .is_ok()
+        );
+        let narrow_constraints = DelegationConstraints {
+            allow_statutory_individual_number: Some(true),
+            allowed_oid4vp_claims: vec!["org.iso.18013.5.1.jp:family_name".into()],
+            ..Default::default()
+        };
+        assert!(
+            validate_agent_oid4vp_dcql_policy(
+                &mynum_dcql,
+                true,
+                Some(&basis),
+                Some(&narrow_constraints)
+            )
+            .is_err()
+        );
+
+        // redact_sensitive_mdoc_claims_for_llm isolates individual_number and keeps non-sensitive claims
+        let mut ns_claims = BTreeMap::new();
+        ns_claims.insert("family_name".into(), serde_json::json!("Sorane"));
+        ns_claims.insert(
+            "individual_number".into(),
+            serde_json::json!("123456789012"),
+        );
+        let mut claims_map = BTreeMap::new();
+        claims_map.insert("org.iso.18013.5.1.jp".into(), ns_claims);
+        let doc = VerifiedMdocDocument {
+            doc_type: "org.iso.18013.5.1.jp.MyNumberCard".into(),
+            claims: claims_map,
+            issuer_cert_chain_der: vec![],
+            device_key_jwk: None,
+            valid_from: Some("2026-01-01T00:00:00Z".into()),
+            valid_until: Some("2030-01-01T00:00:00Z".into()),
+        };
+        let redacted = redact_sensitive_mdoc_claims_for_llm(&[doc], 1_800_000_000);
+        assert_eq!(redacted.redacted_documents.len(), 1);
+        assert_eq!(redacted.redacted_documents[0].redacted_claim_count, 1);
+        assert_eq!(
+            redacted.redacted_documents[0].claims["org.iso.18013.5.1.jp"]["family_name"],
+            serde_json::json!("Sorane")
+        );
+        assert_eq!(
+            redacted.redacted_documents[0].claims["org.iso.18013.5.1.jp"]["individual_number"]["redacted"],
+            serde_json::json!(true)
+        );
+        assert_eq!(redacted.isolated_pii.len(), 1);
+        assert!(redacted.isolated_pii[0].vault_ref.starts_with("pii_"));
+        assert_eq!(
+            redacted.isolated_pii[0].value,
+            serde_json::json!("123456789012")
+        );
+
+        // triage_incoming_oid4vp_request edge cases
+        let bad_json = triage_incoming_oid4vp_request("{not-json");
+        assert!(!bad_json.policy_valid);
+        assert_eq!(bad_json.action_hint, "reject_policy_violation");
+
+        let missing_jwt = triage_incoming_oid4vp_request(
+            &serde_json::json!({
+                "protocol": "openid4vp-v1-signed",
+                "client_id": "https://verifier.example",
+                "dcql_query": {
+                    "credentials": [{
+                        "id": "id1",
+                        "format": "mso_mdoc",
+                        "claims": [{ "path": ["org.iso.18013.5.1.jp", "individual_number"] }]
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        assert!(!missing_jwt.policy_valid);
+        assert!(missing_jwt.requests_individual_number);
+        assert_eq!(
+            missing_jwt.rejection_reason.as_deref(),
+            Some("missing_signed_request_jwt")
+        );
+
+        // Unsigned benign request with inline dcql_query object passes triage
+        let unsigned_ok = triage_incoming_oid4vp_request(
+            &serde_json::json!({
+                "clientId": "https://verifier.example",
+                "dcql_query": {
+                    "credentials": [{
+                        "id": "id1",
+                        "format": "mso_mdoc",
+                        "claims": [{ "path": ["org.iso.18013.5.1", "age_over_20"] }]
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        assert!(unsigned_ok.policy_valid);
+        assert!(!unsigned_ok.is_signed_request);
+        assert_eq!(
+            unsigned_ok.action_hint,
+            "escalate_to_mobile_digital_credentials_api"
+        );
+
+        // Signed request with statutory_basis mismatch vs JAR rejected; inheriting from JAR succeeds
+        let verifier = Es256SigningKeyPair::generate().unwrap();
+        let eph = EphemeralP256JweKey::generate("eph-t2").unwrap();
+        let jwt = sign_oid4vp_request_jwt(
+            &verifier,
+            verifier.did.as_str(),
+            "n-2",
+            &mynum_dcql,
+            &eph.public_jwk,
+            Some(&basis),
+            1_800_000_000,
+            1_800_000_300,
+        )
+        .unwrap();
+        let other_basis = StatutoryBasis {
+            purpose: "別目的".into(),
+            ..basis.clone()
+        };
+        let mismatch_basis = triage_incoming_oid4vp_request_at(
+            &serde_json::json!({
+                "protocol": "openid4vp-v1-signed",
+                "client_id": verifier.did,
+                "nonce": "n-2",
+                "dcql_query_json": mynum_dcql,
+                "signed_request_jwt": jwt,
+                "statutory_basis": other_basis,
+            })
+            .to_string(),
+            Some(1_800_000_010),
+            None,
+        );
+        assert!(!mismatch_basis.policy_valid);
+
+        let inherit_basis = triage_incoming_oid4vp_request_at(
+            &serde_json::json!({
+                "protocol": "openid4vp-v1-signed",
+                "client_id": verifier.did,
+                "nonce": "n-2",
+                "dcql_query_json": mynum_dcql,
+                "signed_request_jwt": jwt,
+            })
+            .to_string(),
+            Some(1_800_000_010),
+            None,
+        );
+        assert!(inherit_basis.policy_valid);
+        assert!(inherit_basis.has_statutory_basis);
+    }
 }

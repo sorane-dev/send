@@ -41,6 +41,7 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         && (seg[2] == 1
             || (seg[2..6].iter().all(|&s| s == 0) && is_forbidden_v4(embedded_v4(seg[6], seg[7]))));
     let is_6to4 = seg[0] == 0x2002 && is_forbidden_v4(embedded_v4(seg[1], seg[2]));
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
     let is_v4_compat = seg[..6].iter().all(|&s| s == 0) && (seg[6] != 0 || seg[7] > 1);
     ip.is_loopback()
         || ip.is_unspecified()
@@ -56,6 +57,7 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         || is_v4_compat
         || is_nat64
         || is_6to4
+        || is_teredo
 }
 
 /// Returns true if the given IP address is loopback, private, CGNAT, link-local,
@@ -155,12 +157,18 @@ mod tests {
         assert!(validate_notification_url("https://webhook.example.jp/hook").is_ok());
         assert!(validate_notification_url("https://webhook.example.jp:443/hook").is_ok());
         assert!(validate_notification_url("https://93.184.216.34/hook").is_ok());
+        assert!(validate_notification_url("https://[2606:4700:4700::1111]/hook").is_ok());
         assert!(
             validate_notification_url("https://[2606:2800:220:1:248:1893:25c8:1946]/hook").is_ok()
         );
         assert!(validate_notification_url("https://[64:ff9b::8.8.8.8]/hook").is_ok());
         assert!(validate_notification_url("https://[2002:0808:0808::]/hook").is_ok());
 
+        // Non-HTTPS schemes & invalid URLs
+        assert!(matches!(
+            validate_notification_url("not a url"),
+            Err(SsrfError::InvalidUrl(_))
+        ));
         assert!(matches!(
             validate_notification_url("://not-a-url"),
             Err(SsrfError::InvalidUrl(_))
@@ -170,20 +178,42 @@ mod tests {
             Err(SsrfError::InsecureScheme)
         ));
         assert!(matches!(
+            validate_notification_url("ftp://webhook.example.jp/hook"),
+            Err(SsrfError::InsecureScheme)
+        ));
+
+        // Embedded credentials
+        assert!(matches!(
             validate_notification_url("https://user:pass@webhook.example.jp/hook"),
             Err(SsrfError::InvalidUrl(_))
         ));
         assert!(matches!(
+            validate_notification_url("https://user@webhook.example.jp/hook"),
+            Err(SsrfError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            validate_notification_url("https://:pass@webhook.example.jp/hook"),
+            Err(SsrfError::InvalidUrl(_))
+        ));
+
+        // Non-default HTTPS ports
+        assert!(matches!(
             validate_notification_url("https://webhook.example.jp:8443/hook"),
             Err(SsrfError::ForbiddenPort(8443))
         ));
+        assert!(matches!(
+            validate_notification_url("https://webhook.example.jp:80/hook"),
+            Err(SsrfError::ForbiddenPort(80))
+        ));
 
+        // Forbidden IPv4, IPv6, transition addresses, and hostnames
         for blocked in [
             "https://0.0.0.0/hook",
             "https://10.0.0.5/hook",
             "https://100.64.0.1/hook",
             "https://100.127.255.254/hook",
             "https://127.0.0.1/hook",
+            "https://127.255.255.254/hook",
             "https://169.254.169.254/latest/meta-data",
             "https://172.16.0.1/hook",
             "https://192.168.1.1/hook",
@@ -194,23 +224,35 @@ mod tests {
             "https://[::1]/hook",
             "https://[::127.0.0.1]/hook",
             "https://[::8.8.8.8]/hook",
+            "https://[::93.184.216.34]/hook",
             "https://[::ffff:127.0.0.1]/hook",
             "https://[::ffff:169.254.169.254]/hook",
+            "https://[::ffff:10.0.0.1]/hook",
             "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b::169.254.169.254]/hook",
             "https://[64:ff9b::10.0.0.1]/hook",
             "https://[64:ff9b:1::1]/hook",
             "https://[2002:7f00:0001::]/hook",
+            "https://[2002:7f00:0001::1]/hook",
             "https://[2002:a9fe:a9fe::]/hook",
+            "https://[2002:a9fe:a9fe::1]/hook",
+            "https://[2001:0::1]/hook",
+            "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/hook",
             "https://[fc00::1]/hook",
             "https://[fd00::1]/hook",
+            "https://[fd12:3456:789a::1]/hook",
             "https://[fe80::1]/hook",
             "https://[fec0::1]/hook",
             "https://[ff02::1]/hook",
             "https://localhost/hook",
+            "https://localhost./hook",
+            "https://sub.localhost/hook",
             "https://sub.localhost./hook",
             "https://metadata/latest/meta-data",
             "https://metadata.google.internal/",
+            "https://metadata.google.internal./",
             "https://printer.local/",
+            "https://intranet/hook",
         ] {
             assert!(
                 matches!(
@@ -220,6 +262,33 @@ mod tests {
                 "expected ForbiddenHost for {blocked}"
             );
         }
+
+        // Public IPv6 embedded-IPv4 transition addresses (allowed when embedded IPv4 is public)
+        assert!(validate_notification_url("https://[::ffff:93.184.216.34]/hook").is_ok());
+        assert!(validate_notification_url("https://[64:ff9b::93.184.216.34]/hook").is_ok());
+        assert!(validate_notification_url("https://[2002:5db8:d822::1]/hook").is_ok());
+    }
+
+    #[test]
+    fn direct_ip_and_hostname_helpers_cover_boundaries() {
+        assert!(!is_forbidden_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_forbidden_ip("100.63.255.255".parse().unwrap()));
+        assert!(!is_forbidden_ip("100.128.0.0".parse().unwrap()));
+        assert!(is_forbidden_ip("100.64.0.0".parse().unwrap()));
+        assert!(is_forbidden_ip("100.127.255.255".parse().unwrap()));
+        assert!(!is_forbidden_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+        assert!(is_forbidden_ip("64:ff9b::10.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b:1::93.184.216.34".parse().unwrap()));
+        assert!(is_forbidden_ip("2002:0a00:0001::".parse().unwrap()));
+        assert!(is_forbidden_ip("2001:0::1".parse().unwrap()));
+        assert!(is_forbidden_hostname(""));
+        assert!(is_forbidden_hostname("singlelabel"));
+        assert!(is_forbidden_hostname("LOCALHOST."));
+        assert!(is_forbidden_hostname("foo.LOCAL"));
+        assert!(is_forbidden_hostname("bar.INTERNAL."));
+        assert!(!is_forbidden_hostname("hooks.example.jp"));
     }
 
     #[test]
@@ -248,6 +317,10 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_and_validate_https_url_covers_static_dns_and_public_ip() {
+        assert!(matches!(
+            resolve_and_validate_https_url("http://93.184.216.34/hook").await,
+            Err(SsrfError::InsecureScheme)
+        ));
         assert!(matches!(
             resolve_and_validate_https_url("https://127.0.0.1/hook").await,
             Err(SsrfError::ForbiddenHost)

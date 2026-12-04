@@ -9,11 +9,15 @@ import test from 'node:test';
 
 import {
   classifySourceFile,
+  evaluateCoverageThresholds,
   inlineRustTestLines,
+  parseArgs,
   parseGoCoverProfile,
   parseGoModDirectDeps,
+  parseJacocoXml,
   parseLcov,
   parseRustLlvmCov,
+  parseSwiftLlvmCov,
   renderCodeSizeSvg,
   renderCoverageSvg,
   renderDependencyInventoryMarkdown,
@@ -360,3 +364,113 @@ test('publish-metrics.sh fails when push is rejected while main is unchanged', (
   assert.match(result.stderr, /failed while main was unchanged/);
   assert.equal(f.git(f.remote, 'rev-parse', 'main'), f.source);
 });
+
+test('parseLcov excludes duplicate dist/app/protocol copies while retaining dist/app/app.js', () => {
+  const lcov = [
+    'TN:',
+    'SF:dist/app/app.js',
+    'LF:20',
+    'LH:15',
+    'BRF:10',
+    'BRH:7',
+    'FNF:4',
+    'FNH:3',
+    'end_of_record',
+    'TN:',
+    'SF:dist/app/protocol/delivery-client.js',
+    'LF:1000',
+    'LH:50',
+    'end_of_record',
+  ].join('\n');
+  const parsed = parseLcov(lcov);
+  assert.equal(parsed.files, 1);
+  assert.equal(parsed.lines.covered, 15);
+  assert.equal(parsed.lines.count, 20);
+  assert.equal(parsed.lines.percent, 75);
+});
+
+test('parseSwiftLlvmCov and parseJacocoXml parse mobile SDK coverage and filter generated Swift files', () => {
+  const swiftJson = JSON.stringify({
+    data: [
+      {
+        files: [
+          {
+            filename: '/repo/sdk/ios/SendKit/Sources/SendKit/SendClient.swift',
+            summary: { lines: { covered: 80, count: 100 }, functions: { covered: 8, count: 10 } },
+          },
+          {
+            filename: '/repo/sdk/ios/SendKit/Sources/SendKit/Generated/send_crypto_ffi.swift',
+            summary: { lines: { covered: 10, count: 500 }, functions: { covered: 1, count: 50 } },
+          },
+          {
+            filename: '/repo/sdk/ios/SendKit/Tests/SendKitTests/SendClientTests.swift',
+            summary: { lines: { covered: 50, count: 50 }, functions: { covered: 5, count: 5 } },
+          },
+        ],
+      },
+    ],
+  });
+  const swift = parseSwiftLlvmCov(swiftJson);
+  assert.equal(swift.files, 1);
+  assert.equal(swift.lines.covered, 80);
+  assert.equal(swift.lines.count, 100);
+  assert.equal(swift.lines.percent, 80);
+
+  const jacocoXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<report name="send-core">',
+    '  <package name="dev/sorane/send">',
+    '    <counter type="LINE" missed="5" covered="15"/>',
+    '  </package>',
+    '  <counter type="INSTRUCTION" missed="40" covered="160"/>',
+    '  <counter type="BRANCH" missed="6" covered="14"/>',
+    '  <counter type="LINE" missed="25" covered="75"/>',
+    '  <counter type="METHOD" missed="2" covered="8"/>',
+    '</report>',
+  ].join('\n');
+  const kotlin = parseJacocoXml(jacocoXml);
+  assert.equal(kotlin.lines.covered, 75);
+  assert.equal(kotlin.lines.count, 100);
+  assert.equal(kotlin.branches.percent, 70);
+  assert.equal(kotlin.functions.percent, 80);
+});
+
+test('evaluateCoverageThresholds and parseArgs enforce multi-stack minimum thresholds', () => {
+  const opts = parseArgs([
+    '--min-rust-lines', '75',
+    '--min-ts-lines', '82',
+    '--min-ts-branches', '70',
+    '--min-go-statements', '65',
+  ]);
+  assert.deepEqual(opts.thresholds, {
+    minRustLines: 75,
+    minTsLines: 82,
+    minTsBranches: 70,
+    minGoStatements: 65,
+  });
+
+  const passing = evaluateCoverageThresholds(
+    {
+      rust: { lines: { percent: 81.2 } },
+      typescript: { lines: { percent: 86.5 }, branches: { percent: 74.1 } },
+      go: { statements: { percent: 72.0 } },
+    },
+    opts.thresholds,
+  );
+  assert.equal(passing.ok, true);
+  assert.deepEqual(passing.failures, []);
+
+  const failing = evaluateCoverageThresholds(
+    {
+      rust: { lines: { percent: 73.57 } },
+      typescript: { lines: { percent: 84.0 }, branches: { percent: 68.5 } },
+    },
+    opts.thresholds,
+  );
+  assert.equal(failing.ok, false);
+  assert.equal(failing.failures.length, 3);
+  assert.match(failing.failures[0], /rust\.lines: 73\.57% < required 75\.00%/);
+  assert.match(failing.failures[1], /typescript\.branches: 68\.50% < required 70\.00%/);
+  assert.match(failing.failures[2], /go\.statements: unavailable/);
+});
+

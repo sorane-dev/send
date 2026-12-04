@@ -438,7 +438,7 @@ export function parseLcov(lcovText, rootDir = REPO_ROOT) {
     const excluded =
       rel.startsWith('test/') ||
       rel.startsWith('protocol/vendor/') ||
-      rel.startsWith('dist/') ||
+      rel.startsWith('dist/app/protocol/') ||
       rel.includes('/node_modules/');
     if (!excluded) {
       filesCount++;
@@ -534,7 +534,95 @@ export function parseGoCoverProfile(profileText) {
   };
 }
 
-function collectCoverage(rootDir, { rustCoveragePath, tsCoveragePath, goCoveragePath }) {
+export function parseSwiftLlvmCov(jsonText) {
+  const doc = JSON.parse(jsonText);
+  const entry = doc?.data?.[0];
+  if (!entry) return null;
+  if (Array.isArray(entry.files) && entry.files.length > 0) {
+    let linesCovered = 0;
+    let linesCount = 0;
+    let funcsCovered = 0;
+    let funcsCount = 0;
+    let filesCount = 0;
+    for (const file of entry.files) {
+      const name = String(file?.filename ?? '').replaceAll('\\', '/');
+      if (
+        name.includes('/.build/') ||
+        name.includes('/Tests/') ||
+        name.includes('/Generated/') ||
+        name.endsWith('send_crypto_ffi.swift')
+      ) {
+        continue;
+      }
+      const s = file?.summary;
+      if (!s?.lines) continue;
+      filesCount++;
+      linesCovered += Number(s.lines.covered ?? 0);
+      linesCount += Number(s.lines.count ?? 0);
+      funcsCovered += Number(s.functions?.covered ?? 0);
+      funcsCount += Number(s.functions?.count ?? 0);
+    }
+    if (filesCount > 0 && linesCount > 0) {
+      return {
+        files: filesCount,
+        lines: makeRatio(linesCovered, linesCount),
+        functions: makeRatio(funcsCovered, funcsCount),
+      };
+    }
+  }
+  const totals = entry.totals;
+  if (!totals?.lines) return null;
+  return {
+    lines: makeRatio(Number(totals.lines.covered ?? 0), Number(totals.lines.count ?? 0)),
+    functions: makeRatio(Number(totals.functions?.covered ?? 0), Number(totals.functions?.count ?? 0)),
+  };
+}
+
+export function parseJacocoXml(xmlText) {
+  // Prefer report-level summary counters (immediately before </report>); fall back to last matching counter tags.
+  const tailIdx = xmlText.lastIndexOf('</package>');
+  const scope = tailIdx >= 0 ? xmlText.slice(tailIdx) : xmlText;
+  const counters = new Map();
+  for (const m of scope.matchAll(/<counter\s+type="([A-Z]+)"\s+missed="(\d+)"\s+covered="(\d+)"\s*\/>/g)) {
+    const [, type, missedStr, coveredStr] = m;
+    const missed = Number(missedStr);
+    const covered = Number(coveredStr);
+    counters.set(type, makeRatio(covered, covered + missed));
+  }
+  const lines = counters.get('LINE');
+  if (!lines || lines.count === 0) return null;
+  return {
+    lines,
+    ...(counters.has('BRANCH') ? { branches: counters.get('BRANCH') } : {}),
+    ...(counters.has('METHOD') ? { functions: counters.get('METHOD') } : {}),
+  };
+}
+
+export function evaluateCoverageThresholds(coverage, thresholds) {
+  const failures = [];
+  const checks = [
+    ['rust.lines', coverage?.rust?.lines?.percent, thresholds?.minRustLines],
+    ['typescript.lines', coverage?.typescript?.lines?.percent, thresholds?.minTsLines],
+    ['typescript.branches', coverage?.typescript?.branches?.percent, thresholds?.minTsBranches],
+    ['go.statements', coverage?.go?.statements?.percent, thresholds?.minGoStatements],
+    ['swift.lines', coverage?.swift?.lines?.percent, thresholds?.minSwiftLines],
+    ['kotlin.lines', coverage?.kotlin?.lines?.percent, thresholds?.minKotlinLines],
+  ];
+  for (const [label, actual, min] of checks) {
+    if (!Number.isFinite(min)) continue;
+    if (!Number.isFinite(actual)) {
+      failures.push(`${label}: unavailable (required >= ${min.toFixed(2)}%)`);
+    } else if (actual < min) {
+      failures.push(`${label}: ${actual.toFixed(2)}% < required ${min.toFixed(2)}%`);
+    }
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+function collectCoverage(
+  rootDir,
+  { rustCoveragePath, tsCoveragePath, goCoveragePath, swiftCoveragePath, kotlinCoveragePath },
+) {
   const out = {};
 
   if (rustCoveragePath && existsSync(resolve(rootDir, rustCoveragePath))) {
@@ -548,6 +636,14 @@ function collectCoverage(rootDir, { rustCoveragePath, tsCoveragePath, goCoverage
   if (goCoveragePath && existsSync(resolve(rootDir, goCoveragePath))) {
     const parsed = parseGoCoverProfile(readFileSync(resolve(rootDir, goCoveragePath), 'utf8'));
     if (parsed) out.go = parsed;
+  }
+  if (swiftCoveragePath && existsSync(resolve(rootDir, swiftCoveragePath))) {
+    const parsed = parseSwiftLlvmCov(readFileSync(resolve(rootDir, swiftCoveragePath), 'utf8'));
+    if (parsed) out.swift = parsed;
+  }
+  if (kotlinCoveragePath && existsSync(resolve(rootDir, kotlinCoveragePath))) {
+    const parsed = parseJacocoXml(readFileSync(resolve(rootDir, kotlinCoveragePath), 'utf8'));
+    if (parsed) out.kotlin = parsed;
   }
 
   return Object.keys(out).length ? out : null;
@@ -916,6 +1012,8 @@ export function renderStepSummaryMarkdown(current) {
     `| TS / JS branch coverage | ${fmtCov(cov.typescript?.branches)} |`,
     `| TS / JS function coverage | ${fmtCov(cov.typescript?.functions)} |`,
     `| Go statement coverage | ${fmtCov(cov.go?.statements)} |`,
+    ...(cov.swift?.lines ? [`| Swift line coverage | ${fmtCov(cov.swift.lines)} |`] : []),
+    ...(cov.kotlin?.lines ? [`| Kotlin line coverage | ${fmtCov(cov.kotlin.lines)} |`] : []),
     `| Direct runtime dependencies | Rust ${deps.rust.runtime}, npm ${deps.npm.runtime}, Go ${deps.go?.runtime ?? 0} |`,
     `| Runtime dependency source | ${deps.sourceLines.total.toLocaleString()} lines (${deps.sourceLines.npmRuntime.toLocaleString()} npm + ${deps.sourceLines.rustRuntime.toLocaleString()} Rust) |`,
     '',
@@ -946,26 +1044,37 @@ function readHistory(historyPath) {
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     rustCoveragePath: 'artifacts/rust-coverage.json',
     tsCoveragePath: 'artifacts/ts-coverage.lcov',
     goCoveragePath: 'artifacts/go-coverage.out',
+    swiftCoveragePath: 'artifacts/swift-coverage.json',
+    kotlinCoveragePath: 'artifacts/kotlin-coverage.xml',
     snapshotFile: null,
     outputDir: 'artifacts/metrics',
     historyPath: 'metrics/history.json',
     record: false,
     date: null,
+    thresholds: {},
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--rust-coverage' && argv[i + 1]) opts.rustCoveragePath = argv[++i];
     else if (a === '--ts-coverage' && argv[i + 1]) opts.tsCoveragePath = argv[++i];
     else if (a === '--go-coverage' && argv[i + 1]) opts.goCoveragePath = argv[++i];
+    else if (a === '--swift-coverage' && argv[i + 1]) opts.swiftCoveragePath = argv[++i];
+    else if (a === '--kotlin-coverage' && argv[i + 1]) opts.kotlinCoveragePath = argv[++i];
     else if (a === '--snapshot-file' && argv[i + 1]) opts.snapshotFile = argv[++i];
     else if (a === '--output-dir' && argv[i + 1]) opts.outputDir = argv[++i];
     else if (a === '--history' && argv[i + 1]) opts.historyPath = argv[++i];
     else if (a === '--date' && argv[i + 1]) opts.date = argv[++i];
+    else if (a === '--min-rust-lines' && argv[i + 1]) opts.thresholds.minRustLines = Number(argv[++i]);
+    else if (a === '--min-ts-lines' && argv[i + 1]) opts.thresholds.minTsLines = Number(argv[++i]);
+    else if (a === '--min-ts-branches' && argv[i + 1]) opts.thresholds.minTsBranches = Number(argv[++i]);
+    else if (a === '--min-go-statements' && argv[i + 1]) opts.thresholds.minGoStatements = Number(argv[++i]);
+    else if (a === '--min-swift-lines' && argv[i + 1]) opts.thresholds.minSwiftLines = Number(argv[++i]);
+    else if (a === '--min-kotlin-lines' && argv[i + 1]) opts.thresholds.minKotlinLines = Number(argv[++i]);
     else if (a === '--record') opts.record = true;
   }
   return opts;
@@ -1030,6 +1139,16 @@ function main() {
   console.log(`Rust coverage: ${fmtCov(cov.rust?.lines)} lines / ${fmtCov(cov.rust?.regions)} regions`);
   console.log(`TS/JS coverage: ${fmtCov(cov.typescript?.lines)} lines / ${fmtCov(cov.typescript?.branches)} branches`);
   console.log(`Go coverage: ${fmtCov(cov.go?.statements)} statements`);
+  if (cov.swift?.lines) console.log(`Swift coverage: ${fmtCov(cov.swift.lines)} lines`);
+  if (cov.kotlin?.lines) console.log(`Kotlin coverage: ${fmtCov(cov.kotlin.lines)} lines`);
+
+  const check = evaluateCoverageThresholds(cov, opts.thresholds);
+  if (!check.ok) {
+    for (const failure of check.failures) {
+      console.error(`Coverage threshold failed: ${failure}`);
+    }
+    process.exitCode = 1;
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === __filename) {
