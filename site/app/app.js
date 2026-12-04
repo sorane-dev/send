@@ -37,9 +37,22 @@ import {
   parseApprovalRequestPayload,
   revokeAgentDelegationInManifest,
 } from './protocol/agent-workflow.js';
+import {
+  DEFAULT_GITHUB_MODEL,
+  GitHubModelsProvider,
+  LocalHelpSearchProvider,
+  OnDeviceLanguageModelProvider,
+  bindGitHubAliasWithOAuthSession,
+  buildGitHubAppAuthorizeUrl,
+  buildGuardedMessages,
+  createPkceChallenge,
+  exchangeGitHubAppCode,
+  isGitHubTokenExpired,
+} from './protocol/ai-assistant.js';
 
 const STORAGE_STATE = 'sorane_send_signal_v1';
 const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
+const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -49,6 +62,10 @@ const state = {
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', text, ts, actorBadge? }]
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
+  activeMode: 'chat', // 'chat' | 'ai' | 'wallet'
+  aiMessages: [], // [{ role: 'user'|'assistant', content: string, meta?: string }]
+  aiProviderMode: 'auto',
+  githubAiSession: null, // In-memory only (short-lived GitHub App expiring user token; never persisted in plain localStorage)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1477,9 +1494,400 @@ function init() {
     republishManifest().catch((e) => toast(e.message, 'err'));
   });
 
+  initAiAndWalletModes();
+
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }
 
+// ============================================================================
+// 3-Mode Workspace (Chat — AI — Wallet) & Built-in AI Assistant (Tier 0–2)
+// ============================================================================
+
+const localHelpProvider = new LocalHelpSearchProvider();
+const onDeviceProvider = new OnDeviceLanguageModelProvider();
+const githubModelsProvider = new GitHubModelsProvider({
+  getSession: () => state.githubAiSession,
+});
+
+function getSafeSessionStorage() {
+  try {
+    return typeof globalThis.sessionStorage !== 'undefined' ? globalThis.sessionStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function setWorkspaceMode(mode) {
+  const next = mode === 'ai' || mode === 'wallet' ? mode : 'chat';
+  state.activeMode = next;
+
+  const shell = $('app-shell');
+  if (shell) {
+    shell.classList.remove('mode-chat', 'mode-ai', 'mode-wallet');
+    shell.classList.add(`mode-${next}`);
+  }
+
+  $('chat-pane')?.classList.toggle('hidden', next !== 'chat');
+  $('ai-pane')?.classList.toggle('hidden', next !== 'ai');
+  $('wallet-pane')?.classList.toggle('hidden', next !== 'wallet');
+
+  const modeButtons = [
+    ['chat', $('btn-mode-chat')],
+    ['ai', $('btn-mode-ai')],
+    ['wallet', $('btn-mode-wallet')],
+  ];
+  for (const [key, btn] of modeButtons) {
+    if (!btn) continue;
+    const isActive = key === next;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
+  }
+
+  const titleEl = $('sidebar-title');
+  if (titleEl) {
+    titleEl.textContent = next === 'ai' ? 'AI Hub' : next === 'wallet' ? 'Wallet' : 'Chats';
+  }
+
+  if (next === 'wallet') {
+    renderWalletView();
+  } else if (next === 'ai') {
+    renderAiMessages();
+    updateAiTrustUi().catch(() => {});
+  }
+}
+
+function renderWalletView() {
+  const id = state.identity;
+  const setText = (elId, text) => {
+    const el = $(elId);
+    if (el) el.textContent = text;
+  };
+  setText('wallet-display-name', id?.displayName || '—');
+  setText('wallet-did', id?.did || '—');
+  setText('wallet-keyhash', id?.keyHash || '—');
+  setText(
+    'wallet-passkey-status',
+    id?.passkeyProtected
+      ? (id.signing?.privateJwk ? 'Passkey PRF protected (Unlocked)' : 'Passkey PRF protected (Locked)')
+      : 'Local browser key (Not passkey-protected)',
+  );
+  const agents = id?.manifest ? listDelegatedAgents(id.manifest) : [];
+  setText('wallet-agent-count', String(agents.length));
+  setText('wallet-approval-count', String(state.pendingApprovals.length));
+  const verifiedAliases = Array.isArray(id?.verifiedAliases) ? id.verifiedAliases : [];
+  const ghAlias = verifiedAliases.find((a) => String(a).startsWith('github:'));
+  setText('wallet-github-status', ghAlias ? `${ghAlias} (idp_verified)` : 'Not bound (private)');
+}
+
+async function resolveActiveAiProvider() {
+  const mode = state.aiProviderMode || 'auto';
+  if (mode === 'local-search') return localHelpProvider;
+  if (mode === 'github-models') return githubModelsProvider;
+  if (mode === 'on-device') {
+    if (await onDeviceProvider.isAvailable()) return onDeviceProvider;
+    return localHelpProvider;
+  }
+  // auto: prefer Tier 1 on-device LLM when available, otherwise Tier 0 local BM25 help
+  if (await onDeviceProvider.isAvailable()) return onDeviceProvider;
+  return localHelpProvider;
+}
+
+async function updateAiTrustUi() {
+  const provider = await resolveActiveAiProvider();
+  const isCloud = provider.capabilities.trustZone === 'external_cloud';
+  const badge = $('ai-trust-badge');
+  if (badge) {
+    badge.className = `trust-badge ${isCloud ? 'cloud' : 'local'}`;
+    if (isCloud) {
+      badge.textContent = '☁️ GitHub Models (External Cloud)';
+    } else if (provider.capabilities.id === 'on-device') {
+      badge.textContent = '🔒 On-device AI (Offline)';
+    } else {
+      badge.textContent = '🔒 Local Guide Search (Offline)';
+    }
+  }
+
+  const attachChat = Boolean($('ai-attach-chat')?.checked);
+  const attachWallet = Boolean($('ai-attach-wallet')?.checked);
+  const needsConsent = isCloud && (attachChat || attachWallet);
+  $('ai-cloud-consent-row')?.classList.toggle('hidden', !needsConsent);
+  if (!needsConsent && $('ai-cloud-consent')) {
+    $('ai-cloud-consent').checked = false;
+  }
+
+  const ghConnected = Boolean(state.githubAiSession && !isGitHubTokenExpired(state.githubAiSession));
+  const summaryEl = $('ai-github-summary');
+  if (summaryEl) {
+    summaryEl.textContent = ghConnected
+      ? `GitHub App BYOAI (Connected${state.githubAiSession.login ? `: @${state.githubAiSession.login}` : ''} — short-lived token in memory)`
+      : 'GitHub App BYOAI (Not connected — optional)';
+  }
+  $('btn-github-disconnect')?.classList.toggle('hidden', !ghConnected);
+}
+
+function renderAiMessages() {
+  const box = $('ai-messages');
+  if (!box) return;
+  box.textContent = '';
+
+  const list = state.aiMessages.length > 0
+    ? state.aiMessages
+    : [{
+      role: 'assistant',
+      meta: '🔒 Local-first AI',
+      content: 'Sorane Send の使い方・暗号設計・Wallet・Profile E 委任について質問できます。\nデフォルトでは端末内（オフライン）で動作し、高度なモデルが必要な場合のみ GitHub App で BYOAI 接続できます。',
+    }];
+
+  for (const msg of list) {
+    const row = document.createElement('div');
+    row.className = `msg ${msg.role === 'user' ? 'out' : 'in'}`;
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    if (msg.meta) {
+      const metaEl = document.createElement('div');
+      metaEl.className = 'ai-meta-tag';
+      metaEl.textContent = msg.meta;
+      bubble.appendChild(metaEl);
+    }
+    const textEl = document.createElement('div');
+    textEl.textContent = msg.content;
+    bubble.appendChild(textEl);
+    row.appendChild(bubble);
+    box.appendChild(row);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function collectSelectedAiContext() {
+  const context = { activeMode: state.activeMode };
+
+  if ($('ai-attach-chat')?.checked && state.activePeer) {
+    const peer = state.contacts[state.activePeer];
+    const msgs = state.messages[state.activePeer] || [];
+    const latest = msgs[msgs.length - 1];
+    if (latest?.text) {
+      context.selectedMessage = {
+        senderLabel: latest.dir === 'in' ? (peer?.label || peer?.alias || 'Peer') : 'You',
+        text: latest.text,
+        ts: latest.ts,
+      };
+    }
+  }
+
+  if ($('ai-attach-wallet')?.checked && state.identity) {
+    const agents = state.identity.manifest ? listDelegatedAgents(state.identity.manifest) : [];
+    context.walletMetadata = {
+      didPrefix: state.identity.did?.slice(0, 28),
+      passkeyProtected: Boolean(state.identity.passkeyProtected),
+      delegatedAgentCount: agents.length,
+      pendingApprovalCount: state.pendingApprovals.length,
+    };
+  }
+
+  return context;
+}
+
+async function handleAiQuestion(rawQuestion) {
+  const question = String(rawQuestion || '').trim();
+  if (!question) return;
+
+  const provider = await resolveActiveAiProvider();
+  const context = collectSelectedAiContext();
+  const cloudConsentGranted = Boolean($('ai-cloud-consent')?.checked);
+
+  const { messages, contextLevel } = buildGuardedMessages({
+    userQuery: question,
+    trustZone: provider.capabilities.trustZone,
+    context,
+    cloudConsentGranted,
+    history: state.aiMessages.map((m) => ({ role: m.role, content: m.content })),
+  });
+
+  state.aiMessages.push({ role: 'user', content: question });
+  const assistantEntry = {
+    role: 'assistant',
+    meta: `${provider.capabilities.trustZone === 'external_cloud' ? '☁️' : '🔒'} ${provider.capabilities.label} · ${contextLevel}`,
+    content: '…',
+  };
+  state.aiMessages.push(assistantEntry);
+  renderAiMessages();
+
+  const sendBtn = $('btn-ai-send');
+  if (sendBtn) sendBtn.disabled = true;
+  try {
+    let accumulated = '';
+    const model = $('ai-github-model')?.value || DEFAULT_GITHUB_MODEL;
+    for await (const chunk of provider.complete({ messages, model })) {
+      accumulated += chunk;
+      assistantEntry.content = accumulated;
+      renderAiMessages();
+    }
+    if (!accumulated) {
+      assistantEntry.content = '(No response returned)';
+      renderAiMessages();
+    }
+  } catch (err) {
+    assistantEntry.content = `Error: ${err.message}`;
+    renderAiMessages();
+    toast(err.message, 'err');
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+  }
+}
+
+async function startGitHubAppConnect(purpose = 'ai_inference') {
+  const clientId = $('ai-github-client-id')?.value?.trim() || '';
+  const exchangeUrl = $('ai-github-exchange-url')?.value?.trim()
+    || `${getRelayApiBase(state.identity?.relayUrl)}/oauth/github/exchange`;
+  if (!clientId) {
+    throw new Error('GitHub App Client ID is required (configure it in AI -> GitHub App BYOAI).');
+  }
+  if (purpose === 'wallet_github_alias' && !state.identity?.manifest) {
+    throw new Error('Create or restore your Send identity before binding github:<login>.');
+  }
+  const redirectUri = `${location.origin}${location.pathname}`;
+  const pkce = await createPkceChallenge();
+  const ss = getSafeSessionStorage();
+  ss?.setItem(STORAGE_GH_OAUTH_PENDING, JSON.stringify({
+    codeVerifier: pkce.codeVerifier,
+    state: pkce.state,
+    exchangeUrl,
+    redirectUri,
+    purpose,
+  }));
+  const authUrl = buildGitHubAppAuthorizeUrl({
+    clientId,
+    redirectUri,
+    state: pkce.state,
+    codeChallenge: pkce.codeChallenge,
+  });
+  location.assign(authUrl);
+}
+
+async function handleGitHubOAuthCallbackIfPresent() {
+  const search = typeof location !== 'undefined' ? location?.search : '';
+  if (!search) return;
+  const params = new URLSearchParams(search);
+  const code = params.get('code');
+  const returnedState = params.get('state');
+  if (!code || !returnedState) return;
+
+  const ss = getSafeSessionStorage();
+  const rawPending = ss?.getItem(STORAGE_GH_OAUTH_PENDING);
+  if (!rawPending) return;
+  ss?.removeItem(STORAGE_GH_OAUTH_PENDING);
+
+  try {
+    const pending = JSON.parse(rawPending);
+    if (pending.state !== returnedState) {
+      throw new Error('GitHub OAuth state mismatch');
+    }
+    const purpose = pending.purpose === 'wallet_github_alias' ? 'wallet_github_alias' : 'ai_inference';
+    const session = await exchangeGitHubAppCode({
+      exchangeEndpoint: pending.exchangeUrl,
+      code,
+      codeVerifier: pending.codeVerifier,
+      redirectUri: pending.redirectUri,
+      purpose,
+    });
+    globalThis.history?.replaceState?.({}, '', location.pathname);
+
+    if (purpose === 'wallet_github_alias') {
+      if (!state.identity?.manifest) {
+        throw new Error('No active Send identity to bind github:<login>.');
+      }
+      const bound = await bindGitHubAliasWithOAuthSession({
+        relayApiBase: getRelayApiBase(state.identity.relayUrl),
+        session,
+        manifest: state.identity.manifest,
+        displayName: state.identity.displayName,
+      });
+      const existing = Array.isArray(state.identity.verifiedAliases) ? state.identity.verifiedAliases : [];
+      state.identity.verifiedAliases = [...new Set([...existing, bound.aliasKey])];
+      saveState();
+      setWorkspaceMode('wallet');
+      renderWalletView();
+      toast(`Verified and bound ${bound.aliasKey} (${bound.trustLevel})`);
+      return;
+    }
+
+    state.githubAiSession = session;
+    state.aiProviderMode = 'github-models';
+    if ($('ai-provider-select')) $('ai-provider-select').value = 'github-models';
+    setWorkspaceMode('ai');
+    await updateAiTrustUi();
+    toast('GitHub App connected for private BYOAI (short-lived token in memory)');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function initAiAndWalletModes() {
+  $('btn-mode-chat')?.addEventListener('click', () => setWorkspaceMode('chat'));
+  $('btn-mode-ai')?.addEventListener('click', () => setWorkspaceMode('ai'));
+  $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
+
+  $('btn-ask-ai-chat')?.addEventListener('click', () => {
+    if ($('ai-attach-chat')) $('ai-attach-chat').checked = true;
+    setWorkspaceMode('ai');
+  });
+  $('btn-wallet-ask-ai')?.addEventListener('click', () => {
+    if ($('ai-attach-wallet')) $('ai-attach-wallet').checked = true;
+    setWorkspaceMode('ai');
+  });
+  $('btn-ai-open-agents')?.addEventListener('click', () => {
+    renderAgentManagement();
+    $('modal-agents')?.showModal();
+  });
+  $('btn-wallet-open-agents')?.addEventListener('click', () => {
+    renderAgentManagement();
+    $('modal-agents')?.showModal();
+  });
+  $('btn-wallet-passkey')?.addEventListener('click', () => protectWithPasskey().then(() => renderWalletView()).catch((e) => toast(e.message, 'err')));
+  $('btn-wallet-settings')?.addEventListener('click', () => $('modal-settings')?.showModal());
+  $('btn-wallet-verify-github')?.addEventListener('click', () => {
+    startGitHubAppConnect('wallet_github_alias').catch((err) => toast(err.message, 'err'));
+  });
+
+  $('ai-provider-select')?.addEventListener('change', (e) => {
+    state.aiProviderMode = e.target.value;
+    updateAiTrustUi().catch(() => {});
+  });
+  $('ai-attach-chat')?.addEventListener('change', () => updateAiTrustUi().catch(() => {}));
+  $('ai-attach-wallet')?.addEventListener('change', () => updateAiTrustUi().catch(() => {}));
+
+  $('btn-github-connect')?.addEventListener('click', () => {
+    startGitHubAppConnect('ai_inference').catch((err) => toast(err.message, 'err'));
+  });
+  $('btn-github-disconnect')?.addEventListener('click', () => {
+    state.githubAiSession = null;
+    if (state.aiProviderMode === 'github-models') {
+      state.aiProviderMode = 'auto';
+      if ($('ai-provider-select')) $('ai-provider-select').value = 'auto';
+    }
+    updateAiTrustUi().catch(() => {});
+    toast('GitHub App disconnected and in-memory token cleared');
+  });
+
+  for (const chip of document.querySelectorAll('.chip-btn')) {
+    chip.addEventListener('click', () => {
+      const prompt = chip.dataset?.aiPrompt;
+      if (prompt) handleAiQuestion(prompt).catch((err) => toast(err.message, 'err'));
+    });
+  }
+
+  $('ai-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('ai-input');
+    const q = input?.value || '';
+    if (input) input.value = '';
+    handleAiQuestion(q).catch((err) => toast(err.message, 'err'));
+  });
+
+  handleGitHubOAuthCallbackIfPresent().catch(() => {});
+}
+
 init();
+

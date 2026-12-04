@@ -82,6 +82,11 @@ import {
   type NotificationSubscriptionRecord,
   type VapidConfig,
 } from './notification-dispatcher.js';
+import {
+  githubAppOAuthConfigFromEnv,
+  handleGitHubAppOAuthRequest,
+  type GitHubAppOAuthConfig,
+} from './github-oauth.js';
 
 export {
   parseTrustedIssuerJwksEnv,
@@ -892,6 +897,8 @@ export interface DeliveryRelayOptions {
   onEphemeralCose?: (recipientBucket: string, coseBytes: Uint8Array) => Promise<number>;
   /** Optional allowlist of trusted Git OAuth hosts (defaults strictly to github.com / gitlab.com). */
   allowedGitHosts?: readonly string[];
+  /** Optional stateless GitHub App OAuth PKCE exchange & refresh config. */
+  githubAppOAuth?: GitHubAppOAuthConfig;
   oidcJwks?: OidcJwks;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -1029,6 +1036,7 @@ export function deliveryRelayOptionsFromEnv(
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
     tenantAuthTokens: extra.tenantAuthTokens ?? parseTenantAuthTokensEnv(tenantRaw),
     blindAliasReadToken: extra.blindAliasReadToken ?? blindRaw,
+    ...(githubAppOAuthConfigFromEnv(env) ? { githubAppOAuth: githubAppOAuthConfigFromEnv(env) } : {}),
   };
 }
 
@@ -1044,6 +1052,17 @@ export async function dispatchDeliveryRelay(
 
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  const githubOAuthResponse = await handleGitHubAppOAuthRequest(
+    request,
+    url.pathname,
+    options.githubAppOAuth,
+    CORS_HEADERS,
+    options.fetchImpl as typeof fetch | undefined,
+  );
+  if (githubOAuthResponse) {
+    return githubOAuthResponse;
   }
 
   const blobStore = options.blobStore ?? defaultBlobStore;
