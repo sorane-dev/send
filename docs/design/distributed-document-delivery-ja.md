@@ -60,14 +60,14 @@ flowchart TB
     subgraph Identity["2. 鍵ベース識別子 & ランデブー層 (Identity ≠ Location)"]
         RootKey["鍵ベース DID (did:jwk / did:key) + 署名付き Manifest"]
         Bind["信頼バインディング: GitHub / GitLab / g-Biz ID / デジタル認証 (VC)"]
-        Mirrors["置き場所リスト複製: GitHub / GitLab / docs.sorane.dev / キャッシュ"]
+        Mirrors["置き場所リスト複製: GitHub / GitLab / send.sorane.dev / キャッシュ"]
     end
 
     subgraph Nodes["3. 独立 Public / Private Nodes (Shared-Nothing・同期不要)"]
         CF["Public Node A: Cloudflare (Workers + DO SQLite + R2)"]
-        FB["Public Node B: Firebase (Functions + Firestore + Storage)"]
+        GCP["Public Node B: Google Cloud (Cloud Run + Firestore KVS + GCS)"]
         GH["Ad-hoc / Mirror: GitHub・GitLab (Repo / Gist / Snippet) / ローカル AP / QR"]
-        Gov["ガバメントクラウド Node: ECS/Lambda/Cloud Run + RDS/S3"]
+        Gov["ガバメントクラウド Node: Cloud Run / ECS / Container Apps + 5 クラウド KVS / S3"]
     end
 
     Doc --> Extract --> RootKey
@@ -75,17 +75,17 @@ flowchart TB
     RootKey --> Mirrors
     Mirrors --> Crypto --> Fanout
     Fanout --> CF
-    Fanout --> FB
+    Fanout --> GCP
     Fanout --> GH
     Fanout --> Gov
 ```
 
 ### 2.1 インフラ・ポータビリティとマルチクラウド冗長構成
-| コンポーネント | 抽象インターフェース | Public Node A (Cloudflare 無料枠) | Public Node B (Firebase 無料枠) | ガバメントクラウド構成例 |
+| コンポーネント | 抽象インターフェース | Public Node A (Cloudflare 無料枠) | Public Node B (Google Cloud 無料枠) | ガバメントクラウド構成例（5 クラウド KVS） |
 | :--- | :--- | :--- | :--- | :--- |
-| **HTTP API** | Web Standard `fetch(Request) -> Response` | Cloudflare Workers | Cloud Functions v2 / Hosting | Node.js / Deno / Rust コンテナ（ECS, Cloud Run）または AWS Lambda |
-| **Inbox DB** | `DeliveryRelayStore`（`SpotRelayStore` 拡張） | Durable Objects（SQLite） | Cloud Firestore | PostgreSQL（Aurora Serverless / Cloud SQL）または DynamoDB |
-| **大容量 Blob（データプレーン）** | `BlobStore`（S3 互換 Presigned URL / Multipart Upload 発行） | Cloudflare R2（S3 互換 API + AWS SigV4 署名） | Cloud Storage for Firebase（S3 互換 HMAC / Signed URL） | Amazon S3 / GCS / MinIO / OCI Object Storage（暗号化済みバイナリのみ保管・Worker 非経由） |
+| **HTTP API** | Web Standard `fetch(Request) -> Response` / Rust Axum | Cloudflare Workers | Cloud Run（Rust / Node ステートレスコンテナ） | Node.js / Rust コンテナ（Cloud Run, ECS Fargate, OCI, Container Apps） |
+| **Inbox DB** | `DeliveryRelayStore` / `KvBackend` | Durable Objects（SQLite） | Cloud Firestore（`sdd_kv` ステートレス KVS） | Firestore / DynamoDB / Valkey Lua / OCI NoSQL / Cosmos DB Serverless |
+| **大容量 Blob（データプレーン）** | `BlobStore` / `ObjectStore`（S3 互換 Presigned URL / Multipart Upload） | Cloudflare R2（S3 互換 API + AWS SigV4 署名） | Google Cloud Storage（S3 互換 HMAC / SigV4） | Amazon S3 / GCS / さくら Object Storage / OCI Object Storage / Azure Blob |
 | **アドホック避難経路** | 静的ファイル / REST 互換 | — | — | GitHub Repo/Gist、ローカル Wi-Fi AP、QR コード（`spot1:`） |
 
 > **なぜノード間同期をしないのか**: リレー間で DB 同期を行うと、ネットワーク分断時の整合性維持が複雑化し、クラウド間の egress 通信費も発生する。本基盤では **`envelope_id = SHA-256(cose_bytes)` による完全冪等性** を活かし、送信側が複数の生きているノードへ同時送信（Fan-out）し、受信側が接続可能なノードから回収してローカルで重複排除する **DTN（Delay-Tolerant Networking）方式** を採用する。
@@ -107,11 +107,11 @@ flowchart TB
    - ユーザーや組織のルート識別子として **`did:jwk`（または `did:key`）** を用いる（例：`did:jwk:eyJrdHkiOiJFQyIs...`）。
    - ルート識別子は特定のサーバーやクラウドに縛られない。
 2. **Trust Binding（本人・組織の裏付け）**:
-   - GitHub、`docs.sorane.dev`、g-Biz ID、デジタル認証サービスは「識別子の本体」ではなく、**「この鍵ベース DID は確かに `@masanork` / 〇〇市 / 法人番号 XXXXX のものである」という署名付き証明（VC / 署名付きプロファイル）を発行・掲示する場** として機能する。
-   - これにより、`docs.sorane.dev` が落ちていても GitHub 上の証明や相手と過去に交換済みの名刺 VC から信頼を検証でき、逆もまた然りとなる。
+   - GitHub、`send.sorane.dev`、g-Biz ID、デジタル認証サービスは「識別子の本体」ではなく、**「この鍵ベース DID は確かに `@masanork` / 〇〇市 / 法人番号 XXXXX のものである」という署名付き証明（VC / 署名付きプロファイル）を発行・掲示する場** として機能する。
+   - これにより、`send.sorane.dev` が落ちていても GitHub 上の証明や相手と過去に交換済みの名刺 VC から信頼を検証でき、逆もまた然りとなる。
 3. **Location（任意の置き場所＝Endpoint Manifest）**:
    - 受信者は、自身のルート署名鍵で署名した **Endpoint Manifest（有効な暗号化サブ鍵 `#enc` と、現在受信可能なリレー URL リスト）** を発行する。
-   - この Manifest は特定の 1 箇所に置かず、**GitHub（Gist / Repo）・`docs.sorane.dev`・Cloudflare Node・Firebase Node** などに複製配置（または相手へ直接共有）できる。
+   - この Manifest は特定の 1 箇所に置かず、**GitHub（Gist / Repo）・`send.sorane.dev`・Cloudflare Node・Cloud Run + Firestore KVS Node** などに複製配置（または相手へ直接共有）できる。
 
 ```json
 {
@@ -133,14 +133,14 @@ flowchart TB
     }
   ],
   "relays": [
-    { "priority": 1, "url": "https://spot.sorane.dev/api/delivery/v1", "provider": "cloudflare" },
-    { "priority": 2, "url": "https://sorane-relay.web.app/api/delivery/v1", "provider": "firebase" },
+    { "priority": 1, "url": "https://send.sorane.dev/api/delivery/v1", "provider": "cloudflare" },
+    { "priority": 2, "url": "https://sorane-send-relay.a.run.app/api/delivery/v1", "provider": "govcloud" },
     { "priority": 3, "url": "https://api.github.com/repos/masanork/inbox/contents", "provider": "github-drop" }
   ],
   "proof": "base64url(COSE_Sign1)"
 }
 ```
-> **災害時のフォールバック動作**: 平時は `priority: 1`（Cloudflare）に送信し、タイムアウトや 5xx エラー（あるいは災害モード設定時）には自動的に `priority: 2`（Firebase）や `priority: 3`（GitHub / 任意の合意済み置き場所）へ切り替え、または複数ノードへ並列送信する。双方が合意して Manifest を更新すれば、新設した臨時ノードやローカル AP へ即座に経路を切り替えられる。
+> **災害時のフォールバック動作**: 平時は `priority: 1`（Cloudflare）に送信し、タイムアウトや 5xx エラー（あるいは災害モード設定時）には自動的に `priority: 2`（Google Cloud Run + Firestore KVS 等）や `priority: 3`（GitHub / 任意の合意済み置き場所）へ切り替え、または複数ノードへ並列送信する。双方が合意して Manifest を更新すれば、新設した臨時ノードやローカル AP へ即座に経路を切り替えられる。
 
 ### 3.3 `did:web` との併用（人間可読な入口）
 日常の入力利便性のために、`did:web:city.example.lg.jp` や `did:web:id.sorane.dev:gh:<login>` を **人間が入力・検索するためのエイリアス（入口）** として併用することは可能。ただし、解決された後は内部的にルート鍵（`did:jwk`）と署名付き Endpoint Manifest をキャッシュ・固定（TOFU / ピン留め）し、災害時に `did:web` のオリジンが落ちてもキャッシュ済み鍵と代替リレー経由で通信を継続できるようにする。
@@ -422,36 +422,35 @@ sequenceDiagram
 1. **クライアント側 TOFU ロールバック／DID 変更防御（実装済み）**:
    - [`resolveAliasWithVaultCache`](../../protocol/alias-vault.ts) は `forceRefresh: true` の再解決時でも、ピン留め済み `did` からの無断変更（`allowDidChange` 明示時以外）および `manifest.seq` の巻き戻し・同一 `seq` での別署名（Equivocation）を拒否する。
    - サーバー側でも `/accounts/bind`・`/accounts/bind-oidc`・`/aliases/bind` の全経路で既存 Manifest に対する `seq` 巻き戻し・equivocation を `409 stale_manifest_seq` で拒否する。
-2. **3 層鍵階層とルート鍵移行（スキーマ定義済み・クライアント統合予定）**:
-   - `EndpointManifest`（[`delivery-protocol-v2.schema.json`](../schemas/delivery-protocol-v2.schema.json)）に `signing_keys[]`（端末別運用署名サブ鍵）、`encryption_keys[].status` / `decrypt_only_until`（復号猶予期間）、および双方向署名付き `successor`（`KeySuccessionCert`）を定義済み。運用サブ鍵を失効しても `subject_did` と `recipient_bucket` が維持される。
-3. **クライアント側検疫と `submission_policy`（スキーマ定義済み・UI 統合予定）**:
-   - `EndpointManifest.submission_policy`（`min_trust_level`, `pow_difficulty`, `quarantine_unknown_senders`, `require_oid4vp`, `accepted_vc_types`）により、未確認送信者からの `blob_ref` 自動取得保留・隔離フォルダ振り分けおよび窓口書込制限を行う。
+2. **3 層鍵階層とルート鍵移行（実装済み）**:
+   - `EndpointManifest`（[`delivery-protocol-v2.schema.json`](../schemas/delivery-protocol-v2.schema.json)）の `signing_keys[]`（端末別・代理運用署名サブ鍵）、`encryption_keys[].status` / `decrypt_only_until`（復号猶予期間）、および双方向署名付き `successor`（`KeySuccessionCert`、`POST /manifests/:key_hash/succeed`）を TS / Rust リレーおよびクライアントで実装済み。運用サブ鍵を失効しても `subject_did` と `recipient_bucket` が維持される。
+3. **クライアント側検疫と `submission_policy`（実装済み）**:
+   - `EndpointManifest.submission_policy`（`min_trust_level`, `pow_difficulty`, `quarantine_unknown_senders`, `require_oid4vp`, `accepted_vc_types`, `allow_delegated_agents`, `require_human_countersign_for_agents`）による未確認送信者からの `blob_ref` 自動取得保留・隔離および TS / Rust リレー双方での OID4VP 窓口書込制限を実装済み。
    - Rust クライアントは署名検証の前に必要な DEFLATE 展開の出力を `min(64 MiB, max(1 MiB, 圧縮バイト数 × 200))` に制限する。
 4. **端末喪失時のルート鍵リカバリ・Anti-Entropy・長期タイムスタンプ（次期拡張）**:
    - パスキー PRF による鍵バックアップ／紙 QR 分散、復旧後のスレッド差分書き戻し、および §6.3 の送達証跡 VC に対する RFC 3161 TSA・透明性ログ連携を整備する。
 
 ---
 
-## 8. 段階的実装ロードマップ
+## 8. 段階的実装状況
 
-### Phase 1: 鍵ベース DID ＋ GitHub・GitLab 連携 ＋ Sign-then-Encrypt PoC（Cloudflare 無料枠）
-- **鍵・Manifest**: ブラウザ（Web Crypto）でルート鍵（`did:jwk`）と暗号化サブ鍵を生成し、署名付き Endpoint Manifest を [`worker/github-vault.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/github-vault.ts) 等経由で GitHub（Gist/Repo）・GitLab（Repo/Snippet）・`docs.sorane.dev`・Cloudflare Node に配置できるようにする。
-- **暗号**: [`protocol/cose-envelope.ts`](../../protocol/cose-envelope.ts) を拡張し、`COSE_Sign1` + `COSE_Encrypt`（Sign-then-Encrypt）と External AAD バインディングを実装する。
-- **文書連動**: Markdown（Frontmatter）および既存フォーム入力 UI から `recipient_did` を抽出し、宛先不一致ブロックと検証済み表示名確認 UI を実装する。
+### Phase 1: 鍵ベース DID ＋ GitHub・GitLab 連携 ＋ Sign-then-Encrypt（Cloudflare 無料枠）— 実装済み
+- **鍵・Manifest**: ブラウザ（Web Crypto）でルート鍵（`did:jwk`）と暗号化サブ鍵を生成し、署名付き Endpoint Manifest を GitHub（Gist/Repo）・GitLab（Repo/Snippet）・`send.sorane.dev`・Cloudflare Node へ配置可能。
+- **暗号**: [`protocol/cose-envelope.ts`](../../protocol/cose-envelope.ts) / [`protocol/delivery-envelope.ts`](../../protocol/delivery-envelope.ts) / [`crates/send-crypto/src/cose.rs`](../../crates/send-crypto/src/cose.rs) で `COSE_Sign1` + `COSE_Encrypt`（X-Wing / P-256）と External AAD バインディングを実装済み。
+- **文書連動**: Markdown（Frontmatter）および構造化ペイロードからの `recipient_did` 抽出・宛先不一致ブロックを実装済み。
 
-### Phase 2: マルチクラウド Public Node（Cloudflare + Firebase）＋ 大容量 Blob 配信
-- **Public Node B（Firebase）構築**: `DeliveryRelayStore` の Firestore アダプタと Cloud Functions v2 ハンドラを実装し、Cloudflare と Firebase の 2 系統で同一プロトコルが動くマルチクラウド冗長構成を確立する。
-- **クライアント Fan-out / 冪等回収**: 送信時の自動フォールバック／並列送信と、受信時のマルチノード巡回・`envelope_id` 重複排除を実装する。
-- **Blob ハイブリッド**: R2 / Firebase Storage / S3 互換の `BlobStore` インターフェースを導入し、XLSX / DOCX / PDF の E2EE 配信に対応する。
+### Phase 2: マルチクラウド Public Node（Cloudflare + Cloud Run / 5 クラウド KVS）＋ 大容量 Blob 配信 — 実装済み
+- **Google Cloud Node（ステートレス KVS 一本化）**: 旧 Firebase Functions アダプタ（`deploy/firebase/`）は廃止され、トランザクション保証と Read-time TTL を備えたステートレス KVS ドライバ（[`worker/firestore-kv.ts`](../../worker/firestore-kv.ts) / [`crates/send-relay-bin/src/firestore_kv.rs`](../../crates/send-relay-bin/src/firestore_kv.rs)）＋ GCS + Cloud Run（[`deploy/gcp/deploy-cloud-run.sh`](../../deploy/gcp/deploy-cloud-run.sh)）へ一本化済み。
+- **クライアント Fan-out / 冪等回収**: 送信時の自動フォールバック／並列送信と、受信時のマルチノード巡回・`envelope_id` 重複排除を実装済み。
+- **Blob ハイブリッド**: R2 / GCS / S3 互換 / Azure Blob の `BlobStore` / `ObjectStore` とチャンク AEAD ストリーミング Multipart（TS / Rust / Go / Android / iOS）を実装済み。
 
-### Phase 3A: 汎用 OIDC RP ＋ Google Account / Workspace（`hd`）先行連携
-- **Chromebook 初期ユースケース対応**: g-Biz ID やデジタル認証サービスの RP 登録前段階として、汎用 OIDC ID Token（JWKS RS256/ES256 検証）基盤を構築し、Google Account / Google Workspace を最初の OIDC プロバイダとして接続する。
-- **組織ドメイン検証（`hd`）**: Google Workspace の `hd` クレーム（例：`city.example.lg.jp`）と `email_verified` を検証して `did:jwk` にバインドすることで、送信確認画面での組織ドメイン表示と取り違え防止を実現する。
-- **Google Drive Vault & Gemini トークン連携（次期拡張）**: 同じ Google OAuth セッション（[`worker/github-vault.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/github-vault.ts) 相当の HttpOnly AES-GCM Cookie 境界）で `drive.file` スコープによる **Google Drive 上の soraneDocs Vault 配置**（および暗号化 Manifest ミラー）、ならびにユーザーの **Gemini API トークン連携** へ拡張する。
+### Phase 3A: 汎用 OIDC RP ＋ Google Account / Workspace（`hd`）先行連携 — 実装済み
+- **汎用 OIDC ID Token 検証**: [`worker/oidc-provider.ts`](../../worker/oidc-provider.ts) で JWKS RS256/ES256 検証およびサーバー設定固定の `acceptedIssuers` / `expected_audience` 検証を実装済み。
+- **組織ドメイン検証（`hd`）**: Google Workspace の `hd` クレームと `email_verified` を検証し、`google:hd:` / `google:email:` エイリアスへ厳格バインドする。
 
-### Phase 3B: ガバメントクラウド移植 ＋ g-Biz ID・デジタル認証サービス連携
-- **コンテナ移植**: `node:sqlite` 組み込み永続ストアを備えたコンテナイメージ（[`deploy/container/server.mjs`](../../deploy/container/server.mjs)）を構築済み。ガバメントクラウド環境での稼働・RDS/S3 拡張に対応する。
-- **法人・個人連携**: Phase 3A の汎用 OIDC RP 基盤を拡張し、g-Biz ID（OIDC）による法人鍵バインディングと、デジタル認証アプリによる本人確認 VC/VP の暗号化ペイロード内包を統合する。
+### Phase 3B: ガバメントクラウド移植（5 クラウド KVS・Rust フルパリティ）＋ g-Biz ID・デジタル認証サービス連携 — 実装済み
+- **コンテナ移植**: Node（[`deploy/container/server.mjs`](../../deploy/container/server.mjs)）および Rust（[`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs) — サーバー側 S3 Multipart・`/storage/buckets` CRUD・SD-JWT OID4VP 検証・`/accounts/*`・CORS・フォールバック Blob SHA-256 検証を含む TS/OpenAPI フルパリティ）の双方で SQLite ローカルモードと 5 クラウドステートレス KVS モード（Firestore / DynamoDB / Valkey / OCI NoSQL / Cosmos DB）を提供済み。詳細は [KVS バックエンド・Immutable コンテナ設計書](kvs-stateless-containers-ja.md) を参照。
+- **法人・個人連携**: g-Biz ID（OIDC）による法人鍵バインディング、および OpenID4VP / ISO 18013-5 mDOC（[oid4vp-mdoc-dc-api.md](oid4vp-mdoc-dc-api.md)）による本人確認 VC/VP の暗号化ペイロード内包を統合済み。
 
 ---
 

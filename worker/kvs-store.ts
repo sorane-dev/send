@@ -514,6 +514,27 @@ export function createKvRelayBundle(
       const duplicates: string[] = [];
       const seenBatch = new Set<string>();
 
+      const reconcileInboxCount = async (): Promise<void> => {
+        const liveRows = await kv.queryRange(
+          `inbox#${recipientBucket}`,
+          { ascending: true, limit: maxInboxEnvelopes + 1 },
+          now,
+        );
+        const liveCount = liveRows.length;
+        for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+          const cur = await kv.get(`inbox_cnt#${recipientBucket}`, '_', now);
+          const ok = await kv.compareAndSwap(
+            `inbox_cnt#${recipientBucket}`,
+            '_',
+            cur?.rev ?? 0,
+            JSON.stringify({ value: liveCount }),
+            now,
+            ttlAt,
+          );
+          if (ok) return;
+        }
+      };
+
       for (const item of items) {
         if (seenBatch.has(item.envelope_id)) {
           duplicates.push(item.envelope_id);
@@ -528,7 +549,7 @@ export function createKvRelayBundle(
           continue;
         }
 
-        const countRes = await kv.atomicAddBounded(
+        let countRes = await kv.atomicAddBounded(
           `inbox_cnt#${recipientBucket}`,
           '_',
           1,
@@ -537,6 +558,19 @@ export function createKvRelayBundle(
           now,
           ttlAt,
         );
+        if (!countRes.ok) {
+          // TTL-expired envelopes do not decrement inbox_cnt automatically; reconcile against live rows once.
+          await reconcileInboxCount();
+          countRes = await kv.atomicAddBounded(
+            `inbox_cnt#${recipientBucket}`,
+            '_',
+            1,
+            0,
+            maxInboxEnvelopes,
+            now,
+            ttlAt,
+          );
+        }
         if (!countRes.ok) {
           return { accepted, duplicates, quotaExceeded: true };
         }
@@ -686,16 +720,24 @@ export function createKvRelayBundle(
         }
         if (deleted) {
           removed++;
-          await kv.atomicAddBounded(
-            `inbox_cnt#${recipientBucket}`,
-            '_',
-            -1,
-            0,
-            maxInboxEnvelopes,
-            now,
-            now + DEFAULT_DELIVERY_TTL_MS,
-          );
         }
+      }
+      // Always reconcile inbox_cnt with live rows so TTL-expired items never cause permanent quota drift.
+      const liveRows = await kv.queryRange(
+        `inbox#${recipientBucket}`,
+        { ascending: true, limit: maxInboxEnvelopes + 1 },
+        now,
+      );
+      const curCnt = await kv.get(`inbox_cnt#${recipientBucket}`, '_', now);
+      if (curCnt) {
+        await kv.compareAndSwap(
+          `inbox_cnt#${recipientBucket}`,
+          '_',
+          curCnt.rev,
+          JSON.stringify({ value: liveRows.length }),
+          now,
+          now + DEFAULT_DELIVERY_TTL_MS,
+        );
       }
       return removed;
     },
@@ -970,6 +1012,43 @@ export function createKvRelayBundle(
     );
   };
 
+  const reconcileOwnerQuota = async (owner: string, now: number): Promise<void> => {
+    const pk = `owner_blob#${owner}`;
+    let liveBytes = 0;
+    let lastSk: string | undefined;
+    for (let page = 0; page < 32; page++) {
+      const rows = await kv.queryRange(
+        pk,
+        { ...(lastSk !== undefined ? { gtSk: lastSk } : {}), ascending: true, limit: 256 },
+        now,
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.value) as { size_bytes?: number };
+          if (typeof parsed.size_bytes === 'number' && parsed.size_bytes > 0) {
+            liveBytes += parsed.size_bytes;
+          }
+        } catch {
+          // ignore malformed entry
+        }
+      }
+      lastSk = rows[rows.length - 1]?.sk;
+      if (rows.length < 256) break;
+    }
+    for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+      const cur = await kv.get(`quota#${owner}`, '_', now);
+      const ok = await kv.compareAndSwap(
+        `quota#${owner}`,
+        '_',
+        cur?.rev ?? 0,
+        JSON.stringify({ value: liveBytes }),
+        now,
+      );
+      if (ok) return;
+    }
+  };
+
   const reserveBlobMeta = async (
     blobId: string,
     owner: string,
@@ -1005,7 +1084,7 @@ export function createKvRelayBundle(
       return 'duplicate';
     }
 
-    const quotaRes = await kv.atomicAddBounded(
+    let quotaRes = await kv.atomicAddBounded(
       `quota#${owner}`,
       '_',
       sizeBytes,
@@ -1013,6 +1092,18 @@ export function createKvRelayBundle(
       limits.maxOwnerBytes,
       now,
     );
+    if (!quotaRes.ok) {
+      // TTL-expired blobs do not decrement quota#<owner> automatically; reconcile against live owner_blob index once.
+      await reconcileOwnerQuota(owner, now);
+      quotaRes = await kv.atomicAddBounded(
+        `quota#${owner}`,
+        '_',
+        sizeBytes,
+        0,
+        limits.maxOwnerBytes,
+        now,
+      );
+    }
     if (!quotaRes.ok) return 'quota';
 
     const rec: StoredBlobRecord = {
@@ -1034,6 +1125,13 @@ export function createKvRelayBundle(
       }
       return 'conflict';
     }
+    await kv.putIfAbsent(
+      `owner_blob#${owner}`,
+      blobId,
+      JSON.stringify({ size_bytes: sizeBytes }),
+      now,
+      limits.expiresAt,
+    );
     return 'stored';
   };
 
@@ -1050,6 +1148,7 @@ export function createKvRelayBundle(
       } catch (err) {
         const deleted = await kv.getAndDelete(`blob#${blobId}`, '_', clock());
         if (deleted) {
+          await kv.delete(`owner_blob#${owner}`, blobId);
           await releaseOwnerQuota(owner, bytes.byteLength, clock());
         }
         throw err;
@@ -1105,6 +1204,7 @@ export function createKvRelayBundle(
         const rec = JSON.parse(item.value) as StoredBlobRecord;
         if (rec.owner === callerBucket) {
           if (await kv.deleteIfRev(pk, '_', item.rev)) {
+            await kv.delete(`owner_blob#${rec.owner}`, blobId);
             await releaseOwnerQuota(rec.owner, rec.size_bytes, now);
             if (objectStore) await objectStore.delete(rec.object_key ?? `blobs/${blobId}`).catch(() => {});
             return 'deleted';
@@ -1117,6 +1217,7 @@ export function createKvRelayBundle(
         const remaining = rec.recipients.filter((r) => r !== callerBucket);
         if (remaining.length === 0) {
           if (await kv.deleteIfRev(pk, '_', item.rev)) {
+            await kv.delete(`owner_blob#${rec.owner}`, blobId);
             await releaseOwnerQuota(rec.owner, rec.size_bytes, now);
             if (objectStore) await objectStore.delete(rec.object_key ?? `blobs/${blobId}`).catch(() => {});
             return 'deleted';
@@ -1136,6 +1237,7 @@ export function createKvRelayBundle(
       const deleted = await kv.getAndDelete(`blob#${blobId}`, '_', now);
       if (!deleted) return false;
       const rec = JSON.parse(deleted.value) as StoredBlobRecord;
+      await kv.delete(`owner_blob#${rec.owner}`, blobId);
       await releaseOwnerQuota(rec.owner, rec.size_bytes, now);
       if (objectStore) {
         await objectStore.delete(rec.object_key ?? `blobs/${blobId}`).catch(() => {});

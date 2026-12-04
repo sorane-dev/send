@@ -102,30 +102,44 @@ redis.call('ZREM', KEYS[2], ARGV[1])
 return 1`;
 
 const LUA_QUERY_RANGE = `-- sdd_kv:query_range
-local sks
-if ARGV[4] == '1' then
-  sks = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[2], ARGV[3])
-else
-  sks = redis.call('ZREVRANGEBYLEX', KEYS[1], ARGV[3], ARGV[2])
-end
 local limit = tonumber(ARGV[5])
 local now = tonumber(ARGV[6])
 local out = {}
-for _, sk in ipairs(sks) do
-  local ik = ARGV[1] .. sk
-  local f = redis.call('HMGET', ik, 'pk', 'sk', 'rev', 'val', 'exp')
-  if not f[3] then
-    redis.call('ZREM', KEYS[1], sk)
+if limit <= 0 then return out end
+local batch = math.min(256, math.max(limit * 2, 32))
+local max_scan = math.max(limit * 8, 512)
+local offset = 0
+local scanned = 0
+while #out < limit and scanned < max_scan do
+  local sks
+  if ARGV[4] == '1' then
+    sks = redis.call('ZRANGEBYLEX', KEYS[1], ARGV[2], ARGV[3], 'LIMIT', offset, batch)
   else
-    local exp = f[5] and tonumber(f[5]) or nil
-    if exp and exp <= now then
-      redis.call('DEL', ik)
+    sks = redis.call('ZREVRANGEBYLEX', KEYS[1], ARGV[3], ARGV[2], 'LIMIT', offset, batch)
+  end
+  if #sks == 0 then break end
+  local removed = 0
+  for _, sk in ipairs(sks) do
+    scanned = scanned + 1
+    local ik = ARGV[1] .. sk
+    local f = redis.call('HMGET', ik, 'pk', 'sk', 'rev', 'val', 'exp')
+    if not f[3] then
       redis.call('ZREM', KEYS[1], sk)
+      removed = removed + 1
     else
-      table.insert(out, { f[1], f[2], f[3], f[4], f[5] or '' })
-      if #out >= limit then break end
+      local exp = f[5] and tonumber(f[5]) or nil
+      if exp and exp <= now then
+        redis.call('DEL', ik)
+        redis.call('ZREM', KEYS[1], sk)
+        removed = removed + 1
+      else
+        table.insert(out, { f[1], f[2], f[3], f[4], f[5] or '' })
+        if #out >= limit then break end
+      end
     end
   end
+  if #sks < batch then break end
+  offset = offset + (#sks - removed)
 end
 return out`;
 
@@ -465,8 +479,12 @@ export function createValkeyKvBackend(options: ValkeyKvOptions): KvBackend & { c
     },
 
     async queryRange(pk, opts: KvRangeOptions, nowMs) {
-      const minBound =
-        opts.gteSk !== undefined ? `[${opts.gteSk}` : opts.gtSk !== undefined ? `(${opts.gtSk}` : '-';
+      const useGt = opts.gtSk !== undefined && (opts.gteSk === undefined || opts.gtSk >= opts.gteSk);
+      const minBound = useGt
+        ? `(${opts.gtSk}`
+        : opts.gteSk !== undefined
+          ? `[${opts.gteSk}`
+          : '-';
       const maxBound = opts.lteSk !== undefined ? `[${opts.lteSk}` : '+';
       const ascFlag = opts.ascending !== false ? '1' : '0';
       const res = await client.command([

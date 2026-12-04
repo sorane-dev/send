@@ -2193,13 +2193,16 @@ export interface PairwiseIdentityStore {
 
 const DEFAULT_PAIRWISE_STORAGE_KEY = 'sorane.delivery.pairwiseIdentities.v1';
 
+/**
+ * Creates a pairwise identity store. Defaults to memory-only (`storage = null`) so private keys
+ * are never silently written in plaintext to `localStorage`; pass an encrypted storage adapter
+ * when persistence is needed.
+ */
 export function createPairwiseIdentityStore(
-  storage?: Pick<Storage, 'getItem' | 'setItem'> | null,
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null = null,
   storageKey = DEFAULT_PAIRWISE_STORAGE_KEY,
 ): PairwiseIdentityStore {
-  const targetStorage = storage === undefined
-    ? (typeof localStorage !== 'undefined' ? localStorage : null)
-    : storage;
+  const targetStorage = storage;
   const entries = new Map<string, PairwiseIdentityRecord>();
 
   if (targetStorage) {

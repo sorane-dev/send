@@ -2,7 +2,18 @@
 // Secure filesystem profile store for Principal vaults, delegated AI agent
 // credentials, HITL drafts, TOFU contacts, and append-only Audit Log v2 chains.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -64,6 +75,8 @@ export interface AgentProfileData {
   signingKeyId?: string;
   delegationVc?: AgentDelegationCredential;
   relays: RelayEndpoint[];
+  trustedIacaPems?: string[];
+  trusted_iaca_pems?: string[];
 }
 
 export interface TofuContactRecord {
@@ -336,6 +349,36 @@ export function readAuditEntries(agentName: string, baseDir = defaultSendHomeDir
   return raw.split('\n').filter(Boolean).map((line) => JSON.parse(line) as OrgOpenAuditEntryV2);
 }
 
+function readLastAuditEntry(filePath: string): OrgOpenAuditEntryV2 | undefined {
+  if (!existsSync(filePath)) return undefined;
+  const fd = openSync(filePath, 'r');
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return undefined;
+    let windowSize = Math.min(size, 65536);
+    while (true) {
+      const start = Math.max(0, size - windowSize);
+      const len = size - start;
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, start);
+      const text = buf.toString('utf8').replace(/\n+$/, '');
+      if (!text) return undefined;
+      const lastNl = text.lastIndexOf('\n');
+      if (lastNl >= 0) {
+        const lastLine = text.slice(lastNl + 1).trim();
+        if (lastLine) return JSON.parse(lastLine) as OrgOpenAuditEntryV2;
+      }
+      if (start === 0) {
+        const single = text.trim();
+        return single ? (JSON.parse(single) as OrgOpenAuditEntryV2) : undefined;
+      }
+      windowSize = Math.min(size, windowSize * 2);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export async function appendAuditEntry(
   agentProfile: AgentProfileData,
   input: {
@@ -350,8 +393,8 @@ export async function appendAuditEntry(
   },
   baseDir = defaultSendHomeDir(),
 ): Promise<OrgOpenAuditEntryV2> {
-  const entries = readAuditEntries(agentProfile.name, baseDir);
-  const last = entries.at(-1);
+  const path = agentAuditPath(agentProfile.name, baseDir);
+  const last = readLastAuditEntry(path);
   const seq = last ? last.seq + 1 : 1;
   const prevEntryHash = last ? await computeAuditEntryHash(last) : GENESIS_AUDIT_HASH;
   const principalDid = agentProfile.principalDid ?? agentProfile.agentDid;
@@ -376,10 +419,16 @@ export async function appendAuditEntry(
     detail: input.detail,
   });
 
-  const path = agentAuditPath(agentProfile.name, baseDir);
   ensureDir(dirname(path));
-  const nextRaw = `${entries.map((e) => JSON.stringify(e)).concat(JSON.stringify(entry)).join('\n')}\n`;
-  writeFileSync(path, nextRaw, { encoding: 'utf8', mode: 0o600 });
+  const existed = existsSync(path);
+  appendFileSync(path, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (!existed) {
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // Ignore on platforms that do not support POSIX chmod
+    }
+  }
   return entry;
 }
 

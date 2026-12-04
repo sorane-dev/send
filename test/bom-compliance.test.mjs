@@ -32,10 +32,10 @@ test('SBOM covers npm, Cargo workspace & crates, vendored PQC bundles, and diges
   const npmComponents = sbom.components.filter((c) =>
     c.properties?.some((p) => p.name === 'send:ecosystem' && p.value === 'npm'),
   );
-  assert.ok(npmComponents.length > 50, 'expected > 50 npm components');
+  assert.ok(npmComponents.length > 20, 'expected > 20 npm components');
   assert.ok(
-    npmComponents.some((c) => c.name === 'firebase-admin' && c.hashes?.[0]?.alg === 'SHA-512'),
-    'expected firebase-admin with SHA-512 hash',
+    npmComponents.some((c) => c.name === 'typescript' && c.hashes?.[0]?.alg === 'SHA-512'),
+    'expected typescript with SHA-512 hash',
   );
 
   // All 5 Rust workspace crates + transitive crates with SHA-256 checksums

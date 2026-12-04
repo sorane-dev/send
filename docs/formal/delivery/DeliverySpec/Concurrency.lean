@@ -1,9 +1,16 @@
 /-
-  Distributed Document Delivery v2 — Concurrent Interleaving (TOCTOU) Verification
-  Models arbitrary small-step interleavings of:
-    1. Concurrent Blob PUT + pruneExpired (verifies per-key quota and exclusive ownership)
-    2. Concurrent Thread appendMessage + inviteBucket (verifies participant cap <= 16)
-    3. Concurrent TOFU Vault updates (verifies pinned DID immutability)
+  Distributed Document Delivery v2 — Concurrent Interleaving & Split-Phase TOCTOU Analysis
+
+  Modeling boundary (Assumptions vs Proofs):
+    - Section 1 (`applyStep` / `Reachable`) assumes each storage step executes atomically
+      (e.g., Cloudflare Durable Object single-threaded turn, SQLite transaction, or KVS
+      CAS / Valkey Lua script) and proves that arbitrary interleavings of:
+        1. Blob PUT + pruneExpired preserve per-key quota (`concurrent_blob_quota_invariant`)
+        2. Thread addParticipant preserves participant cap <= 16 (`concurrent_thread_cap_invariant`)
+        3. TOFU Vault updates preserve pinned DID immutability (`concurrent_tofu_did_invariant`)
+    - Section 2 explicitly models a split read-then-write (TOCTOU) window and proves BOTH:
+        4. An unguarded split read/write CAN violate quota (`unguarded_toctou_can_violate_quota`)
+        5. A CAS-guarded split read/write preserves quota (`cas_guarded_split_put_preserves_quota`)
 -/
 import DeliverySpec.Basic
 import DeliverySpec.Bcp
@@ -241,5 +248,62 @@ theorem concurrent_tofu_did_invariant (init s : ConcurrentState) (aliasKey : Str
     rcases ih with ⟨cur, hcur, hdid⟩
     rcases applyStep_preserves_pinned_did _ act aliasKey cur hcur with ⟨cur', hcur', hdid'⟩
     exact ⟨cur', hcur', hdid'.trans hdid⟩
+
+-- ============================================================================
+-- Section 2: Explicit Split-Phase TOCTOU Window (Unguarded vs CAS-Guarded)
+-- ============================================================================
+
+/-- Split-phase blind commit that skips re-checking quota at write time (classic TOCTOU bug). -/
+def commitBlindAddSplitPut (s : ConcurrentState) (id : BlobId) (size : Nat)
+    (owner : KeyHash) (recipients : List KeyHash) (exp : Timestamp) : ConcurrentState :=
+  { s with
+    blobs := fun bid =>
+      if bid == id then some { size := size, owner := owner, recipients := recipients, expiresAt := exp }
+      else s.blobs bid
+    ownerBytes := fun k => if k == owner then s.ownerBytes k + size else s.ownerBytes k }
+
+/-- Counterexample proving why atomic transactions / KVS CAS are required:
+    if two concurrent PUTs of size 6 both pass an early check against `maxOwnerBytes = 10`
+    and commit without re-validating the current state, `QuotaInvariant` is violated (`12 > 10`). -/
+theorem unguarded_toctou_can_violate_quota :
+    ∃ (init s1 s2 : ConcurrentState) (owner : KeyHash),
+      QuotaInvariant init ∧
+      init.ownerBytes owner + 6 ≤ init.maxOwnerBytes ∧
+      s1 = applyStep init (.putBlob "b1" 6 owner [] 100) ∧
+      s2 = commitBlindAddSplitPut s1 "b2" 6 owner [] 100 ∧
+      ¬ QuotaInvariant s2 := by
+  let init : ConcurrentState := {
+    blobs := fun _ => none
+    ownerBytes := fun _ => 0
+    threads := fun _ => none
+    vault := fun _ => none
+    maxOwnerBytes := 10
+  }
+  let s1 := applyStep init (.putBlob "b1" 6 "alice" [] 100)
+  let s2 := commitBlindAddSplitPut s1 "b2" 6 "alice" [] 100
+  refine ⟨init, s1, s2, "alice", ?_, ?_, rfl, rfl, ?_⟩
+  · intro _; exact Nat.zero_le 10
+  · decide
+  · intro hinv
+    exact absurd (hinv "alice") (by decide)
+
+/-- CAS-guarded split-phase commit: re-checks at commit time that `ownerBytes` has not changed
+    since the read phase (`observedUsed`) and remains within `maxOwnerBytes`. -/
+def commitCasGuardedSplitPut (s : ConcurrentState) (id : BlobId) (size : Nat)
+    (owner : KeyHash) (recipients : List KeyHash) (exp : Timestamp)
+    (observedUsed : Nat) : ConcurrentState :=
+  if s.ownerBytes owner = observedUsed ∧ observedUsed + size ≤ s.maxOwnerBytes then
+    applyStep s (.putBlob id size owner recipients exp)
+  else
+    s
+
+theorem cas_guarded_split_put_preserves_quota (s : ConcurrentState) (id : BlobId)
+    (size : Nat) (owner : KeyHash) (recipients : List KeyHash) (exp : Timestamp)
+    (observedUsed : Nat) (hinv : QuotaInvariant s) :
+    QuotaInvariant (commitCasGuardedSplitPut s id size owner recipients exp observedUsed) := by
+  unfold commitCasGuardedSplitPut
+  split
+  · exact applyStep_preserves_quota s (.putBlob id size owner recipients exp) hinv
+  · exact hinv
 
 end DeliverySpec.Concurrency

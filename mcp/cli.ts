@@ -2,9 +2,9 @@
 // Sorane Send Principal & AI Agent Delegation CLI + MCP launcher.
 // Supports structured JSON output for deterministic automation and HITL workflows.
 
-import { openAsBlob, readFileSync } from 'node:fs';
+import { existsSync, openAsBlob, readdirSync, readFileSync } from 'node:fs';
 import { link, open, rm } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   collectInboxFromRelays,
@@ -18,6 +18,7 @@ import {
   isDelegationScope,
   issueAgentDelegationCredential,
   issueApprovalAttestation,
+  sha256HexBytes,
   verifyAgentDelegationCredential,
   type DelegationScope,
 } from '../protocol/agent-delegation.js';
@@ -27,6 +28,7 @@ import {
   generateSigningKeyPair,
   keyHashFromDid,
   openDeliveryEnvelope,
+  verifySignedManifest,
   type DeliveryBlobRef,
   type EndpointManifest,
   type ManifestEncryptionKey,
@@ -140,6 +142,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
       const response = await fetch(`${relayBase}/manifests/${recipient}`);
       if (!response.ok) throw new Error(`Recipient manifest request failed: ${response.status}`);
       const manifest = await response.json() as EndpointManifest;
+      await verifySignedManifest(manifest);
       if (await keyHashFromDid(manifest.subject_did) !== recipient) throw new Error('Recipient manifest key mismatch');
       const first = [...manifest.relays].sort((a, b) => a.priority - b.priority)[0];
       if (first?.url.replace(/\/+$/, '') !== relayBase) throw new Error('Select the recipient relay before sending a file');
@@ -416,15 +419,45 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
     const principalName = getFlag(rest, '--principal') ?? 'default';
     const kid = getFlag(rest, '--kid');
     if (!kid) throw new Error('Missing --kid');
+    const explicitEncKid = getFlag(rest, '--encryption-key-id') ?? getFlag(rest, '--enc-kid');
     const publish = hasFlag(rest, '--publish');
     const principal = loadPrincipalProfile(principalName, baseDir);
     if (!principal.manifest) throw new Error('Principal has no manifest');
     const nextSeq = principal.manifest.seq + 1;
     const removedKey = (principal.manifest.signing_keys ?? []).find((sk) => sk.id === kid);
     const remainingSign = (principal.manifest.signing_keys ?? []).filter((sk) => sk.id !== kid);
-    const remainingEnc = principal.manifest.encryption_keys.filter(
-      (ek) => !(ek.role === 'agent_delegate' && removedKey?.agent_label && ek.holder_label === removedKey.agent_label),
-    );
+
+    const removedEncIds = new Set<string>();
+    if (explicitEncKid) removedEncIds.add(explicitEncKid);
+    const recordEncKeyId = (removedKey as (ManifestSigningKey & { encryption_key_id?: string }) | undefined)?.encryption_key_id;
+    if (typeof recordEncKeyId === 'string' && recordEncKeyId.trim()) {
+      removedEncIds.add(recordEncKeyId.trim());
+    }
+    const agentsDir = join(baseDir, 'agents');
+    if (existsSync(agentsDir)) {
+      for (const entry of readdirSync(agentsDir)) {
+        try {
+          const agent = loadAgentProfile(entry, baseDir);
+          const matchesAgent = agent.principalDid === principal.did
+            && (agent.signingKeyId === kid || (removedKey?.actor_did && agent.agentDid === removedKey.actor_did));
+          if (matchesAgent) {
+            const vcEncId = agent.delegationVc?.credentialSubject?.encryption_key_id;
+            if (typeof vcEncId === 'string' && vcEncId.trim()) removedEncIds.add(vcEncId.trim());
+            if (agent.encryptionKey?.id) removedEncIds.add(agent.encryptionKey.id);
+          }
+        } catch {
+          // ignore unreadable/unrelated agent directories
+        }
+      }
+    }
+
+    const remainingEnc = principal.manifest.encryption_keys.filter((ek) => {
+      if (ek.role !== 'agent_delegate') return true;
+      if (removedEncIds.size > 0) {
+        return !removedEncIds.has(ek.id);
+      }
+      return !(removedKey?.agent_label && ek.holder_label === removedKey.agent_label);
+    });
     principal.manifest = await createSignedManifest({
       rootPrivateJwk: principal.signingPrivateJwk,
       rootPublicJwk: principal.signingPublicJwk,
@@ -459,11 +492,19 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
     if (draft.on_behalf_of_did !== principal.did) {
       throw new Error('Draft principal DID does not match selected principal profile');
     }
+    if (!draft.payload || typeof draft.payload !== 'object') {
+      throw new Error('Draft payload is missing or invalid');
+    }
+    const computedDocSha256 = await sha256HexBytes(new TextEncoder().encode(JSON.stringify(draft.payload)));
+    if (draft.doc_sha256 && draft.doc_sha256 !== computedDocSha256) {
+      throw new Error(`Draft doc_sha256 mismatch: stored ${draft.doc_sha256}, computed ${computedDocSha256}`);
+    }
+    draft.doc_sha256 = computedDocSha256;
     const approval = await issueApprovalAttestation({
       principalPrivateJwk: principal.signingPrivateJwk,
       principalPublicJwk: principal.signingPublicJwk,
       recipientDid: draft.recipient_did,
-      docSha256: draft.doc_sha256,
+      docSha256: computedDocSha256,
       delegationDigest: draft.delegation_digest,
     });
     draft.approval = approval;
@@ -475,7 +516,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         draft_id: draftId,
         approved_by_did: principal.did,
         recipient_did: draft.recipient_did,
-        doc_sha256: draft.doc_sha256,
+        doc_sha256: computedDocSha256,
         approval,
       },
     };

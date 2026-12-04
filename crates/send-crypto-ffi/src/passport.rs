@@ -321,15 +321,48 @@ pub fn inspect_passport_evidence(cbor: Vec<u8>) -> Result<PassportDg1, PassportR
     if !input.is_empty() || get("version").and_then(Value::as_integer).map(i128::from) != Some(1) {
         return Err(invalid);
     }
-    let dg1 = get("data_groups")
-        .and_then(Value::as_map)
-        .and_then(|groups| {
-            groups
-                .iter()
-                .find_map(|(k, v)| (k.as_integer().map(i128::from) == Some(1)).then_some(v))
-        })
+    let sod = get("sod")
         .and_then(Value::as_bytes)
+        .filter(|bytes| bytes.len() <= MAX_SOD)
         .ok_or(PassportReadError::InvalidData)?;
+    let sod_info = &DATA_GROUPS[DataGroupEnum::EFSod as usize];
+    let Some(ParsedDataGroup::EFSOD(security)) = (sod_info.parser)(sod, sod_info, false) else {
+        return Err(PassportReadError::InvalidData);
+    };
+    let mut expected_hashes = std::collections::BTreeMap::new();
+    for hash in security.data_group_hashes {
+        let number =
+            u8::try_from(hash.data_group_number).map_err(|_| PassportReadError::InvalidData)?;
+        if !(1..=16).contains(&number) || expected_hashes.insert(number, hash.hash).is_some() {
+            return Err(PassportReadError::InvalidData);
+        }
+    }
+    let groups_map = get("data_groups")
+        .and_then(Value::as_map)
+        .ok_or(PassportReadError::InvalidData)?;
+    let mut seen_groups = std::collections::BTreeSet::new();
+    let mut dg1: Option<&[u8]> = None;
+    for (k, v) in groups_map {
+        let num_i128 = k
+            .as_integer()
+            .map(i128::from)
+            .ok_or(PassportReadError::InvalidData)?;
+        let number = u8::try_from(num_i128).map_err(|_| PassportReadError::InvalidData)?;
+        if !(1..=16).contains(&number) || !seen_groups.insert(number) {
+            return Err(PassportReadError::InvalidData);
+        }
+        let raw = v.as_bytes().ok_or(PassportReadError::InvalidData)?;
+        let expected = expected_hashes
+            .get(&number)
+            .ok_or(PassportReadError::InvalidData)?;
+        if security.hash_algorithm.hash(raw) != *expected {
+            return Err(PassportReadError::InvalidData);
+        }
+        if number == 1 {
+            dg1 = Some(raw.as_slice());
+        }
+    }
+    let dg1 = dg1.ok_or(PassportReadError::InvalidData)?;
     let (_, line2) = dg1_mrz(dg1)?.split_at(44);
     parse_dg1(dg1, &MrzKey::parse(line2)?)
 }
@@ -600,9 +633,30 @@ mod tests {
             [&dg1, &dg2, &dg14]
         );
         assert_eq!(
-            inspect_passport_evidence(evidence).unwrap().name,
+            inspect_passport_evidence(evidence.clone()).unwrap().name,
             "ERIKSSON ANNA MARIA"
         );
+        // Tampering with DG1 after evidence creation must fail EF.SOD hash verification.
+        let mut tampered_dg1 = dg1.clone();
+        tampered_dg1[10] = b'X';
+        let tampered_evidence = Value::Map(vec![
+            (Value::from("version"), Value::from(1)),
+            (Value::from("sod"), Value::Bytes(sod.clone())),
+            (
+                Value::from("data_groups"),
+                Value::Map(vec![
+                    (Value::from(1), Value::Bytes(tampered_dg1)),
+                    (Value::from(2), Value::Bytes(dg2.clone())),
+                    (Value::from(14), Value::Bytes(dg14.clone())),
+                ]),
+            ),
+        ]);
+        let mut tampered_cbor = Vec::new();
+        ciborium::into_writer(&tampered_evidence, &mut tampered_cbor).unwrap();
+        assert!(matches!(
+            inspect_passport_evidence(tampered_cbor),
+            Err(PassportReadError::InvalidData)
+        ));
         assert!(matches!(
             encode_evidence(dg1, sod, |_| Ok(vec![0x75, 1, 1])),
             Err(PassportReadError::InvalidData)

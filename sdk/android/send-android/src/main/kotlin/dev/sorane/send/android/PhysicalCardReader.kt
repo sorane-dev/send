@@ -74,6 +74,7 @@ class PhysicalCardReader(private val activity: Activity) {
     ): PhysicalCardData {
         val claimed = AtomicBoolean()
         val stopped = AtomicBoolean()
+        val resumed = AtomicBoolean()
         val active = AtomicReference<IsoDep?>()
         val passportMrzLine = if (kind == PhysicalCardKind.PASSPORT) parsePassportAccessKey(checkNotNull(accessCode)) else null
         try {
@@ -120,9 +121,17 @@ class PhysicalCardReader(private val activity: Activity) {
                     active.getAndSet(null)?.let { runCatching { it.close() } }
                     outcome.fold(
                         onSuccess = { data ->
-                            continuation.resume(data) { _, discarded, _ -> discarded.clearPassportEvidence() }
+                            if (resumed.compareAndSet(false, true)) {
+                                continuation.resume(data) { _, discarded, _ -> discarded.clearPassportEvidence() }
+                            } else {
+                                data.clearPassportEvidence()
+                            }
                         },
-                        onFailure = continuation::resumeWithException,
+                        onFailure = { err ->
+                            if (resumed.compareAndSet(false, true)) {
+                                continuation.resumeWithException(err)
+                            }
+                        },
                     )
                 }
                 try {
@@ -132,7 +141,9 @@ class PhysicalCardReader(private val activity: Activity) {
                         Bundle().apply { putInt(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 250) },
                     )
                 } catch (_: IllegalStateException) {
-                    continuation.resumeWith(Result.failure(PhysicalCardReadException(availability ?: Reason.NFC_UNAVAILABLE)))
+                    if (resumed.compareAndSet(false, true)) {
+                        continuation.resumeWith(Result.failure(PhysicalCardReadException(availability ?: Reason.NFC_UNAVAILABLE)))
+                    }
                 }
             }
         } finally {

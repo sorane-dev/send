@@ -371,13 +371,24 @@ public enum Oid4vpDcApiBridge {
         } catch {
             throw SendClientError.ffiError(error.localizedDescription)
         }
-        guard let firstChain = chains.first else {
+        guard !chains.isEmpty else {
             throw SendClientError.malformedResponse("No mdoc document present in DeviceResponse")
         }
-        let verifiedLeafJwk = try X5ChainVerifier.verifyAndExtractLeafP256Jwk(
-            certChainDer: firstChain,
-            trustedIacaRoots: trustedIacaRoots
-        )
+        var verifiedLeafJwks: [String] = []
+        verifiedLeafJwks.reserveCapacity(chains.count)
+        for chain in chains {
+            let jwk = try X5ChainVerifier.verifyAndExtractLeafP256Jwk(
+                certChainDer: chain,
+                trustedIacaRoots: trustedIacaRoots
+            )
+            verifiedLeafJwks.append(jwk)
+        }
+        let verifiedLeafJwk = verifiedLeafJwks[0]
+        if verifiedLeafJwks.dropFirst().contains(where: { $0 != verifiedLeafJwk }) {
+            throw SendClientError.malformedResponse(
+                "Multi-document DeviceResponse contains mismatched issuer DS keys across documents"
+            )
+        }
         do {
             return try verifyOid4vpVerifierSessionResponseWithEncryption(
                 sessionJson: sessionJson,

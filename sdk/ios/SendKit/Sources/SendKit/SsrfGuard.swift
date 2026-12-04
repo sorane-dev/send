@@ -9,7 +9,7 @@ import Glibc
 /// SSRF guard for outbound discovery and sender-hosted blob URLs.
 /// Rejects non-HTTPS schemes, userinfo, non-default ports, and private/loopback/link-local IPs.
 public enum SsrfGuard {
-    public static func validateHttpsUrl(_ rawUrl: String) throws {
+    private static func validateUrlSyntax(_ rawUrl: String) throws -> String {
         guard let components = URLComponents(string: rawUrl) else {
             throw SendClientError.unsafeURL("Malformed URL: \(rawUrl)")
         }
@@ -23,13 +23,24 @@ public enum SsrfGuard {
             throw SendClientError.unsafeURL("URL missing host: \(rawUrl)")
         }
         let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host.isEmpty {
+            throw SendClientError.unsafeURL("URL missing host: \(rawUrl)")
+        }
         if let port = components.port, port != 443 {
             throw SendClientError.unsafeURL("Non-default HTTPS port is not allowed: \(port)")
         }
-        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") || host.hasSuffix(".internal") {
-            throw SendClientError.unsafeURL("Localhost/local/internal domains are not allowed: \(host)")
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || (!host.contains(".") && !host.contains(":"))
+        {
+            throw SendClientError.unsafeURL("Localhost/local/internal/single-label domains are not allowed: \(host)")
         }
+        return host
+    }
 
+    private static func resolveAndCheckHost(_ host: String) throws {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -49,6 +60,27 @@ public enum SsrfGuard {
                 }
             }
             ptr = info.pointee.ai_next
+        }
+    }
+
+    public static func validateHttpsUrl(_ rawUrl: String) throws {
+        let host = try validateUrlSyntax(rawUrl)
+        try resolveAndCheckHost(host)
+    }
+
+    /// Asynchronous variant that runs blocking `getaddrinfo` on a global GCD queue
+    /// instead of blocking Swift's cooperative concurrency thread pool.
+    public static func validateHttpsUrlAsync(_ rawUrl: String) async throws {
+        let host = try validateUrlSyntax(rawUrl)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try resolveAndCheckHost(host)
+                    continuation.resume(returning: ())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 
@@ -95,6 +127,10 @@ public enum SsrfGuard {
         if bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
             let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
             return isBlockedIPv4(v4)
+        }
+        // 64:ff9b::/96 (well-known NAT64) and 64:ff9b:1::/48 (local-use NAT64)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
+            return true
         }
         // fc00::/7 (Unique Local Address)
         if (bytes[0] & 0xFE) == 0xFC { return true }

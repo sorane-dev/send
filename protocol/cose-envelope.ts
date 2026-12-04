@@ -28,178 +28,33 @@ export interface OpenedSpotEnvelope<T = unknown> {
   payload: T;
 }
 
-type CborValue =
-  | number
-  | string
-  | Uint8Array
-  | CborValue[]
-  | Map<number | string, CborValue>;
+import {
+  base64UrlDecodeBytes,
+  base64UrlEncodeBytes,
+  concatBytes,
+  decodeCborAt,
+  decodeCborExact,
+  encodeCbor,
+  encodeHeader,
+  toArrayBuffer,
+  type CborValue,
+} from './delivery-verify.js';
 
 const ENVELOPE_PREFIX = 'spot1:';
 const COSE_ENCRYPT0_TAG = 16;
 const ALG_ECDH_ES_HKDF_256 = -29;
 
-export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
-export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-export function base64UrlDecode(text: string): Uint8Array {
-  const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
-  const binary = atob(padded);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((sum, c) => sum + c.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
-}
-
-export function encodeHeader(major: number, len: number): Uint8Array {
-  const mt = major << 5;
-  if (len < 24) return new Uint8Array([mt | len]);
-  if (len <= 0xff) return new Uint8Array([mt | 24, len]);
-  if (len <= 0xffff) return new Uint8Array([mt | 25, len >> 8, len & 0xff]);
-  return new Uint8Array([
-    mt | 26,
-    (len >>> 24) & 0xff,
-    (len >>> 16) & 0xff,
-    (len >>> 8) & 0xff,
-    len & 0xff,
-  ]);
-}
-
-export function encodeCbor(value: CborValue): Uint8Array {
-  if (typeof value === 'number') {
-    if (!Number.isInteger(value)) throw new Error('CBOR floats are not used in Spot envelopes');
-    if (value >= 0) return encodeHeader(0, value);
-    return encodeHeader(1, -1 - value);
-  }
-  if (typeof value === 'string') {
-    const utf8 = new TextEncoder().encode(value);
-    return concatBytes(encodeHeader(3, utf8.length), utf8);
-  }
-  if (value instanceof Uint8Array) {
-    return concatBytes(encodeHeader(2, value.length), value);
-  }
-  if (Array.isArray(value)) {
-    const items = value.map((item) => encodeCbor(item));
-    return concatBytes(encodeHeader(4, value.length), ...items);
-  }
-  if (value instanceof Map) {
-    const parts: Uint8Array[] = [encodeHeader(5, value.size)];
-    for (const [k, v] of value.entries()) {
-      parts.push(encodeCbor(k), encodeCbor(v));
-    }
-    return concatBytes(...parts);
-  }
-  throw new Error('Unsupported CBOR value');
-}
-
-const MAX_CBOR_DEPTH = 32;
-
-export function decodeCborAt(
-  buf: Uint8Array,
-  offset: number,
-  depth = 0,
-): { value: unknown; next: number; tag?: number } {
-  if (depth > MAX_CBOR_DEPTH) throw new Error('CBOR nesting exceeds maximum depth');
-  if (offset >= buf.length) throw new Error('Unexpected end of CBOR');
-  const first = buf[offset];
-  const major = first >> 5;
-  const ai = first & 0x1f;
-  let pos = offset + 1;
-  let arg = ai;
-  if (ai === 24) {
-    if (pos + 1 > buf.length) throw new Error('Unexpected end of CBOR integer');
-    arg = buf[pos++];
-  } else if (ai === 25) {
-    if (pos + 2 > buf.length) throw new Error('Unexpected end of CBOR integer');
-    arg = (buf[pos] << 8) | buf[pos + 1];
-    pos += 2;
-  } else if (ai === 26) {
-    if (pos + 4 > buf.length) throw new Error('Unexpected end of CBOR integer');
-    arg = ((buf[pos] << 24) | (buf[pos + 1] << 16) | (buf[pos + 2] << 8) | buf[pos + 3]) >>> 0;
-    pos += 4;
-  } else if (ai >= 27) {
-    throw new Error(`Unsupported CBOR additional info: ${ai}`);
-  }
-
-  switch (major) {
-    case 0:
-      return { value: arg, next: pos };
-    case 1:
-      return { value: -1 - arg, next: pos };
-    case 2: {
-      const end = pos + arg;
-      if (end > buf.length) throw new Error('CBOR byte string out of bounds');
-      return { value: buf.slice(pos, end), next: end };
-    }
-    case 3: {
-      const end = pos + arg;
-      if (end > buf.length) throw new Error('CBOR text string out of bounds');
-      return { value: new TextDecoder().decode(buf.slice(pos, end)), next: end };
-    }
-    case 4: {
-      const arr: unknown[] = [];
-      for (let i = 0; i < arg; i++) {
-        const item = decodeCborAt(buf, pos, depth + 1);
-        arr.push(item.value);
-        pos = item.next;
-      }
-      return { value: arr, next: pos };
-    }
-    case 5: {
-      const map = new Map<number | string, unknown>();
-      for (let i = 0; i < arg; i++) {
-        const k = decodeCborAt(buf, pos, depth + 1);
-        if (typeof k.value !== 'number' && typeof k.value !== 'string') {
-          throw new Error('Unsupported CBOR map key type');
-        }
-        if (map.has(k.value)) {
-          throw new Error(`Duplicate CBOR map key: ${String(k.value)}`);
-        }
-        const v = decodeCborAt(buf, k.next, depth + 1);
-        map.set(k.value, v.value);
-        pos = v.next;
-      }
-      return { value: map, next: pos };
-    }
-    case 6: {
-      const inner = decodeCborAt(buf, pos, depth + 1);
-      return { value: inner.value, next: inner.next, tag: arg };
-    }
-    default:
-      throw new Error(`Unsupported CBOR major type: ${major}`);
-  }
-}
-
-export function decodeCborExact(buf: Uint8Array): { value: unknown; tag?: number } {
-  const decoded = decodeCborAt(buf, 0, 0);
-  if (decoded.next !== buf.length) {
-    throw new Error('Trailing bytes after CBOR payload');
-  }
-  return { value: decoded.value, tag: decoded.tag };
-}
+export {
+  concatBytes,
+  decodeCborAt,
+  decodeCborExact,
+  encodeCbor,
+  encodeHeader,
+  toArrayBuffer,
+  type CborValue,
+};
+export const base64UrlEncode = base64UrlEncodeBytes;
+export const base64UrlDecode = base64UrlDecodeBytes;
 
 export async function compressPayload(raw: Uint8Array): Promise<Uint8Array> {
   if (typeof CompressionStream === 'undefined') {

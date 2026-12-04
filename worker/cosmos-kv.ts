@@ -234,6 +234,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
     const res = await fetchImpl(`${endpoint}/${link}`, {
       method: 'GET',
       headers: await buildHeaders('GET', link, pk),
+      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 404) return null;
@@ -261,6 +262,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
         method: 'POST',
         headers: await buildHeaders('POST', collLink, pk, { 'content-type': 'application/json' }),
         body: JSON.stringify(doc),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
@@ -270,15 +272,16 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
       }
       // Conflict: check whether the blocking document is already expired at nowMs
       const existing = await getRawDoc(pk, sk);
-      if (!existing || !isExpired(existing.item, nowMs)) return false;
+      if (!existing || !isExpired(existing.item, nowMs) || !existing.etag) return false;
       const link = `${collLink}/docs/${id}`;
       const putRes = await fetchImpl(`${endpoint}/${link}`, {
         method: 'PUT',
         headers: await buildHeaders('PUT', link, pk, {
           'content-type': 'application/json',
-          ...(existing.etag ? { 'if-match': existing.etag } : {}),
+          'if-match': existing.etag,
         }),
         body: JSON.stringify(doc),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (putRes.ok) return true;
@@ -292,7 +295,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
         return backend.putIfAbsent(pk, sk, value, nowMs, expiresAtMs);
       }
       const existing = await getRawDoc(pk, sk);
-      if (!existing || isExpired(existing.item, nowMs) || existing.item.rev !== expectedRev) {
+      if (!existing || isExpired(existing.item, nowMs) || existing.item.rev !== expectedRev || !existing.etag) {
         return false;
       }
       const link = `${collLink}/docs/${existing.id}`;
@@ -305,9 +308,10 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
         method: 'PUT',
         headers: await buildHeaders('PUT', link, pk, {
           'content-type': 'application/json',
-          ...(existing.etag ? { 'if-match': existing.etag } : {}),
+          'if-match': existing.etag,
         }),
         body: JSON.stringify(doc),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
@@ -320,15 +324,12 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
       for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
         const existing = await getRawDoc(pk, sk);
         if (!existing) return null;
+        if (!existing.etag) return null;
         const link = `${collLink}/docs/${existing.id}`;
         const res = await fetchImpl(`${endpoint}/${link}`, {
           method: 'DELETE',
-          headers: await buildHeaders(
-            'DELETE',
-            link,
-            pk,
-            existing.etag ? { 'if-match': existing.etag } : {},
-          ),
+          headers: await buildHeaders('DELETE', link, pk, { 'if-match': existing.etag }),
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
         if (res.ok) {
@@ -347,6 +348,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
       const res = await fetchImpl(`${endpoint}/${link}`, {
         method: 'DELETE',
         headers: await buildHeaders('DELETE', link, pk),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
@@ -357,16 +359,12 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
 
     async deleteIfRev(pk, sk, expectedRev) {
       const existing = await getRawDoc(pk, sk);
-      if (!existing || existing.item.rev !== expectedRev) return false;
+      if (!existing || existing.item.rev !== expectedRev || !existing.etag) return false;
       const link = `${collLink}/docs/${existing.id}`;
       const res = await fetchImpl(`${endpoint}/${link}`, {
         method: 'DELETE',
-        headers: await buildHeaders(
-          'DELETE',
-          link,
-          pk,
-          existing.etag ? { 'if-match': existing.etag } : {},
-        ),
+        headers: await buildHeaders('DELETE', link, pk, { 'if-match': existing.etag }),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       });
       if (res.ok) return true;
@@ -397,7 +395,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
       let continuation: string | null = null;
       const pageLimit = Math.min(512, Math.max(opts.limit * 2, opts.limit));
 
-      while (out.length < opts.limit) {
+      for (let page = 0; page < 32 && out.length < opts.limit; page++) {
         const res: Response = await fetchImpl(`${endpoint}/${collLink}/docs`, {
           method: 'POST',
           headers: await buildHeaders('POST', collLink, pk, {
@@ -407,6 +405,7 @@ export function createCosmosKvBackend(options: CosmosKvOptions): KvBackend {
             ...(continuation ? { 'x-ms-continuation': continuation } : {}),
           }),
           body: JSON.stringify({ query, parameters }),
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
         if (!res.ok) {

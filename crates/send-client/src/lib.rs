@@ -8,7 +8,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use rand_core::{OsRng, RngCore};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use send_crypto::chunked::{BlobSymmetricKey, ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
+use send_crypto::chunked::{ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
     CoseError, DelegatedSigner, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
     open_delivery_envelope, seal_delivery_envelope, seal_delivery_envelope_with_signer,
@@ -18,6 +18,7 @@ use send_crypto::cose::{
 use send_crypto::delegation::format_rfc3339_utc_ms;
 use send_crypto::mdoc::{
     Oid4vpVerifierSession, StatutoryBasis, VerifiedMdocDocument, validate_dcql_policy,
+    verify_oid4vp_request_jwt,
 };
 use send_crypto::receipt::issue_receipt_credential;
 use send_crypto::vault::{EncryptedVaultEnvelope, decrypt_vault_bytes, encrypt_vault_bytes};
@@ -25,8 +26,9 @@ use send_relay_core::ssrf::{is_forbidden_hostname, is_forbidden_ip, validate_not
 use send_types::{
     AgentDelegationCredential, AliasBindingRecord, BlobHostingMode, BlobRef, DelegationScope,
     DeliveryBody, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
-    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, RelayEndpoint,
-    SendUri, SignedContactCard, TrustLevel, WebFingerResponse, WellKnownSendDescriptor,
+    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, ReceiptLevel,
+    RelayEndpoint, SendUri, SignedContactCard, TrustLevel, WebFingerResponse,
+    WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -498,6 +500,12 @@ impl SendClient {
         }
         let manifest: EndpointManifest = resp.json().await?;
         verify_signed_manifest(&manifest, now_sec())?;
+        let actual_hash = key_hash_from_did(&manifest.subject_did)?;
+        if actual_hash != *key_hash {
+            return Err(ClientError::Malformed(
+                "manifest subject_did key_hash mismatch".into(),
+            ));
+        }
         Ok(manifest)
     }
 
@@ -513,6 +521,7 @@ impl SendClient {
             body: DeliveryBody::Text {
                 text: text.to_string(),
             },
+            call_id: None,
             expires_at: None,
             act: None,
         };
@@ -534,6 +543,7 @@ impl SendClient {
             body: DeliveryBody::Inline {
                 bytes_b64: Base64UrlUnpadded::encode_string(bytes),
             },
+            call_id: None,
             expires_at: None,
             act: None,
         };
@@ -541,29 +551,60 @@ impl SendClient {
             .await
     }
 
-    /// Validates DCQL & statutory-basis policy before sending an E2EE `oid4vp.request` envelope.
+    /// Validates DCQL, JAR signature (if signed), & statutory-basis policy before sending an E2EE `oid4vp.request` envelope.
     pub async fn send_oid4vp_request(
         &self,
         sender: &IdentityBundle,
         recipient: &KeyHash,
         request: &Oid4vpRequestPayload,
     ) -> Result<SendResult, ClientError> {
-        let is_signed = request.protocol == "openid4vp-v1-signed"
-            && request
-                .signed_request_jwt
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        validate_dcql_policy(
-            &request.dcql_query_json,
-            is_signed,
-            request.statutory_basis.as_ref(),
-        )?;
+        let signed_jwt = request
+            .signed_request_jwt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(jwt) = signed_jwt {
+            let verified = verify_oid4vp_request_jwt(
+                jwt,
+                None,
+                Some(&request.client_id),
+                None,
+                Some(&request.nonce),
+                Some(now_sec()),
+            )?;
+            let is_signed = request.protocol == "openid4vp-v1-signed";
+            let outer = validate_dcql_policy(
+                &request.dcql_query_json,
+                is_signed,
+                request.statutory_basis.as_ref(),
+            )?;
+            let inner = validate_dcql_policy(
+                &verified.dcql_query_json,
+                is_signed,
+                verified
+                    .statutory_basis
+                    .as_ref()
+                    .or(request.statutory_basis.as_ref()),
+            )?;
+            if inner != outer {
+                return Err(ClientError::Malformed(
+                    "signed_request_jwt inner dcql_query does not match outer dcql_query_json"
+                        .into(),
+                ));
+            }
+        } else {
+            validate_dcql_policy(
+                &request.dcql_query_json,
+                false,
+                request.statutory_basis.as_ref(),
+            )?;
+        }
         let payload = DeliveryPayload {
             kind: "oid4vp.request".into(),
             filename: None,
             body: DeliveryBody::Text {
                 text: serde_json::to_string(request)?,
             },
+            call_id: None,
             expires_at: None,
             act: None,
         };
@@ -589,6 +630,7 @@ impl SendClient {
             body: DeliveryBody::Text {
                 text: serde_json::to_string(response)?,
             },
+            call_id: None,
             expires_at: None,
             act: None,
         };
@@ -808,6 +850,11 @@ impl SendClient {
                     None,
                     now,
                 )?;
+                if opened.envelope_id != envelope_id {
+                    return Err(ClientError::Malformed(
+                        "inbox envelope_id does not match decrypted envelope hash".into(),
+                    ));
+                }
                 out.push(InboxItem {
                     envelope_id,
                     sender_did: opened.sender_did,
@@ -836,15 +883,17 @@ impl SendClient {
         envelope_id: &EnvelopeId,
     ) -> Result<serde_json::Value, ClientError> {
         let headers = self.auth_headers(&recipient.signing).await?;
+        let now_rfc3339 = send_crypto::delegation::format_rfc3339_utc_ms(now_ms());
         let vc = issue_receipt_credential(
             "RecipientReceiptCredential",
             serde_json::json!({
                 "id": recipient.signing.did,
                 "envelope_id": envelope_id.0.to_hex(),
                 "status": "received",
+                "receipt_level": ReceiptLevel::PrincipalConfirmed,
             }),
             &recipient.signing,
-            "2026-01-01T00:00:00Z",
+            &now_rfc3339,
             None,
         )?;
         let mut recipient_receipts = HashMap::new();
@@ -1436,6 +1485,11 @@ impl SendClient {
                     None,
                     now,
                 )?;
+                if opened.envelope_id != envelope_id {
+                    return Err(ClientError::Malformed(
+                        "inbox envelope_id does not match decrypted envelope hash".into(),
+                    ));
+                }
                 out.push(InboxItem {
                     envelope_id,
                     sender_did: opened.sender_did,
@@ -1459,7 +1513,7 @@ impl SendClient {
     }
 
     /// ACKs an envelope on behalf of Principal using a delegated Bearer token and an
-    /// agent-signed `RecipientReceiptCredential` (`receipt_level: "agent_accepted"`).
+    /// agent-signed `RecipientReceiptCredential` (`receipt_level: "agent_intake"`).
     pub async fn ack_envelope_as_agent(
         &self,
         access_token: &str,
@@ -1478,7 +1532,7 @@ impl SendClient {
                 "actor_did": agent.did,
                 "actor_type": "ai_agent",
                 "delegation_digest": delegation_digest,
-                "receipt_level": "agent_accepted",
+                "receipt_level": ReceiptLevel::AgentIntake,
             }),
             agent,
             &format_rfc3339_utc_ms(now_ms()),
@@ -1606,9 +1660,8 @@ impl SendClient {
     }
 }
 
-/// 2-pass constant-memory chunked encryption helper:
-/// Pass 1 computes the deterministic `BlobRef` (`blob_id`, `plain_sha256`, `chunk_count`),
-/// Pass 2 streams encrypted chunks using the exact same `raw_key` and `nonce_prefix`.
+/// Chunked AES-256-GCM encryption helper producing the deterministic `BlobRef`
+/// (`blob_id`, `plain_sha256`, `chunk_count`) and encrypted chunks in a single pass.
 pub fn encrypt_blob_2pass(
     chunks: &[&[u8]],
     doc_id: &str,
@@ -1616,39 +1669,13 @@ pub fn encrypt_blob_2pass(
     mime_type: &str,
     chunk_size: u64,
 ) -> Result<(BlobRef, Vec<Vec<u8>>), ClientError> {
-    let mut raw_key = [0u8; 32];
-    OsRng.fill_bytes(&mut raw_key);
-    let mut nonce_prefix = [0u8; 8];
-    OsRng.fill_bytes(&mut nonce_prefix);
-
-    // Pass 1: metadata & hashes
-    let mut pass1 = ChunkEncryptor::with_key_and_nonce(
-        doc_id,
-        chunk_size,
-        BlobSymmetricKey::from_raw(raw_key),
-        nonce_prefix,
-    );
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        let _ = pass1.encrypt_chunk(chunk, is_last)?;
-    }
-    let blob_ref = pass1.finish(filename.to_string(), mime_type.to_string());
-
-    // Pass 2: stream chunks for upload
-    let mut pass2 = ChunkEncryptor::with_key_and_nonce(
-        doc_id,
-        chunk_size,
-        BlobSymmetricKey::from_raw(raw_key),
-        nonce_prefix,
-    );
+    let mut enc = ChunkEncryptor::new(doc_id, chunk_size);
     let mut out_chunks = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == chunks.len();
-        out_chunks.push(pass2.encrypt_chunk(chunk, is_last)?);
+        out_chunks.push(enc.encrypt_chunk(chunk, is_last)?);
     }
-    let pass2_ref = pass2.finish(filename.to_string(), mime_type.to_string());
-    assert_eq!(blob_ref.blob_id, pass2_ref.blob_id);
-    assert_eq!(blob_ref.plain_sha256, pass2_ref.plain_sha256);
+    let blob_ref = enc.finish(filename.to_string(), mime_type.to_string());
 
     Ok((blob_ref, out_chunks))
 }

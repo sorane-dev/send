@@ -4,17 +4,25 @@ import Foundation
 /// Platform-agnostic abstraction for presenting a W3C Digital Credential (OpenID4VP)
 /// from the host OS Wallet / Credential Manager.
 public protocol DigitalCredentialPresenting: Sendable {
+    /// Indicates whether a real native Digital Credentials presenter is wired and available.
+    var isAvailable: Bool { get }
     func presentCredential(request: Oid4vpRequestPayload) async throws -> Oid4vpResponsePayload
 }
 
-/// iOS Digital Credentials API bridge.
+public extension DigitalCredentialPresenting {
+    var isAvailable: Bool { true }
+}
+
+/// Placeholder stub for the iOS Digital Credentials API bridge.
 ///
-/// On iOS 18+ with `IdentityDocumentServices` and the
-/// `com.apple.developer.identity-document-services.document-presentment` entitlement,
-/// an app can supply a native `IdentityDocumentPresentment` implementation.
-/// On older iOS versions or test environments without Wallet entitlement, this throws
-/// `SendClientError.unsupportedPlatform`.
+/// NOTE: Native iOS presentation is NOT wired in this default stub because it requires
+/// iOS 18+ `IdentityDocumentServices` and the Apple-approved
+/// `com.apple.developer.identity-document-services.document-presentment` entitlement.
+/// Host apps with that entitlement should inject a concrete `DigitalCredentialPresenting`
+/// implementation. UI callers should check `isAvailable` before enabling presentation actions.
 public final class IosDigitalCredentialPresenter: DigitalCredentialPresenting, @unchecked Sendable {
+    public var isAvailable: Bool { false }
+
     public init() {}
 
     public func presentCredential(request: Oid4vpRequestPayload) async throws -> Oid4vpResponsePayload {
@@ -22,7 +30,7 @@ public final class IosDigitalCredentialPresenter: DigitalCredentialPresenting, @
         try Oid4vpDcApiBridge.validateRequestPolicy(request)
         _ = try Oid4vpDcApiBridge.buildGetDigitalCredentialRequestJson(request)
         throw SendClientError.unsupportedPlatform(
-            "Native iOS Digital Credential presentation requires IdentityDocumentServices (iOS 18+ with Apple Wallet entitlement)."
+            "Native iOS Digital Credential presentation is not wired in this build (requires iOS 18+ IdentityDocumentServices with Apple Wallet entitlement)."
         )
     }
 }

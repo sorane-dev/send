@@ -5,6 +5,35 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use send_crypto::cose::verify_es256_jwk;
 use send_types::{DidJwk, PublicJwk};
 
+fn fullwidth_to_ascii_digit(c: char) -> Option<char> {
+    if c.is_ascii_digit() {
+        Some(c)
+    } else if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+        char::from_u32('0' as u32 + (c as u32 - '\u{FF10}' as u32))
+    } else {
+        None
+    }
+}
+
+/// Validates a 13-digit Japanese Corporate Number (法人番号) Mod-9 check digit.
+pub fn is_valid_jp_corporate_number(digits: &str) -> bool {
+    let bytes = digits.as_bytes();
+    if bytes.len() != 13 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let check_digit = (bytes[0] - b'0') as u32;
+    let mut sum = 0u32;
+    for (idx, &b) in bytes[1..].iter().enumerate() {
+        let p = (b - b'0') as u32;
+        // Position from right (1-indexed): idx 11 (i=12) is position 1 (odd -> weight 1), idx 10 (i=11) is position 2 (even -> weight 2).
+        let pos_from_right = 12 - idx;
+        let q = if pos_from_right % 2 == 1 { 1 } else { 2 };
+        sum += p * q;
+    }
+    let expected = 9 - (sum % 9);
+    check_digit == expected
+}
+
 pub fn normalize_alias_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
@@ -22,9 +51,61 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
         }
         return None;
     }
+    if let Some(rest) = trimmed.strip_prefix("gitlab:") {
+        let body = rest.trim().to_ascii_lowercase();
+        if let Some((host, user)) = body.split_once(':') {
+            if !host.is_empty()
+                && host.contains('.')
+                && host
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+                && !user.is_empty()
+                && user.len() <= 64
+                && user
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            {
+                return Some(format!("gitlab:{host}:{user}"));
+            }
+            return None;
+        }
+        if !body.is_empty()
+            && body.len() <= 64
+            && body
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
+            return Some(format!("gitlab:{body}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("google:email:") {
+        let email = rest.trim().to_ascii_lowercase();
+        let parts: Vec<&str> = email.split('@').collect();
+        if parts.len() == 2
+            && !parts[0].is_empty()
+            && parts[1].contains('.')
+            && !email.chars().any(char::is_whitespace)
+        {
+            return Some(format!("google:email:{email}"));
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("google:hd:") {
+        let domain = rest.trim().to_ascii_lowercase();
+        if !domain.is_empty()
+            && domain.contains('.')
+            && domain
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        {
+            return Some(format!("google:hd:{domain}"));
+        }
+        return None;
+    }
     if let Some(rest) = trimmed.strip_prefix("corp:jp:") {
-        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() == 13 {
+        let digits: String = rest.chars().filter_map(fullwidth_to_ascii_digit).collect();
+        if digits.len() == 13 && is_valid_jp_corporate_number(&digits) {
             return Some(format!("corp:jp:{digits}"));
         }
         return None;
@@ -106,6 +187,26 @@ pub fn verify_oid4vp_kb_jwt(
     expected_aud: &str,
     expected_nonce: &str,
 ) -> Result<(), &'static str> {
+    verify_oid4vp_kb_jwt_strict(
+        kb_jwt,
+        expected_holder_did,
+        &[expected_aud],
+        expected_nonce,
+        None,
+        None,
+    )
+}
+
+/// Strict OID4VP / SD-JWT Key-Binding JWT verifier checking `typ == "kb+jwt"`, `alg == "ES256"`,
+/// `aud` membership, `nonce`, optional `sd_hash`, optional `iat` freshness, and ES256 signature.
+pub fn verify_oid4vp_kb_jwt_strict(
+    kb_jwt: &str,
+    expected_holder_did: &DidJwk,
+    expected_audiences: &[&str],
+    expected_nonce: &str,
+    expected_sd_hash: Option<&str>,
+    now_sec: Option<u64>,
+) -> Result<(), &'static str> {
     let parts: Vec<&str> = kb_jwt.split('.').collect();
     if parts.len() != 3 {
         return Err("malformed_kb_jwt");
@@ -119,13 +220,34 @@ pub fn verify_oid4vp_kb_jwt(
     if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
         return Err("unsupported_kb_jwt_alg");
     }
+    if header.get("typ").and_then(|v| v.as_str()) != Some("kb+jwt") {
+        return Err("invalid_kb_jwt_typ");
+    }
     let claims: serde_json::Value =
         serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_kb_jwt")?;
-    if claims.get("aud").and_then(|v| v.as_str()) != Some(expected_aud) {
+    let aud = claims
+        .get("aud")
+        .and_then(|v| v.as_str())
+        .ok_or("kb_jwt_aud_mismatch")?;
+    if !expected_audiences.contains(&aud) {
         return Err("kb_jwt_aud_mismatch");
     }
     if claims.get("nonce").and_then(|v| v.as_str()) != Some(expected_nonce) {
         return Err("kb_jwt_nonce_mismatch");
+    }
+    if let Some(exp_sd_hash) = expected_sd_hash
+        && claims.get("sd_hash").and_then(|v| v.as_str()) != Some(exp_sd_hash)
+    {
+        return Err("kb_jwt_sd_hash_mismatch");
+    }
+    if let Some(now) = now_sec {
+        let iat = claims
+            .get("iat")
+            .and_then(|v| v.as_u64())
+            .ok_or("kb_jwt_iat_invalid")?;
+        if iat > now.saturating_add(60) || now > iat.saturating_add(300) {
+            return Err("kb_jwt_iat_invalid");
+        }
     }
     let pub_jwk: PublicJwk = expected_holder_did
         .decode_public_jwk()
@@ -148,10 +270,25 @@ mod tests {
             Some("github:masanork".into())
         );
         assert_eq!(
-            normalize_alias_key("corp:jp:1234-56789-0123"),
-            Some("corp:jp:1234567890123".into())
+            normalize_alias_key("gitlab:Example.JP:Alice "),
+            Some("gitlab:example.jp:alice".into())
         );
-        assert!(is_reserved_alias_prefix("corp:jp:1234567890123"));
+        assert_eq!(
+            normalize_alias_key("google:email:Alice@Example.COM "),
+            Some("google:email:alice@example.com".into())
+        );
+        assert_eq!(
+            normalize_alias_key("google:hd:Example.COM "),
+            Some("google:hd:example.com".into())
+        );
+        // Valid Japanese corporate number (Digital Agency: 8000012010038)
+        assert_eq!(
+            normalize_alias_key("corp:jp:８００００-１２０１-００３８"),
+            Some("corp:jp:8000012010038".into())
+        );
+        // Invalid check digit rejected
+        assert!(normalize_alias_key("corp:jp:1234567890123").is_none());
+        assert!(is_reserved_alias_prefix("corp:jp:8000012010038"));
         assert!(!is_reserved_alias_prefix("local:alice"));
         assert!(is_blind_alias(&format!("person:blind:{}", "a".repeat(64))));
         assert_eq!(

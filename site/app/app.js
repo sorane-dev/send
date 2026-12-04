@@ -15,6 +15,7 @@ import {
   downloadBlobToWritable,
   requestStorageBuckets,
   sealAndDeliverDocumentAuto,
+  validateSafeHttpsUrl,
 } from './protocol/delivery-client.js';
 import {
   DEFAULT_PUBLIC_RELAY_URL,
@@ -39,10 +40,12 @@ import {
 
 const STORAGE_STATE = 'sorane_send_signal_v1';
 const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
+const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 const state = {
-  identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest }
-  contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest }
+  identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected? }
+  contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', text, ts, actorBadge? }]
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
@@ -58,9 +61,25 @@ function toast(msg, kind = 'ok') {
   toast._t = setTimeout(() => el.classList.add('hidden'), 3800);
 }
 
+function serializeIdentityForStorage(identity) {
+  if (!identity) return null;
+  if (!identity.passkeyProtected) return identity;
+  const stripPrivate = (keyObj) => {
+    if (!keyObj || typeof keyObj !== 'object') return keyObj;
+    const { privateJwk: _priv, ...rest } = keyObj;
+    return rest;
+  };
+  return {
+    ...identity,
+    passkeyProtected: true,
+    signing: stripPrivate(identity.signing),
+    encryption: stripPrivate(identity.encryption),
+  };
+}
+
 function saveState() {
   localStorage.setItem(STORAGE_STATE, JSON.stringify({
-    identity: state.identity,
+    identity: serializeIdentityForStorage(state.identity),
     contacts: state.contacts,
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
@@ -90,7 +109,19 @@ function getRelayApiBase(relayUrl) {
   return base.endsWith('/api/delivery/v1') ? base : `${base}/api/delivery/v1`;
 }
 
+function ensureUnlockedPrivateKeys() {
+  if (!state.identity) {
+    throw new Error('No identity is loaded');
+  }
+  if (!state.identity.signing?.privateJwk || !state.identity.encryption?.privateJwk) {
+    throw new Error('Keys are locked by your passkey. Click "Restore from a passkey" to unlock.');
+  }
+}
+
 async function publishManifest(identity) {
+  if (!identity?.signing?.privateJwk) {
+    throw new Error('Keys are locked by your passkey. Unlock with your passkey before publishing.');
+  }
   const apiBase = getRelayApiBase(identity.relayUrl);
   const headers = await buildChallengeHeaders(
     identity.signing.privateJwk,
@@ -106,13 +137,21 @@ async function publishManifest(identity) {
 }
 
 async function fetchManifest(relays, keyHash) {
-  for (const r of relays) {
+  const normalizedKeyHash = String(keyHash || '').trim().toLowerCase();
+  if (!HEX_SHA256_RE.test(normalizedKeyHash)) return null;
+  const relayList = Array.isArray(relays) ? relays : [{ url: relays }];
+  for (const r of relayList) {
+    if (!r?.url) continue;
     const apiBase = getRelayApiBase(r.url);
     try {
-      const res = await fetch(`${apiBase}/manifests/${keyHash}`);
+      const res = await fetch(`${apiBase}/manifests/${normalizedKeyHash}`, { redirect: 'error' });
       if (res.ok) {
         const m = await res.json();
         await verifySignedManifest(m);
+        const computedKeyHash = await keyHashFromDid(m.subject_did);
+        if (computedKeyHash !== normalizedKeyHash) {
+          throw new Error(`Manifest key_hash mismatch: expected ${normalizedKeyHash}, got ${computedKeyHash}`);
+        }
         return m;
       }
     } catch {
@@ -159,8 +198,7 @@ function renderChatList() {
 
   if (peers.length === 0) {
     const li = document.createElement('li');
-    li.className = 'muted small';
-    li.style.padding = '1rem';
+    li.className = 'muted small empty-list-note';
     li.textContent = q ? 'No matching contacts' : 'Select ＋ to add a contact';
     list.appendChild(li);
     return;
@@ -194,6 +232,23 @@ function renderChatList() {
   }
 }
 
+function formatPeerTrustBadge(peer) {
+  const seqSuffix = typeof peer.manifestSeq === 'number' ? ` · seq ${peer.manifestSeq}` : '';
+  if (peer.trustLevel === 'vc_attested') {
+    return { text: `✓ VC attested · TOFU pinned${seqSuffix}`, className: 'trust-pill trust-verified' };
+  }
+  if (peer.trustLevel === 'idp_verified') {
+    return { text: `✓ IdP verified · TOFU pinned${seqSuffix}`, className: 'trust-pill trust-verified' };
+  }
+  if (peer.manifest) {
+    return {
+      text: peer.tofuPinned ? `🔒 Trust on first use (pinned${seqSuffix})` : `🔒 Trust on first use${seqSuffix}`,
+      className: 'trust-pill',
+    };
+  }
+  return { text: '⚠ Unverified key (manifest pending)', className: 'trust-pill trust-warn' };
+}
+
 function renderActiveChat() {
   const peer = state.activePeer ? state.contacts[state.activePeer] : null;
   if (!peer) {
@@ -207,6 +262,12 @@ function renderActiveChat() {
   $('active-chat').classList.remove('hidden');
   $('app-shell').classList.add('chat-open');
   $('peer-name').textContent = peer.label || peer.alias;
+  const trustEl = $('peer-trust');
+  if (trustEl) {
+    const badge = formatPeerTrustBadge(peer);
+    trustEl.textContent = badge.text;
+    trustEl.className = badge.className;
+  }
 
   const box = $('messages');
   box.innerHTML = '';
@@ -275,7 +336,7 @@ async function startNewAccount() {
     seq: 1,
   });
 
-  state.identity = { displayName, relayUrl, signing, encryption, did, keyHash, manifest };
+  state.identity = { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected: false };
   saveState();
   renderShell();
 
@@ -287,11 +348,21 @@ async function startNewAccount() {
   }
 }
 
-function pinContact({ keyHash, did, alias, label, relays, manifest }) {
+function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }) {
   const existing = state.contacts[keyHash];
   if (existing && existing.did !== did) {
     throw new Error('The recipient key differs from the key you pinned');
   }
+  const existingSeq = typeof existing?.manifestSeq === 'number'
+    ? existing.manifestSeq
+    : typeof existing?.manifest?.seq === 'number'
+      ? existing.manifest.seq
+      : null;
+  const incomingSeq = typeof manifest?.seq === 'number' ? manifest.seq : null;
+  if (existingSeq !== null && incomingSeq !== null && incomingSeq < existingSeq) {
+    throw new Error(`Manifest sequence rollback detected (${incomingSeq} < ${existingSeq})`);
+  }
+  const manifestSeq = incomingSeq !== null ? incomingSeq : existingSeq;
   state.contacts[keyHash] = {
     keyHash,
     did,
@@ -299,8 +370,72 @@ function pinContact({ keyHash, did, alias, label, relays, manifest }) {
     label: label || existing?.label || '',
     relays: relays?.length ? relays : existing?.relays || [],
     manifest: manifest || existing?.manifest || null,
+    ...(manifestSeq !== null ? { manifestSeq } : {}),
+    trustLevel: trustLevel || existing?.trustLevel || 'self_asserted',
+    tofuPinned: Boolean(existing),
   };
   saveState();
+}
+
+function validateSafePublicHostname(rawDomain) {
+  const trimmed = String(rawDomain || '').trim();
+  if (!trimmed || /[\s/?#@:\\[\]%]/.test(trimmed)) {
+    throw new Error('Invalid domain hostname');
+  }
+  const host = trimmed.replace(/\.+$/, '').toLowerCase();
+  if (
+    !PUBLIC_HOSTNAME_RE.test(host)
+    || host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || /^(\d+\.){3}\d+$/.test(host)
+  ) {
+    throw new Error(`Blocked unsafe hostname: ${host}`);
+  }
+  validateSafeHttpsUrl(`https://${host}/.well-known/sorane-send.json`);
+  return host;
+}
+
+async function verifyWellKnownDescriptor(descriptor) {
+  if (!descriptor || typeof descriptor !== 'object') {
+    throw new Error('Invalid well-known descriptor');
+  }
+  const did = String(descriptor.subject_did || descriptor.did || '').trim();
+  const keyHash = String(descriptor.key_hash || '').trim().toLowerCase();
+  if (!did.startsWith('did:jwk:') || !HEX_SHA256_RE.test(keyHash)) {
+    throw new Error('Well-known descriptor is missing a valid did:jwk or key_hash');
+  }
+  const computedKeyHash = await keyHashFromDid(did);
+  if (computedKeyHash !== keyHash) {
+    throw new Error('Well-known descriptor key_hash does not match subject DID');
+  }
+  let manifest = null;
+  if (descriptor.manifest && typeof descriptor.manifest === 'object') {
+    await verifySignedManifest(descriptor.manifest);
+    if (descriptor.manifest.subject_did !== did) {
+      throw new Error('Well-known descriptor manifest subject_did mismatch');
+    }
+    manifest = descriptor.manifest;
+  }
+  const rawRelays = Array.isArray(descriptor.relays)
+    ? descriptor.relays
+    : Array.isArray(manifest?.relays)
+      ? manifest.relays
+      : [];
+  const relays = rawRelays.filter((r) => {
+    if (!r || typeof r.url !== 'string') return false;
+    try {
+      validateSafeHttpsUrl(r.url);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const trustLevel = descriptor.trust_level === 'vc_attested' || descriptor.trust_level === 'idp_verified'
+    ? descriptor.trust_level
+    : 'self_asserted';
+  return { did, keyHash, relays, manifest, trustLevel };
 }
 
 async function resolveNewChat(e) {
@@ -321,6 +456,9 @@ async function resolveNewChat(e) {
       provider: 'cloudflare',
     }));
     const manifest = await fetchManifest(relays, kh);
+    if (manifest && manifest.subject_did !== parsed.did) {
+      throw new Error('Manifest subject DID does not match send:// link');
+    }
     contact = {
       keyHash: kh,
       did: parsed.did,
@@ -328,22 +466,44 @@ async function resolveNewChat(e) {
       label: label || parsed.displayName || '',
       relays,
       manifest,
+      trustLevel: 'self_asserted',
     };
   } else if (query.startsWith('acct:') || query.includes('@')) {
     const acct = query.startsWith('acct:') ? query : `acct:${query}`;
     const res = await resolveWebFingerAcct(acct);
-    const d = res.descriptor;
-    const relays = Array.isArray(d.relays) ? d.relays : [];
-    const manifest = await fetchManifest(relays, String(d.key_hash));
-    contact = { keyHash: String(d.key_hash), did: String(d.did), alias: acct, label, relays, manifest };
+    const verified = await verifyWellKnownDescriptor(res.descriptor);
+    const manifest = verified.manifest || await fetchManifest(verified.relays, verified.keyHash);
+    if (manifest && manifest.subject_did !== verified.did) {
+      throw new Error('Fetched manifest DID does not match WebFinger descriptor');
+    }
+    contact = {
+      keyHash: verified.keyHash,
+      did: verified.did,
+      alias: acct,
+      label,
+      relays: verified.relays,
+      manifest,
+      trustLevel: verified.trustLevel,
+    };
   } else if (query.startsWith('web:')) {
-    const domain = query.slice('web:'.length).trim();
-    const res = await fetch(`https://${domain}/.well-known/sorane-send.json`);
+    const domain = validateSafePublicHostname(query.slice('web:'.length));
+    const res = await fetch(`https://${domain}/.well-known/sorane-send.json`, { redirect: 'error' });
     if (!res.ok) throw new Error(`Could not resolve the domain (${res.status})`);
     const d = await res.json();
-    const relays = Array.isArray(d.relays) ? d.relays : [];
-    const manifest = await fetchManifest(relays, d.key_hash);
-    contact = { keyHash: d.key_hash, did: d.did, alias: query, label, relays, manifest };
+    const verified = await verifyWellKnownDescriptor(d);
+    const manifest = verified.manifest || await fetchManifest(verified.relays, verified.keyHash);
+    if (manifest && manifest.subject_did !== verified.did) {
+      throw new Error('Fetched manifest DID does not match well-known descriptor');
+    }
+    contact = {
+      keyHash: verified.keyHash,
+      did: verified.did,
+      alias: `web:${domain}`,
+      label,
+      relays: verified.relays,
+      manifest,
+      trustLevel: verified.trustLevel,
+    };
   } else {
     throw new Error('Enter a send:// link, acct:user@domain, or web:domain');
   }
@@ -505,16 +665,17 @@ function downloadFile(file, filename, cleanup) {
 async function sendMessage(e) {
   e.preventDefault();
   if (!state.identity || !state.activePeer) return;
+  ensureUnlockedPrivateKeys();
   const text = $('composer-input').value.trim();
   if (!text) return;
 
   const peer = state.contacts[state.activePeer];
   if (!peer.manifest) {
-    peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
-    if (!peer.manifest) {
+    const fetched = await fetchManifest(peer.relays, peer.keyHash);
+    if (!fetched) {
       throw new Error('Recipient manifest not found at the relay');
     }
-    saveState();
+    pinContact({ ...peer, manifest: fetched });
   }
 
   const ts = Date.now();
@@ -522,13 +683,13 @@ async function sendMessage(e) {
     senderPrivateJwk: state.identity.signing.privateJwk,
     senderPublicJwk: state.identity.signing.publicJwk,
     senderDid: state.identity.did,
-    recipientManifest: peer.manifest,
+    recipientManifest: state.contacts[state.activePeer].manifest,
     docId: crypto.randomUUID(),
     contentType: 'application/json',
     payload: { kind: 'text', body: { type: 'text', text } },
   });
 
-  const result = await deliverEnvelopeToRelays(peer.manifest, sealed, { mode: 'fallback' });
+  const result = await deliverEnvelopeToRelays(state.contacts[state.activePeer].manifest, sealed, { mode: 'fallback' });
   if (result.succeeded.length === 0) {
     throw new Error(result.failed[0]?.error || 'Delivery failed');
   }
@@ -541,29 +702,160 @@ async function sendMessage(e) {
   renderActiveChat();
 }
 
+function isActiveDelegatedAgentInManifest(senderDid, verifiedActor) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const signingKeys = Array.isArray(state.identity?.manifest?.signing_keys)
+    ? state.identity.manifest.signing_keys
+    : [];
+  const activeAgentKeys = signingKeys.filter((sk) =>
+    (sk.actor_type === 'ai_agent' || sk.actor_type === 'service_bot')
+    && typeof sk.actor_did === 'string'
+    && sk.actor_did.startsWith('did:jwk:')
+    && (sk.expires_at === undefined || sk.expires_at > nowSec),
+  );
+  if (activeAgentKeys.some((sk) => sk.actor_did === senderDid)) {
+    return true;
+  }
+  if (
+    verifiedActor?.kind === 'delegated_agent'
+    && verifiedActor.principalDid === state.identity?.did
+    && activeAgentKeys.some((sk) => sk.actor_did === verifiedActor.actorDid)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function openEnvelopeWithManifestFallback(rawEnvelope) {
+  try {
+    return await openDeliveryEnvelope(rawEnvelope, {
+      recipientPrivateJwk: state.identity.encryption.privateJwk,
+      recipientDid: state.identity.did,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const subkeyMatch = msg.match(/Sender manifest required to verify operational subkey (\S+)/);
+    if (!subkeyMatch) throw err;
+
+    const sign1Kid = subkeyMatch[1];
+    const hashIdx = sign1Kid.indexOf('#');
+    const kidSenderDid = hashIdx > 0 && sign1Kid.startsWith('did:jwk:') ? sign1Kid.slice(0, hashIdx) : null;
+    const defaultRelays = [{ priority: 1, url: state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL, provider: 'cloudflare' }];
+    const candidates = [];
+
+    if (kidSenderDid) {
+      if (kidSenderDid === state.identity.did && state.identity.manifest) {
+        candidates.push(state.identity.manifest);
+      } else {
+        const senderKh = await keyHashFromDid(kidSenderDid);
+        const contact = state.contacts[senderKh];
+        const relays = contact?.relays?.length ? contact.relays : defaultRelays;
+        const fresh = await fetchManifest(relays, senderKh);
+        if (fresh) {
+          candidates.push(fresh);
+        } else if (contact?.manifest) {
+          candidates.push(contact.manifest);
+        }
+      }
+    } else {
+      if (state.identity.manifest) candidates.push(state.identity.manifest);
+      for (const c of Object.values(state.contacts)) {
+        const fresh = await fetchManifest(c.relays?.length ? c.relays : defaultRelays, c.keyHash);
+        if (fresh) candidates.push(fresh);
+        else if (c.manifest) candidates.push(c.manifest);
+      }
+    }
+
+    let lastErr = err;
+    for (const senderManifest of candidates) {
+      try {
+        return await openDeliveryEnvelope(rawEnvelope, {
+          recipientPrivateJwk: state.identity.encryption.privateJwk,
+          recipientDid: state.identity.did,
+          senderManifest,
+        });
+      } catch (retryErr) {
+        lastErr = retryErr;
+      }
+    }
+    throw lastErr;
+  }
+}
+
+async function ackProcessedEnvelopes(apiBase, envelopeIds) {
+  const uniqueIds = Array.from(new Set(envelopeIds.filter((id) => HEX_SHA256_RE.test(id))));
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    const batch = uniqueIds.slice(i, i + 50);
+    const headers = await buildChallengeHeaders(
+      state.identity.signing.privateJwk,
+      state.identity.signing.publicJwk,
+      apiBase,
+    );
+    const res = await fetch(`${apiBase}/inbox/ack`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ envelope_ids: batch }),
+    });
+    if (!res.ok) {
+      throw new Error(`Inbox ACK failed (${res.status})`);
+    }
+  }
+}
+
 async function syncInbox() {
   if (!state.identity) return;
+  ensureUnlockedPrivateKeys();
   const apiBase = getRelayApiBase(state.identity.relayUrl);
-  const collected = await collectInboxFromRelays(
-    [{ priority: 1, url: apiBase, provider: 'cloudflare' }],
-    state.identity.signing.privateJwk,
-    state.identity.signing.publicJwk,
-  );
+
+  const MAX_INBOX_PAGES = 32;
+  const allItems = [];
+  const seenEnvelopeIds = new Set();
+  const seenCursors = new Set();
+  let cursor;
+  for (let page = 0; page < MAX_INBOX_PAGES; page++) {
+    const headers = await buildChallengeHeaders(
+      state.identity.signing.privateJwk,
+      state.identity.signing.publicJwk,
+      apiBase,
+    );
+    const query = new URLSearchParams({ since: '0' });
+    if (cursor) query.set('cursor', cursor);
+    const res = await fetch(`${apiBase}/inbox?${query.toString()}`, { headers });
+    if (!res.ok) throw new Error(`Inbox sync failed (${res.status})`);
+    const data = await res.json();
+    const pageItems = Array.isArray(data?.items) ? data.items : [];
+    for (const item of pageItems) {
+      if (item?.envelope_id && !seenEnvelopeIds.has(item.envelope_id)) {
+        seenEnvelopeIds.add(item.envelope_id);
+        allItems.push(item);
+      }
+    }
+    const nextCursor = typeof data?.next_cursor === 'string' && data.next_cursor ? data.next_cursor : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
 
   let added = 0;
   let approvalAdded = 0;
-  for (const item of collected.items) {
+  const processedIds = [];
+  for (const item of allItems) {
     try {
-      const opened = await openDeliveryEnvelope(item.envelope, {
-        recipientPrivateJwk: state.identity.encryption.privateJwk,
-        recipientDid: state.identity.did,
-      });
+      const opened = await openEnvelopeWithManifestFallback(item.envelope);
       const approvalReq = parseApprovalRequestPayload(opened.payload, opened.senderDid);
       if (approvalReq) {
+        if (!isActiveDelegatedAgentInManifest(opened.senderDid, opened.verifiedActor)) {
+          // Reject spoofed approval requests from undelegated or revoked senders.
+          continue;
+        }
+        if (approvalReq.reply_to_did && !isActiveDelegatedAgentInManifest(approvalReq.reply_to_did, null)) {
+          continue;
+        }
         if (!state.pendingApprovals.some((p) => p.request_id === approvalReq.request_id)) {
           state.pendingApprovals.push(approvalReq);
           approvalAdded++;
         }
+        processedIds.push(item.envelope_id);
         continue;
       }
       const senderKh = await keyHashFromDid(opened.senderDid);
@@ -575,16 +867,21 @@ async function syncInbox() {
           label: '',
           relays: [{ priority: 1, url: state.identity.relayUrl, provider: 'cloudflare' }],
           manifest: null,
+          trustLevel: 'self_asserted',
         });
       }
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
-        const ref = opened.payload?.blob_ref;
+        const ref = opened.payload?.blob_ref ?? opened.payload?.body?.blob_ref;
         const inline = opened.payload?.body_bytes ?? opened.payload?.body?.bytes_b64;
-        const attachment = ref ? { name: ref.filename, ref, docId: opened.docId }
-          : typeof inline === 'string' ? { name: opened.payload.filename || 'attachment.bin', inline }
+        const attachment = ref ? { name: ref.filename || opened.payload?.filename || 'attachment.bin', ref, docId: opened.docId }
+          : typeof inline === 'string' ? { name: opened.payload?.filename || 'attachment.bin', inline }
           : undefined;
-        const text = attachment?.name ?? opened.payload?.body?.text ?? opened.payload?.body ?? JSON.stringify(opened.payload);
+        const text = attachment?.name
+          ?? opened.payload?.text
+          ?? opened.payload?.body?.text
+          ?? (typeof opened.payload?.body === 'string' ? opened.payload.body : undefined)
+          ?? JSON.stringify(opened.payload);
         let actorBadge = '';
         if (opened.verifiedActor?.kind === 'delegated_agent') {
           const lbl = opened.verifiedActor.agentLabel || 'AI Agent';
@@ -596,17 +893,25 @@ async function syncInbox() {
           id: item.envelope_id,
           dir: 'in',
           text: String(text),
-          ts: (item.received_at || Math.floor(Date.now() / 1000)) * 1000,
+          ts: typeof item.received_at === 'number' && Number.isFinite(item.received_at) ? item.received_at : Date.now(),
           ...(actorBadge ? { actorBadge } : {}),
           ...(attachment ? { attachment } : {}),
         });
         added++;
       }
+      processedIds.push(item.envelope_id);
     } catch {
       // ignore undecryptable envelopes
     }
   }
   saveState();
+  if (processedIds.length > 0) {
+    try {
+      await ackProcessedEnvelopes(apiBase, processedIds);
+    } catch {
+      // Best-effort ACK; already saved locally and deduplicated by envelope_id on retry
+    }
+  }
   renderChatList();
   renderActiveChat();
   renderAgentManagement();
@@ -618,7 +923,39 @@ async function syncInbox() {
 }
 
 async function verifyPrincipalPresenceIfPasskeyProtected() {
+  const isProtected = Boolean(state.identity?.passkeyProtected);
   const raw = localStorage.getItem(STORAGE_VAULT);
+  if (isProtected) {
+    if (!raw) {
+      throw new Error('Passkey vault is missing while passkey protection is enabled');
+    }
+    if (!isWebAuthnSupported()) {
+      throw new Error('WebAuthn is unavailable; cannot verify passkey-protected identity');
+    }
+    let envelope;
+    try {
+      envelope = JSON.parse(raw);
+    } catch {
+      throw new Error('Passkey vault is corrupted');
+    }
+    if (envelope?.kdf !== 'webauthn-prf-hkdf-sha256') {
+      throw new Error('Passkey vault has an unsupported key derivation format');
+    }
+    try {
+      const res = await evaluatePasskeyPrf(envelope.credentialId);
+      const plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
+      const parsed = JSON.parse(plaintext);
+      if (parsed?.identity?.signing?.privateJwk && state.identity && !state.identity.signing?.privateJwk) {
+        state.identity.signing = parsed.identity.signing;
+      }
+      if (parsed?.identity?.encryption?.privateJwk && state.identity && !state.identity.encryption?.privateJwk) {
+        state.identity.encryption = parsed.identity.encryption;
+      }
+      return 'passkey_prf';
+    } catch (err) {
+      throw new Error(`Passkey verification failed: ${err?.message || err}`);
+    }
+  }
   if (!raw || !isWebAuthnSupported()) return 'local_key';
   try {
     const envelope = JSON.parse(raw);
@@ -683,8 +1020,7 @@ function renderAgentManagement() {
         }
 
         const actions = document.createElement('div');
-        actions.className = 'btn-row';
-        actions.style.marginTop = '0.5rem';
+        actions.className = 'btn-row mt-sm';
         const btnApprove = document.createElement('button');
         btnApprove.type = 'button';
         btnApprove.className = 'btn primary small-btn';
@@ -766,6 +1102,7 @@ async function handleGrantAgent(e) {
   const allowedOid4vpClaims = allowedClaimsRaw ? allowedClaimsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
 
   await verifyPrincipalPresenceIfPasskeyProtected();
+  ensureUnlockedPrivateKeys();
 
   const granted = await grantAgentDelegationInManifest({
     identity: state.identity,
@@ -797,6 +1134,7 @@ async function handleGrantAgent(e) {
 async function handleRevokeAgent(signingKeyId) {
   if (!state.identity) return;
   await verifyPrincipalPresenceIfPasskeyProtected();
+  ensureUnlockedPrivateKeys();
   const revoked = await revokeAgentDelegationInManifest({
     identity: state.identity,
     signingKeyIdOrActorDid: signingKeyId,
@@ -840,6 +1178,7 @@ async function handleApproveRequest(requestId) {
   if (!req) return;
 
   const authMode = await verifyPrincipalPresenceIfPasskeyProtected();
+  ensureUnlockedPrivateKeys();
   const { attestation, responsePayload } = await approveAgentRequest({
     identity: state.identity,
     request: req,
@@ -891,8 +1230,10 @@ function handleRejectRequest(requestId) {
 
 async function protectWithPasskey() {
   if (!state.identity) return;
+  ensureUnlockedPrivateKeys();
+  const identityForVault = { ...state.identity, passkeyProtected: true };
   const payload = JSON.stringify({
-    identity: state.identity,
+    identity: identityForVault,
     contacts: state.contacts,
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
@@ -906,19 +1247,25 @@ async function protectWithPasskey() {
     rpId: location.hostname,
   });
   localStorage.setItem(STORAGE_VAULT, JSON.stringify(wrapped));
+  state.identity.passkeyProtected = true;
+  // Strip plaintext privateJwk from STORAGE_STATE while keeping unlocked keys only in RAM for this session
+  saveState();
   toast('Keys protected by your passkey');
 }
 
 async function restoreWithPasskey() {
   const raw = localStorage.getItem(STORAGE_VAULT);
   const envelope = raw ? JSON.parse(raw) : null;
-  const res = await evaluatePasskeyPrf(envelope?.credentialId);
   if (!envelope) {
     throw new Error('No encrypted vault was found in this browser. Import a backup before restoring with a passkey.');
   }
+  const res = await evaluatePasskeyPrf(envelope.credentialId);
   const plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
   const parsed = JSON.parse(plaintext);
-  state.identity = parsed.identity;
+  if (!parsed?.identity?.did || !parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
+    throw new Error('Decrypted passkey vault is missing required key material');
+  }
+  state.identity = { ...parsed.identity, passkeyProtected: true };
   state.contacts = parsed.contacts || {};
   state.messages = parsed.messages || {};
   state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
@@ -930,6 +1277,7 @@ async function restoreWithPasskey() {
 
 async function exportBackup() {
   if (!state.identity) return;
+  ensureUnlockedPrivateKeys();
   const pass = $('settings-passphrase').value;
   if (!pass) throw new Error('Enter your backup passphrase');
   const payload = JSON.stringify({
@@ -940,27 +1288,46 @@ async function exportBackup() {
   });
   const envelope = await wrapVaultWithPassphrase(pass, payload);
   const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = url;
   a.download = `sorane-send-backup-${state.identity.keyHash.slice(0, 8)}.json`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
   toast('Backup saved');
 }
 
 async function importBackupFile(file) {
   const envelope = JSON.parse(await file.text());
-  localStorage.setItem(STORAGE_VAULT, JSON.stringify(envelope));
+  if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
+    throw new Error('Invalid backup file format');
+  }
   let plaintext;
   if (envelope.kdf === 'webauthn-prf-hkdf-sha256') {
     const res = await evaluatePasskeyPrf(envelope.credentialId);
     plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
-  } else {
+  } else if (envelope.kdf === 'pbkdf2-sha256') {
     const pass = $('settings-passphrase')?.value || prompt('Enter your backup passphrase');
     if (!pass) return;
     plaintext = await unwrapVaultWithPassphrase(pass, envelope);
+  } else {
+    throw new Error('Unsupported backup key derivation algorithm');
   }
   const parsed = JSON.parse(plaintext);
-  state.identity = parsed.identity;
+  if (
+    !parsed
+    || typeof parsed !== 'object'
+    || !parsed.identity
+    || typeof parsed.identity.did !== 'string'
+    || !parsed.identity.did.startsWith('did:jwk:')
+    || !parsed.identity.signing?.publicJwk
+    || !parsed.identity.encryption?.publicJwk
+  ) {
+    throw new Error('Backup payload failed identity validation');
+  }
+  const passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
+  localStorage.setItem(STORAGE_VAULT, JSON.stringify(envelope));
+  state.identity = { ...parsed.identity, passkeyProtected };
   state.contacts = parsed.contacts || {};
   state.messages = parsed.messages || {};
   state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
@@ -968,6 +1335,39 @@ async function importBackupFile(file) {
   renderShell();
   $('modal-settings').close();
   toast('Restored from backup');
+}
+
+async function republishManifest() {
+  if (!state.identity) return;
+  await verifyPrincipalPresenceIfPasskeyProtected();
+  ensureUnlockedPrivateKeys();
+  const relayUrl = $('settings-relay-url').value.trim() || DEFAULT_PUBLIC_RELAY_URL;
+  const prevManifest = state.identity.manifest;
+  const nextSeq = (prevManifest?.seq ?? 0) + 1;
+  const relays = [{ priority: 1, url: relayUrl, provider: 'cloudflare' }];
+  const encryptionKeys = Array.isArray(prevManifest?.encryption_keys) && prevManifest.encryption_keys.length > 0
+    ? prevManifest.encryption_keys
+    : [{
+        id: state.identity.encryption.id,
+        alg: state.identity.encryption.alg,
+        publicKeyJwk: state.identity.encryption.publicJwk,
+      }];
+  const signingKeys = Array.isArray(prevManifest?.signing_keys) ? prevManifest.signing_keys : [];
+  const updatedManifest = await createSignedManifest({
+    rootPrivateJwk: state.identity.signing.privateJwk,
+    rootPublicJwk: state.identity.signing.publicJwk,
+    encryptionKeys,
+    signingKeys,
+    relays,
+    seq: nextSeq,
+    submissionPolicy: prevManifest?.submission_policy,
+  });
+  state.identity.relayUrl = relayUrl;
+  state.identity.manifest = updatedManifest;
+  saveState();
+  renderShell();
+  await publishManifest(state.identity);
+  toast(`Manifest republished (seq=${nextSeq})`);
 }
 
 function init() {
@@ -1074,10 +1474,7 @@ function init() {
     if (f) importBackupFile(f).catch((err) => toast(err.message, 'err'));
   });
   $('btn-republish-manifest').addEventListener('click', () => {
-    if (!state.identity) return;
-    state.identity.relayUrl = $('settings-relay-url').value.trim() || DEFAULT_PUBLIC_RELAY_URL;
-    saveState();
-    publishManifest(state.identity).then(() => toast('Manifest republished')).catch((e) => toast(e.message, 'err'));
+    republishManifest().catch((e) => toast(e.message, 'err'));
   });
 
   if ('serviceWorker' in navigator) {
