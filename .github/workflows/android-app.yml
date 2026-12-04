@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
           cache: 'gradle'
           cache-dependency-path: 'sdk/android/**/*.gradle.kts'
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -35,17 +35,17 @@ jobs:
       - name: Install Android SDK/NDK, Gradle, and cargo-ndk
         run: |
           set -euo pipefail
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;37.0.0" "ndk;28.2.13676358"
           printf 'ANDROID_NDK_HOME=%s/ndk/28.2.13676358\n' "$ANDROID_HOME" >> "$GITHUB_ENV"
           cargo install cargo-ndk --version 4.1.2 --locked
 
           mkdir -p "$RUNNER_TEMP/send-tools"
           cd "$RUNNER_TEMP/send-tools"
           curl --fail --silent --show-error --location --output gradle.zip \
-            https://services.gradle.org/distributions/gradle-8.14.3-bin.zip
-          echo 'bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531  gradle.zip' | sha256sum --check
+            https://services.gradle.org/distributions/gradle-9.9.3-bin.zip
+          echo '4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b  gradle.zip' | sha256sum --check
           unzip -q gradle.zip
-          echo "$PWD/gradle-8.14.3/bin" >> "$GITHUB_PATH"
+          echo "$PWD/gradle-9.9.3/bin" >> "$GITHUB_PATH"
 
       - name: Build host FFI library and run send-core tests
         run: |
