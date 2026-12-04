@@ -173,7 +173,7 @@ an edit but is still processing the release, check its status before retrying.
 
 ### English listing draft
 
-The [brand PNG](branding/sorane-send-512.png), [editable logo](branding/sorane-send.svg), and Android launcher drawable have the same rounded blue tile and transparent corners as Sorane Docs. Use the [full-square Play icon](branding/play-icon-512.png) for the store listing. Google Play applies its own corner radius to that listing asset.
+The [brand PNG](branding/sorane-send-512.png) and [editable logo](branding/sorane-send.svg) use a rounded blue tile. The Android adaptive launcher icon places the envelope over a solid blue background that fills the launcher mask. Use the [full-square Play icon](branding/play-icon-512.png) for the store listing. Google Play applies its own corner radius to that listing asset.
 
 **Short description**
 
