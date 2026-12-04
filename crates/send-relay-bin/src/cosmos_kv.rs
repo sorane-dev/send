@@ -209,6 +209,7 @@ impl CosmosKvBackend {
     pub fn new(config: CosmosKvConfig) -> Result<Self, StoreError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Ok(Self {
@@ -400,24 +401,21 @@ impl KvBackend for CosmosKvBackend {
         let Some((_, existing, etag)) = self.get_raw_doc(pk, sk).await? else {
             return Ok(false);
         };
-        if !is_expired(&existing, now_ms) {
+        if !is_expired(&existing, now_ms) || etag.is_empty() {
             return Ok(false);
         }
         let link = format!("{coll}/docs/{id}");
         let date2 = format_rfc1123_date(now_epoch_ms() / 1000);
         let auth2 = self.auth_header("PUT", &link, &date2).await?;
-        let mut req = self
+        let put_res = self
             .client
             .put(format!("{}/{link}", self.config.endpoint))
             .header("authorization", auth2)
             .header("x-ms-date", date2)
             .header("x-ms-version", COSMOS_API_VERSION)
             .header("x-ms-documentdb-partitionkey", pk_hdr)
-            .json(&doc);
-        if !etag.is_empty() {
-            req = req.header("if-match", etag);
-        }
-        let put_res = req
+            .header("if-match", etag)
+            .json(&doc)
             .send()
             .await
             .map_err(|e| StoreError::Internal(format!("Cosmos expired overwrite failed: {e}")))?;
@@ -451,7 +449,7 @@ impl KvBackend for CosmosKvBackend {
         let Some((id, existing, etag)) = self.get_raw_doc(pk, sk).await? else {
             return Ok(false);
         };
-        if is_expired(&existing, now_ms) || existing.rev != expected_rev {
+        if is_expired(&existing, now_ms) || existing.rev != expected_rev || etag.is_empty() {
             return Ok(false);
         }
         let link = format!("{}/docs/{id}", self.coll_link());
@@ -470,18 +468,15 @@ impl KvBackend for CosmosKvBackend {
         let auth = self.auth_header("PUT", &link, &date).await?;
         let pk_hdr =
             serde_json::to_string(&[pk]).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut req = self
+        let res = self
             .client
             .put(format!("{}/{link}", self.config.endpoint))
             .header("authorization", auth)
             .header("x-ms-date", date)
             .header("x-ms-version", COSMOS_API_VERSION)
             .header("x-ms-documentdb-partitionkey", pk_hdr)
-            .json(&doc);
-        if !etag.is_empty() {
-            req = req.header("if-match", etag);
-        }
-        let res = req
+            .header("if-match", etag)
+            .json(&doc)
             .send()
             .await
             .map_err(|e| StoreError::Internal(format!("Cosmos PUT failed: {e}")))?;
@@ -510,20 +505,20 @@ impl KvBackend for CosmosKvBackend {
             let Some((id, existing, etag)) = self.get_raw_doc(pk, sk).await? else {
                 return Ok(None);
             };
+            if etag.is_empty() {
+                return Ok(None);
+            }
             let link = format!("{}/docs/{id}", self.coll_link());
             let date = format_rfc1123_date(now_epoch_ms() / 1000);
             let auth = self.auth_header("DELETE", &link, &date).await?;
-            let mut req = self
+            let res = self
                 .client
                 .delete(format!("{}/{link}", self.config.endpoint))
                 .header("authorization", auth)
                 .header("x-ms-date", date)
                 .header("x-ms-version", COSMOS_API_VERSION)
-                .header("x-ms-documentdb-partitionkey", &pk_hdr);
-            if !etag.is_empty() {
-                req = req.header("if-match", etag);
-            }
-            let res = req
+                .header("x-ms-documentdb-partitionkey", &pk_hdr)
+                .header("if-match", etag)
                 .send()
                 .await
                 .map_err(|e| StoreError::Internal(format!("Cosmos DELETE failed: {e}")))?;
@@ -581,7 +576,7 @@ impl KvBackend for CosmosKvBackend {
         let Some((id, existing, etag)) = self.get_raw_doc(pk, sk).await? else {
             return Ok(false);
         };
-        if existing.rev != expected_rev {
+        if existing.rev != expected_rev || etag.is_empty() {
             return Ok(false);
         }
         let link = format!("{}/docs/{id}", self.coll_link());
@@ -589,17 +584,14 @@ impl KvBackend for CosmosKvBackend {
         let auth = self.auth_header("DELETE", &link, &date).await?;
         let pk_hdr =
             serde_json::to_string(&[pk]).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let mut req = self
+        let res = self
             .client
             .delete(format!("{}/{link}", self.config.endpoint))
             .header("authorization", auth)
             .header("x-ms-date", date)
             .header("x-ms-version", COSMOS_API_VERSION)
-            .header("x-ms-documentdb-partitionkey", pk_hdr);
-        if !etag.is_empty() {
-            req = req.header("if-match", etag);
-        }
-        let res = req
+            .header("x-ms-documentdb-partitionkey", pk_hdr)
+            .header("if-match", etag)
             .send()
             .await
             .map_err(|e| StoreError::Internal(format!("Cosmos DELETE IF_MATCH failed: {e}")))?;
@@ -649,7 +641,10 @@ impl KvBackend for CosmosKvBackend {
         let mut out = Vec::new();
         let mut continuation: Option<String> = None;
 
-        while out.len() < opts.limit {
+        for _ in 0..32 {
+            if out.len() >= opts.limit {
+                break;
+            }
             let date = format_rfc1123_date(now_epoch_ms() / 1000);
             let auth = self.auth_header("POST", &coll, &date).await?;
             let body_bytes = serde_json::to_vec(&json!({ "query": query, "parameters": params }))

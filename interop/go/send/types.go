@@ -208,6 +208,35 @@ type ManifestSigningKey struct {
 	PublicKeyJWK json.RawMessage `json:"publicKeyJwk"`
 }
 
+// MarshalJSON preserves a non-nil empty Scopes slice as "scopes":[] (explicit zero scopes / deny)
+// while omitting Scopes when nil (unrestricted by manifest).
+func (sk ManifestSigningKey) MarshalJSON() ([]byte, error) {
+	if sk.Scopes != nil && len(sk.Scopes) == 0 {
+		type explicitEmptyScopes struct {
+			ID           string          `json:"id"`
+			Alg          string          `json:"alg"`
+			ActorType    string          `json:"actor_type,omitempty"`
+			ActorDID     string          `json:"actor_did,omitempty"`
+			AgentLabel   string          `json:"agent_label,omitempty"`
+			Scopes       []string        `json:"scopes"`
+			ExpiresAt    *int64          `json:"expires_at,omitempty"`
+			PublicKeyJWK json.RawMessage `json:"publicKeyJwk"`
+		}
+		return marshalJSONNoEscape(explicitEmptyScopes{
+			ID:           sk.ID,
+			Alg:          sk.Alg,
+			ActorType:    sk.ActorType,
+			ActorDID:     sk.ActorDID,
+			AgentLabel:   sk.AgentLabel,
+			Scopes:       sk.Scopes,
+			ExpiresAt:    sk.ExpiresAt,
+			PublicKeyJWK: sk.PublicKeyJWK,
+		})
+	}
+	type alias ManifestSigningKey
+	return marshalJSONNoEscape(alias(sk))
+}
+
 type KeySuccessionCert struct {
 	OldDID   string `json:"old_did"`
 	NewDID   string `json:"new_did"`
@@ -362,6 +391,11 @@ func CanonicalSuccessionPayloadBytes(oldDID, newDID string, issuedAt int64) ([]b
 	})
 }
 
+const (
+	BlobHostingModeRecipientRelay = "recipient_relay"
+	BlobHostingModeSenderHosted   = "sender_hosted"
+)
+
 type BlobRef struct {
 	BlobID       string `json:"blob_id"`
 	CipherSHA256 string `json:"cipher_sha256,omitempty"`
@@ -375,6 +409,108 @@ type BlobRef struct {
 	ChunkCount   *int64 `json:"chunk_count,omitempty"`
 	HostingMode  string `json:"hosting_mode,omitempty"`
 	BlobURL      string `json:"blob_url,omitempty"`
+}
+
+func normalizeBlobHostingMode(mode string) (string, error) {
+	switch mode {
+	case "", BlobHostingModeRecipientRelay, BlobHostingModeSenderHosted:
+		return mode, nil
+	case "relay_hosted":
+		return BlobHostingModeRecipientRelay, nil
+	default:
+		return "", fmt.Errorf("send: unsupported blob hosting_mode %q", mode)
+	}
+}
+
+// MarshalJSON serializes BlobRef using canonical JSON Schema hosting_mode values
+// ("recipient_relay" / "sender_hosted"), normalizing legacy "relay_hosted" if set.
+func (b BlobRef) MarshalJSON() ([]byte, error) {
+	mode, err := normalizeBlobHostingMode(b.HostingMode)
+	if err != nil {
+		return nil, err
+	}
+	type alias BlobRef
+	out := alias(b)
+	out.HostingMode = mode
+	return marshalJSONNoEscape(out)
+}
+
+// UnmarshalJSON decodes BlobRef, accepting both canonical "recipient_relay"/"sender_hosted"
+// and legacy "relay_hosted" (normalized to "recipient_relay").
+func (b *BlobRef) UnmarshalJSON(data []byte) error {
+	type alias BlobRef
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	mode, err := normalizeBlobHostingMode(raw.HostingMode)
+	if err != nil {
+		return err
+	}
+	raw.HostingMode = mode
+	*b = BlobRef(raw)
+	return nil
+}
+
+// DeliveryPayload represents the inner signed/encrypted payload of a Delivery Envelope.
+// Canonical wire format is the flat JSON Schema layout:
+// { kind, filename?, text?, body_bytes?, blob_ref?, call_id?, expires_at?, act? }.
+// UnmarshalJSON accepts both canonical flat fields and legacy nested
+// { body: { type: "text"|"inline"|"blob", ... } } payloads.
+type DeliveryPayload struct {
+	Kind      string      `json:"kind"`
+	Filename  string      `json:"filename,omitempty"`
+	Text      string      `json:"text,omitempty"`
+	BodyBytes string      `json:"body_bytes,omitempty"`
+	BlobRef   *BlobRef    `json:"blob_ref,omitempty"`
+	CallID    string      `json:"call_id,omitempty"`
+	ExpiresAt *int64      `json:"expires_at,omitempty"`
+	Act       *ActorClaim `json:"act,omitempty"`
+}
+
+func (p *DeliveryPayload) UnmarshalJSON(data []byte) error {
+	type flatAlias DeliveryPayload
+	type legacyBody struct {
+		Type     string   `json:"type"`
+		Text     string   `json:"text,omitempty"`
+		BytesB64 string   `json:"bytes_b64,omitempty"`
+		BlobRef  *BlobRef `json:"blob_ref,omitempty"`
+	}
+	var raw struct {
+		flatAlias
+		Body *legacyBody `json:"body,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*p = DeliveryPayload(raw.flatAlias)
+	if raw.Body != nil {
+		switch raw.Body.Type {
+		case "text":
+			if p.Text == "" {
+				p.Text = raw.Body.Text
+			}
+		case "inline":
+			if p.BodyBytes == "" {
+				p.BodyBytes = raw.Body.BytesB64
+			}
+		case "blob":
+			if p.BlobRef == nil {
+				p.BlobRef = raw.Body.BlobRef
+			}
+		default:
+			if raw.Body.Text != "" && p.Text == "" {
+				p.Text = raw.Body.Text
+			}
+			if raw.Body.BytesB64 != "" && p.BodyBytes == "" {
+				p.BodyBytes = raw.Body.BytesB64
+			}
+			if raw.Body.BlobRef != nil && p.BlobRef == nil {
+				p.BlobRef = raw.Body.BlobRef
+			}
+		}
+	}
+	return nil
 }
 
 type ReceiptProof struct {
@@ -458,20 +594,19 @@ type AgentDelegationCredential struct {
 }
 
 type ApprovalAttestation struct {
-	Schema           string       `json:"schema"`
-	ApprovedBy       string       `json:"approved_by"`
-	RecipientDID     string       `json:"recipient_did"`
-	DocSHA256        string       `json:"doc_sha256"`
-	DelegationDigest string       `json:"delegation_digest"`
-	ApprovedAt       int64        `json:"approved_at"`
-	Proof            ReceiptProof `json:"proof"`
+	Schema           string `json:"schema"`
+	ApprovedByDID    string `json:"approved_by_did"`
+	RecipientDID     string `json:"recipient_did"`
+	DocSHA256        string `json:"doc_sha256"`
+	DelegationDigest string `json:"delegation_digest"`
+	ApprovedAt       int64  `json:"approved_at"`
+	Proof            string `json:"proof"`
 }
 
 type ActorRuntimeMeta struct {
-	Protocol string `json:"protocol,omitempty"`
-	Client   string `json:"client,omitempty"`
-	Skill    string `json:"skill,omitempty"`
-	TaskID   string `json:"task_id,omitempty"`
+	Client string `json:"client,omitempty"`
+	Skill  string `json:"skill,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
 }
 
 type ActorClaim struct {
@@ -486,21 +621,22 @@ type ActorClaim struct {
 }
 
 type OrgOpenAuditEntryV2 struct {
-	Schema           string       `json:"schema"`
-	Seq              int64        `json:"seq"`
-	PrevEntryHash    string       `json:"prev_entry_hash"`
-	Action           string       `json:"action"`
-	EnvelopeID       string       `json:"envelope_id"`
-	DocID            string       `json:"doc_id"`
-	RecipientDID     string       `json:"recipient_did"`
-	OpenedByDID      string       `json:"opened_by_did"`
-	OpenedByKID      string       `json:"opened_by_kid"`
-	OnBehalfOfDID    string       `json:"on_behalf_of_did"`
-	ActorType        string       `json:"actor_type"`
-	DelegationDigest string       `json:"delegation_digest,omitempty"`
-	TaskID           string       `json:"task_id,omitempty"`
-	OpenedAt         int64        `json:"opened_at"`
-	Proof            ReceiptProof `json:"proof"`
+	Schema           string `json:"schema"`
+	Seq              int64  `json:"seq"`
+	PrevEntryHash    string `json:"prev_entry_hash"`
+	Action           string `json:"action"`
+	EnvelopeID       string `json:"envelope_id,omitempty"`
+	DocID            string `json:"doc_id,omitempty"`
+	RecipientDID     string `json:"recipient_did"`
+	OpenedByDID      string `json:"opened_by_did"`
+	OpenedByKID      string `json:"opened_by_kid"`
+	OnBehalfOfDID    string `json:"on_behalf_of_did"`
+	ActorType        string `json:"actor_type"`
+	DelegationDigest string `json:"delegation_digest,omitempty"`
+	TaskID           string `json:"task_id,omitempty"`
+	Detail           string `json:"detail,omitempty"`
+	OpenedAt         int64  `json:"opened_at"`
+	Proof            string `json:"proof"`
 }
 
 type DelegatedSessionInfo struct {

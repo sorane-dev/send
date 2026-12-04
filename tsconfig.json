@@ -4,10 +4,11 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
     "strict": true,
     "skipLibCheck": true,
     "noEmitOnError": true
   },
-  "include": ["protocol/*.ts", "worker/*.ts", "mcp/*.ts", "deploy/firebase/*.ts"],
+  "include": ["protocol/*.ts", "worker/*.ts", "mcp/*.ts"],
   "exclude": ["worker/index.ts"]
 }

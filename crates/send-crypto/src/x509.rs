@@ -427,6 +427,7 @@ pub fn verify_x5chain_and_extract_leaf_p256_jwk(
 
 // ---------- Minimal DER encoder helpers (primarily for tests & fixtures) ----------
 
+#[cfg(any(test, debug_assertions, feature = "test-certs"))]
 fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 6);
     out.push(tag);
@@ -450,6 +451,7 @@ fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(test, debug_assertions, feature = "test-certs"))]
 fn der_name_cn(cn: &str) -> Vec<u8> {
     // OID 2.5.4.3 (commonName)
     let oid = der_wrap(0x06, &[0x55, 0x04, 0x03]);
@@ -459,7 +461,10 @@ fn der_name_cn(cn: &str) -> Vec<u8> {
     der_wrap(0x30, &rdn)
 }
 
-/// Issues a minimal valid X.509v3 ECDSA-P256-SHA256 certificate (for IACA/DS testing).
+/// Issues a minimal valid X.509v3 ECDSA-P256-SHA256 certificate (for IACA/DS testing only).
+/// Excluded from production release builds unless the `test-certs` feature is explicitly enabled.
+#[cfg(any(test, debug_assertions, feature = "test-certs"))]
+#[doc(hidden)]
 pub fn issue_test_p256_x509_cert(
     subject_cn: &str,
     issuer_cn: &str,

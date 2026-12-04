@@ -54,22 +54,30 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 
 | 実装 | パス | 範囲 |
 | :--- | :--- | :--- |
-| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/firebase`](../deploy/firebase) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・Firestore KVS・Cloudflare Worker/DO/R2・Firebase アダプター |
-| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite & Firestore KVS リレー（TEE 基盤含む）、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` 含む）、UniFFI バインディング |
+| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/container/`](../deploy/container) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・5 クラウドステートレス KVS（Firestore・DynamoDB・Valkey・OCI NoSQL・Cosmos DB）・Cloudflare Worker/DO/R2 |
+| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite & 5 クラウドステートレス KVS リレー（TS/OpenAPI フルパリティ：サーバー側 S3 Multipart・`/storage/buckets` CRUD・SD-JWT OID4VP 検証・`/accounts/*`・CORS・フォールバック Blob SHA-256 検証・TEE 基盤）、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` / `x509`）、UniFFI バインディング |
 | **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph、Profile E 代理委任 |
 | **Android / Kotlin SDK・アプリ** | [`sdk/android/`](../sdk/android) | Kotlin/Coroutines SDK、Compose アプリ、NFC IC 書類/旅券読取、Passkey PRF Vault、OID4VP/DC API、Social Graph、Profile E HITL |
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
 | **Web PWA** | [`site/app/`](../site/app/index.html) | `dist/app/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル） |
 | **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー、委任管理 CLI、7 種の運用 Skill |
-| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 14 モジュール（`SocialGraph.lean` の 25 定理を含む zero-`sorry` 証明） |
+| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 14 モジュール（`SocialGraph.lean` の 25 定理および `KvsStateless.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
 
 ---
 
 ## 検証済みの範囲
 
-- Lean 4 により 14 モジュールで主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・Dolev-Yao 攻撃者耐性・チャンク AEAD・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理）をモデル上で機械検証しています。
+- Lean 4 により **14 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` のアルゴリズムライフサイクルと Fire Drill）をモデル上で機械検証しています。
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
+
+## プロジェクトメトリクス
+
+実装コード・テストコードの規模推移と、Rust / TypeScript (Node.js) / Go のテストカバレッジを定点観測しています。計測範囲や更新手順の詳細は [計測スコープ](../metrics/README.md) および [直接依存インベントリー](../metrics/dependency-inventory.md) を参照してください。
+
+![コード規模推移（実装コード・テストコード）](../metrics/code-size.svg)
+
+![テストカバレッジ推移（Rust / TS・JS / Go）](../metrics/coverage.svg)
 
 ## 設計書・仕様一覧
 
@@ -79,7 +87,7 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 - [DID 名前解決設計書](design/did-name-resolution-ja.md)
 - [KVS バックエンド・Immutable コンテナ・Confidential Computing](design/kvs-stateless-containers-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
-- [OID4VP / ISO 18013-5 mdoc & Digital Credentials API（英語）](design/oid4vp-mdoc-dc-api.md)
+- [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](design/oid4vp-mdoc-dc-api.md)
 - [エージェント委任・CLI・MCP・Skills 設計書](design/agent-delegation-and-mcp-ja.md)
 - [Relay OpenAPI 3.1](schemas/delivery-relay-v1.openapi.json) · [Protocol JSON Schema](schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 形式検証スイート](formal/delivery/README-ja.md)

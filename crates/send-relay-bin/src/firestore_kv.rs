@@ -184,6 +184,7 @@ impl FirestoreRestKvBackend {
     pub fn new(config: FirestoreRestKvConfig) -> Result<Self, StoreError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let docs_parent = format!(
@@ -560,93 +561,118 @@ impl KvBackend for FirestoreRestKvBackend {
         opts: &KvRangeOptions,
         now_ms: u64,
     ) -> Result<Vec<KvItem>, StoreError> {
-        let mut filters = vec![json!({
-            "fieldFilter": {
-                "field": { "fieldPath": "pk" },
-                "op": "EQUAL",
-                "value": { "stringValue": pk }
-            }
-        })];
-        if let Some(ref gte) = opts.gte_sk {
-            filters.push(json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "sk" },
-                    "op": "GREATER_THAN_OR_EQUAL",
-                    "value": { "stringValue": gte }
-                }
-            }));
-        }
-        if let Some(ref gt) = opts.gt_sk {
-            filters.push(json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "sk" },
-                    "op": "GREATER_THAN",
-                    "value": { "stringValue": gt }
-                }
-            }));
-        }
-        if let Some(ref lte) = opts.lte_sk {
-            filters.push(json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "sk" },
-                    "op": "LESS_THAN_OR_EQUAL",
-                    "value": { "stringValue": lte }
-                }
-            }));
-        }
-        let where_clause = if filters.len() == 1 {
-            filters.remove(0)
-        } else {
-            json!({ "compositeFilter": { "op": "AND", "filters": filters } })
-        };
         let direction = if opts.ascending {
             "ASCENDING"
         } else {
             "DESCENDING"
         };
         let fetch_limit = opts.limit.saturating_mul(2).clamp(opts.limit, 512);
-        let mut req = self
-            .client
-            .post(format!("{}/{}:runQuery", self.api_base, self.docs_parent))
-            .json(&json!({
-                "structuredQuery": {
-                    "from": [{ "collectionId": self.collection }],
-                    "where": where_clause,
-                    "orderBy": [{ "field": { "fieldPath": "sk" }, "direction": direction }],
-                    "limit": fetch_limit
-                }
-            }));
-        if let Some(tok) = self.bearer_token().await? {
-            req = req.bearer_auth(tok);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if !res.status().is_success() {
-            let status = res.status();
-            let text = res.text().await.unwrap_or_default();
-            return Err(StoreError::Internal(format!(
-                "Firestore runQuery failed ({status}): {text}"
-            )));
-        }
-        let rows: Value = res
-            .json()
-            .await
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
         let mut out = Vec::new();
-        if let Some(arr) = rows.as_array() {
-            for row in arr {
-                if let Some(doc) = row.get("document")
-                    && let Some(item) = decode_doc(doc)
-                    && !is_expired(&item, now_ms)
-                {
-                    out.push(item);
-                    if out.len() >= opts.limit {
-                        break;
+        let mut cursor_sk: Option<String> = None;
+
+        for _ in 0..16 {
+            if out.len() >= opts.limit {
+                break;
+            }
+            let mut filters = vec![json!({
+                "fieldFilter": {
+                    "field": { "fieldPath": "pk" },
+                    "op": "EQUAL",
+                    "value": { "stringValue": pk }
+                }
+            })];
+            if let Some(ref gte) = opts.gte_sk {
+                filters.push(json!({
+                    "fieldFilter": {
+                        "field": { "fieldPath": "sk" },
+                        "op": "GREATER_THAN_OR_EQUAL",
+                        "value": { "stringValue": gte }
+                    }
+                }));
+            }
+            if let Some(ref gt) = opts.gt_sk {
+                filters.push(json!({
+                    "fieldFilter": {
+                        "field": { "fieldPath": "sk" },
+                        "op": "GREATER_THAN",
+                        "value": { "stringValue": gt }
+                    }
+                }));
+            }
+            if let Some(ref lte) = opts.lte_sk {
+                filters.push(json!({
+                    "fieldFilter": {
+                        "field": { "fieldPath": "sk" },
+                        "op": "LESS_THAN_OR_EQUAL",
+                        "value": { "stringValue": lte }
+                    }
+                }));
+            }
+            if let Some(ref cur) = cursor_sk {
+                filters.push(json!({
+                    "fieldFilter": {
+                        "field": { "fieldPath": "sk" },
+                        "op": if opts.ascending { "GREATER_THAN" } else { "LESS_THAN" },
+                        "value": { "stringValue": cur }
+                    }
+                }));
+            }
+            let where_clause = if filters.len() == 1 {
+                filters.remove(0)
+            } else {
+                json!({ "compositeFilter": { "op": "AND", "filters": filters } })
+            };
+            let mut req = self
+                .client
+                .post(format!("{}/{}:runQuery", self.api_base, self.docs_parent))
+                .json(&json!({
+                    "structuredQuery": {
+                        "from": [{ "collectionId": self.collection }],
+                        "where": where_clause,
+                        "orderBy": [{ "field": { "fieldPath": "sk" }, "direction": direction }],
+                        "limit": fetch_limit
+                    }
+                }));
+            if let Some(tok) = self.bearer_token().await? {
+                req = req.bearer_auth(tok);
+            }
+            let res = req
+                .send()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            if !res.status().is_success() {
+                let status = res.status();
+                let text = res.text().await.unwrap_or_default();
+                return Err(StoreError::Internal(format!(
+                    "Firestore runQuery failed ({status}): {text}"
+                )));
+            }
+            let rows: Value = res
+                .json()
+                .await
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let mut doc_count = 0usize;
+            let mut last_seen_sk: Option<String> = None;
+            if let Some(arr) = rows.as_array() {
+                for row in arr {
+                    if let Some(doc) = row.get("document")
+                        && let Some(item) = decode_doc(doc)
+                    {
+                        doc_count += 1;
+                        last_seen_sk = Some(item.sk.clone());
+                        if !is_expired(&item, now_ms) {
+                            out.push(item);
+                            if out.len() >= opts.limit {
+                                break;
+                            }
+                        }
                     }
                 }
             }
+            if doc_count < fetch_limit || last_seen_sk.is_none() {
+                break;
+            }
+            cursor_sk = last_seen_sk;
         }
         Ok(out)
     }

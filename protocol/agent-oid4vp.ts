@@ -6,7 +6,7 @@
 // - LLM PII vault redaction (Individual Number never enters LLM context)
 // - Holder-side incoming oid4vp.request triage & mobile wallet escalation
 
-import { base64UrlEncode, toArrayBuffer } from './cose-envelope.js';
+import { base64UrlDecode, base64UrlEncode, toArrayBuffer } from './cose-envelope.js';
 import { canonicalPublicP256Jwk, type P256PublicJwk } from './delivery-verify.js';
 import type { DelegationConstraints } from './agent-delegation.js';
 import {
@@ -338,4 +338,170 @@ export function triageIncomingOid4vpRequest(payload: unknown): Oid4vpHolderTriag
       action_hint: 'reject_policy_violation',
     };
   }
+}
+
+export interface VerifiedOid4vpRequestJwt {
+  clientId: string;
+  nonce: string;
+  dcqlQueryJson: string;
+  statutoryBasis?: StatutoryBasis;
+  signerPublicJwk: P256PublicJwk;
+  iat: number;
+  exp: number;
+}
+
+/**
+ * Cryptographically verifies a signed OpenID4VP Request Object JWT (JAR, RFC 9101):
+ * checks `alg === 'ES256'`, `typ === 'oauth-authz-req+jwt'`, `iss === client_id`,
+ * expiration (`exp > nowSec`), optional expected clientId/nonce/signerPublicJwk, and ES256 signature.
+ */
+export async function verifyOid4vpRequestJwt(
+  signedRequestJwt: string,
+  options: {
+    expectedClientId?: string;
+    expectedNonce?: string;
+    expectedSignerPublicJwk?: P256PublicJwk;
+    nowSec?: number;
+  } = {},
+): Promise<VerifiedOid4vpRequestJwt> {
+  const parts = signedRequestJwt.trim().split('.');
+  if (parts.length !== 3) {
+    throw new Error('invalid_jar_jwt: malformed JWT structure');
+  }
+  const [hB64, pB64, sB64] = parts;
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(hB64))) as Record<string, unknown>;
+  if (header.alg !== 'ES256') {
+    throw new Error(`invalid_jar_jwt: unsupported alg ${String(header.alg)}`);
+  }
+  if (header.typ !== 'oauth-authz-req+jwt') {
+    throw new Error(`invalid_jar_jwt: invalid typ ${String(header.typ)}`);
+  }
+  const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(pB64))) as Record<string, unknown>;
+  const clientId = typeof claims.client_id === 'string' ? claims.client_id : '';
+  const iss = typeof claims.iss === 'string' ? claims.iss : '';
+  const nonce = typeof claims.nonce === 'string' ? claims.nonce : '';
+  const exp = typeof claims.exp === 'number' ? claims.exp : 0;
+  const iat = typeof claims.iat === 'number' ? claims.iat : 0;
+  if (!clientId || !iss || iss !== clientId) {
+    throw new Error('invalid_jar_jwt: iss and client_id must be non-empty and match');
+  }
+  if (options.expectedClientId && clientId !== options.expectedClientId) {
+    throw new Error('invalid_jar_jwt: client_id mismatch');
+  }
+  if (!nonce || (options.expectedNonce && nonce !== options.expectedNonce)) {
+    throw new Error('invalid_jar_jwt: nonce missing or mismatch');
+  }
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(exp) || exp <= nowSec) {
+    throw new Error('invalid_jar_jwt: request object expired');
+  }
+  if (iat > nowSec + 60) {
+    throw new Error('invalid_jar_jwt: iat is in the future');
+  }
+  if (!claims.dcql_query || typeof claims.dcql_query !== 'object') {
+    throw new Error('invalid_jar_jwt: missing dcql_query');
+  }
+
+  let verifyJwk: P256PublicJwk;
+  if (options.expectedSignerPublicJwk) {
+    verifyJwk = canonicalPublicP256Jwk(options.expectedSignerPublicJwk);
+    if (header.jwk && typeof header.jwk === 'object') {
+      const hdrJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
+      if (hdrJwk.x !== verifyJwk.x || hdrJwk.y !== verifyJwk.y) {
+        throw new Error('invalid_jar_jwt: header jwk does not match expected signer');
+      }
+    }
+  } else if (header.jwk && typeof header.jwk === 'object') {
+    verifyJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
+  } else {
+    throw new Error('invalid_jar_jwt: missing verification public key');
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    verifyJwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['verify'],
+  );
+  const sigBytes = base64UrlDecode(sB64);
+  const valid = await crypto.subtle.verify(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    cryptoKey,
+    toArrayBuffer(sigBytes),
+    toArrayBuffer(TE.encode(`${hB64}.${pB64}`)),
+  );
+  if (!valid) {
+    throw new Error('invalid_jar_jwt: ES256 signature verification failed');
+  }
+
+  const rawBasis = claims.statutory_basis as Record<string, unknown> | undefined;
+  const statutoryBasis: StatutoryBasis | undefined = rawBasis
+    ? {
+        law_name: String(rawBasis.law_name ?? ''),
+        provision: String(rawBasis.provision ?? ''),
+        purpose: String(rawBasis.purpose ?? ''),
+        authorized_verifier_id: String(rawBasis.authorized_verifier_id ?? ''),
+      }
+    : undefined;
+
+  return {
+    clientId,
+    nonce,
+    dcqlQueryJson: JSON.stringify(claims.dcql_query),
+    statutoryBasis,
+    signerPublicJwk: verifyJwk,
+    iat,
+    exp,
+  };
+}
+
+/**
+ * Cryptographically verified holder-side triage for incoming `oid4vp.request` envelopes.
+ * Verifies the ES256 JAR signature, expiry, client_id, nonce, and DCQL policy before allowing
+ * `is_signed_request = true` (required for statutory Individual Number requests).
+ */
+export async function triageIncomingOid4vpRequestStrict(
+  payload: unknown,
+  options: {
+    expectedSignerPublicJwk?: P256PublicJwk;
+    nowSec?: number;
+  } = {},
+): Promise<Oid4vpHolderTriageResult | null> {
+  const base = triageIncomingOid4vpRequest(payload);
+  if (!base || !base.policy_valid) return base;
+  const obj = payload as Record<string, unknown>;
+  const reqObj =
+    obj.body && typeof obj.body === 'object' ? (obj.body as Record<string, unknown>) : obj;
+  const signedJwt = (reqObj.signed_request_jwt ?? reqObj.signedRequestJwt) as string | undefined;
+  if (base.is_signed_request) {
+    try {
+      const verified = await verifyOid4vpRequestJwt(signedJwt ?? '', {
+        expectedClientId: base.client_id || undefined,
+        expectedNonce: typeof reqObj.nonce === 'string' ? reqObj.nonce : undefined,
+        expectedSignerPublicJwk: options.expectedSignerPublicJwk,
+        nowSec: options.nowSec,
+      });
+      const claims = validateAgentOid4vpDcqlPolicy(verified.dcqlQueryJson, {
+        isSignedRequest: true,
+        statutoryBasis: verified.statutoryBasis,
+      });
+      return {
+        ...base,
+        client_id: verified.clientId,
+        requested_claims: claims,
+        has_statutory_basis: Boolean(verified.statutoryBasis),
+      };
+    } catch (err) {
+      return {
+        ...base,
+        policy_valid: false,
+        is_signed_request: false,
+        rejection_reason: err instanceof Error ? err.message : String(err),
+        requested_claims: [],
+        action_hint: 'reject_policy_violation',
+      };
+    }
+  }
+  return base;
 }

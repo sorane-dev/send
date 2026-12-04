@@ -38,11 +38,15 @@ import {
 } from '../protocol/oid4vp-mdoc.js';
 import {
   computeP256JwkThumbprint,
+  signOid4vpRequestJwt,
   triageIncomingOid4vpRequest,
+  triageIncomingOid4vpRequestStrict,
   validateAgentOid4vpDcqlPolicy,
+  verifyOid4vpRequestJwt,
 } from '../protocol/agent-oid4vp.js';
 import { runSendCli } from '../mcp/cli.js';
 import {
+  loadAgentProfile,
   loadIsolatedPiiRecord,
   saveAgentProfile,
   verifyProfileAuditChain,
@@ -480,6 +484,28 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
       ephPubJwk,
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(excessCbor)] } })),
     );
+    // Caller-supplied trusted_iaca_pems alone MUST be rejected when profile has no pinned roots
+    const unpinnedVerify = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 45,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          actual_sender_did: holder.did,
+          credential_json: JSON.stringify({ data: { response: excessJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.equal(unpinnedVerify.result.isError, true);
+    assert.match(unpinnedVerify.result.content[0].text, /missing_issuer_trust_anchor/);
+
+    // Configure trusted IACA root in the agent profile (trusted out-of-band anchor)
+    const kycProfile = loadAgentProfile('kyc-bot', dir);
+    saveAgentProfile({ ...kycProfile, trustedIacaPems: [pki.rootCertPem] }, dir);
+
     const excessVerify = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 5,
@@ -490,7 +516,6 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: excessJwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
         },
       },
     });
@@ -513,7 +538,8 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(validCbor)] } })),
     );
 
-    // Untrusted rogue IACA root PEM MUST fail PKIX check (before consuming session)
+    // Untrusted rogue IACA root PEM configured in profile MUST fail PKIX check (before consuming session)
+    saveAgentProfile({ ...kycProfile, trustedIacaPems: [pki.rogueRootPem] }, dir);
     const untrustedResp = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 6,
@@ -524,12 +550,14 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
-          trusted_iaca_pems: [pki.rogueRootPem],
         },
       },
     });
     assert.ok(untrustedResp.error);
     assert.match(untrustedResp.error.message, /x5chain_untrusted_root/);
+
+    // Restore valid pinned IACA root in profile
+    saveAgentProfile({ ...kycProfile, trustedIacaPems: [pki.rootCertPem] }, dir);
 
     // Wrong actual_sender_did MUST fail holder binding check
     const wrongHolderResp = await mcp.handleMessage({
@@ -542,7 +570,6 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
           session_id: created.session_id,
           actual_sender_did: 'did:jwk:attacker',
           credential_json: JSON.stringify({ data: { response: validJwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
         },
       },
     });
@@ -560,7 +587,6 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
         },
       },
     });
@@ -582,7 +608,6 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
         },
       },
     });
@@ -695,6 +720,9 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(mdocCbor)] } })),
     );
 
+    const taxProfile = loadAgentProfile('tax-bot', dir);
+    saveAgentProfile({ ...taxProfile, trustedIacaPems: [pki.rootCertPem] }, dir);
+
     const verifyResp = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 3,
@@ -705,7 +733,6 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: jwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
         },
       },
     });
@@ -878,6 +905,7 @@ test('Holder-side send_open_envelope attaches oid4vp_triage and escalates to mob
 
 test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, and unified x5chain CA check', async () => {
   const dir = createTempDir();
+  const workDir = createTempDir();
   try {
     await runSendCli(['principal', 'init', '--name', 'corp-root', '--relay', 'https://relay.test'], dir);
     await runSendCli(['agent', 'init', '--profile', 'blob-bot', '--relay', 'https://relay.test'], dir);
@@ -925,7 +953,7 @@ test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, a
       return new Response('not found', { status: 404 });
     };
 
-    const mcp = createSendMcpHandler({ profileName: 'blob-bot', baseDir: dir, fetchImpl: mockFetch });
+    const mcp = createSendMcpHandler({ profileName: 'blob-bot', baseDir: dir, fileRoot: workDir, fetchImpl: mockFetch });
 
     // 1. tools/list exposes send_upload_blob and send_download_blob when granted
     const listResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
@@ -933,9 +961,25 @@ test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, a
     assert.ok(toolNames.includes('send_upload_blob'));
     assert.ok(toolNames.includes('send_download_blob'));
 
+    // 1b. Attempting to exfiltrate agent private key from baseDir MUST be blocked by file sandbox
+    const exfilResp = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 15,
+      method: 'tools/call',
+      params: {
+        name: 'send_upload_blob',
+        arguments: {
+          file_path: join(dir, 'agents', 'blob-bot', 'agent.key.json'),
+          doc_id: 'doc-exfil',
+        },
+      },
+    });
+    assert.equal(exfilResp.result.isError, true);
+    assert.match(exfilResp.result.content[0].text, /path_access_denied/);
+
     // 2. Upload multi-chunk file via send_upload_blob
-    const inputPath = join(dir, 'report.bin');
-    const outputPath = join(dir, 'downloaded.bin');
+    const inputPath = join(workDir, 'report.bin');
+    const outputPath = join(workDir, 'downloaded.bin');
     const payloadBytes = new Uint8Array(20_000);
     for (let i = 0; i < payloadBytes.length; i++) payloadBytes[i] = (i * 31 + 17) & 0xff;
     writeFileSync(inputPath, payloadBytes);
@@ -1013,7 +1057,7 @@ test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, a
         arguments: {
           blob_ref: { ...up.blob_ref, blob_url: 'https://cdn.example.jp/blob.bin' },
           doc_id: 'doc-blob-e2e',
-          output_path: join(dir, 'blocked.bin'),
+          output_path: join(workDir, 'blocked.bin'),
         },
       },
     });
@@ -1030,7 +1074,7 @@ test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, a
           blob_ref: { ...up.blob_ref, blob_url: 'https://169.254.169.254/latest/meta-data' },
           doc_id: 'doc-blob-e2e',
           sender_trust_level: 'vc_attested',
-          output_path: join(dir, 'blocked2.bin'),
+          output_path: join(workDir, 'blocked2.bin'),
         },
       },
     });
@@ -1062,5 +1106,98 @@ test('MCP E2E: send_upload_blob / send_download_blob chunked AEAD, SSRF guard, a
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true });
   }
+});
+
+test('OID4VP JAR cryptographic verification (verifyOid4vpRequestJwt & triageIncomingOid4vpRequestStrict)', async () => {
+  const verifier = await generateSigningKeyPair();
+  const ephemeral = await generateSigningKeyPair();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const dcqlQueryJson = JSON.stringify({
+    credentials: [
+      {
+        id: 'mdl',
+        format: 'mso_mdoc',
+        meta: { doctype_value: 'org.iso.18013.5.1.mDL' },
+        claims: [{ path: ['org.iso.18013.5.1', 'age_over_20'] }],
+      },
+    ],
+  });
+
+  const jwt = await signOid4vpRequestJwt({
+    signerPrivateJwk: verifier.privateJwk,
+    signerPublicJwk: verifier.publicJwk,
+    clientId: 'web-origin:https://verifier.example.jp',
+    nonce: 'bound-nonce-strict-1',
+    dcqlQueryJson,
+    ephemeralPublicJwk: ephemeral.publicJwk,
+    iatSec: nowSec - 5,
+    expSec: nowSec + 300,
+  });
+
+  const verified = await verifyOid4vpRequestJwt(jwt, {
+    expectedClientId: 'web-origin:https://verifier.example.jp',
+    expectedNonce: 'bound-nonce-strict-1',
+    expectedSignerPublicJwk: verifier.publicJwk,
+    nowSec,
+  });
+  assert.equal(verified.clientId, 'web-origin:https://verifier.example.jp');
+  assert.equal(verified.nonce, 'bound-nonce-strict-1');
+
+  // Strict triage passes with valid signed JWT
+  const okTriage = await triageIncomingOid4vpRequestStrict(
+    {
+      kind: 'oid4vp.request',
+      protocol: 'openid4vp-v1-signed',
+      client_id: 'web-origin:https://verifier.example.jp',
+      nonce: 'bound-nonce-strict-1',
+      signed_request_jwt: jwt,
+      dcql_query_json: dcqlQueryJson,
+    },
+    { expectedSignerPublicJwk: verifier.publicJwk, nowSec },
+  );
+  assert.ok(okTriage);
+  assert.equal(okTriage.policy_valid, true);
+  assert.equal(okTriage.action_hint, 'escalate_to_mobile_digital_credentials_api');
+
+  // Tampered signature MUST be rejected
+  const parts = jwt.split('.');
+  const tamperedJwt = `${parts[0]}.${parts[1]}.${parts[2].slice(0, -4)}AAAA`;
+  const tamperedTriage = await triageIncomingOid4vpRequestStrict(
+    {
+      kind: 'oid4vp.request',
+      protocol: 'openid4vp-v1-signed',
+      client_id: 'web-origin:https://verifier.example.jp',
+      nonce: 'bound-nonce-strict-1',
+      signed_request_jwt: tamperedJwt,
+      dcql_query_json: dcqlQueryJson,
+    },
+    { expectedSignerPublicJwk: verifier.publicJwk, nowSec },
+  );
+  assert.ok(tamperedTriage);
+  assert.equal(tamperedTriage.policy_valid, false);
+  assert.equal(tamperedTriage.action_hint, 'reject_policy_violation');
+
+  // Expired JWT MUST be rejected
+  await assert.rejects(
+    () =>
+      verifyOid4vpRequestJwt(jwt, {
+        expectedClientId: 'web-origin:https://verifier.example.jp',
+        expectedSignerPublicJwk: verifier.publicJwk,
+        nowSec: nowSec + 1000,
+      }),
+    /expired/i,
+  );
+
+  // client_id mismatch MUST be rejected
+  await assert.rejects(
+    () =>
+      verifyOid4vpRequestJwt(jwt, {
+        expectedClientId: 'web-origin:https://evil.example',
+        expectedSignerPublicJwk: verifier.publicJwk,
+        nowSec,
+      }),
+    /client_id mismatch/i,
+  );
 });

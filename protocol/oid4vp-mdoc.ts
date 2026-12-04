@@ -81,16 +81,26 @@ export function validateStatutoryBasis(basis: StatutoryBasis): void {
 }
 
 export function isIndividualNumberClaim(claimName: string): boolean {
-  const norm = claimName.trim().toLowerCase().replace(/[-.]/g, '_');
-  const leaf = norm.includes(':') ? norm.slice(norm.lastIndexOf(':') + 1) : norm;
+  const trimmed = claimName.trim();
+  if (trimmed.includes('個人番号') || trimmed.includes('マイナンバー')) {
+    return true;
+  }
+  const snake = trimmed.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/[-.]/g, '_');
+  const leaf = snake.includes(':') ? snake.slice(snake.lastIndexOf(':') + 1) : snake;
+  const compact = leaf.replace(/_/g, '');
   return (
     leaf === 'individual_number' ||
     leaf === 'my_number' ||
-    leaf === 'mynumber' ||
     leaf === 'personal_number' ||
     leaf === 'kojin_bango' ||
+    compact === 'individualnumber' ||
+    compact === 'mynumber' ||
+    compact === 'personalnumber' ||
+    compact === 'kojinbango' ||
     leaf.endsWith('_individual_number') ||
-    leaf.endsWith('_my_number')
+    leaf.endsWith('_my_number') ||
+    leaf.endsWith('_personal_number') ||
+    leaf.endsWith('_kojin_bango')
   );
 }
 
@@ -140,11 +150,15 @@ export function validateDcqlPolicy(
       if (!Array.isArray(c.path) || c.path.length < 2) {
         throw new Error('mdoc dcql claim path must contain [namespace, claim_name]');
       }
-      const [ns, name] = c.path;
-      if (typeof ns !== 'string' || typeof name !== 'string') {
-        throw new Error('dcql claim path entries must be strings');
+      if (!c.path.every((seg) => typeof seg === 'string' && seg.trim().length > 0)) {
+        throw new Error('dcql claim path entries must be non-empty strings');
       }
-      if (isIndividualNumberClaim(name)) {
+      const pathStrs = c.path as string[];
+      if (pathStrs.some((seg) => seg.includes('*'))) {
+        throw new Error('Wildcard claims are forbidden in strict DCQL queries');
+      }
+      const [ns, name] = pathStrs;
+      if (pathStrs.some((seg) => isIndividualNumberClaim(seg))) {
         if (!isSignedRequest) {
           throw new Error('individual_number cannot be requested in an unsigned OID4VP request');
         }
@@ -399,7 +413,10 @@ export async function decryptJweCompactEcdhEs(
 ): Promise<Uint8Array> {
   const parts = jweCompact.split('.');
   if (parts.length !== 5) throw new Error('Expected 5-part compact JWE');
-  const [protectedB64, , ivB64, ctB64, tagB64] = parts;
+  const [protectedB64, encKeyB64, ivB64, ctB64, tagB64] = parts;
+  if (encKeyB64 !== '') {
+    throw new Error('ECDH-ES direct JWE must have empty encrypted key segment');
+  }
   const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(protectedB64))) as {
     alg?: string;
     enc?: string;
@@ -410,7 +427,9 @@ export async function decryptJweCompactEcdhEs(
   if (header.alg !== 'ECDH-ES') throw new Error(`Unsupported JWE alg: ${header.alg}`);
   const keyLenBits = header.enc === 'A128GCM' ? 128 : header.enc === 'A256GCM' ? 256 : 0;
   if (!keyLenBits) throw new Error(`Unsupported JWE enc: ${header.enc}`);
-  if (!header.epk?.x || !header.epk?.y) throw new Error('Missing JWE epk');
+  if (header.epk?.kty !== 'EC' || header.epk?.crv !== 'P-256' || !header.epk?.x || !header.epk?.y) {
+    throw new Error('Missing or invalid JWE P-256 epk');
+  }
 
   const privKey = await crypto.subtle.importKey(
     'jwk',
@@ -499,7 +518,10 @@ function readDerTlv(buf: Uint8Array, offset: number): DerTlv {
       throw new Error('Invalid DER length');
     }
     len = 0;
-    for (let i = 0; i < octets; i++) len = (len << 8) | buf[offset + 2 + i];
+    for (let i = 0; i < octets; i++) {
+      len = len * 256 + buf[offset + 2 + i];
+      if (len > buf.length) throw new Error('DER TLV extends past buffer');
+    }
     if (len < 128) throw new Error('Non-canonical DER length');
     hdrLen = 2 + octets;
   }
@@ -540,12 +562,18 @@ function parseAsn1TimeToUnix(tlv: DerTlv): number {
 
 function derEcdsaSigToRaw64(derSig: Uint8Array): Uint8Array {
   const seq = expectDerTlv(derSig, 0, 0x30);
+  if (seq.next !== derSig.length) throw new Error('Trailing bytes after DER ECDSA signature');
   const rTlv = expectDerTlv(seq.value, 0, 0x02);
   const sTlv = expectDerTlv(seq.value, rTlv.next, 0x02);
+  if (sTlv.next !== seq.value.length) throw new Error('Trailing bytes inside DER ECDSA signature');
   const toFixed32 = (v: Uint8Array): Uint8Array => {
-    let start = 0;
-    while (start < v.length && v[start] === 0) start++;
-    const trimmed = v.slice(start);
+    if (v.length === 0 || (v[0] & 0x80) !== 0) {
+      throw new Error('Invalid negative or empty ASN.1 ECDSA integer');
+    }
+    if (v.length > 1 && v[0] === 0 && (v[1] & 0x80) === 0) {
+      throw new Error('Non-minimal DER ASN.1 integer padding');
+    }
+    const trimmed = v[0] === 0 ? v.slice(1) : v;
     if (trimmed.length > 32) throw new Error('ECDSA integer exceeds 32 bytes');
     const out = new Uint8Array(32);
     out.set(trimmed, 32 - trimmed.length);
@@ -815,10 +843,13 @@ async function verifyCoseSign1Array(
   if (protMap.get(1) !== -7) throw new Error('Only ES256 (alg -7) COSE_Sign1 is supported');
 
   let payloadBytes: Uint8Array;
-  if (payloadVal instanceof Uint8Array) {
-    payloadBytes = payloadVal;
-  } else if (payloadVal === null && detachedPayload) {
+  if (detachedPayload !== null) {
+    if (payloadVal !== null) {
+      throw new Error('COSE_Sign1 must have null payload when detached payload is required');
+    }
     payloadBytes = detachedPayload;
+  } else if (payloadVal instanceof Uint8Array) {
+    payloadBytes = payloadVal;
   } else {
     throw new Error('COSE_Sign1 missing payload');
   }
@@ -897,6 +928,10 @@ export async function verifyMdocDeviceResponse(
       'MobileSecurityObject',
     );
     if (msoMap.get('docType') !== docType) throw new Error('MSO docType mismatch');
+    const digestAlg = msoMap.get('digestAlgorithm');
+    if (digestAlg !== undefined && digestAlg !== 'SHA-256') {
+      throw new Error(`Unsupported MSO digestAlgorithm: ${String(digestAlg)}`);
+    }
 
     const valueDigests = asMap(msoMap.get('valueDigests'), 'MSO valueDigests');
     const claims: Record<string, Record<string, unknown>> = {};
@@ -923,6 +958,9 @@ export async function verifyMdocDeviceResponse(
             !bytesEqual(computedDigest, expectedDigest)
           ) {
             throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${String(elemId)}`);
+          }
+          if (Object.prototype.hasOwnProperty.call(nsClaims, elemId)) {
+            throw new Error(`Duplicate IssuerSignedItem elementIdentifier: ${ns}:${elemId}`);
           }
           nsClaims[elemId] = itemMap.get('elementValue');
         }
@@ -977,8 +1015,18 @@ export async function verifyMdocDeviceResponseStrict(
   const docs = await verifyMdocDeviceResponse(deviceResponseCbor, sessionTranscriptCbor, issuerPublicJwk);
   for (const doc of docs) {
     if (options.nowRfc3339) {
-      if (doc.valid_from && options.nowRfc3339 < doc.valid_from) throw new Error('mdoc not yet valid');
-      if (doc.valid_until && options.nowRfc3339 > doc.valid_until) throw new Error('mdoc expired');
+      const nowMs = Date.parse(options.nowRfc3339);
+      if (!Number.isFinite(nowMs)) throw new Error('Invalid nowRfc3339 timestamp');
+      if (!doc.valid_from || !doc.valid_until) {
+        throw new Error('mdoc missing required validityInfo validFrom/validUntil');
+      }
+      const fromMs = Date.parse(doc.valid_from);
+      const untilMs = Date.parse(doc.valid_until);
+      if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
+        throw new Error('mdoc contains malformed RFC3339 validityInfo timestamps');
+      }
+      if (nowMs < fromMs) throw new Error('mdoc not yet valid');
+      if (nowMs > untilMs) throw new Error('mdoc expired');
     }
     if (options.allowedClaims) {
       for (const [ns, items] of Object.entries(doc.claims)) {
@@ -1125,12 +1173,49 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
 // 6. W3C Digital Credentials API Bridge (Browser / PWA)
 // ============================================================================
 
+export function inspectSignedOid4vpRequestJwt(jwt: string): {
+  header: Record<string, unknown>;
+  payload: Record<string, unknown>;
+} {
+  const parts = jwt.trim().split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new Error('Malformed OID4VP signed_request_jwt: expected 3-part compact JWS');
+  }
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0]))) as Record<string, unknown>;
+  const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1]))) as Record<string, unknown>;
+  if (header.alg !== 'ES256') {
+    throw new Error(`Unsupported OID4VP JAR alg: ${String(header.alg)}`);
+  }
+  if (!payload || typeof payload !== 'object' || !payload.dcql_query) {
+    throw new Error('OID4VP signed_request_jwt missing dcql_query claim');
+  }
+  return { header, payload };
+}
+
 export function buildDigitalCredentialRequest(req: Oid4vpRequestPayload): {
   requests: Array<{ protocol: string; data: Record<string, unknown> }>;
 } {
-  const isSigned =
-    req.protocol === 'openid4vp-v1-signed' && Boolean(req.signed_request_jwt?.trim());
-  validateDcqlPolicy(req.dcql_query_json, isSigned, req.statutory_basis);
+  const hasJar = Boolean(req.signed_request_jwt?.trim());
+  const isSigned = req.protocol === 'openid4vp-v1-signed' && hasJar;
+  const outerClaims = validateDcqlPolicy(req.dcql_query_json, isSigned, req.statutory_basis);
+
+  if (hasJar) {
+    const { payload } = inspectSignedOid4vpRequestJwt(req.signed_request_jwt!);
+    const innerDcqlJson = JSON.stringify(payload.dcql_query);
+    const innerClaims = validateDcqlPolicy(innerDcqlJson, isSigned, req.statutory_basis);
+    if (
+      innerClaims.length !== outerClaims.length
+      || innerClaims.some((c, i) => c.namespace !== outerClaims[i].namespace || c.claim_name !== outerClaims[i].claim_name)
+    ) {
+      throw new Error('OID4VP signed_request_jwt inner dcql_query does not match outer dcql_query_json');
+    }
+    if (typeof payload.nonce === 'string' && payload.nonce !== req.nonce) {
+      throw new Error('OID4VP signed_request_jwt nonce mismatch');
+    }
+    if (typeof payload.client_id === 'string' && payload.client_id !== req.client_id) {
+      throw new Error('OID4VP signed_request_jwt client_id mismatch');
+    }
+  }
 
   const data: Record<string, unknown> = req.signed_request_jwt
     ? { request: req.signed_request_jwt }

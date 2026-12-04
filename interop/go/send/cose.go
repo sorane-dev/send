@@ -13,6 +13,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +92,7 @@ func (k *ES256SigningKey) PrivateJWKMap() map[string]any {
 }
 
 // ES256SigningKeyFromJWK loads a P-256 signing keypair from a JWK containing x, y, d.
+// It validates 0 < d < N, verifies (x, y) is on P-256, and confirms (x, y) == d * G.
 func ES256SigningKeyFromJWK(jwk map[string]any) (*ES256SigningKey, error) {
 	kty, _ := jwk["kty"].(string)
 	crv, _ := jwk["crv"].(string)
@@ -112,7 +114,19 @@ func ES256SigningKeyFromJWK(jwk map[string]any) (*ES256SigningKey, error) {
 	if err != nil || len(db) != 32 {
 		return nil, ErrInvalidJWK
 	}
-	// Validate the point lies on P-256 via crypto/ecdh.
+	defer clear(db)
+
+	dInt := new(big.Int).SetBytes(db)
+	if dInt.Sign() <= 0 || dInt.Cmp(elliptic.P256().Params().N) >= 0 {
+		return nil, fmt.Errorf("%w: private scalar d out of range (0 < d < N)", ErrInvalidJWK)
+	}
+	// Validate scalar via crypto/ecdh and derive d * G in constant time.
+	ecdhPriv, err := ecdh.P256().NewPrivateKey(db)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid P-256 private scalar: %v", ErrInvalidJWK, err)
+	}
+
+	// Validate the provided public point lies on P-256 and matches d * G.
 	uncompressed := make([]byte, 65)
 	uncompressed[0] = 0x04
 	copy(uncompressed[1:33], xb)
@@ -120,13 +134,18 @@ func ES256SigningKeyFromJWK(jwk map[string]any) (*ES256SigningKey, error) {
 	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
 		return nil, fmt.Errorf("%w: point not on P-256", ErrInvalidJWK)
 	}
+	derivedPub := ecdhPriv.PublicKey().Bytes()
+	if len(derivedPub) != len(uncompressed) || subtle.ConstantTimeCompare(derivedPub, uncompressed) != 1 {
+		return nil, fmt.Errorf("%w: public key (x, y) does not match d * G", ErrInvalidJWK)
+	}
+
 	priv := &ecdsa.PrivateKey{
 		PublicKey: ecdsa.PublicKey{
 			Curve: elliptic.P256(),
 			X:     new(big.Int).SetBytes(xb),
 			Y:     new(big.Int).SetBytes(yb),
 		},
-		D: new(big.Int).SetBytes(db),
+		D: dInt,
 	}
 	return es256FromPrivateKey(priv)
 }
@@ -874,7 +893,25 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 		kid = senderDID + "#root"
 	}
 
-	externalAAD, err := BuildDeliveryExternalAAD(senderDID, recipientDID, req.DocID, req.ContentType, req.DocSHA256, req.CallID)
+	callID := req.CallID
+	var payloadCallID string
+	switch p := req.Payload.(type) {
+	case DeliveryPayload:
+		payloadCallID = p.CallID
+	case *DeliveryPayload:
+		if p != nil {
+			payloadCallID = p.CallID
+		}
+	}
+	if payloadCallID != "" {
+		if callID == "" {
+			callID = payloadCallID
+		} else if callID != payloadCallID {
+			return nil, fmt.Errorf("%w: call_id mismatch between request and payload", ErrMalformedCOSE)
+		}
+	}
+
+	externalAAD, err := BuildDeliveryExternalAAD(senderDID, recipientDID, req.DocID, req.ContentType, req.DocSHA256, callID)
 	if err != nil {
 		return nil, err
 	}
@@ -1329,12 +1366,17 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		return nil, fmt.Errorf("%w: inner iat is not integer", ErrMalformedCOSE)
 	}
 
-	// Verify payload is valid JSON and enforce optional expires_at.
+	// Verify payload is valid JSON and enforce optional expires_at and call_id consistency.
 	var payloadObj map[string]any
 	if err := json.Unmarshal(verified.Payload, &payloadObj); err == nil {
 		if expVal, ok := payloadObj["expires_at"].(float64); ok {
 			if int64(expVal) < nowSec {
 				return nil, ErrExpired
+			}
+		}
+		if opts.CallID != "" {
+			if cid, ok := payloadObj["call_id"].(string); ok && cid != "" && cid != opts.CallID {
+				return nil, fmt.Errorf("%w: payload call_id mismatch", ErrMalformedCOSE)
 			}
 		}
 	} else {
@@ -1351,7 +1393,7 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		if kid == "" {
 			kid = matched.ID
 		}
-		verifiedActor, err = VerifyDelegatedActorForEnvelope(
+		verifiedActor, err = verifyDelegatedActorForEnvelopeWithSize(
 			senderDID,
 			recipientDID,
 			opts.RecipientAliases,
@@ -1359,6 +1401,7 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 			matched,
 			json.RawMessage(verified.Payload),
 			opts.DocSHA256,
+			int64(len(coseBytes)),
 			opts.SenderManifest,
 			opts.RecipientSubmissionPolicy,
 			opts.RequiredAgentAction,

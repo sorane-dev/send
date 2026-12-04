@@ -102,8 +102,15 @@ export function validateRelayTargetUri(raw: string): { ok: true; url: URL } | { 
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'userinfo を含む URL は許可されていません。' };
   }
-  const hostname = parsed.hostname.toLowerCase();
-  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+  const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (
+    !hostname
+    || hostname === 'localhost'
+    || hostname.endsWith('.localhost')
+    || hostname.endsWith('.local')
+    || hostname.endsWith('.internal')
+    || (!hostname.includes('.') && !hostname.startsWith('['))
+  ) {
     return { ok: false, error: 'ローカルまたは内部ホストへの Relay 送信は禁止されています。' };
   }
   if (isPrivateOrReservedIpv4(hostname) || isPrivateOrReservedIpv6(hostname)) {

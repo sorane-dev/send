@@ -4,11 +4,12 @@
 //! Rust containers can interoperate over the same KVS backend.
 
 use crate::store::{
-    AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta, BlobOutcome,
-    DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord, DeliveryThreadMessage,
-    DeliveryThreadRecord, DeliveryThreadStatus, INBOX_PAGE_SIZE, MAX_ENVELOPES_PER_BUCKET,
-    MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS, NotificationSubscription,
-    PurgeStats, RelayStore, StoreError, StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
+    AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta,
+    BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
+    DeliveryThreadMessage, DeliveryThreadRecord, DeliveryThreadStatus, INBOX_PAGE_SIZE,
+    MAX_ENVELOPES_PER_BUCKET, MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS,
+    NotificationSubscription, PurgeStats, RelayStore, StorageBucketRecord, StoreError,
+    StoredEnvelope, ThreadAppendOutcome, ThreadCreateOutcome,
 };
 use async_trait::async_trait;
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -534,6 +535,87 @@ impl<K: KvBackend, O: ObjectStore> KvRelayStore<K, O> {
         Ok(())
     }
 
+    async fn reconcile_inbox_count(
+        &self,
+        bucket_hex: &str,
+        now_ms: u64,
+        ttl_at: u64,
+    ) -> Result<(), StoreError> {
+        let live_rows = self
+            .kv
+            .query_range(
+                &format!("inbox#{bucket_hex}"),
+                &KvRangeOptions::ascending(self.max_inbox_envelopes + 1),
+                now_ms,
+            )
+            .await?;
+        let live_count = live_rows.len() as i64;
+        let cnt_pk = format!("inbox_cnt#{bucket_hex}");
+        let val = serde_json::json!({ "value": live_count }).to_string();
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let cur = self.kv.get(&cnt_pk, "_", now_ms).await?;
+            if self
+                .kv
+                .compare_and_swap(
+                    &cnt_pk,
+                    "_",
+                    cur.map_or(0, |i| i.rev),
+                    &val,
+                    now_ms,
+                    Some(ttl_at),
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_owner_quota(&self, owner_hex: &str, now_ms: u64) -> Result<(), StoreError> {
+        let pk = format!("owner_blob#{owner_hex}");
+        let mut live_bytes: i64 = 0;
+        let mut last_sk: Option<String> = None;
+        for _ in 0..32 {
+            let opts = KvRangeOptions {
+                gte_sk: None,
+                gt_sk: last_sk.clone(),
+                lte_sk: None,
+                ascending: true,
+                limit: 256,
+            };
+            let rows = self.kv.query_range(&pk, &opts, now_ms).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.value)
+                    && let Some(sz) = v.get("size_bytes").and_then(|n| n.as_u64())
+                {
+                    live_bytes = live_bytes.saturating_add(sz.min(i64::MAX as u64) as i64);
+                }
+            }
+            let count = rows.len();
+            last_sk = rows.last().map(|r| r.sk.clone());
+            if count < 256 {
+                break;
+            }
+        }
+        let quota_pk = format!("quota#{owner_hex}");
+        let val = serde_json::json!({ "value": live_bytes }).to_string();
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let cur = self.kv.get(&quota_pk, "_", now_ms).await?;
+            if self
+                .kv
+                .compare_and_swap(&quota_pk, "_", cur.map_or(0, |i| i.rev), &val, now_ms, None)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     async fn upsert_participant_index(
         &self,
         record: &DeliveryThreadRecord,
@@ -890,7 +972,7 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 duplicates.push(id);
                 continue;
             }
-            let count_ok = self
+            let mut count_ok = self
                 .kv
                 .atomic_add_bounded(
                     &cnt_pk,
@@ -903,7 +985,23 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 )
                 .await?;
             if count_ok.is_none() {
-                return Ok((accepted, duplicates));
+                self.reconcile_inbox_count(&bucket_hex, now_ms, ttl_at)
+                    .await?;
+                count_ok = self
+                    .kv
+                    .atomic_add_bounded(
+                        &cnt_pk,
+                        "_",
+                        1,
+                        0,
+                        self.max_inbox_envelopes as i64,
+                        now_ms,
+                        Some(ttl_at),
+                    )
+                    .await?;
+            }
+            if count_ok.is_none() {
+                return Err(StoreError::InboxQuotaExceeded);
             }
             let sk = format!("{}#{id_hex}", pad_timestamp_hex(now_ms));
             let dedup_val = serde_json::to_string(&StoredEnvId {
@@ -1173,7 +1271,7 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
 
         let delta = size_bytes.min(i64::MAX as u64) as i64;
         let max_i64 = max_owner_bytes.min(i64::MAX as u64) as i64;
-        let quota_ok = self
+        let mut quota_ok = self
             .kv
             .atomic_add_bounded(
                 &format!("quota#{owner_hex}"),
@@ -1185,6 +1283,21 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 None,
             )
             .await?;
+        if quota_ok.is_none() {
+            self.reconcile_owner_quota(&owner_hex, now_ms).await?;
+            quota_ok = self
+                .kv
+                .atomic_add_bounded(
+                    &format!("quota#{owner_hex}"),
+                    "_",
+                    delta,
+                    0,
+                    max_i64,
+                    now_ms,
+                    None,
+                )
+                .await?;
+        }
         if quota_ok.is_none() {
             return Ok(BlobOutcome::QuotaExceeded);
         }
@@ -1222,6 +1335,16 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
             }
             return Ok(BlobOutcome::Conflict);
         }
+        let _ = self
+            .kv
+            .put_if_absent(
+                &format!("owner_blob#{owner_hex}"),
+                &blob_hex,
+                &serde_json::json!({ "size_bytes": size_bytes }).to_string(),
+                now_ms,
+                expires_at,
+            )
+            .await;
         Ok(BlobOutcome::Stored)
     }
 
@@ -1276,6 +1399,10 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
             if rec.owner == caller_hex {
                 if self.kv.delete_if_rev(&pk, "_", item.rev).await? {
+                    let _ = self
+                        .kv
+                        .delete(&format!("owner_blob#{}", rec.owner), &blob_hex)
+                        .await;
                     self.release_owner_quota(&rec.owner, rec.size_bytes, now_ms)
                         .await?;
                     if let Some(ref obj) = self.objects {
@@ -1298,6 +1425,10 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
             }
             if rec.recipients.is_empty() {
                 if self.kv.delete_if_rev(&pk, "_", item.rev).await? {
+                    let _ = self
+                        .kv
+                        .delete(&format!("owner_blob#{}", rec.owner), &blob_hex)
+                        .await;
                     self.release_owner_quota(&rec.owner, rec.size_bytes, now_ms)
                         .await?;
                     if let Some(ref obj) = self.objects {
@@ -1340,6 +1471,10 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         };
         let rec: StoredBlobMeta = serde_json::from_str(&deleted.value)
             .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let _ = self
+            .kv
+            .delete(&format!("owner_blob#{}", rec.owner), &blob_hex)
+            .await;
         self.release_owner_quota(&rec.owner, rec.size_bytes, now_ms)
             .await?;
         if let Some(ref obj) = self.objects {
@@ -1539,6 +1674,29 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         ))
     }
 
+    async fn force_bind_alias(
+        &self,
+        record: AliasBindingRecord,
+    ) -> Result<AliasBindingRecord, StoreError> {
+        let pk = format!("alias#{}", encode_key_segment(&record.alias_key));
+        let now_ms = current_time_ms();
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let item = self.kv.get(&pk, "_", now_ms).await?;
+            if self
+                .kv
+                .compare_and_swap(&pk, "_", item.map_or(0, |i| i.rev), &json, now_ms, None)
+                .await?
+            {
+                return Ok(record);
+            }
+        }
+        Err(StoreError::Internal(
+            "concurrent force alias bind exceeded retries".into(),
+        ))
+    }
+
     async fn get_alias(&self, alias_key: &str) -> Result<Option<AliasBindingRecord>, StoreError> {
         let Some(item) = self
             .kv
@@ -1579,6 +1737,146 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         Err(StoreError::Internal(
             "concurrent alias delete exceeded retries".into(),
         ))
+    }
+
+    async fn bind_account(&self, record: AccountBindingRecord) -> Result<(), StoreError> {
+        let pk = format!("acct#{}", encode_key_segment(&record.subject));
+        let now_ms = current_time_ms();
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let cur = self.kv.get(&pk, "_", now_ms).await?;
+            if self
+                .kv
+                .compare_and_swap(&pk, "_", cur.map_or(0, |i| i.rev), &json, now_ms, None)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Internal(
+            "concurrent account bind exceeded retries".into(),
+        ))
+    }
+
+    async fn get_account(&self, subject: &str) -> Result<Option<AccountBindingRecord>, StoreError> {
+        let Some(item) = self
+            .kv
+            .get(
+                &format!("acct#{}", encode_key_segment(subject)),
+                "_",
+                current_time_ms(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&item.value)
+            .map(Some)
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+
+    async fn put_storage_bucket(&self, record: StorageBucketRecord) -> Result<(), StoreError> {
+        let pk = format!("sbucket#{}", record.owner.0.to_hex());
+        let now_ms = current_time_ms();
+        if record.is_default {
+            let existing = self
+                .kv
+                .query_range(&pk, &KvRangeOptions::ascending(64), now_ms)
+                .await?;
+            for row in existing {
+                if row.sk == record.storage_id {
+                    continue;
+                }
+                if let Ok(mut rec) = serde_json::from_str::<StorageBucketRecord>(&row.value)
+                    && rec.is_default
+                {
+                    rec.is_default = false;
+                    if let Ok(updated) = serde_json::to_string(&rec) {
+                        let _ = self
+                            .kv
+                            .compare_and_swap(&pk, &row.sk, row.rev, &updated, now_ms, None)
+                            .await;
+                    }
+                }
+            }
+        }
+        let json =
+            serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let cur = self.kv.get(&pk, &record.storage_id, now_ms).await?;
+            if self
+                .kv
+                .compare_and_swap(
+                    &pk,
+                    &record.storage_id,
+                    cur.map_or(0, |i| i.rev),
+                    &json,
+                    now_ms,
+                    None,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Internal(
+            "concurrent storage bucket write exceeded retries".into(),
+        ))
+    }
+
+    async fn list_storage_buckets(
+        &self,
+        owner: &KeyHash,
+    ) -> Result<Vec<StorageBucketRecord>, StoreError> {
+        let rows = self
+            .kv
+            .query_range(
+                &format!("sbucket#{}", owner.0.to_hex()),
+                &KvRangeOptions::ascending(64),
+                current_time_ms(),
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(
+                serde_json::from_str(&row.value)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?,
+            );
+        }
+        out.sort_by_key(|r: &StorageBucketRecord| r.created_at);
+        Ok(out)
+    }
+
+    async fn get_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<Option<StorageBucketRecord>, StoreError> {
+        let Some(item) = self
+            .kv
+            .get(
+                &format!("sbucket#{}", owner.0.to_hex()),
+                storage_id,
+                current_time_ms(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_str(&item.value)
+            .map(Some)
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+
+    async fn delete_storage_bucket(
+        &self,
+        owner: &KeyHash,
+        storage_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.kv
+            .delete(&format!("sbucket#{}", owner.0.to_hex()), storage_id)
+            .await
     }
 
     async fn record_oid4vp_nonce(&self, nonce: &str) -> Result<bool, StoreError> {

@@ -263,37 +263,43 @@ func EncryptBlobBytes(plain []byte, filename, mimeType string) ([]byte, BlobRef,
 	}, nil
 }
 
-// DecryptBlobBytes decrypts either a chunked blob (when ChunkSize and ChunkCount are set)
-// or a single-shot AES-256-GCM blob, verifying both blob_id and plain_sha256.
+// DecryptBlobBytes decrypts either a chunked blob (when ChunkSize, ChunkCount, or CipherSHA256 are set)
+// or a single-shot AES-256-GCM blob, verifying chunk layout, blob_id/cipher_sha256, size, and plain_sha256.
 func DecryptBlobBytes(encrypted []byte, ref *BlobRef, docID string) ([]byte, error) {
 	if ref == nil {
 		return nil, ErrChunkInvalidMaterial
 	}
-	if ref.ChunkSize != nil && ref.ChunkCount != nil {
-		if docID == "" || *ref.ChunkSize <= 0 {
+	if ref.ChunkSize != nil || ref.ChunkCount != nil || ref.CipherSHA256 != "" {
+		if ref.ChunkSize == nil || ref.ChunkCount == nil || docID == "" {
+			return nil, ErrChunkInvalidMaterial
+		}
+		chunkSize, chunkCount := *ref.ChunkSize, *ref.ChunkCount
+		if ref.Size < 0 || chunkSize <= 0 || chunkSize > 64*1024*1024 || chunkCount <= 0 || chunkCount > 1<<32-1 {
+			return nil, ErrChunkInvalidMaterial
+		}
+		expectedChunks := ref.Size / chunkSize
+		if ref.Size%chunkSize != 0 {
+			expectedChunks++
+		}
+		if chunkCount != max(1, expectedChunks) {
+			return nil, ErrChunkInvalidMaterial
+		}
+		if int64(len(encrypted)) != ref.Size+16*chunkCount {
 			return nil, ErrChunkInvalidMaterial
 		}
 		dec, err := NewChunkDecryptor(ref, docID)
 		if err != nil {
 			return nil, err
 		}
-		stride := int(*ref.ChunkSize) + 16
-		var out []byte
-		if len(encrypted) == 0 && *ref.ChunkCount == 1 {
-			p, err := dec.DecryptChunk(encrypted)
+		stride := int(chunkSize) + 16
+		out := make([]byte, 0, ref.Size)
+		for offset := 0; offset < len(encrypted); offset += stride {
+			end := min(offset+stride, len(encrypted))
+			p, err := dec.DecryptChunk(encrypted[offset:end])
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, p...)
-		} else {
-			for offset := 0; offset < len(encrypted); offset += stride {
-				end := min(offset+stride, len(encrypted))
-				p, err := dec.DecryptChunk(encrypted[offset:end])
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, p...)
-			}
 		}
 		if err := dec.Finish(); err != nil {
 			return nil, err
@@ -301,6 +307,9 @@ func DecryptBlobBytes(encrypted []byte, ref *BlobRef, docID string) ([]byte, err
 		return out, nil
 	}
 
+	if ref.Size < 0 {
+		return nil, ErrChunkInvalidMaterial
+	}
 	if SHA256Hex(encrypted) != ref.BlobID {
 		return nil, ErrChunkBlobIDMismatch
 	}
@@ -324,6 +333,9 @@ func DecryptBlobBytes(encrypted []byte, ref *BlobRef, docID string) ([]byte, err
 	plain, err := gcm.Open(nil, iv, encrypted, nil)
 	if err != nil {
 		return nil, ErrChunkAEADFailed
+	}
+	if int64(len(plain)) != ref.Size {
+		return nil, ErrChunkInvalidMaterial
 	}
 	if SHA256Hex(plain) != ref.PlainSHA256 {
 		return nil, ErrChunkPlainHashMismatch

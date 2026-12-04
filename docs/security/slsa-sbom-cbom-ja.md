@@ -60,8 +60,8 @@ flowchart LR
 
 | 生成ファイル | 用途 | 収録範囲 |
 | :--- | :--- | :--- |
-| `bom-out/sbom.cdx.json` | ソフトウェア依存関係台帳 | npm 全解決パッケージ（`SHA-512` SRI→hex 変換、SPDX ライセンス、`runtime`/`dev`/`optional` スコープ、依存グラフ）、Rust 5 ワークスペース crate + 全推移的 crate（`Cargo.lock` `SHA-256`、依存グラフ）、ベンダー同梱 PQC バンドル 3 点（ライブ `SHA-256`）、Dockerfile ベースイメージ 3 点（`@sha256:` ダイジェスト） |
-| `docs/security/cbom.cdx.json` | 暗号資産台帳（Git 管理） | 暗号アルゴリズム 16 件、暗号プロトコル 7 件、鍵・秘密マテリアル分類 5 件、第一者暗号実装モジュール 5 件、ベンダー同梱 PQC バンドル 3 件、`dependsOn` / `provides` 関係グラフ |
+| `bom-out/sbom.cdx.json` | ソフトウェア依存関係台帳 | npm 全解決パッケージ（`SHA-512` SRI→hex 変換、SPDX ライセンス、`runtime`/`dev`/`optional` スコープ、依存グラフ）、Rust 6 ワークスペース crate（`send-types`, `send-crypto`, `send-crypto-ffi`, `send-relay-core`, `send-relay-bin`, `send-client`）+ 全推移的 crate（`Cargo.lock` `SHA-256`、依存グラフ）、ベンダー同梱 PQC バンドル 3 点（ライブ `SHA-256`）、Dockerfile ベースイメージ 3 点（`@sha256:` ダイジェスト） |
+| `docs/security/cbom.cdx.json` | 暗号資産台帳（Git 管理） | 暗号アルゴリズム 23 件（プロトコル暗号 16 件＋ICAO 9303 旅券互換 7 件）、暗号プロトコル 8 件、鍵・秘密マテリアル分類 5 件、第一者暗号実装モジュール 6 件（`send-crypto-ffi` を含む）、ベンダー同梱 PQC バンドル 3 件、`dependsOn` / `provides` 関係グラフ |
 | `bom-out/bom.cdx.json` | 統合 BOM（Attestation 用） | SBOM と CBOM を重複なしに統合した単一 CycloneDX 1.6 ドキュメント。`actions/attest` の `sbom-path` としてリリース成果物およびコンテナに署名紐付けされる |
 
 ### 2.2 ベンダー同梱 PQC コードの可視化
@@ -99,21 +99,21 @@ npm run bom:check
 | **AES-256-GCM** | `ae` (`gcm`) | `3` / `2.16.840.1.101.3.4.1.46` | **5** | TS / Rust | COSE CEK 暗号化・KEK ラップ・単発/チャンク Blob 暗号化・ローカル Vault 保護 |
 | **HMAC-SHA256** | `mac` | `1.2.840.113549.2.9` | **5** | TS / Rust | AWS SigV4・CloudEvents Webhook 署名・Blind 個人エイリアス導出 |
 | **HKDF-SHA256** | `kdf` | RFC 5869 | **5** | TS / Rust | COSE KEK 導出（`sorane.delivery.kek.v2`）・WebAuthn PRF Vault 鍵導出 |
-| **PBKDF2-HMAC-SHA256** (310,000 iter) | `kdf` | `1.2.840.113549.1.5.12` | **5** | TS のみ | WebAuthn PRF 非対応環境向けパスフレーズ Vault フォールバック |
+| **PBKDF2-HMAC-SHA256** (310,000 iter) | `kdf` | `1.2.840.113549.1.5.12` | **5** | TS / Rust | WebAuthn PRF 非対応環境向けパスフレーズ Vault フォールバック |
 | **OS-CSPRNG** (`getRandomValues` / `OsRng`) | `drbg` | — | **5** | TS / Rust | 鍵・CEK・96bit IV・64bit チャンクプレフィックス・Salt・Challenge 生成 |
 | **SHA-256** (FIPS 180-4) | `hash` | `2.16.840.1.101.3.4.2.1` | **2** | TS / Rust | `did:jwk` `key_hash`・`envelope_id`・`blob_id`・`plain_sha256`・SD-JWT `sd_hash`・SigV4 |
 | **SHA3-256** (FIPS 202) | `hash` | `2.16.840.1.101.3.4.2.8` | **2** | TS / Rust | X-Wing コンバイナ（ドメインラベル `\./^\\`） |
 | **X25519** (RFC 7748) | `key-agree` | `1.3.101.110` | **0** | TS / Rust | X-Wing 内部の古典 ECDH 要素（単独使用なし） |
-| **ECDSA-P256-SHA256 (ES256)** | `signature` | `-7` / `1.2.840.10045.4.3.2` | **0** | TS / Rust | 既定の署名アルゴリズム（COSE_Sign1・Manifest・`KeySuccessionCert`・VC Receipt・VAPID・`kb+jwt`） |
+| **ECDSA-P256-SHA256 (ES256)** | `signature` | `-7` / `1.2.840.10045.4.3.2` | **0** | TS / Rust | 既定の署名アルゴリズム（COSE_Sign1・Manifest・`KeySuccessionCert`・VC Receipt・VAPID・`kb+jwt`・mDOC / X.509・Social Graph） |
 | **ECDH-ES-P256 (ECDH-ES+HKDF-256)** | `key-agree` | `-29` / `1.2.840.10045.3.1.7` | **0** | TS / Rust | 古典フォールバック KEM のみ（X-Wing 鍵併用時は禁止） |
 | **RSASSA-PKCS1-v1_5-SHA256 (RS256)** | `signature` | `1.2.840.113549.1.1.11` | **0** | TS のみ | 外部 OIDC IdP / VC Issuer 検証専用（鍵生成・署名には不使用） |
 | **SHA-1** (RFC 6455 限定) | `hash` | `1.3.14.3.2.26` | **0** | 推移依存のみ | `tungstenite` / `ws` 内の WebSocket `Sec-WebSocket-Accept` ハンドシェイク限定。第一者コードでの使用は CI で禁止 |
 
-Androidの旅券読取にはICAO Doc 9303 Part 11で定められた暗号方式を使用する。RustのpassaufがMRZから鍵を導出し、PACEまたはBACで確立したセッション上でDG1を読む。CBOMは旅券互換用のSHA-1、2鍵Triple DES-CBC、Retail MAC、AES-CBC、AES-CMAC、DH、ECDHを記録する。
+Android / iOS の旅券読取には ICAO Doc 9303 Part 11 で定められた暗号方式を使用する。Rust の `passauf`（`crates/send-crypto-ffi/src/passport.rs`）が MRZ から鍵を導出し、PACE または BAC で確立したセッション上で DG1 を読む。CBOM は旅券互換用の SHA-1、2 鍵 Triple DES-CBC、Retail MAC、AES-CBC、AES-CMAC、DH、ECDH（計 7 件）を `crypto:proto:icao-9303-passport-access` 配下に記録する。
 
 ### 3.2 暗号移行・改善トラッキング項目
 1. **PQC 署名の Rust パリティ**: 現在 `SLH-DSA-SHA2-128f` と `FN-DSA-512` は TypeScript（`protocol/vendor/`）のみ対応。Rust `send-crypto` への FIPS 205 (`slh-dsa`) / FIPS 204 (`ml-dsa`) 実装追加時は本 CBOM の `send:rust-parity` を更新する。
-2. **弱暗号回帰ガード**: `scripts/generate-bom.mjs --check` は第一者ソース全体から `MD5` / `SHA-1` / `RC4` / `DES` / `3DES` / `AES-ECB` の混入を自動検知して CI を失敗させる。
+2. **弱暗号回帰ガード**: `scripts/generate-bom.mjs --check` は `protocol/`・`worker/`・`crates/`・`deploy/`・`site/`・`mcp/`・`interop/go/`・`sdk/`・`scripts/` の第一者ソース全体（TS/JS/Rust/Go/Kotlin/Swift）から `MD5` / `SHA-1` / `RC4` / `DES` / `3DES` / `AES-ECB` の混入を自動検知して CI を失敗させる。
 
 ---
 

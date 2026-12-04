@@ -1055,11 +1055,19 @@ export async function openDeliveryEnvelope<T = unknown>(
 
   let verifiedActor: VerifiedActor;
   if (matchedSubkey && input.senderManifest) {
-    const blobRefObj = parsedPayload?.blob_ref as { plain_sha256?: unknown } | undefined;
-    const effectiveDocSha256 =
+    const blobRefObj = (parsedPayload?.blob_ref ?? (parsedPayload?.body as Record<string, unknown> | undefined)?.blob_ref) as
+      | { plain_sha256?: unknown; size?: unknown }
+      | undefined;
+    let effectiveDocSha256 =
       input.docSha256
       ?? (typeof parsedPayload?.doc_sha256 === 'string' ? parsedPayload.doc_sha256 : undefined)
       ?? (typeof blobRefObj?.plain_sha256 === 'string' ? blobRefObj.plain_sha256 : undefined);
+    if (!effectiveDocSha256) {
+      const { act: _ignoredAct, ...docBody } = parsedPayload;
+      effectiveDocSha256 = await sha256Hex(
+        new TextEncoder().encode(JSON.stringify(docBody)),
+      );
+    }
     verifiedActor = await verifyDelegatedActorForEnvelope({
       senderDid,
       recipientDid,
@@ -1068,6 +1076,8 @@ export async function openDeliveryEnvelope<T = unknown>(
       subkey: matchedSubkey,
       payload: parsedPayload,
       docSha256: effectiveDocSha256,
+      envelopeBytesLen: coseBytes.byteLength,
+      blobSizeBytes: typeof blobRefObj?.size === 'number' ? blobRefObj.size : undefined,
       senderManifest: input.senderManifest,
       recipientSubmissionPolicy: input.recipientSubmissionPolicy,
       requiredAction: input.requiredAgentAction,
@@ -1082,6 +1092,24 @@ export async function openDeliveryEnvelope<T = unknown>(
     };
   }
 
+  let normalizedPayload: Record<string, unknown> = parsedPayload;
+  if (
+    parsedPayload
+    && typeof parsedPayload === 'object'
+    && parsedPayload.body
+    && typeof parsedPayload.body === 'object'
+    && !Array.isArray(parsedPayload.body)
+  ) {
+    const legacyBody = parsedPayload.body as Record<string, unknown>;
+    if (legacyBody.type === 'text' && typeof legacyBody.text === 'string' && parsedPayload.text === undefined) {
+      normalizedPayload = { ...parsedPayload, text: legacyBody.text };
+    } else if (legacyBody.type === 'inline' && typeof legacyBody.bytes_b64 === 'string' && parsedPayload.body_bytes === undefined) {
+      normalizedPayload = { ...parsedPayload, body_bytes: legacyBody.bytes_b64 };
+    } else if (legacyBody.type === 'blob' && legacyBody.blob_ref && typeof legacyBody.blob_ref === 'object' && parsedPayload.blob_ref === undefined) {
+      normalizedPayload = { ...parsedPayload, blob_ref: legacyBody.blob_ref };
+    }
+  }
+
   return {
     envelopeId,
     senderDid,
@@ -1089,7 +1117,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     docId,
     contentType,
     issuedAt,
-    payload: parsedPayload as T,
+    payload: normalizedPayload as T,
     verifiedActor,
     aeadAlg: aeadProvider.algName,
     kdfAlg: usedKdfAlg,

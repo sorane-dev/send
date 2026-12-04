@@ -32,18 +32,20 @@ class SendClientTest {
         val client = SendClient(server.url("/").toString())
         val identity = SendIdentity.generate()
         val docId = "android-blob"
-        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 4uL)
-        val first = cipher.encryptChunk("abcd".encodeToByteArray(), false)
-        val second = cipher.encryptChunk("ef".encodeToByteArray(), true)
+        val part1 = ByteArray(1024) { 'a'.code.toByte() }
+        val part2 = "ef".encodeToByteArray()
+        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 1024uL)
+        val first = cipher.encryptChunk(part1, false)
+        val second = cipher.encryptChunk(part2, true)
         val hashed = kotlinx.serialization.json.Json.decodeFromString<BlobRef>(cipher.finish("data.bin", "application/octet-stream"))
         cipher.close()
         val reference = hashed.copy(blobId = "ac".repeat(32), cipherSha256 = hashed.blobId)
         server.enqueue(MockResponse().setBody("""{"nonce":"test-nonce"}"""))
         server.enqueue(MockResponse().setBody("""{"download_url":"${server.url("/encrypted")}"}"""))
-        server.enqueue(MockResponse().setChunkedBody(okio.Buffer().write(first).write(second), 3))
+        server.enqueue(MockResponse().setChunkedBody(okio.Buffer().write(first).write(second), 256))
         val output = java.io.ByteArrayOutputStream()
         client.downloadBlobTo(identity, reference, docId, output)
-        assertEquals("abcdef", output.toString(Charsets.UTF_8.name()))
+        assertTrue((part1 + part2).contentEquals(output.toByteArray()))
     }
 
     @Test
@@ -71,7 +73,9 @@ class SendClientTest {
                     path == "/submit" && request.method == "POST" -> {
                         val bytes = request.body.readByteArray()
                         storedEnvelopeBytes = bytes
-                        storedEnvelopeId = "env_test_1"
+                        storedEnvelopeId = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(bytes)
+                            .joinToString("") { "%02x".format(it) }
                         MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
                     }
                     path.startsWith("/challenge") && request.method == "GET" -> {
@@ -83,6 +87,11 @@ class SendClientTest {
                         val body = """
                             {
                               "items": [
+                                {
+                                  "envelope_id": "0000000000000000000000000000000000000000000000000000000000000000",
+                                  "envelope": "sdd1:not-valid-cose",
+                                  "received_at": 1759999999
+                                },
                                 {
                                   "envelope_id": "$storedEnvelopeId",
                                   "envelope": "sdd1:$b64",
@@ -130,6 +139,37 @@ class SendClientTest {
     }
 
     @Test
+    fun getManifestRejectsKeyHashMismatchAndFlatPayloadRoundtrips() = runTest {
+        val bob = SendIdentity.generate()
+        val attacker = SendIdentity.generate()
+        val attackerManifest = uniffi.send_crypto_ffi.buildAndSignManifest(
+            identityJson = attacker.identityJson,
+            seq = 1uL,
+            relaysJson = """[{"priority":1,"url":"https://relay.example.com","provider":"custom"}]""",
+            nowSec = (System.currentTimeMillis() / 1000L).toULong(),
+            ttlSec = 3600uL,
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody(attackerManifest))
+        val client = SendClient(server.url("").toString().trimEnd('/'))
+        assertFailsWith<SendException> {
+            client.getManifestJson(bob.keyHash)
+        }
+        assertFailsWith<SendException> {
+            client.getManifestJson("../traversal")
+        }
+
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val flat = json.decodeFromString<DeliveryPayload>("""{"kind":"chat.message","text":"hi flat","call_id":"c1"}""")
+        assertEquals("hi flat", (flat.body as DeliveryBody.Text).text)
+        assertEquals("c1", flat.callId)
+        val legacy = json.decodeFromString<DeliveryPayload>("""{"kind":"text","body":{"type":"text","text":"hi legacy"}}""")
+        assertEquals("hi legacy", (legacy.body as DeliveryBody.Text).text)
+        val reencoded = json.encodeToString(DeliveryPayload.serializer(), flat)
+        assertTrue(reencoded.contains("\"text\":\"hi flat\""))
+        assertTrue(!reencoded.contains("\"body\""))
+    }
+
+    @Test
     fun ssrfGuardRejectsUnsafeUrls() {
         assertFailsWith<SendException> {
             SsrfGuard.validateHttpsUrl("http://example.com/.well-known/sorane-send.json")
@@ -157,11 +197,14 @@ class SendClientTest {
     }
 
     @Test
-    fun tofuVaultPinsAndDetectsMismatch() {
+    fun tofuVaultPinsAndDetectsMismatchAndSeqRollback() {
         val vault = TofuVault()
-        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1")
-        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1")
+        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1", manifestSeq = 5L)
+        vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1", manifestSeq = 6L)
 
+        assertFailsWith<SendException> {
+            vault.pinOrVerify("alice@example.com", "did:jwk:abc", "hash1", manifestSeq = 4L)
+        }
         assertFailsWith<SendException> {
             vault.pinOrVerify("alice@example.com", "did:jwk:xyz", "hash2")
         }
@@ -260,7 +303,7 @@ class SendClientTest {
 
         // Empty x5chain must be rejected
         assertFailsWith<SendException> {
-            X5ChainVerifier.verifyAndExtractLeafP256Jwk(emptyList(), emptyList())
+            X5ChainVerifier.verifyAndExtractLeafP256Jwk(emptyList(), emptyList<java.security.cert.X509Certificate>())
         }
     }
 
@@ -308,7 +351,7 @@ class SendClientTest {
         val client = SendClient(server.url("/").toString())
         val identity = SendIdentity.generate()
         val docId = "android-blob-sec"
-        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 8uL)
+        val cipher = uniffi.send_crypto_ffi.ChunkEncryptorSession(docId, 1024uL)
         val encChunk = cipher.encryptChunk("hello!".encodeToByteArray(), true)
         val blobRef = kotlinx.serialization.json.Json.decodeFromString<BlobRef>(
             cipher.finish("hello.txt", "text/plain"),

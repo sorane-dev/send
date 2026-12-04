@@ -59,22 +59,35 @@ theorem collectInbox_complete_under_outage (relays : List RelayNode) (eid : Enve
   · rintro ⟨r, hr_mem, hr_up, heid⟩
     exact ⟨r, List.mem_filter.mpr ⟨hr_mem, hr_up⟩, heid⟩
 
-/-- Thread state machine (§6 & worker/delivery-threads.ts). -/
+/-- Thread state machine (§6 & worker/delivery-threads.ts).
+    Once `accepted`, the thread status is terminal; before acceptance,
+    `resubmitted -> needsClarification` cycles are permitted. -/
 def nextThreadStatus (current : ThreadStatus) (kind : ThreadMessageKind) : ThreadStatus :=
-  match kind with
-  | .submission =>
-    match current with
-    | .needsClarification | .escalated => .resubmitted
-    | _ => .submitted
-  | .validationReport => current
-  | .clarificationRequest => .needsClarification
-  | .handoff => .escalated
-  | .acceptance => .accepted
+  match current with
+  | .accepted => .accepted
+  | _ =>
+    match kind with
+    | .submission =>
+      match current with
+      | .needsClarification | .escalated => .resubmitted
+      | _ => .submitted
+    | .validationReport => current
+    | .clarificationRequest => .needsClarification
+    | .handoff => .escalated
+    | .acceptance => .accepted
 
 theorem submission_after_clarification_is_resubmitted :
     nextThreadStatus .needsClarification .submission = .resubmitted ∧
     nextThreadStatus .escalated .submission = .resubmitted := by
   simp [nextThreadStatus]
+
+theorem accepted_is_terminal (kind : ThreadMessageKind) :
+    nextThreadStatus .accepted kind = .accepted := by
+  rfl
+
+theorem clarification_after_resubmitted :
+    nextThreadStatus .resubmitted .clarificationRequest = .needsClarification := by
+  rfl
 
 structure ThreadSummary where
   threadId : String

@@ -17,13 +17,20 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run bom:check
-      - run: npm test
       - run: npm run build:site
+      - run: npm run test:coverage
       - run: npm run check:worker
       - run: npx wrangler deploy --dry-run --outdir /tmp/send-worker
       - run: docker build -f deploy/container/Dockerfile .
+      - name: Upload TypeScript / Node coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ts-coverage-${{ github.run_attempt }}
+          path: artifacts/ts-coverage.lcov
+          if-no-files-found: error
+          retention-days: 14
 
   rust:
     name: Rust relay checks
@@ -43,7 +50,22 @@ jobs:
           tool: cargo-llvm-cov, cargo-audit, cargo-deny
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo llvm-cov --workspace --locked --summary-only --fail-under-lines 75
+      - name: Run Rust tests and collect LLVM coverage
+        run: |
+          mkdir -p artifacts
+          cargo llvm-cov --workspace --locked --no-report
+          cargo llvm-cov report --locked --summary-only --fail-under-lines 75
+          cargo llvm-cov report --locked --json --summary-only --output-path artifacts/rust-coverage.json
+          cargo llvm-cov report --locked --lcov --output-path artifacts/rust-coverage.lcov
+      - name: Upload Rust coverage reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage-${{ github.run_attempt }}
+          path: |
+            artifacts/rust-coverage.json
+            artifacts/rust-coverage.lcov
+          if-no-files-found: error
+          retention-days: 14
       - run: cargo audit
       - run: cargo deny check
       - run: docker build -f deploy/rust/Dockerfile .
@@ -67,10 +89,89 @@ jobs:
           cache-dependency-path: interop/go/go.sum
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: npm ci && npm run build
+      - run: npm ci --ignore-scripts && npm run build
       - run: cargo build --locked -p send-relay-bin -p send-client
       - working-directory: interop/go
         run: go vet ./...
+      - run: mkdir -p artifacts
       - working-directory: interop/go
-        run: go test -v -count=1 -race ./...
+        run: go test -v -count=1 -race -coverprofile=../../artifacts/go-coverage.out ./...
+      - name: Upload Go coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-coverage-${{ github.run_attempt }}
+          path: artifacts/go-coverage.out
+          if-no-files-found: error
+          retention-days: 14
+
+  metrics:
+    name: Project metrics & coverage trends
+    needs: [checks, rust, interop]
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: npm ci
+      - run: cargo fetch --locked
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-coverage-${{ github.run_attempt }}'
+          merge-multiple: true
+          path: artifacts
+      - name: Generate metrics snapshot, charts, and step summary
+        run: |
+          node scripts/metrics.mjs \
+            --rust-coverage artifacts/rust-coverage.json \
+            --ts-coverage artifacts/ts-coverage.lcov \
+            --go-coverage artifacts/go-coverage.out \
+            --output-dir artifacts/metrics
+      - name: Record proposed history snapshot for main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_STEP_SUMMARY: ''
+        run: |
+          node scripts/metrics.mjs \
+            --record \
+            --snapshot-file artifacts/metrics/current.json \
+            --output-dir artifacts/metrics
+      - name: Upload project metrics and coverage reports (PR / branch)
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: project-metrics-preview-${{ github.run_attempt }}
+          path: |
+            artifacts/metrics/
+            artifacts/rust-coverage.lcov
+            artifacts/ts-coverage.lcov
+            artifacts/go-coverage.out
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain measured history and charts for reviewed publication (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: project-metrics-${{ github.run_attempt }}
+          path: |
+            artifacts/metrics/
+            artifacts/rust-coverage.lcov
+            artifacts/ts-coverage.lcov
+            artifacts/go-coverage.out
+            metrics/history.json
+            metrics/code-size.svg
+            metrics/coverage.svg
+            metrics/dependency-inventory.md
+          if-no-files-found: error
+          retention-days: 30
+
 

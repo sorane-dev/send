@@ -86,7 +86,7 @@ const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'So
       <div class="columns">
         <article><h3>3 層 DID &amp; Social Graph</h3><p>Public Anchor・Pairwise・Thread の 3 層 <code>did:jwk</code> と <code>Invite</code> / <code>Knock</code> × 3 軸モデルでスパム対策と多用途ワークフローを統一。5 状態 Lattice 同期の <code>ContactVault</code> を備えます。</p></article>
         <article><h3>Core + Optional Profiles（A–E）</h3><p>COSE・3 段階 S3 転送（Push / Pull）の Core に加え、Directory・Realtime/WebRTC・3 層証跡 VC・OID4VCI/OID4VP・代理委任と HITL 監査（Profile E）を段階導入できます。</p></article>
-        <article><h3>形式検証と 5 スタック実装</h3><p>Lean 4（11 モジュール・<code>SocialGraph.lean</code> 25 定理含む）で主要不変条件を検証し、TypeScript・Rust・Go・Android・iOS・Web PWA・MCP/Skills で実装しています。</p></article>
+        <article><h3>形式検証と 5 スタック実装</h3><p>Lean 4（13 モジュール・<code>SocialGraph.lean</code> 25 定理含む）で主要不変条件を検証し、TypeScript・Rust・Go・Android・iOS・Web PWA・MCP/Skills で実装しています。</p></article>
       </div>
     </div></section>
     <section class="section endpoint"><div class="shell">
@@ -400,7 +400,7 @@ const homeEn = english('Sorane Send — Cryptographic agility & capability-based
     <section class="section"><div class="shell"><h2>Architectural pillars</h2><div class="columns">
       <article><h3>3-tier DID &amp; Social Graph</h3><p>Public Anchor, Pairwise, and Thread <code>did:jwk</code> tiers with <code>Invite</code> / <code>Knock</code> × 3 axes, capability-based anti-spam, and a 5-state sync lattice in <code>ContactVault</code>.</p></article>
       <article><h3>Core + Optional Profiles (A–E)</h3><p>Start with COSE envelopes and streaming S3 (Push/Pull), then layer Directory, Realtime/WebRTC, 3-layer eDelivery VCs, OID4VCI/OID4VP, and Profile E delegation &amp; HITL audit.</p></article>
-      <article><h3>Formal models &amp; 5-stack SDKs</h3><p>11 Lean 4 modules (including 25 zero-<code>sorry</code> theorems in <code>SocialGraph.lean</code>) paired with TypeScript, Rust, Go, Android, iOS, Web PWA, and MCP/Skills.</p></article>
+      <article><h3>Formal models &amp; 5-stack SDKs</h3><p>13 Lean 4 modules (including 25 zero-<code>sorry</code> theorems in <code>SocialGraph.lean</code>) paired with TypeScript, Rust, Go, Android, iOS, Web PWA, and MCP/Skills.</p></article>
     </div></div></section>
   </main>`);
 
@@ -510,6 +510,9 @@ async function output(path, write) {
 
 const appFiles = await readdir(new URL('site/app/', root));
 const protocolFiles = (await readdir(new URL('protocol/', root))).filter((f) => f.endsWith('.js'));
+if (protocolFiles.length === 0) {
+  throw new Error('Compiled protocol/*.js files not found. Run `npm run build` before `site/build.mjs`.');
+}
 const vendorFiles = (await readdir(new URL('protocol/vendor/', root))).filter((f) => f.endsWith('.mjs'));
 const signerConfig = process.env.SEND_ANDROID_SIGNING_CERT_SHA256?.trim();
 const androidSigners = signerConfig ? [...new Set(signerConfig.split(',').map((value) => value.trim().toUpperCase()))] : [];
@@ -540,21 +543,21 @@ await Promise.all([
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       '/\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/index.html\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/404.html\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/developers/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/android/privacy/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/ja/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/assets/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
-      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: http:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'\n",
+      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n",
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
   ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),

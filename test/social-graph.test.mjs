@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  createSignedManifest,
   didJwkFromPublicJwk,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
@@ -543,3 +544,109 @@ test('Layer 2 & 3 & 4: Push privacy tier isolation, blast-radius revocation, rev
     }
   }
 });
+
+test('P1 hardening: endorsement requires bound peer_identity, mergeSnapshot rejects bucket collision, proxy verifies principalManifest', async () => {
+  const nowSec = 1_800_000_000;
+  const nowMs = nowSec * 1000;
+
+  // 1. Default storage is memory-only (never touches globalThis.localStorage unless explicitly passed)
+  const memGraph = createContactGraphStore();
+  const { identity: id1 } = await createChannelInvitation({ relays: RELAYS, nowSec });
+  const { identity: id2 } = await createChannelInvitation({ relays: RELAYS, nowSec });
+
+  // Endorsement against a channel with NO peer_identity bound MUST fail (cannot spoof introducer DID)
+  memGraph.addChannel({
+    channel_id: 'ch-unbound',
+    contact_id: 'c-unbound',
+    kind: 'relationship',
+    establishment: 'invite',
+    status: 'active',
+    privacy_tier: 'standard',
+    key_scope: { kind: 'personal' },
+    my_identity: id1,
+    created_at: nowMs,
+    updated_at: nowMs,
+  });
+  const { invitation: unboundEndorsed } = await createChannelInvitation({
+    relays: RELAYS,
+    nowSec,
+    requiresEndorsement: true,
+    endorserSigner: {
+      endorserChannelId: 'ch-unbound',
+      endorserDid: id2.did,
+      endorserPrivateJwk: id2.rootPrivateJwk,
+    },
+  });
+  const unboundRes = await verifyChannelInvitation(unboundEndorsed, { nowSec, contactGraph: memGraph });
+  assert.equal(unboundRes.ok, false);
+  assert.equal(unboundRes.reason, 'endorser_did_mismatch');
+
+  // 2. mergeSnapshot MUST reject a snapshot introducing an active bucket collision
+  const collideSnap = memGraph.exportSnapshot(nowMs + 10);
+  collideSnap.channels.push({
+    channel_id: 'ch-colliding',
+    contact_id: 'c-colliding',
+    kind: 'relationship',
+    establishment: 'invite',
+    status: 'active',
+    privacy_tier: 'standard',
+    key_scope: { kind: 'personal' },
+    my_identity: id1, // same active bucket as ch-unbound!
+    created_at: nowMs + 10,
+    updated_at: nowMs + 10,
+  });
+  assert.throws(() => memGraph.mergeSnapshot(collideSnap), /already bound to active channel/i);
+
+  // 3. verifyProxyChannelDelegation with principalManifest rejects mismatching principal encryption key
+  const principalKp = await generateSigningKeyPair();
+  const principalDid = didJwkFromPublicJwk(principalKp.publicJwk);
+  const delegateKp = await generateSigningKeyPair();
+  const delegateDid = didJwkFromPublicJwk(delegateKp.publicJwk);
+  const anchorKp = await generateSigningKeyPair();
+  const anchorDid = didJwkFromPublicJwk(anchorKp.publicJwk);
+
+  const principalEnc = await generateEncryptionKeyPair('#principal-real');
+  const realPrincipalManifest = await createSignedManifest({
+    rootPrivateJwk: principalKp.privateJwk,
+    rootPublicJwk: principalKp.publicJwk,
+    encryptionKeys: [{ id: principalEnc.id, alg: principalEnc.alg, role: 'principal', publicKeyJwk: principalEnc.publicJwk }],
+    relays: RELAYS,
+    seq: 1,
+    nowMs,
+  });
+  const { identity: fakeDelegateChan } = await createChannelInvitation({
+    relays: RELAYS,
+    nowSec,
+    encryptionKeyRoles: [
+      { id: '#fake-principal', role: 'principal' },
+      { id: '#delegate', role: 'delegate' },
+    ],
+  });
+  const delegationVc = await issueAgentDelegationCredential({
+    issuerPrivateJwk: principalKp.privateJwk,
+    issuerPublicJwk: principalKp.publicJwk,
+    subject: {
+      id: delegateDid,
+      principal_did: principalDid,
+      signing_key_id: '#delegate-key',
+      actor_type: 'ai_agent',
+      agent_label: 'Proxy Agent',
+      scopes: ['channel:establish', 'envelope:send'],
+      constraints: { allowed_target_anchors: [anchorDid] },
+    },
+    validFromMs: (nowSec - 60) * 1000,
+    validUntilMs: (nowSec + 3600) * 1000,
+  });
+
+  const spoofedKeyCheck = await verifyProxyChannelDelegation(
+    delegationVc,
+    delegateDid,
+    anchorDid,
+    fakeDelegateChan.manifest,
+    nowSec,
+    realPrincipalManifest,
+  );
+  assert.equal(spoofedKeyCheck.ok, false);
+  assert.equal(spoofedKeyCheck.reason, 'principal_encryption_key_unbound');
+});
+

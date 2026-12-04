@@ -789,6 +789,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_open_envelope(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_seal_envelope(
@@ -822,6 +824,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json(
+    ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence(
     ): Int
@@ -921,6 +925,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_open_envelope(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_open_envelope_with_manifest(`coseBytes`: RustBuffer.ByValue,`recipientIdentityJson`: RustBuffer.ByValue,`senderManifestJson`: RustBuffer.ByValue,`recipientAliases`: RustBuffer.ByValue,`recipientSubmissionPolicyJson`: RustBuffer.ByValue,`requiredAction`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_prepare_cose_sign1_tbs(`alg`: Long,`kid`: RustBuffer.ByValue,`externalAad`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
@@ -955,6 +961,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(`descJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_send_crypto_ffi_fn_func_verify_x5chain_p256_jwk(`x5chainDer`: RustBuffer.ByValue,`trustedIacaPems`: RustBuffer.ByValue,`nowUnixSec`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_inspect_passport_evidence(`cbor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_read_passport_dg1(`mrzLine2`: RustBuffer.ByValue,`transport`: Long,`maxTransceiveLength`: Int,uniffi_out_err: Pointer, 
@@ -1131,6 +1139,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_open_envelope() and 0xFFFF) != 13673) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_open_envelope_with_manifest() and 0xFFFF) != 42059) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_prepare_cose_sign1_tbs() and 0xFFFF) != 33246) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1182,6 +1193,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() and 0xFFFF) != 22770) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_x5chain_p256_jwk() and 0xFFFF) != 36443) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_inspect_passport_evidence() and 0xFFFF) != 18813) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1206,7 +1220,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_constructor_chunkdecryptorsession_from_blob_ref_json() and 0xFFFF) != 42642) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() and 0xFFFF) != 56656) {
+    if ((lib.uniffi_send_crypto_ffi_checksum_constructor_chunkencryptorsession_new() and 0xFFFF) != 38200) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_method_passporttransport_transceive() and 0xFFFF) != 65335) {
@@ -1988,7 +2002,7 @@ open class ChunkEncryptorSession: Disposable, AutoCloseable, ChunkEncryptorSessi
     }
     constructor(`docId`: kotlin.String, `chunkSize`: kotlin.ULong) :
         this(UniffiWithHandle, 
-    uniffiRustCall() { _status ->
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
     UniffiLib.uniffi_send_crypto_ffi_fn_constructor_chunkencryptorsession_new(
     
         
@@ -2352,6 +2366,8 @@ data class OpenedEnvelopeInfo (
     var `contentType`: kotlin.String
     , 
     var `payloadJson`: kotlin.String
+    , 
+    var `verifiedActorJson`: kotlin.String?
     
 ){
     
@@ -2374,6 +2390,7 @@ public object FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer<OpenedE
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -2383,7 +2400,8 @@ public object FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer<OpenedE
             FfiConverterString.allocationSize(value.`recipientDid`) +
             FfiConverterString.allocationSize(value.`docId`) +
             FfiConverterString.allocationSize(value.`contentType`) +
-            FfiConverterString.allocationSize(value.`payloadJson`)
+            FfiConverterString.allocationSize(value.`payloadJson`) +
+            FfiConverterOptionalString.allocationSize(value.`verifiedActorJson`)
     )
 
     override fun write(value: OpenedEnvelopeInfo, buf: ByteBuffer) {
@@ -2393,6 +2411,7 @@ public object FfiConverterTypeOpenedEnvelopeInfo: FfiConverterRustBuffer<OpenedE
             FfiConverterString.write(value.`docId`, buf)
             FfiConverterString.write(value.`contentType`, buf)
             FfiConverterString.write(value.`payloadJson`, buf)
+            FfiConverterOptionalString.write(value.`verifiedActorJson`, buf)
     }
 }
 
@@ -2592,6 +2611,13 @@ data class VerifiedDelegationFfi (
     var `scopes`: List<kotlin.String>
     , 
     var `depth`: kotlin.UInt
+    , 
+    var `constraintsJson`: kotlin.String?
+    , 
+    /**
+     * Delegation expiration timestamp (Unix milliseconds, matching `now_ms`).
+     */
+    var `validUntil`: kotlin.ULong?
     
 ){
     
@@ -2615,6 +2641,8 @@ public object FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer<Veri
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -2625,7 +2653,9 @@ public object FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer<Veri
             FfiConverterString.allocationSize(value.`signingKeyId`) +
             FfiConverterString.allocationSize(value.`agentLabel`) +
             FfiConverterSequenceString.allocationSize(value.`scopes`) +
-            FfiConverterUInt.allocationSize(value.`depth`)
+            FfiConverterUInt.allocationSize(value.`depth`) +
+            FfiConverterOptionalString.allocationSize(value.`constraintsJson`) +
+            FfiConverterOptionalULong.allocationSize(value.`validUntil`)
     )
 
     override fun write(value: VerifiedDelegationFfi, buf: ByteBuffer) {
@@ -2636,6 +2666,8 @@ public object FfiConverterTypeVerifiedDelegationFfi: FfiConverterRustBuffer<Veri
             FfiConverterString.write(value.`agentLabel`, buf)
             FfiConverterSequenceString.write(value.`scopes`, buf)
             FfiConverterUInt.write(value.`depth`, buf)
+            FfiConverterOptionalString.write(value.`constraintsJson`, buf)
+            FfiConverterOptionalULong.write(value.`validUntil`, buf)
     }
 }
 
@@ -2979,6 +3011,38 @@ internal object uniffiCallbackInterfacePassportTransport {
  * @suppress
  */
 public object FfiConverterTypePassportTransport: FfiConverterCallbackInterface<PassportTransport>()
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
 
 
 
@@ -3504,6 +3568,30 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     
 
         /**
+         * Opens a delivery envelope with optional sender `EndpointManifest`, recipient aliases,
+         * `SubmissionPolicy`, and required action so Profile E delegated agents and HITL approvals
+         * are cryptographically verified. Returns `verified_actor_json` describing the verified actor.
+         */
+    @Throws(CryptoFfiException::class) fun `openEnvelopeWithManifest`(`coseBytes`: kotlin.ByteArray, `recipientIdentityJson`: kotlin.String, `senderManifestJson`: kotlin.String?, `recipientAliases`: List<kotlin.String>, `recipientSubmissionPolicyJson`: kotlin.String?, `requiredAction`: kotlin.String?, `docSha256`: kotlin.String?, `nowSec`: kotlin.ULong): OpenedEnvelopeInfo {
+            return FfiConverterTypeOpenedEnvelopeInfo.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_open_envelope_with_manifest(
+    
+        
+        FfiConverterByteArray.lower(`coseBytes`),
+        FfiConverterString.lower(`recipientIdentityJson`),
+        FfiConverterOptionalString.lower(`senderManifestJson`),
+        FfiConverterSequenceString.lower(`recipientAliases`),
+        FfiConverterOptionalString.lower(`recipientSubmissionPolicyJson`),
+        FfiConverterOptionalString.lower(`requiredAction`),
+        FfiConverterOptionalString.lower(`docSha256`),
+        FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+    
+
+        /**
          * Builds the COSE protected header and `Sig_structure` so hardware keys
          * (iOS Secure Enclave / Android Keystore) can sign externally.
          */
@@ -3754,6 +3842,25 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
         FfiConverterString.lower(`descJson`),_status)
 }
     
+    
+
+        /**
+         * Validates an ISO 18013-5 `x5chain` DER certificate chain (leaf DS certificate first)
+         * against PEM-encoded trusted IACA root certificates using `send_crypto::x509` PKIX + P-256
+         * validation, and returns the verified leaf P-256 `PublicJwk` as JSON.
+         */
+    @Throws(CryptoFfiException::class) fun `verifyX5chainP256Jwk`(`x5chainDer`: List<kotlin.ByteArray>, `trustedIacaPems`: List<kotlin.String>, `nowUnixSec`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_verify_x5chain_p256_jwk(
+    
+        
+        FfiConverterSequenceByteArray.lower(`x5chainDer`),
+        FfiConverterSequenceString.lower(`trustedIacaPems`),
+        FfiConverterULong.lower(`nowUnixSec`),_status)
+}
+    )
+    }
     
 
     @Throws(PassportReadException::class) fun `inspectPassportEvidence`(`cbor`: kotlin.ByteArray): PassportDg1 {

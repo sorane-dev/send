@@ -271,6 +271,42 @@ async fn main() {
         None
     };
 
+    let tenant_auth_tokens: std::collections::HashMap<String, String> =
+        std::env::var("DELIVERY_TENANT_AUTH_TOKENS")
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+    let trusted_issuer_jwks: std::collections::HashMap<String, Vec<send_types::PublicJwk>> =
+        std::env::var("VC_TRUSTED_ISSUER_JWKS")
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+    let mut allowed_git_hosts: std::collections::HashSet<String> = ["github.com", "gitlab.com"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    if let Ok(extra_hosts) = std::env::var("DELIVERY_GIT_HOSTS") {
+        for host in extra_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            allowed_git_hosts.insert(host.trim_end_matches('.').to_ascii_lowercase());
+        }
+    }
+    let rate_limit_per_min: u32 = std::env::var("RATE_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(120);
+    let trust_proxy = std::env::var("TRUST_PROXY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let oidc_audience = std::env::var("OIDC_AUDIENCE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let router_opts = RouterOptions {
         storage_kind,
         immutable,
@@ -278,7 +314,23 @@ async fn main() {
             .ok()
             .filter(|s| !s.trim().is_empty()),
         tee_provider,
+        tenant_auth_tokens,
+        trusted_issuer_jwks,
+        allowed_git_hosts,
+        oidc_audience,
+        rate_limit_per_min,
+        trust_proxy,
+        ..RouterOptions::default()
     };
+
+    let blind_read_token = std::env::var("DELIVERY_BLIND_READ_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("BLIND_READ_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
 
     let state = AppState {
         store: store.clone(),
@@ -287,7 +339,7 @@ async fn main() {
         s3_presign,
         max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
         relay_public_url,
-        blind_read_token: std::env::var("BLIND_READ_TOKEN").ok(),
+        blind_read_token,
         notification_hosts: std::env::var("DELIVERY_NOTIFICATION_HOSTS")
             .unwrap_or_default()
             .split(',')

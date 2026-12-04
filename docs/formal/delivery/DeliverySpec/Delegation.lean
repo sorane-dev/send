@@ -88,6 +88,19 @@ structure DelegationVc where
 def effectiveScopes (manifestScopes vcScopes : List DelegationScope) : List DelegationScope :=
   vcScopes.filter (fun s => manifestScopes.contains s)
 
+/-- Exact intersection semantics of `effectiveScopes`. -/
+theorem effectiveScopes_mem_iff (manifestScopes vcScopes : List DelegationScope)
+    (s : DelegationScope) :
+    (effectiveScopes manifestScopes vcScopes).contains s = true ↔
+      manifestScopes.contains s = true ∧ vcScopes.contains s = true := by
+  unfold effectiveScopes
+  constructor
+  · intro h
+    have hmem := List.mem_filter.mp (List.contains_iff_mem.mp h)
+    exact ⟨hmem.2, List.contains_iff_mem.mpr hmem.1⟩
+  · rintro ⟨hm, hv⟩
+    exact List.contains_iff_mem.mpr (List.mem_filter.mpr ⟨List.contains_iff_mem.mp hv, hm⟩)
+
 def verifyDelegationSession (subkeys : List ManifestAgentSubkey) (vc : DelegationVc)
     (now : Timestamp) : Option SessionAuth :=
   if !vc.sigValid || vc.issuer != vc.principalDid || now < vc.validFrom || vc.validUntil ≤ now then
@@ -182,12 +195,14 @@ structure ApprovalAttestation where
   sigValid : Bool
   deriving DecidableEq, Repr
 
-def verifyEnvelopeActor (principalDid : Did) (kid : String)
+def verifyEnvelopeActor (principalDid : Did) (kid : String) (envelopeSigValid : Bool)
     (subkey : Option ManifestAgentSubkey) (vc : Option DelegationVc)
     (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
     (action : DelegationScope) (recipientRequiresCountersign : Bool)
     (approval : Option ApprovalAttestation) (now : Timestamp) : VerifiedActor :=
-  if kid == s!"{principalDid}#root" then
+  if !envelopeSigValid then
+    .rejected
+  else if kid == s!"{principalDid}#root" then
     .principal principalDid
   else
     match subkey, vc with
@@ -198,6 +213,8 @@ def verifyEnvelopeActor (principalDid : Did) (kid : String)
         .rejected
       else if sk.actorType == .principal then
         .principal principalDid
+      else if !(effectiveScopes sk.scopes d.scopes).contains action then
+        .rejected
       else
         let needsApproval := recipientRequiresCountersign || d.requireHumanFor.contains action
         let approvalOk := match approval with
@@ -214,49 +231,103 @@ def verifyEnvelopeActor (principalDid : Did) (kid : String)
           .delegatedAgent principalDid sk.actorDid approvalOk
     | _, _ => .rejected
 
+/-- Theorem 4a: Any envelope with an invalid signature (including `#root`) is strictly rejected. -/
+theorem verifyEnvelopeActor_rejects_invalid_sig (principalDid : Did) (kid : String)
+    (subkey : Option ManifestAgentSubkey) (vc : Option DelegationVc)
+    (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
+    (action : DelegationScope) (reqCs : Bool) (approval : Option ApprovalAttestation)
+    (now : Timestamp) :
+    verifyEnvelopeActor principalDid kid false subkey vc recipientDid docSha256 delegationDigest
+      action reqCs approval now = .rejected := by
+  simp [verifyEnvelopeActor]
+
+/-- Theorem 4b: A delegated agent envelope is rejected if `action` is not in
+    `effectiveScopes` (Manifest.scopes ∩ DelegationVC.scopes). -/
+theorem verifyEnvelopeActor_rejects_missing_scope (principalDid : Did) (kid : String)
+    (envelopeSigValid : Bool) (sk : ManifestAgentSubkey) (d : DelegationVc)
+    (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
+    (action : DelegationScope) (reqCs : Bool) (approval : Option ApprovalAttestation)
+    (now : Timestamp)
+    (hnotRoot : kid ≠ s!"{principalDid}#root")
+    (hagent : sk.actorType = .aiAgent)
+    (hmissing : sk.scopes.contains action = false ∨ d.scopes.contains action = false) :
+    verifyEnvelopeActor principalDid kid envelopeSigValid (some sk) (some d)
+      recipientDid docSha256 delegationDigest action reqCs approval now = .rejected := by
+  have heff : (effectiveScopes sk.scopes d.scopes).contains action = false := by
+    cases h : (effectiveScopes sk.scopes d.scopes).contains action with
+    | false => rfl
+    | true =>
+      have ⟨hm, hv⟩ := (effectiveScopes_mem_iff sk.scopes d.scopes action).mp h
+      rcases hmissing with hm0 | hv0
+      · rw [hm0] at hm; exact False.elim (Bool.false_ne_true hm)
+      · rw [hv0] at hv; exact False.elim (Bool.false_ne_true hv)
+  unfold verifyEnvelopeActor
+  cases envelopeSigValid with
+  | false => simp
+  | true =>
+    have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hbeq, hagent]
+    split
+    · rfl
+    · split
+      · contradiction
+      · rw [heff]; simp
+
 /-- Theorem 4: An envelope signed with an AI agent subkey can never verify as principal root. -/
 theorem agent_cannot_impersonate_principal (principalDid : Did) (kid : String)
-    (sk : ManifestAgentSubkey) (vc : Option DelegationVc)
+    (envelopeSigValid : Bool) (sk : ManifestAgentSubkey) (vc : Option DelegationVc)
     (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
     (action : DelegationScope) (reqCs : Bool) (approval : Option ApprovalAttestation)
     (now : Timestamp)
     (hnotRoot : kid ≠ s!"{principalDid}#root")
     (hagent : sk.actorType = .aiAgent) :
-    verifyEnvelopeActor principalDid kid (some sk) vc recipientDid docSha256 delegationDigest
+    verifyEnvelopeActor principalDid kid envelopeSigValid (some sk) vc recipientDid docSha256 delegationDigest
       action reqCs approval now ≠ .principal principalDid := by
   unfold verifyEnvelopeActor
-  have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
-  simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
-  cases vc with
-  | none => intro h; cases h
-  | some d =>
-    simp only [hagent]
-    split
-    · intro h; cases h
-    · split
-      · contradiction
-      · split <;> (split <;> (intro h; cases h))
+  cases envelopeSigValid with
+  | false =>
+    simp only [Bool.not_false, ↓reduceIte]
+    intro h; cases h
+  | true =>
+    have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hbeq]
+    cases vc with
+    | none => intro h; cases h
+    | some d =>
+      simp only [hagent]
+      split
+      · intro h; cases h
+      · split
+        · contradiction
+        · split
+          · intro h; cases h
+          · cases approval <;> (dsimp only; split <;> (intro h; cases h))
 
 /-- Theorem 5: HITL countersignature requirement blocks agent submission when approval is missing or invalid. -/
 theorem hitl_countersign_required_enforced (principalDid : Did) (kid : String)
-    (sk : ManifestAgentSubkey) (d : DelegationVc)
+    (envelopeSigValid : Bool) (sk : ManifestAgentSubkey) (d : DelegationVc)
     (recipientDid : Did) (docSha256 delegationDigest : KeyHash)
     (action : DelegationScope) (reqCs : Bool) (now : Timestamp)
     (hnotRoot : kid ≠ s!"{principalDid}#root")
     (hagent : sk.actorType = .aiAgent)
     (hreq : reqCs = true ∨ d.requireHumanFor.contains action = true) :
-    verifyEnvelopeActor principalDid kid (some sk) (some d) recipientDid docSha256 delegationDigest
-      action reqCs none now = .rejected := by
+    verifyEnvelopeActor principalDid kid envelopeSigValid (some sk) (some d)
+      recipientDid docSha256 delegationDigest action reqCs none now = .rejected := by
   unfold verifyEnvelopeActor
-  have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
-  simp only [hbeq, Bool.false_eq_true, ↓reduceIte, hagent]
-  split
-  · rfl
-  · split
-    · contradiction
-    · rcases hreq with hr | hd
-      · simp [hr]
-      · simp [List.contains_iff_mem.mp hd]
+  cases envelopeSigValid with
+  | false => simp
+  | true =>
+    have hbeq : (kid == s!"{principalDid}#root") = false := beq_false_of_ne hnotRoot
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hbeq, hagent]
+    split
+    · rfl
+    · split
+      · contradiction
+      · split
+        · rfl
+        · rcases hreq with hr | hd
+          · simp [hr]
+          · simp [List.contains_iff_mem.mp hd]
 
 /-- 6. Root-Only Administrative Operations Guard. -/
 def authorizeRootOnlyOp (auth : SessionAuth) (_op : RootOnlyOp) : Bool :=

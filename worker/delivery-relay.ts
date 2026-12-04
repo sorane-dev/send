@@ -45,6 +45,7 @@ import {
   type TenantJwtReplayCache,
   type TrustedIssuerJwksMap,
 } from './vc-verifier.js';
+export type { TenantJwtReplayCache } from './vc-verifier.js';
 import { isAllowedNotificationEndpoint } from './https-endpoint.js';
 export { isSafeHttpsEndpointUrl } from './https-endpoint.js';
 import { configureCustomStorage, maintainCustomUpload, SHARED_FILE_BYTES, STORAGE_ID, storageProfileSummary,
@@ -577,7 +578,10 @@ async function verifyKeyChallenge(
   sessionStore?: AuthSessionStore,
 ): Promise<VerifiedKeyChallenge> {
   const authHeader = request.headers.get('authorization') ?? '';
-  const queryToken = new URL(request.url).searchParams.get('access_token') ?? '';
+  const reqUrl = new URL(request.url);
+  const queryToken = reqUrl.pathname === '/api/delivery/v1/inbox/stream'
+    ? (reqUrl.searchParams.get('access_token') ?? '')
+    : '';
   const bearerToken = authHeader.startsWith('Bearer sdd_sess_')
     ? authHeader.slice(7).trim()
     : queryToken.startsWith('sdd_sess_')
@@ -591,7 +595,7 @@ async function verifyKeyChallenge(
       return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
     }
     if (sess.delegated && sess.actorDid && sess.actorBucket && sess.signingKeyId && sess.delegationDigest && sess.scopes) {
-      // Live revocation check against the principal's latest EndpointManifest.
+      // Live revocation & scope-narrowing check against the principal's latest EndpointManifest.
       const manifest = await store.getManifest(sess.bucket);
       const nowSec = Math.floor(nowMs / 1000);
       const subkey = manifest?.signing_keys?.find((sk) => sk.id === sess.signingKeyId);
@@ -604,6 +608,9 @@ async function verifyKeyChallenge(
         await activeSessions.delete(bearerToken);
         return { ok: false, response: jsonResponse({ error: 'delegation_revoked' }, 401) };
       }
+      const liveScopes: ReadonlySet<DelegationScope> = subkey.scopes !== undefined
+        ? new Set(computeEffectiveScopes(subkey.scopes, Array.from(sess.scopes)))
+        : sess.scopes;
       return {
         ok: true,
         did: sess.did,
@@ -613,7 +620,7 @@ async function verifyKeyChallenge(
         actorBucket: sess.actorBucket,
         signingKeyId: sess.signingKeyId,
         delegationDigest: sess.delegationDigest,
-        scopes: sess.scopes,
+        scopes: liveScopes,
       };
     }
     return { ok: true, did: sess.did, bucket: sess.bucket, delegated: false };
@@ -877,9 +884,14 @@ export interface DeliveryRelayOptions {
   getRelaySigningKey?: () => Promise<RelaySigningKeyPair>;
   notificationHosts?: ReadonlySet<string>;
   /** Optional Durable Object WebSocket Hibernation upgrade handler for /inbox/stream. */
-  onWebSocketUpgrade?: (request: Request, auth: { did: string; bucket: string } | null) => Promise<Response | null>;
+  onWebSocketUpgrade?: (
+    request: Request,
+    auth: { did: string; bucket: string; delegated?: boolean; scopes?: readonly DelegationScope[] } | null,
+  ) => Promise<Response | null>;
   /** Optional ephemeral binary COSE forwarder (e.g. DO WebSocket broadcast) for WebRTC signaling. */
   onEphemeralCose?: (recipientBucket: string, coseBytes: Uint8Array) => Promise<number>;
+  /** Optional allowlist of trusted Git OAuth hosts (defaults strictly to github.com / gitlab.com). */
+  allowedGitHosts?: readonly string[];
   oidcJwks?: OidcJwks;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -996,6 +1008,14 @@ export function deliveryRelayOptionsFromEnv(
         ? env.DELIVERY_NOTIFICATION_HOSTS.split(',').map((host) => host.trim().toLowerCase()).filter(Boolean)
         : [],
     ),
+    ...(typeof env.DELIVERY_GIT_HOSTS === 'string' && env.DELIVERY_GIT_HOSTS.trim()
+      ? {
+          allowedGitHosts: env.DELIVERY_GIT_HOSTS
+            .split(',')
+            .map((host) => host.trim().toLowerCase())
+            .filter(Boolean),
+        }
+      : {}),
     ...(extra.onWebSocketUpgrade ? { onWebSocketUpgrade: extra.onWebSocketUpgrade } : {}),
     ...(extra.onEphemeralCose ? { onEphemeralCose: extra.onEphemeralCose } : {}),
     ...(s3Presign ? { s3Presign } : {}),
@@ -2061,9 +2081,16 @@ export async function dispatchDeliveryRelay(
 
     const migratedAliases: string[] = [];
     if (Array.isArray(body.alias_keys)) {
+      if (body.alias_keys.length > 64) {
+        return jsonResponse({ error: 'too_many_alias_keys' }, 400);
+      }
+      const seenAliases = new Set<string>();
       for (const rawKey of body.alias_keys) {
         if (typeof rawKey !== 'string' || !rawKey.trim()) continue;
-        const existing = await store.getAliasBinding(rawKey);
+        const normalizedKey = normalizeAliasKeyInput(rawKey);
+        if (!normalizedKey || seenAliases.has(normalizedKey)) continue;
+        seenAliases.add(normalizedKey);
+        const existing = await store.getAliasBinding(normalizedKey);
         if (existing && existing.key_hash === oldKeyHash) {
           await store.bindAlias({
             ...existing,
@@ -2071,7 +2098,7 @@ export async function dispatchDeliveryRelay(
             did: cert.new_did,
             updated_at: nowMs,
           });
-          migratedAliases.push(rawKey);
+          migratedAliases.push(normalizedKey);
         }
       }
     }
@@ -2114,7 +2141,7 @@ export async function dispatchDeliveryRelay(
 
     let profile;
     try {
-      profile = await fetchGitAccountProfile(provider, accessToken, host, options.fetchImpl);
+      profile = await fetchGitAccountProfile(provider, accessToken, host, options.fetchImpl, options.allowedGitHosts);
     } catch (err) {
       return jsonResponse(
         { error: 'provider_auth_failed', detail: err instanceof Error ? err.message : String(err) },
@@ -2177,7 +2204,11 @@ export async function dispatchDeliveryRelay(
       || body.provider === 'oidc'
     ) ? body.provider : null;
     const idToken = typeof body.id_token === 'string' ? body.id_token : '';
-    const expectedAudience = typeof body.expected_audience === 'string' ? body.expected_audience : '';
+    const requestedAudience = typeof body.expected_audience === 'string' ? body.expected_audience.trim() : '';
+    if (options.oidcAudience && requestedAudience && requestedAudience !== options.oidcAudience) {
+      return jsonResponse({ error: 'oidc_audience_mismatch' }, 403);
+    }
+    const expectedAudience = options.oidcAudience ?? requestedAudience;
     const expectedNonce = typeof body.expected_nonce === 'string' ? body.expected_nonce : undefined;
     const acceptedIssuers = Array.isArray(body.accepted_issuers)
       ? body.accepted_issuers.filter((i): i is string => typeof i === 'string')
@@ -2331,7 +2362,7 @@ export async function dispatchDeliveryRelay(
       }
       let profile;
       try {
-        profile = await fetchGitAccountProfile(provider, accessToken, host, options.fetchImpl);
+        profile = await fetchGitAccountProfile(provider, accessToken, host, options.fetchImpl, options.allowedGitHosts);
       } catch (err) {
         return jsonResponse(
           { error: 'provider_auth_failed', detail: err instanceof Error ? err.message : String(err) },
@@ -2353,7 +2384,11 @@ export async function dispatchDeliveryRelay(
       };
     } else if (provider === 'google' || provider === 'gbizid' || provider === 'digital-auth' || provider === 'oidc') {
       const idToken = typeof body.id_token === 'string' ? body.id_token : '';
-      const expectedAudience = typeof body.expected_audience === 'string' ? body.expected_audience : '';
+      const requestedAudience = typeof body.expected_audience === 'string' ? body.expected_audience.trim() : '';
+      if (options.oidcAudience && requestedAudience && requestedAudience !== options.oidcAudience) {
+        return jsonResponse({ error: 'oidc_audience_mismatch' }, 403);
+      }
+      const expectedAudience = options.oidcAudience ?? requestedAudience;
       const expectedNonce = typeof body.expected_nonce === 'string' ? body.expected_nonce : undefined;
       const acceptedIssuers = Array.isArray(body.accepted_issuers)
         ? body.accepted_issuers.filter((i): i is string => typeof i === 'string')
@@ -2395,7 +2430,23 @@ export async function dispatchDeliveryRelay(
         if (provider !== 'gbizid' && provider !== 'digital-auth' && provider !== 'oidc') {
           return jsonResponse({ error: 'corp_requires_attestation' }, 403);
         }
-      } else if (!aliasKey) {
+        const expectedCorpNo = aliasKey.slice('corp:jp:'.length);
+        const claimedCorpNo = identity.corporateNumber
+          ? identity.corporateNumber.replace(/[^0-9]/g, '')
+          : '';
+        if (!claimedCorpNo || claimedCorpNo !== expectedCorpNo) {
+          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
+        }
+      } else if (aliasKey) {
+        const derivedSubjectKey = normalizeAliasKeyInput(
+          identity.provider === 'google' && identity.email
+            ? `google:email:${identity.email}`
+            : identity.subject,
+        );
+        if (!derivedSubjectKey || aliasKey !== derivedSubjectKey) {
+          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
+        }
+      } else {
         aliasKey = normalizeAliasKeyInput(
           identity.provider === 'google' && identity.email
             ? `google:email:${identity.email}`
@@ -2747,7 +2798,7 @@ export async function dispatchDeliveryRelay(
         }
         let decodedBytes: Uint8Array;
         try {
-          decodedBytes = base64UrlDecodeBytes(envelope.slice(5));
+          decodedBytes = base64UrlDecodeBytes(envelope.slice(envelope.indexOf(':') + 1));
         } catch {
           return jsonResponse({ error: 'invalid_envelope' }, 400);
         }
@@ -2869,13 +2920,18 @@ export async function dispatchDeliveryRelay(
       (!isWebSocket && Boolean(url.searchParams.get('access_token'))) ||
       Boolean(request.headers.get('x-delivery-did'));
 
-    let authResult: { did: string; bucket: string } | null = null;
+    let authResult: { did: string; bucket: string; delegated?: boolean; scopes?: DelegationScope[] } | null = null;
     if (hasAuthAttempt || !isWebSocket) {
       const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
       const scopeErr = requireDelegatedScope(auth, 'inbox:read');
       if (scopeErr) return scopeErr;
-      authResult = { did: auth.did, bucket: auth.bucket };
+      authResult = {
+        did: auth.did,
+        bucket: auth.bucket,
+        delegated: auth.delegated,
+        scopes: auth.delegated ? Array.from(auth.scopes) : undefined,
+      };
     }
 
     if (isWebSocket && options.onWebSocketUpgrade) {

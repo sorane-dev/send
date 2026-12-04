@@ -14,6 +14,7 @@ data class TofuEntry(
     val did: String,
     val keyHash: String,
     val relays: List<RelayEndpoint> = emptyList(),
+    val manifestSeq: Long? = null,
 )
 
 /**
@@ -31,6 +32,7 @@ class TofuVault(
         did: String,
         keyHash: String,
         relays: List<RelayEndpoint> = emptyList(),
+        manifestSeq: Long? = null,
     ): TofuEntry {
         val existing = entries[alias]
         if (existing != null && (existing.did != did || existing.keyHash != keyHash)) {
@@ -38,12 +40,24 @@ class TofuVault(
                 "TOFU key mismatch for $alias: pinned ${existing.keyHash}, got $keyHash"
             )
         }
+        val existingSeq = existing?.manifestSeq
+        if (existingSeq != null && manifestSeq != null && manifestSeq < existingSeq) {
+            throw SendException(
+                "Manifest sequence rollback for $alias: pinned $existingSeq, got $manifestSeq"
+            )
+        }
         val mergedRelays = if (relays.isNotEmpty()) relays else (existing?.relays ?: emptyList())
+        val mergedSeq = when {
+            existingSeq != null && manifestSeq != null -> maxOf(existingSeq, manifestSeq)
+            manifestSeq != null -> manifestSeq
+            else -> existingSeq
+        }
         val updated = TofuEntry(
             alias = alias,
             did = did,
             keyHash = keyHash,
             relays = mergedRelays,
+            manifestSeq = mergedSeq,
         )
         entries[alias] = updated
         return updated
@@ -64,7 +78,7 @@ class TofuVault(
             )
         }
         val newHash = keyHashFromDidStr(newDid)
-        val updated = existing.copy(did = newDid, keyHash = newHash)
+        val updated = existing.copy(did = newDid, keyHash = newHash, manifestSeq = null)
         entries[alias] = updated
         return updated
     }
@@ -72,8 +86,10 @@ class TofuVault(
     fun toJson(): String = Json.encodeToString(entries.values.toList())
 
     companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+
         fun fromJson(json: String): TofuVault {
-            val list = Json.decodeFromString<List<TofuEntry>>(json)
+            val list = this.json.decodeFromString<List<TofuEntry>>(json)
             return TofuVault(list.associateBy { it.alias }.toMutableMap())
         }
     }

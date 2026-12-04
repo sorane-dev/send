@@ -2,7 +2,7 @@
 
 [English reference](did-management-and-social-graph.md) · **日本語**
 
-> **ステータス**: Draft（2 プリミティブ × 3 軸モデル整理済み・Lean 4 形式検証対象定義）
+> **ステータス**: Implemented（2 プリミティブ × 3 軸モデルを TS `protocol/social-graph.ts`・Rust `crates/send-crypto/src/social_graph.rs`・Go `interop/go/send/social_graph.go`・Android/iOS SDK・JSON Schema へ実装済み、Lean 4 `DeliverySpec/SocialGraph.lean` 25 定理 `sorry` ゼロ検証済み）
 > **関連ドキュメント**: [Distributed Document Delivery 設計書](distributed-document-delivery-ja.md) / [DID 名前解決＆表記揺らぎ正規化設計書](did-name-resolution-ja.md) / [エージェント委任と MCP 設計書](agent-delegation-and-mcp-ja.md)
 > **形式検証スイート**: [Lean 4 形式検証スイート](../formal/delivery/README-ja.md)
 
@@ -225,8 +225,8 @@ sequenceDiagram
 
 ---
 
-## 7. 今後のステップ
+## 7. 実装状況
 
-1. **Lean 4 仕様の実装**: `docs/formal/delivery/DeliverySpec/SocialGraph.lean` を追加し、`lake build` で `sorry` なし検証を通す。
-2. **スキーマ・プロトコル定義**: `docs/schemas/delivery-protocol-v2.schema.json` へ `ChannelInvitation`・`channel.knock` / `accept` / `close` ペイロードと `ContactVault` スキーマを追加。
-3. **クライアント統合**: `protocol/` の `AliasVaultStore` と `PairwiseIdentityStore` を `ContactGraphStore` へ統合し、PWA（`site/app/`）へ QR 交換・回収招待・匿名相談フローを組み込む。
+1. **Lean 4 形式仕様 — 完了**: [`docs/formal/delivery/DeliverySpec/SocialGraph.lean`](../formal/delivery/DeliverySpec/SocialGraph.lean) を実装し、CI（`delivery-formal.yml`）の `lake build` で 25 定理すべて `sorry`/`axiom` ゼロで検証済み。
+2. **スキーマ・プロトコル定義 — 完了**: [`docs/schemas/delivery-protocol-v2.schema.json`](../schemas/delivery-protocol-v2.schema.json) へ Social Graph 型群を追加し、[`protocol/social-graph.ts`](../../protocol/social-graph.ts)・[`crates/send-crypto/src/social_graph.rs`](../../crates/send-crypto/src/social_graph.rs)・[`interop/go/send/social_graph.go`](../../interop/go/send/social_graph.go) で 3 言語統一ワイヤー形式および相互検証テストを整備済み。
+3. **クライアント統合 — 実装済み（UI 拡張継続）**: TypeScript / Rust / Go / Android / iOS SDK へ `ContactVault` と `Invite` / `Knock` / `Endorsement` / 代理チャネル確立を実装済み。Web PWA（`site/app/`）での QR 交換・回収招待・匿名相談フローのさらなる UX 磨き込みを継続する。

@@ -4,6 +4,7 @@ import SendKit
 
 struct PhysicalCardSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedKind: PhysicalCardKind = .myNumberCard
     @State private var accessCode: String = ""
@@ -28,11 +29,9 @@ struct PhysicalCardSheet: View {
                         Text("Passport (ICAO 9303)").tag(PhysicalCardKind.passport)
                     }
                     .onChange(of: selectedKind) { _ in
-                        accessCode = ""
-                        licencePin2 = ""
+                        wipeSensitiveState()
                         includePortrait = false
                         myNumberAttestedUnavailable = false
-                        cardData = nil
                         errorMessage = nil
                     }
 
@@ -128,7 +127,18 @@ struct PhysicalCardSheet: View {
             }
             .navigationTitle("Physical ID Card")
             .toolbar {
-                Button("Done") { dismiss() }
+                Button("Done") {
+                    wipeSensitiveState()
+                    dismiss()
+                }
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase != .active {
+                    wipeSensitiveState()
+                }
+            }
+            .onDisappear {
+                wipeSensitiveState()
             }
         }
     }
@@ -155,6 +165,13 @@ struct PhysicalCardSheet: View {
         }
     }
 
+    private func wipeSensitiveState() {
+        accessCode = ""
+        licencePin2 = ""
+        cardData?.clearSensitiveData()
+        cardData = nil
+    }
+
     private var canStart: Bool {
         let pin1 = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
@@ -170,6 +187,7 @@ struct PhysicalCardSheet: View {
         let pin1 = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
         do {
+            cardData?.clearSensitiveData()
             if selectedKind == .passport && collectPassportEvidence, let mrz = pin1 {
                 cardData = try await reader.readPassportForStorage(mrzLine: mrz)
             } else {
@@ -180,6 +198,9 @@ struct PhysicalCardSheet: View {
                     licencePin2: pin2
                 )
             }
+            // Clear PIN/MRZ inputs immediately after reading so secrets do not linger in UI state.
+            accessCode = ""
+            licencePin2 = ""
         } catch {
             errorMessage = error.localizedDescription
         }

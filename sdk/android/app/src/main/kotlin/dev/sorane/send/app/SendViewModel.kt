@@ -17,10 +17,12 @@ import dev.sorane.send.StorageBucketRegistration
 import java.io.File
 import dev.sorane.send.Oid4vpRequestPayload
 import dev.sorane.send.Oid4vpResponsePayload
+import dev.sorane.send.PullPolicy
 import dev.sorane.send.SendClient
 import dev.sorane.send.SendIdentity
 import dev.sorane.send.TofuEntry
 import dev.sorane.send.TofuVault
+import dev.sorane.send.TrustLevel
 import dev.sorane.send.X5ChainVerifier
 import dev.sorane.send.android.AndroidSendStorage
 import dev.sorane.send.android.DigitalCredentialPresenter
@@ -111,16 +113,46 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val pullPolicy = PullPolicy(quarantineUnknownSenders = true, minTrustLevel = TrustLevel.TOFU)
+
+    private fun trustLevelForSender(senderDid: String): TrustLevel {
+        if (senderDid == identity.did) return TrustLevel.VERIFIED
+        if (tofuVault.allEntries().any { it.did == senderDid }) return TrustLevel.TOFU
+        return TrustLevel.UNKNOWN
+    }
+
     fun updateTrustedIacaPem(pem: String) {
         val trimmed = pem.trim()
-        prefs.edit().putString(KEY_TRUSTED_IACA_PEM, trimmed).apply()
-        val count = if (trimmed.isEmpty()) 0 else X5ChainVerifier.parseX509Pem(trimmed).size
-        _uiState.update {
-            it.copy(
-                trustedIacaPem = trimmed,
-                statusMessage = "Saved $count IACA root certificate(s)",
-                errorMessage = null,
-            )
+        viewModelScope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val parsedCount = if (trimmed.isEmpty()) {
+                        0
+                    } else {
+                        val parsed = X5ChainVerifier.parseX509Pem(trimmed)
+                        if (parsed.isEmpty()) {
+                            throw IllegalArgumentException("No valid PEM CERTIFICATE blocks found")
+                        }
+                        parsed.size
+                    }
+                    prefs.edit().putString(KEY_TRUSTED_IACA_PEM, trimmed).apply()
+                    parsedCount
+                }
+                _uiState.update {
+                    it.copy(
+                        trustedIacaPem = trimmed,
+                        statusMessage = "Saved $count IACA root certificate(s)",
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = "Invalid IACA PEM: ${t.message ?: t.javaClass.simpleName}",
+                        statusMessage = null,
+                    )
+                }
+            }
         }
     }
 
@@ -198,6 +230,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveAttachment(item: InboxItem, destination: Uri) = runAction("Attachment saved") {
         val app = getApplication<Application>()
+        val senderTrust = trustLevelForSender(item.senderDid)
         withContext(Dispatchers.IO) {
             try {
                 when (val body = item.payload.body) {
@@ -207,7 +240,16 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     is DeliveryBody.Blob -> {
                         val temp = File.createTempFile("send-attachment-", ".tmp", app.cacheDir)
                         try {
-                            temp.outputStream().use { client.downloadBlobTo(identity, body.blobRef, item.docId, it) }
+                            temp.outputStream().use {
+                                client.downloadBlobTo(
+                                    recipient = identity,
+                                    blobRef = body.blobRef,
+                                    docId = item.docId,
+                                    destination = it,
+                                    policy = pullPolicy,
+                                    senderTrust = senderTrust,
+                                )
+                            }
                             app.contentResolver.openOutputStream(destination, "wt")?.use { output ->
                                 temp.inputStream().use { it.copyTo(output) }
                             } ?: error("Could not open the destination")
@@ -256,7 +298,12 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
 
     fun ackEnvelope(envelopeId: String) {
         runAction("Receipt sent") {
-            client.ackEnvelope(identity, envelopeId)
+            val matching = _uiState.value.inbox.firstOrNull { it.envelopeId == envelopeId }
+            val blobIds = when (val body = matching?.payload?.body) {
+                is DeliveryBody.Blob -> listOf(body.blobRef.blobId)
+                else -> emptyList()
+            }
+            client.ackEnvelope(identity, envelopeId, blobIds)
             _uiState.update { it.copy(ackedIds = it.ackedIds + envelopeId) }
         }
     }
@@ -276,60 +323,74 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                 ?: _uiState.value.appOrigin
             val queryId = "mdl"
             val claims = cleanClaims.map { DcqlClaimDto(namespace = namespace.trim(), claimName = it) }
-            val dcql = Oid4vpDcApiBridge.buildMinimalDcqlQuery(
-                queryId = queryId,
-                docType = docType.trim(),
-                claims = claims,
-            )
-            val saltBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-            val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
-            val sessionId = "sess-${UUID.randomUUID()}"
-            val expiresAt = Instant.now().epochSecond + 600L
-
-            val sessionJson = Oid4vpDcApiBridge.createVerifierSessionJson(
-                sessionId = sessionId,
-                verifierDid = identity.did,
-                expectedHolderDid = holderDid,
-                expectedOrigin = origin,
-                clientId = origin,
-                saltHex = saltHex,
-                allowedClaims = claims,
-                expiresAtSec = expiresAt,
-            )
-            val sessionObj = Json.parseToJsonElement(sessionJson).jsonObject
-            val boundNonce = sessionObj["bound_nonce"]?.jsonPrimitive?.content
-                ?: throw IllegalStateException("Session missing bound_nonce")
-            val jweKeyObj = sessionObj["ephemeral_jwe_key"]?.jsonObject
-                ?: throw IllegalStateException("Session missing ephemeral_jwe_key")
-            val jweKeyJson = Json.encodeToString(jweKeyObj)
-            val ephPubJwkJson = Json.encodeToString(
-                jweKeyObj["public_jwk"] ?: throw IllegalStateException("Session missing public_jwk"),
-            )
-
-            val existing = loadStoredOid4vpSessions().toMutableList()
-            existing.add(
-                StoredOid4vpSession(
-                    sessionId = sessionId,
-                    expectedHolderDid = holderDid,
-                    sessionJson = sessionJson,
-                    jweKeyJson = jweKeyJson,
+            val req = withContext(Dispatchers.IO) {
+                val dcql = Oid4vpDcApiBridge.buildMinimalDcqlQuery(
                     queryId = queryId,
-                ),
-            )
-            saveStoredOid4vpSessions(existing.takeLast(20))
+                    docType = docType.trim(),
+                    claims = claims,
+                )
+                val saltBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
+                val sessionId = "sess-${UUID.randomUUID()}"
+                val nowSec = Instant.now().epochSecond
+                val expiresAt = nowSec + 600L
 
-            val req = Oid4vpRequestPayload(
-                protocol = "openid4vp-v1-unsigned",
-                nonce = boundNonce,
-                clientId = origin,
-                dcqlQueryJson = dcql,
-                ephemeralPublicJwkJson = ephPubJwkJson,
-            )
+                val sessionJson = Oid4vpDcApiBridge.createVerifierSessionJson(
+                    sessionId = sessionId,
+                    verifierDid = identity.did,
+                    expectedHolderDid = holderDid,
+                    expectedOrigin = origin,
+                    clientId = origin,
+                    saltHex = saltHex,
+                    allowedClaims = claims,
+                    expiresAtSec = expiresAt,
+                )
+                val sessionObj = Json.parseToJsonElement(sessionJson).jsonObject
+                val boundNonce = sessionObj["bound_nonce"]?.jsonPrimitive?.content
+                    ?: throw IllegalStateException("Session missing bound_nonce")
+                val jweKeyObj = sessionObj["ephemeral_jwe_key"]?.jsonObject
+                    ?: throw IllegalStateException("Session missing ephemeral_jwe_key")
+                val jweKeyJson = Json.encodeToString(jweKeyObj)
+                val ephPubJwkJson = Json.encodeToString(
+                    jweKeyObj["public_jwk"] ?: throw IllegalStateException("Session missing public_jwk"),
+                )
+
+                val signedRequestJwt = Oid4vpDcApiBridge.signRequestJwt(
+                    identity = identity,
+                    clientId = origin,
+                    nonce = boundNonce,
+                    dcqlQueryJson = dcql,
+                    ephemeralPublicJwkJson = ephPubJwkJson,
+                    iat = nowSec,
+                    exp = expiresAt,
+                )
+
+                val existing = loadStoredOid4vpSessions().toMutableList()
+                existing.add(
+                    StoredOid4vpSession(
+                        sessionId = sessionId,
+                        expectedHolderDid = holderDid,
+                        sessionJson = sessionJson,
+                        jweKeyJson = jweKeyJson,
+                        queryId = queryId,
+                    ),
+                )
+                saveStoredOid4vpSessions(existing.takeLast(20))
+
+                Oid4vpRequestPayload(
+                    protocol = "openid4vp-v1-signed",
+                    nonce = boundNonce,
+                    clientId = origin,
+                    dcqlQueryJson = dcql,
+                    signedRequestJwt = signedRequestJwt,
+                    ephemeralPublicJwkJson = ephPubJwkJson,
+                )
+            }
             val result = client.sendOid4vpRequest(identity, keyHash, req)
             _uiState.update {
                 it.copy(
                     hasPendingOid4vpSession = true,
-                    statusMessage = "Sent OID4VP request (${result.envelopeId.take(12)}...)",
+                    statusMessage = "Sent signed OID4VP request (${result.envelopeId.take(12)}...)",
                 )
             }
         }
@@ -341,51 +402,54 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         responseJsonText: String,
     ) {
         runAction("OID4VP response verified") {
-            val sessions = loadStoredOid4vpSessions()
-            if (sessions.isEmpty()) {
-                throw IllegalStateException("No pending OID4VP Verifier session stored")
-            }
             val pem = _uiState.value.trustedIacaPem
-            val roots = if (pem.isNotBlank()) X5ChainVerifier.parseX509Pem(pem) else emptyList()
-            if (roots.isEmpty()) {
-                throw IllegalStateException("Configure Trusted IACA Root PEM in Identity tab before verifying")
-            }
-
-            val resp = Json { ignoreUnknownKeys = true }
-                .decodeFromString<Oid4vpResponsePayload>(responseJsonText)
-
-            val candidates = sessions.asReversed().let { rev ->
-                val matchingSender = rev.filter { it.expectedHolderDid == senderDid }
-                matchingSender.ifEmpty { rev }
-            }
-            var verified: uniffi.send_crypto_ffi.VerifiedSessionResult? = null
-            var matchedSessionId: String? = null
-            var lastError: Throwable? = null
-
-            for (candidate in candidates) {
-                try {
-                    verified = Oid4vpDcApiBridge.verifySessionResponseWithIacaRoots(
-                        sessionJson = candidate.sessionJson,
-                        actualSenderDid = senderDid,
-                        credentialJson = resp.credentialJson,
-                        jweKeyJson = candidate.jweKeyJson,
-                        trustedIacaRoots = roots,
-                        queryId = candidate.queryId,
-                    )
-                    matchedSessionId = candidate.sessionId
-                    break
-                } catch (t: Throwable) {
-                    lastError = t
+            val (ok, summary) = withContext(Dispatchers.IO) {
+                val sessions = loadStoredOid4vpSessions()
+                if (sessions.isEmpty()) {
+                    throw IllegalStateException("No pending OID4VP Verifier session stored")
                 }
-            }
-            val ok = verified ?: throw (lastError ?: IllegalStateException("OID4VP verification failed"))
-            val updated = sessions.map { s ->
-                if (s.sessionId == matchedSessionId) s.copy(sessionJson = ok.updatedSessionJson) else s
-            }
-            saveStoredOid4vpSessions(updated)
+                val roots = if (pem.isNotBlank()) X5ChainVerifier.parseX509Pem(pem) else emptyList()
+                if (roots.isEmpty()) {
+                    throw IllegalStateException("Configure Trusted IACA Root PEM in Identity tab before verifying")
+                }
 
-            val summary = ok.documents.joinToString("\n") { doc ->
-                "${doc.docType} (${doc.validFrom ?: "?"} .. ${doc.validUntil ?: "?"}): ${doc.claimsJson}"
+                val resp = Json { ignoreUnknownKeys = true }
+                    .decodeFromString<Oid4vpResponsePayload>(responseJsonText)
+
+                val candidates = sessions.asReversed().let { rev ->
+                    val matchingSender = rev.filter { it.expectedHolderDid == senderDid }
+                    matchingSender.ifEmpty { rev }
+                }
+                var verified: uniffi.send_crypto_ffi.VerifiedSessionResult? = null
+                var matchedSessionId: String? = null
+                var lastError: Throwable? = null
+
+                for (candidate in candidates) {
+                    try {
+                        verified = Oid4vpDcApiBridge.verifySessionResponseWithIacaRoots(
+                            sessionJson = candidate.sessionJson,
+                            actualSenderDid = senderDid,
+                            credentialJson = resp.credentialJson,
+                            jweKeyJson = candidate.jweKeyJson,
+                            trustedIacaRoots = roots,
+                            queryId = candidate.queryId,
+                        )
+                        matchedSessionId = candidate.sessionId
+                        break
+                    } catch (t: Throwable) {
+                        lastError = t
+                    }
+                }
+                val verifiedOk = verified ?: throw (lastError ?: IllegalStateException("OID4VP verification failed"))
+                val updated = sessions.map { s ->
+                    if (s.sessionId == matchedSessionId) s.copy(sessionJson = verifiedOk.updatedSessionJson) else s
+                }
+                saveStoredOid4vpSessions(updated)
+
+                val docSummary = verifiedOk.documents.joinToString("\n") { doc ->
+                    "${doc.docType} (${doc.validFrom ?: "?"} .. ${doc.validUntil ?: "?"}): ${doc.claimsJson}"
+                }
+                verifiedOk to docSummary
             }
             _uiState.update { state ->
                 state.copy(
@@ -397,30 +461,62 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun loadStoredOid4vpSessions(): List<StoredOid4vpSession> {
-        val raw = prefs.getString(KEY_OID4VP_SESSIONS, null)
-        if (!raw.isNullOrBlank()) {
+        val encryptedRaw = storage.loadOid4vpSessionsJson()
+        if (!encryptedRaw.isNullOrBlank()) {
+            clearLegacyPlaintextOid4vpPrefs()
             return runCatching {
-                Json { ignoreUnknownKeys = true }.decodeFromString<List<StoredOid4vpSession>>(raw)
+                Json { ignoreUnknownKeys = true }.decodeFromString<List<StoredOid4vpSession>>(encryptedRaw)
             }.getOrDefault(emptyList())
         }
-        val legacySession = prefs.getString(KEY_OID4VP_SESSION_JSON, null) ?: return emptyList()
-        val legacyJwe = prefs.getString(KEY_OID4VP_JWE_KEY_JSON, null) ?: return emptyList()
-        val legacyQueryId = prefs.getString(KEY_OID4VP_QUERY_ID, "mdl") ?: "mdl"
-        return listOf(
-            StoredOid4vpSession(
-                sessionId = "legacy",
-                expectedHolderDid = "",
-                sessionJson = legacySession,
-                jweKeyJson = legacyJwe,
-                queryId = legacyQueryId,
-            ),
-        )
+        // One-time migration from legacy plaintext SharedPreferences into EncryptedSharedPreferences.
+        val legacyRaw = prefs.getString(KEY_OID4VP_SESSIONS, null)
+        val migrated: List<StoredOid4vpSession> = if (!legacyRaw.isNullOrBlank()) {
+            runCatching {
+                Json { ignoreUnknownKeys = true }.decodeFromString<List<StoredOid4vpSession>>(legacyRaw)
+            }.getOrDefault(emptyList())
+        } else {
+            val legacySession = prefs.getString(KEY_OID4VP_SESSION_JSON, null)
+            val legacyJwe = prefs.getString(KEY_OID4VP_JWE_KEY_JSON, null)
+            val legacyQueryId = prefs.getString(KEY_OID4VP_QUERY_ID, "mdl") ?: "mdl"
+            if (legacySession != null && legacyJwe != null) {
+                listOf(
+                    StoredOid4vpSession(
+                        sessionId = "legacy",
+                        expectedHolderDid = "",
+                        sessionJson = legacySession,
+                        jweKeyJson = legacyJwe,
+                        queryId = legacyQueryId,
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+        }
+        if (migrated.isNotEmpty()) {
+            saveStoredOid4vpSessions(migrated)
+        }
+        clearLegacyPlaintextOid4vpPrefs()
+        return migrated
     }
 
     private fun saveStoredOid4vpSessions(sessions: List<StoredOid4vpSession>) {
-        prefs.edit()
-            .putString(KEY_OID4VP_SESSIONS, Json.encodeToString(sessions))
-            .apply()
+        storage.saveOid4vpSessionsJson(Json.encodeToString(sessions))
+        clearLegacyPlaintextOid4vpPrefs()
+    }
+
+    private fun clearLegacyPlaintextOid4vpPrefs() {
+        if (prefs.contains(KEY_OID4VP_SESSIONS) ||
+            prefs.contains(KEY_OID4VP_SESSION_JSON) ||
+            prefs.contains(KEY_OID4VP_JWE_KEY_JSON) ||
+            prefs.contains(KEY_OID4VP_QUERY_ID)
+        ) {
+            prefs.edit()
+                .remove(KEY_OID4VP_SESSIONS)
+                .remove(KEY_OID4VP_SESSION_JSON)
+                .remove(KEY_OID4VP_JWE_KEY_JSON)
+                .remove(KEY_OID4VP_QUERY_ID)
+                .apply()
+        }
     }
 
     private suspend fun resolveRecipientDidAndKeyHash(input: String): Pair<String, String> {

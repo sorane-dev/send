@@ -300,12 +300,21 @@ object Oid4vpDcApiBridge {
     ): VerifiedSessionResult {
         val (cbor, isEncrypted) = extractDeviceResponseCborWithEncryptionInfo(credentialJson, jweKeyJson, queryId)
         val chains = extractX5chainDer(cbor)
-        val firstChain = chains.firstOrNull()
-            ?: throw SendException("No mdoc document present in DeviceResponse")
-        val verifiedLeafJwk = X5ChainVerifier.verifyAndExtractLeafP256Jwk(
-            certChainDer = firstChain,
-            trustedIacaRoots = trustedIacaRoots,
-        )
+        if (chains.isEmpty()) {
+            throw SendException("No mdoc document present in DeviceResponse")
+        }
+        val verifiedLeafJwks = chains.map { chain ->
+            X5ChainVerifier.verifyAndExtractLeafP256Jwk(
+                certChainDer = chain,
+                trustedIacaRoots = trustedIacaRoots,
+            )
+        }
+        val verifiedLeafJwk = verifiedLeafJwks.first()
+        if (verifiedLeafJwks.drop(1).any { it != verifiedLeafJwk }) {
+            throw SendException(
+                "Multi-document DeviceResponse contains mismatched issuer DS keys across documents"
+            )
+        }
         return verifyOid4vpVerifierSessionResponseWithEncryption(
             sessionJson = sessionJson,
             actualSenderDid = actualSenderDid,

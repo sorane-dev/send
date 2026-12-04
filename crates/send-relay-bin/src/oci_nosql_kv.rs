@@ -288,8 +288,24 @@ fn encode_query_param(s: &str) -> String {
 
 impl OciNoSqlKvBackend {
     pub fn new(config: OciNoSqlKvConfig) -> Result<Self, StoreError> {
+        let tn = &config.table_name;
+        if tn.is_empty()
+            || tn.len() > 128
+            || !tn
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !tn
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(StoreError::Internal(format!(
+                "invalid OCI NoSQL table name: {tn}"
+            )));
+        }
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         let rsa_signer = match config.rsa_auth {
@@ -705,14 +721,18 @@ impl KvBackend for OciNoSqlKvBackend {
 
         let mut out = Vec::new();
         let mut next_page: Option<String> = None;
-        while out.len() < opts.limit {
+        let page_limit = opts.limit.saturating_mul(2).clamp(opts.limit.max(1), 512);
+        for _ in 0..32 {
+            if out.len() >= opts.limit {
+                break;
+            }
             let url = match next_page {
                 Some(ref p) => format!(
-                    "{}/20190828/query?page={}",
+                    "{}/20190828/query?limit={page_limit}&page={}",
                     self.config.endpoint,
                     encode_query_param(p)
                 ),
-                None => format!("{}/20190828/query", self.config.endpoint),
+                None => format!("{}/20190828/query?limit={page_limit}", self.config.endpoint),
             };
             let res = self
                 .send_signed(

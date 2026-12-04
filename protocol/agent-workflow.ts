@@ -252,6 +252,7 @@ export async function grantAgentDelegationInManifest(params: {
 export async function revokeAgentDelegationInManifest(params: {
   identity: PrincipalIdentityLike;
   signingKeyIdOrActorDid: string;
+  encryptionKeyId?: string;
 }): Promise<{
   manifest: EndpointManifest;
   removedCount: number;
@@ -264,12 +265,24 @@ export async function revokeAgentDelegationInManifest(params: {
     throw new Error('指定されたエージェント鍵が Manifest に見つかりません');
   }
   const removedLabels = new Set(removed.map((sk) => sk.agent_label).filter(Boolean));
+  const removedEncIds = new Set<string>(
+    removed
+      .map((sk) => (sk as ManifestSigningKey & { encryption_key_id?: string }).encryption_key_id)
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+  );
+  if (params.encryptionKeyId?.trim()) {
+    removedEncIds.add(params.encryptionKeyId.trim());
+  }
   const keptSigning = existingSigning.filter((sk) => sk.id !== target && sk.actor_did !== target);
 
   const existingEnc = Array.isArray(prevManifest?.encryption_keys) ? prevManifest.encryption_keys : [];
-  const keptEnc = existingEnc.filter(
-    (ek) => !(ek.role === 'agent_delegate' && ek.holder_label && removedLabels.has(ek.holder_label)),
-  );
+  const keptEnc = existingEnc.filter((ek) => {
+    if (ek.role !== 'agent_delegate') return true;
+    if (removedEncIds.size > 0) {
+      return !removedEncIds.has(ek.id);
+    }
+    return !(ek.holder_label && removedLabels.has(ek.holder_label));
+  });
 
   const nextSeq = (prevManifest?.seq ?? 0) + 1;
   const relays: RelayEndpoint[] = Array.isArray(prevManifest?.relays) && prevManifest.relays.length > 0

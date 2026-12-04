@@ -18,7 +18,7 @@ pub async fn verify_challenge_credentials(
     sig_b64: &str,
     now_ms: u64,
 ) -> Result<(DidJwk, KeyHash), &'static str> {
-    if did_str.len() > 2048 || nonce.len() > 128 || sig_b64.len() > 16384 {
+    if did_str.len() > 4096 || nonce.len() > 256 || sig_b64.len() > 32768 {
         return Err("challenge_header_too_large");
     }
     let did: DidJwk = did_str.parse().map_err(|_| "invalid_did")?;
