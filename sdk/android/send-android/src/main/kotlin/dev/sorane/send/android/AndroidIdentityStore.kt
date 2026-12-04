@@ -46,6 +46,12 @@ class AndroidSendStorage(context: Context, prefsName: String = "sorane_send_vaul
         prefs.edit().putString(KEY_TOFU_VAULT, vault.toJson()).apply()
     }
 
+    fun loadEncryptedString(key: String): String? = prefs.getString(key, null)
+
+    fun saveEncryptedString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+
     fun loadOid4vpSessionsJson(): String? = prefs.getString(KEY_OID4VP_SESSIONS, null)
 
     fun saveOid4vpSessionsJson(json: String) {

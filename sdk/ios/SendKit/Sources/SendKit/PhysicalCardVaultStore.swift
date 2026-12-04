@@ -35,17 +35,91 @@ public enum PhysicalCardVaultError: Error, Equatable, LocalizedError {
     }
 }
 
-public struct SavedPhysicalCards: Sendable {
-    public let portraits: [PhysicalCardKind: Data]
-    public let passport: PhysicalCardData?
+public struct StoredCardSummary: Codable, Equatable, Sendable, Identifiable {
+    public var id: PhysicalCardKind { kind }
+    public let kind: PhysicalCardKind
+    public let hasPortrait: Bool
+    public let hasIndividualNumber: Bool
+    public let hasPassportEvidence: Bool
 
-    public init(portraits: [PhysicalCardKind: Data], passport: PhysicalCardData?) {
-        self.portraits = portraits
-        self.passport = passport
+    public init(
+        kind: PhysicalCardKind,
+        hasPortrait: Bool,
+        hasIndividualNumber: Bool,
+        hasPassportEvidence: Bool
+    ) {
+        self.kind = kind
+        self.hasPortrait = hasPortrait
+        self.hasIndividualNumber = hasIndividualNumber
+        self.hasPassportEvidence = hasPassportEvidence
     }
 }
 
-/// Wire-compatible local encrypted vault (`SPV1` / `SPV2`) matching Android `PasskeyPortraitStore.kt`,
+public struct SavedCardProfile: Codable, Equatable, Sendable, Identifiable {
+    public var id: PhysicalCardKind { kind }
+    public let kind: PhysicalCardKind
+    public let name: String?
+    public let dateOfBirth: String?
+    public let address: String?
+    public let sex: String?
+    public let nationality: String?
+    public let expiryDate: String?
+    public let individualNumber: String?
+    public let portraitData: Data?
+    public let hasPassportEvidence: Bool
+
+    public init(
+        kind: PhysicalCardKind,
+        name: String? = nil,
+        dateOfBirth: String? = nil,
+        address: String? = nil,
+        sex: String? = nil,
+        nationality: String? = nil,
+        expiryDate: String? = nil,
+        individualNumber: String? = nil,
+        portraitData: Data? = nil,
+        hasPassportEvidence: Bool = false
+    ) {
+        self.kind = kind
+        self.name = name
+        self.dateOfBirth = dateOfBirth
+        self.address = address
+        self.sex = sex
+        self.nationality = nationality
+        self.expiryDate = expiryDate
+        self.individualNumber = individualNumber
+        self.portraitData = portraitData
+        self.hasPassportEvidence = hasPassportEvidence
+    }
+}
+
+public struct SavedPhysicalCards: Sendable {
+    public let portraits: [PhysicalCardKind: Data]
+    public let passport: PhysicalCardData?
+    public let profiles: [PhysicalCardKind: SavedCardProfile]
+
+    public init(
+        portraits: [PhysicalCardKind: Data],
+        passport: PhysicalCardData?,
+        profiles: [PhysicalCardKind: SavedCardProfile] = [:]
+    ) {
+        self.portraits = portraits
+        self.passport = passport
+        self.profiles = profiles
+    }
+}
+
+private struct VaultCardMetaEntry: Codable {
+    let name: String
+    let dateOfBirth: String
+    let address: String?
+    let sex: String?
+    let nationality: String?
+    let expiryDate: String?
+    let individualNumber: String?
+}
+
+/// Wire-compatible local encrypted vault (`SPV1` / `SPV2` / `SPV3`) matching Android `PasskeyPortraitStore.kt`,
 /// enforcing the hybrid `PhysicalCardImportPolicy` for My Number Card while keeping driving licence
 /// and passport storage unrestricted.
 public actor PhysicalCardVaultStore {
@@ -71,14 +145,16 @@ public actor PhysicalCardVaultStore {
     public nonisolated func checkImportEligibility(
         kind: PhysicalCardKind,
         cardData: PhysicalCardData? = nil,
-        userAttestedCardSubstituteUnavailable: Bool = false
+        userAttestedCardSubstituteUnavailable: Bool = false,
+        forIndividualNumberSubmission: Bool = false
     ) -> CardImportDecision {
         PhysicalCardImportPolicy.evaluate(
             kind: kind,
             deviceSupport: deviceSupportProvider(),
             cardData: cardData,
             userAttestedUnavailable: userAttestedCardSubstituteUnavailable,
-            today: nowProvider()
+            today: nowProvider(),
+            forIndividualNumberSubmission: forIndividualNumberSubmission
         )
     }
 
@@ -86,7 +162,8 @@ public actor PhysicalCardVaultStore {
         kind: PhysicalCardKind,
         portraitData: Data,
         cardData: PhysicalCardData? = nil,
-        userAttestedCardSubstituteUnavailable: Bool = false
+        userAttestedCardSubstituteUnavailable: Bool = false,
+        forIndividualNumberSubmission: Bool = false
     ) async throws {
         guard kind != .passport else {
             throw PhysicalCardVaultError.invalidDocumentKind
@@ -94,14 +171,66 @@ public actor PhysicalCardVaultStore {
         let decision = checkImportEligibility(
             kind: kind,
             cardData: cardData,
-            userAttestedCardSubstituteUnavailable: userAttestedCardSubstituteUnavailable
+            userAttestedCardSubstituteUnavailable: userAttestedCardSubstituteUnavailable,
+            forIndividualNumberSubmission: forIndividualNumberSubmission
         )
         guard decision.allowed else {
             throw PhysicalCardVaultError.importNotEligible(decision)
         }
-        _ = try await accessVault(create: true) { credentialId, prf, records in
-            records[kind] = portraitData
-            let sealed = try PortraitVaultCipher.seal(credentialId: credentialId, prf: prf, photos: records)
+        _ = try await accessVaultPayload(create: true) { credentialId, prf, payload in
+            payload.records[kind] = portraitData
+            var metaMap = decodeMetadataMap(payload.metadataJson)
+            if let cardData {
+                metaMap[kindKey(kind)] = makeMetaEntry(cardData)
+            }
+            var newMeta = encodeMetadataMap(metaMap)
+            defer {
+                if var m = newMeta, !m.isEmpty { m.resetBytes(in: 0..<m.count) }
+            }
+            let sealed = try PortraitVaultCipher.sealPayload(
+                credentialId: credentialId,
+                prf: prf,
+                photos: payload.records,
+                metadataJson: newMeta
+            )
+            try writeVault(sealed)
+        }
+    }
+
+    public func saveCard(
+        _ cardData: PhysicalCardData,
+        userAttestedCardSubstituteUnavailable: Bool = false,
+        forIndividualNumberSubmission: Bool = false
+    ) async throws {
+        if cardData.kind == .passport {
+            try await savePassport(cardData)
+            return
+        }
+        let decision = checkImportEligibility(
+            kind: cardData.kind,
+            cardData: cardData,
+            userAttestedCardSubstituteUnavailable: userAttestedCardSubstituteUnavailable,
+            forIndividualNumberSubmission: forIndividualNumberSubmission
+        )
+        guard decision.allowed else {
+            throw PhysicalCardVaultError.importNotEligible(decision)
+        }
+        _ = try await accessVaultPayload(create: true) { credentialId, prf, payload in
+            if let portrait = cardData.portraitData {
+                payload.records[cardData.kind] = portrait
+            }
+            var metaMap = decodeMetadataMap(payload.metadataJson)
+            metaMap[kindKey(cardData.kind)] = makeMetaEntry(cardData)
+            var newMeta = encodeMetadataMap(metaMap)
+            defer {
+                if var m = newMeta, !m.isEmpty { m.resetBytes(in: 0..<m.count) }
+            }
+            let sealed = try PortraitVaultCipher.sealPayload(
+                credentialId: credentialId,
+                prf: prf,
+                photos: payload.records,
+                metadataJson: newMeta
+            )
             try writeVault(sealed)
         }
     }
@@ -110,18 +239,23 @@ public actor PhysicalCardVaultStore {
         guard let evidence = passport.passportEvidence else {
             throw PhysicalCardVaultError.missingPassportEvidence
         }
-        _ = try await accessVault(create: true) { credentialId, prf, records in
-            records[.passport] = evidence
-            let sealed = try PortraitVaultCipher.seal(credentialId: credentialId, prf: prf, photos: records)
+        _ = try await accessVaultPayload(create: true) { credentialId, prf, payload in
+            payload.records[.passport] = evidence
+            let sealed = try PortraitVaultCipher.sealPayload(
+                credentialId: credentialId,
+                prf: prf,
+                photos: payload.records,
+                metadataJson: payload.metadataJson
+            )
             try writeVault(sealed)
         }
     }
 
     public func loadCards() async throws -> SavedPhysicalCards {
-        let loaded = try await accessVault(create: false) { _, _, records -> SavedPhysicalCards in
-            let portraits = records.filter { $0.key != .passport }
+        let loaded = try await accessVaultPayload(create: false) { _, _, payload -> SavedPhysicalCards in
+            let portraits = payload.records.filter { $0.key != .passport }
             let passport: PhysicalCardData?
-            if let cbor = records[.passport] {
+            if let cbor = payload.records[.passport] {
                 let dg1 = try inspectPassportEvidence(cbor: cbor)
                 passport = PhysicalCardData(
                     kind: .passport,
@@ -134,23 +268,96 @@ public actor PhysicalCardVaultStore {
             } else {
                 passport = nil
             }
-            return SavedPhysicalCards(portraits: portraits, passport: passport)
+            let metaMap = decodeMetadataMap(payload.metadataJson)
+            var profiles: [PhysicalCardKind: SavedCardProfile] = [:]
+            for kind in [PhysicalCardKind.myNumberCard, PhysicalCardKind.drivingLicence] {
+                let meta = metaMap[kindKey(kind)]
+                let photo = portraits[kind]
+                if meta != nil || photo != nil {
+                    profiles[kind] = SavedCardProfile(
+                        kind: kind,
+                        name: meta?.name,
+                        dateOfBirth: meta?.dateOfBirth,
+                        address: meta?.address,
+                        sex: meta?.sex,
+                        nationality: meta?.nationality,
+                        expiryDate: meta?.expiryDate,
+                        individualNumber: meta?.individualNumber,
+                        portraitData: photo
+                    )
+                }
+            }
+            if let passport {
+                profiles[.passport] = SavedCardProfile(
+                    kind: .passport,
+                    name: passport.name,
+                    dateOfBirth: passport.dateOfBirth,
+                    sex: passport.sex,
+                    nationality: passport.nationality,
+                    expiryDate: passport.expiryDate,
+                    portraitData: passport.portraitData,
+                    hasPassportEvidence: true
+                )
+            }
+            return SavedPhysicalCards(portraits: portraits, passport: passport, profiles: profiles)
         }
-        return loaded ?? SavedPhysicalCards(portraits: [:], passport: nil)
+        return loaded ?? SavedPhysicalCards(portraits: [:], passport: nil, profiles: [:])
     }
 
     public func delete(kind: PhysicalCardKind) async throws {
-        _ = try await accessVault(create: false) { credentialId, prf, records in
-            if records.removeValue(forKey: kind) != nil {
-                let sealed = try PortraitVaultCipher.seal(credentialId: credentialId, prf: prf, photos: records)
+        _ = try await accessVaultPayload(create: false) { credentialId, prf, payload in
+            let removedBin = payload.records.removeValue(forKey: kind)
+            var metaMap = decodeMetadataMap(payload.metadataJson)
+            let removedMeta = metaMap.removeValue(forKey: kindKey(kind))
+            if removedBin != nil || removedMeta != nil {
+                var newMeta = encodeMetadataMap(metaMap)
+                defer {
+                    if var m = newMeta, !m.isEmpty { m.resetBytes(in: 0..<m.count) }
+                }
+                let sealed = try PortraitVaultCipher.sealPayload(
+                    credentialId: credentialId,
+                    prf: prf,
+                    photos: payload.records,
+                    metadataJson: newMeta
+                )
                 try writeVault(sealed)
             }
         }
     }
 
-    private func accessVault<T>(
+    private func kindKey(_ kind: PhysicalCardKind) -> String {
+        switch kind {
+        case .myNumberCard: return "MY_NUMBER_CARD"
+        case .drivingLicence: return "DRIVING_LICENCE"
+        case .passport: return "PASSPORT"
+        }
+    }
+
+    private func makeMetaEntry(_ cardData: PhysicalCardData) -> VaultCardMetaEntry {
+        VaultCardMetaEntry(
+            name: cardData.name,
+            dateOfBirth: cardData.dateOfBirth,
+            address: cardData.address,
+            sex: cardData.sex,
+            nationality: cardData.nationality,
+            expiryDate: cardData.expiryDate,
+            individualNumber: cardData.individualNumber
+        )
+    }
+
+    private func decodeMetadataMap(_ raw: Data?) -> [String: VaultCardMetaEntry] {
+        guard let raw, !raw.isEmpty else { return [:] }
+        return (try? JSONDecoder().decode([String: VaultCardMetaEntry].self, from: raw)) ?? [:]
+    }
+
+    private func encodeMetadataMap(_ map: [String: VaultCardMetaEntry]) -> Data? {
+        guard !map.isEmpty else { return nil }
+        return try? JSONEncoder().encode(map)
+    }
+
+    private func accessVaultPayload<T>(
         create: Bool,
-        operation: (_ credentialId: String, _ prf: Data, _ records: inout [PhysicalCardKind: Data]) throws -> T
+        operation: (_ credentialId: String, _ prf: Data, _ payload: inout PortraitVaultCipher.VaultPayload) throws -> T
     ) async throws -> T? {
         let envelope = try readVault()
         if envelope == nil && !create {
@@ -171,21 +378,25 @@ public actor PhysicalCardVaultStore {
         guard prf.count == 32 else {
             throw PhysicalCardVaultError.prfUnavailable
         }
-        var records: [PhysicalCardKind: Data]
+        var payload: PortraitVaultCipher.VaultPayload
         if let envelope {
-            records = try PortraitVaultCipher.open(envelope: envelope, prf: prf)
+            payload = try PortraitVaultCipher.openPayload(envelope: envelope, prf: prf)
         } else {
-            records = [:]
+            payload = PortraitVaultCipher.VaultPayload()
         }
         defer {
-            for key in records.keys {
-                if var data = records[key], !data.isEmpty {
+            for key in payload.records.keys {
+                if var data = payload.records[key], !data.isEmpty {
                     data.resetBytes(in: 0..<data.count)
                 }
             }
-            records.removeAll()
+            payload.records.removeAll()
+            if var meta = payload.metadataJson, !meta.isEmpty {
+                meta.resetBytes(in: 0..<meta.count)
+            }
+            payload.metadataJson = nil
         }
-        return try operation(credentialId, prf, &records)
+        return try operation(credentialId, prf, &payload)
     }
 
     private func readVault() throws -> PortraitVaultCipher.Envelope? {

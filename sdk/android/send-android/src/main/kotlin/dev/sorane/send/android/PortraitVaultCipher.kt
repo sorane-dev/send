@@ -11,9 +11,11 @@ import javax.crypto.spec.SecretKeySpec
 internal object PortraitVaultCipher {
     const val MAX_PHOTO_BYTES = 5 * 1024 * 1024
     const val MAX_PASSPORT_BYTES = 2 * 1024 * 1024
-    const val MAX_FILE_BYTES = 2 * MAX_PHOTO_BYTES + MAX_PASSPORT_BYTES + 2048
+    const val MAX_METADATA_BYTES = 256 * 1024
+    const val MAX_FILE_BYTES = 2 * MAX_PHOTO_BYTES + MAX_PASSPORT_BYTES + MAX_METADATA_BYTES + 4096
     private const val MAGIC_V1 = 0x53505631 // SPV1
     private const val MAGIC_V2 = 0x53505632 // SPV2
+    private const val MAGIC_V3 = 0x53505633 // SPV3
     private val portraitKinds = listOf(PhysicalCardKind.MY_NUMBER_CARD, PhysicalCardKind.DRIVING_LICENCE)
     private const val SALT_BYTES = 32
     private const val NONCE_BYTES = 12
@@ -30,12 +32,24 @@ internal object PortraitVaultCipher {
         val bytes: ByteArray,
     )
 
+    internal class VaultPayload(
+        val records: MutableMap<PhysicalCardKind, ByteArray>,
+        var metadataJson: ByteArray? = null,
+    ) {
+        fun clear() {
+            records.values.forEach { it.fill(0) }
+            records.clear()
+            metadataJson?.fill(0)
+            metadataJson = null
+        }
+    }
+
     fun parse(bytes: ByteArray): Envelope {
         require(bytes.size in 1..MAX_FILE_BYTES)
         val buffer = ByteBuffer.wrap(bytes)
         require(buffer.remaining() >= 6)
         val magic = buffer.int
-        require(magic == MAGIC_V1 || magic == MAGIC_V2)
+        require(magic == MAGIC_V1 || magic == MAGIC_V2 || magic == MAGIC_V3)
         val idSize = buffer.short.toInt()
         require(idSize in 1..1366 && buffer.remaining() >= idSize + SALT_BYTES + NONCE_BYTES + TAG_BYTES + 8)
         val id = ByteArray(idSize).also { buffer.get(it) }.decodeToString()
@@ -45,16 +59,34 @@ internal object PortraitVaultCipher {
         return Envelope(magic, id, salt, nonce, buffer.position(), bytes)
     }
 
-    fun seal(credentialId: String, prf: ByteArray, photos: Map<PhysicalCardKind, ByteArray>): ByteArray {
+    fun seal(credentialId: String, prf: ByteArray, photos: Map<PhysicalCardKind, ByteArray>): ByteArray =
+        sealPayload(credentialId, prf, photos, metadataJson = null)
+
+    fun sealPayload(
+        credentialId: String,
+        prf: ByteArray,
+        photos: Map<PhysicalCardKind, ByteArray>,
+        metadataJson: ByteArray?,
+    ): ByteArray {
         require(validCredentialId(credentialId))
         require(photos.all { (kind, bytes) -> bytes.size in 1..recordLimit(kind) })
-        val magic = if (photos.containsKey(PhysicalCardKind.PASSPORT)) MAGIC_V2 else MAGIC_V1
+        require(metadataJson == null || metadataJson.size in 1..MAX_METADATA_BYTES)
+        val magic = when {
+            metadataJson != null -> MAGIC_V3
+            photos.containsKey(PhysicalCardKind.PASSPORT) -> MAGIC_V2
+            else -> MAGIC_V1
+        }
         val kinds = recordKinds(magic)
-        val plaintext = ByteBuffer.allocate(4 * kinds.size + photos.values.sumOf { it.size }).apply {
+        val extraSize = if (magic == MAGIC_V3) 4 + (metadataJson?.size ?: 0) else 0
+        val plaintext = ByteBuffer.allocate(4 * kinds.size + photos.values.sumOf { it.size } + extraSize).apply {
             for (kind in kinds) {
                 val record = photos[kind]
                 putInt(record?.size ?: 0)
                 record?.let { put(it) }
+            }
+            if (magic == MAGIC_V3) {
+                putInt(metadataJson?.size ?: 0)
+                metadataJson?.let { put(it) }
             }
         }.array()
         val id = credentialId.encodeToByteArray()
@@ -72,10 +104,17 @@ internal object PortraitVaultCipher {
     }
 
     fun open(envelope: Envelope, prf: ByteArray): MutableMap<PhysicalCardKind, ByteArray> {
+        val payload = openPayload(envelope, prf)
+        payload.metadataJson?.fill(0)
+        return payload.records
+    }
+
+    fun openPayload(envelope: Envelope, prf: ByteArray): VaultPayload {
         val cipher = cipher(Cipher.DECRYPT_MODE, prf, envelope.salt, envelope.nonce)
         cipher.updateAAD(envelope.bytes, 0, envelope.headerSize)
         val plaintext = cipher.doFinal(envelope.bytes, envelope.headerSize, envelope.bytes.size - envelope.headerSize)
         val photos = mutableMapOf<PhysicalCardKind, ByteArray>()
+        var metadataJson: ByteArray? = null
         try {
             val buffer = ByteBuffer.wrap(plaintext)
             for (kind in recordKinds(envelope.magic)) {
@@ -84,10 +123,17 @@ internal object PortraitVaultCipher {
                 require(size in 0..recordLimit(kind) && size <= buffer.remaining())
                 if (size != 0) photos[kind] = ByteArray(size).also { buffer.get(it) }
             }
+            if (envelope.magic == MAGIC_V3) {
+                require(buffer.remaining() >= 4)
+                val metaSize = buffer.int
+                require(metaSize in 0..MAX_METADATA_BYTES && metaSize <= buffer.remaining())
+                if (metaSize != 0) metadataJson = ByteArray(metaSize).also { buffer.get(it) }
+            }
             require(!buffer.hasRemaining())
-            return photos
+            return VaultPayload(photos, metadataJson)
         } catch (error: Exception) {
             photos.values.forEach { it.fill(0) }
+            metadataJson?.fill(0)
             throw error
         } finally {
             plaintext.fill(0)
@@ -95,7 +141,7 @@ internal object PortraitVaultCipher {
     }
 
     private fun recordKinds(magic: Int): List<PhysicalCardKind> =
-        if (magic == MAGIC_V2) portraitKinds + PhysicalCardKind.PASSPORT else portraitKinds
+        if (magic == MAGIC_V2 || magic == MAGIC_V3) portraitKinds + PhysicalCardKind.PASSPORT else portraitKinds
 
     private fun recordLimit(kind: PhysicalCardKind): Int =
         if (kind == PhysicalCardKind.PASSPORT) MAX_PASSPORT_BYTES else MAX_PHOTO_BYTES

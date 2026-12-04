@@ -44,7 +44,8 @@ internal func secureZeroize(_ bytes: inout [UInt8]) {
     }
 }
 
-public enum PhysicalCardKind: Int, CaseIterable, Codable, Sendable {
+public enum PhysicalCardKind: Int, CaseIterable, Codable, Sendable, Identifiable {
+    public var id: Int { rawValue }
     case myNumberCard = 0
     case drivingLicence = 1
     case passport = 2
@@ -53,17 +54,24 @@ public enum PhysicalCardKind: Int, CaseIterable, Codable, Sendable {
     public func acceptsAccessCode(
         _ input: String?,
         includePortrait: Bool = false,
-        licencePin2: String? = nil
+        licencePin2: String? = nil,
+        includeIndividualNumber: Bool = false,
+        myNumberInputPin: String? = nil
     ) -> Bool {
         switch self {
         case .myNumberCard:
-            return licencePin2 == nil && isDigits(input, length: includePortrait ? 14 : 4)
+            let pinOk = licencePin2 == nil && isDigits(input, length: includePortrait ? 14 : 4)
+            let ef01PinOk = (includePortrait && includeIndividualNumber)
+                ? isDigits(myNumberInputPin, length: 4)
+                : (myNumberInputPin == nil)
+            return pinOk && ef01PinOk
         case .drivingLicence:
             let pin1Ok = input == nil || isDigits(input, length: 4)
             let pin2Ok = (includePortrait && input != nil) ? isDigits(licencePin2, length: 4) : (licencePin2 == nil)
-            return pin1Ok && pin2Ok
+            return !includeIndividualNumber && myNumberInputPin == nil && pin1Ok && pin2Ok
         case .passport:
-            return !includePortrait && licencePin2 == nil && input != nil && parsePassportAccessKey(input!) != nil
+            return !includePortrait && !includeIndividualNumber && myNumberInputPin == nil &&
+                licencePin2 == nil && input != nil && parsePassportAccessKey(input!) != nil
         }
     }
 
@@ -85,6 +93,9 @@ public final class PhysicalCardData: @unchecked Sendable {
     /// For My Number Card reads: true when the 4-digit input-support PIN (EF0011) is active,
     /// false when it is disabled/blocked (e.g. face-auth My Number Card), or nil if not probed/unknown.
     public let myNumberInputPinAvailable: Bool?
+    /// Optional 12-digit Individual Number (個人番号, EF0001) read only when explicitly opted in
+    /// for statutory submission scenarios.
+    public let individualNumber: String?
     public internal(set) var portraitData: Data?
     internal var passportEvidence: Data?
 
@@ -99,6 +110,7 @@ public final class PhysicalCardData: @unchecked Sendable {
         nationality: String? = nil,
         expiryDate: String? = nil,
         myNumberInputPinAvailable: Bool? = nil,
+        individualNumber: String? = nil,
         portraitData: Data? = nil,
         passportEvidence: Data? = nil
     ) {
@@ -110,6 +122,7 @@ public final class PhysicalCardData: @unchecked Sendable {
         self.nationality = nationality
         self.expiryDate = expiryDate
         self.myNumberInputPinAvailable = myNumberInputPinAvailable
+        self.individualNumber = individualNumber
         self.portraitData = portraitData
         self.passportEvidence = passportEvidence
     }
@@ -264,13 +277,22 @@ public func readJapaneseCard(
     pin: String?,
     card: CardTransport,
     includePortrait: Bool = false,
-    licencePin2: String? = nil
+    licencePin2: String? = nil,
+    includeIndividualNumber: Bool = false,
+    myNumberInputPin: String? = nil
 ) throws -> JapaneseCardReadResult {
-    guard kind.acceptsAccessCode(pin, includePortrait: includePortrait, licencePin2: licencePin2) else {
+    guard kind.acceptsAccessCode(
+        pin,
+        includePortrait: includePortrait,
+        licencePin2: licencePin2,
+        includeIndividualNumber: includeIndividualNumber,
+        myNumberInputPin: myNumberInputPin
+    ) else {
         throw PhysicalCardReadError(reason: .invalidAccessCode)
     }
 
     var myNumberInputPinAvailable: Bool? = nil
+    var individualNumberRaw: Data? = nil
     var rawBytes: Data
     switch kind {
     case .myNumberCard:
@@ -283,7 +305,14 @@ public func readJapaneseCard(
             myNumberInputPinAvailable = true
         }
         rawBytes = try card.readBinary(shortFileId: 2)
-        if includePortrait {
+        if includeIndividualNumber {
+            if includePortrait {
+                try card.selectFile(0x0011)
+                try card.verifyPin(myNumberInputPin!)
+                myNumberInputPinAvailable = true
+            }
+            individualNumberRaw = try card.readBinary(shortFileId: 1, maxLength: 256)
+        } else if includePortrait {
             myNumberInputPinAvailable = try probeMyNumberInputPinAvailability(card: card)
         }
 
@@ -309,9 +338,20 @@ public func readJapaneseCard(
     }
 
     defer { secureZeroize(&rawBytes) }
+    let individualNumber: String?
+    if var ef01 = individualNumberRaw {
+        defer { secureZeroize(&ef01) }
+        individualNumber = try parseMyNumberIndividualNumber(ef01)
+    } else {
+        individualNumber = nil
+    }
     let attributes: PhysicalCardData = switch kind {
     case .myNumberCard:
-        try parseMyNumberAttributes(rawBytes, myNumberInputPinAvailable: myNumberInputPinAvailable)
+        try parseMyNumberAttributes(
+            rawBytes,
+            myNumberInputPinAvailable: myNumberInputPinAvailable,
+            individualNumber: individualNumber
+        )
     case .drivingLicence:
         try parseDrivingLicenceAttributes(rawBytes)
     case .passport:
@@ -487,9 +527,39 @@ func readTlv(
     }
 }
 
+func parseMyNumberIndividualNumber(_ rawData: Data) throws -> String {
+    let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+    var digits: String?
+    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+        switch tag {
+        case 0x10:
+            if to - from == 12 {
+                digits = String(data: data.subdata(in: from..<to), encoding: .ascii)
+            } else {
+                try readTlv(data, start: from, end: to, berTags: true, depth: 1) { innerTag, innerFrom, innerTo in
+                    if innerTag == 0x01 && innerTo - innerFrom == 12 {
+                        digits = String(data: data.subdata(in: innerFrom..<innerTo), encoding: .ascii)
+                    }
+                }
+            }
+        case 0x01:
+            if to - from == 12 {
+                digits = String(data: data.subdata(in: from..<to), encoding: .ascii)
+            }
+        default:
+            break
+        }
+    }
+    guard let valid = digits, valid.count == 12, valid.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    return valid
+}
+
 func parseMyNumberAttributes(
     _ rawData: Data,
-    myNumberInputPinAvailable: Bool? = nil
+    myNumberInputPinAvailable: Bool? = nil,
+    individualNumber: String? = nil
 ) throws -> PhysicalCardData {
     let data = rawData.startIndex == 0 ? rawData : Data(rawData)
     var name: String?
@@ -545,7 +615,8 @@ func parseMyNumberAttributes(
         dateOfBirth: validBirth,
         address: address,
         sex: sex,
-        myNumberInputPinAvailable: myNumberInputPinAvailable
+        myNumberInputPinAvailable: myNumberInputPinAvailable,
+        individualNumber: individualNumber
     )
 }
 

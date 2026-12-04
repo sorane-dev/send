@@ -243,6 +243,71 @@ class PhysicalCardTest {
         assertFalse(PhysicalCardKind.PASSPORT.acceptsAccessCode(passportMrz.dropLast(1) + "1"))
     }
 
+    @Test
+    fun myNumberReadsIndividualNumberOnlyWhenExplicitlyOptedIn() {
+        val attributes = tlv(
+            0xff20,
+            tlv(0xdf22, "空音 太郎".encodeToByteArray()) + tlv(0xdf24, "19920514".encodeToByteArray()),
+        )
+        val ef0001 = tlv(0x10, tlv(0x01, "123456789012".encodeToByteArray()))
+        val card = ScriptedCard(
+            myNumberSelect to success(),
+            selectFile(0x11) to success(),
+            verify("1234") to success(),
+            apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            apdu(0, 0xb0, 0x81, 0, 0) to success(ef0001),
+        )
+        val result = readJapaneseCard(
+            kind = PhysicalCardKind.MY_NUMBER_CARD,
+            pin = "1234",
+            card = card,
+            includePortrait = false,
+            licencePin2 = null,
+            includeIndividualNumber = true,
+            myNumberInputPin = null,
+        )
+        assertEquals("空音 太郎", result.attributes.name)
+        assertEquals("123456789012", result.attributes.individualNumber)
+        card.assertComplete()
+    }
+
+    @Test
+    fun myNumberReadsPortraitAndIndividualNumberWithCodeBAndPin() {
+        val codeB = "55030120301234"
+        val attributes = tlv(
+            0xff20,
+            tlv(0xdf22, "空音 太郎".encodeToByteArray()) + tlv(0xdf24, "19920514".encodeToByteArray()),
+        )
+        val ef0001 = tlv(0x10, tlv(0x01, "123456789012".encodeToByteArray()))
+        val photo = apdu(0xff, 0x4f, 0xff, 0x51)
+        val front = tlv(0xff20, tlv(0xdf27, photo))
+        val card = ScriptedCard(
+            myNumberSelect to success(),
+            verify(codeB, 0x95) to success(),
+            apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            selectFile(0x11) to success(),
+            verify("1234") to success(),
+            apdu(0, 0xb0, 0x81, 0, 0) to success(ef0001),
+            myNumberFrontSelect to success(),
+            selectFile(0x12) to success(),
+            verify(codeB) to success(),
+            selectFile(2) to success(),
+            readBinary to success(front),
+        )
+        val result = readJapaneseCard(
+            kind = PhysicalCardKind.MY_NUMBER_CARD,
+            pin = codeB,
+            card = card,
+            includePortrait = true,
+            licencePin2 = null,
+            includeIndividualNumber = true,
+            myNumberInputPin = "1234",
+        )
+        assertEquals("123456789012", result.attributes.individualNumber)
+        assertArrayEquals(photo, result.portrait)
+        card.assertComplete()
+    }
+
     private class ScriptedCard(vararg exchanges: Pair<ByteArray, ByteArray>) : CardTransport {
         private val script = ArrayDeque(exchanges.toList())
 

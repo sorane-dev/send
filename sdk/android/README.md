@@ -26,37 +26,37 @@ and `disableStorageBucket`. [Storage specification](../../docs/design/custom-s3-
 
 ## Reading physical identity documents
 
-On an NFC-enabled Android device, open **Identity → Scan ID card or passport**, select the document, and enter the access information shown below. Tap **Start scan** and hold the document against the phone's NFC antenna until the result appears.
+On an NFC-enabled Android device, open the **ウォレット (Wallet)** tab, tap **追加 (Add)**, select the document, and enter the access information shown below. Tap **スキャン開始 (Start scan)** and hold the document against the phone's NFC antenna until the card-face preview appears. Cryptographic keys, DIDs, KeyHash, Relay URL, and Trusted IACA Root PEM are kept out of the main Chats/Wallet views and isolated under **設定 ＞ 開発者・暗号詳細**.
 
 | Document | Access information | Fields shown |
 | --- | --- | --- |
-| Physical My Number Card | Four-digit 券面事項入力補助用暗証番号 | Name, date of birth, address and sex |
-| Japanese IC driving licence | Four-digit 暗証番号1, or the explicit option for a licence issued without PINs | Name, date of birth, address and expiry from the common file (DF1/EF01) |
+| Physical My Number Card | Four-digit 券面事項入力補助用暗証番号 (or 14-digit 照合番号B for portrait; plus 4-digit PIN when opting in to EF0001 Individual Number) | Name, date of birth, address, sex, optional portrait, and optional 12-digit Individual Number (opt-in only) |
+| Japanese IC driving licence | Four-digit 暗証番号1 (plus 暗証番号2 for portrait), or the explicit option for a licence issued without PINs | Name, date of birth, address, expiry and optional portrait from the common file (DF1/EF01) |
 | TD3 electronic passport | The 44 characters of the lower MRZ line on the photo page, including every `<` | Name, date of birth, expiry, sex and nationality from DG1. Dates use the MRZ's YYMMDD format. |
 
 The driving-licence option supports the standalone Japanese IC licence. It shows `?` for external glyphs and reads the common file at issue. Changes recorded in separate files and driving-licence data on a マイナ免許証 are outside this reader's scope. [National Police Agency IC licence specification](https://www.npa.go.jp/laws/notification/koutuu/menkyo/menkyo20240719_145.pdf)
 
-To read the face image together with the basic fields in one NFC session, select **顔写真も読み取る**.
+To read the face image together with the basic fields in one NFC session, select **顔写真を読み取る**.
 
-- **Physical My Number Card** uses a single entry of 照合番号B (14 digits). Combine the birth date as a two-digit Japanese era year plus month and day, the four-digit Gregorian card-expiry year, and the four-digit printed security code. The app uses this code for both the text data and the card-front image. It does not request the 12-digit personal number. [Digital Agency card access controls](https://www.digital.go.jp/assets/contents/node/basic_page/field_ref_resources/3f10dd8b-8c2a-4585-9cdc-674ad2112731/643944ee/20251010_policies_mynumber_private-business_outline_01.pdf#page=5)
+- **Physical My Number Card** uses 照合番号B (14 digits) for basic attributes and the card-front portrait. Reading the 12-digit Individual Number (`EF0001`) is **opt-in only** for statutory submission workflows and requires the 4-digit 券面事項入力補助用暗証番号. [Digital Agency card access controls](https://www.digital.go.jp/assets/contents/node/basic_page/field_ref_resources/3f10dd8b-8c2a-4585-9cdc-674ad2112731/643944ee/20251010_policies_mynumber_private-business_outline_01.pdf#page=5)
 - **Japanese IC driving licence** uses the two four-digit PINs for the text and photo reads. For a card issued without PINs, select the existing no-PIN option. The reader confirms the card's public PIN setting before using either default code. [National Police Agency IC licence specification](https://www.npa.go.jp/laws/notification/koutuu/menkyo/menkyo20240719_145.pdf)
 
 Portraits use JPEG 2000 and are decoded locally with JP2ForAndroid. Card access attempts are limited to one submission per key during each foreground NFC read. [JP2ForAndroid](https://github.com/ThalesGroup/JP2ForAndroid)
 
 For passports the reader uses MRZ-based PACE when supported and BAC for legacy chips without EF.CardAccess. The Android NFC transport calls the Rust reader via UniFFI, using the MIT-licensed passauf library for PACE, BAC, and secure messaging. The reader checks DG1 access fields against the printed MRZ and enables BAC only when the chip explicitly reports EF.CardAccess absent. This build supports PACE GM and IM on passauf-supported domain parameters. The source snapshot and its build changes are recorded in crates/vendor/passauf/SORANE.md. License notices for passauf and its added Rust dependencies are bundled with the app. [ICAO Doc 9303](https://www.icao.int/publications/doc-series/doc-9303) · [Pinned passauf source](https://github.com/aveao/passauf/tree/7aef94fc8c9d2929c834586db61c98088aed3a1c)
 
-The app displays results in a screenshot-protected dialog and clears them on dismissal or when the activity moves to the background. The dialog omits document numbers. Reading the chip does not verify the issuer's signature, establish the holder's identity, or produce a verifiable credential.
+The app displays unlocked card faces in a screenshot-protected (`FLAG_SECURE`) dialog and clears decrypted data from memory on dismissal or when the activity moves to the background (`ON_PAUSE`). Reading the chip does not verify the issuer's signature, establish the holder's identity, or produce a verifiable credential.
 
-### Saving a face image with a passkey
+### Saving card visuals and selective disclosure with a passkey
 
-After reading a card with a face image, tap **暗号化して保存**. On first use, create and verify a PRF-capable passkey when prompted. The app keeps one image per document type. **保存したIC書類データ** opens or deletes the saved images after passkey verification.
+After reading a card, tap **Passkey暗号化して保存**. On first use, create and verify a PRF-capable passkey when prompted. Saved documents appear as locked card silhouettes in the **ウォレット** tab; tapping a card authenticates via Passkey to reveal the stylized card face (with front/back flip and masked-by-default Individual Number reveal for My Number Card) or selectively disclose user-checked fields inside a chat thread.
 
 Local storage eligibility follows a hybrid policy (`PhysicalCardImportPolicy`):
 
 - **IC driving licence** and **electronic passport**: open for local encrypted import to all users.
-- **Physical My Number Card**: intended for users who cannot use Android My Number Card attribute credentials (カード代替電磁的記録). Local saving is enabled automatically when the device lacks Android 12+ / StrongBox (e.g. limited-function mode / 機能限定版), when the card holder is under 15, or when the card's 4-digit input-support PIN is disabled or locked (e.g. face-auth My Number Card). On devices that may support カード代替電磁的記録, the app recommends the OS wallet and requires explicit user confirmation that カード代替電磁的記録 is unavailable for their device or card before saving.
+- **Physical My Number Card**: local saving is enabled automatically when the device lacks Android 12+ / StrongBox (e.g. limited-function mode / 機能限定版), when the card holder is under 15, when the card's 4-digit input-support PIN is disabled or locked (e.g. face-auth My Number Card), or when explicitly opting in to store the 12-digit Individual Number for statutory submission scenarios not covered by カード代替電磁的記録. Otherwise, the app recommends Android My Number Card (カード代替電磁的記録) and requires explicit confirmation before saving locally.
 
-The Android app evaluates a photo-specific WebAuthn PRF input and derives an AES-256-GCM key using HKDF-SHA-256. Each write uses a fresh KDF salt and GCM nonce. The app persists only the encrypted images, envelope parameters and passkey credential ID in its private no-backup directory. It does not persist PRF output, keys, PINs or other card attributes, or transmit images to the relay. Losing access to the passkey prevents recovery of the saved images. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
+The Android app evaluates a vault-specific WebAuthn PRF input and derives an AES-256-GCM key using HKDF-SHA-256 (`SPV1`/`SPV2`/`SPV3`, backward compatible). Each write uses a fresh KDF salt and GCM nonce. The app persists only the encrypted vault file, envelope parameters, passkey credential ID, and a non-PII card-type index in its private no-backup directory. It does not persist PRF output, keys, or PINs, and only sends user-checked claims in E2EE thread messages upon explicit selective disclosure. Losing access to the passkey prevents recovery of the saved cards. [WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)
 
 The passkey RP ID is `send.sorane.dev`. In the site build environment set `SEND_ANDROID_SIGNING_CERT_SHA256` to the colon-delimited SHA-256 fingerprint of the certificate signing the distributed APK. Multiple trusted fingerprints can be listed with commas. Then `npm run build:site` generates `dist/.well-known/assetlinks.json` for `dev.sorane.send`. For Play-distributed builds, use the app signing certificate from Play. Use only trusted signing keys on the production domain. After deploying, check that the association URL returns HTTP 200 and JSON. Photo saving requires both the association and a credential provider that returns a 32-byte PRF result. [Android Digital Asset Links prerequisites](https://developer.android.com/identity/credential-manager/prerequisites)
 

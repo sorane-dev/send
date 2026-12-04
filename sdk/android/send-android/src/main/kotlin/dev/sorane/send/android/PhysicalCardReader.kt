@@ -35,20 +35,32 @@ class PhysicalCardReader(private val activity: Activity) {
         accessCode: String?,
         includePortrait: Boolean = false,
         licencePin2: String? = null,
-    ): PhysicalCardData = read(kind, accessCode, includePortrait, licencePin2, false)
+        includeIndividualNumber: Boolean = false,
+        myNumberInputPin: String? = null,
+    ): PhysicalCardData = read(
+        kind = kind,
+        accessCode = accessCode,
+        includePortrait = includePortrait,
+        licencePin2 = licencePin2,
+        includeIndividualNumber = includeIndividualNumber,
+        myNumberInputPin = myNumberInputPin,
+        collectPassportEvidence = false,
+    )
 
     suspend fun readPassportForStorage(mrzLine: String): PhysicalCardData =
-        read(PhysicalCardKind.PASSPORT, mrzLine, false, null, true)
+        read(PhysicalCardKind.PASSPORT, mrzLine, false, null, false, null, true)
 
     private suspend fun read(
         kind: PhysicalCardKind,
         accessCode: String?,
         includePortrait: Boolean,
         licencePin2: String?,
+        includeIndividualNumber: Boolean,
+        myNumberInputPin: String?,
         collectPassportEvidence: Boolean,
     ): PhysicalCardData =
         withContext(Dispatchers.Main.immediate) {
-            if (!kind.acceptsAccessCode(accessCode, includePortrait, licencePin2)) {
+            if (!kind.acceptsAccessCode(accessCode, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin)) {
                 throw PhysicalCardReadException(Reason.INVALID_ACCESS_CODE)
             }
             availability?.let { throw PhysicalCardReadException(it) }
@@ -56,7 +68,16 @@ class PhysicalCardReader(private val activity: Activity) {
             reading = true
             try {
                 withTimeoutOrNull(45_000) {
-                    readOnce(checkNotNull(adapter), kind, accessCode, includePortrait, licencePin2, collectPassportEvidence)
+                    readOnce(
+                        checkNotNull(adapter),
+                        kind,
+                        accessCode,
+                        includePortrait,
+                        licencePin2,
+                        includeIndividualNumber,
+                        myNumberInputPin,
+                        collectPassportEvidence,
+                    )
                 }
                     ?: throw PhysicalCardReadException(Reason.TIMED_OUT)
             } finally {
@@ -70,6 +91,8 @@ class PhysicalCardReader(private val activity: Activity) {
         accessCode: String?,
         includePortrait: Boolean,
         licencePin2: String?,
+        includeIndividualNumber: Boolean,
+        myNumberInputPin: String?,
         collectPassportEvidence: Boolean,
     ): PhysicalCardData {
         val claimed = AtomicBoolean()
@@ -99,7 +122,15 @@ class PhysicalCardReader(private val activity: Activity) {
                         if (passportMrzLine != null) {
                             readPassport(passportMrzLine, transport, iso.maxTransceiveLength, collectPassportEvidence)
                         } else {
-                            val data = readJapaneseCard(kind, accessCode, transport, includePortrait, licencePin2)
+                            val data = readJapaneseCard(
+                                kind = kind,
+                                pin = accessCode,
+                                card = transport,
+                                includePortrait = includePortrait,
+                                licencePin2 = licencePin2,
+                                includeIndividualNumber = includeIndividualNumber,
+                                myNumberInputPin = myNumberInputPin,
+                            )
                             active.getAndSet(null)?.let { runCatching { it.close() } }
                             data.portrait?.let { bytes ->
                                 try {

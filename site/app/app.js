@@ -50,8 +50,25 @@ import {
   isGitHubTokenExpired,
 } from './protocol/ai-assistant.js';
 
+import {
+  CARD_KINDS,
+  KIND_SELECTIVE_DISCLOSURE,
+  buildNonPiiWalletIndex,
+  buildOid4vpRequestEnvelopePayload,
+  cardKindTitle,
+  decodeSelectiveDisclosure,
+  encodeSelectiveDisclosure,
+  formatMyNumberDigits,
+  formatSexLabel,
+  friendlyClaimLabel,
+  isSensitiveClaimKey,
+  parseOid4vpRequestPayload,
+} from './wallet-codec.js';
+
 const STORAGE_STATE = 'sorane_send_signal_v1';
 const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
+const STORAGE_WALLET_VAULT = 'sorane_send_wallet_vault_v1';
+const STORAGE_WALLET_INDEX = 'sorane_send_wallet_index_v1';
 const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
@@ -59,10 +76,16 @@ const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?
 const state = {
   identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected? }
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
-  messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', text, ts, actorBadge? }]
+  messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
   activeMode: 'chat', // 'chat' | 'ai' | 'wallet'
+  activeView: 'chats', // legacy alias synced with activeMode
+  walletIndex: [],     // non-PII summaries for locked silhouettes
+  walletCards: null,   // decrypted in memory only while unlocked: { MY_NUMBER_CARD?, DRIVING_LICENCE?, PASSPORT? }
+  myNumberFlipped: false,
+  myNumberRevealed: false,
+  disclosureContext: { requestMsg: null, source: 'local' },
   aiMessages: [], // [{ role: 'user'|'assistant', content: string, meta?: string }]
   aiProviderMode: 'auto',
   githubAiSession: null, // In-memory only (short-lived GitHub App expiring user token; never persisted in plain localStorage)
@@ -106,14 +129,21 @@ function saveState() {
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_STATE);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    state.identity = parsed.identity || null;
-    state.contacts = parsed.contacts || {};
-    state.messages = parsed.messages || {};
-    state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      state.identity = parsed.identity || null;
+      state.contacts = parsed.contacts || {};
+      state.messages = parsed.messages || {};
+      state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
+    }
   } catch {
     state.identity = null;
+  }
+  try {
+    const idxRaw = localStorage.getItem(STORAGE_WALLET_INDEX);
+    state.walletIndex = idxRaw && localStorage.getItem(STORAGE_WALLET_VAULT) ? JSON.parse(idxRaw) : [];
+  } catch {
+    state.walletIndex = [];
   }
 }
 
@@ -178,6 +208,15 @@ async function fetchManifest(relays, keyHash) {
   return null;
 }
 
+function setActiveView(view) {
+  state.activeView = view === 'wallet' ? 'wallet' : 'chats';
+  setWorkspaceMode(state.activeView === 'wallet' ? 'wallet' : 'chat');
+  if (state.activeView !== 'wallet') {
+    renderChatList();
+    renderActiveChat();
+  }
+}
+
 function renderShell() {
   if (!state.identity) {
     $('onboarding').classList.remove('hidden');
@@ -200,6 +239,7 @@ function renderShell() {
 
   renderChatList();
   renderActiveChat();
+  renderWallet();
   renderAgentManagement();
 }
 
@@ -241,7 +281,16 @@ function renderChatList() {
     nameEl.textContent = display;
     const prevEl = document.createElement('div');
     prevEl.className = 'chat-preview';
-    prevEl.textContent = last ? last.text : 'Select to send a message';
+    if (!last) {
+      prevEl.textContent = 'Select to send a message';
+    } else if (last.kind === 'oid4vp.request') {
+      prevEl.textContent = last.fulfilled ? '✓ 証明書を提示しました' : '🪪 証明書提示リクエスト待機中';
+    } else if (last.kind === KIND_SELECTIVE_DISCLOSURE) {
+      const labels = Object.keys(last.disclosedClaims || {}).map(friendlyClaimLabel).join('・');
+      prevEl.textContent = `🪪 選択的開示（${labels}）`;
+    } else {
+      prevEl.textContent = last.text;
+    }
 
     meta.append(nameEl, prevEl);
     li.append(avatar, meta);
@@ -298,12 +347,108 @@ function renderActiveChat() {
       tag.textContent = m.actorBadge;
       bubble.appendChild(tag);
     }
-    const body = document.createElement('div');
-    body.textContent = m.text;
+
+    if (m.kind === 'oid4vp.request') {
+      const parsed = parseOid4vpRequestPayload(m.rawPayload || m.text);
+      const wrap = document.createElement('div');
+      wrap.className = 'cred-bubble-card';
+      const title = document.createElement('strong');
+      title.textContent = m.dir === 'out' ? '📋 証明書提示をリクエストしました' : '🪪 証明書提示リクエスト';
+      wrap.appendChild(title);
+      if (parsed.docType) {
+        const dt = document.createElement('div');
+        dt.className = 'small muted';
+        dt.textContent = `種別: ${parsed.docType}`;
+        wrap.appendChild(dt);
+      }
+      if (parsed.statutoryLawName || parsed.statutoryPurpose) {
+        const legal = document.createElement('div');
+        legal.className = 'small';
+        legal.textContent = `法定利用目的: ${[parsed.statutoryLawName, parsed.statutoryPurpose].filter(Boolean).join(' / ')}`;
+        wrap.appendChild(legal);
+      }
+      if (parsed.claims.length) {
+        const chips = document.createElement('div');
+        chips.className = 'cred-chips';
+        for (const c of parsed.claims) {
+          const span = document.createElement('span');
+          span.className = `cred-chip${c.sensitive ? ' sensitive' : ''}`;
+          span.textContent = `${c.sensitive ? '⚠ ' : ''}${c.label}`;
+          chips.appendChild(span);
+        }
+        wrap.appendChild(chips);
+      }
+      if (m.dir === 'in') {
+        if (m.fulfilled) {
+          const done = document.createElement('div');
+          done.className = 'small text-ok';
+          done.textContent = '✓ 提示済み';
+          wrap.appendChild(done);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn primary small-btn';
+          btn.textContent = 'ウォレットから選択して提示';
+          btn.addEventListener('click', () => openSelectiveDisclosureModal(m));
+          wrap.appendChild(btn);
+        }
+      }
+      bubble.appendChild(wrap);
+    } else if (m.kind === KIND_SELECTIVE_DISCLOSURE) {
+      const wrap = document.createElement('div');
+      wrap.className = 'cred-bubble-card';
+      const title = document.createElement('strong');
+      title.textContent = m.dir === 'out' ? '🪪 証明書を選択的開示しました' : '🪪 選択的開示を受信しました';
+      wrap.appendChild(title);
+      if (m.disclosureSource) {
+        const src = document.createElement('div');
+        src.className = 'small text-soft';
+        src.textContent = `ソース: ${m.disclosureSource}`;
+        wrap.appendChild(src);
+      }
+      const claims = m.disclosedClaims || {};
+      const table = document.createElement('div');
+      table.className = 'disclosure-table';
+      for (const [k, v] of Object.entries(claims)) {
+        const sensitive = isSensitiveClaimKey(k);
+        const row = document.createElement('div');
+        row.className = 'disclosure-row';
+        const lbl = document.createElement('span');
+        lbl.textContent = friendlyClaimLabel(k);
+        const right = document.createElement('span');
+        right.className = 'inline-reveal';
+        const valEl = document.createElement('strong');
+        let revealed = false;
+        valEl.textContent = sensitive ? '•••• •••• ••••' : String(v);
+        right.appendChild(valEl);
+        if (sensitive) {
+          const eye = document.createElement('button');
+          eye.type = 'button';
+          eye.className = 'btn small-btn';
+          eye.textContent = '表示';
+          eye.addEventListener('click', () => {
+            revealed = !revealed;
+            valEl.textContent = revealed ? formatMyNumberDigits(v) : '•••• •••• ••••';
+            eye.textContent = revealed ? '隠す' : '表示';
+          });
+          right.appendChild(eye);
+        }
+        row.append(lbl, right);
+        table.appendChild(row);
+      }
+      wrap.appendChild(table);
+      bubble.appendChild(wrap);
+    } else {
+      const body = document.createElement('div');
+      body.textContent = m.text;
+      bubble.appendChild(body);
+    }
+
     const time = document.createElement('div');
     time.className = 'msg-time';
     time.textContent = formatTime(m.ts);
-    bubble.append(body, time);
+    bubble.appendChild(time);
+
     if (m.dir === 'in' && m.attachment) {
       const save = document.createElement('button');
       save.type = 'button';
@@ -328,6 +473,7 @@ function renderActiveChat() {
 
 function openChat(keyHash) {
   state.activePeer = keyHash;
+  if (state.activeView !== 'chats') setActiveView('chats');
   renderChatList();
   renderActiveChat();
 }
@@ -462,7 +608,16 @@ async function resolveNewChat(e) {
   if (!query) return;
 
   let contact;
-  if (query.startsWith('send://v1/')) {
+  if (query.toLowerCase() === 'self' && state.identity) {
+    contact = {
+      keyHash: state.identity.keyHash,
+      did: state.identity.did,
+      alias: `self:${state.identity.keyHash.slice(0, 10)}`,
+      label: label || `${state.identity.displayName || '自分'} (自分)`,
+      relays: [{ priority: 1, url: state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL, provider: 'cloudflare' }],
+      manifest: state.identity.manifest,
+    };
+  } else if (query.startsWith('send://v1/')) {
     const parsed = parseSendUri(query);
     if (!parsed.did) throw new Error('The send:// link is missing a DID');
     const kh = await keyHashFromDid(parsed.did);
@@ -522,7 +677,7 @@ async function resolveNewChat(e) {
       trustLevel: verified.trustLevel,
     };
   } else {
-    throw new Error('Enter a send:// link, acct:user@domain, or web:domain');
+    throw new Error('Enter a send:// link, acct:user@domain, web:domain, or self');
   }
 
   pinContact(contact);
@@ -894,11 +1049,7 @@ async function syncInbox() {
         const attachment = ref ? { name: ref.filename || opened.payload?.filename || 'attachment.bin', ref, docId: opened.docId }
           : typeof inline === 'string' ? { name: opened.payload?.filename || 'attachment.bin', inline }
           : undefined;
-        const text = attachment?.name
-          ?? opened.payload?.text
-          ?? opened.payload?.body?.text
-          ?? (typeof opened.payload?.body === 'string' ? opened.payload.body : undefined)
-          ?? JSON.stringify(opened.payload);
+        const payloadKind = opened.payload?.kind || null;
         let actorBadge = '';
         if (opened.verifiedActor?.kind === 'delegated_agent') {
           const lbl = opened.verifiedActor.agentLabel || 'AI Agent';
@@ -906,14 +1057,62 @@ async function syncInbox() {
             ? `AI agent (${lbl}) · Human approved`
             : `AI agent (${lbl})`;
         }
-        list.push({
-          id: item.envelope_id,
-          dir: 'in',
-          text: String(text),
-          ts: typeof item.received_at === 'number' && Number.isFinite(item.received_at) ? item.received_at : Date.now(),
-          ...(actorBadge ? { actorBadge } : {}),
-          ...(attachment ? { attachment } : {}),
-        });
+
+        const ts = typeof item.received_at === 'number' && Number.isFinite(item.received_at) ? item.received_at : Date.now();
+        if (payloadKind === 'oid4vp.request') {
+          const rawPayload = typeof opened.payload?.body === 'string'
+            ? opened.payload.body
+            : JSON.stringify(opened.payload?.body ?? opened.payload);
+          list.push({
+            id: item.envelope_id,
+            dir: 'in',
+            kind: 'oid4vp.request',
+            text: '証明書提示リクエスト',
+            rawPayload,
+            fulfilled: false,
+            ts,
+            ...(actorBadge ? { actorBadge } : {}),
+          });
+        } else if (payloadKind === KIND_SELECTIVE_DISCLOSURE) {
+          const rawBody = opened.payload?.body ?? opened.payload;
+          const decoded = decodeSelectiveDisclosure(rawBody);
+          list.push({
+            id: item.envelope_id,
+            dir: 'in',
+            kind: KIND_SELECTIVE_DISCLOSURE,
+            text: '証明書の選択的開示',
+            disclosedClaims: decoded.claims,
+            disclosureSource: decoded.source || (decoded.documentKind ? cardKindTitle(decoded.documentKind) : 'ウォレット'),
+            rawPayload: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody),
+            ts,
+            ...(actorBadge ? { actorBadge } : {}),
+          });
+        } else if (payloadKind === 'oid4vp.response') {
+          const rawBody = opened.payload?.body ?? opened.payload;
+          list.push({
+            id: item.envelope_id,
+            dir: 'in',
+            kind: 'oid4vp.response',
+            text: '✓ OID4VP クレデンシャル応答を受信しました',
+            rawPayload: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody),
+            ts,
+            ...(actorBadge ? { actorBadge } : {}),
+          });
+        } else {
+          const text = attachment?.name
+            ?? opened.payload?.text
+            ?? opened.payload?.body?.text
+            ?? (typeof opened.payload?.body === 'string' ? opened.payload.body : undefined)
+            ?? JSON.stringify(opened.payload);
+          list.push({
+            id: item.envelope_id,
+            dir: 'in',
+            text: String(text),
+            ts,
+            ...(actorBadge ? { actorBadge } : {}),
+            ...(attachment ? { attachment } : {}),
+          });
+        }
         added++;
       }
       processedIds.push(item.envelope_id);
@@ -1354,6 +1553,838 @@ async function importBackupFile(file) {
   toast('Restored from backup');
 }
 
+function isDigitalCredentialsSupported() {
+  return typeof navigator !== 'undefined'
+    && typeof navigator.credentials?.get === 'function'
+    && (typeof window !== 'undefined' && 'DigitalCredential' in window);
+}
+
+function updateDcApiStatus() {
+  const el = $('wallet-dc-status-text');
+  if (!el) return;
+  if (isDigitalCredentialsSupported()) {
+    el.textContent = '✓ Digital Credentials API に対応しています。OS / ブラウザウォレットから直接提示できます。';
+  } else {
+    el.textContent = 'このブラウザでは Digital Credentials API は未対応です。端末内暗号化ウォレットから選択的開示できます。';
+  }
+}
+
+async function persistWalletCards(cards, passphrase = '') {
+  const index = buildNonPiiWalletIndex(cards);
+  const hasAny = index.length > 0;
+  if (!hasAny) {
+    localStorage.removeItem(STORAGE_WALLET_VAULT);
+    localStorage.removeItem(STORAGE_WALLET_INDEX);
+    state.walletIndex = [];
+    state.walletCards = {};
+    renderWallet();
+    return;
+  }
+
+  const plaintext = JSON.stringify({ v: 1, cards });
+  const existingRaw = localStorage.getItem(STORAGE_WALLET_VAULT);
+  const existingEnv = existingRaw ? JSON.parse(existingRaw) : null;
+  let envelope = null;
+
+  const trimmedPass = (passphrase || '').trim();
+  if (trimmedPass) {
+    envelope = await wrapVaultWithPassphrase(trimmedPass, plaintext);
+  } else if (existingEnv?.kdf === 'webauthn-prf-hkdf-sha256' && isWebAuthnSupported()) {
+    const res = await evaluatePasskeyPrf(existingEnv.credentialId);
+    envelope = await wrapVaultWithPrfSecret(res.prfSecret, plaintext, {
+      credentialId: existingEnv.credentialId,
+      rpId: location.hostname,
+    });
+  } else if (isWebAuthnSupported()) {
+    try {
+      const created = await createPasskeyWithPrf(state.identity?.displayName || 'Sorane Wallet');
+      if (created.prfSupported && created.prfSecret) {
+        envelope = await wrapVaultWithPrfSecret(created.prfSecret, plaintext, {
+          credentialId: created.credentialId,
+          rpId: location.hostname,
+        });
+      }
+    } catch {
+      // fall through to passphrase prompt
+    }
+  }
+
+  if (!envelope) {
+    const fallbackPass = prompt('ウォレットを暗号化するためのパスフレーズを入力してください（Passkey PRF非対応環境）');
+    if (!fallbackPass) {
+      throw new Error('ウォレット保存には Passkey またはパスフレーズが必要です');
+    }
+    envelope = await wrapVaultWithPassphrase(fallbackPass, plaintext);
+  }
+
+  localStorage.setItem(STORAGE_WALLET_VAULT, JSON.stringify(envelope));
+  localStorage.setItem(STORAGE_WALLET_INDEX, JSON.stringify(index));
+  state.walletIndex = index;
+  state.walletCards = cards;
+  renderWallet();
+}
+
+async function unlockWallet() {
+  const raw = localStorage.getItem(STORAGE_WALLET_VAULT);
+  if (!raw) {
+    state.walletCards = {};
+    renderWallet();
+    return state.walletCards;
+  }
+  const envelope = JSON.parse(raw);
+  let plaintext;
+  if (envelope.kdf === 'webauthn-prf-hkdf-sha256') {
+    const res = await evaluatePasskeyPrf(envelope.credentialId);
+    plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
+  } else {
+    const pass = $('card-vault-passphrase')?.value?.trim()
+      || prompt('ウォレット保護パスフレーズを入力してください');
+    if (!pass) throw new Error('パスフレーズがキャンセルされました');
+    plaintext = await unwrapVaultWithPassphrase(pass, envelope);
+  }
+  const parsed = JSON.parse(plaintext);
+  state.walletCards = parsed.cards || {};
+  state.walletIndex = buildNonPiiWalletIndex(state.walletCards);
+  localStorage.setItem(STORAGE_WALLET_INDEX, JSON.stringify(state.walletIndex));
+  renderWallet();
+  toast('ウォレットのロックを解除しました');
+  return state.walletCards;
+}
+
+function lockWallet(silent = false) {
+  state.walletCards = null;
+  state.myNumberFlipped = false;
+  state.myNumberRevealed = false;
+  renderWallet();
+  if (!silent) toast('ウォレットをロックしました');
+}
+
+function buildCardField(label, value, prominent = false) {
+  const wrap = document.createElement('div');
+  const l = document.createElement('span');
+  l.className = 'id-card-label';
+  l.textContent = label;
+  const v = document.createElement('span');
+  v.className = `id-card-val${prominent ? ' prominent' : ''}`;
+  v.textContent = value || '—';
+  wrap.append(l, v);
+  return wrap;
+}
+
+function buildLockedCardElement(summary) {
+  const card = document.createElement('article');
+  const isMyNumber = summary.kind === CARD_KINDS.MY_NUMBER_CARD;
+  const isLicence = summary.kind === CARD_KINDS.DRIVING_LICENCE;
+  const isPassport = summary.kind === CARD_KINDS.PASSPORT;
+
+  card.className = isMyNumber
+    ? 'id-card id-card-mynumber'
+    : isLicence
+      ? 'id-card id-card-licence'
+      : 'id-card id-card-passport';
+
+  if (isLicence) {
+    const bar = document.createElement('div');
+    bar.className = 'id-card-licence-bar';
+    bar.innerHTML = '<span>運転免許証</span><span class="id-card-pill">🔒 ロック中</span>';
+    const body = document.createElement('div');
+    body.className = 'id-card-licence-body';
+    const grid = document.createElement('div');
+    grid.className = 'id-card-grid';
+    const photo = document.createElement('div');
+    photo.className = 'id-card-photo';
+    photo.textContent = '🔒';
+    const fields = document.createElement('div');
+    fields.className = 'id-card-fields';
+    fields.append(
+      buildCardField('氏名', '•••• ••••', true),
+      buildCardField('状態', 'Passkey / パスフレーズ保護中'),
+    );
+    grid.append(photo, fields);
+    const actions = document.createElement('div');
+    actions.className = 'id-card-actions';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'id-card-btn primary';
+    btn.textContent = 'ロック解除して券面を表示';
+    btn.addEventListener('click', () => unlockWallet().catch((e) => toast(e.message, 'err')));
+    actions.appendChild(btn);
+    body.append(grid, actions);
+    card.append(bar, body);
+    return card;
+  }
+
+  const head = document.createElement('div');
+  head.className = 'id-card-head';
+  const titleWrap = document.createElement('div');
+  const kicker = document.createElement('div');
+  kicker.className = 'id-card-kicker';
+  kicker.textContent = isPassport ? 'JAPAN PASSPORT' : 'INDIVIDUAL NUMBER CARD';
+  const title = document.createElement('div');
+  title.className = 'id-card-title';
+  title.textContent = cardKindTitle(summary.kind);
+  titleWrap.append(kicker, title);
+  const pill = document.createElement('span');
+  pill.className = 'id-card-pill';
+  pill.textContent = '🔒 ロック中';
+  head.append(titleWrap, pill);
+
+  const grid = document.createElement('div');
+  grid.className = 'id-card-grid';
+  const photo = document.createElement('div');
+  photo.className = 'id-card-photo';
+  photo.textContent = isPassport ? '🛂' : '🔒';
+  const fields = document.createElement('div');
+  fields.className = 'id-card-fields';
+  fields.append(
+    buildCardField(isPassport ? '旅券データ' : '氏名', '•••• ••••', true),
+    buildCardField('保護状態', summary.hasIndividualNumber ? '個人番号含む暗号化保存済み' : '暗号化保存済み'),
+  );
+  grid.append(photo, fields);
+
+  const actions = document.createElement('div');
+  actions.className = 'id-card-actions';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'id-card-btn primary';
+  btn.textContent = 'ロック解除して券面を表示';
+  btn.addEventListener('click', () => unlockWallet().catch((e) => toast(e.message, 'err')));
+  actions.appendChild(btn);
+
+  card.append(head, grid, actions);
+  return card;
+}
+
+function buildUnlockedCardElement(kind, data) {
+  const card = document.createElement('article');
+
+  const buildFooterActions = (extraButtons = []) => {
+    const actions = document.createElement('div');
+    actions.className = 'id-card-actions';
+    for (const b of extraButtons) actions.appendChild(b);
+
+    const presentBtn = document.createElement('button');
+    presentBtn.type = 'button';
+    presentBtn.className = 'id-card-btn primary';
+    presentBtn.textContent = 'トークで提示';
+    presentBtn.addEventListener('click', () => {
+      if (!state.activePeer) {
+        setActiveView('chats');
+        toast('提示先のトークを選択してから 🪪 を押してください');
+        return;
+      }
+      openSelectiveDisclosureModal(null, kind).catch((e) => toast(e.message, 'err'));
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'id-card-btn danger';
+    delBtn.textContent = '削除';
+    delBtn.addEventListener('click', () => deleteWalletCard(kind).catch((e) => toast(e.message, 'err')));
+
+    actions.append(presentBtn, delBtn);
+    return actions;
+  };
+
+  if (kind === CARD_KINDS.MY_NUMBER_CARD) {
+    const flipped = state.myNumberFlipped;
+    card.className = flipped ? 'id-card id-card-mynumber-back' : 'id-card id-card-mynumber';
+
+    const head = document.createElement('div');
+    head.className = 'id-card-head';
+    const titleWrap = document.createElement('div');
+    const kicker = document.createElement('div');
+    kicker.className = 'id-card-kicker';
+    kicker.textContent = flipped ? '個人番号カード（裏面）' : '個人番号カード（表面）';
+    const title = document.createElement('div');
+    title.className = 'id-card-title';
+    title.textContent = 'マイナンバーカード';
+    titleWrap.append(kicker, title);
+
+    const flipBtn = document.createElement('button');
+    flipBtn.type = 'button';
+    flipBtn.className = 'id-card-btn';
+    flipBtn.textContent = flipped ? '表面を表示' : '裏面（個人番号）';
+    flipBtn.addEventListener('click', () => {
+      state.myNumberFlipped = !state.myNumberFlipped;
+      if (!state.myNumberFlipped) state.myNumberRevealed = false;
+      renderWallet();
+    });
+    head.append(titleWrap, flipBtn);
+    card.appendChild(head);
+
+    if (!flipped) {
+      const grid = document.createElement('div');
+      grid.className = 'id-card-grid';
+      const photo = document.createElement('div');
+      photo.className = 'id-card-photo';
+      photo.textContent = '🪪';
+      const fields = document.createElement('div');
+      fields.className = 'id-card-fields';
+      fields.append(
+        buildCardField('氏名', data.name, true),
+        buildCardField('住所', data.address || '—'),
+        buildCardField('生年月日 / 性別', `${data.dateOfBirth || '—'} · ${formatSexLabel(data.sex)}`),
+      );
+      if (data.expiryDate) fields.append(buildCardField('有効期限', data.expiryDate));
+      grid.append(photo, fields);
+      card.appendChild(grid);
+    } else {
+      const box = document.createElement('div');
+      box.className = 'id-card-mynumber-box';
+      const topRow = document.createElement('div');
+      topRow.className = 'id-card-mynumber-top';
+      const chip = document.createElement('span');
+      chip.className = 'id-card-chip';
+      const lbl = document.createElement('span');
+      lbl.className = 'id-card-label';
+      lbl.textContent = '個人番号（12桁）';
+      topRow.append(lbl, chip);
+      box.appendChild(topRow);
+
+      const digits = document.createElement('div');
+      digits.className = 'id-card-digits';
+      const hasNum = Boolean(data.individualNumber && String(data.individualNumber).trim());
+      digits.textContent = !hasNum
+        ? '未保存'
+        : (state.myNumberRevealed ? formatMyNumberDigits(data.individualNumber) : '•••• •••• ••••');
+      box.appendChild(digits);
+
+      if (hasNum) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'id-card-btn mt-xs';
+        revBtn.textContent = state.myNumberRevealed ? '番号を隠す' : '個人番号を表示';
+        revBtn.addEventListener('click', () => {
+          state.myNumberRevealed = !state.myNumberRevealed;
+          renderWallet();
+        });
+        box.appendChild(revBtn);
+      }
+      card.appendChild(box);
+    }
+
+    card.appendChild(buildFooterActions());
+    return card;
+  }
+
+  if (kind === CARD_KINDS.DRIVING_LICENCE) {
+    card.className = 'id-card id-card-licence';
+    const bar = document.createElement('div');
+    bar.className = 'id-card-licence-bar';
+    bar.innerHTML = '<span>運転免許証</span><span class="id-card-pill">優良 / 本人確認</span>';
+    const body = document.createElement('div');
+    body.className = 'id-card-licence-body';
+    const grid = document.createElement('div');
+    grid.className = 'id-card-grid';
+    const photo = document.createElement('div');
+    photo.className = 'id-card-photo';
+    photo.textContent = '🚗';
+    const fields = document.createElement('div');
+    fields.className = 'id-card-fields';
+    fields.append(
+      buildCardField('氏名', data.name, true),
+      buildCardField('住所', data.address || '—'),
+      buildCardField('生年月日', data.dateOfBirth || '—'),
+    );
+    if (data.expiryDate) fields.append(buildCardField('有効期限', data.expiryDate));
+    grid.append(photo, fields);
+    body.append(grid, buildFooterActions());
+    card.append(bar, body);
+    return card;
+  }
+
+  // Electronic Passport (unlocked data page)
+  card.className = 'id-card id-card-passport-unlocked';
+  const head = document.createElement('div');
+  head.className = 'id-card-head';
+  const titleWrap = document.createElement('div');
+  const kicker = document.createElement('div');
+  kicker.className = 'id-card-kicker';
+  kicker.textContent = 'JAPAN PASSPORT / eMRTD';
+  const title = document.createElement('div');
+  title.className = 'id-card-title';
+  title.textContent = '電子旅券（パスポート）';
+  titleWrap.append(kicker, title);
+  const pill = document.createElement('span');
+  pill.className = 'id-card-pill';
+  pill.textContent = data.nationality || 'JPN';
+  head.append(titleWrap, pill);
+
+  const grid = document.createElement('div');
+  grid.className = 'id-card-grid';
+  const photo = document.createElement('div');
+  photo.className = 'id-card-photo';
+  photo.textContent = '🛂';
+  const fields = document.createElement('div');
+  fields.className = 'id-card-fields';
+  fields.append(
+    buildCardField('氏名', data.name, true),
+    buildCardField('生年月日 / 性別', `${data.dateOfBirth || '—'} · ${formatSexLabel(data.sex)}`),
+    buildCardField('有効期限', data.expiryDate || '—'),
+  );
+  grid.append(photo, fields);
+  card.append(head, grid, buildFooterActions());
+  return card;
+}
+
+function renderWallet() {
+  const stage = $('wallet-cards-stage');
+  if (!stage) return;
+  const unlocked = state.walletCards !== null;
+  const hasVault = Boolean(localStorage.getItem(STORAGE_WALLET_VAULT));
+
+  const lockLabel = $('wallet-lock-label');
+  const lockBtn = $('btn-wallet-lock-toggle');
+  const headerStatus = $('wallet-header-status');
+  if (lockLabel) lockLabel.textContent = unlocked ? '🔓 ロック解除中（タブ非表示で自動ロック）' : '🔒 ロック中';
+  if (lockBtn) {
+    lockBtn.textContent = unlocked ? 'ロック' : 'ロック解除';
+    lockBtn.disabled = !hasVault && !unlocked;
+  }
+  if (headerStatus) {
+    headerStatus.textContent = unlocked
+      ? '🔓 券面イメージ表示中（鍵・DID非露出）'
+      : '🔒 タップして券面イメージを表示';
+  }
+
+  stage.innerHTML = '';
+
+  if (!unlocked) {
+    if (state.walletIndex.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'wallet-empty';
+      empty.innerHTML = '<div style="font-size:2rem;margin-bottom:0.5rem;">🪪</div><strong>ウォレットに証明書がありません</strong><p class="muted small">マイナンバーカード・運転免許証・パスポートの券面データを端末内で暗号化保存し、トーク内で必要な項目だけ選択的開示できます。</p>';
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'btn primary';
+      addBtn.textContent = '＋ 最初の証明書を追加';
+      addBtn.addEventListener('click', () => openAddCardModal());
+      empty.appendChild(addBtn);
+      stage.appendChild(empty);
+      return;
+    }
+    for (const summary of state.walletIndex) {
+      stage.appendChild(buildLockedCardElement(summary));
+    }
+    return;
+  }
+
+  const entries = Object.values(CARD_KINDS)
+    .filter((k) => Boolean(state.walletCards[k]))
+    .map((k) => [k, state.walletCards[k]]);
+
+  if (entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'wallet-empty';
+    empty.innerHTML = '<div style="font-size:2rem;margin-bottom:0.5rem;">🪪</div><strong>証明書が登録されていません</strong><p class="muted small">「＋ 追加」から評価用の合成カードを追加して券面表示と選択的開示を試せます。</p>';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn primary';
+    addBtn.textContent = '＋ 証明書を追加';
+    addBtn.addEventListener('click', () => openAddCardModal());
+    empty.appendChild(addBtn);
+    stage.appendChild(empty);
+    return;
+  }
+
+  for (const [kind, cardData] of entries) {
+    stage.appendChild(buildUnlockedCardElement(kind, cardData));
+  }
+}
+
+function updateAddCardFieldVisibility() {
+  const kind = $('card-kind').value;
+  const isMyNumber = kind === CARD_KINDS.MY_NUMBER_CARD;
+  const isPassport = kind === CARD_KINDS.PASSPORT;
+  $('field-card-address').classList.toggle('hidden', isPassport);
+  $('field-card-nationality').classList.toggle('hidden', !isPassport);
+  $('field-card-mynumber').classList.toggle('hidden', !isMyNumber);
+  $('card-mynumber-input-wrap').classList.toggle('hidden', !isMyNumber || !$('card-include-mynumber').checked);
+}
+
+function openAddCardModal() {
+  updateAddCardFieldVisibility();
+  $('modal-add-card').showModal();
+}
+
+function fillSampleCard() {
+  const kind = $('card-kind').value;
+  if (kind === CARD_KINDS.MY_NUMBER_CARD) {
+    $('card-name').value = '空音 太郎';
+    $('card-dob').value = '1992-05-14';
+    $('card-address').value = '東京都千代田区霞が関 1-2-3';
+    $('card-sex').value = 'M';
+    $('card-expiry').value = '2031-05-14';
+    $('card-include-mynumber').checked = true;
+    $('card-mynumber').value = '123456789012';
+  } else if (kind === CARD_KINDS.DRIVING_LICENCE) {
+    $('card-name').value = '空音 太郎';
+    $('card-dob').value = '1992-05-14';
+    $('card-address').value = '東京都千代田区霞が関 1-2-3';
+    $('card-sex').value = 'M';
+    $('card-expiry').value = '2029-06-14';
+  } else {
+    $('card-name').value = 'SORANE TARO';
+    $('card-dob').value = '1992-05-14';
+    $('card-sex').value = 'M';
+    $('card-nationality').value = 'JPN';
+    $('card-expiry').value = '2033-05-14';
+  }
+  updateAddCardFieldVisibility();
+}
+
+async function saveWalletCard(e) {
+  e.preventDefault();
+  const kind = $('card-kind').value;
+  const name = $('card-name').value.trim();
+  const dateOfBirth = $('card-dob').value.trim();
+  if (!name || !dateOfBirth) throw new Error('氏名と生年月日は必須です');
+
+  const includeNum = kind === CARD_KINDS.MY_NUMBER_CARD && $('card-include-mynumber').checked;
+  const rawNum = $('card-mynumber').value.replace(/\D/g, '');
+  if (includeNum && rawNum.length !== 12) {
+    throw new Error('個人番号は12桁の数字で入力してください');
+  }
+
+  let baseCards = state.walletCards ? { ...state.walletCards } : null;
+  if (!baseCards && localStorage.getItem(STORAGE_WALLET_VAULT)) {
+    baseCards = { ...(await unlockWallet()) };
+  }
+  baseCards = baseCards || {};
+
+  baseCards[kind] = {
+    kind,
+    name,
+    dateOfBirth,
+    address: kind === CARD_KINDS.PASSPORT ? '' : $('card-address').value.trim(),
+    sex: $('card-sex').value,
+    expiryDate: $('card-expiry').value.trim(),
+    nationality: kind === CARD_KINDS.PASSPORT ? ($('card-nationality').value.trim() || 'JPN') : '',
+    individualNumber: includeNum ? rawNum : '',
+    savedAt: Date.now(),
+  };
+
+  const pass = $('card-vault-passphrase').value;
+  await persistWalletCards(baseCards, pass);
+  $('card-mynumber').value = '';
+  $('modal-add-card').close();
+  setActiveView('wallet');
+  toast(`${cardKindTitle(kind)}を暗号化保存しました`);
+}
+
+async function deleteWalletCard(kind) {
+  if (!state.walletCards || !state.walletCards[kind]) return;
+  const next = { ...state.walletCards };
+  delete next[kind];
+  await persistWalletCards(next);
+  toast(`${cardKindTitle(kind)}を削除しました`);
+}
+
+function setDisclosureSource(source) {
+  state.disclosureContext.source = source === 'dcapi' ? 'dcapi' : 'local';
+  const isDc = state.disclosureContext.source === 'dcapi';
+  $('btn-disc-src-local').classList.toggle('primary', !isDc);
+  $('btn-disc-src-dcapi').classList.toggle('primary', isDc);
+  $('disclosure-local-body').classList.toggle('hidden', isDc);
+  $('disclosure-dcapi-body').classList.toggle('hidden', !isDc);
+  $('btn-submit-disclosure').textContent = isDc
+    ? 'OS / ブラウザウォレットから提示'
+    : '選択した項目をE2EE送信';
+}
+
+function renderDisclosureCardClaims() {
+  const list = $('disclosure-claims-list');
+  const warn = $('disclosure-sensitive-warning');
+  list.innerHTML = '';
+  warn.classList.add('hidden');
+
+  const kind = $('disclosure-card-select').value;
+  const card = state.walletCards?.[kind];
+  if (!card) {
+    const p = document.createElement('p');
+    p.className = 'muted small';
+    p.textContent = 'ウォレットに証明書がありません。ウォレットタブから追加してください。';
+    list.appendChild(p);
+    return;
+  }
+
+  const reqParsed = state.disclosureContext.requestMsg
+    ? parseOid4vpRequestPayload(state.disclosureContext.requestMsg.rawPayload || state.disclosureContext.requestMsg.text)
+    : null;
+  const requestedKeys = new Set((reqParsed?.claims || []).map((c) => c.key.toLowerCase()));
+
+  const candidates = [
+    { key: 'name', val: card.name },
+    { key: 'date_of_birth', val: card.dateOfBirth },
+    { key: 'address', val: card.address },
+    { key: 'sex', val: card.sex ? formatSexLabel(card.sex) : '' },
+    { key: 'nationality', val: card.nationality },
+    { key: 'expiry_date', val: card.expiryDate },
+    { key: 'individual_number', val: card.individualNumber },
+  ].filter((item) => Boolean(item.val && String(item.val).trim()));
+
+  const updateWarning = () => {
+    const checkedSensitive = Array.from(list.querySelectorAll('input[type="checkbox"]:checked'))
+      .some((el) => isSensitiveClaimKey(el.dataset.claimKey));
+    warn.classList.toggle('hidden', !checkedSensitive);
+  };
+
+  for (const item of candidates) {
+    const sensitive = isSensitiveClaimKey(item.key);
+    const label = document.createElement('label');
+    label.className = `disclosure-claim-opt${sensitive ? ' sensitive' : ''}`;
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.dataset.claimKey = item.key;
+    cb.dataset.claimVal = item.val;
+    // Pre-select requested non-sensitive claims, or name/dob by default; keep individual_number opt-in unless explicitly checked
+    if (requestedKeys.size > 0) {
+      cb.checked = requestedKeys.has(item.key) && !sensitive;
+    } else {
+      cb.checked = item.key === 'name' || item.key === 'date_of_birth';
+    }
+    cb.addEventListener('change', updateWarning);
+
+    const textWrap = document.createElement('div');
+    textWrap.className = 'flex-1';
+    const title = document.createElement('div');
+    title.className = 'fw-600';
+    title.textContent = `${sensitive ? '⚠ ' : ''}${friendlyClaimLabel(item.key)}`;
+    const preview = document.createElement('div');
+    preview.className = 'muted small';
+    preview.textContent = sensitive ? '•••• •••• ••••（選択時のみ送信）' : String(item.val);
+    textWrap.append(title, preview);
+
+    label.append(cb, textWrap);
+    list.appendChild(label);
+  }
+  updateWarning();
+}
+
+async function openSelectiveDisclosureModal(requestMsg = null, preferredKind = null) {
+  if (!state.activePeer) throw new Error('提示先のトークを選択してください');
+  const peer = state.contacts[state.activePeer];
+  state.disclosureContext = { requestMsg, source: 'local' };
+  $('disclosure-peer-summary').textContent = `提示先: ${peer.label || peer.alias}`;
+  setDisclosureSource('local');
+
+  if (state.walletCards === null && localStorage.getItem(STORAGE_WALLET_VAULT)) {
+    await unlockWallet();
+  }
+
+  const select = $('disclosure-card-select');
+  select.replaceChildren();
+  const available = Object.values(CARD_KINDS).filter((k) => Boolean(state.walletCards?.[k]));
+  for (const k of available) {
+    select.add(new Option(cardKindTitle(k), k));
+  }
+  if (preferredKind && available.includes(preferredKind)) {
+    select.value = preferredKind;
+  } else if (requestMsg) {
+    const parsed = parseOid4vpRequestPayload(requestMsg.rawPayload || requestMsg.text);
+    const dt = (parsed.docType || '').toLowerCase();
+    if (dt.includes('18013') && available.includes(CARD_KINDS.DRIVING_LICENCE)) {
+      select.value = CARD_KINDS.DRIVING_LICENCE;
+    } else if (dt.includes('mynumber') && available.includes(CARD_KINDS.MY_NUMBER_CARD)) {
+      select.value = CARD_KINDS.MY_NUMBER_CARD;
+    }
+  }
+  renderDisclosureCardClaims();
+  $('modal-disclosure').showModal();
+}
+
+async function ensurePeerManifest(peer) {
+  if (!peer.manifest) {
+    peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
+    if (!peer.manifest) {
+      throw new Error('Recipient manifest not found at the relay');
+    }
+    saveState();
+  }
+  return peer.manifest;
+}
+
+async function submitSelectiveDisclosure(e) {
+  e.preventDefault();
+  if (!state.identity || !state.activePeer) return;
+  const peer = state.contacts[state.activePeer];
+  const manifest = await ensurePeerManifest(peer);
+  const { requestMsg, source } = state.disclosureContext;
+
+  if (source === 'dcapi') {
+    if (!isDigitalCredentialsSupported()) {
+      throw new Error('このブラウザは Digital Credentials API に未対応です');
+    }
+    const reqObj = requestMsg ? JSON.parse(requestMsg.rawPayload || '{}') : {
+      protocol: 'openid4vp-v1-unsigned',
+      nonce: crypto.randomUUID().replace(/-/g, ''),
+      dcql_query: { credentials: [{ id: 'mdl', format: 'mso_mdoc', meta: { doctype_value: 'org.iso.18013.5.1.mDL' } }] },
+    };
+    const dcReq = {
+      protocol: reqObj.protocol || 'openid4vp-v1-unsigned',
+      data: {
+        nonce: reqObj.nonce || crypto.randomUUID().replace(/-/g, ''),
+        dcql_query: typeof reqObj.dcql_query_json === 'string' ? JSON.parse(reqObj.dcql_query_json) : reqObj.dcql_query,
+      },
+    };
+    const credential = await navigator.credentials.get({ digital: { requests: [dcReq] } });
+    if (!credential) throw new Error('提示がキャンセルされました');
+    const respPayload = {
+      protocol: credential.protocol || dcReq.protocol,
+      data: credential.data,
+      ...(requestMsg?.id ? { in_reply_to: requestMsg.id } : {}),
+    };
+    const sealed = await sealDeliveryEnvelope({
+      senderPrivateJwk: state.identity.signing.privateJwk,
+      senderPublicJwk: state.identity.signing.publicJwk,
+      senderDid: state.identity.did,
+      recipientManifest: manifest,
+      docId: crypto.randomUUID(),
+      contentType: 'application/json',
+      payload: { kind: 'oid4vp.response', body: respPayload },
+    });
+    const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
+    if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+    if (requestMsg) requestMsg.fulfilled = true;
+    (state.messages[peer.keyHash] ||= []).push({
+      id: result.envelopeId,
+      dir: 'out',
+      kind: 'oid4vp.response',
+      text: '✓ OS / ブラウザウォレットからクレデンシャルを提示しました',
+      rawPayload: JSON.stringify(respPayload),
+      ts: Date.now(),
+    });
+    saveState();
+    $('modal-disclosure').close();
+    renderChatList();
+    renderActiveChat();
+    toast('Digital Credentials API で提示しました');
+    return;
+  }
+
+  const kind = $('disclosure-card-select').value;
+  if (!kind || !state.walletCards?.[kind]) throw new Error('カードが選択されていません');
+  const checked = Array.from($('disclosure-claims-list').querySelectorAll('input[type="checkbox"]:checked'));
+  if (checked.length === 0) throw new Error('開示する項目を1つ以上選択してください');
+
+  const claims = {};
+  for (const el of checked) {
+    claims[el.dataset.claimKey] = el.dataset.claimVal;
+  }
+
+  const encoded = encodeSelectiveDisclosure({
+    source: `${cardKindTitle(kind)} (Webウォレット)`,
+    documentKind: kind,
+    claims,
+    requestEnvelopeId: requestMsg?.id || null,
+  });
+  const bodyObj = JSON.parse(encoded);
+
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: state.identity.signing.privateJwk,
+    senderPublicJwk: state.identity.signing.publicJwk,
+    senderDid: state.identity.did,
+    recipientManifest: manifest,
+    docId: crypto.randomUUID(),
+    contentType: 'application/json',
+    payload: { kind: KIND_SELECTIVE_DISCLOSURE, body: bodyObj },
+  });
+  const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
+  if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+
+  if (requestMsg) requestMsg.fulfilled = true;
+  (state.messages[peer.keyHash] ||= []).push({
+    id: result.envelopeId,
+    dir: 'out',
+    kind: KIND_SELECTIVE_DISCLOSURE,
+    text: '証明書の選択的開示',
+    disclosedClaims: claims,
+    disclosureSource: bodyObj.source,
+    rawPayload: encoded,
+    ts: Date.now(),
+  });
+  saveState();
+  $('modal-disclosure').close();
+  renderChatList();
+  renderActiveChat();
+  toast('選択した項目をE2EE送信しました');
+}
+
+function updateReqStatutoryVisibility() {
+  const claimNames = $('req-claims').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const needsStatutory = claimNames.some((c) => isSensitiveClaimKey(c));
+  $('req-statutory-wrap').classList.toggle('hidden', !needsStatutory);
+}
+
+function applyOid4vpPreset(preset) {
+  if (preset === 'mynumber') {
+    $('req-doctype').value = 'jp.go.digital.mynumber.1';
+    $('req-namespace').value = 'jp.go.digital.mynumber.1';
+    $('req-claims').value = 'name, date_of_birth, address, individual_number';
+    $('req-law-name').value = '行政手続における特定の個人を識別するための番号の利用等に関する法律';
+    $('req-provision').value = '第14条第1項';
+    $('req-purpose').value = '法定調書・社会保険手続き';
+  } else if (preset === 'mdl') {
+    $('req-doctype').value = 'org.iso.18013.5.1.mDL';
+    $('req-namespace').value = 'org.iso.18013.5.1';
+    $('req-claims').value = 'family_name, given_name, birth_date';
+  } else {
+    $('req-doctype').value = 'eu.europa.ec.eudi.pid.1';
+    $('req-namespace').value = 'eu.europa.ec.eudi.pid.1';
+    $('req-claims').value = 'family_name, given_name, birth_date';
+  }
+  updateReqStatutoryVisibility();
+}
+
+async function submitOid4vpRequest(e) {
+  e.preventDefault();
+  if (!state.identity || !state.activePeer) return;
+  const peer = state.contacts[state.activePeer];
+  const manifest = await ensurePeerManifest(peer);
+
+  const claimNames = $('req-claims').value.split(',').map((s) => s.trim()).filter(Boolean);
+  const reqPayload = buildOid4vpRequestEnvelopePayload({
+    docType: $('req-doctype').value.trim(),
+    namespace: $('req-namespace').value.trim(),
+    claimNames,
+    clientId: location.origin && location.origin !== 'null' ? location.origin : 'https://send.sorane.dev',
+    statutoryBasis: {
+      law_name: $('req-law-name').value.trim(),
+      provision: $('req-provision').value.trim(),
+      purpose: $('req-purpose').value.trim(),
+    },
+  });
+
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: state.identity.signing.privateJwk,
+    senderPublicJwk: state.identity.signing.publicJwk,
+    senderDid: state.identity.did,
+    recipientManifest: manifest,
+    docId: crypto.randomUUID(),
+    contentType: 'application/json',
+    payload: { kind: 'oid4vp.request', body: reqPayload },
+  });
+  const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
+  if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+
+  (state.messages[peer.keyHash] ||= []).push({
+    id: result.envelopeId,
+    dir: 'out',
+    kind: 'oid4vp.request',
+    text: '証明書提示リクエスト',
+    rawPayload: JSON.stringify(reqPayload),
+    fulfilled: false,
+    ts: Date.now(),
+  });
+  saveState();
+  $('modal-oid4vp-request').close();
+  renderChatList();
+  renderActiveChat();
+  toast('証明書提示リクエストを送信しました');
+}
+
 async function republishManifest() {
   if (!state.identity) return;
   await verifyPrincipalPresenceIfPasskeyProtected();
@@ -1389,6 +2420,7 @@ async function republishManifest() {
 
 function init() {
   loadState();
+  updateDcApiStatus();
   renderShell();
 
   $('passkey-hint').textContent = isWebAuthnSupported()
@@ -1399,7 +2431,48 @@ function init() {
   $('btn-onboard-passkey').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
   $('input-onboard-import').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
-    if (f) importBackupFile(f).catch((err) => toast(err.message, 'err'));
+    if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
+  });
+
+  // Wallet controls
+  $('btn-wallet-lock-toggle')?.addEventListener('click', () => {
+    if (state.walletCards !== null) {
+      lockWallet();
+    } else {
+      unlockWallet().catch((err) => toast(err.message, 'err'));
+    }
+  });
+  $('btn-open-add-card')?.addEventListener('click', () => openAddCardModal());
+  $('btn-wallet-add-top')?.addEventListener('click', () => openAddCardModal());
+  $('card-kind')?.addEventListener('change', updateAddCardFieldVisibility);
+  $('card-include-mynumber')?.addEventListener('change', updateAddCardFieldVisibility);
+  $('btn-fill-sample-card')?.addEventListener('click', fillSampleCard);
+  $('form-add-card')?.addEventListener('submit', (e) => saveWalletCard(e).catch((err) => toast(err.message, 'err')));
+
+  // Selective disclosure & OID4VP request controls
+  $('btn-open-disclosure')?.addEventListener('click', () => {
+    openSelectiveDisclosureModal(null, null).catch((err) => toast(err.message, 'err'));
+  });
+  $('btn-disc-src-local')?.addEventListener('click', () => setDisclosureSource('local'));
+  $('btn-disc-src-dcapi')?.addEventListener('click', () => setDisclosureSource('dcapi'));
+  $('disclosure-card-select')?.addEventListener('change', renderDisclosureCardClaims);
+  $('form-disclosure')?.addEventListener('submit', (e) => submitSelectiveDisclosure(e).catch((err) => toast(err.message, 'err')));
+
+  $('btn-open-oid4vp-req')?.addEventListener('click', () => {
+    updateReqStatutoryVisibility();
+    $('modal-oid4vp-request').showModal();
+  });
+  $('preset-req-mynumber')?.addEventListener('click', () => applyOid4vpPreset('mynumber'));
+  $('preset-req-mdl')?.addEventListener('click', () => applyOid4vpPreset('mdl'));
+  $('preset-req-pid')?.addEventListener('click', () => applyOid4vpPreset('pid'));
+  $('req-claims')?.addEventListener('input', updateReqStatutoryVisibility);
+  $('form-oid4vp-request')?.addEventListener('submit', (e) => submitOid4vpRequest(e).catch((err) => toast(err.message, 'err')));
+
+  // Auto-lock decrypted Wallet cards when tab goes into the background
+  document.addEventListener?.('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && state.walletCards !== null) {
+      lockWallet(true);
+    }
   });
 
   $('chat-search').addEventListener('input', renderChatList);
@@ -1579,6 +2652,7 @@ function renderWalletView() {
   const verifiedAliases = Array.isArray(id?.verifiedAliases) ? id.verifiedAliases : [];
   const ghAlias = verifiedAliases.find((a) => String(a).startsWith('github:'));
   setText('wallet-github-status', ghAlias ? `${ghAlias} (idp_verified)` : 'Not bound (private)');
+  renderWallet();
 }
 
 async function resolveActiveAiProvider() {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
 package dev.sorane.send.app
 
 import android.app.Application
@@ -9,35 +10,38 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.sorane.send.DcqlClaimDto
-import dev.sorane.send.InboxItem
 import dev.sorane.send.DeliveryBody
+import dev.sorane.send.DeliveryPayload
+import dev.sorane.send.InboxItem
 import dev.sorane.send.Oid4vpDcApiBridge
-import dev.sorane.send.StorageBuckets
-import dev.sorane.send.StorageBucketRegistration
-import java.io.File
 import dev.sorane.send.Oid4vpRequestPayload
 import dev.sorane.send.Oid4vpResponsePayload
 import dev.sorane.send.PullPolicy
 import dev.sorane.send.SendClient
 import dev.sorane.send.SendIdentity
+import dev.sorane.send.StatutoryBasisDto
+import dev.sorane.send.StorageBucketRegistration
+import dev.sorane.send.StorageBuckets
 import dev.sorane.send.TofuEntry
 import dev.sorane.send.TofuVault
 import dev.sorane.send.TrustLevel
 import dev.sorane.send.X5ChainVerifier
 import dev.sorane.send.android.AndroidSendStorage
 import dev.sorane.send.android.DigitalCredentialPresenter
+import dev.sorane.send.android.PasskeyPortraitStore
 import kotlinx.coroutines.Dispatchers
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
@@ -59,18 +63,24 @@ data class SendUiState(
     val keyHash: String = "",
     val appOrigin: String = "",
     val manifestSeq: Long = 0L,
+    val myDisplayName: String = "Sorane ユーザー",
+    val myAlias: String? = null,
     val trustedIacaPem: String = "",
     val hasPendingOid4vpSession: Boolean = false,
-    val verifiedOid4vpResults: Map<String, String> = emptyMap(),
-    val inbox: List<InboxItem> = emptyList(),
-    val ackedIds: Set<String> = emptySet(),
+    val threads: List<ConversationThread> = emptyList(),
+    val activePeerId: String? = null,
+    val inboxById: Map<String, InboxItem> = emptyMap(),
     val tofuEntries: List<TofuEntry> = emptyList(),
     val buckets: StorageBuckets? = null,
-    val savedAttachments: Set<String> = emptySet(),
+    val storedCardSummaries: List<PasskeyPortraitStore.StoredCardSummary> = emptyList(),
+    val hasWalletVaultFile: Boolean = false,
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
 ) {
+    val totalUnreadCount: Int get() = threads.sumOf { it.unreadCount }
+    val activeThread: ConversationThread? get() = activePeerId?.let { id -> threads.find { it.peer.peerId == id } }
+
     companion object {
         const val DEFAULT_RELAY_URL = BuildConfig.RELAY_URL
     }
@@ -79,9 +89,15 @@ data class SendUiState(
 class SendViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("sorane_send_app_prefs", Context.MODE_PRIVATE)
     private val storage = AndroidSendStorage(application)
+    private val threadStore = AndroidThreadStore(storage)
+    private val walletStore = PasskeyPortraitStore(application)
     private lateinit var identity: SendIdentity
     private lateinit var tofuVault: TofuVault
     private var client: SendClient
+
+    private var peersMap: MutableMap<String, ThreadPeer> = linkedMapOf()
+    private var messagesList: MutableList<ThreadMessage> = mutableListOf()
+    private var unreadMap: MutableMap<String, Int> = mutableMapOf()
 
     private val _uiState = MutableStateFlow(SendUiState())
     val uiState: StateFlow<SendUiState> = _uiState.asStateFlow()
@@ -92,12 +108,19 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             ?: SendUiState.DEFAULT_RELAY_URL
         val savedSeq = prefs.getLong(KEY_MANIFEST_SEQ, 0L)
         val savedPem = prefs.getString(KEY_TRUSTED_IACA_PEM, "") ?: ""
+        val savedAlias = prefs.getString(KEY_MY_ALIAS, null)?.takeIf { it.isNotBlank() }
+        val savedDisplayName = prefs.getString(KEY_MY_DISPLAY_NAME, null)?.takeIf { it.isNotBlank() } ?: "Sorane ユーザー"
         val hasSession = loadStoredOid4vpSessions().isNotEmpty()
         val computedOrigin = computeAndroidAppOrigin(application)
         client = SendClient(savedRelay)
 
         identity = storage.loadOrCreateIdentity()
         tofuVault = storage.loadTofuVault()
+
+        val loadedSnapshot = threadStore.load()
+        peersMap = loadedSnapshot.peers.toMutableMap()
+        messagesList = loadedSnapshot.messages.toMutableList()
+        unreadMap = loadedSnapshot.unreadCounts.toMutableMap()
 
         _uiState.update {
             it.copy(
@@ -106,10 +129,90 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                 keyHash = identity.keyHash,
                 appOrigin = computedOrigin,
                 manifestSeq = savedSeq,
+                myDisplayName = savedDisplayName,
+                myAlias = savedAlias,
                 trustedIacaPem = savedPem,
                 hasPendingOid4vpSession = hasSession,
+                threads = buildConversationThreads(),
                 tofuEntries = tofuVault.allEntries(),
+                storedCardSummaries = walletStore.storedCardIndex(),
+                hasWalletVaultFile = walletStore.hasVaultFile(),
             )
+        }
+    }
+
+    fun refreshWalletIndex() {
+        _uiState.update {
+            it.copy(
+                storedCardSummaries = walletStore.storedCardIndex(),
+                hasWalletVaultFile = walletStore.hasVaultFile(),
+            )
+        }
+    }
+
+    fun buildShareLink(): String {
+        val alias = _uiState.value.myAlias
+        return if (!alias.isNullOrBlank()) {
+            "@$alias"
+        } else {
+            identity.keyHash
+        }
+    }
+
+    fun openThread(peerId: String) {
+        unreadMap.remove(peerId)
+        persistThreads()
+        _uiState.update {
+            it.copy(
+                activePeerId = peerId,
+                threads = buildConversationThreads(),
+            )
+        }
+    }
+
+    fun closeThread() {
+        _uiState.update { it.copy(activePeerId = null) }
+    }
+
+    fun openOrCreateThread(recipientInput: String, customDisplayName: String?) {
+        val trimmed = recipientInput.trim()
+        if (trimmed.isEmpty()) return
+        runAction("トークを開始しました") {
+            val (did, keyHash) = resolveRecipientDidAndKeyHash(trimmed)
+            val isSelf = keyHash == identity.keyHash
+            val existing = peersMap[keyHash]
+            val alias = when {
+                isSelf -> "self"
+                trimmed.startsWith("web:") || trimmed.startsWith("@") || !HEX_64_REGEX.matches(trimmed) && !trimmed.startsWith("did:") -> trimmed
+                else -> existing?.alias
+            }
+            val label = customDisplayName?.takeIf { it.isNotBlank() }
+                ?: existing?.displayName
+                ?: when {
+                    isSelf -> "自分へのメモ (Self)"
+                    !alias.isNullOrBlank() -> alias
+                    else -> "連絡先 (${keyHash.take(8)}...)"
+                }
+            val trustLevel = when {
+                isSelf -> "self"
+                trimmed.startsWith("web:") -> "verified"
+                else -> existing?.trustLevel ?: "tofu"
+            }
+            peersMap[keyHash] = ThreadPeer(
+                peerId = keyHash,
+                did = did,
+                displayName = label,
+                alias = alias,
+                trustLevel = trustLevel,
+            )
+            unreadMap.remove(keyHash)
+            persistThreads()
+            _uiState.update {
+                it.copy(
+                    activePeerId = keyHash,
+                    threads = buildConversationThreads(),
+                )
+            }
         }
     }
 
@@ -131,7 +234,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         val parsed = X5ChainVerifier.parseX509Pem(trimmed)
                         if (parsed.isEmpty()) {
-                            throw IllegalArgumentException("No valid PEM CERTIFICATE blocks found")
+                            throw IllegalArgumentException("有効な PEM CERTIFICATE ブロックが見つかりません")
                         }
                         parsed.size
                     }
@@ -141,14 +244,14 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         trustedIacaPem = trimmed,
-                        statusMessage = "Saved $count IACA root certificate(s)",
+                        statusMessage = "IACAルート証明書を${count}件保存しました",
                         errorMessage = null,
                     )
                 }
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
-                        errorMessage = "Invalid IACA PEM: ${t.message ?: t.javaClass.simpleName}",
+                        errorMessage = "IACA PEMが不正です: ${t.message ?: t.javaClass.simpleName}",
                         statusMessage = null,
                     )
                 }
@@ -160,7 +263,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = newUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return
         if (!BuildConfig.DEBUG && !trimmed.startsWith("https://", ignoreCase = true)) {
-            _uiState.update { it.copy(errorMessage = "Enter an HTTPS URL for the relay.") }
+            _uiState.update { it.copy(errorMessage = "HTTPSのRelay URLを入力してください。") }
             return
         }
         prefs.edit().putString(KEY_RELAY_URL, trimmed).apply()
@@ -169,7 +272,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 relayUrl = trimmed,
                 buckets = null,
-                statusMessage = "Relay URL updated",
+                statusMessage = "Relay URLを更新しました",
                 errorMessage = null,
             )
         }
@@ -180,7 +283,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun publishManifest() {
-        runAction("Manifest published") {
+        runAction("マニフェストを公開しました") {
             val nextSeq = _uiState.value.manifestSeq + 1L
             client.publishManifest(identity, seq = nextSeq)
             prefs.edit().putLong(KEY_MANIFEST_SEQ, nextSeq).apply()
@@ -189,54 +292,84 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun bindAlias(alias: String, displayName: String?) {
-        val cleanAlias = alias.trim()
+        val cleanAlias = alias.trim().removePrefix("@")
         if (cleanAlias.isEmpty()) return
-        runAction("Alias '$cleanAlias' bound") {
-            client.bindAlias(identity, cleanAlias, displayName?.trim()?.takeIf { it.isNotEmpty() })
-        }
-    }
-
-    fun sendText(recipientInput: String, text: String) {
-        val target = recipientInput.trim()
-        if (target.isEmpty() || text.isEmpty()) return
-        runAction("Message sent") {
-            val keyHash = resolveRecipientKeyHash(target)
-            val result = client.sendText(identity, keyHash, text)
+        val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+        runAction("エイリアス '@$cleanAlias' を登録しました") {
+            client.bindAlias(identity, cleanAlias, cleanName)
+            prefs.edit()
+                .putString(KEY_MY_ALIAS, cleanAlias)
+                .apply {
+                    if (cleanName != null) putString(KEY_MY_DISPLAY_NAME, cleanName)
+                }
+                .apply()
             _uiState.update {
-                it.copy(statusMessage = "Sent (envelope ${result.envelopeId.take(12)}...)")
+                it.copy(
+                    myAlias = cleanAlias,
+                    myDisplayName = cleanName ?: it.myDisplayName,
+                )
             }
         }
     }
 
-    fun sendUriAttachment(recipientInput: String, uri: Uri, storageId: String?) {
-        val target = recipientInput.trim()
-        if (target.isEmpty()) return
-        runAction("Attachment sent") {
+    fun sendTextToPeer(peerId: String, text: String) {
+        if (text.isEmpty()) return
+        runAction("メッセージを送信しました") {
+            val result = client.sendText(identity, peerId, text)
+            appendMessage(
+                ThreadMessage(
+                    id = result.envelopeId,
+                    peerId = peerId,
+                    direction = "out",
+                    kind = "text",
+                    text = text,
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun sendFileToPeer(peerId: String, uri: Uri, storageId: String?) {
+        runAction("暗号化ファイルを送信しました") {
             val resolver = getApplication<Application>().contentResolver
-            val keyHash = resolveRecipientKeyHash(target)
             val mimeType = resolver.getType(uri) ?: "application/octet-stream"
             val filename = queryFileName(uri) ?: "attachment.bin"
-            withContext(Dispatchers.IO) {
+            var fileSize = 0L
+            val result = withContext(Dispatchers.IO) {
                 val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use {
                     if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
                 } ?: resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                require(size != null && size >= 0) { "Could not determine the file size" }
+                require(size != null && size >= 0) { "ファイルサイズを取得できませんでした" }
+                fileSize = size
                 resolver.openInputStream(uri)?.use { source ->
-                    client.sendFile(identity, keyHash, source, size, filename, mimeType, storageId)
-                } ?: error("Could not open the file")
+                    client.sendFile(identity, peerId, source, size, filename, mimeType, storageId)
+                } ?: error("ファイルを開けませんでした")
             }
+            appendMessage(
+                ThreadMessage(
+                    id = result.envelopeId,
+                    peerId = peerId,
+                    direction = "out",
+                    kind = "blob",
+                    filename = filename,
+                    contentType = mimeType,
+                    fileSize = fileSize,
+                    timestampMs = System.currentTimeMillis(),
+                    saved = true,
+                ),
+            )
         }
     }
 
-    fun saveAttachment(item: InboxItem, destination: Uri) = runAction("Attachment saved") {
+    fun saveAttachment(item: InboxItem, destination: Uri) = runAction("添付ファイルを復号保存しました") {
         val app = getApplication<Application>()
         val senderTrust = trustLevelForSender(item.senderDid)
         withContext(Dispatchers.IO) {
             try {
                 when (val body = item.payload.body) {
                     is DeliveryBody.Inline -> app.contentResolver.openOutputStream(destination, "wt")?.use {
-                        it.write(java.util.Base64.getUrlDecoder().decode(body.bytesB64))
-                    } ?: error("Could not open the destination")
+                        it.write(Base64.getUrlDecoder().decode(body.bytesB64))
+                    } ?: error("保存先を開けませんでした")
                     is DeliveryBody.Blob -> {
                         val temp = File.createTempFile("send-attachment-", ".tmp", app.cacheDir)
                         try {
@@ -252,34 +385,34 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             app.contentResolver.openOutputStream(destination, "wt")?.use { output ->
                                 temp.inputStream().use { it.copyTo(output) }
-                            } ?: error("Could not open the destination")
+                            } ?: error("保存先を開けませんでした")
                         } finally {
                             temp.delete()
                         }
                     }
-                    else -> error("No attachment found")
+                    else -> error("添付ファイルが見つかりませんでした")
                 }
             } catch (error: Exception) {
                 runCatching { app.contentResolver.delete(destination, null, null) }
                 throw error
             }
         }
-        _uiState.update { it.copy(savedAttachments = it.savedAttachments + item.envelopeId) }
+        updateMessage(item.envelopeId) { it.copy(saved = true) }
     }
 
-    fun loadStorageBuckets() = runAction("Storage buckets updated") { reloadStorageBuckets() }
+    fun loadStorageBuckets() = runAction("ストレージ設定を更新しました") { reloadStorageBuckets() }
 
-    fun addStorageBucket(input: StorageBucketRegistration) = runAction("Storage bucket registered") {
+    fun addStorageBucket(input: StorageBucketRegistration) = runAction("S3バケットを登録しました") {
         client.registerStorageBucket(identity, input)
         reloadStorageBuckets()
     }
 
-    fun setDefaultStorageBucket(id: String?) = runAction("Default storage bucket updated") {
+    fun setDefaultStorageBucket(id: String?) = runAction("デフォルトバケットを更新しました") {
         client.setDefaultStorageBucket(identity, id)
         reloadStorageBuckets()
     }
 
-    fun disableStorageBucket(id: String) = runAction("Storage bucket disabled") {
+    fun disableStorageBucket(id: String) = runAction("S3バケットを無効化しました") {
         client.disableStorageBucket(identity, id)
         reloadStorageBuckets()
     }
@@ -290,35 +423,126 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshInbox() {
-        runAction("Inbox refreshed") {
+        runAction("受信箱を更新しました") {
             val items = client.fetchInbox(identity)
-            _uiState.update { it.copy(inbox = items) }
+            val inboxMap = _uiState.value.inboxById.toMutableMap()
+            var newCount = 0
+            val activePeer = _uiState.value.activePeerId
+
+            for (item in items) {
+                inboxMap[item.envelopeId] = item
+                val peerKeyHash = runCatching { SendIdentity.keyHashFromDid(item.senderDid) }
+                    .getOrDefault(item.senderDid)
+                ensurePeer(peerKeyHash, item.senderDid)
+
+                if (messagesList.none { it.id == item.envelopeId }) {
+                    val body = item.payload.body
+                    val msg = when {
+                        item.payload.kind == CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE && body is DeliveryBody.Text -> {
+                            val (source, claims) = CredentialPayloadCodec.decodeSelectiveDisclosure(body.text)
+                            ThreadMessage(
+                                id = item.envelopeId,
+                                peerId = peerKeyHash,
+                                direction = "in",
+                                kind = CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE,
+                                rawPayloadJson = body.text,
+                                disclosedClaims = claims,
+                                disclosureSource = source,
+                                timestampMs = normalizeTimestampMs(item.receivedAt),
+                            )
+                        }
+                        item.payload.kind == "oid4vp.request" && body is DeliveryBody.Text -> ThreadMessage(
+                            id = item.envelopeId,
+                            peerId = peerKeyHash,
+                            direction = "in",
+                            kind = "oid4vp.request",
+                            rawPayloadJson = body.text,
+                            timestampMs = normalizeTimestampMs(item.receivedAt),
+                        )
+                        item.payload.kind == "oid4vp.response" && body is DeliveryBody.Text -> ThreadMessage(
+                            id = item.envelopeId,
+                            peerId = peerKeyHash,
+                            direction = "in",
+                            kind = "oid4vp.response",
+                            rawPayloadJson = body.text,
+                            timestampMs = normalizeTimestampMs(item.receivedAt),
+                        )
+                        body is DeliveryBody.Text -> ThreadMessage(
+                            id = item.envelopeId,
+                            peerId = peerKeyHash,
+                            direction = "in",
+                            kind = "text",
+                            text = body.text,
+                            timestampMs = normalizeTimestampMs(item.receivedAt),
+                        )
+                        body is DeliveryBody.Inline -> ThreadMessage(
+                            id = item.envelopeId,
+                            peerId = peerKeyHash,
+                            direction = "in",
+                            kind = "inline",
+                            filename = item.payload.filename ?: item.docId,
+                            contentType = item.contentType,
+                            docId = item.docId,
+                            timestampMs = normalizeTimestampMs(item.receivedAt),
+                        )
+                        body is DeliveryBody.Blob -> ThreadMessage(
+                            id = item.envelopeId,
+                            peerId = peerKeyHash,
+                            direction = "in",
+                            kind = "blob",
+                            filename = body.blobRef.filename,
+                            contentType = body.blobRef.mimeType,
+                            fileSize = body.blobRef.size,
+                            docId = item.docId,
+                            timestampMs = normalizeTimestampMs(item.receivedAt),
+                        )
+                        else -> null
+                    }
+                    if (msg != null) {
+                        messagesList.add(msg)
+                        newCount++
+                        if (peerKeyHash != activePeer) {
+                            unreadMap[peerKeyHash] = (unreadMap[peerKeyHash] ?: 0) + 1
+                        }
+                    }
+                }
+            }
+            persistThreads()
+            _uiState.update {
+                it.copy(
+                    inboxById = inboxMap,
+                    threads = buildConversationThreads(),
+                    statusMessage = if (newCount > 0) "新着メッセージ ${newCount}件を受信しました" else "受信箱は最新です",
+                )
+            }
         }
     }
 
     fun ackEnvelope(envelopeId: String) {
-        runAction("Receipt sent") {
-            val matching = _uiState.value.inbox.firstOrNull { it.envelopeId == envelopeId }
+        runAction("受領確認レシートを送信しました") {
+            val matching = _uiState.value.inboxById[envelopeId]
             val blobIds = when (val body = matching?.payload?.body) {
                 is DeliveryBody.Blob -> listOf(body.blobRef.blobId)
                 else -> emptyList()
             }
             client.ackEnvelope(identity, envelopeId, blobIds)
-            _uiState.update { it.copy(ackedIds = it.ackedIds + envelopeId) }
+            updateMessage(envelopeId) { it.copy(acked = true) }
         }
     }
 
-    fun sendOid4vpRequest(
-        recipientInput: String,
+    fun sendOid4vpRequestToPeer(
+        peerId: String,
         docType: String,
         namespace: String,
         claimNames: List<String>,
         expectedOriginInput: String? = null,
+        statutoryBasis: StatutoryBasisDto? = null,
     ) {
         val cleanClaims = claimNames.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleanClaims.isEmpty()) return
-        runAction("OID4VP request sent") {
-            val (holderDid, keyHash) = resolveRecipientDidAndKeyHash(recipientInput.trim())
+        runAction("証明書提示リクエストを送信しました") {
+            val peer = peersMap[peerId]
+            val holderDid = peer?.did ?: resolveRecipientDidAndKeyHash(peerId).first
             val origin = expectedOriginInput?.trim()?.takeIf { it.isNotEmpty() }
                 ?: _uiState.value.appOrigin
             val queryId = "mdl"
@@ -328,6 +552,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     queryId = queryId,
                     docType = docType.trim(),
                     claims = claims,
+                    statutoryBasis = statutoryBasis,
                 )
                 val saltBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
@@ -343,6 +568,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     clientId = origin,
                     saltHex = saltHex,
                     allowedClaims = claims,
+                    statutoryBasis = statutoryBasis,
                     expiresAtSec = expiresAt,
                 )
                 val sessionObj = Json.parseToJsonElement(sessionJson).jsonObject
@@ -384,15 +610,90 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     dcqlQueryJson = dcql,
                     signedRequestJwt = signedRequestJwt,
                     ephemeralPublicJwkJson = ephPubJwkJson,
+                    statutoryBasis = statutoryBasis,
                 )
             }
-            val result = client.sendOid4vpRequest(identity, keyHash, req)
-            _uiState.update {
-                it.copy(
-                    hasPendingOid4vpSession = true,
-                    statusMessage = "Sent signed OID4VP request (${result.envelopeId.take(12)}...)",
-                )
+            val result = client.sendOid4vpRequest(identity, peerId, req)
+            appendMessage(
+                ThreadMessage(
+                    id = result.envelopeId,
+                    peerId = peerId,
+                    direction = "out",
+                    kind = "oid4vp.request",
+                    rawPayloadJson = Json.encodeToString(req),
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
+            _uiState.update { it.copy(hasPendingOid4vpSession = true) }
+        }
+    }
+
+    fun presentAndRespondOid4vp(
+        activityContext: Context,
+        requestEnvelopeId: String,
+        senderDid: String,
+        requestJsonText: String,
+    ) {
+        runAction("OS Walletから証明書を提示しました") {
+            val req = Json { ignoreUnknownKeys = true }
+                .decodeFromString<Oid4vpRequestPayload>(requestJsonText)
+            val presenter = DigitalCredentialPresenter(getApplication())
+            val response = presenter.presentCredential(activityContext, req)
+            val recipientKeyHash = SendIdentity.keyHashFromDid(senderDid)
+            val res = client.sendOid4vpResponse(identity, recipientKeyHash, response)
+            updateMessage(requestEnvelopeId) { it.copy(fulfilled = true) }
+            appendMessage(
+                ThreadMessage(
+                    id = res.envelopeId,
+                    peerId = recipientKeyHash,
+                    direction = "out",
+                    kind = "oid4vp.response",
+                    verifiedSummary = "OS Wallet (Digital Credentials API) により提示送信完了",
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    fun sendSelectiveDisclosure(
+        peerId: String,
+        requestEnvelopeId: String?,
+        sourceLabel: String,
+        documentKind: String,
+        selectedClaims: Map<String, String>,
+    ) {
+        if (selectedClaims.isEmpty()) return
+        runAction("選択した証明書項目をE2EE送信しました") {
+            val encoded = CredentialPayloadCodec.encodeSelectiveDisclosure(
+                source = sourceLabel,
+                documentKind = documentKind,
+                claims = selectedClaims,
+                requestEnvelopeId = requestEnvelopeId,
+            )
+            val payload = DeliveryPayload(
+                kind = CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE,
+                body = DeliveryBody.Text(text = encoded),
+            )
+            val result = client.sendPayload(
+                sender = identity,
+                recipientKeyHash = peerId,
+                payload = payload,
+                contentType = "application/json; charset=utf-8",
+            )
+            if (requestEnvelopeId != null) {
+                updateMessage(requestEnvelopeId) { it.copy(fulfilled = true) }
             }
+            appendMessage(
+                ThreadMessage(
+                    id = result.envelopeId,
+                    peerId = peerId,
+                    direction = "out",
+                    kind = CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE,
+                    disclosedClaims = selectedClaims,
+                    disclosureSource = sourceLabel,
+                    timestampMs = System.currentTimeMillis(),
+                ),
+            )
         }
     }
 
@@ -401,16 +702,16 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         senderDid: String,
         responseJsonText: String,
     ) {
-        runAction("OID4VP response verified") {
+        runAction("mdoc 署名を検証しました") {
             val pem = _uiState.value.trustedIacaPem
             val (ok, summary) = withContext(Dispatchers.IO) {
                 val sessions = loadStoredOid4vpSessions()
                 if (sessions.isEmpty()) {
-                    throw IllegalStateException("No pending OID4VP Verifier session stored")
+                    throw IllegalStateException("検証待機中のOID4VPセッションが見つかりません")
                 }
                 val roots = if (pem.isNotBlank()) X5ChainVerifier.parseX509Pem(pem) else emptyList()
                 if (roots.isEmpty()) {
-                    throw IllegalStateException("Configure Trusted IACA Root PEM in Identity tab before verifying")
+                    throw IllegalStateException("設定 ＞ 開発者・暗号詳細 から Trusted IACA Root PEM を登録してください")
                 }
 
                 val resp = Json { ignoreUnknownKeys = true }
@@ -440,25 +741,95 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                         lastError = t
                     }
                 }
-                val verifiedOk = verified ?: throw (lastError ?: IllegalStateException("OID4VP verification failed"))
+                val verifiedOk = verified ?: throw (lastError ?: IllegalStateException("OID4VP検証に失敗しました"))
                 val updated = sessions.map { s ->
                     if (s.sessionId == matchedSessionId) s.copy(sessionJson = verifiedOk.updatedSessionJson) else s
                 }
                 saveStoredOid4vpSessions(updated)
 
                 val docSummary = verifiedOk.documents.joinToString("\n") { doc ->
-                    "${doc.docType} (${doc.validFrom ?: "?"} .. ${doc.validUntil ?: "?"}): ${doc.claimsJson}"
+                    "${doc.docType} (${doc.validFrom ?: "?"} .. ${doc.validUntil ?: "?"})\n${doc.claimsJson}"
                 }
                 verifiedOk to docSummary
             }
             _uiState.update { state ->
                 state.copy(
-                    verifiedOid4vpResults = state.verifiedOid4vpResults + (envelopeId to summary),
-                    statusMessage = "Verified ${ok.documents.size} mdoc document(s)",
+                    statusMessage = "mdoc ${ok.documents.size}件の署名を検証しました",
                 )
             }
+            updateMessage(envelopeId) { it.copy(verifiedSummary = summary) }
         }
     }
+
+    private fun ensurePeer(peerKeyHash: String, senderDid: String) {
+        val existing = peersMap[peerKeyHash]
+        val isSelf = peerKeyHash == identity.keyHash
+        val tofuMatch = tofuVault.allEntries().find { it.keyHash == peerKeyHash }
+        val resolvedName = existing?.displayName ?: when {
+            isSelf -> "自分へのメモ (Self)"
+            tofuMatch != null -> tofuMatch.alias
+            else -> "連絡先 (${peerKeyHash.take(8)}...)"
+        }
+        val trust = when {
+            isSelf -> "self"
+            tofuMatch?.alias?.startsWith("web:") == true -> "verified"
+            tofuMatch != null -> "tofu"
+            else -> existing?.trustLevel ?: "unverified"
+        }
+        peersMap[peerKeyHash] = ThreadPeer(
+            peerId = peerKeyHash,
+            did = senderDid,
+            displayName = resolvedName,
+            alias = existing?.alias ?: tofuMatch?.alias,
+            trustLevel = trust,
+        )
+    }
+
+    private fun appendMessage(msg: ThreadMessage) {
+        messagesList.add(msg)
+        persistThreads()
+        _uiState.update { it.copy(threads = buildConversationThreads()) }
+    }
+
+    private fun updateMessage(id: String, transform: (ThreadMessage) -> ThreadMessage) {
+        val idx = messagesList.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            messagesList[idx] = transform(messagesList[idx])
+            persistThreads()
+            _uiState.update { it.copy(threads = buildConversationThreads()) }
+        }
+    }
+
+    private fun buildConversationThreads(): List<ConversationThread> {
+        val grouped = messagesList.groupBy { it.peerId }
+        val allPeerIds = (peersMap.keys + grouped.keys).distinct()
+        return allPeerIds.map { peerId ->
+            val peer = peersMap[peerId] ?: ThreadPeer(
+                peerId = peerId,
+                displayName = if (peerId == identity.keyHash) "自分へのメモ (Self)" else "連絡先 (${peerId.take(8)}...)",
+                trustLevel = if (peerId == identity.keyHash) "self" else "tofu",
+            )
+            val msgs = grouped[peerId].orEmpty().sortedBy { it.timestampMs }
+            ConversationThread(
+                peer = peer,
+                messages = msgs,
+                unreadCount = unreadMap[peerId] ?: 0,
+            )
+        }.sortedByDescending { it.lastTimestampMs }
+    }
+
+    private fun persistThreads() {
+        threadStore.save(
+            AndroidThreadStore.Snapshot(
+                peers = peersMap.toMap(),
+                messages = messagesList.toList(),
+                unreadCounts = unreadMap.toMap(),
+            ),
+        )
+    }
+
+    private fun normalizeTimestampMs(raw: Long): Long =
+        if (raw in 1L..99_999_999_999L) raw * 1000L else raw
 
     private fun loadStoredOid4vpSessions(): List<StoredOid4vpSession> {
         val encryptedRaw = storage.loadOid4vpSessionsJson()
@@ -541,8 +912,9 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(tofuEntries = tofuVault.allEntries()) }
             return desc.did to desc.keyHash
         }
-        val record = client.resolveAlias(input)
-        tofuVault.pinOrVerify(input, record.did, record.keyHash, record.relays)
+        val cleanAlias = input.removePrefix("@")
+        val record = client.resolveAlias(cleanAlias)
+        tofuVault.pinOrVerify(cleanAlias, record.did, record.keyHash, record.relays)
         storage.saveTofuVault(tofuVault)
         _uiState.update { it.copy(tofuEntries = tofuVault.allEntries()) }
         return record.did to record.keyHash
@@ -570,24 +942,6 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         } catch (_: Throwable) {
             "android:apk-key-hash:unknown"
         }
-    }
-
-    private suspend fun resolveRecipientKeyHash(input: String): String {
-        if (HEX_64_REGEX.matches(input)) {
-            return input.lowercase()
-        }
-        if (input.startsWith("web:")) {
-            val desc = client.resolveWellKnown(input)
-            tofuVault.pinOrVerify(input, desc.did, desc.keyHash, desc.relays)
-            storage.saveTofuVault(tofuVault)
-            _uiState.update { it.copy(tofuEntries = tofuVault.allEntries()) }
-            return desc.keyHash
-        }
-        val record = client.resolveAlias(input)
-        tofuVault.pinOrVerify(input, record.did, record.keyHash, record.relays)
-        storage.saveTofuVault(tofuVault)
-        _uiState.update { it.copy(tofuEntries = tofuVault.allEntries()) }
-        return record.keyHash
     }
 
     private fun queryFileName(uri: Uri): String? {
@@ -623,24 +977,11 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun presentAndRespondOid4vp(
-        activityContext: Context,
-        senderDid: String,
-        requestJsonText: String,
-    ) {
-        runAction("Digital Credential presented") {
-            val req = Json { ignoreUnknownKeys = true }
-                .decodeFromString<Oid4vpRequestPayload>(requestJsonText)
-            val presenter = DigitalCredentialPresenter(getApplication())
-            val response = presenter.presentCredential(activityContext, req)
-            val recipientKeyHash = SendIdentity.keyHashFromDid(senderDid)
-            client.sendOid4vpResponse(identity, recipientKeyHash, response)
-        }
-    }
-
     companion object {
         private const val KEY_RELAY_URL = "relay_url"
         private const val KEY_MANIFEST_SEQ = "manifest_seq"
+        private const val KEY_MY_ALIAS = "my_alias"
+        private const val KEY_MY_DISPLAY_NAME = "my_display_name"
         private const val KEY_TRUSTED_IACA_PEM = "trusted_iaca_pem"
         private const val KEY_OID4VP_SESSIONS = "oid4vp_sessions"
         private const val KEY_OID4VP_SESSION_JSON = "oid4vp_session_json"

@@ -25,13 +25,17 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         kind: PhysicalCardKind,
         accessCode: String?,
         includePortrait: Bool = false,
-        licencePin2: String? = nil
+        licencePin2: String? = nil,
+        includeIndividualNumber: Bool = false,
+        myNumberInputPin: String? = nil
     ) async throws -> PhysicalCardData {
         try await readInternal(
             kind: kind,
             accessCode: accessCode,
             includePortrait: includePortrait,
             licencePin2: licencePin2,
+            includeIndividualNumber: includeIndividualNumber,
+            myNumberInputPin: myNumberInputPin,
             collectPassportEvidence: false
         )
     }
@@ -42,6 +46,8 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             accessCode: mrzLine,
             includePortrait: false,
             licencePin2: nil,
+            includeIndividualNumber: false,
+            myNumberInputPin: nil,
             collectPassportEvidence: true
         )
     }
@@ -65,9 +71,17 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         accessCode: String?,
         includePortrait: Bool,
         licencePin2: String?,
+        includeIndividualNumber: Bool,
+        myNumberInputPin: String?,
         collectPassportEvidence: Bool
     ) async throws -> PhysicalCardData {
-        guard kind.acceptsAccessCode(accessCode, includePortrait: includePortrait, licencePin2: licencePin2) else {
+        guard kind.acceptsAccessCode(
+            accessCode,
+            includePortrait: includePortrait,
+            licencePin2: licencePin2,
+            includeIndividualNumber: includeIndividualNumber,
+            myNumberInputPin: myNumberInputPin
+        ) else {
             throw PhysicalCardReadError(reason: .invalidAccessCode)
         }
 
@@ -85,6 +99,8 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             accessCode: accessCode,
             includePortrait: includePortrait,
             licencePin2: licencePin2,
+            includeIndividualNumber: includeIndividualNumber,
+            myNumberInputPin: myNumberInputPin,
             collectPassportEvidence: collectPassportEvidence
         )
         return try await sessionBridge.run()
@@ -141,6 +157,8 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
     private let accessCode: String?
     private let includePortrait: Bool
     private let licencePin2: String?
+    private let includeIndividualNumber: Bool
+    private let myNumberInputPin: String?
     private let collectPassportEvidence: Bool
 
     private let lock = NSLock()
@@ -154,12 +172,16 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
         accessCode: String?,
         includePortrait: Bool,
         licencePin2: String?,
+        includeIndividualNumber: Bool,
+        myNumberInputPin: String?,
         collectPassportEvidence: Bool
     ) {
         self.kind = kind
         self.accessCode = accessCode
         self.includePortrait = includePortrait
         self.licencePin2 = licencePin2
+        self.includeIndividualNumber = includeIndividualNumber
+        self.myNumberInputPin = myNumberInputPin
         self.collectPassportEvidence = collectPassportEvidence
     }
 
@@ -240,7 +262,9 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
                             pin: self.accessCode,
                             card: transport,
                             includePortrait: self.includePortrait,
-                            licencePin2: self.licencePin2
+                            licencePin2: self.licencePin2,
+                            includeIndividualNumber: self.includeIndividualNumber,
+                            myNumberInputPin: self.myNumberInputPin
                         ).attributes
                     }
                     session.alertMessage = "Card read complete."

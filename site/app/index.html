@@ -49,7 +49,7 @@
         </div>
       </header>
       <div class="search-wrap">
-        <input id="chat-search" type="search" placeholder="Search...">
+        <input id="chat-search" type="search" placeholder="相手名・エイリアスで検索...">
       </div>
       <ul id="chat-list" class="chat-list" aria-label="Chats"></ul>
       <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
@@ -63,8 +63,8 @@
     <main id="chat-pane" class="chat-pane">
       <div id="empty-chat" class="empty-chat">
         <div class="empty-icon" aria-hidden="true">🔒</div>
-        <p>Choose a contact, or select <strong>＋</strong> to add one.</p>
-        <p class="muted small">Messages are encrypted with COSE on your device.</p>
+        <p>連絡先を選択するか、<strong>＋</strong> から新しいトークを始めてください。</p>
+        <p class="muted small">メッセージと証明書提示は端末間でエンドツーエンド暗号化（COSE）されます。</p>
       </div>
 
       <div id="active-chat" class="active-chat hidden">
@@ -75,6 +75,8 @@
             <span id="peer-trust" class="trust-pill">🔒 Trust on first use</span>
           </div>
           <button type="button" id="btn-ask-ai-chat" class="icon-btn" title="Ask AI about this conversation" aria-label="Ask AI">✨</button>
+          <button type="button" id="btn-open-oid4vp-req" class="icon-btn" title="証明書提示をリクエスト" aria-label="Request credential">📋</button>
+          <button type="button" id="btn-open-disclosure" class="icon-btn" title="ウォレットから選択的開示" aria-label="Present credential">🪪</button>
           <button type="button" id="btn-sync-inbox" class="icon-btn" title="Check inbox" aria-label="Check inbox">↻</button>
         </header>
 
@@ -170,13 +172,28 @@
       </form>
     </section>
 
-    <!-- Right Pane: Wallet Mode (Identity, Passkey Vault, GitHub Verification, Credentials) -->
+    <!-- Right Pane: Wallet Mode (Certificate Card Faces, Passkey Vault, GitHub Verification, Identity) -->
     <section id="wallet-pane" class="mode-pane hidden" aria-label="Wallet">
       <header class="pane-header">
-        <strong>🪪 Wallet &amp; Identity</strong>
-        <button type="button" id="btn-wallet-ask-ai" class="btn small-btn">✨ Ask AI</button>
+        <div class="chat-peer-info">
+          <strong>🪪 証明書ウォレット &amp; Identity</strong>
+          <span class="trust-pill" id="wallet-header-status">🔒 タップして券面イメージを表示</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-wallet-lock-toggle" class="btn small-btn">ロック解除</button>
+          <button type="button" id="btn-wallet-add-top" class="btn primary small-btn">＋ 証明書を追加</button>
+          <button type="button" id="btn-wallet-ask-ai" class="btn small-btn">✨ Ask AI</button>
+        </div>
       </header>
       <div class="wallet-body">
+        <section id="wallet-main" class="wallet-card" aria-label="Certificate Cards">
+          <div class="wallet-lock-bar mb-md">
+            <span id="wallet-lock-label" class="muted small">🔒 ロック中</span>
+            <span id="wallet-dc-status-text" class="muted small">Digital Credentials API の対応状態を確認中...</span>
+          </div>
+          <div id="wallet-cards-stage" class="wallet-cards-stage"></div>
+        </section>
+
         <article class="wallet-card">
           <h3>Root Anchor Identity (<code>did:jwk</code>)</h3>
           <p class="small muted">Self-certifying local keypair. Private keys never leave your device or enter AI prompts.</p>
@@ -215,6 +232,151 @@
     </section>
   </div>
 
+  <!-- Modal: Add / Import Certificate to Local Wallet -->
+  <dialog id="modal-add-card" class="modal">
+    <form method="dialog" class="modal-card" id="form-add-card">
+      <header class="modal-head">
+        <h2>証明書をウォレットに追加</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-add-card" aria-label="Close">✕</button>
+      </header>
+      <p class="muted small">評価用の合成データを入力するか、取り込んだ証明書の券面情報を Passkey / パスフレーズ暗号化して端末内ウォレットに保存します。</p>
+      <div class="field">
+        <label for="card-kind">証明書の種類</label>
+        <select id="card-kind" class="select-input">
+          <option value="MY_NUMBER_CARD">マイナンバーカード</option>
+          <option value="DRIVING_LICENCE">運転免許証</option>
+          <option value="PASSPORT">電子旅券（パスポート）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="card-name">氏名</label>
+        <input id="card-name" type="text" placeholder="例: 空音 太郎" required>
+      </div>
+      <div class="field">
+        <label for="card-dob">生年月日</label>
+        <input id="card-dob" type="text" placeholder="1992-05-14" required>
+      </div>
+      <div class="field" id="field-card-address">
+        <label for="card-address">住所</label>
+        <input id="card-address" type="text" placeholder="東京都千代田区〇〇 1-2-3">
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label for="card-sex">性別</label>
+          <select id="card-sex" class="select-input">
+            <option value="M">男 (M)</option>
+            <option value="F">女 (F)</option>
+            <option value="X">その他 (X)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="card-expiry">有効期限</label>
+          <input id="card-expiry" type="text" placeholder="2031-05-14">
+        </div>
+      </div>
+      <div class="field hidden" id="field-card-nationality">
+        <label for="card-nationality">国籍</label>
+        <input id="card-nationality" type="text" value="JPN">
+      </div>
+      <div id="field-card-mynumber" class="sensitive-box">
+        <label class="check-row">
+          <input id="card-include-mynumber" type="checkbox">
+          <span>個人番号（12桁）も暗号化保存する（提出用・選択的開示対象）</span>
+        </label>
+        <div class="field hidden" id="card-mynumber-input-wrap">
+          <label for="card-mynumber">個人番号（12桁・テスト用番号）</label>
+          <input id="card-mynumber" type="password" inputmode="numeric" maxlength="12" placeholder="123456789012">
+        </div>
+      </div>
+      <div class="field">
+        <label for="card-vault-passphrase">ウォレット保護パスフレーズ（Passkey PRF非対応時のフォールバック）</label>
+        <input id="card-vault-passphrase" type="password" placeholder="Passkey利用時は空欄可">
+      </div>
+      <div class="btn-row">
+        <button type="button" id="btn-fill-sample-card" class="btn">合成サンプル入力</button>
+        <button type="submit" class="btn primary flex-1">暗号化して保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Selective Disclosure from Wallet -->
+  <dialog id="modal-disclosure" class="modal">
+    <form method="dialog" class="modal-card" id="form-disclosure">
+      <header class="modal-head">
+        <h2>証明書の選択的開示</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-disclosure" aria-label="Close">✕</button>
+      </header>
+      <p class="muted small" id="disclosure-peer-summary">提示先: —</p>
+      <div class="field">
+        <label>提示元</label>
+        <div class="btn-row">
+          <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット</button>
+          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">Browser DC API</button>
+        </div>
+      </div>
+      <div id="disclosure-local-body">
+        <div class="field">
+          <label for="disclosure-card-select">使用するカード</label>
+          <select id="disclosure-card-select" class="select-input"></select>
+        </div>
+        <div id="disclosure-claims-list" class="disclosure-claims-list"></div>
+        <div id="disclosure-sensitive-warning" class="sensitive-warning hidden">
+          ⚠ 個人番号（12桁）の開示が含まれています。法定利用目的と提示先を確認のうえ送信してください。
+        </div>
+      </div>
+      <div id="disclosure-dcapi-body" class="hidden">
+        <p class="muted small">ブラウザの Digital Credentials API（<code>navigator.credentials.get({ digital })</code>）を通じてOS/ウォレットから署名付きクレデンシャルを提示します。</p>
+      </div>
+      <div class="modal-actions mt-md">
+        <button type="submit" id="btn-submit-disclosure" class="btn primary full">選択した項目をE2EE送信</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Send OID4VP Credential Request -->
+  <dialog id="modal-oid4vp-request" class="modal">
+    <form method="dialog" class="modal-card" id="form-oid4vp-request">
+      <header class="modal-head">
+        <h2>証明書提示をリクエスト</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
+      </header>
+      <div class="btn-row mb-md">
+        <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
+        <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
+        <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
+      </div>
+      <div class="field">
+        <label for="req-doctype">docType</label>
+        <input id="req-doctype" type="text" value="jp.go.digital.mynumber.1" required>
+      </div>
+      <div class="field">
+        <label for="req-namespace">namespace</label>
+        <input id="req-namespace" type="text" value="jp.go.digital.mynumber.1" required>
+      </div>
+      <div class="field">
+        <label for="req-claims">要求項目（カンマ区切り）</label>
+        <input id="req-claims" type="text" value="name, date_of_birth, address, individual_number" required>
+      </div>
+      <div id="req-statutory-wrap">
+        <div class="field">
+          <label for="req-law-name">根拠法令（個人番号要求時は必須）</label>
+          <input id="req-law-name" type="text" value="行政手続における特定の個人を識別するための番号の利用等に関する法律">
+        </div>
+        <div class="field">
+          <label for="req-provision">根拠条項</label>
+          <input id="req-provision" type="text" value="第14条第1項">
+        </div>
+        <div class="field">
+          <label for="req-purpose">法定利用目的</label>
+          <input id="req-purpose" type="text" value="法定調書・社会保険手続き">
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="submit" class="btn primary full">リクエストを送信</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Modal: New Chat -->
   <dialog id="modal-new-chat" class="modal">
     <form method="dialog" class="modal-card" id="form-new-chat">
@@ -222,10 +384,10 @@
         <h2>New chat</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="Close">✕</button>
       </header>
-      <p class="muted small">Enter a shared <code>send://...</code> link, <code>acct:user@domain</code>, or <code>web:domain</code>.</p>
+      <p class="muted small">Enter a shared <code>send://...</code> link, <code>acct:user@domain</code>, <code>web:domain</code>, or <code>self</code>.</p>
       <div class="field">
         <label for="new-peer-query">Recipient ID or link</label>
-        <input id="new-peer-query" type="text" placeholder="send://v1/... or acct:alice@example.org" required>
+        <input id="new-peer-query" type="text" placeholder="send://v1/... or acct:alice@example.org or self" required>
       </div>
       <div class="field">
         <label for="new-peer-label">Display name (optional)</label>

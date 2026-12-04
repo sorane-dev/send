@@ -5,6 +5,7 @@ const ASSETS = [
   './index.html',
   './app.css',
   './app.js',
+  './wallet-codec.js',
   './manifest.webmanifest',
   './protocol/agent-delegation.js',
   './protocol/agent-oid4vp.js',
