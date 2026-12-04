@@ -71,6 +71,14 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
 
+## プロジェクトメトリクス
+
+実装コード・テストコードの規模推移と、Rust / TypeScript (Node.js) / Go のテストカバレッジを定点観測しています。計測範囲や更新手順の詳細は [計測スコープ](../metrics/README.md) および [直接依存インベントリー](../metrics/dependency-inventory.md) を参照してください。
+
+![コード規模推移（実装コード・テストコード）](../metrics/code-size.svg)
+
+![テストカバレッジ推移（Rust / TS・JS / Go）](../metrics/coverage.svg)
+
 ## 設計書・仕様一覧
 
 - [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)

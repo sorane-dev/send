@@ -17,3 +17,4 @@
 /sdk/android/.kotlin/
 /sdk/android/**/build/
 /sdk/android/send-android/src/main/jniLibs/
+/artifacts/

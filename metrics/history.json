@@ -1,0 +1,161 @@
+[
+  {
+    "date": "2026-12-03",
+    "commit": "687eb88",
+    "code": {
+      "implementationLines": 77452,
+      "testLines": 25733,
+      "implementationFiles": 154,
+      "testFiles": 39,
+      "byLanguage": {
+        "go": {
+          "implementationLines": 8392,
+          "testLines": 3159
+        },
+        "javascript": {
+          "implementationLines": 5869,
+          "testLines": 12021
+        },
+        "kotlin": {
+          "implementationLines": 5233,
+          "testLines": 1125
+        },
+        "lean": {
+          "implementationLines": 3209,
+          "testLines": 0
+        },
+        "rust": {
+          "implementationLines": 23594,
+          "testLines": 8083
+        },
+        "swift": {
+          "implementationLines": 5498,
+          "testLines": 1345
+        },
+        "typescript": {
+          "implementationLines": 25657,
+          "testLines": 0
+        }
+      }
+    },
+    "dependencies": {
+      "npm": {
+        "runtime": 2,
+        "dev": 2
+      },
+      "rust": {
+        "runtime": 33,
+        "build": 0,
+        "dev": 3
+      },
+      "go": {
+        "runtime": 0
+      },
+      "sourceLines": {
+        "npmRuntime": 533774,
+        "rustRuntime": 2229450,
+        "total": 2763224
+      },
+      "sourcePackages": {
+        "npmRuntime": 188,
+        "rustRuntime": 281
+      },
+      "names": {
+        "npmRuntime": [
+          "firebase-admin",
+          "firebase-functions"
+        ],
+        "npmDev": [
+          "typescript",
+          "wrangler"
+        ],
+        "rustRuntime": [
+          "aes-gcm",
+          "async-trait",
+          "axum",
+          "base64ct",
+          "ciborium",
+          "flate2",
+          "futures-util",
+          "hex",
+          "hkdf",
+          "hmac",
+          "log",
+          "ml-kem",
+          "p256",
+          "passauf",
+          "rand_core",
+          "reqwest",
+          "ring",
+          "rusqlite",
+          "rustls",
+          "rustls-pki-types",
+          "serde",
+          "serde_json",
+          "sha2",
+          "sha3",
+          "thiserror",
+          "tokio",
+          "tokio-rustls",
+          "tokio-stream",
+          "uniffi",
+          "url",
+          "webpki-roots",
+          "x25519-dalek",
+          "zeroize"
+        ],
+        "rustBuild": [],
+        "rustDev": [
+          "axum",
+          "http-body-util",
+          "tower"
+        ],
+        "goRuntime": []
+      }
+    },
+    "coverage": {
+      "rust": {
+        "lines": {
+          "covered": 15695,
+          "count": 20513,
+          "percent": 76.51245551601424
+        },
+        "regions": {
+          "covered": 16341,
+          "count": 21995,
+          "percent": 74.29415776312798
+        },
+        "functions": {
+          "covered": 1237,
+          "count": 2175,
+          "percent": 56.87356321839081
+        }
+      },
+      "typescript": {
+        "files": 41,
+        "lines": {
+          "covered": 18786,
+          "count": 22997,
+          "percent": 81.68891594555812
+        },
+        "branches": {
+          "covered": 3983,
+          "count": 5731,
+          "percent": 69.4992147967196
+        },
+        "functions": {
+          "covered": 1084,
+          "count": 1353,
+          "percent": 80.11825572801182
+        }
+      },
+      "go": {
+        "statements": {
+          "covered": 2240,
+          "count": 3772,
+          "percent": 59.38494167550371
+        }
+      }
+    }
+  }
+]
