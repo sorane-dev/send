@@ -2001,7 +2001,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn rfc3339_parser_edge_cases_and_roundtrip_formatting() {
         // Roundtrip formatting for Jan/Feb (month <= 2) and summer months
@@ -3372,5 +3371,4 @@ mod tests {
         assert!(inherit_basis.policy_valid);
         assert!(inherit_basis.has_statutory_basis);
     }
-
 }

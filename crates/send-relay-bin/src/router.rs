@@ -7525,7 +7525,6 @@ mod tests {
         assert_eq!(tro_json["items"].as_array().unwrap().len(), 1);
     }
 
-
     fn make_signed_manifest(
         kp: &Es256SigningKeyPair,
         seq: u64,
@@ -10957,5 +10956,4 @@ mod tests {
 
         ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
     }
-
 }
