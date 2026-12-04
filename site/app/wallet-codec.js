@@ -127,6 +127,12 @@ export function parseOid4vpRequestPayload(rawOrObj) {
   }
 }
 
+/** Read a credential message from the flat wire format or an older PWA envelope. */
+export function readCredentialMessageText(payload) {
+  const body = payload?.text ?? payload?.body?.text ?? payload?.body ?? payload;
+  return typeof body === 'string' ? body : JSON.stringify(body);
+}
+
 /**
  * Encodes a wire-compatible `sorane.credential.disclosure.v1` JSON string containing ONLY
  * the explicitly selected claims (matching Android & iOS).

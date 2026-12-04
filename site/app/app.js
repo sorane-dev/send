@@ -37,6 +37,7 @@ import {
   parseApprovalRequestPayload,
   revokeAgentDelegationInManifest,
 } from './protocol/agent-workflow.js';
+import { presentDigitalCredentialBrowser } from './protocol/oid4vp-mdoc.js';
 import {
   DEFAULT_GITHUB_MODEL,
   GitHubModelsProvider,
@@ -63,6 +64,7 @@ import {
   friendlyClaimLabel,
   isSensitiveClaimKey,
   parseOid4vpRequestPayload,
+  readCredentialMessageText,
 } from './wallet-codec.js';
 
 const STORAGE_STATE = 'sorane_send_signal_v1';
@@ -80,13 +82,13 @@ const state = {
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
   activeMode: 'chat', // 'chat' | 'ai' | 'wallet'
-  activeView: 'chats', // legacy alias synced with activeMode
   walletIndex: [],     // non-PII summaries for locked silhouettes
   walletCards: null,   // decrypted in memory only while unlocked: { MY_NUMBER_CARD?, DRIVING_LICENCE?, PASSPORT? }
   myNumberFlipped: false,
   myNumberRevealed: false,
-  disclosureContext: { requestMsg: null, source: 'local' },
-  aiMessages: [], // [{ role: 'user'|'assistant', content: string, meta?: string }]
+  disclosureContext: null,
+  aiMessages: [],
+  aiQuestionInFlight: false,
   aiProviderMode: 'auto',
   githubAiSession: null, // In-memory only (short-lived GitHub App expiring user token; never persisted in plain localStorage)
 };
@@ -206,15 +208,6 @@ async function fetchManifest(relays, keyHash) {
     }
   }
   return null;
-}
-
-function setActiveView(view) {
-  state.activeView = view === 'wallet' ? 'wallet' : 'chats';
-  setWorkspaceMode(state.activeView === 'wallet' ? 'wallet' : 'chat');
-  if (state.activeView !== 'wallet') {
-    renderChatList();
-    renderActiveChat();
-  }
 }
 
 function renderShell() {
@@ -389,7 +382,7 @@ function renderActiveChat() {
           btn.type = 'button';
           btn.className = 'btn primary small-btn';
           btn.textContent = 'ウォレットから選択して提示';
-          btn.addEventListener('click', () => openSelectiveDisclosureModal(m));
+          btn.addEventListener('click', () => openSelectiveDisclosureModal(m).catch((err) => toast(err.message, 'err')));
           wrap.appendChild(btn);
         }
       }
@@ -473,9 +466,7 @@ function renderActiveChat() {
 
 function openChat(keyHash) {
   state.activePeer = keyHash;
-  if (state.activeView !== 'chats') setActiveView('chats');
-  renderChatList();
-  renderActiveChat();
+  setWorkspaceMode('chat');
 }
 
 async function startNewAccount() {
@@ -1060,9 +1051,7 @@ async function syncInbox() {
 
         const ts = typeof item.received_at === 'number' && Number.isFinite(item.received_at) ? item.received_at : Date.now();
         if (payloadKind === 'oid4vp.request') {
-          const rawPayload = typeof opened.payload?.body === 'string'
-            ? opened.payload.body
-            : JSON.stringify(opened.payload?.body ?? opened.payload);
+          const rawPayload = readCredentialMessageText(opened.payload);
           list.push({
             id: item.envelope_id,
             dir: 'in',
@@ -1074,8 +1063,8 @@ async function syncInbox() {
             ...(actorBadge ? { actorBadge } : {}),
           });
         } else if (payloadKind === KIND_SELECTIVE_DISCLOSURE) {
-          const rawBody = opened.payload?.body ?? opened.payload;
-          const decoded = decodeSelectiveDisclosure(rawBody);
+          const rawPayload = readCredentialMessageText(opened.payload);
+          const decoded = decodeSelectiveDisclosure(rawPayload);
           list.push({
             id: item.envelope_id,
             dir: 'in',
@@ -1083,18 +1072,17 @@ async function syncInbox() {
             text: '証明書の選択的開示',
             disclosedClaims: decoded.claims,
             disclosureSource: decoded.source || (decoded.documentKind ? cardKindTitle(decoded.documentKind) : 'ウォレット'),
-            rawPayload: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody),
+            rawPayload,
             ts,
             ...(actorBadge ? { actorBadge } : {}),
           });
         } else if (payloadKind === 'oid4vp.response') {
-          const rawBody = opened.payload?.body ?? opened.payload;
           list.push({
             id: item.envelope_id,
             dir: 'in',
             kind: 'oid4vp.response',
             text: '✓ OID4VP クレデンシャル応答を受信しました',
-            rawPayload: typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody),
+            rawPayload: readCredentialMessageText(opened.payload),
             ts,
             ...(actorBadge ? { actorBadge } : {}),
           });
@@ -1655,6 +1643,13 @@ function lockWallet(silent = false) {
   state.walletCards = null;
   state.myNumberFlipped = false;
   state.myNumberRevealed = false;
+  if (state.disclosureContext?.source === 'dcapi') {
+    $('disclosure-claims-list').replaceChildren();
+  } else {
+    clearDisclosure();
+    const dialog = $('modal-disclosure');
+    if (dialog?.open) dialog.close();
+  }
   renderWallet();
   if (!silent) toast('ウォレットをロックしました');
 }
@@ -1769,7 +1764,7 @@ function buildUnlockedCardElement(kind, data) {
     presentBtn.textContent = 'トークで提示';
     presentBtn.addEventListener('click', () => {
       if (!state.activePeer) {
-        setActiveView('chats');
+        setWorkspaceMode('chat');
         toast('提示先のトークを選択してから 🪪 を押してください');
         return;
       }
@@ -2069,7 +2064,7 @@ async function saveWalletCard(e) {
   await persistWalletCards(baseCards, pass);
   $('card-mynumber').value = '';
   $('modal-add-card').close();
-  setActiveView('wallet');
+  setWorkspaceMode('wallet');
   toast(`${cardKindTitle(kind)}を暗号化保存しました`);
 }
 
@@ -2082,6 +2077,7 @@ async function deleteWalletCard(kind) {
 }
 
 function setDisclosureSource(source) {
+  if (!state.disclosureContext) return;
   state.disclosureContext.source = source === 'dcapi' ? 'dcapi' : 'local';
   const isDc = state.disclosureContext.source === 'dcapi';
   $('btn-disc-src-local').classList.toggle('primary', !isDc);
@@ -2093,10 +2089,27 @@ function setDisclosureSource(source) {
     : '選択した項目をE2EE送信';
 }
 
+function clearDisclosure() {
+  state.disclosureContext = null;
+  $('disclosure-claims-list')?.replaceChildren();
+}
+
+function getDisclosureClaims(card) {
+  return {
+    name: card.name,
+    date_of_birth: card.dateOfBirth,
+    address: card.address,
+    sex: card.sex ? formatSexLabel(card.sex) : '',
+    nationality: card.nationality,
+    expiry_date: card.expiryDate,
+    individual_number: card.individualNumber,
+  };
+}
+
 function renderDisclosureCardClaims() {
   const list = $('disclosure-claims-list');
   const warn = $('disclosure-sensitive-warning');
-  list.innerHTML = '';
+  list.replaceChildren();
   warn.classList.add('hidden');
 
   const kind = $('disclosure-card-select').value;
@@ -2109,20 +2122,10 @@ function renderDisclosureCardClaims() {
     return;
   }
 
-  const reqParsed = state.disclosureContext.requestMsg
+  const reqParsed = state.disclosureContext?.requestMsg
     ? parseOid4vpRequestPayload(state.disclosureContext.requestMsg.rawPayload || state.disclosureContext.requestMsg.text)
     : null;
   const requestedKeys = new Set((reqParsed?.claims || []).map((c) => c.key.toLowerCase()));
-
-  const candidates = [
-    { key: 'name', val: card.name },
-    { key: 'date_of_birth', val: card.dateOfBirth },
-    { key: 'address', val: card.address },
-    { key: 'sex', val: card.sex ? formatSexLabel(card.sex) : '' },
-    { key: 'nationality', val: card.nationality },
-    { key: 'expiry_date', val: card.expiryDate },
-    { key: 'individual_number', val: card.individualNumber },
-  ].filter((item) => Boolean(item.val && String(item.val).trim()));
 
   const updateWarning = () => {
     const checkedSensitive = Array.from(list.querySelectorAll('input[type="checkbox"]:checked'))
@@ -2130,20 +2133,20 @@ function renderDisclosureCardClaims() {
     warn.classList.toggle('hidden', !checkedSensitive);
   };
 
-  for (const item of candidates) {
-    const sensitive = isSensitiveClaimKey(item.key);
+  for (const [key, value] of Object.entries(getDisclosureClaims(card))) {
+    if (!value || !String(value).trim()) continue;
+    const sensitive = isSensitiveClaimKey(key);
     const label = document.createElement('label');
     label.className = `disclosure-claim-opt${sensitive ? ' sensitive' : ''}`;
 
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.dataset.claimKey = item.key;
-    cb.dataset.claimVal = item.val;
+    cb.dataset.claimKey = key;
     // Pre-select requested non-sensitive claims, or name/dob by default; keep individual_number opt-in unless explicitly checked
     if (requestedKeys.size > 0) {
-      cb.checked = requestedKeys.has(item.key) && !sensitive;
+      cb.checked = requestedKeys.has(key) && !sensitive;
     } else {
-      cb.checked = item.key === 'name' || item.key === 'date_of_birth';
+      cb.checked = key === 'name' || key === 'date_of_birth';
     }
     cb.addEventListener('change', updateWarning);
 
@@ -2151,10 +2154,10 @@ function renderDisclosureCardClaims() {
     textWrap.className = 'flex-1';
     const title = document.createElement('div');
     title.className = 'fw-600';
-    title.textContent = `${sensitive ? '⚠ ' : ''}${friendlyClaimLabel(item.key)}`;
+    title.textContent = `${sensitive ? '⚠ ' : ''}${friendlyClaimLabel(key)}`;
     const preview = document.createElement('div');
     preview.className = 'muted small';
-    preview.textContent = sensitive ? '•••• •••• ••••（選択時のみ送信）' : String(item.val);
+    preview.textContent = sensitive ? '•••• •••• ••••（選択時のみ送信）' : String(value);
     textWrap.append(title, preview);
 
     label.append(cb, textWrap);
@@ -2166,14 +2169,18 @@ function renderDisclosureCardClaims() {
 async function openSelectiveDisclosureModal(requestMsg = null, preferredKind = null) {
   if (!state.activePeer) throw new Error('提示先のトークを選択してください');
   const peer = state.contacts[state.activePeer];
-  state.disclosureContext = { requestMsg, source: 'local' };
-  $('disclosure-peer-summary').textContent = `提示先: ${peer.label || peer.alias}`;
-  setDisclosureSource('local');
-
+  if (!peer) throw new Error('提示先のトークを選択してください');
+  const identity = state.identity;
   if (state.walletCards === null && localStorage.getItem(STORAGE_WALLET_VAULT)) {
     await unlockWallet();
   }
 
+  if (state.activePeer !== peer.keyHash || state.identity !== identity) {
+    throw new Error('提示先を選び直してください');
+  }
+  state.disclosureContext = { identity, peer, requestMsg, source: 'local' };
+  $('disclosure-peer-summary').textContent = `提示先: ${peer.label || peer.alias}`;
+  setDisclosureSource('local');
   const select = $('disclosure-card-select');
   select.replaceChildren();
   const available = Object.values(CARD_KINDS).filter((k) => Boolean(state.walletCards?.[k]));
@@ -2208,89 +2215,70 @@ async function ensurePeerManifest(peer) {
 
 async function submitSelectiveDisclosure(e) {
   e.preventDefault();
-  if (!state.identity || !state.activePeer) return;
-  const peer = state.contacts[state.activePeer];
-  const manifest = await ensurePeerManifest(peer);
-  const { requestMsg, source } = state.disclosureContext;
+  const context = state.disclosureContext;
+  if (!context || !context.identity) return;
+  const { identity, peer, requestMsg, source } = context;
+  const dialog = $('modal-disclosure');
+  const requireSameDisclosure = () => {
+    if (!dialog.open || state.disclosureContext !== context || context.source !== source
+      || state.identity !== identity || state.activePeer !== peer.keyHash) {
+      throw new Error('提示を中止しました。提示先と開示項目を選び直してください');
+    }
+  };
+  requireSameDisclosure();
 
-  if (source === 'dcapi') {
+  const usesDcApi = source === 'dcapi';
+  let disclosedClaims;
+  let disclosureSource;
+  let rawPayload;
+  if (!usesDcApi) {
+    const kind = $('disclosure-card-select').value;
+    const card = state.walletCards?.[kind];
+    if (!card) throw new Error('カードが選択されていません');
+    const values = getDisclosureClaims(card);
+    const checked = $('disclosure-claims-list').querySelectorAll('input[type="checkbox"]:checked');
+    disclosedClaims = Object.fromEntries(Array.from(checked, ({ dataset }) => [dataset.claimKey, values[dataset.claimKey]]));
+    if (!Object.keys(disclosedClaims).length) throw new Error('開示する項目を1つ以上選択してください');
+    disclosureSource = `${cardKindTitle(kind)} (Webウォレット)`;
+    rawPayload = encodeSelectiveDisclosure({
+      source: disclosureSource,
+      documentKind: kind,
+      claims: disclosedClaims,
+      requestEnvelopeId: requestMsg?.id,
+    });
+  }
+
+  const manifest = await ensurePeerManifest(peer);
+  requireSameDisclosure();
+
+  if (usesDcApi) {
     if (!isDigitalCredentialsSupported()) {
       throw new Error('このブラウザは Digital Credentials API に未対応です');
     }
-    const reqObj = requestMsg ? JSON.parse(requestMsg.rawPayload || '{}') : {
-      protocol: 'openid4vp-v1-unsigned',
-      nonce: crypto.randomUUID().replace(/-/g, ''),
-      dcql_query: { credentials: [{ id: 'mdl', format: 'mso_mdoc', meta: { doctype_value: 'org.iso.18013.5.1.mDL' } }] },
-    };
-    const dcReq = {
-      protocol: reqObj.protocol || 'openid4vp-v1-unsigned',
-      data: {
-        nonce: reqObj.nonce || crypto.randomUUID().replace(/-/g, ''),
-        dcql_query: typeof reqObj.dcql_query_json === 'string' ? JSON.parse(reqObj.dcql_query_json) : reqObj.dcql_query,
-      },
-    };
-    const credential = await navigator.credentials.get({ digital: { requests: [dcReq] } });
-    if (!credential) throw new Error('提示がキャンセルされました');
-    const respPayload = {
-      protocol: credential.protocol || dcReq.protocol,
-      data: credential.data,
-      ...(requestMsg?.id ? { in_reply_to: requestMsg.id } : {}),
-    };
-    const sealed = await sealDeliveryEnvelope({
-      senderPrivateJwk: state.identity.signing.privateJwk,
-      senderPublicJwk: state.identity.signing.publicJwk,
-      senderDid: state.identity.did,
-      recipientManifest: manifest,
-      docId: crypto.randomUUID(),
-      contentType: 'application/json',
-      payload: { kind: 'oid4vp.response', body: respPayload },
+    if (!requestMsg?.rawPayload) {
+      throw new Error('OS / ブラウザウォレットで提示するには、相手の証明書提示リクエストを開いてください');
+    }
+    const req = JSON.parse(requestMsg.rawPayload);
+    if (typeof req.dcql_query_json !== 'string' && req.dcql_query) {
+      req.dcql_query_json = JSON.stringify(req.dcql_query);
+    }
+    rawPayload = JSON.stringify({
+      ...await presentDigitalCredentialBrowser(req),
+      in_reply_to: requestMsg.id,
     });
-    const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
-    if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
-    if (requestMsg) requestMsg.fulfilled = true;
-    (state.messages[peer.keyHash] ||= []).push({
-      id: result.envelopeId,
-      dir: 'out',
-      kind: 'oid4vp.response',
-      text: '✓ OS / ブラウザウォレットからクレデンシャルを提示しました',
-      rawPayload: JSON.stringify(respPayload),
-      ts: Date.now(),
-    });
-    saveState();
-    $('modal-disclosure').close();
-    renderChatList();
-    renderActiveChat();
-    toast('Digital Credentials API で提示しました');
-    return;
   }
 
-  const kind = $('disclosure-card-select').value;
-  if (!kind || !state.walletCards?.[kind]) throw new Error('カードが選択されていません');
-  const checked = Array.from($('disclosure-claims-list').querySelectorAll('input[type="checkbox"]:checked'));
-  if (checked.length === 0) throw new Error('開示する項目を1つ以上選択してください');
-
-  const claims = {};
-  for (const el of checked) {
-    claims[el.dataset.claimKey] = el.dataset.claimVal;
-  }
-
-  const encoded = encodeSelectiveDisclosure({
-    source: `${cardKindTitle(kind)} (Webウォレット)`,
-    documentKind: kind,
-    claims,
-    requestEnvelopeId: requestMsg?.id || null,
-  });
-  const bodyObj = JSON.parse(encoded);
-
+  const kind = usesDcApi ? 'oid4vp.response' : KIND_SELECTIVE_DISCLOSURE;
   const sealed = await sealDeliveryEnvelope({
-    senderPrivateJwk: state.identity.signing.privateJwk,
-    senderPublicJwk: state.identity.signing.publicJwk,
-    senderDid: state.identity.did,
+    senderPrivateJwk: identity.signing.privateJwk,
+    senderPublicJwk: identity.signing.publicJwk,
+    senderDid: identity.did,
     recipientManifest: manifest,
     docId: crypto.randomUUID(),
     contentType: 'application/json',
-    payload: { kind: KIND_SELECTIVE_DISCLOSURE, body: bodyObj },
+    payload: { kind, text: rawPayload },
   });
+  requireSameDisclosure();
   const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
   if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
 
@@ -2298,18 +2286,17 @@ async function submitSelectiveDisclosure(e) {
   (state.messages[peer.keyHash] ||= []).push({
     id: result.envelopeId,
     dir: 'out',
-    kind: KIND_SELECTIVE_DISCLOSURE,
-    text: '証明書の選択的開示',
-    disclosedClaims: claims,
-    disclosureSource: bodyObj.source,
-    rawPayload: encoded,
+    kind,
+    text: usesDcApi ? '✓ OS / ブラウザウォレットからクレデンシャルを提示しました' : '証明書の選択的開示',
+    ...(disclosedClaims ? { disclosedClaims, disclosureSource } : {}),
+    rawPayload,
     ts: Date.now(),
   });
   saveState();
-  $('modal-disclosure').close();
+  if (state.disclosureContext === context) dialog.close();
   renderChatList();
   renderActiveChat();
-  toast('選択した項目をE2EE送信しました');
+  toast(usesDcApi ? 'Digital Credentials API で提示しました' : '選択した項目をE2EE送信しました');
 }
 
 function updateReqStatutoryVisibility() {
@@ -2357,6 +2344,7 @@ async function submitOid4vpRequest(e) {
     },
   });
 
+  const rawPayload = JSON.stringify(reqPayload);
   const sealed = await sealDeliveryEnvelope({
     senderPrivateJwk: state.identity.signing.privateJwk,
     senderPublicJwk: state.identity.signing.publicJwk,
@@ -2364,7 +2352,7 @@ async function submitOid4vpRequest(e) {
     recipientManifest: manifest,
     docId: crypto.randomUUID(),
     contentType: 'application/json',
-    payload: { kind: 'oid4vp.request', body: reqPayload },
+    payload: { kind: 'oid4vp.request', text: rawPayload },
   });
   const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
   if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
@@ -2374,7 +2362,7 @@ async function submitOid4vpRequest(e) {
     dir: 'out',
     kind: 'oid4vp.request',
     text: '証明書提示リクエスト',
-    rawPayload: JSON.stringify(reqPayload),
+    rawPayload,
     fulfilled: false,
     ts: Date.now(),
   });
@@ -2447,15 +2435,25 @@ function init() {
   $('card-kind')?.addEventListener('change', updateAddCardFieldVisibility);
   $('card-include-mynumber')?.addEventListener('change', updateAddCardFieldVisibility);
   $('btn-fill-sample-card')?.addEventListener('click', fillSampleCard);
+  $('modal-add-card')?.addEventListener('close', () => {
+    $('card-vault-passphrase').value = '';
+    $('card-mynumber').value = '';
+  });
   $('form-add-card')?.addEventListener('submit', (e) => saveWalletCard(e).catch((err) => toast(err.message, 'err')));
 
   // Selective disclosure & OID4VP request controls
   $('btn-open-disclosure')?.addEventListener('click', () => {
     openSelectiveDisclosureModal(null, null).catch((err) => toast(err.message, 'err'));
   });
-  $('btn-disc-src-local')?.addEventListener('click', () => setDisclosureSource('local'));
+  $('btn-disc-src-local')?.addEventListener('click', () => {
+    setDisclosureSource('local');
+    renderDisclosureCardClaims();
+  });
   $('btn-disc-src-dcapi')?.addEventListener('click', () => setDisclosureSource('dcapi'));
   $('disclosure-card-select')?.addEventListener('change', renderDisclosureCardClaims);
+  $('modal-disclosure')?.addEventListener('close', (event) => {
+    if (!event.currentTarget.open) clearDisclosure();
+  });
   $('form-disclosure')?.addEventListener('submit', (e) => submitSelectiveDisclosure(e).catch((err) => toast(err.message, 'err')));
 
   $('btn-open-oid4vp-req')?.addEventListener('click', () => {
@@ -2628,6 +2626,9 @@ function setWorkspaceMode(mode) {
   } else if (next === 'ai') {
     renderAiMessages();
     updateAiTrustUi().catch(() => {});
+  } else if (state.identity) {
+    renderChatList();
+    renderActiveChat();
   }
 }
 
@@ -2726,6 +2727,7 @@ function renderAiMessages() {
       bubble.appendChild(metaEl);
     }
     const textEl = document.createElement('div');
+    textEl.className = 'ai-message-content';
     textEl.textContent = msg.content;
     bubble.appendChild(textEl);
     row.appendChild(bubble);
@@ -2765,48 +2767,64 @@ function collectSelectedAiContext() {
 
 async function handleAiQuestion(rawQuestion) {
   const question = String(rawQuestion || '').trim();
-  if (!question) return;
+  if (!question || state.aiQuestionInFlight) return;
 
-  const provider = await resolveActiveAiProvider();
   const context = collectSelectedAiContext();
-  const cloudConsentGranted = Boolean($('ai-cloud-consent')?.checked);
-
-  const { messages, contextLevel } = buildGuardedMessages({
-    userQuery: question,
-    trustZone: provider.capabilities.trustZone,
-    context,
-    cloudConsentGranted,
-    history: state.aiMessages.map((m) => ({ role: m.role, content: m.content })),
-  });
-
-  state.aiMessages.push({ role: 'user', content: question });
-  const assistantEntry = {
-    role: 'assistant',
-    meta: `${provider.capabilities.trustZone === 'external_cloud' ? '☁️' : '🔒'} ${provider.capabilities.label} · ${contextLevel}`,
-    content: '…',
-  };
-  state.aiMessages.push(assistantEntry);
-  renderAiMessages();
+  const consent = $('ai-cloud-consent');
+  const cloudConsentGranted = Boolean(consent?.checked);
+  if (consent) consent.checked = false;
 
   const sendBtn = $('btn-ai-send');
+  let assistantEntry;
+  state.aiQuestionInFlight = true;
   if (sendBtn) sendBtn.disabled = true;
   try {
+    const provider = await resolveActiveAiProvider();
+    const { trustZone, label } = provider.capabilities;
+    const { messages, contextLevel } = buildGuardedMessages({
+      userQuery: question,
+      trustZone,
+      context,
+      cloudConsentGranted,
+      history: state.aiMessages,
+    });
+
+    state.aiMessages.push({ role: 'user', content: question, trustZone, contextLevel });
+    assistantEntry = {
+      role: 'assistant',
+      meta: `${trustZone === 'external_cloud' ? '☁️' : '🔒'} ${label} · ${contextLevel}`,
+      content: '…',
+      trustZone,
+      contextLevel,
+    };
+    state.aiMessages.push(assistantEntry);
+    renderAiMessages();
+
     let accumulated = '';
     const model = $('ai-github-model')?.value || DEFAULT_GITHUB_MODEL;
     for await (const chunk of provider.complete({ messages, model })) {
       accumulated += chunk;
       assistantEntry.content = accumulated;
-      renderAiMessages();
+      const box = $('ai-messages');
+      const content = box?.lastElementChild?.querySelector('.ai-message-content');
+      if (content) {
+        content.textContent = accumulated;
+        box.scrollTop = box.scrollHeight;
+      }
     }
     if (!accumulated) {
       assistantEntry.content = '(No response returned)';
       renderAiMessages();
     }
   } catch (err) {
-    assistantEntry.content = `Error: ${err.message}`;
-    renderAiMessages();
+    if (assistantEntry) {
+      assistantEntry.content = `Error: ${err.message}`;
+      assistantEntry.trustZone = undefined;
+      renderAiMessages();
+    }
     toast(err.message, 'err');
   } finally {
+    state.aiQuestionInFlight = false;
     if (sendBtn) sendBtn.disabled = false;
   }
 }
@@ -2925,12 +2943,21 @@ function initAiAndWalletModes() {
     startGitHubAppConnect('wallet_github_alias').catch((err) => toast(err.message, 'err'));
   });
 
+  const resetAiConsent = () => {
+    const consent = $('ai-cloud-consent');
+    if (consent) consent.checked = false;
+  };
   $('ai-provider-select')?.addEventListener('change', (e) => {
     state.aiProviderMode = e.target.value;
+    resetAiConsent();
     updateAiTrustUi().catch(() => {});
   });
-  $('ai-attach-chat')?.addEventListener('change', () => updateAiTrustUi().catch(() => {}));
-  $('ai-attach-wallet')?.addEventListener('change', () => updateAiTrustUi().catch(() => {}));
+  for (const id of ['ai-attach-chat', 'ai-attach-wallet']) {
+    $(id)?.addEventListener('change', () => {
+      resetAiConsent();
+      updateAiTrustUi().catch(() => {});
+    });
+  }
 
   $('btn-github-connect')?.addEventListener('click', () => {
     startGitHubAppConnect('ai_inference').catch((err) => toast(err.message, 'err'));

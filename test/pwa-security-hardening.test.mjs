@@ -147,6 +147,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   URL.createObjectURL = () => `blob:mock-${++urlCounter}`;
   URL.revokeObjectURL = (u) => { revokedUrls.push(u); };
 
+  let digitalCredentialCalls = 0;
   const prfSecret = new Uint8Array(32).fill(7);
   const mockPublicKeyCredential = function PublicKeyCredential() {};
 
@@ -204,7 +205,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     createElement: () => createMockElement(),
     querySelectorAll: () => [],
   };
-  globalThis.window = { PublicKeyCredential: mockPublicKeyCredential };
+  globalThis.window = { PublicKeyCredential: mockPublicKeyCredential, DigitalCredential: class {} };
   globalThis.PublicKeyCredential = mockPublicKeyCredential;
   globalThis.localStorage = mockLocalStorage;
   globalThis.location = { hostname: 'send.sorane.dev' };
@@ -219,7 +220,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
             getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfSecret.buffer } } }),
           };
         },
-        async get() {
+        async get(options) {
+          if (options?.digital) digitalCredentialCalls += 1;
           return {
             rawId: new Uint8Array([1, 2, 3, 4]).buffer,
             getClientExtensionResults: () => ({ prf: { results: { first: prfSecret.buffer } } }),
@@ -447,6 +449,42 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     assert.ok(ackedEnvelopes.includes(subkeyMsg.envelopeId));
     assert.ok(ackedEnvelopes.includes(legitApproval.envelopeId));
     assert.equal(ackedEnvelopes.includes(spoofedApproval.envelopeId), false);
+
+    // A native-format request is rendered, but restricted unsigned claims must never reach the OS wallet.
+    const restrictedRequest = await sealDeliveryEnvelope({
+      senderPrivateJwk: bobSign.privateJwk,
+      senderPublicJwk: bobSign.publicJwk,
+      senderDid: bobSign.did,
+      recipientManifest: aliceWithAgentManifest,
+      docId: 'doc-restricted-request',
+      contentType: 'application/json',
+      payload: {
+        kind: 'oid4vp.request',
+        text: JSON.stringify({
+          protocol: 'openid4vp-v1-unsigned',
+          nonce: 'test-nonce',
+          client_id: 'https://bob.example.org',
+          dcql_query_json: JSON.stringify({
+            credentials: [{ claims: [{ path: ['jp.go.digital.mynumber.1', 'individual_number'] }] }],
+          }),
+        }),
+      },
+    });
+    inboxPages.set('', {
+      items: [{ envelope_id: restrictedRequest.envelopeId, envelope: restrictedRequest.envelope, received_at: receivedAtMs + 3 }],
+    });
+    await getEl('btn-sync-inbox').dispatch('click');
+    await new Promise((r) => setTimeout(r, 150));
+    const renderedButtons = getEl('messages').children.flatMap((bubble) =>
+      bubble.children.flatMap((child) => child.children));
+    const presentButton = renderedButtons.find((element) => element.textContent === 'ウォレットから選択して提示');
+    assert.ok(presentButton, 'The native-format request must render a presentation button');
+    await presentButton.dispatch('click');
+    assert.equal(getEl('modal-disclosure').open, true);
+    await getEl('btn-disc-src-dcapi').dispatch('click');
+    await getEl('form-disclosure').dispatch('submit');
+    assert.match(getEl('toast').textContent, /unsigned OID4VP/);
+    assert.equal(digitalCredentialCalls, 0);
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;
