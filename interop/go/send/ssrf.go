@@ -18,10 +18,16 @@ var (
 	ErrUnsafeURL = errors.New("send: unsafe URL rejected by SSRF guard")
 )
 
-// IsBlockedHostname returns true for localhost, .localhost, .local, and .internal domains.
+// IsBlockedHostname returns true for empty, single-label, localhost, .localhost, .local, and .internal domains.
 func IsBlockedHostname(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	return h == "" ||
+	if h == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	return !strings.Contains(h, ".") ||
 		h == "localhost" ||
 		strings.HasSuffix(h, ".localhost") ||
 		strings.HasSuffix(h, ".local") ||
@@ -29,8 +35,9 @@ func IsBlockedHostname(host string) bool {
 }
 
 // IsBlockedIP returns true if ip belongs to loopback, private, CGNAT (100.64.0.0/10),
-// link-local, ULA (fc00::/7), multicast, unspecified, reserved (240.0.0.0/4),
-// or IPv4-mapped IPv6 wrapping any blocked IPv4 range.
+// link-local, ULA (fc00::/7), deprecated site-local (fec0::/10), multicast, unspecified,
+// reserved (240.0.0.0/4), IPv4-mapped/IPv4-compatible IPv6, NAT64 (64:ff9b::/96,
+// 64:ff9b:1::/48), or 6to4 (2002::/16) wrapping any blocked IPv4 range.
 func IsBlockedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
@@ -61,12 +68,42 @@ func IsBlockedIP(addr netip.Addr) bool {
 		return false
 	}
 	b := addr.As16()
+	// ::/96 IPv4-compatible IPv6 (deprecated)
+	if b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+		b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+		b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+		return true
+	}
+	// NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+	if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+		if b[4] == 0x00 && b[5] == 0x01 {
+			return true
+		}
+		if b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			if IsBlockedIP(embedded) {
+				return true
+			}
+		}
+	}
+	// 6to4 (2002::/16) carrying an embedded IPv4 address in bytes 2..6
+	if b[0] == 0x20 && b[1] == 0x02 {
+		embedded := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		if IsBlockedIP(embedded) {
+			return true
+		}
+	}
 	// fc00::/7 (Unique Local Address)
 	if (b[0] & 0xfe) == 0xfc {
 		return true
 	}
 	// fe80::/10 (Link-Local)
 	if b[0] == 0xfe && (b[1]&0xc0) == 0x80 {
+		return true
+	}
+	// fec0::/10 (Deprecated Site-Local)
+	if b[0] == 0xfe && (b[1]&0xc0) == 0xc0 {
 		return true
 	}
 	// ff00::/8 (Multicast)

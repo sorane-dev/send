@@ -154,19 +154,113 @@ mod tests {
     fn blocks_ssrf_targets_and_allows_https_public_domains() {
         assert!(validate_notification_url("https://webhook.example.jp/hook").is_ok());
         assert!(validate_notification_url("https://webhook.example.jp:443/hook").is_ok());
-        assert!(validate_notification_url("http://webhook.example.jp/hook").is_err());
+        assert!(validate_notification_url("https://93.184.216.34/hook").is_ok());
+        assert!(
+            validate_notification_url("https://[2606:2800:220:1:248:1893:25c8:1946]/hook").is_ok()
+        );
+        assert!(validate_notification_url("https://[64:ff9b::8.8.8.8]/hook").is_ok());
+        assert!(validate_notification_url("https://[2002:0808:0808::]/hook").is_ok());
+
+        assert!(matches!(
+            validate_notification_url("://not-a-url"),
+            Err(SsrfError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            validate_notification_url("http://webhook.example.jp/hook"),
+            Err(SsrfError::InsecureScheme)
+        ));
+        assert!(matches!(
+            validate_notification_url("https://user:pass@webhook.example.jp/hook"),
+            Err(SsrfError::InvalidUrl(_))
+        ));
         assert!(matches!(
             validate_notification_url("https://webhook.example.jp:8443/hook"),
             Err(SsrfError::ForbiddenPort(8443))
         ));
-        assert!(validate_notification_url("https://127.0.0.1/hook").is_err());
-        assert!(validate_notification_url("https://169.254.169.254/latest/meta-data").is_err());
-        assert!(validate_notification_url("https://10.0.0.5/hook").is_err());
-        assert!(validate_notification_url("https://100.64.0.1/hook").is_err());
-        assert!(validate_notification_url("https://[::1]/hook").is_err());
-        assert!(validate_notification_url("https://[fc00::1]/hook").is_err());
-        assert!(validate_notification_url("https://[::ffff:127.0.0.1]/hook").is_err());
-        assert!(validate_notification_url("https://metadata.google.internal/").is_err());
-        assert!(validate_notification_url("https://printer.local/").is_err());
+
+        for blocked in [
+            "https://0.0.0.0/hook",
+            "https://10.0.0.5/hook",
+            "https://100.64.0.1/hook",
+            "https://100.127.255.254/hook",
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://224.0.0.1/hook",
+            "https://240.0.0.1/hook",
+            "https://255.255.255.255/hook",
+            "https://[::]/hook",
+            "https://[::1]/hook",
+            "https://[::127.0.0.1]/hook",
+            "https://[::8.8.8.8]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b::10.0.0.1]/hook",
+            "https://[64:ff9b:1::1]/hook",
+            "https://[2002:7f00:0001::]/hook",
+            "https://[2002:a9fe:a9fe::]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fd00::1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[fec0::1]/hook",
+            "https://[ff02::1]/hook",
+            "https://localhost/hook",
+            "https://sub.localhost./hook",
+            "https://metadata/latest/meta-data",
+            "https://metadata.google.internal/",
+            "https://printer.local/",
+        ] {
+            assert!(
+                matches!(
+                    validate_notification_url(blocked),
+                    Err(SsrfError::ForbiddenHost)
+                ),
+                "expected ForbiddenHost for {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_ip_and_hostname_helpers_directly() {
+        assert!(is_forbidden_hostname(""));
+        assert!(is_forbidden_hostname("intranet"));
+        assert!(is_forbidden_hostname("LOCALHOST."));
+        assert!(is_forbidden_hostname("svc.local."));
+        assert!(is_forbidden_hostname("db.internal"));
+        assert!(!is_forbidden_hostname("relay.example.jp"));
+
+        assert!(is_forbidden_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("240.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("::1".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(is_forbidden_ip("2002:7f00:1::".parse().unwrap()));
+        assert!(is_forbidden_ip("fec0::1".parse().unwrap()));
+        assert!(!is_forbidden_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_forbidden_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
+        assert!(!is_forbidden_ip("64:ff9b::8.8.8.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_https_url_covers_static_dns_and_public_ip() {
+        assert!(matches!(
+            resolve_and_validate_https_url("https://127.0.0.1/hook").await,
+            Err(SsrfError::ForbiddenHost)
+        ));
+        assert!(matches!(
+            resolve_and_validate_https_url("https://nonexistent.invalid/hook").await,
+            Err(SsrfError::DnsFailed(_))
+        ));
+        let (url, addrs) = resolve_and_validate_https_url("https://93.184.216.34/hook")
+            .await
+            .expect("public IP literal should resolve without network DNS");
+        assert_eq!(url.host_str(), Some("93.184.216.34"));
+        assert_eq!(addrs.len(), 1);
+        assert_eq!(addrs[0].port(), 443);
     }
 }
