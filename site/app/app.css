@@ -185,6 +185,19 @@ input[type="search"] {
 
 .search-wrap { padding: 0.6rem 0.75rem; }
 
+.first-contact {
+  margin: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+.first-contact h2 { margin: 0 0 0.45rem; font-size: 1.05rem; }
+.first-contact .btn + .btn { margin-top: 0.5rem; }
+.first-contact .link-btn { margin-top: 0.5rem; }
+.shell.mode-ai .first-contact,
+.shell.mode-wallet .first-contact { display: none; }
+
 .chat-list {
   list-style: none;
   margin: 0;

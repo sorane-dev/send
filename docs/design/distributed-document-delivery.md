@@ -26,6 +26,13 @@ and the [OID4VP and Digital Credentials API design](oid4vp-mdoc-dc-api.md).
 The [in-app guidance design](ai-assistant-and-byoai.md) documents each client's
 assistant capability and the Web provider data flows.
 
+A Web contact link wraps the existing `send://` address in the app URL's
+fragment. The recipient explicitly proceeds before the app resolves and checks
+the destination manifest. The person who shared the link can receive the first
+message from an empty chat list. While that view is visible and the keys are
+unlocked, it checks the inbox every 20 seconds. Anyone who has the contact link
+can use it to try to start a chat.
+
 ## Identity and discovery
 
 A root signing key identifies a party through a `did:jwk`. Its key hash

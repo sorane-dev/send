@@ -107,7 +107,7 @@ const home = landing('ja', {
   heading: 'メッセージも文書も、暗号化して宛先へ。',
   description: 'soraneSend は、暗号化したメッセージと文書をやり取りし、必要な証明書の属性をチャットから提示できる文書配信アプリです。',
   open: 'Web アプリを開く',
-  startNote: '外部アカウントは不要です。ブラウザーで配信用の鍵を作成し、相手と宛先リンクを交換して始められます。',
+  startNote: '外部アカウントは不要です。Web アプリで「Invite a friend」からリンクを送り、相手が開けばトークを始められます。',
   guide: '開発者ガイド',
   flowTitle: '文書の送信から受領確認まで',
   flow: [
@@ -418,7 +418,7 @@ const homeEn = landing('en', {
   heading: 'Send encrypted messages and documents',
   description: 'soraneSend lets you exchange encrypted messages and documents, and present selected credential details from a conversation.',
   open: 'Open the web app',
-  startNote: 'Your browser creates your delivery keys. Exchange contact links to get started without a separate sign-in.',
+  startNote: 'Start without a separate sign-in. Select “Invite a friend” in the web app and send your contact link.',
   guide: 'Developer guide',
   flowTitle: 'From sending to acknowledgment',
   flow: [

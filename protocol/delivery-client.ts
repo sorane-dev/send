@@ -30,6 +30,7 @@ import {
   type SubmissionPolicy,
 } from './delivery-envelope.js';
 import { verifySignedManifest } from './delivery-verify.js';
+import { DEFAULT_PUBLIC_RELAY_URL } from './findability.js';
 import {
   collectFromDropRelay,
   deleteFromDropRelay,
@@ -73,7 +74,9 @@ export interface CollectedInboxItem {
 }
 
 function normalizeRelayBase(url: string): string {
-  return url.replace(/\/+$/g, '');
+  const base = url.replace(/\/+$/g, '');
+  // Early Web manifests used the public site's origin as the delivery endpoint.
+  return base === DEFAULT_PUBLIC_RELAY_URL ? `${base}/api/delivery/v1` : base;
 }
 
 export const COSE_ONE_SHOT_LIMIT_BYTES = 512 * 1024;

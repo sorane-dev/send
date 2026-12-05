@@ -285,7 +285,8 @@ test('Disaster-resilient multi-cloud fallback, fan-out, and key-challenge inbox 
 
   const multiCloudFetch = async (url, init) => {
     const parsed = new URL(url);
-    if (parsed.hostname === 'cf.example') {
+    if (parsed.hostname === 'send.sorane.dev') {
+      assert.ok(parsed.pathname.startsWith('/api/delivery/v1/'), 'legacy Web relay uses the delivery API prefix');
       if (cfOutage) return new Response('Service Unavailable', { status: 503 });
       return dispatchDeliveryRelay(new Request(url, init), cfStore);
     }
@@ -304,7 +305,7 @@ test('Disaster-resilient multi-cloud fallback, fan-out, and key-challenge inbox 
     seq: 1,
     encryptionKeys: [{ id: recipEnc.id, alg: recipEnc.alg, publicKeyJwk: recipEnc.publicJwk }],
     relays: [
-      { priority: 1, url: 'https://cf.example/api/delivery/v1', provider: 'cloudflare' },
+      { priority: 1, url: 'https://send.sorane.dev', provider: 'cloudflare' },
       { priority: 2, url: 'https://fb.example/api/delivery/v1', provider: 'firebase' },
     ],
   });

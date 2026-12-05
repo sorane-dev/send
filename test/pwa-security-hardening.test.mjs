@@ -19,6 +19,7 @@ import {
   grantAgentDelegationInManifest,
 } from '../protocol/agent-workflow.js';
 import {
+  formatSendUri,
   wrapVaultWithPassphrase,
   wrapVaultWithPrfSecret,
 } from '../protocol/findability.js';
@@ -240,7 +241,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   globalThis.window = { PublicKeyCredential: mockPublicKeyCredential, DigitalCredential: class {} };
   globalThis.PublicKeyCredential = mockPublicKeyCredential;
   globalThis.localStorage = mockLocalStorage;
-  globalThis.location = { hostname: 'send.sorane.dev' };
+  globalThis.location = { hostname: 'send.sorane.dev', origin: 'https://send.sorane.dev', pathname: '/app/' };
   globalThis.fetch = mockFetch;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
@@ -301,7 +302,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await getEl('btn-republish-manifest').dispatch('click');
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(lastPublishedManifest.seq, 2);
-    assert.equal(lastPublishedManifest.relays[0].url, 'https://relay2.example.jp');
+    assert.equal(lastPublishedManifest.relays[0].url, 'https://relay2.example.jp/api/delivery/v1');
     // Reset relay URL to default for inbox sync test
     getEl('settings-relay-url').value = 'https://send.sorane.dev';
     await getEl('btn-republish-manifest').dispatch('click');
@@ -320,6 +321,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     assert.equal(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'), vaultBeforeBadImport, 'Failed backup import must NOT clobber STORAGE_VAULT');
 
     // 5. Contact resolution rejects unsafe web: hostnames and manifest seq rollback, and updates #peer-trust
+    await getEl('btn-open-new-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:localhost';
     await getEl('form-new-chat').dispatch('submit');
     await new Promise((r) => setTimeout(r, 30));
@@ -366,10 +368,27 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     // Attempt manifest seq rollback (seq 1 < seq 2)
     manifests.set(bobKh, bobManifestV1);
+    await getEl('btn-open-new-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:bob.example.org';
     await getEl('form-new-chat').dispatch('submit');
     await new Promise((r) => setTimeout(r, 80));
     assert.match(getEl('toast').textContent, /rollback/i);
+
+    // A pasted browser link applies the recipient checks and keeps an existing verified contact.
+    manifests.set(bobKh, bobManifestV2);
+    const browserContactLink = (relay) => {
+      const address = formatSendUri({ keyHash: bobKh, did: bobSign.did, displayName: 'Unverified name', relays: [relay] });
+      return `https://send.sorane.dev/app/#${new URLSearchParams({ contact: address })}`;
+    };
+    await getEl('btn-add-contact-link').dispatch('click');
+    getEl('new-peer-query').value = browserContactLink('https://127.0.0.1');
+    await getEl('form-new-chat').dispatch('submit');
+    assert.match(getEl('toast').textContent, /unsafe private\/loopback/i);
+
+    getEl('new-peer-query').value = browserContactLink('https://send.sorane.dev');
+    await getEl('form-new-chat').dispatch('submit');
+    assert.equal(getEl('peer-name').textContent, 'Bob');
+    assert.match(getEl('peer-trust').textContent, /IdP verified/);
 
     // 6. Inbox sync: paginated next_cursor, subkey-signed delegated envelope, approval sender check, ms timestamp, nested body.blob_ref, and /inbox/ack
     const aliceManifest = lastPublishedManifest;

@@ -18,6 +18,8 @@ Web・Android・iOS のクライアントは、トークとウォレットを提
 
 ネイティブアプリの書類読み取りとウォレットの対応は端末によって異なる。[Android SDK](../../sdk/android/README.md) と [OID4VP・Digital Credentials API の設計](oid4vp-mdoc-dc-api.md) を参照。クライアント別の案内機能と Web の推論先へのデータ送信は、[アプリ内ガイドと AI アシスタントの設計](ai-assistant-and-byoai-ja.md) に記載する。
 
+Web 版の連絡先リンクは、既存の `send://` アドレスをアプリ URL のフラグメントに格納する。リンクを開いた人が明示的に進んだ時点で、宛先の署名付き Manifest を取得して検証する。連絡先が空の画面を開いている間は、鍵が解除済みなら 20 秒ごとに受信箱を確認する。リンクを持つ人は誰でもトークの開始を試みられるため、連絡したい相手に個別に共有する。
+
 ### 1.1 既存資産（Spot Relay PoC v1）の成果と限界
 Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`worker/spot-relay.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-relay.ts)、[`worker/spot-entry.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-entry.ts)）および **COSE_Encrypt0 封筒**（[`protocol/cose-envelope.ts`](../../protocol/cose-envelope.ts)）が実装されている。
 

@@ -72,10 +72,13 @@ const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
 const STORAGE_WALLET_VAULT = 'sorane_send_wallet_vault_v1';
 const STORAGE_WALLET_INDEX = 'sorane_send_wallet_index_v1';
 const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
+const FIRST_CONTACT_POLL_MS = 20_000;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 const state = {
+  pendingContactLink: null,
+  inboxSyncInFlight: false,
   identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected? }
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
@@ -212,6 +215,10 @@ async function fetchManifest(relays, keyHash) {
 
 function renderShell() {
   if (!state.identity) {
+    const pending = state.pendingContactLink;
+    $('onboard-contact-note').textContent = pending ? `Start a chat with ${pending.name}.` : '';
+    $('onboard-contact-note').classList.toggle('hidden', !pending);
+    $('btn-start').textContent = pending ? 'Create keys and open chat' : 'Get started';
     $('onboarding').classList.remove('hidden');
     $('app-shell').classList.add('hidden');
     return;
@@ -238,6 +245,8 @@ function renderShell() {
 
 function renderChatList() {
   const list = $('chat-list');
+  const firstContact = Object.keys(state.contacts).length === 0;
+  $('first-contact').classList.toggle('hidden', !firstContact);
   const q = ($('chat-search').value || '').trim().toLowerCase();
   list.innerHTML = '';
 
@@ -246,10 +255,11 @@ function renderChatList() {
     return (c.label || '').toLowerCase().includes(q) || c.alias.toLowerCase().includes(q);
   });
 
+  if (firstContact) return;
   if (peers.length === 0) {
     const li = document.createElement('li');
     li.className = 'muted small empty-list-note';
-    li.textContent = q ? 'No matching contacts' : 'Select ＋ to add a contact';
+    li.textContent = 'No matching contacts';
     list.appendChild(li);
     return;
   }
@@ -486,19 +496,34 @@ async function startNewAccount() {
         publicKeyJwk: encryption.publicJwk,
       },
     ],
-    relays: [{ priority: 1, url: relayUrl, provider: 'cloudflare' }],
+    relays: [{ priority: 1, url: getRelayApiBase(relayUrl), provider: 'cloudflare' }],
     seq: 1,
   });
 
   state.identity = { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected: false };
   saveState();
-  renderShell();
 
   try {
     await publishManifest(state.identity);
+    renderShell();
     toast('Your identity is ready');
   } catch {
+    renderShell();
+    if (state.pendingContactLink) {
+      showPendingContact();
+      throw new Error('Your keys were created, but publication failed. Retry to open the chat.');
+    }
     toast('Keys created. You can publish them later from Settings.');
+    return;
+  }
+  if (state.pendingContactLink) {
+    const pending = state.pendingContactLink;
+    try {
+      await addContactForChat(pending.uri, '', true, () => state.pendingContactLink === pending);
+    } catch (error) {
+      showPendingContact();
+      throw error;
+    }
   }
 }
 
@@ -592,11 +617,96 @@ async function verifyWellKnownDescriptor(descriptor) {
   return { did, keyHash, relays, manifest, trustLevel };
 }
 
+function parseBrowserContactLink(value) {
+  if (value.length > 8192) throw new Error('This contact link is too long.');
+  const uri = new URLSearchParams(value).get('contact');
+  if (!uri) throw new Error('This contact link is incomplete.');
+  const parsed = parseSendUri(uri);
+  if (!parsed.did) throw new Error('This contact link is missing its recipient key.');
+  return { uri, name: parsed.displayName?.trim().slice(0, 80) || 'this contact' };
+}
+
+function readPendingContact() {
+  const fragment = location.hash?.slice(1);
+  state.pendingContactLink = null;
+  if (!fragment || !new URLSearchParams(fragment).has('contact')) return;
+  state.pendingContactLink = parseBrowserContactLink(fragment);
+}
+
+function clearPendingContact() {
+  if (!state.pendingContactLink) return;
+  state.pendingContactLink = null;
+  history.replaceState(history.state, '', location.pathname + location.search);
+}
+
+function openNewChat(pending = null) {
+  $('new-chat-title').textContent = pending ? `Chat with ${pending.name}` : 'New chat';
+  $('new-chat-help').textContent = pending
+    ? 'Continue if you received this link from the person you intend to contact.'
+    : 'Paste the link your contact shared. You can also use an address or recipient ID.';
+  $('new-peer-query').value = pending?.uri || '';
+  $('new-peer-label').value = '';
+  $('new-peer-query').readOnly = Boolean(pending);
+  const modal = $('modal-new-chat');
+  if (!modal.open) modal.showModal();
+}
+
+function showPendingContact() {
+  if (state.identity && state.pendingContactLink) openNewChat(state.pendingContactLink);
+}
+
+async function shareContactLink(button) {
+  const identity = state.identity;
+  if (!identity) return;
+  button.disabled = true;
+  try {
+    const relay = identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
+    if (!await fetchManifest(relay, identity.keyHash)) await republishManifest();
+    if (state.identity?.did !== identity.did) return;
+    const url = new URL(location.pathname, location.origin);
+    url.hash = new URLSearchParams({ contact: $('settings-send-uri').value }).toString();
+    $('invite-contact-url').value = url.href;
+    $('modal-settings').close();
+    $('modal-invite-contact').showModal();
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function resolveNewChat(e) {
   e.preventDefault();
-  const query = $('new-peer-query').value.trim();
+  let query = $('new-peer-query').value.trim();
   const label = $('new-peer-label').value.trim();
   if (!query) return;
+  let requireManifest = $('new-peer-query').readOnly;
+  const button = $('btn-confirm-new-chat');
+  const modal = $('modal-new-chat');
+  const enteredQuery = $('new-peer-query').value;
+  const stillConfirming = () => modal.open && $('new-peer-query').value === enteredQuery;
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    if (query.startsWith('https://')) {
+      const url = new URL(query);
+      if (url.origin !== location.origin || url.pathname !== location.pathname) {
+        throw new Error('Paste a contact link from this soraneSend site.');
+      }
+      query = parseBrowserContactLink(url.hash.slice(1)).uri;
+      requireManifest = true;
+    }
+    if (requireManifest) {
+      const identity = state.identity;
+      const relay = identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
+      if (!await fetchManifest(relay, identity.keyHash)) await republishManifest();
+    }
+    if (stillConfirming()) await addContactForChat(query, label, requireManifest, stillConfirming);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function addContactForChat(query, label, requireManifest = false, stillConfirming = () => true) {
+  const identity = state.identity;
 
   let contact;
   if (query.toLowerCase() === 'self' && state.identity) {
@@ -613,12 +723,20 @@ async function resolveNewChat(e) {
     if (!parsed.did) throw new Error('The send:// link is missing a DID');
     const kh = await keyHashFromDid(parsed.did);
     if (kh !== parsed.keyHash) throw new Error('The link key hash does not match');
+    if (requireManifest && kh === identity?.keyHash) throw new Error('This is your own contact link.');
     const relays = (parsed.relays.length ? parsed.relays : [DEFAULT_PUBLIC_RELAY_URL]).map((url, idx) => ({
       priority: idx + 1,
       url,
       provider: 'cloudflare',
     }));
+    if (requireManifest) {
+      for (const relay of relays) {
+        const url = validateSafeHttpsUrl(relay.url);
+        if (url.search || url.hash) throw new Error('The contact link contains an invalid relay URL.');
+      }
+    }
     const manifest = await fetchManifest(relays, kh);
+    if (requireManifest && !manifest) throw new Error('This contact is not reachable yet. Check the link and try again.');
     if (manifest && manifest.subject_did !== parsed.did) {
       throw new Error('Manifest subject DID does not match send:// link');
     }
@@ -671,7 +789,14 @@ async function resolveNewChat(e) {
     throw new Error('Enter a send:// link, acct:user@domain, web:domain, or self');
   }
 
-  pinContact(contact);
+  if (!stillConfirming() || state.identity?.did !== identity?.did) return;
+  const existing = state.contacts[contact.keyHash];
+  if (requireManifest && existing) {
+    pinContact({ ...contact, alias: existing.alias, label: label || existing.label || contact.label, trustLevel: existing.trustLevel });
+  } else {
+    pinContact(contact);
+  }
+  if (state.pendingContactLink?.uri === query) clearPendingContact();
   $('new-peer-query').value = '';
   $('new-peer-label').value = '';
   $('modal-new-chat').close();
@@ -965,10 +1090,28 @@ async function ackProcessedEnvelopes(apiBase, envelopeIds) {
   }
 }
 
-async function syncInbox() {
-  if (!state.identity) return;
+async function checkInbox(quiet = false) {
+  if (state.inboxSyncInFlight) return;
+  state.inboxSyncInFlight = true;
+  try {
+    await syncInbox(quiet);
+  } catch (error) {
+    if (!quiet) toast(error.message, 'err');
+  } finally {
+    state.inboxSyncInFlight = false;
+  }
+}
+
+function checkForFirstMessage() {
+  if (document.visibilityState !== 'visible' || state.activeMode !== 'chat' || Object.keys(state.contacts).length) return;
+  if (state.identity?.signing?.privateJwk && state.identity?.encryption?.privateJwk) checkInbox(true);
+}
+
+async function syncInbox(quiet = false) {
+  const identity = state.identity;
+  if (!identity) return;
   ensureUnlockedPrivateKeys();
-  const apiBase = getRelayApiBase(state.identity.relayUrl);
+  const apiBase = getRelayApiBase(identity.relayUrl);
 
   const MAX_INBOX_PAGES = 32;
   const allItems = [];
@@ -976,9 +1119,10 @@ async function syncInbox() {
   const seenCursors = new Set();
   let cursor;
   for (let page = 0; page < MAX_INBOX_PAGES; page++) {
+    if (state.identity !== identity) return;
     const headers = await buildChallengeHeaders(
-      state.identity.signing.privateJwk,
-      state.identity.signing.publicJwk,
+      identity.signing.privateJwk,
+      identity.signing.publicJwk,
       apiBase,
     );
     const query = new URLSearchParams({ since: '0' });
@@ -1003,8 +1147,10 @@ async function syncInbox() {
   let approvalAdded = 0;
   const processedIds = [];
   for (const item of allItems) {
+    if (state.identity !== identity) return;
     try {
       const opened = await openEnvelopeWithManifestFallback(item.envelope);
+      if (state.identity !== identity) return;
       const approvalReq = parseApprovalRequestPayload(opened.payload, opened.senderDid);
       if (approvalReq) {
         if (!isActiveDelegatedAgentInManifest(opened.senderDid, opened.verifiedActor)) {
@@ -1108,6 +1254,7 @@ async function syncInbox() {
       // ignore undecryptable envelopes
     }
   }
+  if (state.identity !== identity) return;
   saveState();
   if (processedIds.length > 0) {
     try {
@@ -1121,7 +1268,7 @@ async function syncInbox() {
   renderAgentManagement();
   if (approvalAdded > 0) {
     toast(`Received ${approvalAdded} approval requests and ${added} messages`);
-  } else {
+  } else if (added > 0 || !quiet) {
     toast(added > 0 ? `Received ${added} messages` : 'No new messages');
   }
 }
@@ -1477,6 +1624,7 @@ async function restoreWithPasskey() {
   renderShell();
   $('modal-settings').close();
   toast('Restored from a passkey');
+  showPendingContact();
 }
 
 async function exportBackup() {
@@ -1539,6 +1687,7 @@ async function importBackupFile(file) {
   renderShell();
   $('modal-settings').close();
   toast('Restored from backup');
+  showPendingContact();
 }
 
 function isDigitalCredentialsSupported() {
@@ -2380,7 +2529,7 @@ async function republishManifest() {
   const relayUrl = $('settings-relay-url').value.trim() || DEFAULT_PUBLIC_RELAY_URL;
   const prevManifest = state.identity.manifest;
   const nextSeq = (prevManifest?.seq ?? 0) + 1;
-  const relays = [{ priority: 1, url: relayUrl, provider: 'cloudflare' }];
+  const relays = [{ priority: 1, url: getRelayApiBase(relayUrl), provider: 'cloudflare' }];
   const encryptionKeys = Array.isArray(prevManifest?.encryption_keys) && prevManifest.encryption_keys.length > 0
     ? prevManifest.encryption_keys
     : [{
@@ -2408,6 +2557,7 @@ async function republishManifest() {
 
 function init() {
   loadState();
+  try { readPendingContact(); } catch (error) { toast(error.message, 'err'); }
   updateDcApiStatus();
   renderShell();
 
@@ -2415,7 +2565,18 @@ function init() {
     ? `WebAuthn is available (RP ID: ${location.hostname || 'localhost'}). Use a synced passkey to restore your keys.`
     : 'WebAuthn is unavailable. Use the backup option below.';
 
-  $('btn-start').addEventListener('click', () => startNewAccount().catch((e) => toast(e.message, 'err')));
+  $('btn-start').addEventListener('click', async () => {
+    const button = $('btn-start');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await startNewAccount();
+    } catch (error) {
+      toast(error.message, 'err');
+    } finally {
+      button.disabled = false;
+    }
+  });
   $('btn-onboard-passkey').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
   $('input-onboard-import').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
@@ -2484,7 +2645,25 @@ function init() {
     renderAgentManagement();
     $('modal-agents').showModal();
   });
-  $('btn-open-new-chat').addEventListener('click', () => $('modal-new-chat').showModal());
+  $('btn-open-new-chat').addEventListener('click', () => openNewChat());
+  $('btn-add-contact-link').addEventListener('click', () => openNewChat());
+  $('btn-check-first-inbox').addEventListener('click', () => checkInbox());
+  for (const id of ['btn-invite-first-contact', 'btn-invite-from-settings']) {
+    $(id).addEventListener('click', () => shareContactLink($(id)).catch((error) => toast(error.message, 'err')));
+  }
+  $('btn-copy-invite-link').addEventListener('click', async () => {
+    const input = $('invite-contact-url');
+    try {
+      await navigator.clipboard.writeText(input.value);
+      toast('Contact link copied');
+    } catch {
+      input.select();
+      toast('Copy the selected link.');
+    }
+  });
+  $('modal-new-chat').addEventListener('close', () => {
+    if ($('new-peer-query').readOnly) clearPendingContact();
+  });
   $('btn-open-settings').addEventListener('click', () => $('modal-settings').showModal());
   $('me-avatar').addEventListener('click', () => $('modal-settings').showModal());
   for (const btn of document.querySelectorAll('.close-modal')) {
@@ -2531,7 +2710,7 @@ function init() {
       form.querySelector('button[type="submit"]').disabled = false;
     }
   });
-  $('btn-sync-inbox').addEventListener('click', () => syncInbox().catch((err) => toast(err.message, 'err')));
+  $('btn-sync-inbox').addEventListener('click', () => checkInbox());
 
   $('form-grant-agent').addEventListener('submit', (e) => handleGrantAgent(e).catch((err) => toast(err.message, 'err')));
   $('btn-import-approval').addEventListener('click', () => {
@@ -2566,6 +2745,19 @@ function init() {
   });
 
   initAiAndWalletModes();
+  showPendingContact();
+  checkForFirstMessage();
+  window.addEventListener?.('hashchange', () => {
+    try {
+      readPendingContact();
+      if (state.identity) showPendingContact();
+      else renderShell();
+    } catch (error) {
+      toast(error.message, 'err');
+    }
+  });
+  document.addEventListener?.('visibilitychange', checkForFirstMessage);
+  window.setInterval?.(checkForFirstMessage, FIRST_CONTACT_POLL_MS);
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});

@@ -22,6 +22,7 @@
       <h1>soraneSend</h1>
       <p class="muted">Encrypted messaging and document delivery</p>
       <p class="small muted">Use this public evaluation service with synthetic data and test keys.</p>
+      <p id="onboard-contact-note" class="hidden"></p>
       <div class="field">
         <label for="onboard-name">Your display name</label>
         <input id="onboard-name" type="text" placeholder="Example: Alex" value="Sorane User" autocomplete="name">
@@ -53,6 +54,13 @@
       <div class="search-wrap">
         <input id="chat-search" type="search" placeholder="相手名・エイリアスで検索...">
       </div>
+      <section id="first-contact" class="first-contact hidden" aria-labelledby="first-contact-title">
+        <h2 id="first-contact-title">Add your first contact</h2>
+        <p class="muted small">Share a link in an app you already use. A new chat appears here when your friend sends a message.</p>
+        <button type="button" id="btn-invite-first-contact" class="btn primary full">Invite a friend</button>
+        <button type="button" id="btn-add-contact-link" class="btn full">Add from a link</button>
+        <button type="button" id="btn-check-first-inbox" class="link-btn">Check for messages</button>
+      </section>
       <ul id="chat-list" class="chat-list" aria-label="Chats"></ul>
       <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
         <button type="button" id="btn-mode-chat" class="mode-btn active" data-mode="chat" aria-pressed="true">💬 Chat</button>
@@ -383,22 +391,39 @@
   <dialog id="modal-new-chat" class="modal">
     <form method="dialog" class="modal-card" id="form-new-chat">
       <header class="modal-head">
-        <h2>New chat</h2>
+        <h2 id="new-chat-title">New chat</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="Close">✕</button>
       </header>
-      <p class="muted small">Enter a shared <code>send://...</code> link, <code>acct:user@domain</code>, <code>web:domain</code>, or <code>self</code>.</p>
+      <p id="new-chat-help" class="muted small">Paste the link your contact shared. You can also use an address or recipient ID.</p>
       <div class="field">
         <label for="new-peer-query">Recipient ID or link</label>
-        <input id="new-peer-query" type="text" placeholder="send://v1/... or acct:alice@example.org or self" required>
+        <input id="new-peer-query" type="text" placeholder="https://send.sorane.dev/app/#contact=…" required>
       </div>
       <div class="field">
         <label for="new-peer-label">Display name (optional)</label>
         <input id="new-peer-label" type="text" placeholder="Example: Alice">
       </div>
       <div class="modal-actions">
-        <button type="submit" class="btn primary full">Start chat</button>
+        <button type="submit" id="btn-confirm-new-chat" class="btn primary full">Start chat</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="modal-invite-contact" class="modal" aria-labelledby="invite-contact-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="invite-contact-title">Invite a friend</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-invite-contact" aria-label="Close">✕</button>
+      </header>
+      <p class="muted small">Send this link privately to someone you know. Anyone with the link can start a chat with you.</p>
+      <div class="field">
+        <label for="invite-contact-url">Your contact link</label>
+        <div class="copy-row">
+          <input id="invite-contact-url" type="url" readonly>
+          <button type="button" id="btn-copy-invite-link" class="btn primary">Copy link</button>
+        </div>
+      </div>
+    </div>
   </dialog>
 
   <!-- Modal: Settings & Passkey Sync -->
@@ -413,7 +438,9 @@
 
       <div class="setting-block">
         <h3>Your sharing link</h3>
-        <p class="muted small">Share this link so a contact can start a chat with you.</p>
+        <p class="muted small">Share a browser link so a contact can start a chat with you.</p>
+        <button type="button" id="btn-invite-from-settings" class="btn">Invite a friend</button>
+        <p class="muted small">Contact address for other clients</p>
         <div class="copy-row">
           <input id="settings-send-uri" type="text" readonly>
           <button type="button" id="btn-copy-uri" class="btn primary">Copy</button>
