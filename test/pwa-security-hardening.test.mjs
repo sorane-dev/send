@@ -1,3 +1,4 @@
+import { unwrapVaultWithPrfSecret } from '../protocol/findability.js';
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -143,13 +144,11 @@ test('PWA static security invariants: strict CSP, zero inline styles, and servic
 });
 
 test('PWA runtime security behaviors: passkey vault strips privateJwk & fails closed, manifest keyHash & seq rollback, paginated inbox sync with subkey open/ACK/approval guard, safe backup import, and manifest republish', async () => {
-  // Ensure dist/app/app.js exists (auto-build via site/build.mjs if running on a clean checkout)
+  // Always exercise the current source, even if an earlier site build is present.
   const distAppPath = new URL('../dist/app/app.js', import.meta.url);
-  if (!existsSync(distAppPath)) {
-    execFileSync(process.execPath, [fileURLToPath(new URL('../site/build.mjs', import.meta.url))], {
-      stdio: 'pipe',
-    });
-  }
+  execFileSync(process.execPath, [fileURLToPath(new URL('../site/build.mjs', import.meta.url))], {
+    stdio: 'pipe',
+  });
   assert.ok(existsSync(distAppPath), 'dist/app/app.js must be built via npm run build:site');
 
   // Set up minimal browser globals for importing dist/app/app.js
@@ -250,14 +249,14 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
         async create() {
           return {
             rawId: new Uint8Array([1, 2, 3, 4]).buffer,
-            getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfSecret.buffer } } }),
+            getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfSecret.slice().buffer } } }),
           };
         },
         async get(options) {
           if (options?.digital) digitalCredentialCalls += 1;
           return {
             rawId: new Uint8Array([1, 2, 3, 4]).buffer,
-            getClientExtensionResults: () => ({ prf: { results: { first: prfSecret.buffer } } }),
+            getClientExtensionResults: () => ({ prf: { results: { first: prfSecret.slice().buffer } } }),
           };
         },
       },
@@ -272,27 +271,18 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     // 1. Start a new account
     getEl('onboard-name').value = 'Alice';
     await getEl('btn-start').dispatch('click');
-    await new Promise((r) => setTimeout(r, 50));
 
-    const initialState = JSON.parse(mockLocalStorage.getItem('sorane_send_signal_v1'));
-    assert.ok(initialState.identity.did.startsWith('did:jwk:'));
-    assert.ok(initialState.identity.signing.privateJwk, 'unprotected identity has privateJwk before passkey protection');
-
-    // 2. Protect with passkey -> privateJwk MUST be stripped from STORAGE_STATE, vault stored in STORAGE_VAULT
-    await getEl('btn-passkey-protect').dispatch('click');
-    await new Promise((r) => setTimeout(r, 50));
-
-    const protectedState = JSON.parse(mockLocalStorage.getItem('sorane_send_signal_v1'));
-    assert.equal(protectedState.identity.passkeyProtected, true);
-    assert.equal(protectedState.identity.signing.privateJwk, undefined, 'signing.privateJwk must be stripped from localStorage');
-    assert.equal(protectedState.identity.encryption.privateJwk, undefined, 'encryption.privateJwk must be stripped from localStorage');
+    assert.equal(mockLocalStorage.getItem('sorane_send_signal_v1'), null);
     const savedVaultRaw = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
-    assert.ok(savedVaultRaw, 'STORAGE_VAULT must contain encrypted vault');
+    assert.ok(savedVaultRaw, 'onboarding must provision a vault before publishing');
+    assert.doesNotMatch(savedVaultRaw, /privateJwk/);
+    const protectedState = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(savedVaultRaw)));
+    assert.equal(protectedState.identity.passkeyProtected, true);
+    assert.ok(protectedState.identity.signing.privateJwk);
 
     // 3. Deleting STORAGE_VAULT while passkeyProtected=true MUST fail closed on republish/protected operations!
     mockLocalStorage.removeItem('sorane_send_wrapped_vault_v1');
     await getEl('btn-republish-manifest').dispatch('click');
-    await new Promise((r) => setTimeout(r, 50));
     assert.match(getEl('toast').textContent, /Passkey vault is missing/i);
     assert.equal(lastPublishedManifest.seq, 1, 'Manifest must NOT be republished when passkey vault is missing');
 
@@ -300,20 +290,17 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     mockLocalStorage.setItem('sorane_send_wrapped_vault_v1', savedVaultRaw);
     getEl('settings-relay-url').value = 'https://relay2.example.jp';
     await getEl('btn-republish-manifest').dispatch('click');
-    await new Promise((r) => setTimeout(r, 80));
     assert.equal(lastPublishedManifest.seq, 2);
     assert.equal(lastPublishedManifest.relays[0].url, 'https://relay2.example.jp/api/delivery/v1');
     // Reset relay URL to default for inbox sync test
     getEl('settings-relay-url').value = 'https://send.sorane.dev';
     await getEl('btn-republish-manifest').dispatch('click');
-    await new Promise((r) => setTimeout(r, 80));
     assert.equal(lastPublishedManifest.seq, 3);
 
     // 4. Backup export revokes ObjectURL; invalid backup import does NOT overwrite STORAGE_VAULT
     getEl('settings-passphrase').value = 'test-passphrase-123';
     await getEl('btn-export-backup').dispatch('click');
-    await new Promise((r) => setTimeout(r, 1100));
-    assert.ok(revokedUrls.length >= 1, 'exportBackup must revoke created ObjectURL');
+    await waitFor(() => revokedUrls.length >= 1, 'exportBackup must revoke created ObjectURL');
 
     const badFile = { async text() { return JSON.stringify({ schema: 'sorane.send.wrapped-vault.v1', kdf: 'pbkdf2-sha256', salt: 'AA', iv: 'AA', ciphertext: 'AA' }); } };
     const vaultBeforeBadImport = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
@@ -324,17 +311,14 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await getEl('btn-open-new-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:localhost';
     await getEl('form-new-chat').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 30));
     assert.match(getEl('toast').textContent, /unsafe hostname/i);
 
     getEl('new-peer-query').value = 'web:127.0.0.1';
     await getEl('form-new-chat').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 30));
     assert.match(getEl('toast').textContent, /unsafe hostname/i);
 
     getEl('new-peer-query').value = 'web:example.org/evil';
     await getEl('form-new-chat').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 30));
     assert.match(getEl('toast').textContent, /Invalid domain hostname/i);
 
     // Valid web: contact at seq=2, then rollback to seq=1 must be rejected
@@ -362,8 +346,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     getEl('new-peer-query').value = 'web:bob.example.org';
     getEl('new-peer-label').value = 'Bob';
     await getEl('form-new-chat').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 80));
-    assert.match(getEl('peer-trust').textContent, /IdP verified/);
+    assert.match(getEl('peer-trust').textContent, /Trust on first use/);
     assert.match(getEl('peer-trust').textContent, /seq 2/);
 
     // Attempt manifest seq rollback (seq 1 < seq 2)
@@ -371,10 +354,9 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await getEl('btn-open-new-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:bob.example.org';
     await getEl('form-new-chat').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 80));
     assert.match(getEl('toast').textContent, /rollback/i);
 
-    // A pasted browser link applies the recipient checks and keeps an existing verified contact.
+    // A pasted browser link applies recipient checks and keeps the existing pinned contact.
     manifests.set(bobKh, bobManifestV2);
     const browserContactLink = (relay) => {
       const address = formatSendUri({ keyHash: bobKh, did: bobSign.did, displayName: 'Unverified name', relays: [relay] });
@@ -388,7 +370,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     getEl('new-peer-query').value = browserContactLink('https://send.sorane.dev');
     await getEl('form-new-chat').dispatch('submit');
     assert.equal(getEl('peer-name').textContent, 'Bob');
-    assert.match(getEl('peer-trust').textContent, /IdP verified/);
+    assert.match(getEl('peer-trust').textContent, /Trust on first use/);
 
     // 6. Inbox sync: paginated next_cursor, subkey-signed delegated envelope, approval sender check, ms timestamp, nested body.blob_ref, and /inbox/ack
     const aliceManifest = lastPublishedManifest;
@@ -401,7 +383,6 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     getEl('grant-ttl-hours').value = '12';
     getEl('grant-scopes').querySelectorAll = () => [{ value: 'envelope:send' }];
     await getEl('form-grant-agent').dispatch('submit');
-    await new Promise((r) => setTimeout(r, 80));
     const aliceWithAgentManifest = lastPublishedManifest;
     const bobWithAgent = await grantAgentDelegationInManifest({
       identity: { did: bobSign.did, signing: bobSign, encryption: bobEnc, manifest: bobManifestV2, relayUrl: 'https://send.sorane.dev' },
@@ -482,9 +463,10 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     });
 
     await getEl('btn-sync-inbox').dispatch('click');
-    await new Promise((r) => setTimeout(r, 150));
 
-    const afterSync = JSON.parse(mockLocalStorage.getItem('sorane_send_signal_v1'));
+    assert.equal(mockLocalStorage.getItem('sorane_send_signal_v1'), null);
+    const afterSync = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
+      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
     // Subkey-signed delegated message was opened with fetched senderManifest, nested blob_ref extracted, and ts is in ms (NOT * 1000)
     const bobMsgs = afterSync.messages[bobKh] || [];
     assert.equal(bobMsgs.length, 1);
@@ -525,7 +507,6 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
       items: [{ envelope_id: restrictedRequest.envelopeId, envelope: restrictedRequest.envelope, received_at: receivedAtMs + 3 }],
     });
     await getEl('btn-sync-inbox').dispatch('click');
-    await new Promise((r) => setTimeout(r, 150));
     const renderedButtons = getEl('messages').children.flatMap((bubble) =>
       bubble.children.flatMap((child) => child.children));
     const presentButton = renderedButtons.find((element) => element.textContent === 'ウォレットから選択して提示');
@@ -615,6 +596,22 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
       await waitFor(() => deleteButtons().length < count, 'Deletion must remove the card from the unlocked view');
     }
     assert.equal(mockLocalStorage.getItem(vaultKey), null);
+
+    // A pre-upgrade protected account has an encrypted key vault and plaintext history.
+    // Migrate the newer history without replacing the encrypted keys or exposing it at rest.
+    const legacy = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
+      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
+    delete legacy.identity.signing.privateJwk;
+    delete legacy.identity.encryption.privateJwk;
+    legacy.messages[bobKh].push({ id: 'legacy-entry', text: 'legacy confidential history' });
+    mockLocalStorage.setItem('sorane_send_signal_v1', JSON.stringify(legacy));
+    await getEl('btn-passkey-restore').dispatch('click');
+    await waitFor(() => !mockLocalStorage.getItem('sorane_send_signal_v1'), 'Legacy plaintext is deleted after the new vault is saved');
+    const migratedRaw = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
+    assert.doesNotMatch(migratedRaw, /legacy confidential history/);
+    const migrated = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(migratedRaw)));
+    assert.ok(migrated.identity.signing.privateJwk);
+    assert.equal(migrated.messages[bobKh].at(-1).text, 'legacy confidential history');
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;

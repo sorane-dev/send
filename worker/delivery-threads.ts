@@ -216,6 +216,7 @@ export async function handleDeliveryThreadRoutes(
   threadStore: DeliveryThreadStore,
   nowMs: number,
   jsonResponse: (body: unknown, status?: number) => Response,
+  restrictedIntake: (bucket: string) => Promise<boolean> = async () => false,
 ): Promise<Response | null> {
   if (url.pathname === '/api/delivery/v1/threads' && request.method === 'POST') {
     const auth = await verifyKeyChallenge();
@@ -247,6 +248,12 @@ export async function handleDeliveryThreadRoutes(
     }
     if (participants.size > MAX_THREAD_PARTICIPANTS) {
       return jsonResponse({ error: 'too_many_participants' }, 400);
+    }
+
+    for (const bucket of participants) {
+      if (bucket !== auth.bucket && await restrictedIntake(bucket)) {
+        return jsonResponse({ error: 'recipient_requires_intake_authorization' }, 403);
+      }
     }
 
     let initialMessage: DeliveryThreadMessage | undefined;
@@ -333,6 +340,9 @@ export async function handleDeliveryThreadRoutes(
       return jsonResponse({ error: 'forbidden' }, 403);
     }
 
+    if (inviteBucket && inviteBucket !== auth.bucket && await restrictedIntake(inviteBucket)) {
+      return jsonResponse({ error: 'recipient_requires_intake_authorization' }, 403);
+    }
     const nextStatus = nextStatusForMessage(existing.status, kind);
     const result = await threadStore.appendMessage({
       message: {

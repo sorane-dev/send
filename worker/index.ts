@@ -7,6 +7,9 @@ import {
   DELIVERY_INBOX_PAGE_SIZE,
   type DeliveryInboxCursor,
   dispatchDeliveryRelay,
+  isRestrictedIntake,
+  verifyKeyChallenge,
+  STREAM_AUTH_TTL_MS,
   generateRelaySigningKey,
   type RelaySigningKeyPair,
   deliveryRelayOptionsFromEnv,
@@ -14,6 +17,8 @@ import {
   type AccountBindingRecord,
   type AliasBindingRecord,
   type AuthSessionRecord,
+  canReplaceAlias,
+  selectReceipt,
   type AuthSessionStore,
   type DeliveryBlobStore,
   type DeliveryEnvelopeInput,
@@ -31,7 +36,15 @@ import type {
   DeliveryThreadStatus,
   DeliveryThreadStore,
 } from './delivery-threads';
+import { isDelegationScope } from '../protocol/agent-delegation.js';
 import type { EndpointManifest } from '../protocol/delivery-verify';
+
+interface WebSocketAuthorization {
+  authenticated: true;
+  bucket: string;
+  expiresAt: number;
+  bearer?: string;
+}
 
 export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
@@ -141,6 +154,10 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
         record_json TEXT NOT NULL
       );
     `);
+    const envelopeColumns = this.ctx.storage.sql.exec('PRAGMA table_info(delivery_envelopes)').toArray();
+    if (!envelopeColumns.some((column) => column.name === 'verified_sender')) {
+      this.ctx.storage.sql.exec('ALTER TABLE delivery_envelopes ADD COLUMN verified_sender INTEGER NOT NULL DEFAULT 0');
+    }
     this.initialized = true;
   }
 
@@ -190,17 +207,19 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return JSON.parse(String(rows[0].record_json)) as AccountBindingRecord;
   }
 
-  async bindDeliveryAlias(record: AliasBindingRecord): Promise<void> {
+  bindDeliveryAlias(record: AliasBindingRecord, previous?: AliasBindingRecord): boolean {
     this.ensureSchema();
+    if (!canReplaceAlias(this.getDeliveryAliasBinding(record.alias_key), record, previous)) return false;
     this.ctx.storage.sql.exec(
       `INSERT INTO delivery_aliases (alias_key, record_json) VALUES (?1, ?2)
        ON CONFLICT(alias_key) DO UPDATE SET record_json = excluded.record_json`,
       record.alias_key,
       JSON.stringify(record),
     );
+    return true;
   }
 
-  async getDeliveryAliasBinding(aliasKey: string): Promise<AliasBindingRecord | null> {
+  getDeliveryAliasBinding(aliasKey: string): AliasBindingRecord | null {
     this.ensureSchema();
     const rows = this.ctx.storage.sql
       .exec('SELECT record_json FROM delivery_aliases WHERE alias_key = ?1 LIMIT 1', aliasKey)
@@ -209,12 +228,8 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return JSON.parse(String(rows[0].record_json)) as AliasBindingRecord;
   }
 
-  async deleteDeliveryAliasBinding(aliasKey: string): Promise<boolean> {
-    this.ensureSchema();
-    const rows = this.ctx.storage.sql
-      .exec('SELECT 1 FROM delivery_aliases WHERE alias_key = ?1 LIMIT 1', aliasKey)
-      .toArray();
-    if (rows.length === 0) return false;
+  deleteDeliveryAliasBinding(aliasKey: string, ownerDid: string): boolean {
+    if (this.getDeliveryAliasBinding(aliasKey)?.did !== ownerDid) return false;
     this.ctx.storage.sql.exec('DELETE FROM delivery_aliases WHERE alias_key = ?1', aliasKey);
     return true;
   }
@@ -266,6 +281,17 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       if (next !== null) await this.scheduleExpiry(next);
       return;
     }
+    if (this.ctx.storage.kv.get<boolean>('webSocketHub')) {
+      let next = Infinity;
+      for (const ws of this.ctx.getWebSockets()) {
+        const auth = ws.deserializeAttachment() as WebSocketAuthorization | null;
+        if (auth?.authenticated && await this.webSocketAuthorized(ws, auth)) {
+          next = Math.min(next, auth.expiresAt);
+        }
+      }
+      if (Number.isFinite(next)) await this.scheduleExpiry(next);
+      return;
+    }
     this.ensureSchema();
     const now = Date.now();
     const sql = this.ctx.storage.sql;
@@ -315,18 +341,17 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
 
   async consumeDeliveryChallenge(nonce: string, recipientBucket: string, now: number): Promise<boolean> {
     this.ensureSchema();
-    const rows = this.ctx.storage.sql
-      .exec('SELECT recipient_bucket, expires_at FROM delivery_challenges WHERE nonce = ?1 LIMIT 1', nonce)
-      .toArray();
-    if (rows.length === 0) return false;
-    this.ctx.storage.sql.exec('DELETE FROM delivery_challenges WHERE nonce = ?1', nonce);
-    return String(rows[0].recipient_bucket) === recipientBucket && Number(rows[0].expires_at) > now;
+    return this.ctx.storage.sql.exec(
+      'DELETE FROM delivery_challenges WHERE nonce = ?1 AND recipient_bucket = ?2 AND expires_at > ?3 RETURNING nonce',
+      nonce, recipientBucket, now,
+    ).toArray().length > 0;
   }
 
   async putDeliveryEnvelopes(
     recipientBucket: string,
     items: DeliveryEnvelopeInput[],
     now: number,
+    verifiedSender: boolean,
   ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }> {
     this.ensureSchema();
     await this.scheduleExpiry(now + DEFAULT_DELIVERY_TTL_MS);
@@ -346,10 +371,17 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
         else pending.set(item.envelope_id, item);
       }
       if (count + pending.size > 256) return { accepted: [], duplicates, quotaExceeded: true };
+      if (!verifiedSender && pending.size > 0) {
+        const unverifiedCount = sql.exec<{ count: number }>(
+          'SELECT COUNT(*) AS count FROM delivery_envelopes WHERE recipient_bucket = ?1 AND verified_sender = 0',
+          recipientBucket,
+        ).one().count;
+        if (unverifiedCount + pending.size > 64) return { accepted: [], duplicates, quotaExceeded: true };
+      }
       for (const item of pending.values()) {
         sql.exec(
-          'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?1, ?2, ?3, ?4)',
-          item.envelope_id, recipientBucket, item.envelope, now,
+          'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at, verified_sender) VALUES (?1, ?2, ?3, ?4, ?5)',
+          item.envelope_id, recipientBucket, item.envelope, now, verifiedSender ? 1 : 0,
         );
       }
       return { accepted: Array.from(pending.keys()), duplicates };
@@ -372,6 +404,14 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       envelope: String(row.envelope),
       received_at: Number(row.received_at),
     }));
+  }
+
+  hasDeliveryEnvelope(recipientBucket: string, envelopeId: string): boolean {
+    this.ensureSchema();
+    return this.ctx.storage.sql.exec(
+      'SELECT 1 FROM delivery_envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2',
+      recipientBucket, envelopeId,
+    ).toArray().length > 0;
   }
 
   async ackDeliveryEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<string[]> {
@@ -644,9 +684,10 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     patch: Partial<Omit<DeliveryReceiptRecord, 'envelope_id'>> & { recipient_bucket: string; updated_at: number },
   ): Promise<DeliveryReceiptRecord> {
     this.ensureSchema();
-    const existing = this.getDeliveryReceipt(envelopeId);
+    const existing = this.getDeliveryReceipt(envelopeId, patch.recipient_bucket);
     if (existing && (existing.recipient_bucket !== patch.recipient_bucket
-      || (patch.submission_receipt && existing.submission_receipt))) return existing;
+      || (patch.submission_receipt && existing.submission_receipt)
+      || (patch.delivery_receipt && existing.delivery_receipt))) return existing;
     const merged: DeliveryReceiptRecord = {
       envelope_id: envelopeId,
       recipient_bucket: patch.recipient_bucket,
@@ -659,20 +700,27 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     this.ctx.storage.sql.exec(
       `INSERT INTO delivery_receipts (envelope_id, recipient_bucket, record_json) VALUES (?1, ?2, ?3)
        ON CONFLICT(envelope_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json`,
-      envelopeId,
+      `${envelopeId}:${merged.recipient_bucket}`,
       merged.recipient_bucket,
       JSON.stringify(merged),
     );
     return merged;
   }
 
-  getDeliveryReceipt(envelopeId: string): DeliveryReceiptRecord | null {
+  getDeliveryReceipt(envelopeId: string, recipientBucket?: string, callerBucket?: string): DeliveryReceiptRecord | null {
     this.ensureSchema();
-    const rows = this.ctx.storage.sql
-      .exec('SELECT record_json FROM delivery_receipts WHERE envelope_id = ?1 LIMIT 1', envelopeId)
-      .toArray();
-    if (rows.length === 0) return null;
-    return JSON.parse(String(rows[0].record_json)) as DeliveryReceiptRecord;
+    const sql = this.ctx.storage.sql;
+    const records = recipientBucket
+      ? sql.exec('SELECT record_json FROM delivery_receipts WHERE envelope_id IN (?1, ?2) ORDER BY envelope_id DESC',
+        envelopeId, `${envelopeId}:${recipientBucket}`).toArray()
+      : sql.exec('SELECT record_json FROM delivery_receipts WHERE envelope_id = ?1 OR envelope_id GLOB ?2 ORDER BY envelope_id DESC',
+        envelopeId, `${envelopeId}:*`).toArray();
+    const byRecipient = new Map<string, DeliveryReceiptRecord>();
+    for (const row of records) {
+      const record = JSON.parse(String(row.record_json)) as DeliveryReceiptRecord;
+      if (!byRecipient.has(record.recipient_bucket)) byRecipient.set(record.recipient_bucket, record);
+    }
+    return selectReceipt(Array.from(byRecipient.values()), recipientBucket, callerBucket);
   }
 
   putDeliverySession(token: string, record: AuthSessionRecord, nowMs: number): void {
@@ -682,7 +730,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       `INSERT INTO delivery_sessions (token, record_json, expires_at) VALUES (?1, ?2, ?3)
        ON CONFLICT(token) DO UPDATE SET record_json = excluded.record_json, expires_at = excluded.expires_at`,
       token,
-      JSON.stringify(record),
+      JSON.stringify({ ...record, scopes: record.scopes && Array.from(record.scopes) }),
       record.expiresAt,
     );
   }
@@ -698,7 +746,14 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       this.ctx.storage.sql.exec('DELETE FROM delivery_sessions WHERE token = ?1', token);
       return null;
     }
-    return JSON.parse(String(rows[0].record_json)) as AuthSessionRecord;
+    const { scopes, ...record } = JSON.parse(String(rows[0].record_json)) as Omit<AuthSessionRecord, 'scopes'> & {
+      scopes?: unknown;
+    };
+    if (record.delegated && (!Array.isArray(scopes) || !scopes.length || !scopes.every(isDelegationScope))) {
+      this.deleteDeliverySession(token);
+      return null;
+    }
+    return { ...record, ...(Array.isArray(scopes) ? { scopes: new Set(scopes) } : {}) };
   }
 
   deleteDeliverySession(token: string): void {
@@ -727,34 +782,44 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
     const rawAuth = request.headers.get('x-ws-auth');
     const auth = rawAuth
-      ? (JSON.parse(rawAuth) as { did: string; bucket: string; delegated?: boolean; scopes?: string[] })
+      ? (JSON.parse(rawAuth) as { bucket: string; expiresAt: number })
       : null;
+    const authorization = request.headers.get('authorization');
+    const bearer = authorization?.startsWith('Bearer sdd_sess_') ? authorization : undefined;
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(
-      auth
-        ? {
-            authenticated: true,
-            did: auth.did,
-            bucket: auth.bucket,
-            delegated: Boolean(auth.delegated),
-            scopes: Array.isArray(auth.scopes) ? auth.scopes : undefined,
-          }
-        : { authenticated: false },
-    );
+    this.ctx.storage.kv.put('webSocketHub', true);
+    if (auth) {
+      const expiresAt = auth.expiresAt;
+      server.serializeAttachment({
+        authenticated: true, bucket: auth.bucket, expiresAt, bearer,
+      } satisfies WebSocketAuthorization);
+      await this.scheduleExpiry(expiresAt);
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  private async webSocketAuthorized(ws: WebSocket, authorization: WebSocketAuthorization, send = false): Promise<boolean> {
+    if (Number.isFinite(authorization.expiresAt) && Date.now() < authorization.expiresAt) {
+      if (!authorization.bearer) return true;
+      const request = new Request('https://relay.invalid/api/delivery/v1/inbox/stream', {
+        headers: { authorization: authorization.bearer },
+      });
+      const fresh = await verifyKeyChallenge(request, createDurableDeliveryStore(this.env.DELIVERY_RELAY),
+        Date.now(), createDurableSessionStore(this.env.DELIVERY_RELAY));
+      if (fresh.ok && fresh.bucket === authorization.bucket
+        && (!fresh.delegated || (fresh.scopes.has('inbox:read') && (!send || fresh.scopes.has('envelope:send'))))) {
+        return true;
+      }
+    }
+    ws.close(4003, 'stream_authorization_expired');
+    return false;
+  }
+
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const att = (ws.deserializeAttachment() as {
-      authenticated?: boolean;
-      did?: string;
-      bucket?: string;
-      delegated?: boolean;
-      scopes?: string[];
-    } | null) ?? {};
-    if (!att.authenticated) {
+    const att = ws.deserializeAttachment() as WebSocketAuthorization | null;
+    if (!att?.authenticated) {
       if (typeof message !== 'string') {
         ws.close(4001, 'expected_auth_frame');
         return;
@@ -776,7 +841,11 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
           ws.close(4001, 'unauthorized');
           return;
         }
-        ws.serializeAttachment({ authenticated: true, did: check.did, bucket: check.bucket, delegated: false });
+        const expiresAt = Date.now() + STREAM_AUTH_TTL_MS;
+        ws.serializeAttachment({
+          authenticated: true, bucket: check.bucket, expiresAt,
+        } satisfies WebSocketAuthorization);
+        await this.scheduleExpiry(expiresAt);
         ws.send(JSON.stringify({ type: 'auth_ok', bucket: check.bucket }));
       } catch {
         ws.close(4001, 'unauthorized');
@@ -784,16 +853,15 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       return;
     }
 
+    if (!await this.webSocketAuthorized(ws, att, message instanceof ArrayBuffer)) return;
     if (!(message instanceof ArrayBuffer)) return;
-    if (att.delegated && !(Array.isArray(att.scopes) && att.scopes.includes('envelope:send'))) {
-      ws.close(4003, 'insufficient_delegation_scope');
-      return;
-    }
     if (message.byteLength <= 32 || message.byteLength > 32 + MAX_COSE_BINARY_BYTES) {
       return;
     }
     const view = new Uint8Array(message);
     const recipientBucket = Array.from(view.subarray(0, 32), (b) => b.toString(16).padStart(2, '0')).join('');
+    const manifest = await createDurableDeliveryStore(this.env.DELIVERY_RELAY).getManifest(recipientBucket);
+    if (isRestrictedIntake(manifest)) return;
     const coseBuf = message.slice(32);
     await this.forwardEphemeralCose(recipientBucket, coseBuf);
   }
@@ -805,8 +873,8 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   async forwardEphemeralCose(recipientBucket: string, coseBytes: ArrayBuffer): Promise<number> {
     let sent = 0;
     for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment() as { authenticated?: boolean; bucket?: string } | null;
-      if (att?.authenticated && att.bucket === recipientBucket) {
+      const att = ws.deserializeAttachment() as WebSocketAuthorization | null;
+      if (att?.authenticated && att.bucket === recipientBucket && await this.webSocketAuthorized(ws, att)) {
         try {
           ws.send(coseBytes);
           sent++;
@@ -868,14 +936,14 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
     getAccountBinding(subject) {
       return accountStub(subject).getDeliveryAccountBinding(subject);
     },
-    bindAlias(record) {
-      return aliasStub(record.alias_key).bindDeliveryAlias(record);
+    bindAlias(record, previous) {
+      return aliasStub(record.alias_key).bindDeliveryAlias(record, previous);
     },
     getAliasBinding(aliasKey) {
       return aliasStub(aliasKey).getDeliveryAliasBinding(aliasKey);
     },
-    deleteAliasBinding(aliasKey) {
-      return aliasStub(aliasKey).deleteDeliveryAliasBinding(aliasKey);
+    deleteAliasBinding(aliasKey, ownerDid) {
+      return aliasStub(aliasKey).deleteDeliveryAliasBinding(aliasKey, ownerDid);
     },
     putChallenge(nonce, recipientBucket, expiresAt) {
       return bucketStub(recipientBucket).putDeliveryChallenge(nonce, recipientBucket, expiresAt);
@@ -883,11 +951,14 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
     consumeChallenge(nonce, recipientBucket, now) {
       return bucketStub(recipientBucket).consumeDeliveryChallenge(nonce, recipientBucket, now);
     },
-    putEnvelopes(recipientBucket, items, now) {
-      return bucketStub(recipientBucket).putDeliveryEnvelopes(recipientBucket, items, now);
+    putEnvelopes(recipientBucket, items, now, verifiedSender = false) {
+      return bucketStub(recipientBucket).putDeliveryEnvelopes(recipientBucket, items, now, verifiedSender);
     },
     listInbox(recipientBucket, since, cursor) {
       return bucketStub(recipientBucket).listDeliveryInbox(recipientBucket, since, cursor);
+    },
+    hasEnvelope(recipientBucket, envelopeId) {
+      return bucketStub(recipientBucket).hasDeliveryEnvelope(recipientBucket, envelopeId);
     },
     ackEnvelopes(recipientBucket, envelopeIds) {
       return bucketStub(recipientBucket).ackDeliveryEnvelopes(recipientBucket, envelopeIds);
@@ -1121,8 +1192,8 @@ export function createDurableReceiptStore(
     upsertReceipt(envelopeId, patch) {
       return receiptStub(envelopeId).upsertDeliveryReceipt(envelopeId, patch);
     },
-    getReceipts(envelopeId) {
-      return receiptStub(envelopeId).getDeliveryReceipt(envelopeId);
+    getReceipts(envelopeId, recipientBucket, callerBucket) {
+      return receiptStub(envelopeId).getDeliveryReceipt(envelopeId, recipientBucket, callerBucket);
     },
   };
 }

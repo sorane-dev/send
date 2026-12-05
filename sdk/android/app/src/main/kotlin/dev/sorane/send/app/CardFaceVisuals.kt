@@ -441,21 +441,21 @@ private fun PassportCardFace(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "JAPAN PASSPORT / 日本国旅券",
+                    text = "電子旅券 / PASSPORT",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.ExtraBold,
                     color = Color(0xFF881337),
                 )
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFF15803D).copy(alpha = 0.14f),
+                    color = Color(0xFF655A50).copy(alpha = 0.14f),
                 ) {
                     Text(
-                        text = "DG1/SOD 署名証跡あり",
+                        text = "ローカル控え・未検証",
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color(0xFF15803D),
+                        color = Color(0xFF655A50),
                     )
                 }
             }
@@ -498,7 +498,7 @@ private fun PassportCardFace(
         ) {
             Column {
                 Text(
-                    text = "JAPAN PASSPORT",
+                    text = "PASSPORT",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.5.sp,

@@ -17,6 +17,8 @@ import {
   type AccountBindingRecord,
   type AliasBindingRecord,
   type AuthSessionRecord,
+  canReplaceAlias,
+  selectReceipt,
   type AuthSessionStore,
   type DeliveryBlobMeta,
   type DeliveryBlobStore,
@@ -462,14 +464,13 @@ export function createKvRelayBundle(
       return item ? (JSON.parse(item.value) as AccountBindingRecord) : null;
     },
 
-    async bindAlias(record) {
+    async bindAlias(record, previous) {
       const pk = `alias#${encodeKeySegment(record.alias_key)}`;
       const now = clock();
       for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
         const existing = await kv.get(pk, '_', now);
-        if (await kv.compareAndSwap(pk, '_', existing?.rev ?? 0, JSON.stringify(record), now)) {
-          return;
-        }
+        if (!canReplaceAlias(existing ? JSON.parse(existing.value) : null, record, previous)) return false;
+        if (await kv.compareAndSwap(pk, '_', existing?.rev ?? 0, JSON.stringify(record), now)) return true;
       }
       throw new Error('Concurrent alias bind exceeded retries');
     },
@@ -479,8 +480,10 @@ export function createKvRelayBundle(
       return item ? (JSON.parse(item.value) as AliasBindingRecord) : null;
     },
 
-    async deleteAliasBinding(aliasKey) {
-      return kv.delete(`alias#${encodeKeySegment(aliasKey)}`, '_');
+    async deleteAliasBinding(aliasKey, ownerDid) {
+      const pk = `alias#${encodeKeySegment(aliasKey)}`;
+      const item = await kv.get(pk, '_', clock());
+      return !!item && JSON.parse(item.value).did === ownerDid && await kv.deleteIfRev(pk, '_', item.rev);
     },
 
     async putChallenge(nonce, recipientBucket, expiresAt) {
@@ -502,10 +505,12 @@ export function createKvRelayBundle(
     },
 
     async consumeChallenge(nonce, recipientBucket, now) {
-      const item = await kv.getAndDelete(`chal#${nonce}`, '_', now);
+      const pk = `chal#${nonce}`;
+      const item = await kv.get(pk, '_', now);
       if (!item) return false;
       const data = JSON.parse(item.value) as { bucket?: string; expires_at?: number };
-      return data.bucket === recipientBucket && Number(data.expires_at ?? 0) > now;
+      return data.bucket === recipientBucket && Number(data.expires_at ?? 0) > now
+        && await kv.deleteIfRev(pk, '_', item.rev);
     },
 
     async putEnvelopes(recipientBucket, items, now) {
@@ -670,6 +675,12 @@ export function createKvRelayBundle(
         if (item) out.push(item);
       }
       return out;
+    },
+
+    async hasEnvelope(recipientBucket, envelopeId) {
+      const now = clock();
+      const index = await kv.get(`envid#${recipientBucket}#${envelopeId}`, '_', now);
+      return !!index && !!await kv.get(`inbox#${recipientBucket}`, (JSON.parse(index.value) as StoredEnvIdRecord).sk, now);
     },
 
     async ackEnvelopes(recipientBucket, envelopeIds) {
@@ -961,12 +972,16 @@ export function createKvRelayBundle(
       const pk = `rcpt#${envelopeId}`;
       const now = clock();
       for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
-        const item = await kv.get(pk, '_', now);
-        const existing = item ? (JSON.parse(item.value) as DeliveryReceiptRecord) : null;
+        const item = await kv.get(pk, patch.recipient_bucket, now);
+        const legacy = !item ? await kv.get(pk, '_', now) : null;
+        const row = item ?? legacy;
+        const parsed = row ? (JSON.parse(row.value) as DeliveryReceiptRecord) : null;
+        const existing = parsed?.recipient_bucket === patch.recipient_bucket ? parsed : null;
         if (
           existing
           && (existing.recipient_bucket !== patch.recipient_bucket
-            || (patch.submission_receipt && existing.submission_receipt))
+            || (patch.submission_receipt && existing.submission_receipt)
+            || (patch.delivery_receipt && existing.delivery_receipt))
         ) {
           return existing;
         }
@@ -987,16 +1002,33 @@ export function createKvRelayBundle(
             : {}),
           updated_at: patch.updated_at,
         };
-        if (await kv.compareAndSwap(pk, '_', item?.rev ?? 0, JSON.stringify(merged), now)) {
+        if (await kv.compareAndSwap(pk, patch.recipient_bucket, item?.rev ?? 0, JSON.stringify(merged), now)) {
           return merged;
         }
       }
       throw new Error('Concurrent receipt upsert exceeded retries');
     },
 
-    async getReceipts(envelopeId) {
-      const item = await kv.get(`rcpt#${envelopeId}`, '_', clock());
-      return item ? (JSON.parse(item.value) as DeliveryReceiptRecord) : null;
+    async getReceipts(envelopeId, recipientBucket, callerBucket) {
+      const pk = `rcpt#${envelopeId}`;
+      const now = clock();
+      const legacy = await kv.get(pk, '_', now);
+      if (!recipientBucket && callerBucket) {
+        const own = await kv.get(pk, callerBucket, now) ?? legacy;
+        if (own) {
+          const record = JSON.parse(own.value) as DeliveryReceiptRecord;
+          if (record.recipient_bucket === callerBucket) return record;
+        }
+      }
+      const list = recipientBucket
+        ? [await kv.get(pk, recipientBucket, now), legacy].filter((row) => row !== null)
+        : await kv.queryRange(pk, { ascending: false, limit: 256 }, now);
+      const records = new Map<string, DeliveryReceiptRecord>();
+      for (const row of list) {
+        const receipt = JSON.parse(row.value) as DeliveryReceiptRecord;
+        if (!records.has(receipt.recipient_bucket) || row.sk !== '_') records.set(receipt.recipient_bucket, receipt);
+      }
+      return selectReceipt(Array.from(records.values()), recipientBucket, callerBucket);
     },
   };
 

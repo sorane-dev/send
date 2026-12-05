@@ -273,6 +273,7 @@ struct ParsedServerConfig {
     rate_limit_per_min: u32,
     trust_proxy: bool,
     oidc_audience: Option<String>,
+    oidc_issuers: std::collections::HashMap<String, Vec<String>>,
     blind_read_token: Option<String>,
     notification_hosts: std::collections::HashSet<String>,
 }
@@ -321,6 +322,9 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
     let oidc_audience = get("OIDC_AUDIENCE")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let oidc_issuers = get("OIDC_TRUSTED_ISSUERS")
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default();
     let maintenance_auth_token = get("MAINTENANCE_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
     let blind_read_token = get("DELIVERY_BLIND_READ_TOKEN")
         .filter(|s| !s.trim().is_empty())
@@ -347,6 +351,7 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         rate_limit_per_min,
         trust_proxy,
         oidc_audience,
+        oidc_issuers,
         blind_read_token,
         notification_hosts,
     }
@@ -396,6 +401,7 @@ fn build_app_state_and_options(
         trusted_issuer_jwks: cfg.trusted_issuer_jwks,
         allowed_git_hosts: cfg.allowed_git_hosts,
         oidc_audience: cfg.oidc_audience,
+        oidc_issuers: cfg.oidc_issuers,
         rate_limit_per_min: cfg.rate_limit_per_min,
         trust_proxy: cfg.trust_proxy,
         ..RouterOptions::default()

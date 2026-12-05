@@ -767,16 +767,16 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         bucket: &KeyHash,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let Some(item) = self
-            .kv
-            .get_and_delete(&format!("chal#{nonce}"), "_", now_ms)
-            .await?
-        else {
+        let pk = format!("chal#{nonce}");
+        let Some(item) = self.kv.get(&pk, "_", now_ms).await? else {
             return Ok(false);
         };
         let ch: StoredChallenge =
             serde_json::from_str(&item.value).map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(ch.bucket == bucket.0.to_hex() && ch.expires_at > now_ms)
+        if ch.bucket != bucket.0.to_hex() || ch.expires_at <= now_ms {
+            return Ok(false);
+        }
+        self.kv.delete_if_rev(&pk, "_", item.rev).await
     }
 
     async fn put_session(
@@ -1155,6 +1155,33 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
             });
         }
         Ok(out)
+    }
+
+    async fn has_envelope(
+        &self,
+        bucket: &KeyHash,
+        envelope: &EnvelopeId,
+    ) -> Result<bool, StoreError> {
+        let now = current_time_ms();
+        let bucket_hex = bucket.0.to_hex();
+        let Some(index) = self
+            .kv
+            .get(
+                &format!("envid#{bucket_hex}#{}", envelope.0.to_hex()),
+                "_",
+                now,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let index: StoredEnvId =
+            serde_json::from_str(&index.value).map_err(|e| StoreError::Internal(e.to_string()))?;
+        Ok(self
+            .kv
+            .get(&format!("inbox#{bucket_hex}"), &index.sk, now)
+            .await?
+            .is_some())
     }
 
     async fn ack_envelopes(
@@ -1574,13 +1601,21 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
     ) -> Result<DeliveryReceiptRecord, StoreError> {
         let pk = format!("rcpt#{}", envelope_id.0.to_hex());
         let now_ms = current_time_ms();
+        let sk = recipient_bucket.0.to_hex();
         for _ in 0..CAS_MAX_ATTEMPTS {
-            let item = self.kv.get(&pk, "_", now_ms).await?;
+            let item = self.kv.get(&pk, &sk, now_ms).await?;
+            let legacy = if item.is_none() {
+                self.kv.get(&pk, "_", now_ms).await?
+            } else {
+                None
+            };
             let existing: Option<DeliveryReceiptRecord> = item
                 .as_ref()
+                .or(legacy.as_ref())
                 .map(|i| serde_json::from_str(&i.value))
                 .transpose()
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let existing = existing.filter(|record| record.recipient_bucket == recipient_bucket);
             if existing.as_ref().is_some_and(|record| {
                 record.recipient_bucket != recipient_bucket
                     || (record.submission_receipt.is_some() && submission_receipt.is_some())
@@ -1602,9 +1637,10 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 submission_receipt: submission_receipt
                     .clone()
                     .or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
-                delivery_receipt: delivery_receipt
-                    .clone()
-                    .or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
+                delivery_receipt: existing
+                    .as_ref()
+                    .and_then(|e| e.delivery_receipt.clone())
+                    .or_else(|| delivery_receipt.clone()),
                 recipient_receipt: recipient_receipt
                     .clone()
                     .or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
@@ -1614,7 +1650,7 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
                 serde_json::to_string(&merged).map_err(|e| StoreError::Internal(e.to_string()))?;
             if self
                 .kv
-                .compare_and_swap(&pk, "_", item.map_or(0, |i| i.rev), &json, now_ms, None)
+                .compare_and_swap(&pk, &sk, item.map_or(0, |i| i.rev), &json, now_ms, None)
                 .await?
             {
                 return Ok(merged);
@@ -1629,20 +1665,44 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         &self,
         envelope_id: &EnvelopeId,
     ) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
-        let Some(item) = self
-            .kv
-            .get(
-                &format!("rcpt#{}", envelope_id.0.to_hex()),
-                "_",
-                current_time_ms(),
-            )
+        Ok(self
+            .list_receipts(envelope_id, None)
             .await?
-        else {
-            return Ok(None);
+            .into_iter()
+            .next())
+    }
+
+    async fn list_receipts(
+        &self,
+        envelope_id: &EnvelopeId,
+        recipient: Option<KeyHash>,
+    ) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
+        let pk = format!("rcpt#{}", envelope_id.0.to_hex());
+        let now = current_time_ms();
+        let rows = if let Some(bucket) = recipient {
+            [
+                self.kv.get(&pk, "_", now).await?,
+                self.kv.get(&pk, &bucket.0.to_hex(), now).await?,
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            self.kv
+                .query_range(&pk, &KvRangeOptions::ascending(256), now)
+                .await?
         };
-        serde_json::from_str(&item.value)
-            .map(Some)
-            .map_err(|e| StoreError::Internal(e.to_string()))
+        let mut records = HashMap::new();
+        for row in rows {
+            let record: DeliveryReceiptRecord = serde_json::from_str(&row.value)
+                .map_err(|error| StoreError::Internal(error.to_string()))?;
+            if recipient.is_none_or(|bucket| record.recipient_bucket == bucket)
+                && (row.sk != "_" || !records.contains_key(&record.recipient_bucket))
+            {
+                records.insert(record.recipient_bucket, record);
+            }
+        }
+        Ok(records.into_values().collect())
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
@@ -1655,7 +1715,7 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
             if let Some(ref existing_item) = item {
                 let existing: AliasBindingRecord = serde_json::from_str(&existing_item.value)
                     .map_err(|e| StoreError::Internal(e.to_string()))?;
-                if existing.did != record.did {
+                if !crate::store::can_replace_alias(&existing, &record) {
                     return Ok(AliasBindOutcome::Conflict {
                         existing_did: existing.did,
                     });
@@ -1672,6 +1732,31 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
         Err(StoreError::Internal(
             "concurrent alias bind exceeded retries".into(),
         ))
+    }
+
+    async fn replace_alias_if_current(
+        &self,
+        previous: &AliasBindingRecord,
+        next: AliasBindingRecord,
+    ) -> Result<bool, StoreError> {
+        if previous.alias_key != next.alias_key {
+            return Ok(false);
+        }
+        let pk = format!("alias#{}", encode_key_segment(&previous.alias_key));
+        let now = current_time_ms();
+        let Some(item) = self.kv.get(&pk, "_", now).await? else {
+            return Ok(false);
+        };
+        let current: AliasBindingRecord = serde_json::from_str(&item.value)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        if &current != previous {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(&next)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        self.kv
+            .compare_and_swap(&pk, "_", item.rev, &json, now, None)
+            .await
     }
 
     async fn force_bind_alias(

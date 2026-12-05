@@ -155,7 +155,7 @@ test('verifyOidcIdToken verifies Google, gBizID, digital-auth, and generic OIDC 
     { alg: 'ES256', kid: 'ec-k1' },
     {
       iss: 'accounts.google.com',
-      aud: ['other', 'client-google'],
+      aud: ['client-google'],
       exp: nowSec + 300,
       sub: 'g-sub-2',
       email: 'bob@gmail.com',
@@ -236,7 +236,7 @@ test('verifyOidcIdToken verifies Google, gBizID, digital-auth, and generic OIDC 
     jwks,
     nowSec,
   });
-  assert.equal(daVerified.subject, 'digital-auth:sub:da-user-99');
+  assert.equal(daVerified.subject.split(':')[3], Buffer.from('da-user-99').toString('base64url'));
   assert.equal(daVerified.username, 'da-user-99');
   assert.equal(daVerified.displayName, 'da-user-99');
 

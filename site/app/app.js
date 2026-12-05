@@ -25,6 +25,7 @@ import {
   isWebAuthnSupported,
   parseSendUri,
   resolveWebFingerAcct,
+  unlockVaultSession,
   unwrapVaultWithPassphrase,
   unwrapVaultWithPrfSecret,
   wrapVaultWithPassphrase,
@@ -106,44 +107,53 @@ function toast(msg, kind = 'ok') {
   toast._t = setTimeout(() => el.classList.add('hidden'), 3800);
 }
 
-function serializeIdentityForStorage(identity) {
-  if (!identity) return null;
-  if (!identity.passkeyProtected) return identity;
-  const stripPrivate = (keyObj) => {
-    if (!keyObj || typeof keyObj !== 'object') return keyObj;
-    const { privateJwk: _priv, ...rest } = keyObj;
-    return rest;
-  };
-  return {
-    ...identity,
-    passkeyProtected: true,
-    signing: stripPrivate(identity.signing),
-    encryption: stripPrivate(identity.encryption),
-  };
-}
+let vaultSession = null;
+let vaultWrites = Promise.resolve();
 
-function saveState() {
-  localStorage.setItem(STORAGE_STATE, JSON.stringify({
-    identity: serializeIdentityForStorage(state.identity),
+function snapshot() {
+  return {
+    identity: state.identity,
     contacts: state.contacts,
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
-  }));
+  };
+}
+
+function writeVault(payload, session) {
+  const serialized = JSON.stringify(payload);
+  const write = vaultWrites.catch(() => {}).then(async () => {
+    const sealed = await session.seal(serialized);
+    localStorage.setItem(STORAGE_VAULT, JSON.stringify(sealed));
+    localStorage.removeItem(STORAGE_STATE);
+  });
+  vaultWrites = write;
+  return write;
+}
+
+function saveState() {
+  const write = vaultSession
+    ? writeVault(snapshot(), vaultSession)
+    : Promise.reject(new Error('Unlock the local vault to save changes.'));
+  write.catch((error) => toast(error.message, 'err'));
+  return write;
+}
+
+function readLegacyState() {
+  const raw = localStorage.getItem(STORAGE_STATE);
+  if (!raw) return null;
+  const parsed = JSON.parse(raw);
+  return parsed?.identity?.did ? parsed : null;
+}
+
+function applySnapshot(parsed) {
+  state.identity = parsed.identity;
+  state.contacts = parsed.contacts || {};
+  state.messages = parsed.messages || {};
+  state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
+  state.activePeer = null;
 }
 
 function loadState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_STATE);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      state.identity = parsed.identity || null;
-      state.contacts = parsed.contacts || {};
-      state.messages = parsed.messages || {};
-      state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
-    }
-  } catch {
-    state.identity = null;
-  }
   try {
     const idxRaw = localStorage.getItem(STORAGE_WALLET_INDEX);
     state.walletIndex = idxRaw && localStorage.getItem(STORAGE_WALLET_VAULT) ? JSON.parse(idxRaw) : [];
@@ -221,6 +231,10 @@ function renderShell() {
     $('btn-start').textContent = pending ? 'Create keys and open chat' : 'Get started';
     $('onboarding').classList.remove('hidden');
     $('app-shell').classList.add('hidden');
+    const storedVault = localStorage.getItem(STORAGE_VAULT);
+    $('btn-start').disabled = Boolean(storedVault);
+    $('btn-onboard-passkey').textContent = storedVault ? 'Unlock local account' : 'Restore account with a passkey';
+    if (!storedVault && localStorage.getItem(STORAGE_STATE)) $('btn-start').textContent = 'Protect and migrate this account';
     return;
   }
   $('onboarding').classList.add('hidden');
@@ -303,12 +317,6 @@ function renderChatList() {
 
 function formatPeerTrustBadge(peer) {
   const seqSuffix = typeof peer.manifestSeq === 'number' ? ` · seq ${peer.manifestSeq}` : '';
-  if (peer.trustLevel === 'vc_attested') {
-    return { text: `✓ VC attested · TOFU pinned${seqSuffix}`, className: 'trust-pill trust-verified' };
-  }
-  if (peer.trustLevel === 'idp_verified') {
-    return { text: `✓ IdP verified · TOFU pinned${seqSuffix}`, className: 'trust-pill trust-verified' };
-  }
   if (peer.manifest) {
     return {
       text: peer.tofuPinned ? `🔒 Trust on first use (pinned${seqSuffix})` : `🔒 Trust on first use${seqSuffix}`,
@@ -480,6 +488,15 @@ function openChat(keyHash) {
 }
 
 async function startNewAccount() {
+  if (localStorage.getItem(STORAGE_VAULT)) throw new Error('Unlock the existing account.');
+  const legacy = readLegacyState();
+  if (legacy) {
+    await initializeVault(legacy);
+    renderShell();
+    toast('Account and history migrated to the encrypted vault');
+    showPendingContact();
+    return;
+  }
   const displayName = $('onboard-name').value.trim() || 'Sorane User';
   const relayUrl = DEFAULT_PUBLIC_RELAY_URL;
   const signing = await generateSigningKeyPair();
@@ -500,8 +517,7 @@ async function startNewAccount() {
     seq: 1,
   });
 
-  state.identity = { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected: false };
-  saveState();
+  await initializeVault({ identity: { displayName, relayUrl, signing, encryption, did, keyHash, manifest } });
 
   try {
     await publishManifest(state.identity);
@@ -611,10 +627,7 @@ async function verifyWellKnownDescriptor(descriptor) {
       return false;
     }
   });
-  const trustLevel = descriptor.trust_level === 'vc_attested' || descriptor.trust_level === 'idp_verified'
-    ? descriptor.trust_level
-    : 'self_asserted';
-  return { did, keyHash, relays, manifest, trustLevel };
+  return { did, keyHash, relays, manifest, trustLevel: 'self_asserted' };
 }
 
 function parseBrowserContactLink(value) {
@@ -1255,7 +1268,8 @@ async function syncInbox(quiet = false) {
     }
   }
   if (state.identity !== identity) return;
-  saveState();
+  await saveState();
+  if (state.identity !== identity) return;
   if (processedIds.length > 0) {
     try {
       await ackProcessedEnvelopes(apiBase, processedIds);
@@ -1293,9 +1307,9 @@ async function verifyPrincipalPresenceIfPasskeyProtected() {
       throw new Error('Passkey vault has an unsupported key derivation format');
     }
     try {
-      const res = await evaluatePasskeyPrf(envelope.credentialId);
-      const plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
-      const parsed = JSON.parse(plaintext);
+      const session = await unlockEnvelope(envelope);
+      const parsed = JSON.parse(await session.open());
+      if (parsed?.identity?.did !== state.identity?.did) throw new Error('Vault identity mismatch');
       if (parsed?.identity?.signing?.privateJwk && state.identity && !state.identity.signing?.privateJwk) {
         state.identity.signing = parsed.identity.signing;
       }
@@ -1467,7 +1481,7 @@ async function handleGrantAgent(e) {
   });
 
   state.identity.manifest = granted.manifest;
-  saveState();
+  await saveState();
   renderAgentManagement();
 
   $('delegation-digest-out').textContent = granted.delegationDigest;
@@ -1491,7 +1505,7 @@ async function handleRevokeAgent(signingKeyId) {
     signingKeyIdOrActorDid: signingKeyId,
   });
   state.identity.manifest = revoked.manifest;
-  saveState();
+  await saveState();
   renderAgentManagement();
   try {
     await publishManifest(state.identity);
@@ -1579,52 +1593,86 @@ function handleRejectRequest(requestId) {
   toast(`Rejected approval request ${requestId}`);
 }
 
-async function protectWithPasskey() {
-  if (!state.identity) return;
-  ensureUnlockedPrivateKeys();
-  const identityForVault = { ...state.identity, passkeyProtected: true };
-  const payload = JSON.stringify({
-    identity: identityForVault,
-    contacts: state.contacts,
-    messages: state.messages,
-    pendingApprovals: state.pendingApprovals,
-  });
-  const created = await createPasskeyWithPrf(state.identity.displayName);
-  if (!created.prfSupported || !created.prfSecret) {
-    throw new Error('Passkey PRF is unavailable on this device or browser. Use the backup option below.');
+async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase').value) {
+  if (passphrase && passphrase.length < 12) throw new Error('Use a vault passphrase of at least 12 characters.');
+  if (!parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
+    throw new Error('The account is missing private keys. Restore an encrypted backup.');
   }
-  const wrapped = await wrapVaultWithPrfSecret(created.prfSecret, payload, {
-    credentialId: created.credentialId,
-    rpId: location.hostname,
-  });
-  localStorage.setItem(STORAGE_VAULT, JSON.stringify(wrapped));
-  state.identity.passkeyProtected = true;
-  // Strip plaintext privateJwk from STORAGE_STATE while keeping unlocked keys only in RAM for this session
-  saveState();
-  toast('Keys protected by your passkey');
+  const payload = { ...parsed, identity: { ...parsed.identity, passkeyProtected: !passphrase } };
+  const serialized = JSON.stringify(payload);
+  let envelope;
+  let session;
+  if (passphrase) {
+    envelope = await wrapVaultWithPassphrase(passphrase, serialized);
+    session = await unlockVaultSession(envelope, passphrase);
+  } else {
+    const credential = await createPasskeyWithPrf(payload.identity.displayName);
+    if (!credential.prfSupported || !credential.prfSecret) {
+      throw new Error('Passkey PRF is unavailable. Enter a vault passphrase and try again.');
+    }
+    try {
+      envelope = await wrapVaultWithPrfSecret(credential.prfSecret, serialized, {
+        credentialId: credential.credentialId, rpId: location.hostname,
+      });
+      session = await unlockVaultSession(envelope, credential.prfSecret);
+    } finally {
+      credential.prfSecret.fill(0);
+    }
+  }
+  await writeVault(payload, session);
+  vaultSession = session;
+  applySnapshot(payload);
+  $('onboard-vault-passphrase').value = '';
+}
+
+async function protectWithPasskey() {
+  ensureUnlockedPrivateKeys();
+  await initializeVault(snapshot(), '');
+  toast('Keys and history protected by your passkey');
+}
+
+async function unlockEnvelope(envelope, passphrase) {
+  if (envelope.kdf === 'pbkdf2-sha256') {
+    if (!passphrase) throw new Error('Enter the vault passphrase.');
+    return unlockVaultSession(envelope, passphrase);
+  }
+  if (envelope.kdf !== 'webauthn-prf-hkdf-sha256') throw new Error('Unsupported vault protection');
+  const res = await evaluatePasskeyPrf(envelope.credentialId);
+  try {
+    return await unlockVaultSession(envelope, res.prfSecret);
+  } finally {
+    res.prfSecret.fill(0);
+  }
 }
 
 async function restoreWithPasskey() {
   const raw = localStorage.getItem(STORAGE_VAULT);
-  const envelope = raw ? JSON.parse(raw) : null;
-  if (!envelope) {
-    throw new Error('No encrypted vault was found in this browser. Import a backup before restoring with a passkey.');
-  }
-  const res = await evaluatePasskeyPrf(envelope.credentialId);
-  const plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
-  const parsed = JSON.parse(plaintext);
+  if (!raw) throw new Error('No encrypted vault was found. Import a backup to restore an account.');
+  const envelope = JSON.parse(raw);
+  const passphrase = $('onboard-vault-passphrase').value || $('settings-passphrase').value;
+  const session = await unlockEnvelope(envelope, passphrase);
+  const parsed = JSON.parse(await session.open());
   if (!parsed?.identity?.did || !parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
-    throw new Error('Decrypted passkey vault is missing required key material');
+    throw new Error('Decrypted vault is missing required key material');
   }
-  state.identity = { ...parsed.identity, passkeyProtected: true };
-  state.contacts = parsed.contacts || {};
-  state.messages = parsed.messages || {};
-  state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
-  saveState();
+  const legacy = readLegacyState();
+  if (legacy && legacy.identity.did !== parsed.identity.did) {
+    throw new Error('The old local account differs from the vault. Restore its backup before migrating.');
+  }
+  const payload = legacy ? {
+    ...parsed, ...legacy,
+    identity: { ...parsed.identity, ...legacy.identity, signing: parsed.identity.signing, encryption: parsed.identity.encryption },
+  } : parsed;
+  payload.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
+  await writeVault(payload, session);
+  vaultSession = session;
+  applySnapshot(payload);
+  $('onboard-vault-passphrase').value = '';
   renderShell();
   $('modal-settings').close();
-  toast('Restored from a passkey');
+  toast('Local account unlocked');
   showPendingContact();
+  await handleGitHubOAuthCallbackIfPresent();
 }
 
 async function exportBackup() {
@@ -1654,18 +1702,11 @@ async function importBackupFile(file) {
   if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
     throw new Error('Invalid backup file format');
   }
-  let plaintext;
-  if (envelope.kdf === 'webauthn-prf-hkdf-sha256') {
-    const res = await evaluatePasskeyPrf(envelope.credentialId);
-    plaintext = await unwrapVaultWithPrfSecret(res.prfSecret, envelope);
-  } else if (envelope.kdf === 'pbkdf2-sha256') {
-    const pass = $('settings-passphrase')?.value || prompt('Enter your backup passphrase');
-    if (!pass) return;
-    plaintext = await unwrapVaultWithPassphrase(pass, envelope);
-  } else {
-    throw new Error('Unsupported backup key derivation algorithm');
-  }
-  const parsed = JSON.parse(plaintext);
+  const pass = envelope.kdf === 'pbkdf2-sha256'
+    ? ($('settings-passphrase').value || $('onboard-vault-passphrase').value || prompt('Enter your backup passphrase'))
+    : undefined;
+  const session = await unlockEnvelope(envelope, pass);
+  const parsed = JSON.parse(await session.open());
   if (
     !parsed
     || typeof parsed !== 'object'
@@ -1674,16 +1715,16 @@ async function importBackupFile(file) {
     || !parsed.identity.did.startsWith('did:jwk:')
     || !parsed.identity.signing?.publicJwk
     || !parsed.identity.encryption?.publicJwk
+    || !parsed.identity.signing?.privateJwk
+    || !parsed.identity.encryption?.privateJwk
   ) {
     throw new Error('Backup payload failed identity validation');
   }
-  const passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
-  localStorage.setItem(STORAGE_VAULT, JSON.stringify(envelope));
-  state.identity = { ...parsed.identity, passkeyProtected };
-  state.contacts = parsed.contacts || {};
-  state.messages = parsed.messages || {};
-  state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
-  saveState();
+  parsed.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
+  await writeVault(parsed, session);
+  vaultSession = session;
+  applySnapshot(parsed);
+  $('onboard-vault-passphrase').value = '';
   renderShell();
   $('modal-settings').close();
   toast('Restored from backup');
@@ -2549,7 +2590,7 @@ async function republishManifest() {
   });
   state.identity.relayUrl = relayUrl;
   state.identity.manifest = updatedManifest;
-  saveState();
+  await saveState();
   renderShell();
   await publishManifest(state.identity);
   toast(`Manifest republished (seq=${nextSeq})`);
@@ -2574,7 +2615,7 @@ function init() {
     } catch (error) {
       toast(error.message, 'err');
     } finally {
-      button.disabled = false;
+      button.disabled = Boolean(localStorage.getItem(STORAGE_VAULT));
     }
   });
   $('btn-onboard-passkey').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
@@ -2740,9 +2781,7 @@ function init() {
     const f = e.target.files?.[0];
     if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
   });
-  $('btn-republish-manifest').addEventListener('click', () => {
-    republishManifest().catch((e) => toast(e.message, 'err'));
-  });
+  $('btn-republish-manifest').addEventListener('click', () => republishManifest().catch((e) => toast(e.message, 'err')));
 
   initAiAndWalletModes();
   showPendingContact();
@@ -3179,7 +3218,7 @@ function initAiAndWalletModes() {
     handleAiQuestion(q).catch((err) => toast(err.message, 'err'));
   });
 
-  handleGitHubOAuthCallbackIfPresent().catch(() => {});
+  if (state.identity) handleGitHubOAuthCallbackIfPresent().catch(() => {});
 }
 
 init();

@@ -1566,9 +1566,24 @@ impl SendClient {
         signer: &Es256SigningKeyPair,
         envelope_id: &EnvelopeId,
     ) -> Result<serde_json::Value, ClientError> {
+        self.get_receipts_for_recipient(signer, envelope_id, None)
+            .await
+    }
+
+    /// Selects a recipient when the envelope was submitted to multiple buckets.
+    pub async fn get_receipts_for_recipient(
+        &self,
+        signer: &Es256SigningKeyPair,
+        envelope_id: &EnvelopeId,
+        recipient_bucket: Option<KeyHash>,
+    ) -> Result<serde_json::Value, ClientError> {
         let headers = self.auth_headers(signer).await?;
         let url = format!("{}/receipts/{}", self.relay_base, envelope_id.0.to_hex());
-        let resp = self.http.get(&url).headers(headers).send().await?;
+        let mut request = self.http.get(&url).headers(headers);
+        if let Some(recipient) = recipient_bucket {
+            request = request.query(&[("recipient_bucket", recipient.0.to_hex())]);
+        }
+        let resp = request.send().await?;
         let status = resp.status();
         if !status.is_success() {
             return Err(ClientError::RelayStatus {

@@ -17,6 +17,8 @@ import {
   DELIVERY_INBOX_PAGE_SIZE,
   deliveryRelayOptionsFromEnv,
   dispatchDeliveryRelay,
+  canReplaceAlias,
+  selectReceipt,
   generateRelaySigningKey,
   s3PresignConfigFromEnv,
 } from '../../worker/delivery-relay.js';
@@ -103,13 +105,14 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
     ON CONFLICT(alias_key) DO UPDATE SET record_json = excluded.record_json
   `);
   const stmtGetAlias = db.prepare('SELECT record_json FROM delivery_aliases WHERE alias_key = ? LIMIT 1');
-  const stmtDeleteAlias = db.prepare('DELETE FROM delivery_aliases WHERE alias_key = ?');
+  const stmtDeleteAlias = db.prepare("DELETE FROM delivery_aliases WHERE alias_key = ? AND json_extract(record_json, '$.did') = ?");
   const stmtUpsertChallenge = db.prepare(`
     INSERT INTO delivery_challenges (nonce, recipient_bucket, expires_at) VALUES (?, ?, ?)
     ON CONFLICT(nonce) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, expires_at = excluded.expires_at
   `);
-  const stmtGetChallenge = db.prepare('SELECT recipient_bucket, expires_at FROM delivery_challenges WHERE nonce = ? LIMIT 1');
-  const stmtDeleteChallenge = db.prepare('DELETE FROM delivery_challenges WHERE nonce = ?');
+  const stmtDeleteChallenge = db.prepare(
+    'DELETE FROM delivery_challenges WHERE nonce = ? AND recipient_bucket = ? AND expires_at > ?',
+  );
   const stmtHasEnvelope = db.prepare(
     'SELECT 1 FROM delivery_envelopes WHERE recipient_bucket = ? AND envelope_id = ? LIMIT 1',
   );
@@ -157,25 +160,32 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
       const row = stmtGetAccount.get(subject);
       return row ? JSON.parse(String(row.record_json)) : null;
     },
-    async bindAlias(record) {
-      stmtUpsertAlias.run(record.alias_key, JSON.stringify(record));
+    async bindAlias(record, previous) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = stmtGetAlias.get(record.alias_key);
+        const allowed = canReplaceAlias(row ? JSON.parse(String(row.record_json)) : null, record, previous);
+        if (allowed) stmtUpsertAlias.run(record.alias_key, JSON.stringify(record));
+        db.exec('COMMIT');
+        return allowed;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     async getAliasBinding(aliasKey) {
       const row = stmtGetAlias.get(aliasKey);
       return row ? JSON.parse(String(row.record_json)) : null;
     },
-    async deleteAliasBinding(aliasKey) {
-      const res = stmtDeleteAlias.run(aliasKey);
+    async deleteAliasBinding(aliasKey, ownerDid) {
+      const res = stmtDeleteAlias.run(aliasKey, ownerDid);
       return Number(res.changes ?? 0) > 0;
     },
     async putChallenge(nonce, recipientBucket, expiresAt) {
       stmtUpsertChallenge.run(nonce, recipientBucket, expiresAt);
     },
     async consumeChallenge(nonce, recipientBucket, now) {
-      const row = stmtGetChallenge.get(nonce);
-      if (!row) return false;
-      stmtDeleteChallenge.run(nonce);
-      return String(row.recipient_bucket) === recipientBucket && Number(row.expires_at) > now;
+      return Number(stmtDeleteChallenge.run(nonce, recipientBucket, now).changes ?? 0) > 0;
     },
     async putEnvelopes(recipientBucket, items, now) {
       stmtPruneExpiredEnvelopes.run(recipientBucket, now - DEFAULT_DELIVERY_TTL_MS);
@@ -208,6 +218,9 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
         envelope: String(row.envelope),
         received_at: Number(row.received_at),
       }));
+    },
+    async hasEnvelope(recipientBucket, envelopeId) {
+      return Boolean(stmtHasEnvelope.get(recipientBucket, envelopeId));
     },
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const removed = [];
@@ -657,7 +670,19 @@ export function createSqliteReceiptStore(dbPathOrConn) {
       record_json TEXT NOT NULL
     );
   `);
-  const stmtGet = db.prepare('SELECT record_json FROM delivery_receipts WHERE envelope_id = ? LIMIT 1');
+  const stmtGet = db.prepare('SELECT record_json FROM delivery_receipts WHERE envelope_id IN (?, ?) ORDER BY envelope_id DESC');
+  const stmtList = db.prepare('SELECT record_json FROM delivery_receipts WHERE envelope_id = ? OR envelope_id GLOB ? ORDER BY envelope_id DESC');
+  const read = (envelopeId, recipient, caller) => {
+    const rows = recipient
+      ? stmtGet.all(envelopeId, `${envelopeId}:${recipient}`)
+      : stmtList.all(envelopeId, `${envelopeId}:*`);
+    const records = new Map();
+    for (const row of rows) {
+      const receipt = JSON.parse(String(row.record_json));
+      if (!records.has(receipt.recipient_bucket)) records.set(receipt.recipient_bucket, receipt);
+    }
+    return selectReceipt(Array.from(records.values()), recipient, caller);
+  };
   const stmtUpsert = db.prepare(`
     INSERT INTO delivery_receipts (envelope_id, recipient_bucket, record_json) VALUES (?, ?, ?)
     ON CONFLICT(envelope_id) DO UPDATE SET recipient_bucket = excluded.recipient_bucket, record_json = excluded.record_json
@@ -666,10 +691,10 @@ export function createSqliteReceiptStore(dbPathOrConn) {
     async upsertReceipt(envelopeId, patch) {
       db.exec('BEGIN IMMEDIATE');
       try {
-        const row = stmtGet.get(envelopeId);
-        const existing = row ? JSON.parse(String(row.record_json)) : null;
+        const existing = read(envelopeId, patch.recipient_bucket);
         if (existing && (existing.recipient_bucket !== patch.recipient_bucket
-          || (patch.submission_receipt && existing.submission_receipt))) {
+          || (patch.submission_receipt && existing.submission_receipt)
+          || (patch.delivery_receipt && existing.delivery_receipt))) {
           db.exec('COMMIT');
           return existing;
         }
@@ -682,7 +707,7 @@ export function createSqliteReceiptStore(dbPathOrConn) {
           recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
           updated_at: patch.updated_at,
         };
-        stmtUpsert.run(envelopeId, merged.recipient_bucket, JSON.stringify(merged));
+        stmtUpsert.run(`${envelopeId}:${merged.recipient_bucket}`, merged.recipient_bucket, JSON.stringify(merged));
         db.exec('COMMIT');
         return merged;
       } catch (error) {
@@ -690,9 +715,8 @@ export function createSqliteReceiptStore(dbPathOrConn) {
         throw error;
       }
     },
-    async getReceipts(envelopeId) {
-      const row = stmtGet.get(envelopeId);
-      return row ? JSON.parse(String(row.record_json)) : null;
+    async getReceipts(envelopeId, recipientBucket, callerBucket) {
+      return read(envelopeId, recipientBucket, callerBucket);
     },
     close() {
       if (ownsDb) db.close();

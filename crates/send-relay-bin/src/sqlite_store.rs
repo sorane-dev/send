@@ -128,6 +128,34 @@ impl SqliteRelayStore {
     }
 }
 
+fn read_receipts(
+    conn: &rusqlite::Connection,
+    envelope_id: &str,
+    recipient: Option<KeyHash>,
+) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
+    let selector = recipient.map_or_else(
+        || format!("{envelope_id}:*"),
+        |bucket| format!("{envelope_id}:{}", bucket.0.to_hex()),
+    );
+    let mut stmt = conn.prepare("SELECT record_json FROM receipts WHERE envelope_id = ?1 OR envelope_id GLOB ?2 ORDER BY envelope_id DESC")
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    let rows = stmt
+        .query_map(params![envelope_id, selector], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    let mut records = std::collections::HashMap::new();
+    for row in rows {
+        let json = row.map_err(|error| StoreError::Internal(error.to_string()))?;
+        let record: DeliveryReceiptRecord =
+            serde_json::from_str(&json).map_err(|error| StoreError::Internal(error.to_string()))?;
+        if recipient.is_none_or(|bucket| record.recipient_bucket == bucket) {
+            records.entry(record.recipient_bucket).or_insert(record);
+        }
+    }
+    Ok(records.into_values().collect())
+}
+
 #[async_trait]
 impl RelayStore for SqliteRelayStore {
     async fn put_manifest(
@@ -197,21 +225,15 @@ impl RelayStore for SqliteRelayStore {
         bucket: &KeyHash,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT bucket, expires_at FROM challenges WHERE nonce = ?1",
-                params![nonce],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM challenges WHERE nonce = ?1 AND bucket = ?2 AND expires_at > ?3",
+                params![nonce, bucket.0.to_hex(), now_ms as i64],
             )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let Some((b, exp)) = row else {
-            return Ok(false);
-        };
-        conn.execute("DELETE FROM challenges WHERE nonce = ?1", params![nonce])
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        Ok(b == bucket.0.to_hex() && (exp as u64) > now_ms)
+            .map(|changed| changed == 1)
+            .map_err(|error| StoreError::Internal(error.to_string()))
     }
 
     async fn put_session(
@@ -433,6 +455,17 @@ impl RelayStore for SqliteRelayStore {
             });
         }
         Ok(out)
+    }
+
+    async fn has_envelope(
+        &self,
+        bucket: &KeyHash,
+        envelope: &EnvelopeId,
+    ) -> Result<bool, StoreError> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2)",
+            params![bucket.0.to_hex(), envelope.0.to_hex()], |row| row.get(0),
+        ).map_err(|error| StoreError::Internal(error.to_string()))
     }
 
     async fn ack_envelopes(
@@ -706,19 +739,15 @@ impl RelayStore for SqliteRelayStore {
         recipient_receipt: Option<DeliveryReceiptCredential>,
         updated_at: u64,
     ) -> Result<DeliveryReceiptRecord, StoreError> {
-        let conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
         let env_hex = envelope_id.0.to_hex();
-        let existing_json: Option<String> = conn
-            .query_row(
-                "SELECT record_json FROM receipts WHERE envelope_id = ?1",
-                params![env_hex],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        let existing: Option<DeliveryReceiptRecord> = existing_json
-            .map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
-            .transpose()?;
+        let key = format!("{env_hex}:{}", recipient_bucket.0.to_hex());
+        let existing = read_receipts(&tx, &env_hex, Some(recipient_bucket))?
+            .into_iter()
+            .next();
         if existing.as_ref().is_some_and(|record| {
             record.recipient_bucket != recipient_bucket
                 || (record.submission_receipt.is_some() && submission_receipt.is_some())
@@ -739,19 +768,23 @@ impl RelayStore for SqliteRelayStore {
                 .or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
             submission_receipt: submission_receipt
                 .or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
-            delivery_receipt: delivery_receipt
-                .or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
+            delivery_receipt: existing
+                .as_ref()
+                .and_then(|e| e.delivery_receipt.clone())
+                .or(delivery_receipt),
             recipient_receipt: recipient_receipt
                 .or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
             updated_at,
         };
         let json = serde_json::to_string(&rec).map_err(|e| StoreError::Internal(e.to_string()))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO receipts (envelope_id, record_json) VALUES (?1, ?2)
              ON CONFLICT(envelope_id) DO UPDATE SET record_json = excluded.record_json",
-            params![env_hex, json],
+            params![key, json],
         )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
         Ok(rec)
     }
 
@@ -759,48 +792,90 @@ impl RelayStore for SqliteRelayStore {
         &self,
         envelope_id: &EnvelopeId,
     ) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let json: Option<String> = conn
-            .query_row(
-                "SELECT record_json FROM receipts WHERE envelope_id = ?1",
-                params![envelope_id.0.to_hex()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        json.map(|s| serde_json::from_str(&s).map_err(|e| StoreError::Internal(e.to_string())))
-            .transpose()
+        Ok(self
+            .list_receipts(envelope_id, None)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn list_receipts(
+        &self,
+        envelope_id: &EnvelopeId,
+        recipient: Option<KeyHash>,
+    ) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
+        read_receipts(
+            &self.conn.lock().unwrap(),
+            &envelope_id.0.to_hex(),
+            recipient,
+        )
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let existing_did: Option<String> = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let existing: Option<String> = tx
             .query_row(
-                "SELECT did FROM aliases WHERE alias_key = ?1",
+                "SELECT record_json FROM aliases WHERE alias_key = ?1",
                 params![record.alias_key],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
-            .map_err(|e| StoreError::Internal(e.to_string()))?;
-        if let Some(did_str) = existing_did
-            && did_str != record.did.as_str()
-        {
-            let parsed: DidJwk = did_str
-                .parse()
-                .map_err(|e| StoreError::Internal(format!("invalid stored did: {e}")))?;
-            return Ok(AliasBindOutcome::Conflict {
-                existing_did: parsed,
-            });
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        if let Some(existing) = existing {
+            let current: AliasBindingRecord = serde_json::from_str(&existing)
+                .map_err(|error| StoreError::Internal(error.to_string()))?;
+            if !send_relay_core::store::can_replace_alias(&current, &record) {
+                return Ok(AliasBindOutcome::Conflict {
+                    existing_did: current.did,
+                });
+            }
         }
         let json =
             serde_json::to_string(&record).map_err(|e| StoreError::Internal(e.to_string()))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO aliases (alias_key, did, record_json) VALUES (?1, ?2, ?3)
              ON CONFLICT(alias_key) DO UPDATE SET did = excluded.did, record_json = excluded.record_json",
             params![record.alias_key, record.did.as_str(), json],
         )
         .map_err(|e| StoreError::Internal(e.to_string()))?;
+        tx.commit()
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
         Ok(AliasBindOutcome::Bound(record))
+    }
+
+    async fn replace_alias_if_current(
+        &self,
+        previous: &AliasBindingRecord,
+        next: AliasBindingRecord,
+    ) -> Result<bool, StoreError> {
+        if previous.alias_key != next.alias_key {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM aliases WHERE alias_key = ?1",
+                params![previous.alias_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let Some(json) = existing else {
+            return Ok(false);
+        };
+        let current: AliasBindingRecord =
+            serde_json::from_str(&json).map_err(|error| StoreError::Internal(error.to_string()))?;
+        if &current != previous {
+            return Ok(false);
+        }
+        let replacement = serde_json::to_string(&next)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        conn.execute("UPDATE aliases SET did = ?2, record_json = ?3 WHERE alias_key = ?1 AND record_json = ?4",
+            params![next.alias_key, next.did.as_str(), replacement, json],
+        ).map(|changed| changed == 1).map_err(|error| StoreError::Internal(error.to_string()))
     }
 
     async fn force_bind_alias(
@@ -1810,12 +1885,13 @@ mod tests {
                 .await,
             Err(StoreError::ReceiptConflict)
         ));
-        assert!(matches!(
+        assert!(
             store
                 .upsert_receipt(&r_eid, b2, None, None, None, None, 30)
-                .await,
-            Err(StoreError::ReceiptConflict)
-        ));
+                .await
+                .is_ok()
+        );
+        assert_eq!(store.list_receipts(&r_eid, None).await.unwrap().len(), 2);
         assert!(store.get_receipt(&r_eid).await.unwrap().is_some());
 
         // 8. Aliases: bind, conflict, force_bind, get, delete
@@ -1828,6 +1904,7 @@ mod tests {
             org_domain: None,
             tenant_id: None,
             attestation: AliasAttestation {
+                verification_version: None,
                 kind: "self".into(),
                 provider: None,
                 issuer: None,

@@ -76,13 +76,19 @@
   "paths": {
     "/challenge": {
       "get": {
-        "summary": "Issue one-time challenge nonce for key-ownership proof",
+        "summary": "Issue a one-time, purpose-bound relay challenge",
         "parameters": [
           {
             "name": "recipient_bucket",
             "in": "query",
             "required": true,
             "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "description": "Omit for key authentication. OIDC uses the subject DID bucket. Proof of work uses the recipient bucket.",
+            "schema": { "type": "string", "enum": ["oidc", "pow"] }
           }
         ],
         "responses": {
@@ -102,7 +108,7 @@
               }
             }
           },
-          "400": { "description": "invalid_recipient_bucket" },
+          "400": { "description": "invalid_recipient_bucket | invalid_challenge_purpose" },
           "429": { "description": "rate_limit_exceeded" }
         }
       }
@@ -249,11 +255,13 @@
       "post": {
         "deprecated": true,
         "summary": "Legacy compatibility alias for /aliases/bind (OIDC identity binding)",
+        "description": "Requires a server-configured issuer and audience. Obtain a one-time OIDC challenge for the manifest subject DID and use it as the authorization request nonce and expected_nonce.",
         "responses": {
           "200": { "description": "OIDC account bound" },
           "400": { "description": "invalid_json | invalid_oidc_bind_request | invalid_manifest | oidc_provider_not_configured" },
-          "401": { "description": "oidc_auth_failed" },
-          "409": { "description": "stale_manifest_seq" },
+          "401": { "description": "oidc_auth_failed | invalid_or_expired_oidc_nonce" },
+          "403": { "description": "oidc_audience_mismatch" },
+          "409": { "description": "stale_manifest_seq | alias_already_bound" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -615,11 +623,12 @@
       "post": {
         "summary": "Relay ephemeral raw binary COSE frame (up to 512 KiB, e.g. WebRTC answer/ice) without persistence",
         "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "description": "The relay enforces the recipient's signed intake policy. WebSocket frames carry no intake proofs and can only target unrestricted recipients.",
         "responses": {
           "200": { "description": "Ephemeral COSE frame forwarded to active listeners" },
           "400": { "description": "invalid_recipient_bucket | invalid_envelope" },
           "401": { "description": "unauthorized | delegation_revoked" },
-          "403": { "description": "insufficient_delegation_scope" },
+          "403": { "description": "insufficient_delegation_scope | insufficient_sender_trust | proof_of_work_required | invalid_proof_of_work | oid4vp_required" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -632,7 +641,7 @@
           "200": { "description": "The relay issues delivery receipts only for envelope IDs removed by this acknowledgment." },
           "400": { "description": "invalid_envelope_ids | invalid_recipient_receipt | too_many_ack_items" },
           "401": { "description": "unauthorized | delegation_revoked" },
-          "403": { "description": "insufficient_delegation_scope" },
+          "403": { "description": "insufficient_delegation_scope | insufficient_sender_trust | proof_of_work_required | invalid_proof_of_work | oid4vp_required" },
           "413": { "description": "payload_too_large" }
         }
       }
@@ -642,13 +651,16 @@
         "summary": "Retrieve eDelivery Verifiable Credentials (submission, relay delivery, and recipient receipts)",
         "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
         "parameters": [
-          { "name": "envelope_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
+          { "name": "envelope_id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+          { "name": "recipient_bucket", "in": "query", "schema": { "type": "string", "pattern": "^[a-f0-9]{64}$" } }
         ],
         "responses": {
           "200": { "description": "Receipt credentials for envelope_id" },
           "401": { "description": "unauthorized | delegation_revoked" },
           "403": { "description": "forbidden | insufficient_delegation_scope" },
-          "404": { "description": "receipt_not_found" }
+          "400": { "description": "invalid_recipient_bucket" },
+          "404": { "description": "receipt_not_found" },
+          "409": { "description": "recipient_bucket_required" }
         }
       }
     },

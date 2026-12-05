@@ -82,6 +82,23 @@ function normalizeRelayBase(url: string): string {
 export const COSE_ONE_SHOT_LIMIT_BYTES = 512 * 1024;
 export const MULTIPART_BLOB_THRESHOLD_BYTES = 10 * 1024 * 1024;
 
+export async function fetchRelayChallenge(
+  relayBaseUrl: string,
+  recipientBucket: string,
+  purpose?: 'oidc' | 'pow',
+  fetchImpl: FetchLike = fetch,
+): Promise<string> {
+  if (!/^[a-f0-9]{64}$/.test(recipientBucket)) throw new Error('Invalid challenge bucket');
+  const base = normalizeRelayBase(relayBaseUrl);
+  const query = new URLSearchParams({ recipient_bucket: recipientBucket });
+  if (purpose) query.set('purpose', purpose);
+  const response = await fetchImpl(`${base}/challenge?${query}`);
+  if (!response.ok) throw new Error(`Challenge request failed: ${response.status}`);
+  const { nonce } = await response.json() as { nonce?: unknown };
+  if (typeof nonce !== 'string' || !nonce || nonce.length > 256) throw new Error('Invalid relay challenge');
+  return nonce;
+}
+
 export async function deliverEnvelopeToRelays(
   manifest: EndpointManifest,
   sealed: SealedDeliveryEnvelope,
@@ -90,6 +107,11 @@ export async function deliverEnvelopeToRelays(
     binary?: boolean;
     fetchImpl?: FetchLike;
     dropAuth?: DropAuthOptions;
+    intakeProof?: (relay: RelayEndpoint, recipientBucket: string) => Promise<{
+      senderAlias?: string;
+      proofOfWork?: string;
+      oid4vp?: string;
+    }>;
     auth?: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk };
   } = {},
 ): Promise<MultiRelaySubmitResult> {
@@ -101,6 +123,11 @@ export async function deliverEnvelopeToRelays(
   const submitOne = async (relay: RelayEndpoint): Promise<RelayDeliveryAttempt> => {
     try {
       if (isAdHocDropProvider(relay.provider)) {
+        const policy = manifest.submission_policy;
+        if (policy?.require_oid4vp || policy?.min_trust_level !== undefined || (policy?.pow_difficulty ?? 0) !== 0) {
+          return { url: relay.url, provider: relay.provider, ok: false, status: 403,
+            error: 'This delivery route cannot enforce the recipient intake policy' };
+        }
         await submitToDropRelay(relay, bucket, sealed, options.dropAuth, fetchImpl);
         return { url: relay.url, provider: relay.provider, ok: true, status: 200 };
       }
@@ -110,6 +137,12 @@ export async function deliverEnvelopeToRelays(
         ? await buildChallengeHeaders(options.auth.rootPrivateJwk, options.auth.rootPublicJwk, base, fetchImpl)
         : {};
       const endpoint = `${base}/submit`;
+      const proof = await options.intakeProof?.(relay, bucket);
+      const intakeHeaders = {
+        ...(proof?.senderAlias ? { 'x-delivery-sender-alias': proof.senderAlias } : {}),
+        ...(proof?.proofOfWork ? { 'x-delivery-pow': proof.proofOfWork } : {}),
+        ...(proof?.oid4vp ? { 'x-delivery-oid4vp': proof.oid4vp } : {}),
+      };
       const res = options.binary
         ? await fetchImpl(endpoint, {
             method: 'POST',
@@ -117,6 +150,7 @@ export async function deliverEnvelopeToRelays(
               'content-type': 'application/cose',
               'x-delivery-recipient-bucket': bucket,
               ...authHeaders,
+              ...intakeHeaders,
             },
             body: (() => {
               const copy = new Uint8Array(sealed.bytes.byteLength);
@@ -126,7 +160,7 @@ export async function deliverEnvelopeToRelays(
           })
         : await fetchImpl(endpoint, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', ...authHeaders },
+            headers: { 'content-type': 'application/json', ...authHeaders, ...intakeHeaders },
             body: JSON.stringify({
               recipient_bucket: bucket,
               items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
@@ -531,12 +565,8 @@ export async function exchangeDelegatedAuthSession(params: {
   const actorDid = didJwkFromPublicJwk(params.agentPublicJwk);
   const actorBucket = await keyHashFromDid(actorDid);
   const base = normalizeRelayBase(params.relayBaseUrl);
-  const chRes = await fetchImpl(`${base}/challenge?recipient_bucket=${principalBucket}`);
-  if (!chRes.ok) {
-    throw new Error(`Challenge request failed: ${chRes.status}`);
-  }
-  const chJson = (await chRes.json()) as { nonce: string };
-  const payload = new TextEncoder().encode(`${chJson.nonce}:${principalBucket}:${actorBucket}`);
+  const nonce = await fetchRelayChallenge(base, principalBucket, undefined, fetchImpl);
+  const payload = new TextEncoder().encode(`${nonce}:${principalBucket}:${actorBucket}`);
   const sigBytes = await signCoseSign1(payload, params.agentPrivateJwk, {
     kid: `${params.principalDid}${params.signingKeyId}`,
   });
@@ -548,7 +578,7 @@ export async function exchangeDelegatedAuthSession(params: {
       did: params.principalDid,
       actor_did: actorDid,
       signing_key_id: params.signingKeyId,
-      nonce: chJson.nonce,
+      nonce,
       sig,
       delegation_vc: params.delegationVc,
     }),
@@ -586,12 +616,8 @@ export async function buildChallengeHeaders(
   const did = didJwkFromPublicJwk(rootPublicJwk);
   const bucket = await keyHashFromDid(did);
   const base = normalizeRelayBase(relayBaseUrl);
-  const chRes = await fetchImpl(`${base}/challenge?recipient_bucket=${bucket}`);
-  if (!chRes.ok) {
-    throw new Error(`Challenge request failed: ${chRes.status}`);
-  }
-  const chJson = (await chRes.json()) as { nonce: string };
-  const payload = new TextEncoder().encode(`${chJson.nonce}:${bucket}`);
+  const nonce = await fetchRelayChallenge(base, bucket, undefined, fetchImpl);
+  const payload = new TextEncoder().encode(`${nonce}:${bucket}`);
   const sigBytes = await signCoseSign1(payload, rootPrivateJwk, { kid: `${did}#root` });
   const sig = base64UrlEncode(sigBytes);
   // Large PQC signatures (e.g. SLH-DSA-SHA2-128f ~23 KB base64url) exceed HTTP header limits;
@@ -600,7 +626,7 @@ export async function buildChallengeHeaders(
     const sessRes = await fetchImpl(`${base}/auth/session`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ did, nonce: chJson.nonce, sig }),
+      body: JSON.stringify({ did, nonce: nonce, sig }),
     });
     if (sessRes.ok) {
       const sessJson = (await sessRes.json()) as { token: string };
@@ -609,7 +635,7 @@ export async function buildChallengeHeaders(
   }
   return {
     'x-delivery-did': did,
-    'x-delivery-nonce': chJson.nonce,
+    'x-delivery-nonce': nonce,
     'x-delivery-sig': sig,
   };
 }
@@ -913,6 +939,7 @@ export async function fetchDeliveryReceipts(
   envelopeId: string,
   auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk },
   fetchImpl: FetchLike = fetch,
+  recipientBucket?: string,
 ): Promise<{
   envelope_id: string;
   recipient_bucket: string;
@@ -926,7 +953,11 @@ export async function fetchDeliveryReceipts(
   }
   const base = normalizeRelayBase(relay.url);
   const headers = await buildChallengeHeaders(auth.rootPrivateJwk, auth.rootPublicJwk, base, fetchImpl);
-  const res = await fetchImpl(`${base}/receipts/${envelopeId}`, { method: 'GET', headers });
+  if (recipientBucket !== undefined && !/^[a-f0-9]{64}$/.test(recipientBucket)) {
+    throw new Error('Invalid receipt recipient bucket');
+  }
+  const query = recipientBucket ? `?recipient_bucket=${recipientBucket}` : '';
+  const res = await fetchImpl(`${base}/receipts/${envelopeId}${query}`, { method: 'GET', headers });
   if (!res.ok) {
     throw new Error(`Failed to fetch receipts (${res.status})`);
   }

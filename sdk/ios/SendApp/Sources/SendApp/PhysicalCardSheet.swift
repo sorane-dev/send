@@ -77,7 +77,7 @@ struct PhysicalCardSheet: View {
                     case .passport:
                         TextField("MRZ 下段（44文字）", text: $accessCode)
                             .autocorrectionDisabled()
-                        Toggle("署名証跡（DG1/SOD）を含めて保存", isOn: $collectPassportEvidence)
+                        Toggle("旅券データをローカル控えとして保存", isOn: $collectPassportEvidence)
                     }
                 }
 
@@ -129,8 +129,12 @@ struct PhysicalCardSheet: View {
                                     isOn: $myNumberAttestedUnavailable
                                 )
                             }
+                        } else if data.kind == .passport {
+                            Text("発行国の署名は未検証です。この読み取り結果は端末内の控えとして扱われます。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         } else {
-                            Text("運転免許証・電子旅券はすべての端末で暗号化保存できます。")
+                            Text("運転免許証は端末で暗号化保存できます。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }

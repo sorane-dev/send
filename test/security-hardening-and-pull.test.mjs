@@ -251,7 +251,6 @@ test('OID4VP Push policy gates presign-upload & submit, and Pull verifier blocks
     encryptionKeys: [{ id: recEnc.id, alg: recEnc.alg, publicKeyJwk: recEnc.publicJwk }],
     relays: [{ priority: 1, url: base, provider: 'cloudflare' }],
     submissionPolicy: {
-      min_trust_level: 'vc_attested',
       require_oid4vp: true,
       accepted_vc_types: ['jp.go.digital.IdentityCredential'],
     },

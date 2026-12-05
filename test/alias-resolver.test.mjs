@@ -156,6 +156,9 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     nowMs: () => nowSec * 1000,
     tenantAuthTokens: { 'city-a': 'tenant-a-secret-token' },
     oidcJwks: { keys: [{ ...idpKey.publicJwk, kid: 'k1', alg: 'ES256' }] },
+    oidcAudience: 'sorane-delivery',
+    oidcIssuers: { gbizid: ['https://gbizid.go.jp'] },
+    trustedIssuerJwks: { 'https://gbizid.go.jp': { ...idpKey.publicJwk, kid: 'k1', alg: 'ES256' } },
     fetchImpl: async (url) => {
       if (url === 'https://api.github.com/user') {
         return new Response(JSON.stringify({ id: 42, login: 'MasanorK', name: 'Masanori K' }), {
@@ -237,9 +240,15 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
   assert.equal(gitResolveJson.verified_name, 'Masanori K');
 
   // 3. g-Biz ID OIDC bind for corp:jp:* and Google hd bind
-  const gbizJwt = await signTestJwt(
+  const oidcBinding = async () => {
+    const bucket = await keyHashFromDid(alice.did);
+    const challenge = await dispatchDeliveryRelay(
+      new Request(`${RELAY_BASE}/challenge?recipient_bucket=${bucket}&purpose=oidc`), store, options);
+    const { nonce } = await challenge.json();
+    const token = await signTestJwt(
     {
       iss: 'https://gbizid.go.jp',
+      nonce,
       sub: 'gbiz-8000012010038',
       corporate_number: '8000012010038',
       aud: 'sorane-delivery',
@@ -248,7 +257,9 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
       exp: nowSec + 300,
     },
     idpKey.privateJwk,
-  );
+    );
+    return { id_token: token, expected_nonce: nonce };
+  };
   // Reject arbitrary alias takeover using an OIDC token (e.g. claiming github:* or another corp:jp:*)
   const takeoverRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/aliases/bind', {
@@ -256,7 +267,7 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         provider: 'gbizid',
-        id_token: gbizJwt,
+        ...await oidcBinding(),
         expected_audience: 'sorane-delivery',
         accepted_issuers: ['https://gbizid.go.jp'],
         alias_key: 'github:victim',
@@ -273,7 +284,7 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         provider: 'gbizid',
-        id_token: gbizJwt,
+        ...await oidcBinding(),
         expected_audience: 'sorane-delivery',
         accepted_issuers: ['https://gbizid.go.jp'],
         alias_key: 'corp:jp:7000012050002',
@@ -290,7 +301,7 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         provider: 'gbizid',
-        id_token: gbizJwt,
+        ...await oidcBinding(),
         expected_audience: 'sorane-delivery',
         accepted_issuers: ['https://gbizid.go.jp'],
         alias_key: 'corp:jp:８００００-１２０１-００３８',
@@ -436,7 +447,7 @@ test('SQLite and Firestore DeliveryRelayStore adapters persist and delete alias 
     await sqliteStore.bindAlias(sampleRecord);
     const loaded = await sqliteStore.getAliasBinding(sampleRecord.alias_key);
     assert.deepEqual(loaded, sampleRecord);
-    assert.equal(await sqliteStore.deleteAliasBinding(sampleRecord.alias_key), true);
+    assert.equal(await sqliteStore.deleteAliasBinding(sampleRecord.alias_key, sampleRecord.did), true);
     assert.equal(await sqliteStore.getAliasBinding(sampleRecord.alias_key), null);
   } finally {
     sqliteStore.close();
@@ -446,7 +457,7 @@ test('SQLite and Firestore DeliveryRelayStore adapters persist and delete alias 
   await kvsStore.bindAlias(sampleRecord);
   const kvsLoaded = await kvsStore.getAliasBinding(sampleRecord.alias_key);
   assert.deepEqual(kvsLoaded, sampleRecord);
-  assert.equal(await kvsStore.deleteAliasBinding(sampleRecord.alias_key), true);
+  assert.equal(await kvsStore.deleteAliasBinding(sampleRecord.alias_key, sampleRecord.did), true);
   assert.equal(await kvsStore.getAliasBinding(sampleRecord.alias_key), null);
 });
 
@@ -741,6 +752,7 @@ test('My Number Card and ePassport SD-JWT VCs bind blind person and passport ali
     {
       iss: 'https://jpki-bridge.sorane.dev',
       vct: 'urn:icao:9303:epassport:v1',
+      alias_key: 'local:passport-holder',
       cnf: { jwk: holder.publicJwk },
       _sd_alg: 'sha-256',
       _sd: [pSurname.digest, pGiven.digest],
@@ -965,7 +977,7 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
     accepted_issuers: ['https://attacker.example'],
     manifest: attackerManifest,
   });
-  assert.equal(googleRes.status, 401);
+  assert.equal(googleRes.status, 400);
   const accountRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
       method: 'POST',
