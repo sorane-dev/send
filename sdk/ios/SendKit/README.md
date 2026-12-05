@@ -39,6 +39,39 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
 
 This builds `SendCryptoFfi.xcframework` and generates `Sources/SendKit/Generated/send_crypto_ffi.swift` using `uniffi-bindgen`.
 
+## Archive soraneSend for iOS and macOS
+
+Install XcodeGen and build the XCFramework above. From the repository root,
+generate the Xcode project and run either archive command:
+
+```sh
+xcodegen generate --spec sdk/ios/SendApp/project.yml
+xcodebuild -project sdk/ios/SendApp/soraneSend.xcodeproj \
+  -scheme soraneSend-iOS -destination 'generic/platform=iOS' \
+  -archivePath target/soraneSend-iOS.xcarchive archive
+xcodebuild -project sdk/ios/SendApp/soraneSend.xcodeproj \
+  -scheme soraneSend-macOS -destination 'generic/platform=macOS' \
+  -archivePath target/soraneSend-macOS.xcarchive archive
+```
+
+The two schemes use the App Store Connect record
+[`6843213533`](https://appstoreconnect.apple.com/apps/6843213533/distribution),
+bundle ID `dev.sorane.send`, and Apple team `B9XQU4JP48`. Both archive for ARM64,
+matching the existing XCFramework. The default marketing version is `1.0`.
+Set `CURRENT_PROJECT_VERSION` for each new upload and
+`MARKETING_VERSION` when the App Store version changes.
+
+For the signing stage, configure the Apple Developer account in Xcode and
+use the distribution identity and profiles for this app. The iOS App ID and
+profile must authorize NFC Tag Reading. The macOS app uses App Sandbox,
+outgoing network access, and read access to user-selected attachments.
+Review the signed app's entitlements before distribution.
+
+For a build-only check on a machine without signing credentials, append
+`CODE_SIGNING_ALLOWED=NO` to each command. These archives can verify the
+bundle, icons and privacy manifest locally. Store distribution is performed
+separately through Xcode Organizer.
+
 ## Run Swift Tests (macOS)
 
 ```sh
