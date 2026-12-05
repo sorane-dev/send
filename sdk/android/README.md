@@ -79,9 +79,10 @@ chain. The reader retains the original bytes for that purpose.
 Tap **Passkey暗号化して保存** to store one passport in the same passkey-protected
 local vault. The encrypted payload preserves a versioned CBOR map with `version`,
 `sod` and `data_groups` keyed by integer DG number. Open or delete the record from
-the unlocked Wallet. If the saved passport fails its data-group integrity checks,
+the unlocked Wallet. If the saved passport cannot be read,
 the Wallet keeps other cards accessible and offers to rescan or delete the
 passport record.
+
 The passport record stores chip evidence for future credential issuance. The
 APTITUDE PhotoID mdoc profile requires an issuer-signed Mobile Security Object
 and a wallet device key binding. [APTITUDE DTC profile](https://aptitude-consortium.github.io/aptitude-eudi-wallet-specs/v202609.8/rulebook/wp3/dtc-rulebook/)
