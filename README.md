@@ -160,6 +160,34 @@ The container listens at `http://localhost:8080` by default. Set `DB_PATH` and
 with `docker build -f deploy/container/Dockerfile .`. In a separate shell, run
 `node examples/quickstart.mjs` to deliver and acknowledge a synthetic document.
 
+### soraneSpot roster intake
+
+The [TypeScript intake SDK](protocol/spot-intake.ts) uses the Send delivery
+relay for account-free form responses. The organizer signs a form with its
+own intake key and publishes a signed recipient manifest. The respondent
+uses the organizer DID obtained through a trusted channel to verify the
+invitation. The first load fetches the manifest. Once the form is loaded,
+the respondent can prepare an encrypted response offline and retain the same
+ciphertext for QR handoff or online retry.
+
+The collector can decrypt scanned responses offline or collect from both
+paths. Use the envelope ID as the key when merging rows across batches.
+Send the relay acknowledgment after saving the accepted rows. A response
+authenticates its ephemeral key, so a name entered in the form is
+self-reported. Use short text fields for the QR path. The SDK checks the
+actual encoded size against the capacity of one byte-mode version 40-L QR.
+
+With the local relay running, the example writes synthetic invitation and
+response QR payloads and a UTF-8 roster CSV for opening in soraneDocs.
+
+```sh
+mkdir spot-example-output
+node examples/spot-roster.mjs spot-example-output
+```
+
+This intake API is a prototype for new forms. Browser camera and queue
+integration and a direct soraneDocs SDK adapter are future work.
+
 Run the Cloudflare adapter with `npm run dev:worker` for local SQLite Durable
 Object and R2 emulation. This repository's Wrangler configuration describes
 a separate Worker and bucket. The legacy Docs and Spot hosts and their stored
