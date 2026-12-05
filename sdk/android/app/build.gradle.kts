@@ -61,6 +61,7 @@ android {
 
 dependencies {
     implementation(project(":send-android"))
+    testImplementation("junit:junit:4.13.2")
 
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
