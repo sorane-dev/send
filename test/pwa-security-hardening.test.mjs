@@ -12,6 +12,7 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
+  openDeliveryEnvelope,
   sealDeliveryEnvelope,
 } from '../protocol/delivery-envelope.js';
 import {
@@ -22,6 +23,18 @@ import {
   wrapVaultWithPrfSecret,
 } from '../protocol/findability.js';
 
+function descendants(element) {
+  return element.children.flatMap((child) => [child, ...descendants(child)]);
+}
+
+async function waitFor(predicate, message) {
+  const deadline = Date.now() + 2000;
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(predicate(), message);
+}
+
 function createMockElement(id = '') {
   const listeners = new Map();
   const classes = new Set();
@@ -29,7 +42,7 @@ function createMockElement(id = '') {
     id,
     value: '',
     textContent: '',
-    innerHTML: '',
+    set innerHTML(_) { this.children = []; },
     className: '',
     checked: false,
     disabled: false,
@@ -66,8 +79,21 @@ function createMockElement(id = '') {
     },
     appendChild(child) { this.children.push(child); return child; },
     append(...kids) { this.children.push(...kids); },
-    replaceChildren(...kids) { this.children = [...kids]; },
-    querySelectorAll() { return []; },
+    replaceChildren(...kids) {
+      this.children = [...kids];
+      this.options = [];
+      if (this.id === 'disclosure-card-select') this.value = '';
+    },
+    add(option) {
+      this.options.push(option);
+      if (!this.value) this.value = option.value;
+    },
+    querySelectorAll(selector) {
+      if (selector === 'input[type="checkbox"]:checked') {
+        return descendants(this).filter((child) => child.type === 'checkbox' && child.checked);
+      }
+      return [];
+    },
     querySelector() { return createMockElement(); },
     showModal() { this.open = true; },
     close() { this.open = false; },
@@ -147,6 +173,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   URL.createObjectURL = () => `blob:mock-${++urlCounter}`;
   URL.revokeObjectURL = (u) => { revokedUrls.push(u); };
 
+  let digitalCredentialCalls = 0;
   const prfSecret = new Uint8Array(32).fill(7);
   const mockPublicKeyCredential = function PublicKeyCredential() {};
 
@@ -154,6 +181,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const manifests = new Map();
   const inboxPages = new Map();
   const ackedEnvelopes = [];
+  const submittedEnvelopes = [];
   let lastPublishedManifest = null;
   const wellKnownResponses = new Map();
 
@@ -182,6 +210,10 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
       ackedEnvelopes.push(...(body.envelope_ids || []));
       return new Response(JSON.stringify({ ok: true, removed: body.envelope_ids?.length || 0 }), { status: 200 });
     }
+    if (s.endsWith('/submit') && init?.method === 'POST') {
+      submittedEnvelopes.push(JSON.parse(String(init.body)));
+      return Response.json({ accepted: true });
+    }
     if (s.includes('/inbox?')) {
       const u = new URL(s);
       const cursor = u.searchParams.get('cursor') || '';
@@ -198,13 +230,15 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const origFetch = globalThis.fetch;
   const origPKC = globalThis.PublicKeyCredential;
   const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const origOption = globalThis.Option;
+  globalThis.Option = class { constructor(text, value) { this.text = text; this.value = value; } };
 
   globalThis.document = {
     getElementById: getEl,
     createElement: () => createMockElement(),
     querySelectorAll: () => [],
   };
-  globalThis.window = { PublicKeyCredential: mockPublicKeyCredential };
+  globalThis.window = { PublicKeyCredential: mockPublicKeyCredential, DigitalCredential: class {} };
   globalThis.PublicKeyCredential = mockPublicKeyCredential;
   globalThis.localStorage = mockLocalStorage;
   globalThis.location = { hostname: 'send.sorane.dev' };
@@ -219,7 +253,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
             getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfSecret.buffer } } }),
           };
         },
-        async get() {
+        async get(options) {
+          if (options?.digital) digitalCredentialCalls += 1;
           return {
             rawId: new Uint8Array([1, 2, 3, 4]).buffer,
             getClientExtensionResults: () => ({ prf: { results: { first: prfSecret.buffer } } }),
@@ -447,6 +482,121 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     assert.ok(ackedEnvelopes.includes(subkeyMsg.envelopeId));
     assert.ok(ackedEnvelopes.includes(legitApproval.envelopeId));
     assert.equal(ackedEnvelopes.includes(spoofedApproval.envelopeId), false);
+
+    // A native-format request is rendered, but restricted unsigned claims must never reach the OS wallet.
+    const restrictedRequest = await sealDeliveryEnvelope({
+      senderPrivateJwk: bobSign.privateJwk,
+      senderPublicJwk: bobSign.publicJwk,
+      senderDid: bobSign.did,
+      recipientManifest: aliceWithAgentManifest,
+      docId: 'doc-restricted-request',
+      contentType: 'application/json',
+      payload: {
+        kind: 'oid4vp.request',
+        text: JSON.stringify({
+          protocol: 'openid4vp-v1-unsigned',
+          nonce: 'test-nonce',
+          client_id: 'https://bob.example.org',
+          dcql_query_json: JSON.stringify({
+            credentials: [{ claims: [{ path: ['jp.go.digital.mynumber.1', 'individual_number'] }] }],
+          }),
+        }),
+      },
+    });
+    inboxPages.set('', {
+      items: [{ envelope_id: restrictedRequest.envelopeId, envelope: restrictedRequest.envelope, received_at: receivedAtMs + 3 }],
+    });
+    await getEl('btn-sync-inbox').dispatch('click');
+    await new Promise((r) => setTimeout(r, 150));
+    const renderedButtons = getEl('messages').children.flatMap((bubble) =>
+      bubble.children.flatMap((child) => child.children));
+    const presentButton = renderedButtons.find((element) => element.textContent === 'ウォレットから選択して提示');
+    assert.ok(presentButton, 'The native-format request must render a presentation button');
+    await presentButton.dispatch('click');
+    assert.equal(getEl('modal-disclosure').open, true);
+    await getEl('btn-disc-src-dcapi').dispatch('click');
+    await getEl('form-disclosure').dispatch('submit');
+    assert.match(getEl('toast').textContent, /unsigned OID4VP/);
+    assert.equal(digitalCredentialCalls, 0);
+
+    const vaultKey = 'sorane_send_wallet_vault_v1';
+    const cardsStage = getEl('wallet-cards-stage');
+    const select = getEl('disclosure-card-select');
+    const claimsList = getEl('disclosure-claims-list');
+    const disclosure = getEl('modal-disclosure');
+    disclosure.close();
+    await disclosure.dispatch('close');
+
+    // Add all card types through the PWA and verify that sensitive fields stay in the encrypted vault.
+    for (const kind of ['MY_NUMBER_CARD', 'DRIVING_LICENCE', 'PASSPORT']) {
+      getEl('card-kind').value = kind;
+      await getEl('btn-wallet-add-top').dispatch('click');
+      await getEl('btn-fill-sample-card').dispatch('click');
+      await getEl('form-add-card').dispatch('submit');
+      assert.match(getEl('toast').textContent, /暗号化保存/);
+    }
+    assert.equal(cardsStage.children.length, 3);
+    const vault = mockLocalStorage.getItem(vaultKey);
+    assert.ok(vault);
+    assert.doesNotMatch(vault, /123456789012|SORANE TARO/);
+
+    const flip = descendants(cardsStage).find((element) => element.textContent === '裏面（個人番号）');
+    await flip.dispatch('click');
+    const reveal = descendants(cardsStage).find((element) => element.textContent === '個人番号を表示');
+    await reveal.dispatch('click');
+    assert.ok(descendants(cardsStage).some((element) => element.textContent === '1234 5678 9012'));
+
+    // Lock during disclosure. The dialog and displayed claims must be cleared, with no relay submission.
+    await getEl('btn-open-disclosure').dispatch('click');
+    assert.equal(select.options.length, 3);
+    assert.ok(claimsList.children.length > 0);
+    await getEl('btn-wallet-lock-toggle').dispatch('click');
+    assert.equal(disclosure.open, false);
+    assert.equal(claimsList.children.length, 0);
+    await getEl('form-disclosure').dispatch('submit');
+    assert.equal(submittedEnvelopes.length, 0);
+    assert.equal(descendants(cardsStage).some((element) => element.textContent === '1234 5678 9012'), false);
+
+    await getEl('btn-wallet-lock-toggle').dispatch('click');
+    await waitFor(() => getEl('wallet-lock-label').textContent.startsWith('🔓'), 'Vault must unlock');
+    await getEl('btn-open-disclosure').dispatch('click');
+    await waitFor(() => disclosure.open, 'Disclosure dialog must open');
+    select.value = 'PASSPORT';
+    await select.dispatch('change');
+    await getEl('form-disclosure').dispatch('submit');
+    assert.equal(submittedEnvelopes.length, 1, getEl('toast').textContent);
+    assert.equal(submittedEnvelopes[0].recipient_bucket, bobKh);
+    const delivered = await openDeliveryEnvelope(submittedEnvelopes[0].items[0].envelope, {
+      recipientDid: bobSign.did,
+      recipientPrivateJwk: bobEnc.privateJwk,
+      senderManifest: aliceWithAgentManifest,
+    });
+    assert.equal(delivered.payload.kind, 'credential.disclosure');
+    assert.deepEqual(JSON.parse(delivered.payload.text).claims, {
+      name: 'SORANE TARO',
+      date_of_birth: '1992-05-14',
+    });
+
+    // An outbound request uses the same flat text representation.
+    await getEl('btn-open-oid4vp-req').dispatch('click');
+    await getEl('preset-req-mdl').dispatch('click');
+    await getEl('form-oid4vp-request').dispatch('submit');
+    assert.equal(submittedEnvelopes.length, 2);
+    const request = await openDeliveryEnvelope(submittedEnvelopes[1].items[0].envelope, {
+      recipientDid: bobSign.did,
+      recipientPrivateJwk: bobEnc.privateJwk,
+      senderManifest: aliceWithAgentManifest,
+    });
+    assert.equal(request.payload.kind, 'oid4vp.request');
+    assert.equal(JSON.parse(request.payload.text).protocol, 'openid4vp-v1-unsigned');
+
+    const deleteButtons = () => descendants(cardsStage).filter((element) => element.textContent === '削除');
+    while (deleteButtons().length) {
+      const count = deleteButtons().length;
+      await deleteButtons()[0].dispatch('click');
+      await waitFor(() => deleteButtons().length < count, 'Deletion must remove the card from the unlocked view');
+    }
+    assert.equal(mockLocalStorage.getItem(vaultKey), null);
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;
@@ -456,6 +606,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     globalThis.location = origLoc;
     globalThis.fetch = origFetch;
     globalThis.PublicKeyCredential = origPKC;
+    globalThis.Option = origOption;
     if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
   }
 });

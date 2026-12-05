@@ -123,6 +123,28 @@ test('Cloud context consent guard blocks unconsented L1/L2 context and isolates 
   assert.equal(cloudBuilt.contextLevel, 'L2_wallet_metadata');
 });
 
+test('cloud follow-ups use only history from cloud turns without attached app context', () => {
+  const history = [
+    { role: 'user', content: 'unclassified history' },
+    { role: 'assistant', content: 'local-only reply', trustZone: 'local_only', contextLevel: 'L0_help' },
+    { role: 'assistant', content: 'previously attached chat', trustZone: 'external_cloud', contextLevel: 'L1_selected_message' },
+    { role: 'assistant', content: 'previously attached wallet', trustZone: 'external_cloud', contextLevel: 'L2_wallet_metadata' },
+    { role: 'assistant', content: 'public guide reply', trustZone: 'external_cloud', contextLevel: 'L0_help' },
+  ];
+  const cloud = buildGuardedMessages({
+    userQuery: 'Follow-up',
+    trustZone: 'external_cloud',
+    history,
+  });
+  assert.deepEqual(cloud.messages.slice(1), [
+    { role: 'assistant', content: 'public guide reply' },
+    { role: 'user', content: 'Follow-up' },
+  ]);
+
+  const local = buildGuardedMessages({ userQuery: 'Follow-up', trustZone: 'local_only', history });
+  assert.deepEqual(local.messages.slice(1, -1), history.map(({ role, content }) => ({ role, content })));
+});
+
 test('Tier 2 GitHubModelsProvider enforces endpoint allowlist, token expiry, purpose separation, and SSE streaming', async () => {
   // Reject non-allowlisted endpoint
   assert.throws(
@@ -409,6 +431,22 @@ test('Relay stateless GitHub App OAuth exchange & refresh endpoints enforce conf
   const rfData = await okRefresh.json();
   assert.equal(rfData.access_token, 'ghu_refreshed_token');
   assert.equal(rfData.refresh_token, 'ghr_new_refresh');
+});
+
+test('GitHub OAuth relay rejects malformed and oversized token responses', async () => {
+  const { handleGitHubAppOAuthRequest } = await import('../worker/github-oauth.js');
+  const path = '/api/delivery/v1/oauth/github/refresh';
+  const config = { clientId: 'client', clientSecret: 'test-secret' };
+  for (const reply of ['null', '[]', JSON.stringify({ access_token: 'x'.repeat(20 * 1024) })]) {
+    const request = new Request(`https://send.example${path}`, {
+      method: 'POST',
+      body: JSON.stringify({ refresh_token: 'test-refresh' }),
+    });
+    const result = await handleGitHubAppOAuthRequest(request, path, config, {}, async () => new Response(reply));
+    assert.equal(result.status, 502);
+    assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await result.json(), { error: 'github_oauth_invalid_response' });
+  }
 });
 
 test('Wallet github:<login> idp_verified alias bind rejects private ai_inference session and binds via relay', async () => {

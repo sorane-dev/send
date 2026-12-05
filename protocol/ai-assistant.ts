@@ -21,6 +21,11 @@ export interface AiChatMessage {
   content: string;
 }
 
+export interface AiHistoryMessage extends AiChatMessage {
+  trustZone?: AiTrustZone;
+  contextLevel?: AiContextLevel;
+}
+
 export interface AiCompletionRequest {
   messages: AiChatMessage[];
   model?: string;
@@ -291,7 +296,7 @@ export function buildGuardedMessages(options: {
   trustZone: AiTrustZone;
   context?: AiContextInput | null;
   cloudConsentGranted?: boolean;
-  history?: AiChatMessage[];
+  history?: readonly AiHistoryMessage[];
 }): { messages: AiChatMessage[]; retrievedChunks: HelpChunk[]; contextLevel: AiContextLevel } {
   const query = String(options.userQuery || '').trim();
   if (!query) {
@@ -321,10 +326,13 @@ export function buildGuardedMessages(options: {
 
   const messages: AiChatMessage[] = [{ role: 'system', content: systemParts.join('\n\n') }];
 
-  // Keep only short recent history (no system messages)
+  // Cloud history is limited to turns previously sent without attached app context.
   const recentHistory = (options.history || [])
     .filter((m) => m.role === 'user' || m.role === 'assistant')
-    .slice(-6);
+    .filter((m) => options.trustZone !== 'external_cloud'
+      || (m.trustZone === 'external_cloud' && m.contextLevel === 'L0_help'))
+    .slice(-6)
+    .map(({ role, content }) => ({ role, content }));
   messages.push(...recentHistory);
 
   const userContent = sanitized.untrustedMessageBlock

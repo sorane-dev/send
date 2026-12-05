@@ -7,6 +7,7 @@ import { BodyTooLargeError, readJsonObject } from './request-body.js';
 export const GITHUB_OAUTH_ACCESS_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 export const GITHUB_API_USER_URL = 'https://api.github.com/user';
 const MAX_OAUTH_BODY_BYTES = 4096;
+const MAX_GITHUB_JSON_BYTES = 16 * 1024;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 export interface GitHubAppOAuthConfig {
@@ -88,8 +89,8 @@ async function fetchGitHubLoginBestEffort(
       signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) return undefined;
-    const data = (await res.json()) as { login?: unknown };
-    return typeof data.login === 'string' && data.login.trim() ? data.login.trim() : undefined;
+    const data = await readJsonObject(res, MAX_GITHUB_JSON_BYTES);
+    return typeof data?.login === 'string' && data.login.trim() ? data.login.trim() : undefined;
   } catch {
     return undefined;
   }
@@ -187,10 +188,8 @@ export async function handleGitHubAppOAuthRequest(
     return noStoreJson({ error: 'github_oauth_upstream_error', upstream_status: upstreamRes.status }, 502, corsHeaders);
   }
 
-  let tokenData: Record<string, unknown>;
-  try {
-    tokenData = (await upstreamRes.json()) as Record<string, unknown>;
-  } catch {
+  const tokenData = await readJsonObject(upstreamRes, MAX_GITHUB_JSON_BYTES).catch(() => null);
+  if (!tokenData) {
     return noStoreJson({ error: 'github_oauth_invalid_response' }, 502, corsHeaders);
   }
 

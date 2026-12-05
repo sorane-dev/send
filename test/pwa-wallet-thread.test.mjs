@@ -16,6 +16,7 @@ import {
   friendlyClaimLabel,
   isSensitiveClaimKey,
   parseOid4vpRequestPayload,
+  readCredentialMessageText,
 } from '../site/app/wallet-codec.js';
 import {
   createSignedManifest,
@@ -167,7 +168,7 @@ test('E2EE thread flow: OID4VP request and selective disclosure roundtrip via de
     recipientManifest: holder.manifest,
     docId: 'doc-req-1',
     contentType: 'application/json',
-    payload: { kind: 'oid4vp.request', body: reqPayload },
+    payload: { kind: 'oid4vp.request', text: JSON.stringify(reqPayload) },
   });
   const openedReq = await openDeliveryEnvelope(sealedReq.envelope, {
     recipientPrivateJwk: holder.encryption.privateJwk,
@@ -175,7 +176,7 @@ test('E2EE thread flow: OID4VP request and selective disclosure roundtrip via de
     senderManifest: verifier.manifest,
   });
   assert.equal(openedReq.payload.kind, 'oid4vp.request');
-  const parsedReq = parseOid4vpRequestPayload(openedReq.payload.body);
+  const parsedReq = parseOid4vpRequestPayload(readCredentialMessageText(openedReq.payload));
   assert.equal(parsedReq.docType, 'org.iso.18013.5.1.mDL');
   assert.equal(parsedReq.requestsIndividualNumber, false);
 
@@ -192,7 +193,7 @@ test('E2EE thread flow: OID4VP request and selective disclosure roundtrip via de
     recipientManifest: verifier.manifest,
     docId: 'doc-disc-1',
     contentType: 'application/json',
-    payload: { kind: KIND_SELECTIVE_DISCLOSURE, body: JSON.parse(disclosureJson) },
+    payload: { kind: KIND_SELECTIVE_DISCLOSURE, text: disclosureJson },
   });
   const openedResp = await openDeliveryEnvelope(sealedResp.envelope, {
     recipientPrivateJwk: verifier.encryption.privateJwk,
@@ -200,8 +201,22 @@ test('E2EE thread flow: OID4VP request and selective disclosure roundtrip via de
     senderManifest: holder.manifest,
   });
   assert.equal(openedResp.payload.kind, KIND_SELECTIVE_DISCLOSURE);
-  const decodedResp = decodeSelectiveDisclosure(openedResp.payload.body);
+  const decodedResp = decodeSelectiveDisclosure(readCredentialMessageText(openedResp.payload));
   assert.deepEqual(decodedResp.claims, { family_name: '空音', given_name: '太郎' });
+});
+
+test('credential inbox accepts native text and legacy PWA bodies', () => {
+  const data = { claims: { name: 'Sample' } };
+  const text = JSON.stringify(data);
+  const kind = KIND_SELECTIVE_DISCLOSURE;
+  for (const payload of [
+    { kind, text },
+    { kind, body: { type: 'text', text } },
+    { kind, body: text },
+    { kind, body: data },
+  ]) {
+    assert.deepEqual(decodeSelectiveDisclosure(readCredentialMessageText(payload)).claims, data.claims);
+  }
 });
 
 test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and SW precache', async () => {
