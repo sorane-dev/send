@@ -2,7 +2,7 @@
 
 **English** · [日本語](slsa-sbom-cbom-ja.md)
 
-Sorane Send is a working prototype. These controls inventory components and
+soraneSend is a working prototype. These controls inventory components and
 cryptographic material and record build provenance. Independent security
 assessment and operational validation belong to the separate
 [project validation scope](../../README.md#validation-status).

@@ -1,8 +1,8 @@
-# Sorane Send Android / Kotlin SDK
+# soraneSend Android / Kotlin SDK
 
-Kotlin-first SDK for Sorane Send (`:send-core` + `:send-android`) backed by a minimal Rust FFI (`crates/send-crypto-ffi`) via UniFFI for X-Wing (ML-KEM-768 + X25519), COSE_Sign1/COSE_Encrypt, chunked AES-256-GCM, and VC receipts.
+Kotlin-first SDK for soraneSend (`:send-core` + `:send-android`) backed by a minimal Rust FFI (`crates/send-crypto-ffi`) via UniFFI for X-Wing (ML-KEM-768 + X25519), COSE_Sign1/COSE_Encrypt, chunked AES-256-GCM, and VC receipts.
 
-This SDK and the internal-test app are part of the Sorane Send cryptographic
+This SDK and the internal-test app are part of the soraneSend cryptographic
 agility working prototype. Use synthetic documents and test credentials on an
 evaluation relay. [Validation status](../../README.md#validation-status)
 

@@ -9,7 +9,7 @@
 
 ## 1. Purpose
 
-Sorane Send uses self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents so delivery does not depend on any single host or directory. To apply this foundation cleanly across interpersonal messaging, e-government applications, organization-initiated sensitive collection (such as Japanese My Number collection), B2B exchanges, anonymous whistleblowing, and shelter/event distribution, this document defines:
+soraneSend uses self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents so delivery does not depend on any single host or directory. To apply this foundation cleanly across interpersonal messaging, e-government applications, organization-initiated sensitive collection (such as Japanese My Number collection), B2B exchanges, anonymous whistleblowing, and shelter/event distribution, this document defines:
 
 1. A **3-tier DID role model** using `did:jwk` uniformly (Public/Anchor, Pairwise Relationship, and Thread/Ephemeral).
 2. **Capability-based anti-spam** grounded in Pairwise DIDs, including its limits and relay-layer complements.
@@ -21,7 +21,7 @@ Sorane Send uses self-certifying `did:jwk` identifiers and signed `EndpointManif
 
 ## 2. Three-Tier DID Role Model (Uniform `did:jwk`)
 
-Rather than introducing additional DID methods, Sorane Send classifies `did:jwk` + `EndpointManifest` by visibility and lifecycle:
+Rather than introducing additional DID methods, soraneSend classifies `did:jwk` + `EndpointManifest` by visibility and lifecycle:
 
 | Tier | Role | Public Directory | Typical Uses | Rotation / Termination |
 | :--- | :--- | :--- | :--- | :--- |

@@ -1,6 +1,6 @@
 # OpenID4VP / mdoc (ISO 18013-5 / 18013-7) × W3C Digital Credentials API 連携仕様
 
-本文書は、Sorane Send の E2EE 封筒（`oid4vp.request` / `oid4vp.response`）上で ISO/IEC 18013-5 mdoc（mDL / EU PID 等）および W3C Digital Credentials API（OpenID4VP 1.0）を扱うための暗号検証・SDK ブリッジ・外部ウォレット（Multipaz Wallet 等）との相互運用設計を定義する。
+本文書は、soraneSend の E2EE 封筒（`oid4vp.request` / `oid4vp.response`）上で ISO/IEC 18013-5 mdoc（mDL / EU PID 等）および W3C Digital Credentials API（OpenID4VP 1.0）を扱うための暗号検証・SDK ブリッジ・外部ウォレット（Multipaz Wallet 等）との相互運用設計を定義する。
 
 ## 1. 全体アーキテクチャ
 
@@ -59,7 +59,7 @@ SessionTranscript = [
    - Android の `CredentialManager` は、呼び出し元 Send アプリの署名証明書から導出した `android:apk-key-hash:<base64url(sha256)>` を `origin` として Wallet に渡す。
    - `openid4vp-v1-unsigned` で検証する場合、Verifier 側の `expected_origin` および `client_id` を Holder 側 Send アプリの `android:apk-key-hash:...`（サンプルアプリの Identity タブで確認可能）に一致させる必要がある。
 3. **テスト手順（Android 実機）**:
-   1. 実機に Multipaz Wallet APK と `cargo ndk` でネイティブライブラリを同梱した Sorane Send App をインストールし、Multipaz Wallet にテスト用 mDL / EU PID をプロビジョニングする。
+   1. 実機に Multipaz Wallet APK と `cargo ndk` でネイティブライブラリを同梱した soraneSend App をインストールし、Multipaz Wallet にテスト用 mDL / EU PID をプロビジョニングする。
    2. Send App の **Identity** タブに Multipaz のテスト IACA ルート証明書（PEM）を保存し、`Publish Manifest` を実行する。
    3. **Send** タブの **OID4VP Credential Request** から `Self`（または相手端末）宛てに `Send OID4VP Request` を送信する。
    4. **Inbox** タブで `oid4vp.request` の **Present Credential** を押し、Multipaz Wallet で提示を承認する。

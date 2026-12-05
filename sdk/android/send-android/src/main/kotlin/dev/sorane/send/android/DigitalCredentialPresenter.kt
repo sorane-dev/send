@@ -13,7 +13,7 @@ import dev.sorane.send.SendException
 
 /**
  * Bridges Android's CredentialManager Digital Credentials API (OpenID4VP over W3C DC API)
- * with Sorane Send's [Oid4vpRequestPayload] and [Oid4vpResponsePayload].
+ * with soraneSend's [Oid4vpRequestPayload] and [Oid4vpResponsePayload].
  */
 class DigitalCredentialPresenter(private val context: Context) {
     private val credentialManager: CredentialManager = CredentialManager.create(context)

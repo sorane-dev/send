@@ -67,7 +67,7 @@ private const val WALLET_TAB = 1
 private const val GUIDE_TAB = 2
 
 /**
- * Integrated Messenger × Wallet shell for Sorane Send Android:
+ * Integrated Messenger × Wallet shell for soraneSend Android:
  * - Bottom navigation: トーク (Chats), AI (Local Guide), and ウォレット (Wallet).
  * - Top-right settings gear opens SettingsScreen (where cryptographic keys/DIDs/PEM are isolated).
  * - Selecting a thread transitions cleanly to ThreadDetailScreen.
@@ -164,7 +164,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                         text = when (selectedTab) {
                             GUIDE_TAB -> "AI"
                             WALLET_TAB -> "ウォレット"
-                            else -> "Sorane Send"
+                            else -> "soraneSend"
                         },
                         fontWeight = FontWeight.Bold,
                     )

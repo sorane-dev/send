@@ -12,11 +12,11 @@
 
 ---
 
-SBOM と CBOM は構成要素を記録し、SLSA の来歴証明は成果物がどのワークフローで作られたかを検証するために使う。暗号実装や配備環境のセキュリティー評価は別途必要であり、Sorane Send は評価用の working prototype として提供する。[検証範囲](../../README.md#validation-status)
+SBOM と CBOM は構成要素を記録し、SLSA の来歴証明は成果物がどのワークフローで作られたかを検証するために使う。暗号実装や配備環境のセキュリティー評価は別途必要であり、soraneSend は評価用の working prototype として提供する。[検証範囲](../../README.md#validation-status)
 
 ## 1. 全体アーキテクチャ
 
-Sorane Send は TypeScript/Node.js（Cloudflare Workers・PWA・プロトコルライブラリ）、Rust（単一バイナリリレー・CLI）、ベンダー同梱 PQC 暗号バンドル（`protocol/vendor/*.mjs`）、および OCI コンテナから成るマルチエコシステム構成を採用している。本整備では **CycloneDX 1.6** を共通フォーマットとして SBOM と CBOM を一元管理し、**SLSA v1.0/v1.1 Build Level 3** に適合するビルド・来歴署名・検証パイプラインを構築した。
+soraneSend は TypeScript/Node.js（Cloudflare Workers・PWA・プロトコルライブラリ）、Rust（単一バイナリリレー・CLI）、ベンダー同梱 PQC 暗号バンドル（`protocol/vendor/*.mjs`）、および OCI コンテナから成るマルチエコシステム構成を採用している。本整備では **CycloneDX 1.6** を共通フォーマットとして SBOM と CBOM を一元管理し、**SLSA v1.0/v1.1 Build Level 3** に適合するビルド・来歴署名・検証パイプラインを構築した。
 
 ```mermaid
 flowchart LR

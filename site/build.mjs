@@ -6,8 +6,8 @@ const root = new URL('../', import.meta.url);
 const repository = 'https://github.com/sorane-dev/send';
 const schemas = 'docs/schemas/';
 const validationStatus = `${repository}#validation-status`;
-const evaluationNotice = `<p class="evaluation">公開デモは技術評価用です。合成データとテスト鍵をご利用ください。<a href="${validationStatus}">検証範囲</a></p>`;
-const noticeEn = `<p class="evaluation">For evaluation with synthetic data and test keys. <a href="${validationStatus}">Validation status</a></p>`;
+const evaluationNotice = `<p class="evaluation">公開評価サービスです。合成データとテスト鍵をご利用ください。<a href="${validationStatus}">検証範囲</a></p>`;
+const noticeEn = `<p class="evaluation">This public evaluation service is for synthetic data and test keys. <a href="${validationStatus}">Validation status</a></p>`;
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
 const localBase = 'http://localhost:8080' + base;
@@ -35,7 +35,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
 <body>
   <a class="skip" href="#main">${ja ? '本文へ移動' : 'Skip to content'}</a>
   <header class="site-head"><div class="shell header-inner">
-    <a class="brand" href="${route('/')}"><img class="mark" src="/assets/sorane-send.svg" alt="" width="36" height="36"> Sorane Send</a>
+    <a class="brand" href="${route('/')}"><img class="mark" src="/assets/sorane-send.svg" alt="" width="36" height="36"> soraneSend</a>
     <nav aria-label="${ja ? 'メインメニュー' : 'Main navigation'}">
       ${nav('/app/', ja ? 'Web アプリ' : 'Web app')}
       ${nav('/developers/', ja ? '開発者ガイド' : 'Developer guide')}
@@ -47,7 +47,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   </div></header>
   ${content}
   <footer class="site-foot"><div class="shell footer-inner">
-    <small>Sorane Send</small>
+    <small>soraneSend</small>
     <nav aria-label="${ja ? '関連資料' : 'Related documentation'}">
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
       <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
@@ -73,6 +73,7 @@ function landing(locale, copy) {
           <a class="button" href="/app/">${copy.open}</a>
           <a class="button secondary" href="/developers/">${copy.guide}</a>
         </div>
+        <p class="start-note">${copy.startNote}</p>
         ${locale === 'ja' ? evaluationNotice : noticeEn}
       </div>
       <figure class="flow">
@@ -102,10 +103,11 @@ function landing(locale, copy) {
 }
 
 const home = landing('ja', {
-  title: 'Sorane Send | 暗号化メッセージと文書の送受信',
+  title: 'soraneSend | 暗号化メッセージと文書の送受信',
   heading: 'メッセージも文書も、暗号化して宛先へ。',
-  description: 'Sorane Send は、暗号化したメッセージと文書をやり取りし、必要な証明書の属性をチャットから提示できる文書配信アプリです。',
+  description: 'soraneSend は、暗号化したメッセージと文書をやり取りし、必要な証明書の属性をチャットから提示できる文書配信アプリです。',
   open: 'Web アプリを開く',
+  startNote: '外部アカウントは不要です。ブラウザーで配信用の鍵を作成し、相手と宛先リンクを交換して始められます。',
   guide: '開発者ガイド',
   flowTitle: '文書の送信から受領確認まで',
   flow: [
@@ -127,7 +129,7 @@ const home = landing('ja', {
   ai: 'AI アシスタントの設計',
 });
 
-const guide = page('開発者ガイド | Sorane Send', '合成データで Sorane Send の送受信と受領確認を試します。', `
+const guide = page('開発者ガイド | soraneSend', '合成データで soraneSend の送受信と受領確認を試します。', `
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>開発者ガイド</h1>
@@ -169,11 +171,11 @@ npm start</code></pre>
     </div>
   </main>`, '/developers/');
 
-const phase4Guide = page('統合ガイド | Sorane Send', 'Sorane Send の 3 層 DID・Social Graph・配信・通知・受領証・本人確認・代理委任を外部システムに組み込むためのガイド。', `
+const phase4Guide = page('統合ガイド | soraneSend', 'soraneSend の 3 層 DID・Social Graph・配信・通知・受領証・本人確認・代理委任を外部システムに組み込むためのガイド。', `
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>統合ガイド（外部プロジェクト向け実装仕様）</h1>
-      <p>Web / モバイル / 業務システム / ウォレット / AI エージェントが Sorane Send をクライアント・ゲートウェイとして実装するためのプロトコル契約と実装の範囲を説明します。以下の API は TypeScript リレーを基準とします。S3 署名 URL、外部通知、本人確認の利用可否は配備設定に依存します。</p>
+      <p>Web / モバイル / 業務システム / ウォレット / AI エージェントが soraneSend をクライアント・ゲートウェイとして実装するためのプロトコル契約と実装の範囲を説明します。以下の API は TypeScript リレーを基準とします。S3 署名 URL、外部通知、本人確認の利用可否は配備設定に依存します。</p>
       <p><a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="/developers/spec/delivery-relay-v1.openapi.json">Relay OpenAPI 3.1</a> · <a href="${repository}/blob/main/docs/design/did-management-and-social-graph-ja.md">DID・Social Graph 設計</a> · <a href="${repository}/blob/main/docs/formal/delivery/README-ja.md">Lean 4 形式検証スイート</a></p>
     </header>
     <div class="doc">
@@ -365,7 +367,7 @@ const entries = operations.map(({ method, path, operation, id }) => {
     <details><summary>OpenAPI 定義</summary><pre><code>${escape(JSON.stringify(operation, null, 2))}</code></pre></details>
   </article>`;
 }).join('');
-const reference = page('API リファレンス | Sorane Send', 'Sorane Send の API エンドポイントと OpenAPI 定義。', `
+const reference = page('API リファレンス | soraneSend', 'soraneSend の API エンドポイントと OpenAPI 定義。', `
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>API リファレンス</h1>
@@ -380,7 +382,7 @@ const reference = page('API リファレンス | Sorane Send', 'Sorane Send の 
     </div>
   </main>`, '/developers/reference/');
 
-const notFound = page('ページが見つかりません | Sorane Send', '指定されたページはありません。', `
+const notFound = page('ページが見つかりません | soraneSend', '指定されたページはありません。', `
   <main id="main" class="shell doc-head">
     <h1>ページが見つかりません</h1>
     <p><a href="/">トップに戻る</a></p>
@@ -412,10 +414,11 @@ const storageDesign = `${repository}/blob/main/docs/design/custom-s3-storage.md`
 const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a> · <a href="${socialGraphDesign}">DID &amp; Social Graph</a></p>`;
 
 const homeEn = landing('en', {
-  title: 'Sorane Send | Encrypted messaging and document delivery',
+  title: 'soraneSend | Encrypted messaging and document delivery',
   heading: 'Send encrypted messages and documents',
-  description: 'Sorane Send lets you exchange encrypted messages and documents, and present selected credential details from a conversation.',
+  description: 'soraneSend lets you exchange encrypted messages and documents, and present selected credential details from a conversation.',
   open: 'Open the web app',
+  startNote: 'Your browser creates your delivery keys. Exchange contact links to get started without a separate sign-in.',
   guide: 'Developer guide',
   flowTitle: 'From sending to acknowledgment',
   flow: [
@@ -429,7 +432,7 @@ const homeEn = landing('en', {
     ['AI assistant', 'Search the built-in guide on your device. Use an on-device model in supported browsers, or configure GitHub Models and opt in.'],
     ['Wallet', 'Store encrypted test credential profiles and review which fields to share in a conversation.'],
   ],
-  integrationTitle: 'Integrate with Sorane Send',
+  integrationTitle: 'Integrate with soraneSend',
   integration: 'Build a client or relay around signed delivery manifests, COSE envelopes, and receipt acknowledgment. Use S3-compatible storage for large attachments.',
   integrationGuide: 'Integration guide',
   api: 'API reference',
@@ -437,7 +440,7 @@ const homeEn = landing('en', {
   ai: 'AI assistant design',
 });
 
-const guideEn = english('Developer Guide | Sorane Send', 'Run a local relay and send a synthetic document.', `
+const guideEn = english('Developer Guide | soraneSend', 'Run a local relay and send a synthetic document.', `
   <main id="main" class="shell">
     <header class="doc-head"><h1>Developer Guide</h1><p>Send a synthetic document through a local relay and verify receipt.</p>${noticeEn}</header>
     <div class="doc">
@@ -453,7 +456,7 @@ npm start</code></pre><p>The relay listens on <code>${localBase}</code>. Run <co
     </div>
   </main>`, '/developers/');
 
-const phase4En = english('Integration Guide | Sorane Send', 'Integrate an evaluation client or relay with Sorane Send.', `
+const phase4En = english('Integration Guide | soraneSend', 'Integrate an evaluation client or relay with soraneSend.', `
   <main id="main" class="shell">
     <header class="doc-head"><h1>Integration Guide</h1><p>Protocol contracts for Web, mobile, service, wallet, and AI agent clients.</p>${noticeEn}${schemasEn}</header>
     <div class="doc">
@@ -508,7 +511,7 @@ const entriesEn = entries.replaceAll('(非推奨・互換用)', '(deprecated)')
   .replaceAll('レスポンス', 'Responses')
   .replaceAll('OpenAPI 定義', 'OpenAPI operation');
 
-const referenceEn = english('API Reference | Sorane Send', 'Sorane Send relay endpoints and OpenAPI definitions.', `
+const referenceEn = english('API Reference | soraneSend', 'soraneSend relay endpoints and OpenAPI definitions.', `
   <main id="main" class="shell">
     <header class="doc-head"><h1>API Reference</h1>${noticeEn}
       <p>Public evaluation relay <code>https://send.sorane.dev${base}</code> · Local relay <code>${localBase}</code></p>${schemasEn}
@@ -517,7 +520,7 @@ const referenceEn = english('API Reference | Sorane Send', 'Sorane Send relay en
     <div class="doc ref-grid"><nav class="ref-nav" aria-label="Relay endpoints"><ul>${listing}</ul></nav><div>${entriesEn}</div></div>
   </main>`, '/developers/reference/');
 
-const notFoundEn = english('Page not found | Sorane Send', 'The requested page was not found.', `
+const notFoundEn = english('Page not found | soraneSend', 'The requested page was not found.', `
   <main id="main" class="shell doc-head"><h1>Page not found</h1><p><a href="/">Go to the homepage</a></p></main>`);
 
 const androidPrivacyEn = english('Privacy Policy | soraneSend', 'How the soraneSend Android app handles data.', `

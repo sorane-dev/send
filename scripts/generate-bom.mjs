@@ -1162,7 +1162,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:sha-1-websocket-rfc6455',
       name: 'SHA-1 (RFC 6455 WebSocket Handshake Only)',
-      description: 'Non-security SHA-1 used by the RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party Sorane Send cryptographic code.',
+      description: 'Non-security SHA-1 used by the RFC 6455 Sec-WebSocket-Accept handshake inside transitive WebSocket libraries (tungstenite / ws). Prohibited in all first-party soraneSend cryptographic code.',
       cryptoProperties: {
         assetType: 'algorithm',
         oid: '1.3.14.3.2.26',
@@ -1244,7 +1244,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:proto:cose-sign-then-encrypt-v2',
-      name: 'Sorane Send COSE Sign-then-Encrypt v2 (RFC 9052)',
+      name: 'soraneSend COSE Sign-then-Encrypt v2 (RFC 9052)',
       description: 'End-to-end authenticated encryption combining COSE_Sign1 (tag 18) inside COSE_Encrypt (tag 96) with X-Wing exclusive HNDL-safe CEK wrapping or P-256 classical fallback.',
       cryptoProperties: {
         assetType: 'protocol',
@@ -1729,7 +1729,7 @@ function buildMetadata(rootMeta, bomKind, timestamp) {
           group: '@sorane-dev',
           name: 'send-bom-generator',
           version: GENERATOR_VERSION,
-          description: 'Deterministic CycloneDX 1.6 SBOM/CBOM generator for Sorane Send',
+          description: 'Deterministic CycloneDX 1.6 SBOM/CBOM generator for soraneSend',
         },
       ],
     },

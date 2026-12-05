@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Command send-interop provides a lightweight standalone CLI for verifying
-// Sorane Send protocol interoperability from Go.
+// soraneSend protocol interoperability from Go.
 package main
 
 import (

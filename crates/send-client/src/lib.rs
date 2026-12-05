@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Strict, compact Rust client library for Sorane Send eDelivery.
+//! Strict, compact Rust client library for soraneSend eDelivery.
 
 mod storage;
 pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
@@ -1907,7 +1907,7 @@ mod tests {
         use axum::{Json, Router, routing::get};
         use send_crypto::cose::{sign_matrix_binding, sign_well_known_descriptor};
 
-        // 1. Independent Sorane Send Relay (host A)
+        // 1. Independent soraneSend Relay (host A)
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
         let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

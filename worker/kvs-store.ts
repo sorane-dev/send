@@ -404,7 +404,7 @@ export interface KvRelayBundle {
 }
 
 /**
- * Builds all Sorane Send relay stores on top of a single `KvBackend` (+ optional `ObjectStore`),
+ * Builds all soraneSend relay stores on top of a single `KvBackend` (+ optional `ObjectStore`),
  * implementing the shared Node/Rust KVS schema, Claim Check offload, and atomic CAS invariants.
  */
 export function createKvRelayBundle(

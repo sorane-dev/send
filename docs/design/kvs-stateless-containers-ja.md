@@ -14,7 +14,7 @@ Cloudflare では Durable Objects（SQLite 組み込み）により常時課金�
 
 1. **RDB の固定費**: マネージド RDB（Cloud SQL / RDS / Aurora Serverless 等）はアイドル時でも最小インスタンス・最小 ACU の常時課金が発生し、小〜中規模や BCP 待機系ノードの運用コストを押し上げる。
 2. **現行コンテナ実装の単一ノード制約**: 現行の Node コンテナ（[`deploy/container/server.mjs`](../../deploy/container/server.mjs)）および Rust コンテナ（[`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs)）はローカル SQLite とローカルファイルシステムを前提としており、水平スケールやスケールトゥゼロができない。
-3. **ドメイン特性との適合**: Sorane Send リレーの全データモデルには JOIN もアドホック検索もなく、すべて「キー指定の読み書き」「パーティション内レンジ取得」「条件付き更新（CAS）」「TTL 自動失効」で表現できる。
+3. **ドメイン特性との適合**: soraneSend リレーの全データモデルには JOIN もアドホック検索もなく、すべて「キー指定の読み書き」「パーティション内レンジ取得」「条件付き更新（CAS）」「TTL 自動失効」で表現できる。
 
 ### 1.2 設計原則
 1. **最初から Immutable / 完全ステートレスに設計する**: インメモリ状態を残して「単一レプリカ制約」等の制限事項を後追いするのではなく、5 クラウド × 2 ランタイム（Node / Rust）展開の前提として最初から完全ステートレス・Read-Only Root Filesystem で動作する契約に統一する。

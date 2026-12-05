@@ -41,7 +41,7 @@ type Identity struct {
 	Encryption *EncryptionKey
 }
 
-// GenerateIdentity creates a new Sorane Send identity with ES256 root key and X-Wing encryption key.
+// GenerateIdentity creates a new soraneSend identity with ES256 root key and X-Wing encryption key.
 func GenerateIdentity() (*Identity, error) {
 	sig, err := GenerateES256SigningKey()
 	if err != nil {
@@ -62,7 +62,7 @@ func (id *Identity) KeyHash() (string, error) {
 	return id.Signing.KeyHash()
 }
 
-// Client is a portable HTTP client for the Sorane Send Relay API (/api/delivery/v1).
+// Client is a portable HTTP client for the soraneSend Relay API (/api/delivery/v1).
 type Client struct {
 	RelayBase  string
 	HTTPClient *http.Client

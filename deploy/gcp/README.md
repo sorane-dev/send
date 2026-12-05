@@ -1,6 +1,6 @@
 # Google Cloud ゼロコスト試験ノード配備ガイド（Cloud Run + Firestore + GCS）
 
-Cloud SQL（RDB）も Confidential VM も使わず、Google Cloud の常時無料枠に収まる構成で Sorane Send リレーの試験ノードを立ち上げる手順です。
+Cloud SQL（RDB）も Confidential VM も使わず、Google Cloud の常時無料枠に収まる構成で soraneSend リレーの試験ノードを立ち上げる手順です。
 
 ## 構成と月額目安（低トラフィック前提）
 

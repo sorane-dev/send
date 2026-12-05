@@ -2,7 +2,7 @@
 
 **English** · [日本語](README-ja.md)
 
-These executable specifications model selected invariants of the Sorane Send
+These executable specifications model selected invariants of the soraneSend
 working prototype. The proofs apply to the models and their assumptions.
 Cryptographic implementations, runtime refinement, providers, and operational
 load require separate validation. [Project validation status](../../../README.md#validation-status)

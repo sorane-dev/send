@@ -3,9 +3,9 @@ name: sorane-send-delegation-admin
 description: Assist a human Principal in designing least-privilege AI agent delegations, generating grant/revoke CLI commands, auditing active manifest subkeys, and executing HITL draft approvals.
 ---
 
-# Sorane Send Delegation Admin (Principal Assistant)
+# soraneSend Delegation Admin (Principal Assistant)
 
-Use this skill when helping a human account owner or organization administrator onboard, scope, approve, audit, or revoke AI agents on Sorane Send.
+Use this skill when helping a human account owner or organization administrator onboard, scope, approve, audit, or revoke AI agents on soraneSend.
 
 ## Golden Rules
 

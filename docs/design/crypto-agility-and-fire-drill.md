@@ -2,7 +2,7 @@
 
 English · [日本語](crypto-agility-and-fire-drill-ja.md)
 
-This specification extends Sorane Send's cryptographic agility beyond KEMs and signatures so that **hash functions, KDFs, and symmetric AEAD ciphers** are all first-class policy-governed primitives.
+This specification extends soraneSend's cryptographic agility beyond KEMs and signatures so that **hash functions, KDFs, and symmetric AEAD ciphers** are all first-class policy-governed primitives.
 
 The goal is **not** to immediately delete SHA-2 or ES256 from the codebase. SHA-256 and AES-256-GCM remain standard mainstream defaults (CNSA 2.0 / FIPS), and retaining legacy verifier code is required to validate historical receipts, audit chains, and `KeySuccessionCert` transitions. Instead, as a cryptographic agility proof of concept, the system keeps algorithms implemented while governing them through a **4-stage lifecycle policy** and **Crypto-Break Fire Drills** that demonstrate safe phase-out, downgrade rejection, and zero-downtime failover.
 

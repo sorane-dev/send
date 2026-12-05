@@ -1,10 +1,10 @@
-# Sorane Send — Independent Go Implementation (`interop/go`)
+# soraneSend — Independent Go Implementation (`interop/go`)
 
-Independent, minimal-dependency Go 1.24+ implementation of the **Sorane Send v2**
+Independent, minimal-dependency Go 1.24+ implementation of the **soraneSend v2**
 cryptographic envelope protocol and Relay API (`/api/delivery/v1`) client, built to
 verify specification portability and cross-language interoperability.
 
-This client is part of the Sorane Send cryptographic agility working prototype.
+This client is part of the soraneSend cryptographic agility working prototype.
 Evaluate it with synthetic documents and test credentials.
 [Validation status](../../README.md#validation-status)
 

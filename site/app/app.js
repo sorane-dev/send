@@ -2712,7 +2712,7 @@ function renderAiMessages() {
     : [{
       role: 'assistant',
       meta: '🔒 Local-first AI',
-      content: 'Sorane Send の使い方・暗号設計・Wallet・Profile E 委任について質問できます。\nデフォルトでは端末内（オフライン）で動作し、高度なモデルが必要な場合のみ GitHub App で BYOAI 接続できます。',
+      content: 'soraneSend の使い方・暗号設計・Wallet・Profile E 委任について質問できます。\nデフォルトでは端末内（オフライン）で動作し、高度なモデルが必要な場合のみ GitHub App で BYOAI 接続できます。',
     }];
 
   for (const msg of list) {

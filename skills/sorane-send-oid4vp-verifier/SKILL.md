@@ -3,9 +3,9 @@ name: sorane-send-oid4vp-verifier
 description: Conduct privacy-minimized OpenID4VP / ISO 18013-5 (mdoc) identity verification as a delegated Verifier AI agent while enforcing DCQL data minimization, Japanese Individual Number (My Number) statutory guards, x5chain IACA PKIX pinning, 1-time session consumption, and LLM PII isolation.
 ---
 
-# Sorane Send OpenID4VP Verifier & Holder Triage (Profile D × Profile E)
+# soraneSend OpenID4VP Verifier & Holder Triage (Profile D × Profile E)
 
-Use this skill whenever an AI agent requests or verifies ISO/IEC 18013-5 (`mdoc` / mDL / My Number Card) presentations over Sorane Send (`oid4vp.request` / `oid4vp.response`), or triages an incoming `oid4vp.request` on behalf of a human Holder.
+Use this skill whenever an AI agent requests or verifies ISO/IEC 18013-5 (`mdoc` / mDL / My Number Card) presentations over soraneSend (`oid4vp.request` / `oid4vp.response`), or triages an incoming `oid4vp.request` on behalf of a human Holder.
 
 ## Non-Negotiable Legal & Cryptographic Invariants
 

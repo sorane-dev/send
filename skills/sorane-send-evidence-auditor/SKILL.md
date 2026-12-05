@@ -1,9 +1,9 @@
 ---
 name: sorane-send-evidence-auditor
-description: Cryptographically verify and report on Sorane Send eDelivery 3-layer receipt VCs, AgentDelegationCredential chains, ApprovalAttestations, and tamper-evident OrgOpenAuditEntry v2 hash chains.
+description: Cryptographically verify and report on soraneSend eDelivery 3-layer receipt VCs, AgentDelegationCredential chains, ApprovalAttestations, and tamper-evident OrgOpenAuditEntry v2 hash chains.
 ---
 
-# Sorane Send Evidence Auditor
+# soraneSend Evidence Auditor
 
 Use this skill when auditing who sent, received, opened, or acknowledged a document, including verifying AI agent proxy authority and human approvals.
 

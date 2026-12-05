@@ -1,11 +1,11 @@
 ---
 name: sorane-send-a2a-bridge
-description: Coordinate cross-organization AI-to-AI (A2A) workflows over Sorane Send with cryptographic Principal attribution, peer delegation verification, loop/injection guards, and mandatory HITL escalation at trust boundaries.
+description: Coordinate cross-organization AI-to-AI (A2A) workflows over soraneSend with cryptographic Principal attribution, peer delegation verification, loop/injection guards, and mandatory HITL escalation at trust boundaries.
 ---
 
-# Sorane Send A2A Bridge (Cross-Organization Agent-to-Agent Protocol)
+# soraneSend A2A Bridge (Cross-Organization Agent-to-Agent Protocol)
 
-Use this skill when an AI agent communicates with another organization's AI agent (or automated workflow endpoint) via Sorane Send envelopes or threads (`thread:post:handoff`, `agent.handoff`, `agent.approval.request`).
+Use this skill when an AI agent communicates with another organization's AI agent (or automated workflow endpoint) via soraneSend envelopes or threads (`thread:post:handoff`, `agent.handoff`, `agent.approval.request`).
 
 ## Core A2A Security Invariants
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "Distributed Document Delivery Relay API",
     "version": "1.0.0",
-    "description": "Evaluation API for Sorane Send, a working prototype for cryptographic agility in distributed document delivery. Relay capabilities vary by adapter. Use synthetic documents and test credentials."
+    "description": "Evaluation API for soraneSend, a working prototype for cryptographic agility in distributed document delivery. Relay capabilities vary by adapter. Use synthetic documents and test credentials."
   },
   "servers": [
     {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://send.sorane.dev/schemas/delivery-protocol-v2.schema.json",
   "title": "Distributed Document Delivery v2 Protocol Data Models",
-  "description": "Machine-readable schema for the Sorane Send cryptographic agility working prototype. Defines EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, Social Graph models (ChannelInvitation, EndorsementAttestation, ContactVaultSnapshot, ChannelRecord), WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
+  "description": "Machine-readable schema for the soraneSend cryptographic agility working prototype. Defines EndpointManifest (sorane.delivery.manifest.v2), DeliveryPayload, AliasBindingRecord, DeliveryThreadRecord, DeliveryThreadMessage, Social Graph models (ChannelInvitation, EndorsementAttestation, ContactVaultSnapshot, ChannelRecord), WellKnownSendDescriptor, MatrixEndpointBinding, SignedContactCard, WebFingerResponse, WrappedVaultEnvelope, and cryptographic algorithm identifiers.",
   "$defs": {
     "DidJwk": {
       "type": "string",

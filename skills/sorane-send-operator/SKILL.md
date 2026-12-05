@@ -1,11 +1,11 @@
 ---
 name: sorane-send-operator
-description: Safely participate in the Sorane Send E2EE document delivery network as a delegated AI agent via MCP or CLI, enforcing TOFU verification, anti-misdelivery document binding, prompt-injection defense, and human-in-the-loop (HITL) approval.
+description: Safely participate in the soraneSend E2EE document delivery network as a delegated AI agent via MCP or CLI, enforcing TOFU verification, anti-misdelivery document binding, prompt-injection defense, and human-in-the-loop (HITL) approval.
 ---
 
-# Sorane Send Operator (Delegated AI Agent)
+# soraneSend Operator (Delegated AI Agent)
 
-Use this skill whenever operating on the Sorane Send network (`send-mcp` tools or `send` CLI) on behalf of a human or organizational Principal.
+Use this skill whenever operating on the soraneSend network (`send-mcp` tools or `send` CLI) on behalf of a human or organizational Principal.
 
 ## Core Security Invariants (Never Violate)
 

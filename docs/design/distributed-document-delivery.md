@@ -2,7 +2,7 @@
 
 **English** · [日本語](distributed-document-delivery-ja.md)
 
-Sorane Send is a working prototype for cryptographic agility in distributed
+soraneSend is a working prototype for cryptographic agility in distributed
 document delivery. Evaluate it with synthetic documents and test keys.
 [Validation status](../../README.md#validation-status)
 

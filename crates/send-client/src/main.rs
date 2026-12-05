@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Compact CLI for Sorane Send (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-*`, `audit-verify`).
+//! Compact CLI for soraneSend (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-*`, `audit-verify`).
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_client::{FileUpload, IdentityBundle, SendClient, StorageBucketRegistration};

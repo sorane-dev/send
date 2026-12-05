@@ -48,8 +48,8 @@ test('Tier 1 OnDeviceLanguageModelProvider uses browser LanguageModel API when a
       return {
         async *promptStreaming(promptText) {
           captured.promptText = promptText;
-          yield 'Sorane Send ';
-          yield 'Sorane Send uses X-Wing.';
+          yield 'soraneSend ';
+          yield 'soraneSend uses X-Wing.';
         },
         destroy() { captured.destroyed = true; },
       };
@@ -67,7 +67,7 @@ test('Tier 1 OnDeviceLanguageModelProvider uses browser LanguageModel API when a
     for await (const delta of provider.complete({ messages })) {
       out += delta;
     }
-    assert.equal(out, 'Sorane Send uses X-Wing.');
+    assert.equal(out, 'soraneSend uses X-Wing.');
     assert.equal(captured.destroyed, true);
     assert.match(captured.opts.systemPrompt, /X-Wing/);
   } finally {
@@ -208,7 +208,7 @@ test('Tier 2 GitHubModelsProvider enforces endpoint allowlist, token expiry, pur
   assert.equal(await provider.isAvailable(), true);
 
   const { messages } = buildGuardedMessages({
-    userQuery: 'What is Sorane Send?',
+    userQuery: 'What is soraneSend?',
     trustZone: 'external_cloud',
   });
   let out = '';

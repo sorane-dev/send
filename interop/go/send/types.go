@@ -58,7 +58,7 @@ func SHA256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// PublicJWK represents a public JSON Web Key supported by Sorane Send
+// PublicJWK represents a public JSON Web Key supported by soraneSend
 // (EC P-256 or AKP X-Wing).
 type PublicJWK struct {
 	Kty string `json:"kty"`

@@ -1,9 +1,9 @@
 ---
 name: sorane-send-intake-triage
-description: Perform first-line intake validation, deficiency checks, and human handoff for Sorane Send eDelivery business/government threads (Profile C) while preserving non-repudiation and human-only final acceptance.
+description: Perform first-line intake validation, deficiency checks, and human handoff for soraneSend eDelivery business/government threads (Profile C) while preserving non-repudiation and human-only final acceptance.
 ---
 
-# Sorane Send Intake & Triage (Profile C Threads)
+# soraneSend Intake & Triage (Profile C Threads)
 
 Use this skill when acting as an organizational first-line intake AI agent reviewing incoming submissions and delivery threads.
 

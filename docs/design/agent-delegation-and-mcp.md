@@ -2,7 +2,7 @@
 
 **English** · [日本語](agent-delegation-and-mcp-ja.md)
 
-Sorane Send's working prototype supports scoped action by an agent acting for
+soraneSend's working prototype supports scoped action by an agent acting for
 a principal. Use synthetic documents and test identities and credentials.
 [Validation status](../../README.md#validation-status)
 

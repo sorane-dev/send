@@ -1,16 +1,16 @@
-# Sorane Send
+# soraneSend
 
 [English](../README.md) · **日本語**
 
-**Sorane Send は、暗号アジリティー（crypto agility）とケイパビリティーベースの分散文書配信を検証する working prototype です。** 本番品質には達していません。公開デモ・クライアント・リレーの評価には合成データとテスト鍵を使ってください。
+**soraneSend は、暗号アジリティー（crypto agility）とケイパビリティーベースの分散文書配信を検証する working prototype です。** 本番品質には達していません。公開デモ・クライアント・リレーの評価には合成データとテスト鍵を使ってください。
 
-[プロジェクトサイト・開発者ガイド（日本語）](https://send.sorane.dev/ja/) · [English site](https://send.sorane.dev) · [文書配信プロトコル設計](design/distributed-document-delivery-ja.md) · [DID 管理・Social Graph 設計](design/did-management-and-social-graph-ja.md)
+[Web アプリを開く](https://send.sorane.dev/app/) · [プロジェクトサイト・開発者ガイド（日本語）](https://send.sorane.dev/ja/) · [English site](https://send.sorane.dev) · [文書配信プロトコル設計](design/distributed-document-delivery-ja.md) · [DID 管理・Social Graph 設計](design/did-management-and-social-graph-ja.md)
 
 ---
 
 ## アーキテクチャ概要
 
-Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManifest` を共通基盤として、**識別子**・**チャネル確立**・**暗号トランスポート**・**リレー配置**を疎結合な層に分離しています。
+soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManifest` を共通基盤として、**識別子**・**チャネル確立**・**暗号トランスポート**・**リレー配置**を疎結合な層に分離しています。
 
 ### 1. 暗号アジリティーと 3 段階データプレーン（Core）
 

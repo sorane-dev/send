@@ -353,11 +353,11 @@ export async function createPasskeyWithPrf(displayName: string): Promise<{
   const cred = (await navigator.credentials.create({
     publicKey: {
       challenge,
-      rp: { name: 'Sorane Send' },
+      rp: { name: 'soraneSend' },
       user: {
         id: userId,
         name: displayName || 'sorane-send-user',
-        displayName: displayName || 'Sorane Send User',
+        displayName: displayName || 'soraneSend User',
       },
       pubKeyCredParams: [
         { type: 'public-key', alg: -7 },

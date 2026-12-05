@@ -1,6 +1,6 @@
 {
-  "name": "Sorane Send",
-  "short_name": "Sorane Send",
+  "name": "soraneSend",
+  "short_name": "soraneSend",
   "description": "Encrypted messaging, attachments, and credential sharing",
   "start_url": "./",
   "scope": "./",

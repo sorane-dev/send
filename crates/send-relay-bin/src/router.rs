@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Axum HTTP/WebSocket/SSE router for Sorane Send Relay.
+//! Axum HTTP/WebSocket/SSE router for soraneSend Relay.
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};

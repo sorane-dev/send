@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Sorane Send Principal & AI Agent Delegation CLI + MCP launcher.
+// soraneSend Principal & AI Agent Delegation CLI + MCP launcher.
 // Supports structured JSON output for deterministic automation and HITL workflows.
 
 import { existsSync, openAsBlob, readdirSync, readFileSync } from 'node:fs';

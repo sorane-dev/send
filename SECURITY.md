@@ -1,6 +1,6 @@
 # Security Policy
 
-Sorane Send is a working prototype for cryptographic agility. Use synthetic
+soraneSend is a working prototype for cryptographic agility. Use synthetic
 documents and test credentials during evaluation. An independent security review
 and production operational validation remain outstanding. Lean proofs cover
 specified models, and artifact attestations establish build provenance.
@@ -16,7 +16,7 @@ Do **not** open public GitHub issues for suspected security vulnerabilities, cry
 
 ## Software & Cryptography Bills of Materials (SBOM / CBOM)
 
-Sorane Send maintains machine-readable **CycloneDX 1.6** inventories covering Node.js/npm dependencies, Rust Cargo crates, vendored post-quantum cryptography bundles (`protocol/vendor/*.mjs`), digest-pinned container base images, and all cryptographic algorithms, protocols, and key material classes:
+soraneSend maintains machine-readable **CycloneDX 1.6** inventories covering Node.js/npm dependencies, Rust Cargo crates, vendored post-quantum cryptography bundles (`protocol/vendor/*.mjs`), digest-pinned container base images, and all cryptographic algorithms, protocols, and key material classes:
 
 - Checked-in CBOM (drift-checked in CI): [`docs/security/cbom.cdx.json`](docs/security/cbom.cdx.json)
 - Local deterministic generation: `npm run bom:generate` (writes `bom-out/sbom.cdx.json`, `bom-out/cbom.cdx.json`, `bom-out/bom.cdx.json`)

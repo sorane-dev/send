@@ -14,7 +14,7 @@ Cloudflare deployments achieve serverless persistence without a standing RDB via
 
 1. **Standing RDB costs**: Managed RDBs (Cloud SQL, RDS, Aurora Serverless, etc.) incur minimum instance or minimum ACU charges even while idle, dominating costs for small-to-medium deployments and BCP standby nodes.
 2. **Single-node constraints in current containers**: Both the Node container ([`deploy/container/server.mjs`](../../deploy/container/server.mjs)) and the Rust container ([`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs)) assume local SQLite and a local filesystem, preventing horizontal scaling and scale-to-zero.
-3. **Domain fit**: Sorane Send relays require no relational JOINs or ad-hoc queries. Every access pattern reduces to point key lookups, partition-scoped range scans, compare-and-swap (CAS) conditional updates, and TTL expiration.
+3. **Domain fit**: soraneSend relays require no relational JOINs or ad-hoc queries. Every access pattern reduces to point key lookups, partition-scoped range scans, compare-and-swap (CAS) conditional updates, and TTL expiration.
 
 ### 1.2 Design Principles
 1. **Immutable and stateless from day one**: Rather than leaving in-memory state behind and documenting single-replica caveats across 5 clouds × 2 runtimes (Node / Rust), design containers to be fully stateless with a read-only root filesystem from the outset.

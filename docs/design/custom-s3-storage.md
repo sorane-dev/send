@@ -2,7 +2,7 @@
 
 **English** · [日本語](custom-s3-storage-ja.md)
 
-Sorane Send accounts can register multiple private S3-compatible buckets on a
+soraneSend accounts can register multiple private S3-compatible buckets on a
 Node or Cloudflare Worker relay. The sender selects a bucket per transfer.
 When omitted, the relay uses the sender's default, then shared storage if no
 default is registered. Bucket IDs belong to the relay that issued them.

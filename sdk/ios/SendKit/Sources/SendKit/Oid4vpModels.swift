@@ -106,7 +106,7 @@ public struct Oid4vpResponsePayload: Codable, Equatable, Sendable {
     }
 }
 
-/// Helpers for connecting Sorane Send E2E (`oid4vp.request` / `oid4vp.response`)
+/// Helpers for connecting soraneSend E2E (`oid4vp.request` / `oid4vp.response`)
 /// with Digital Credentials API requests and Verifier-side native `mdoc` + `x5chain` PKIX verification.
 public enum Oid4vpDcApiBridge {
     public static func createEphemeralJweKey(kid: String = "send-oid4vp-1") throws -> EphemeralJweKeyPair {

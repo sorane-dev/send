@@ -5,7 +5,7 @@ import uniffi.send_crypto_ffi.inspectIdentity
 import uniffi.send_crypto_ffi.keyHashFromDidStr
 
 /**
- * Holds a Sorane Send identity (ES256 signing key + X-Wing PQC encryption key)
+ * Holds a soraneSend identity (ES256 signing key + X-Wing PQC encryption key)
  * backed by serialized JSON managed via `send-crypto-ffi`.
  */
 class SendIdentity private constructor(

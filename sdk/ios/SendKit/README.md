@@ -1,8 +1,8 @@
 # SendKit (iOS / macOS Swift SDK)
 
-Swift SDK for Sorane Send eDelivery, powered by `URLSession` + `Keychain` on the Swift side and `crates/send-crypto-ffi` (Mozilla UniFFI) for X-Wing post-quantum KEM, COSE/CBOR, and chunked AES-256-GCM cryptography.
+Swift SDK for soraneSend eDelivery, powered by `URLSession` + `Keychain` on the Swift side and `crates/send-crypto-ffi` (Mozilla UniFFI) for X-Wing post-quantum KEM, COSE/CBOR, and chunked AES-256-GCM cryptography.
 
-SendKit and the SwiftUI SendApp are part of the Sorane Send cryptographic
+SendKit and the SwiftUI SendApp are part of the soraneSend cryptographic
 agility working prototype. Evaluate them with synthetic documents and test
 credentials. [Validation status](../../../README.md#validation-status)
 

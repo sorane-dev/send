@@ -1,9 +1,9 @@
 ---
 name: sorane-send-bcp-ops
-description: Operate Sorane Send reliably during relay outages, key rotations, and degraded network conditions using multi-relay failover, TOFU pinning, KeySuccessionCert verification, and offline Dead-Drop/QR fallback without weakening cryptography.
+description: Operate soraneSend reliably during relay outages, key rotations, and degraded network conditions using multi-relay failover, TOFU pinning, KeySuccessionCert verification, and offline Dead-Drop/QR fallback without weakening cryptography.
 ---
 
-# Sorane Send BCP Operations (Multi-Relay Failover & Resilient Delivery)
+# soraneSend BCP Operations (Multi-Relay Failover & Resilient Delivery)
 
 Use this skill when handling relay failures, host-independent discovery (`web:`, `acct:`, `matrix:`, `send://`), key rotations (`KeySuccessionCert`), or offline/degraded-network delivery (BCP / disaster continuity).
 

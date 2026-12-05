@@ -2,7 +2,7 @@
 
 [English](ai-assistant-and-byoai.md) · **日本語**
 
-Sorane Send は同梱ガイドを使い、暗号化配信、ウォレット、代理委任の操作を案内する。公開アプリの評価には合成データとテスト鍵を使う。
+soraneSend は同梱ガイドを使い、暗号化配信、ウォレット、代理委任の操作を案内する。公開アプリの評価には合成データとテスト鍵を使う。
 
 ## プラットフォーム別の対応
 
@@ -10,7 +10,7 @@ Sorane Send は同梱ガイドを使い、暗号化配信、ウォレット、�
 | --- | --- | --- |
 | [Web アプリ](../../site/app/app.js) | AI 画面から同梱ガイドを検索できる。自動設定では、ブラウザーの `LanguageModel` API が利用可能なら端末内モデルを選び、それ以外の場合はローカル検索を使う。モデルの初回利用時はダウンロードが必要な場合がある。 | GitHub App と OAuth 交換先を設定し、GitHub Models を明示的に選択して利用する。 |
 | [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | AI タブが同梱の記事を検索し、質問と結果を対話形式で表示する。質問と結果はメモリに保持する。 | 現行実装は端末内の記事検索。 |
-| [iOS](../../sdk/ios/SendApp/Sources/SendApp/SendAppScreen.swift) | 現行アプリはトークとウォレットを提供する。 | ネイティブのアシスタントと推論プロバイダー連携は現行実装の対象外。 |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | AI タブが同梱の記事を検索し、質問と結果を対話形式で表示する。ガイドのセッションはメモリに保持する。 | 現行実装は端末内の記事検索。 |
 
 Web 版の [`AiProvider`](../../protocol/ai-assistant.ts) は、同梱ガイドの検索、ブラウザーの端末内モデル、GitHub Models に対応する。ネイティブのモデルプロバイダーと OpenAI 互換のカスタム接続先は設計上の拡張候補とする。
 

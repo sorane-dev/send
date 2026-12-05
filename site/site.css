@@ -42,7 +42,8 @@ nav a:hover, nav a[aria-current] { text-decoration: underline; }
 :lang(ja) .hero h1 { font-size: clamp(2.05rem, 4.4vw, 3.9rem); letter-spacing: -.035em; }
 .hero .intro { color: #dce6f8; max-width: 33rem; font-size: clamp(1rem, 2vw, 1.19rem); }
 .evaluation { font-size: .9rem; }
-.hero .evaluation { color: #c1d1ec; margin: 1.1rem 0 0; }
+.hero .start-note { color: #dce6f8; max-width: 33rem; margin: 1.1rem 0 .45rem; font-size: .93rem; }
+.hero .evaluation { color: #c1d1ec; margin: 0; }
 .hero .evaluation a { color: inherit; }
 .actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.65rem; }
 .button { display: inline-flex; align-items: center; min-height: 2.9rem; border: 1px solid transparent; border-radius: .5rem; padding: .48rem 1rem; background: var(--accent); color: #14264a; font-weight: 750; text-decoration: none; }

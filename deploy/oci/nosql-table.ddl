@@ -1,4 +1,4 @@
--- Oracle Cloud Infrastructure (OCI) NoSQL Database Cloud Service DDL for Sorane Send KVS.
+-- Oracle Cloud Infrastructure (OCI) NoSQL Database Cloud Service DDL for soraneSend KVS.
 -- Configure table capacity mode as ON_DEMAND for zero standing cost.
 CREATE TABLE IF NOT EXISTS sdd_kv (
   pk STRING,

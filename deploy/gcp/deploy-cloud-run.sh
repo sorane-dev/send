@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-cost / Free-tier Google Cloud Run + Firestore + GCS deployment script
-# for Sorane Send Relay (Rust or Node.js immutable KVS container).
+# for soraneSend Relay (Rust or Node.js immutable KVS container).
 #
 # Usage:
 #   PROJECT_ID=my-gcp-project ./deploy/gcp/deploy-cloud-run.sh
@@ -82,7 +82,7 @@ gcloud services enable "${APIS[@]}" --project="${PROJECT_ID}" --quiet
 echo "==> [2/8] Ensuring minimal-privilege Service Account (${SA_EMAIL})..."
 if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   gcloud iam service-accounts create "${SA_NAME}" \
-    --display-name="Sorane Send Relay (${SERVICE_NAME})" \
+    --display-name="soraneSend Relay (${SERVICE_NAME})" \
     --project="${PROJECT_ID}" \
     --quiet
 fi

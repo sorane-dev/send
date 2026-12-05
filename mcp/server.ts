@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Zero-dependency Model Context Protocol (MCP) Server for Sorane Send.
+// Zero-dependency Model Context Protocol (MCP) Server for soraneSend.
 // Enforces Profile E AgentDelegationCredential scopes dynamically at tools/list
 // and tools/call, isolates private keys from the LLM, marks opened content as
 // untrusted external data, and appends tamper-evident OrgOpenAuditEntry v2 logs.
@@ -581,7 +581,7 @@ function resolveSandboxedFilePath(
   }
   for (const forbidden of forbiddenDirs) {
     if (isPathInsideDir(realTarget, forbidden)) {
-      throw new Error(`path_in_forbidden_send_home: access inside Sorane Send home directory is forbidden`);
+      throw new Error(`path_in_forbidden_send_home: access inside soraneSend home directory is forbidden`);
     }
   }
   return realTarget;

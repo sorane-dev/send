@@ -92,5 +92,5 @@ jobs:
           gh release create "${TAG}" \
             release-apk/app-debug.apk \
             --prerelease \
-            --title "Sorane Send Android (${TAG})" \
+            --title "soraneSend Android (${TAG})" \
             --notes "Debug APK for on-device Multipaz Wallet / OpenID4VP interoperability testing."

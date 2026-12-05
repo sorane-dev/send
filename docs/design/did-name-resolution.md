@@ -2,7 +2,7 @@
 
 **English** · [日本語](did-name-resolution-ja.md)
 
-Sorane Send separates a party's root-key identity from mutable names and relay
+soraneSend separates a party's root-key identity from mutable names and relay
 locations. Resolve an alias to a DID and relay hints, derive the key hash from
 the DID, and verify the signed manifest before sending. A directory response
 does not supersede the pinned identity or constitute evidence of control by

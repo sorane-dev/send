@@ -96,7 +96,7 @@ struct ChatsTabView: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("Sorane Send")
+            .navigationTitle("soraneSend")
             .searchable(text: $searchText, prompt: "相手名・エイリアスで検索")
             .navigationDestination(for: String.self) { peerId in
                 if let thread = viewModel.threads.first(where: { $0.peer.peerId == peerId }) {

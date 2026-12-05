@@ -76,7 +76,7 @@ data class Oid4vpResponsePayload(
 )
 
 /**
- * Helpers for connecting Sorane Send E2E (`oid4vp.request` / `oid4vp.response`)
+ * Helpers for connecting soraneSend E2E (`oid4vp.request` / `oid4vp.response`)
  * with Android Digital Credentials API (`GetDigitalCredentialOption`) and Verifier-side
  * native `mdoc` + `x5chain` PKIX verification.
  */

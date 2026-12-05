@@ -1,18 +1,18 @@
-# Send
+# soraneSend
 
 **English** · [日本語](docs/README-ja.md)
 
-**Sorane Send is a working prototype for cryptographic agility and decentralized,
+**soraneSend is a working prototype for cryptographic agility and decentralized,
 capability-based document delivery.** It is not production-ready. Use synthetic
 data and test keys when evaluating the public demo, clients, and relays.
 
-[Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/) · [Protocol design](docs/design/distributed-document-delivery.md) · [DID & Social Graph design](docs/design/did-management-and-social-graph.md)
+[Open the web app](https://send.sorane.dev/app/) · [Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/) · [Protocol design](docs/design/distributed-document-delivery.md) · [DID & Social Graph design](docs/design/did-management-and-social-graph.md)
 
 ---
 
 ## Architecture overview
 
-Sorane Send separates **identity**, **channel establishment**, **cryptographic
+soraneSend separates **identity**, **channel establishment**, **cryptographic
 transport**, and **relay placement** into composable layers built on uniform
 self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents:
 
@@ -35,7 +35,7 @@ self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents:
 ### 2. Three-tier `did:jwk` & generalized Social Graph (2 primitives × 3 axes)
 
 Rather than introducing multiple DID methods or exposing permanent public
-inboxes to spam, Sorane Send classifies uniform `did:jwk` identities by role and
+inboxes to spam, soraneSend classifies uniform `did:jwk` identities by role and
 lifecycle and collapses channel onboarding into **2 wire primitives × 3 axes**
 ([full design](docs/design/did-management-and-social-graph.md)):
 

@@ -2,7 +2,7 @@
 
 [English reference](crypto-agility-and-fire-drill.md) · 日本語
 
-本設計は、Sorane Send のプロトコル全体において、KEM・署名だけでなく **ハッシュ関数・KDF・対称暗号（AEAD）を含む全層を暗号アジリティー（Cryptographic Agility）の対象とする**ための仕様と形式モデルを定義する。
+本設計は、soraneSend のプロトコル全体において、KEM・署名だけでなく **ハッシュ関数・KDF・対称暗号（AEAD）を含む全層を暗号アジリティー（Cryptographic Agility）の対象とする**ための仕様と形式モデルを定義する。
 
 本設計は「今すぐ SHA-2 や ES256 をコードベースから物理削除する」ことを目的としない。SHA-256 や AES-256-GCM は依然として標準（CNSA 2.0 / FIPS）の主力であり、また過去の署名・レシート・`KeySuccessionCert` の検証には旧アルゴリズムの実装が残っている必要がある。**実装を残したまま、ポリシーによる 4 段階ライフサイクルと鍵・ハッシュ遷移メカニズムによって無停止で切り替え・遮断できることを実証する（予行演習 / Fire Drill）**ことが、暗号アジリティー PoC としての核心である。
 

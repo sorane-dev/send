@@ -189,7 +189,7 @@ func TestCrossLang_TS_Go_ManifestEnvelopeReceiptBlob(t *testing.T) {
 		RecipientManifest: goManifestXWing,
 		DocID:             "doc-interop-xwing",
 		ContentType:       "application/json",
-		Payload:           map[string]any{"from": "go", "alg": "X-Wing", "msg": "こんにちは Sorane Send!"},
+		Payload:           map[string]any{"from": "go", "alg": "X-Wing", "msg": "こんにちは soraneSend!"},
 		DocSHA256:         docSHA,
 		NowSec:            now,
 	})
@@ -287,7 +287,7 @@ const openedXW = await openDeliveryEnvelope(input.go_sealed_xwing, {
 });
 assert.equal(openedXW.payload.from, 'go');
 assert.equal(openedXW.payload.alg, 'X-Wing');
-assert.equal(openedXW.payload.msg, 'こんにちは Sorane Send!');
+assert.equal(openedXW.payload.msg, 'こんにちは soraneSend!');
 
 await assert.rejects(() => openDeliveryEnvelope(input.go_sealed_xwing, {
   recipientPrivateJwk: input.go_rec_p256_priv,

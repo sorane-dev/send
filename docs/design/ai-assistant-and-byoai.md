@@ -2,7 +2,7 @@
 
 **English** · [日本語](ai-assistant-and-byoai-ja.md)
 
-Sorane Send uses its bundled guide to answer questions about encrypted delivery,
+soraneSend uses its bundled guide to answer questions about encrypted delivery,
 the wallet, and delegated workflows. The public app is an evaluation environment
 for synthetic data and test keys.
 
@@ -12,7 +12,7 @@ for synthetic data and test keys.
 | --- | --- | --- |
 | [Web app](../../site/app/app.js) | The AI workspace searches the bundled guide. Auto mode selects an on-device model when the browser's `LanguageModel` API reports support, otherwise it uses local search. Initial model setup may require a download. | GitHub Models is an explicit provider choice and requires a configured GitHub App and OAuth exchange endpoint. |
 | [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and shows results in a question-and-answer interface. Questions and results are kept in memory. | Local article search is the shipped implementation. |
-| [iOS](../../sdk/ios/SendApp/Sources/SendApp/SendAppScreen.swift) | The current app provides Chats and Wallet. | The native assistant and provider integrations are outside this implementation. |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | The AI tab searches bundled articles and shows results in a question-and-answer interface. The guide session stays in memory. | Local article search is the shipped implementation. |
 
 The Web implementation exposes the `AiProvider` interface in
 [`protocol/ai-assistant.ts`](../../protocol/ai-assistant.ts). It supports local

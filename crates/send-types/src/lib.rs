@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Strict, strongly-typed domain primitives and protocol data models for Sorane Send.
+//! Strict, strongly-typed domain primitives and protocol data models for soraneSend.
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
