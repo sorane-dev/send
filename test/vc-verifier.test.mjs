@@ -996,7 +996,7 @@ test('verifyAliasVcAttestation enforces alias bindings, acceptedVcTypes, and ext
       trustedIssuerJwks,
       nowSec,
     }),
-    /does not bind this person:blind alias/,
+    /does not bind this alias/,
   );
 
   // Name & display_name & undefined verifiedName
@@ -1005,7 +1005,7 @@ test('verifyAliasVcAttestation enforces alias bindings, acceptedVcTypes, and ext
     [{ display_name: 'Display Name' }, 'Display Name'],
     [{}, undefined],
   ]) {
-    const vc = await signJwt({ alg: 'ES256' }, { iss, exp: nowSec + 600, sub: holder.did, ...extra }, issuer.privateKey);
+    const vc = await signJwt({ alg: 'ES256' }, { iss, exp: nowSec + 600, sub: holder.did, alias_key: 'github:alice', ...extra }, issuer.privateKey);
     const res = await verifyAliasVcAttestation({
       aliasKey: 'github:alice',
       did: holder.did,

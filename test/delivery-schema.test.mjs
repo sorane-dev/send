@@ -844,7 +844,8 @@ test('KeySuccessionCert rotates root DID via POST /manifests/{key_hash}/succeed 
     key_hash: oldKeyHash,
     did: oldDid,
     trust_level: 'idp_verified',
-    verified_name: 'Example Org',
+    display_name: 'Example Org',
+    attestation: { kind: 'git_oauth', verification_version: 2, verified_at: nowMs },
     updated_at: nowMs,
   });
 

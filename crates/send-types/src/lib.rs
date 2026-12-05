@@ -754,6 +754,8 @@ pub enum TrustLevel {
 pub struct AliasAttestation {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
@@ -1309,6 +1311,7 @@ mod tests {
 
         let att = AliasAttestation {
             kind: "vc".into(),
+            verification_version: None,
             provider: Some("digital-agency".into()),
             issuer: Some("did:jwk:example".into()),
             subject: Some("corp:jp:8000012010038".into()),

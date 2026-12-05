@@ -697,11 +697,16 @@ export async function verifyAliasVcAttestation(input: {
     if (typeof rawDomain !== 'string' || rawDomain.trim().toLowerCase() !== expectedDomain) {
       throw new Error('VC domain claim mismatch for google:hd alias');
     }
-  } else if (input.aliasKey.startsWith('person:blind:')) {
+  } else if (input.aliasKey.startsWith('web:')) {
+    const domain = claims.org_domain ?? claims.domain;
+    if (typeof domain !== 'string' || domain.trim().toLowerCase() !== input.aliasKey.slice(4)) {
+      throw new Error('VC domain claim mismatch for web alias');
+    }
+  } else if (!input.aliasKey.startsWith('oid4vp:')) {
     // A blind alias is a keyed hash the relay cannot recompute, so the credential itself must
     // name it; otherwise any credential of the holder would vouch for any blind alias.
     if (claims.alias_key !== input.aliasKey) {
-      throw new Error('VC does not bind this person:blind alias (alias_key)');
+      throw new Error('VC does not bind this alias (alias_key)');
     }
   }
 

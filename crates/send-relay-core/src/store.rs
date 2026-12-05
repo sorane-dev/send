@@ -75,6 +75,13 @@ pub struct PurgeStats {
     pub blobs: usize,
 }
 
+pub fn can_replace_alias(current: &AliasBindingRecord, next: &AliasBindingRecord) -> bool {
+    current.did == next.did
+        && (current.trust_level == send_types::TrustLevel::SelfAsserted
+            || next.trust_level != send_types::TrustLevel::SelfAsserted)
+        && (!next.alias_key.starts_with("person:blind:") || current.tenant_id == next.tenant_id)
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum AliasBindOutcome {
@@ -291,6 +298,17 @@ pub trait RelayStore: Send + Sync {
         since_ms: u64,
         cursor: Option<(u64, EnvelopeId)>,
     ) -> Result<Vec<StoredEnvelope>, StoreError>;
+    async fn has_envelope(
+        &self,
+        bucket: &KeyHash,
+        envelope: &EnvelopeId,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .list_inbox(bucket, 0, None)
+            .await?
+            .iter()
+            .any(|item| item.envelope_id == *envelope))
+    }
     async fn ack_envelopes(
         &self,
         recipient_bucket: &KeyHash,
@@ -342,7 +360,27 @@ pub trait RelayStore: Send + Sync {
         envelope_id: &EnvelopeId,
     ) -> Result<Option<DeliveryReceiptRecord>, StoreError>;
 
+    async fn list_receipts(
+        &self,
+        envelope_id: &EnvelopeId,
+        recipient: Option<KeyHash>,
+    ) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
+        Ok(self
+            .get_receipt(envelope_id)
+            .await?
+            .into_iter()
+            .filter(|record| recipient.is_none_or(|bucket| record.recipient_bucket == bucket))
+            .collect())
+    }
+
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError>;
+    async fn replace_alias_if_current(
+        &self,
+        _previous: &AliasBindingRecord,
+        _next: AliasBindingRecord,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     async fn force_bind_alias(
         &self,
         record: AliasBindingRecord,
@@ -461,7 +499,7 @@ struct MemState {
     blob_data: HashMap<BlobId, Vec<u8>>,
     owner_bytes: HashMap<KeyHash, u64>,
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
-    receipts: HashMap<EnvelopeId, DeliveryReceiptRecord>,
+    receipts: HashMap<(EnvelopeId, KeyHash), DeliveryReceiptRecord>,
     aliases: HashMap<String, AliasBindingRecord>,
     accounts: HashMap<String, AccountBindingRecord>,
     storage_buckets: HashMap<(KeyHash, String), StorageBucketRecord>,
@@ -527,10 +565,11 @@ impl RelayStore for MemoryRelayStore {
         now_ms: u64,
     ) -> Result<bool, StoreError> {
         let mut st = self.state.lock().unwrap();
-        let Some((expected_bucket, exp)) = st.challenges.remove(nonce) else {
-            return Ok(false);
-        };
-        Ok(expected_bucket == *bucket && exp > now_ms)
+        let valid = st
+            .challenges
+            .get(nonce)
+            .is_some_and(|(owner, expiry)| owner == bucket && *expiry > now_ms);
+        Ok(valid && st.challenges.remove(nonce).is_some())
     }
 
     async fn put_session(
@@ -661,6 +700,19 @@ impl RelayStore for MemoryRelayStore {
         out.sort_by_key(|e| (e.received_at, *e.envelope_id.0.as_bytes()));
         out.truncate(INBOX_PAGE_SIZE + 1);
         Ok(out)
+    }
+
+    async fn has_envelope(
+        &self,
+        bucket: &KeyHash,
+        envelope: &EnvelopeId,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .envelopes
+            .contains_key(&(*bucket, *envelope)))
     }
 
     async fn ack_envelopes(
@@ -853,7 +905,7 @@ impl RelayStore for MemoryRelayStore {
         updated_at: u64,
     ) -> Result<DeliveryReceiptRecord, StoreError> {
         let mut st = self.state.lock().unwrap();
-        let existing = st.receipts.get(envelope_id).cloned();
+        let existing = st.receipts.get(&(*envelope_id, recipient_bucket)).cloned();
         if existing.as_ref().is_some_and(|record| {
             record.recipient_bucket != recipient_bucket
                 || (record.submission_receipt.is_some() && submission_receipt.is_some())
@@ -874,13 +926,16 @@ impl RelayStore for MemoryRelayStore {
                 .or_else(|| existing.as_ref().and_then(|e| e.sender_bucket)),
             submission_receipt: submission_receipt
                 .or_else(|| existing.as_ref().and_then(|e| e.submission_receipt.clone())),
-            delivery_receipt: delivery_receipt
-                .or_else(|| existing.as_ref().and_then(|e| e.delivery_receipt.clone())),
+            delivery_receipt: existing
+                .as_ref()
+                .and_then(|e| e.delivery_receipt.clone())
+                .or(delivery_receipt),
             recipient_receipt: recipient_receipt
                 .or_else(|| existing.as_ref().and_then(|e| e.recipient_receipt.clone())),
             updated_at,
         };
-        st.receipts.insert(*envelope_id, rec.clone());
+        st.receipts
+            .insert((*envelope_id, recipient_bucket), rec.clone());
         Ok(rec)
     }
 
@@ -889,18 +944,35 @@ impl RelayStore for MemoryRelayStore {
         envelope_id: &EnvelopeId,
     ) -> Result<Option<DeliveryReceiptRecord>, StoreError> {
         Ok(self
+            .list_receipts(envelope_id, None)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn list_receipts(
+        &self,
+        envelope_id: &EnvelopeId,
+        recipient: Option<KeyHash>,
+    ) -> Result<Vec<DeliveryReceiptRecord>, StoreError> {
+        Ok(self
             .state
             .lock()
             .unwrap()
             .receipts
-            .get(envelope_id)
-            .cloned())
+            .values()
+            .filter(|record| {
+                record.envelope_id == *envelope_id
+                    && recipient.is_none_or(|bucket| record.recipient_bucket == bucket)
+            })
+            .cloned()
+            .collect())
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
         let mut s = self.state.lock().unwrap();
         if let Some(existing) = s.aliases.get(&record.alias_key)
-            && existing.did != record.did
+            && !can_replace_alias(existing, &record)
         {
             return Ok(AliasBindOutcome::Conflict {
                 existing_did: existing.did.clone(),
@@ -908,6 +980,21 @@ impl RelayStore for MemoryRelayStore {
         }
         s.aliases.insert(record.alias_key.clone(), record.clone());
         Ok(AliasBindOutcome::Bound(record))
+    }
+
+    async fn replace_alias_if_current(
+        &self,
+        previous: &AliasBindingRecord,
+        next: AliasBindingRecord,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if previous.alias_key != next.alias_key
+            || state.aliases.get(&previous.alias_key) != Some(previous)
+        {
+            return Ok(false);
+        }
+        state.aliases.insert(next.alias_key.clone(), next);
+        Ok(true)
     }
 
     async fn force_bind_alias(
@@ -1273,6 +1360,7 @@ pub(crate) mod tests {
             org_domain: None,
             tenant_id: None,
             attestation: AliasAttestation {
+                verification_version: None,
                 kind: "self".into(),
                 provider: None,
                 issuer: None,
@@ -1700,12 +1788,13 @@ pub(crate) mod tests {
             Err(StoreError::ReceiptConflict)
         ));
         // Wrong recipient_bucket -> ReceiptConflict
-        assert!(matches!(
+        assert!(
             store
                 .upsert_receipt(&r_eid, b2, None, None, None, None, 300)
-                .await,
-            Err(StoreError::ReceiptConflict)
-        ));
+                .await
+                .is_ok()
+        );
+        assert_eq!(store.list_receipts(&r_eid, None).await.unwrap().len(), 2);
         assert!(store.get_receipt(&r_eid).await.unwrap().is_some());
 
         // 8. Aliases: bind, conflict, force_bind (migration), get, delete

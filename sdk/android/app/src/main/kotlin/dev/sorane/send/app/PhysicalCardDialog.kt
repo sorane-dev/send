@@ -162,7 +162,7 @@ internal fun PhysicalCardDialog(
                         FilterChip(
                             selected = collectPassportEvidence,
                             onClick = { collectPassportEvidence = !collectPassportEvidence },
-                            label = { Text("署名証跡（DG1/SOD）を含めて保存") },
+                            label = { Text("旅券データをローカル控えとして保存") },
                         )
                     }
 
@@ -356,6 +356,12 @@ internal fun PhysicalCardDialog(
                         profile = previewProfile,
                         expanded = true,
                     )
+                    if (scanned.kind == PhysicalCardKind.PASSPORT) {
+                        Text(
+                            "発行国の署名は未検証です。この読み取り結果は端末内の控えとして扱われます。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     if (!scanned.individualNumber.isNullOrBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),

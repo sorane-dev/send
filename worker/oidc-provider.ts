@@ -3,7 +3,7 @@
 // Supports Google Account / Google Workspace (hd claim) first, and is designed to plug in
 // g-Biz ID and Digital Authentication Service with provider configuration alone.
 
-import { base64UrlDecodeBytes } from '../protocol/delivery-verify.js';
+import { base64UrlDecodeBytes, base64UrlEncodeBytes } from '../protocol/delivery-verify.js';
 import type { FetchLike } from './git-provider.js';
 
 export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
@@ -186,12 +186,13 @@ export async function verifyOidcIdToken(
   const audMatches = Array.isArray(aud)
     ? aud.includes(options.expectedAudience)
     : aud === options.expectedAudience;
-  if (!audMatches) {
+  if (!audMatches || (Array.isArray(aud) && aud.length !== 1)
+    || (claims.azp !== undefined && claims.azp !== options.expectedAudience)) {
     throw new Error('OIDC audience mismatch');
   }
 
-  const exp = typeof claims.exp === 'number' ? claims.exp : 0;
-  if (exp <= nowSec - 60) {
+  const exp = claims.exp;
+  if (typeof exp !== 'number' || !Number.isSafeInteger(exp) || exp <= nowSec - 60) {
     throw new Error('OIDC ID Token has expired');
   }
   if (typeof claims.nbf === 'number' && claims.nbf > nowSec + 60) {
@@ -262,7 +263,7 @@ export async function verifyOidcIdToken(
   const corpNo = typeof claims.corporate_number === 'string' ? claims.corporate_number : undefined;
   const subject = options.provider === 'gbizid' && corpNo
     ? `gbizid:${corpNo}`
-    : `${options.provider}:sub:${sub}`;
+    : `${options.provider}:sub:${base64UrlEncodeBytes(new TextEncoder().encode(iss))}:${base64UrlEncodeBytes(new TextEncoder().encode(sub))}`;
 
   return {
     provider: options.provider,

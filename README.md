@@ -259,6 +259,37 @@ Set `DELIVERY_NOTIFICATION_HOSTS` as a Worker runtime variable when enabling
 notifications. Enable Rust Webhooks with the same variable on the Rust relay.
 S3 presign and issuer-backed OID4VP also require their deployment settings.
 
+For OIDC binding, configure `OIDC_AUDIENCE` (the TypeScript relay also accepts
+`GOOGLE_OAUTH_CLIENT_ID`). Non-Google providers require
+`OIDC_TRUSTED_ISSUERS`, a JSON object mapping provider names to issuer URL
+lists, and the corresponding public keys in `VC_TRUSTED_ISSUER_JWKS`. The Rust
+relay also requires the configured Google issuer key. Before requesting an
+ID token, call `GET /challenge?purpose=oidc&recipient_bucket=<subject key hash>`
+and pass the returned nonce to both the provider's authorization request and
+the relay's `expected_nonce`. A token can only bind that DID once. Changing the
+DID of an already-bound alias requires the signed key-succession flow.
+Bindings created before the hardened verification rules retain their DID
+association. To restore a verified trust level or use legacy account lookup,
+repeat the verification with the original DID.
+
+For an intake policy with `min_trust_level`, authenticate the sender and
+include its verified relay alias in `x-delivery-sender-alias` for an IdP/VC
+threshold. For `pow_difficulty`, obtain a challenge with `purpose=pow` for
+the recipient. Send `<nonce>:<hex solution>` in `x-delivery-pow`. The
+SHA-256 digest of the UTF-8 string
+`sorane.delivery.pow.v1:<recipient key hash>:<HTTP method>:<HTTP pathname>:<nonce>:<hex solution>`
+must start with the specified number of zero bits. Proofs are single-use.
+Provide fresh proofs for each recipient or operation. Use HTTP for a
+restricted recipient; binary WebSocket frames carry no intake proofs.
+Reconnect streams with fresh authentication at least every five minutes.
+The Cloudflare inbox reserves 192 of its 256 slots from unauthenticated or
+self-asserted deliveries. Senders with a verified binding present their
+alias to use the reserved capacity.
+
+Receipt identity includes the recipient bucket. When the same ciphertext
+was sent to multiple recipients, supply `recipient_bucket` in receipt
+lookup. Repeating an ACK returns the original signed receipt if one exists.
+
 Clients should follow the inbox `next_cursor` using the same `since` value
 and authenticate each page until the cursor is absent. Upgrade clients that
 assumed the full inbox would be returned in one response.

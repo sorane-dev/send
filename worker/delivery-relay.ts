@@ -134,6 +134,7 @@ export interface AliasAttestation {
   subject?: string;
   format?: 'sd-jwt' | 'mdoc' | 'domain-linkage' | 'corp-registry' | 'jwt_vc';
   verified_at: number;
+  verification_version?: 2;
   credential_digest?: string;
 }
 
@@ -149,6 +150,20 @@ export interface AliasBindingRecord {
   updated_at: number;
 }
 
+export function canReplaceAlias(
+  current: AliasBindingRecord | null | undefined,
+  next: AliasBindingRecord,
+  previous?: AliasBindingRecord,
+): boolean {
+  if (previous) {
+    return current?.alias_key === next.alias_key && JSON.stringify(current) === JSON.stringify(previous);
+  }
+  if (!current) return true;
+  if (current.did !== next.did) return false;
+  if (current.trust_level !== 'self_asserted' && next.trust_level === 'self_asserted') return false;
+  return !next.alias_key.startsWith('person:blind:') || current.tenant_id === next.tenant_id;
+}
+
 export interface DeliveryInboxCursor { receivedAt: number; envelopeId: string }
 export const DELIVERY_INBOX_PAGE_SIZE = 8;
 
@@ -157,17 +172,19 @@ export interface DeliveryRelayStore {
   getManifest(keyHash: string): Promise<EndpointManifest | null>;
   bindAccount(record: AccountBindingRecord): Promise<void>;
   getAccountBinding(subject: string): Promise<AccountBindingRecord | null>;
-  bindAlias(record: AliasBindingRecord): Promise<void>;
+  bindAlias(record: AliasBindingRecord, previous?: AliasBindingRecord): Promise<boolean>;
   getAliasBinding(aliasKey: string): Promise<AliasBindingRecord | null>;
-  deleteAliasBinding(aliasKey: string): Promise<boolean>;
+  deleteAliasBinding(aliasKey: string, ownerDid: string): Promise<boolean>;
   putChallenge(nonce: string, recipientBucket: string, expiresAt: number): Promise<void>;
   consumeChallenge(nonce: string, recipientBucket: string, now: number): Promise<boolean>;
   putEnvelopes(
     recipientBucket: string,
     items: DeliveryEnvelopeInput[],
     now: number,
+    verifiedSender?: boolean,
   ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }>;
   listInbox(recipientBucket: string, since: number, cursor?: DeliveryInboxCursor): Promise<DeliveryStoredEnvelope[]>;
+  hasEnvelope(recipientBucket: string, envelopeId: string): Promise<boolean>;
   ackEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<string[]>;
   pruneExpiredEnvelopes?(recipientBucket: string, cutoffMs: number): Promise<number>;
 }
@@ -237,13 +254,14 @@ const MAX_PRESIGN_PARTS_PER_REQUEST = 8;
 export const MAX_BLOB_BYTES_PER_KEY = 200 * 1024 * 1024;
 export const MAX_SUBSCRIPTIONS_PER_BUCKET = 8;
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+export const STREAM_AUTH_TTL_MS = CHALLENGE_TTL_MS;
 export const DEFAULT_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'access-control-allow-headers':
-    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-recipients, x-delivery-oid4vp',
+    'content-type, authorization, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-recipient-bucket, x-delivery-recipients, x-delivery-oid4vp, x-delivery-sender-alias, x-delivery-pow',
   'cache-control': 'no-store',
 };
 
@@ -271,23 +289,23 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/**
- * Picks the issuers and keys an ID token is checked against. The JWKS location and the
- * issuers are never taken from the request: a caller could otherwise point the relay at
- * its own keys and mint a token for any e-mail address or subject. Google uses its fixed
- * preset (or the JWKS the server was configured with); other providers are accepted only
- * when the server was configured with their JWKS.
- */
-export function trustedOidcVerifySources(
+function oidcSources(
   provider: OidcProviderKind,
-  requestedIssuers: string[] | undefined,
-  serverJwks: OidcJwks | undefined,
+  token: string,
+  options: DeliveryRelayOptions,
 ): { acceptedIssuers?: string[]; jwks?: OidcJwks } | null {
-  if (provider === 'google') {
-    return { jwks: serverJwks };
+  if (provider === 'google') return { jwks: options.oidcJwks };
+  let issuer: unknown;
+  try {
+    issuer = JSON.parse(new TextDecoder().decode(base64UrlDecodeBytes(token.split('.')[1]))).iss;
+  } catch {
+    return null;
   }
-  if (!serverJwks) return null;
-  return { acceptedIssuers: requestedIssuers, jwks: serverJwks };
+  if (typeof issuer !== 'string' || !options.oidcIssuers?.[provider]?.includes(issuer)) return null;
+  const keys = options.trustedIssuerJwks && Object.hasOwn(options.trustedIssuerJwks, issuer)
+    ? options.trustedIssuerJwks[issuer] : undefined;
+  if (!keys) return null;
+  return { acceptedIssuers: [issuer], jwks: { keys: Array.isArray(keys) ? keys : [keys] } };
 }
 
 export function normalizeAliasKeyInput(raw: string): string | null {
@@ -357,23 +375,24 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
     async getAccountBinding(subject) {
       return accounts.get(subject) ?? null;
     },
-    async bindAlias(record) {
+    async bindAlias(record, previous) {
+      if (!canReplaceAlias(aliases.get(record.alias_key), record, previous)) return false;
       aliases.set(record.alias_key, record);
+      return true;
     },
     async getAliasBinding(aliasKey) {
       return aliases.get(aliasKey) ?? null;
     },
-    async deleteAliasBinding(aliasKey) {
-      return aliases.delete(aliasKey);
+    async deleteAliasBinding(aliasKey, ownerDid) {
+      return aliases.get(aliasKey)?.did === ownerDid && aliases.delete(aliasKey);
     },
     async putChallenge(nonce, recipientBucket, expiresAt) {
       challenges.set(nonce, { bucket: recipientBucket, expiresAt });
     },
     async consumeChallenge(nonce, recipientBucket, now) {
       const entry = challenges.get(nonce);
-      if (!entry) return false;
-      challenges.delete(nonce);
-      return entry.bucket === recipientBucket && entry.expiresAt > now;
+      if (!entry || entry.bucket !== recipientBucket || entry.expiresAt <= now) return false;
+      return challenges.delete(nonce);
     },
     async putEnvelopes(recipientBucket, items, now) {
       let bucket = inboxes.get(recipientBucket);
@@ -406,6 +425,9 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
             || (received_at === cursor.receivedAt && envelope_id > cursor.envelopeId)))
         .sort((a, b) => a.received_at - b.received_at || a.envelope_id.localeCompare(b.envelope_id))
         .slice(0, DELIVERY_INBOX_PAGE_SIZE + 1);
+    },
+    async hasEnvelope(recipientBucket, envelopeId) {
+      return !!inboxes.get(recipientBucket)?.has(envelopeId);
     },
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const bucket = inboxes.get(recipientBucket);
@@ -459,12 +481,14 @@ type VerifiedKeyChallenge =
       ok: true;
       did: string;
       bucket: string;
+      expiresAt?: number;
       delegated: false;
     }
   | {
       ok: true;
       did: string;
       bucket: string;
+      expiresAt?: number;
       delegated: true;
       actorDid: string;
       actorBucket: string;
@@ -576,7 +600,15 @@ export async function verifyChallengeCredentials(
   return { ok: true, did, bucket, delegated: false };
 }
 
-async function verifyKeyChallenge(
+function matchesDelegatedActor(publicJwk: EndpointManifest['encryption_keys'][number]['publicKeyJwk'], actorDid: string): boolean {
+  try {
+    return didJwkFromPublicJwk(publicJwk as P256PublicJwk) === actorDid;
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyKeyChallenge(
   request: Request,
   store: DeliveryRelayStore,
   nowMs: number,
@@ -599,14 +631,20 @@ async function verifyKeyChallenge(
       if (sess) await activeSessions.delete(bearerToken);
       return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
     }
-    if (sess.delegated && sess.actorDid && sess.actorBucket && sess.signingKeyId && sess.delegationDigest && sess.scopes) {
+    if (sess.delegated) {
+      if (!sess.actorDid || !sess.actorBucket || !sess.signingKeyId || !sess.delegationDigest
+        || !(sess.scopes instanceof Set) || !sess.scopes.size) {
+        return { ok: false, response: jsonResponse({ error: 'invalid_or_expired_session' }, 401) };
+      }
       // Live revocation & scope-narrowing check against the principal's latest EndpointManifest.
       const manifest = await store.getManifest(sess.bucket);
       const nowSec = Math.floor(nowMs / 1000);
       const subkey = manifest?.signing_keys?.find((sk) => sk.id === sess.signingKeyId);
       if (
         !manifest
+        || manifest.expires_at <= nowSec
         || !subkey
+        || !matchesDelegatedActor(subkey.publicKeyJwk, sess.actorDid)
         || (subkey.actor_did && subkey.actor_did !== sess.actorDid)
         || (subkey.expires_at !== undefined && subkey.expires_at <= nowSec)
       ) {
@@ -616,10 +654,14 @@ async function verifyKeyChallenge(
       const liveScopes: ReadonlySet<DelegationScope> = subkey.scopes !== undefined
         ? new Set(computeEffectiveScopes(subkey.scopes, Array.from(sess.scopes)))
         : sess.scopes;
+      if (!liveScopes.size) {
+        return { ok: false, response: jsonResponse({ error: 'delegation_revoked' }, 401) };
+      }
       return {
         ok: true,
         did: sess.did,
         bucket: sess.bucket,
+        expiresAt: sess.expiresAt,
         delegated: true,
         actorDid: sess.actorDid,
         actorBucket: sess.actorBucket,
@@ -628,7 +670,7 @@ async function verifyKeyChallenge(
         scopes: liveScopes,
       };
     }
-    return { ok: true, did: sess.did, bucket: sess.bucket, delegated: false };
+    return { ok: true, did: sess.did, bucket: sess.bucket, expiresAt: sess.expiresAt, delegated: false };
   }
 
   const did = request.headers.get('x-delivery-did') ?? '';
@@ -779,7 +821,7 @@ export interface DeliveryReceiptStore {
     envelopeId: string,
     patch: Partial<Omit<DeliveryReceiptRecord, 'envelope_id'>> & { recipient_bucket: string; updated_at: number },
   ): Promise<DeliveryReceiptRecord>;
-  getReceipts(envelopeId: string): Promise<DeliveryReceiptRecord | null>;
+  getReceipts(envelopeId: string, recipientBucket?: string, callerBucket?: string): Promise<DeliveryReceiptRecord | null>;
 }
 
 export function createMemoryNotificationStore(): DeliveryNotificationStore {
@@ -805,13 +847,27 @@ export function createMemoryNotificationStore(): DeliveryNotificationStore {
   };
 }
 
+export function selectReceipt(
+  records: readonly DeliveryReceiptRecord[],
+  recipientBucket?: string,
+  callerBucket?: string,
+): DeliveryReceiptRecord | null {
+  const eligible = records.filter((record) =>
+    (!recipientBucket || record.recipient_bucket === recipientBucket)
+      && (!callerBucket || record.recipient_bucket === callerBucket || record.sender_bucket === callerBucket));
+  return eligible.find((record) => record.recipient_bucket === callerBucket)
+    ?? (eligible.length === 1 ? eligible[0] : null);
+}
+
 export function createMemoryReceiptStore(): DeliveryReceiptStore {
   const receipts = new Map<string, DeliveryReceiptRecord>();
   return {
     async upsertReceipt(envelopeId, patch) {
-      const existing = receipts.get(envelopeId);
+      const key = `${envelopeId}:${patch.recipient_bucket}`;
+      const existing = receipts.get(key);
       if (existing && (existing.recipient_bucket !== patch.recipient_bucket
-        || (patch.submission_receipt && existing.submission_receipt))) return existing;
+        || (patch.submission_receipt && existing.submission_receipt)
+        || (patch.delivery_receipt && existing.delivery_receipt))) return existing;
       const merged: DeliveryReceiptRecord = {
         envelope_id: envelopeId,
         recipient_bucket: patch.recipient_bucket,
@@ -821,11 +877,16 @@ export function createMemoryReceiptStore(): DeliveryReceiptStore {
         recipient_receipt: patch.recipient_receipt ?? existing?.recipient_receipt,
         updated_at: patch.updated_at,
       };
-      receipts.set(envelopeId, merged);
+      receipts.set(key, merged);
       return merged;
     },
-    async getReceipts(envelopeId) {
-      return receipts.get(envelopeId) ?? null;
+    async getReceipts(envelopeId, recipientBucket, callerBucket) {
+      if (recipientBucket) {
+        const record = receipts.get(`${envelopeId}:${recipientBucket}`);
+        return record ? selectReceipt([record], recipientBucket, callerBucket) : null;
+      }
+      return selectReceipt(Array.from(receipts.values()).filter((record) => record.envelope_id === envelopeId),
+        undefined, callerBucket);
     },
   };
 }
@@ -891,7 +952,7 @@ export interface DeliveryRelayOptions {
   /** Optional Durable Object WebSocket Hibernation upgrade handler for /inbox/stream. */
   onWebSocketUpgrade?: (
     request: Request,
-    auth: { did: string; bucket: string; delegated?: boolean; scopes?: readonly DelegationScope[] } | null,
+    auth: { did: string; bucket: string; expiresAt: number } | null,
   ) => Promise<Response | null>;
   /** Optional ephemeral binary COSE forwarder (e.g. DO WebSocket broadcast) for WebRTC signaling. */
   onEphemeralCose?: (recipientBucket: string, coseBytes: Uint8Array) => Promise<number>;
@@ -900,6 +961,7 @@ export interface DeliveryRelayOptions {
   /** Optional stateless GitHub App OAuth PKCE exchange & refresh config. */
   githubAppOAuth?: GitHubAppOAuthConfig;
   oidcJwks?: OidcJwks;
+  oidcIssuers?: Partial<Record<Exclude<OidcProviderKind, 'google'>, string[]>>;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
   trustedIssuers?: string[];
@@ -966,6 +1028,17 @@ function positiveIntegerEnv(value: unknown): number | undefined {
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
 }
 
+function parseOidcIssuers(raw: unknown): DeliveryRelayOptions['oidcIssuers'] {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  const result: NonNullable<DeliveryRelayOptions['oidcIssuers']> = {};
+  for (const provider of ['oidc', 'gbizid', 'digital-auth'] as const) {
+    const values = parsed[provider];
+    if (Array.isArray(values)) result[provider] = values.filter((value): value is string => typeof value === 'string');
+  }
+  return result;
+}
+
 export function deliveryRelayOptionsFromEnv(
   env: Record<string, unknown>,
   extra: Pick<
@@ -994,9 +1067,8 @@ export function deliveryRelayOptionsFromEnv(
   const blindRaw = typeof env.DELIVERY_BLIND_READ_TOKEN === 'string' && env.DELIVERY_BLIND_READ_TOKEN.trim()
     ? env.DELIVERY_BLIND_READ_TOKEN.trim()
     : undefined;
-  const oidcAudienceRaw = typeof env.GOOGLE_OAUTH_CLIENT_ID === 'string' && env.GOOGLE_OAUTH_CLIENT_ID.trim()
-    ? env.GOOGLE_OAUTH_CLIENT_ID.trim()
-    : undefined;
+  const audienceValue = env.OIDC_AUDIENCE ?? env.GOOGLE_OAUTH_CLIENT_ID;
+  const oidcAudienceRaw = typeof audienceValue === 'string' ? audienceValue.trim() || undefined : undefined;
   const relaySigningKey = extra.relaySigningKey ?? parseRelaySigningKeyEnv(
     typeof env.RELAY_SIGNING_KEY_JWK === 'string' ? env.RELAY_SIGNING_KEY_JWK : undefined,
   );
@@ -1032,12 +1104,32 @@ export function deliveryRelayOptionsFromEnv(
     maxPresignBlobBytes: positiveIntegerEnv(env.BLOB_MAX_PRESIGN_BYTES),
     maxMultipartBlobBytes: positiveIntegerEnv(env.BLOB_MAX_MULTIPART_BYTES),
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
+    oidcIssuers: parseOidcIssuers(env.OIDC_TRUSTED_ISSUERS),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
     tenantAuthTokens: extra.tenantAuthTokens ?? parseTenantAuthTokensEnv(tenantRaw),
     blindAliasReadToken: extra.blindAliasReadToken ?? blindRaw,
     ...(githubAppOAuthConfigFromEnv(env) ? { githubAppOAuth: githubAppOAuthConfigFromEnv(env) } : {}),
   };
+}
+
+export function isRestrictedIntake(manifest: EndpointManifest | null): boolean {
+  const policy = manifest?.submission_policy;
+  return !!policy && (policy.require_oid4vp === true || policy.min_trust_level !== undefined
+    || (policy.pow_difficulty ?? 0) !== 0);
+}
+
+const intakeChallengeBucket = (purpose: 'oidc' | 'pow', bucket: string) =>
+  sha256HexBytes(new TextEncoder().encode(`sorane.delivery.${purpose}.v1:${bucket}`));
+
+const trustRank: Record<TrustLevel, number> = { self_asserted: 1, idp_verified: 2, vc_attested: 3 };
+
+async function senderTrust(request: Request, store: DeliveryRelayStore, did?: string): Promise<number> {
+  if (!did) return 0;
+  const alias = normalizeAliasKeyInput(request.headers.get('x-delivery-sender-alias') ?? '');
+  const binding = alias ? await store.getAliasBinding(alias) : null;
+  return binding?.did === did && binding.attestation?.verification_version === 2
+    ? (trustRank[binding.trust_level] ?? 1) : 1;
 }
 
 export async function dispatchDeliveryRelay(
@@ -1069,6 +1161,34 @@ export async function dispatchDeliveryRelay(
   const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
+
+  const verifyOidcBinding = async (
+    provider: OidcProviderKind, idToken: string, body: Record<string, unknown>, keyHash: string,
+  ) => {
+    const sources = oidcSources(provider, idToken, options);
+    if (!options.oidcAudience || !sources) {
+      return jsonResponse({ error: 'oidc_provider_not_configured' }, 400);
+    }
+    if (body.expected_audience !== undefined && body.expected_audience !== options.oidcAudience) {
+      return jsonResponse({ error: 'oidc_audience_mismatch' }, 403);
+    }
+    const nonce = body.expected_nonce;
+    if (!idToken || typeof nonce !== 'string' || !/^[a-f0-9]{32}$/.test(nonce)) {
+      return jsonResponse({ error: 'invalid_oidc_bind_request' }, 400);
+    }
+    try {
+      const identity = await verifyOidcIdToken(idToken, {
+        provider, expectedAudience: options.oidcAudience, expectedNonce: nonce,
+        ...sources, fetchImpl: options.fetchImpl, nowSec,
+      });
+      if (!await store.consumeChallenge(nonce, await intakeChallengeBucket('oidc', keyHash), nowMs)) {
+        return jsonResponse({ error: 'invalid_or_expired_oidc_nonce' }, 401);
+      }
+      return identity;
+    } catch {
+      return jsonResponse({ error: 'oidc_auth_failed' }, 401);
+    }
+  };
 
   const customStorage = options.customStorage;
   const fetchS3 = (input: string, init: RequestInit) => (options.fetchImpl ?? fetch)(input, {
@@ -1115,13 +1235,37 @@ export async function dispatchDeliveryRelay(
     return 'deleted' as const;
   };
 
-  const verifyOid4vpGate = async (
+  const enforceIntakePolicy = async (
     targetBucket: string,
     callerDid?: string,
     callerBucket?: string,
   ): Promise<Response | null> => {
     const targetManifest = await store.getManifest(targetBucket);
-    if (!targetManifest?.submission_policy?.require_oid4vp) return null;
+    const policy = targetManifest?.submission_policy;
+    if (!policy) return null;
+    if (policy.min_trust_level !== undefined) {
+      const minimum = trustRank[policy.min_trust_level];
+      if (!minimum || await senderTrust(request, store, callerDid) < minimum) {
+        return jsonResponse({ error: 'insufficient_sender_trust' }, 403);
+      }
+    }
+    const difficulty = policy.pow_difficulty ?? 0;
+    if (difficulty !== 0) {
+      const proof = /^([a-f0-9]{32}):([a-f0-9]{1,64})$/.exec(request.headers.get('x-delivery-pow') ?? '');
+      if (!proof || !Number.isInteger(difficulty) || difficulty < 1 || difficulty > 256) {
+        return jsonResponse({ error: 'proof_of_work_required' }, 403);
+      }
+      const digest = await sha256HexBytes(new TextEncoder().encode(
+        `sorane.delivery.pow.v1:${targetBucket}:${request.method}:${url.pathname}:${proof[1]}:${proof[2]}`,
+      ));
+      const zeros = Math.floor(difficulty / 4);
+      const remainder = difficulty % 4;
+      if (!digest.startsWith('0'.repeat(zeros)) || (remainder !== 0 && parseInt(digest[zeros], 16) >= 2 ** (4 - remainder))
+        || !await store.consumeChallenge(proof[1], await intakeChallengeBucket('pow', targetBucket), nowMs)) {
+        return jsonResponse({ error: 'invalid_proof_of_work' }, 403);
+      }
+    }
+    if (!policy.require_oid4vp) return null;
     const oid4vpHeader = (request.headers.get('x-delivery-oid4vp') ?? '').trim();
     if (!oid4vpHeader) {
       return jsonResponse({ error: 'oid4vp_required' }, 403);
@@ -1132,7 +1276,7 @@ export async function dispatchDeliveryRelay(
         recipientBucket: targetBucket,
         recipientManifest: targetManifest,
         senderDid: callerDid,
-        acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
+        acceptedVcTypes: policy.accepted_vc_types,
         nowMs,
       });
       if (!vpRes.ok) {
@@ -1163,7 +1307,7 @@ export async function dispatchDeliveryRelay(
         trustedIssuers: options.trustedIssuers,
         issuerFetch: options.issuerFetch,
         keyBindingAudience: options.vcAudience ?? [url.origin, targetManifest.subject_did],
-        acceptedVcTypes: targetManifest.submission_policy.accepted_vc_types,
+        acceptedVcTypes: policy.accepted_vc_types,
         nowSec,
       });
     } catch (err) {
@@ -1255,7 +1399,7 @@ export async function dispatchDeliveryRelay(
       : [];
 
     for (const targetBucket of new Set(recipients)) {
-      const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+      const gateError = await enforceIntakePolicy(targetBucket, auth.did, auth.bucket);
       if (gateError) return gateError;
     }
 
@@ -1356,7 +1500,7 @@ export async function dispatchDeliveryRelay(
       : [];
 
     for (const targetBucket of new Set(recipients)) {
-      const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+      const gateError = await enforceIntakePolicy(targetBucket, auth.did, auth.bucket);
       if (gateError) return gateError;
     }
 
@@ -1769,7 +1913,7 @@ export async function dispatchDeliveryRelay(
         .filter((s) => HEX_SHA256_RE.test(s))
         .slice(0, 16);
       for (const targetBucket of new Set(recipients)) {
-        const gateError = await verifyOid4vpGate(targetBucket, auth.did, auth.bucket);
+        const gateError = await enforceIntakePolicy(targetBucket, auth.did, auth.bucket);
         if (gateError) return gateError;
       }
       const outcome = await blobStore.put(blobId, bytes, auth.bucket, {
@@ -1842,8 +1986,13 @@ export async function dispatchDeliveryRelay(
     if (!HEX_SHA256_RE.test(bucket)) {
       return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
     }
+    const purpose = url.searchParams.get('purpose');
+    if (purpose !== null && purpose !== 'oidc' && purpose !== 'pow') {
+      return jsonResponse({ error: 'invalid_challenge_purpose' }, 400);
+    }
     const nonce = randomNonceHex();
-    await store.putChallenge(nonce, bucket, nowMs + CHALLENGE_TTL_MS);
+    const scope = purpose ? await intakeChallengeBucket(purpose, bucket) : bucket;
+    await store.putChallenge(nonce, scope, nowMs + CHALLENGE_TTL_MS);
     return jsonResponse({ nonce, recipient_bucket: bucket, expires_in_ms: CHALLENGE_TTL_MS }, 200);
   }
 
@@ -2111,13 +2260,12 @@ export async function dispatchDeliveryRelay(
         seenAliases.add(normalizedKey);
         const existing = await store.getAliasBinding(normalizedKey);
         if (existing && existing.key_hash === oldKeyHash) {
-          await store.bindAlias({
+          if (await store.bindAlias({
             ...existing,
             key_hash: newKeyHash,
             did: cert.new_did,
             updated_at: nowMs,
-          });
-          migratedAliases.push(normalizedKey);
+          }, existing)) migratedAliases.push(normalizedKey);
         }
       }
     }
@@ -2187,10 +2335,9 @@ export async function dispatchDeliveryRelay(
       key_hash: keyHash,
       updated_at: nowMs,
     };
-    await store.bindAccount(record);
     const aliasKey = normalizeAliasKeyInput(profile.subject);
     if (aliasKey) {
-      await store.bindAlias({
+      const bound = await store.bindAlias({
         alias_key: aliasKey,
         did: manifest.subject_did,
         key_hash: keyHash,
@@ -2198,13 +2345,16 @@ export async function dispatchDeliveryRelay(
         display_name: profile.displayName,
         attestation: {
           kind: 'git_oauth',
+          verification_version: 2,
           provider: profile.provider,
           subject: profile.subject,
           verified_at: nowMs,
         },
         updated_at: nowMs,
       });
+      if (!bound) return jsonResponse({ error: 'alias_already_bound' }, 409);
     }
+    await store.bindAccount(record);
     return jsonResponse({ ok: true, binding: record }, 200);
   }
 
@@ -2223,18 +2373,8 @@ export async function dispatchDeliveryRelay(
       || body.provider === 'oidc'
     ) ? body.provider : null;
     const idToken = typeof body.id_token === 'string' ? body.id_token : '';
-    const requestedAudience = typeof body.expected_audience === 'string' ? body.expected_audience.trim() : '';
-    if (options.oidcAudience && requestedAudience && requestedAudience !== options.oidcAudience) {
-      return jsonResponse({ error: 'oidc_audience_mismatch' }, 403);
-    }
-    const expectedAudience = options.oidcAudience ?? requestedAudience;
-    const expectedNonce = typeof body.expected_nonce === 'string' ? body.expected_nonce : undefined;
-    const acceptedIssuers = Array.isArray(body.accepted_issuers)
-      ? body.accepted_issuers.filter((i): i is string => typeof i === 'string')
-      : undefined;
     const manifest = body.manifest as EndpointManifest | undefined;
-
-    if (!provider || !idToken || !expectedAudience || !manifest) {
+    if (!provider || !idToken || !manifest) {
       return jsonResponse({ error: 'invalid_oidc_bind_request' }, 400);
     }
 
@@ -2249,28 +2389,9 @@ export async function dispatchDeliveryRelay(
       );
     }
 
-    const sources = trustedOidcVerifySources(provider, acceptedIssuers, options.oidcJwks);
-    if (!sources) {
-      return jsonResponse({ error: 'oidc_provider_not_configured' }, 400);
-    }
-
-    let identity;
-    try {
-      identity = await verifyOidcIdToken(idToken, {
-        provider,
-        expectedAudience,
-        expectedNonce,
-        acceptedIssuers: sources.acceptedIssuers,
-        jwks: sources.jwks,
-        fetchImpl: options.fetchImpl,
-        nowSec,
-      });
-    } catch (err) {
-      return jsonResponse(
-        { error: 'oidc_auth_failed', detail: err instanceof Error ? err.message : String(err) },
-        401,
-      );
-    }
+    const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
+    if (verified instanceof Response) return verified;
+    const identity = verified;
 
     const existingManifest = await store.getManifest(keyHash);
     if (
@@ -2292,14 +2413,13 @@ export async function dispatchDeliveryRelay(
       key_hash: keyHash,
       updated_at: nowMs,
     };
-    await store.bindAccount(record);
     const oidcAliasKey = normalizeAliasKeyInput(
       identity.provider === 'google' && identity.email
         ? `google:email:${identity.email}`
         : identity.subject,
     );
     if (oidcAliasKey) {
-      await store.bindAlias({
+      const bound = await store.bindAlias({
         alias_key: oidcAliasKey,
         did: manifest.subject_did,
         key_hash: keyHash,
@@ -2308,6 +2428,7 @@ export async function dispatchDeliveryRelay(
         org_domain: identity.orgDomain,
         attestation: {
           kind: 'oidc',
+          verification_version: 2,
           provider: identity.provider,
           issuer: identity.issuer,
           subject: identity.subject,
@@ -2315,7 +2436,9 @@ export async function dispatchDeliveryRelay(
         },
         updated_at: nowMs,
       });
+      if (!bound) return jsonResponse({ error: 'alias_already_bound' }, 409);
     }
+    await store.bindAccount(record);
     return jsonResponse({ ok: true, binding: record }, 200);
   }
 
@@ -2324,8 +2447,13 @@ export async function dispatchDeliveryRelay(
     if (!subject) return jsonResponse({ error: 'missing_subject' }, 400);
     const binding = await store.getAccountBinding(subject);
     if (!binding) return jsonResponse({ error: 'account_not_found' }, 404);
-    const manifest = await store.getManifest(binding.key_hash);
-    return jsonResponse({ binding, manifest }, 200);
+    const aliasKey = normalizeAliasKeyInput(subject);
+    const alias = aliasKey ? await store.getAliasBinding(aliasKey) : null;
+    if (alias?.attestation?.verification_version !== 2 || alias.attestation.subject !== subject) {
+      return jsonResponse({ error: 'account_reverification_required' }, 403);
+    }
+    const manifest = await store.getManifest(alias.key_hash);
+    return jsonResponse({ binding: { ...binding, did: alias.did, key_hash: alias.key_hash }, manifest }, 200);
   }
 
   if (url.pathname === '/api/delivery/v1/aliases/bind' && request.method === 'POST') {
@@ -2394,55 +2522,27 @@ export async function dispatchDeliveryRelay(
       }
       aliasKey = derivedKey;
       trustLevel = 'idp_verified';
-      displayName = displayName || profile.displayName;
+      displayName = profile.displayName;
+      orgDomain = undefined;
       attestation = {
         kind: 'git_oauth',
+        verification_version: 2,
         provider: profile.provider,
         subject: profile.subject,
         verified_at: nowMs,
       };
     } else if (provider === 'google' || provider === 'gbizid' || provider === 'digital-auth' || provider === 'oidc') {
       const idToken = typeof body.id_token === 'string' ? body.id_token : '';
-      const requestedAudience = typeof body.expected_audience === 'string' ? body.expected_audience.trim() : '';
-      if (options.oidcAudience && requestedAudience && requestedAudience !== options.oidcAudience) {
-        return jsonResponse({ error: 'oidc_audience_mismatch' }, 403);
-      }
-      const expectedAudience = options.oidcAudience ?? requestedAudience;
-      const expectedNonce = typeof body.expected_nonce === 'string' ? body.expected_nonce : undefined;
-      const acceptedIssuers = Array.isArray(body.accepted_issuers)
-        ? body.accepted_issuers.filter((i): i is string => typeof i === 'string')
-        : undefined;
-      if (!idToken || !expectedAudience) {
-        return jsonResponse({ error: 'invalid_oidc_bind_request' }, 400);
-      }
-      const sources = trustedOidcVerifySources(provider, acceptedIssuers, options.oidcJwks);
-      if (!sources) {
-        return jsonResponse({ error: 'oidc_provider_not_configured' }, 400);
-      }
-      let identity;
-      try {
-        identity = await verifyOidcIdToken(idToken, {
-          provider,
-          expectedAudience,
-          expectedNonce,
-          acceptedIssuers: sources.acceptedIssuers,
-          jwks: sources.jwks,
-          fetchImpl: options.fetchImpl,
-          nowSec,
-        });
-      } catch (err) {
-        return jsonResponse(
-          { error: 'oidc_auth_failed', detail: err instanceof Error ? err.message : String(err) },
-          401,
-        );
-      }
+      const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
+      if (verified instanceof Response) return verified;
+      const identity = verified;
 
       if (aliasKey?.startsWith('google:hd:')) {
-        if (!identity.orgDomain || aliasKey !== `google:hd:${identity.orgDomain.toLowerCase()}`) {
+        if (provider !== 'google' || !identity.orgDomain || aliasKey !== `google:hd:${identity.orgDomain.toLowerCase()}`) {
           return jsonResponse({ error: 'alias_key_mismatch' }, 403);
         }
       } else if (aliasKey?.startsWith('google:email:')) {
-        if (!identity.email || aliasKey !== `google:email:${identity.email.toLowerCase()}`) {
+        if (provider !== 'google' || !identity.email || aliasKey !== `google:email:${identity.email.toLowerCase()}`) {
           return jsonResponse({ error: 'alias_key_mismatch' }, 403);
         }
       } else if (aliasKey?.startsWith('corp:jp:')) {
@@ -2476,10 +2576,11 @@ export async function dispatchDeliveryRelay(
         return jsonResponse({ error: 'invalid_alias_key' }, 400);
       }
       trustLevel = 'idp_verified';
-      displayName = displayName || identity.displayName;
-      orgDomain = orgDomain ?? identity.orgDomain;
+      displayName = identity.displayName;
+      orgDomain = identity.orgDomain;
       attestation = {
         kind: 'oidc',
+        verification_version: 2,
         provider: identity.provider,
         issuer: identity.issuer,
         subject: identity.subject,
@@ -2519,8 +2620,8 @@ export async function dispatchDeliveryRelay(
         if (!vcResult) {
           return jsonResponse({ error: 'vc_verification_failed' }, 401);
         }
-        displayName = displayName || vcResult.verifiedName || '';
-        orgDomain = orgDomain ?? vcResult.orgDomain;
+        displayName = vcResult.verifiedName ?? '';
+        orgDomain = vcResult.orgDomain;
         credentialDigest = vcResult.credentialDigest ?? credentialDigest;
       } else {
         let vcResult;
@@ -2546,8 +2647,8 @@ export async function dispatchDeliveryRelay(
         if (vcResult.keyBindingNonce && !(await store.consumeChallenge(vcResult.keyBindingNonce, keyHash, nowMs))) {
           return jsonResponse({ error: 'vc_verification_failed', detail: 'invalid_or_expired_nonce' }, 401);
         }
-        displayName = displayName || vcResult.verifiedName || '';
-        orgDomain = orgDomain ?? vcResult.orgDomain;
+        displayName = vcResult.verifiedName ?? '';
+        orgDomain = vcResult.orgDomain;
         credentialDigest = vcResult.credentialDigest;
       }
       // A credential attests the holder's own alias; it does not take an alias another DID holds.
@@ -2558,6 +2659,7 @@ export async function dispatchDeliveryRelay(
       trustLevel = 'vc_attested';
       attestation = {
         kind: 'vc',
+        verification_version: 2,
         format,
         credential_digest: credentialDigest,
         verified_at: nowMs,
@@ -2619,7 +2721,7 @@ export async function dispatchDeliveryRelay(
       attestation,
       updated_at: nowMs,
     };
-    await store.bindAlias(record);
+    if (!await store.bindAlias(record)) return jsonResponse({ error: 'alias_already_bound' }, 409);
     return jsonResponse({ ok: true, binding: record }, 200);
   }
 
@@ -2648,7 +2750,9 @@ export async function dispatchDeliveryRelay(
     if (existing.did !== auth.did) {
       return jsonResponse({ error: 'alias_owner_mismatch' }, 403);
     }
-    await store.deleteAliasBinding(aliasKey);
+    if (!await store.deleteAliasBinding(aliasKey, auth.did)) {
+      return jsonResponse({ error: 'alias_owner_mismatch' }, 403);
+    }
     return jsonResponse({ ok: true, alias_key: aliasKey, deleted: true }, 200);
   }
 
@@ -2669,6 +2773,8 @@ export async function dispatchDeliveryRelay(
     }
 
     const binding = await store.getAliasBinding(aliasKey);
+    const verified = binding?.attestation?.verification_version === 2 && binding.trust_level !== 'self_asserted';
+    const verifiedDomain = verified ? binding.org_domain : undefined;
     if (isBlind) {
       let authorized = false;
       if (bearer) {
@@ -2681,7 +2787,7 @@ export async function dispatchDeliveryRelay(
           const tenantJwt = await verifyTenantBearerJwt({
             token: bearer,
             tenantId: binding.tenant_id,
-            orgDomain: binding.org_domain,
+            orgDomain: verifiedDomain,
             audience: options.vcAudience ?? url.origin,
             trustedIssuerJwks: options.trustedIssuerJwks,
             fetchImpl: options.issuerFetch,
@@ -2699,7 +2805,7 @@ export async function dispatchDeliveryRelay(
                 fetchImpl: options.fetchImpl,
                 nowSec,
               });
-              const { domains } = extractTenantDomainsAndIssuers(binding.tenant_id, binding.org_domain);
+              const { domains } = extractTenantDomainsAndIssuers(binding.tenant_id, verifiedDomain);
               if (verifiedOidc.orgDomain && domains.includes(verifiedOidc.orgDomain.toLowerCase())) {
                 authorized = true;
               }
@@ -2726,9 +2832,8 @@ export async function dispatchDeliveryRelay(
       alias_key: binding.alias_key,
       did: binding.did,
       key_hash: binding.key_hash,
-      trust_level: binding.trust_level,
-      verified_name: binding.display_name,
-      org_domain: binding.org_domain,
+      trust_level: verified ? binding.trust_level : 'self_asserted',
+      ...(verified ? { verified_name: binding.display_name, org_domain: verifiedDomain } : {}),
       tenant_id: binding.tenant_id,
       attestation: binding.attestation,
       updated_at: binding.updated_at,
@@ -2832,16 +2937,17 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const gateError = await verifyOid4vpGate(recipientBucket, senderDid, senderBucket);
+    const gateError = await enforceIntakePolicy(recipientBucket, senderDid, senderBucket);
     if (gateError) return gateError;
 
     const relayKey = await resolveRelaySigningKey(options);
-    const result = await store.putEnvelopes(recipientBucket, validItems, nowMs);
+    const trusted = await senderTrust(request, store, senderDid) >= trustRank.idp_verified;
+    const result = await store.putEnvelopes(recipientBucket, validItems, nowMs, trusted);
     if (result.quotaExceeded) return jsonResponse({ error: 'inbox_quota_exceeded' }, 429);
     const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
     for (const item of validItems) {
-      const existingRec = await receiptStore.getReceipts(item.envelope_id);
-      if (existingRec) {
+      const existingRec = await receiptStore.getReceipts(item.envelope_id, recipientBucket);
+      if (existingRec?.submission_receipt) {
         if (
           existingRec.recipient_bucket === recipientBucket
           && senderBucket !== undefined
@@ -2939,7 +3045,7 @@ export async function dispatchDeliveryRelay(
       (!isWebSocket && Boolean(url.searchParams.get('access_token'))) ||
       Boolean(request.headers.get('x-delivery-did'));
 
-    let authResult: { did: string; bucket: string; delegated?: boolean; scopes?: DelegationScope[] } | null = null;
+    let authResult: { did: string; bucket: string; expiresAt: number } | null = null;
     if (hasAuthAttempt || !isWebSocket) {
       const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
       if (!auth.ok) return auth.response;
@@ -2948,8 +3054,7 @@ export async function dispatchDeliveryRelay(
       authResult = {
         did: auth.did,
         bucket: auth.bucket,
-        delegated: auth.delegated,
-        scopes: auth.delegated ? Array.from(auth.scopes) : undefined,
+        expiresAt: Math.min(auth.expiresAt ?? Infinity, nowMs + STREAM_AUTH_TTL_MS),
       };
     }
 
@@ -2962,20 +3067,50 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ error: 'missing_challenge_headers' }, 401);
     }
     const authed = authResult;
-    let unsubscribe: (() => void) | null = null;
+    const usesSession = request.headers.get('authorization')?.startsWith('Bearer sdd_sess_')
+      || url.searchParams.get('access_token')?.startsWith('sdd_sess_');
+    const streamDeadline = authResult.expiresAt;
+    const currentTime = options.nowMs ?? Date.now;
+    let cleanup = () => {};
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
+        let closed = false;
+        const check = async () => {
+          if (closed || currentTime() >= streamDeadline) return false;
+          if (!usesSession) return true;
+          const fresh = await verifyKeyChallenge(request, store, currentTime(), sessionStore);
+          return fresh.ok && fresh.bucket === authed.bucket && !requireDelegatedScope(fresh, 'inbox:read');
+        };
+        const close = () => {
+          if (closed) return;
+          cleanup();
+          controller.close();
+        };
+        const validate = async (chunk?: Uint8Array) => {
+          try {
+            if (!await check()) close();
+            else if (chunk && !closed) {
+              if ((controller.desiredSize ?? 0) > 0) controller.enqueue(chunk);
+              else close();
+            }
+          } catch {
+            close();
+          }
+        };
         const enc = new TextEncoder();
         controller.enqueue(enc.encode(`: connected ${authed.bucket}\n\n`));
-        unsubscribe = streamHub.subscribe(authed.bucket, (chunk) => {
-          controller.enqueue(chunk);
-        });
+        const unsubscribe = streamHub.subscribe(authed.bucket, (chunk) => { void validate(chunk); });
+        const timer = setInterval(() => { void validate(); }, 5_000);
+        cleanup = () => {
+          closed = true;
+          clearInterval(timer);
+          unsubscribe();
+        };
       },
       cancel() {
-        unsubscribe?.();
-        unsubscribe = null;
+        cleanup();
       },
-    });
+    }, { highWaterMark: 32 });
     return new Response(stream, {
       status: 200,
       headers: {
@@ -2999,6 +3134,8 @@ export async function dispatchDeliveryRelay(
     if (!HEX_SHA256_RE.test(recipientBucket)) {
       return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
     }
+    const gateError = await enforceIntakePolicy(recipientBucket, auth.did, auth.bucket);
+    if (gateError) return gateError;
     const rawBuf = await readBody(request, MAX_COSE_BINARY_BYTES).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -3062,8 +3199,54 @@ export async function dispatchDeliveryRelay(
 
     if (!ids.length) return jsonResponse({ ok: true, removed: 0, blobs_deleted: 0, delivery_receipts: [] });
     const relayKey = await resolveRelaySigningKey(options);
-    const removedIds = await store.ackEnvelopes(auth.bucket, ids);
-    const removed = removedIds.length;
+    const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
+    const senderNotifyMap = new Map<string, string[]>();
+    const acknowledged: string[] = [];
+    for (const eid of new Set(ids)) {
+      const record = await receiptStore.getReceipts(eid, auth.bucket);
+      if (record?.delivery_receipt) {
+        deliveryReceipts.push(record.delivery_receipt);
+        acknowledged.push(eid);
+        continue;
+      }
+      if (!await store.hasEnvelope(auth.bucket, eid)) continue;
+      const deliveryVc = await issueDeliveryReceiptCredential<RelayDeliveryReceiptSubject>({
+        receiptType: 'RelayDeliveryReceiptCredential',
+        subject: {
+          id: auth.bucket,
+          envelope_id: eid,
+          recipient_bucket: auth.bucket,
+          acked_at: nowMs,
+          relay_url: relayBaseUrl,
+          ...(auth.delegated
+            ? {
+                acked_by_actor_key_hash: auth.actorBucket,
+                delegation_digest: auth.delegationDigest,
+              }
+            : {}),
+        },
+        issuerPrivateJwk: relayKey.privateJwk,
+        issuerPublicJwk: relayKey.publicJwk,
+        issuedAtMs: nowMs,
+      });
+      const saved = await receiptStore.upsertReceipt(eid, {
+        recipient_bucket: auth.bucket,
+        delivery_receipt: deliveryVc,
+        ...(validatedRecipientReceipts.has(eid)
+          ? { recipient_receipt: validatedRecipientReceipts.get(eid) }
+          : {}),
+        updated_at: nowMs,
+      });
+      if (!saved.delivery_receipt) continue;
+      deliveryReceipts.push(saved.delivery_receipt);
+      acknowledged.push(eid);
+      if (saved.sender_bucket && saved.delivery_receipt.proof.proofValue === deliveryVc.proof.proofValue) {
+        const list = senderNotifyMap.get(saved.sender_bucket) ?? [];
+        list.push(eid);
+        senderNotifyMap.set(saved.sender_bucket, list);
+      }
+    }
+    const removed = (await store.ackEnvelopes(auth.bucket, acknowledged)).length;
     let blobsDeleted = 0;
     if (Array.isArray(body.blob_ids)) {
       const blobIds = body.blob_ids
@@ -3071,11 +3254,11 @@ export async function dispatchDeliveryRelay(
         .slice(0, MAX_BATCH_ITEMS);
       for (const blobId of blobIds) {
         const pending = await customStorage?.upload(blobId);
-        if (pending && (removed > 0 || pending.state === 'deleting' || pending.state === 'released')) {
+        if (pending && (acknowledged.length > 0 || pending.state === 'deleting' || pending.state === 'released')) {
           if (await deleteCustomBlob(blobId, auth.bucket, true) === 'deleted') blobsDeleted++;
           continue;
         }
-        if (pending || !removed) continue;
+        if (pending || !acknowledged.length) continue;
         if (blobStore.ackRecipient) {
           const outcome = await blobStore.ackRecipient(blobId, auth.bucket);
           if (outcome === 'deleted') {
@@ -3096,65 +3279,20 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
-    const senderNotifyMap = new Map<string, string[]>();
-    if (removed > 0) {
-      for (const eid of removedIds) {
-        const record = await receiptStore.getReceipts(eid);
-        if (record && (
-          record.recipient_bucket !== auth.bucket
-          || (record.submission_receipt && record.submission_receipt.credentialSubject.recipient_bucket !== auth.bucket)
-        )) continue;
-        const deliveryVc = await issueDeliveryReceiptCredential<RelayDeliveryReceiptSubject>({
-          receiptType: 'RelayDeliveryReceiptCredential',
-          subject: {
-            id: auth.bucket,
-            envelope_id: eid,
-            recipient_bucket: auth.bucket,
-            acked_at: nowMs,
-            relay_url: relayBaseUrl,
-            ...(auth.delegated
-              ? {
-                  acked_by_actor_key_hash: auth.actorBucket,
-                  delegation_digest: auth.delegationDigest,
-                }
-              : {}),
-          },
-          issuerPrivateJwk: relayKey.privateJwk,
-          issuerPublicJwk: relayKey.publicJwk,
-          issuedAtMs: nowMs,
-        });
-        const saved = await receiptStore.upsertReceipt(eid, {
-          recipient_bucket: auth.bucket,
-          delivery_receipt: deliveryVc,
-          ...(validatedRecipientReceipts.has(eid)
-            ? { recipient_receipt: validatedRecipientReceipts.get(eid) }
-            : {}),
-          updated_at: nowMs,
-        });
-        if (saved.recipient_bucket !== auth.bucket || saved.delivery_receipt?.proof.proofValue !== deliveryVc.proof.proofValue) continue;
-        deliveryReceipts.push(deliveryVc);
-        if (saved.sender_bucket) {
-          const list = senderNotifyMap.get(saved.sender_bucket) ?? [];
-          list.push(eid);
-          senderNotifyMap.set(saved.sender_bucket, list);
-        }
-      }
-      for (const [senderBucket, eids] of senderNotifyMap.entries()) {
-        const subs = await notificationStore.listSubscriptions(senderBucket);
-        await dispatchZeroKnowledgeNotifications(
-          subs,
-          {
-            type: 'dev.sorane.delivery.receipt.issued',
-            recipient_bucket: senderBucket,
-            envelope_ids: eids,
-            timestamp_ms: nowMs,
-            relay_url: relayBaseUrl,
-            receipt_type: 'RelayDeliveryReceiptCredential',
-          },
-          { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub, allowedHosts: options.notificationHosts },
-        );
-      }
+    for (const [senderBucket, eids] of senderNotifyMap.entries()) {
+      const subs = await notificationStore.listSubscriptions(senderBucket);
+      await dispatchZeroKnowledgeNotifications(
+        subs,
+        {
+          type: 'dev.sorane.delivery.receipt.issued',
+          recipient_bucket: senderBucket,
+          envelope_ids: eids,
+          timestamp_ms: nowMs,
+          relay_url: relayBaseUrl,
+          receipt_type: 'RelayDeliveryReceiptCredential',
+        },
+        { fetchImpl: options.fetchImpl, vapid: options.vapid, streamHub, allowedHosts: options.notificationHosts },
+      );
     }
 
     return jsonResponse(
@@ -3175,8 +3313,17 @@ export async function dispatchDeliveryRelay(
     const scopeErr = requireDelegatedScope(auth, 'inbox:read');
     if (scopeErr) return scopeErr;
     const envelopeId = receiptMatch[1];
-    const rec = await receiptStore.getReceipts(envelopeId);
-    if (!rec) return jsonResponse({ error: 'receipt_not_found' }, 404);
+    const recipient = url.searchParams.get('recipient_bucket');
+    if (recipient !== null && !HEX_SHA256_RE.test(recipient)) {
+      return jsonResponse({ error: 'invalid_recipient_bucket' }, 400);
+    }
+    const rec = await receiptStore.getReceipts(envelopeId, recipient ?? undefined, auth.bucket);
+    if (!rec) {
+      if (await receiptStore.getReceipts(envelopeId, recipient ?? undefined)) {
+        return jsonResponse({ error: 'forbidden' }, 403);
+      }
+      return jsonResponse({ error: 'receipt_not_found' }, 404);
+    }
     if (
       (rec.submission_receipt && rec.submission_receipt.credentialSubject.recipient_bucket !== rec.recipient_bucket)
       || (rec.recipient_bucket !== auth.bucket && rec.sender_bucket !== auth.bucket)
@@ -3265,6 +3412,7 @@ export async function dispatchDeliveryRelay(
     options.threadStore ?? defaultThreadStore,
     nowMs,
     jsonResponse,
+    async (bucket) => isRestrictedIntake(await store.getManifest(bucket)),
   );
   if (threadResponse) return threadResponse;
 

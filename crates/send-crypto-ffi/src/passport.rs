@@ -303,6 +303,8 @@ fn read_secure_file(
     read_selected_file(card, Some(session), tag, limit)
 }
 
+// Parse a local passport copy and check that its data groups match the EF.SOD hashes.
+// The returned attributes are unverified. This function does not establish issuer authenticity.
 #[uniffi::export]
 pub fn inspect_passport_evidence(cbor: Vec<u8>) -> Result<PassportDg1, PassportReadError> {
     if cbor.len() > MAX_EVIDENCE {

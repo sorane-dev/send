@@ -329,6 +329,41 @@ export async function unwrapVaultWithPassphrase(
   return new TextDecoder().decode(pt);
 }
 
+/** Keep a non-exportable vault key in memory while the local vault is unlocked. */
+export async function unlockVaultSession(envelope: WrappedVaultEnvelope, secret: string | Uint8Array) {
+  const salt = base64UrlToBytes(envelope.salt);
+  const key = envelope.kdf === 'webauthn-prf-hkdf-sha256' && typeof secret !== 'string'
+    ? await deriveAesKeyFromPrf(secret, salt)
+    : envelope.kdf === 'pbkdf2-sha256' && typeof secret === 'string'
+      ? await deriveAesKeyFromPassphrase(secret, salt)
+      : null;
+  if (!key) throw new Error('Vault unlock method does not match');
+  return {
+    async open() {
+      const plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(base64UrlToBytes(envelope.iv)) },
+        key,
+        toArrayBuffer(base64UrlToBytes(envelope.ciphertext)),
+      );
+      return new TextDecoder().decode(plaintext);
+    },
+    async seal(plaintext: string): Promise<WrappedVaultEnvelope> {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(iv) },
+        key,
+        toArrayBuffer(new TextEncoder().encode(plaintext)),
+      );
+      return {
+        ...envelope,
+        iv: bytesToBase64Url(iv),
+        ciphertext: bytesToBase64Url(new Uint8Array(ciphertext)),
+        updatedAt: Math.floor(Date.now() / 1000),
+      };
+    },
+  };
+}
+
 const FIXED_PRF_EVAL_INPUT = new TextEncoder().encode('sorane.send.vault.prf.v1');
 
 export function isWebAuthnSupported(): boolean {

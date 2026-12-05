@@ -286,16 +286,16 @@ struct IdentityCardFaceView: View {
         if expanded && unlocked, let profile {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("JAPAN PASSPORT / 日本国旅券")
+                    Text("電子旅券 / PASSPORT")
                         .font(.caption.weight(.heavy))
                         .foregroundColor(Color(red: 0.53, green: 0.07, blue: 0.22))
                     Spacer()
-                    Text("DG1/SOD 署名証跡あり")
+                    Text("ローカル控え・未検証")
                         .font(.caption2.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(soraneVerifiedGreen.opacity(0.14))
-                        .foregroundColor(soraneVerifiedGreen)
+                        .background(Color.secondary.opacity(0.12))
+                        .foregroundColor(.secondary)
                         .clipShape(Capsule())
                 }
                 HStack(spacing: 12) {
@@ -339,7 +339,7 @@ struct IdentityCardFaceView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("JAPAN PASSPORT")
+                        Text("PASSPORT")
                             .font(.caption2.bold())
                             .tracking(1.4)
                             .foregroundColor(Color(red: 0.99, green: 0.90, blue: 0.54))

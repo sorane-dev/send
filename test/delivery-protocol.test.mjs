@@ -641,19 +641,6 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
   };
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const validIdToken = await signJwt({
-    iss: 'https://accounts.google.com',
-    aud: 'chromebook-client-123.apps.googleusercontent.com',
-    sub: '10987654321',
-    email: 'staff@city.example.lg.jp',
-    email_verified: true,
-    hd: 'city.example.lg.jp',
-    name: '自治体 職員',
-    nonce: 'nonce-abc',
-    iat: nowSec,
-    exp: nowSec + 3600,
-  });
-
   const root = await generateSigningKeyPair();
   const enc = await generateEncryptionKeyPair('#cb-enc');
   const manifest = await createSignedManifest({
@@ -665,6 +652,25 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
   });
 
   const store = createMemoryDeliveryRelayStore();
+  const audience = 'chromebook-client-123.apps.googleusercontent.com';
+  const oidcOptions = { oidcJwks: jwks, oidcAudience: audience };
+  const challenge = await dispatchDeliveryRelay(new Request(
+    `https://relay.example/api/delivery/v1/challenge?recipient_bucket=${await keyHashFromDid(root.did)}&purpose=oidc`,
+  ), store, oidcOptions);
+  const { nonce } = await challenge.json();
+  const validIdToken = await signJwt({
+    iss: 'https://accounts.google.com',
+    aud: 'chromebook-client-123.apps.googleusercontent.com',
+    sub: '10987654321',
+    email: 'staff@city.example.lg.jp',
+    email_verified: true,
+    hd: 'city.example.lg.jp',
+    name: '自治体 職員',
+    nonce,
+    iat: nowSec,
+    exp: nowSec + 3600,
+  });
+
   const bindRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
       method: 'POST',
@@ -673,18 +679,25 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
         provider: 'google',
         id_token: validIdToken,
         expected_audience: 'chromebook-client-123.apps.googleusercontent.com',
-        expected_nonce: 'nonce-abc',
+        expected_nonce: nonce,
         manifest,
       }),
     }),
     store,
-    { oidcJwks: jwks },
+    oidcOptions,
   );
   assert.equal(bindRes.status, 200);
   const bindJson = await bindRes.json();
   assert.equal(bindJson.binding.subject, 'google:email:staff@city.example.lg.jp');
   assert.equal(bindJson.binding.org_domain, 'city.example.lg.jp');
   assert.equal(bindJson.binding.did, root.did);
+
+  const replay = await dispatchDeliveryRelay(new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
+    method: 'POST',
+    body: JSON.stringify({ provider: 'google', id_token: validIdToken, expected_nonce: nonce, manifest }),
+  }), store, oidcOptions);
+  assert.equal(replay.status, 401);
+  assert.equal((await replay.json()).error, 'invalid_or_expired_oidc_nonce');
 
   // Lookup by Google email subject returns org_domain + did + manifest
   const lookupRes = await dispatchDeliveryRelay(
@@ -709,9 +722,9 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
       }),
     }),
     store,
-    { oidcJwks: jwks },
+    oidcOptions,
   );
-  assert.equal(badAudRes.status, 401);
+  assert.equal(badAudRes.status, 403);
 
   // Tampered ID Token must be rejected (401)
   const parts = validIdToken.split('.');
@@ -720,6 +733,7 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
     aud: 'chromebook-client-123.apps.googleusercontent.com',
     sub: '10987654321',
     email: 'admin@evil.example',
+    nonce,
     email_verified: true,
     exp: nowSec + 3600,
   })))}.${parts[2]}`;
@@ -730,12 +744,13 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
       body: JSON.stringify({
         provider: 'google',
         id_token: tamperedToken,
+        expected_nonce: nonce,
         expected_audience: 'chromebook-client-123.apps.googleusercontent.com',
         manifest,
       }),
     }),
     store,
-    { oidcJwks: jwks },
+    oidcOptions,
   );
   assert.equal(badSigRes.status, 401);
 });

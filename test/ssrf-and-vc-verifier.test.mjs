@@ -646,7 +646,7 @@ test('verifyJwtVcCredential, dynamic issuer discovery (did:web & OIDC/JWKS), cac
       trustedIssuerJwks: { [didWebIss]: { ...issuer.publicJwk, kid: `${didWebIss}#key-1` } },
       nowSec,
     }),
-    /does not bind this person:blind alias/,
+    /does not bind this alias/,
   );
   await assert.rejects(
     verifyAliasVcAttestation({
