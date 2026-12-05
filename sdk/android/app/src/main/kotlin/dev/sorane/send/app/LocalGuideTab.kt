@@ -64,25 +64,28 @@ internal fun LocalGuideTab(model: LocalGuideViewModel = viewModel()) {
     }
 
     LaunchedEffect(turns) {
-        if (turns.isNotEmpty()) listState.scrollToItem(turns.lastIndex)
+        if (turns.isNotEmpty()) listState.scrollToItem(turns.size)
     }
 
     Column(
         modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("端末内ガイド", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "アプリの使い方を検索できます。入力はサーバーに送信されません。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("端末内ガイド", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "アプリの使い方を検索できます。入力はサーバーに送信されません。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             if (turns.isEmpty()) {
                 items(LocalGuide.starterQuestions) { question ->
                     OutlinedButton(onClick = { model.submit(question) }) { Text(question) }
