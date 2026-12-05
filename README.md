@@ -171,7 +171,9 @@ the respondent can prepare an encrypted response offline and retain the same
 ciphertext for QR handoff or online retry.
 
 The collector can decrypt scanned responses offline or collect from both
-paths. Use the envelope ID as the key when merging rows across batches.
+paths. Response QR codes use Base45 in QR alphanumeric mode and carry the
+same encrypted envelope as an online submission. Use the envelope ID as
+the key when merging rows across batches.
 Send the relay acknowledgment after saving the accepted rows. A response
 authenticates its ephemeral key, so a name entered in the form is
 self-reported. Use short text fields for the QR path. The SDK checks the
@@ -185,8 +187,23 @@ mkdir spot-example-output
 node examples/spot-roster.mjs spot-example-output
 ```
 
-This intake API is a prototype for new forms. Browser camera and queue
-integration and a direct soraneDocs SDK adapter are future work.
+The evaluation page at `/spot/` accepts a pasted invitation or a QR image.
+Open the form while online and wait for the offline-ready message. The
+browser keeps the verified form and any unsent ciphertext in IndexedDB.
+It retries a pending response when connectivity returns while the page
+is open, or when the page is next opened online. While the response is
+queued, the respondent can display its QR or download the encrypted file.
+Acceptance on the page means relay acceptance. The organizer runs the
+collector and imports the resulting CSV into soraneDocs.
+
+For an interactive local test, start `npm run dev:worker` and use a fresh
+output directory. The example writes the invitation and trusted recipient
+DID, waits for one response, then writes `roster.csv` and acknowledges it.
+
+```sh
+mkdir spot-browser-output
+node examples/spot-roster.mjs spot-browser-output http://127.0.0.1:8787 --browser
+```
 
 Run the Cloudflare adapter with `npm run dev:worker` for local SQLite Durable
 Object and R2 emulation. This repository's Wrangler configuration describes

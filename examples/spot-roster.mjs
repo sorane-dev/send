@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { ackInboxEnvelopes } from '../protocol/delivery-client.js';
 import {
   createSignedManifest, generateEncryptionKeyPair, generateSigningKeyPair, keyHashFromDid,
@@ -12,8 +13,9 @@ import {
 } from '../protocol/spot-intake.js';
 
 const out = process.argv[2];
-if (!out) throw new Error('Usage: node examples/spot-roster.mjs OUTPUT_DIR [LOCAL_RELAY_ORIGIN]');
-const relay = 'https://spot.example/api/delivery/v1';
+if (!out) throw new Error('Usage: node examples/spot-roster.mjs OUTPUT_DIR [LOCAL_RELAY_ORIGIN] [--browser]');
+const browser = process.argv[4] === '--browser';
+const relay = 'https://send.sorane.dev/api/delivery/v1';
 const local = new URL(process.argv[3] ?? 'http://127.0.0.1:8080');
 if (!['localhost', '127.0.0.1', '[::1]'].includes(local.hostname)) throw new Error('Use a local test relay');
 const localFetch = (input, init) => {
@@ -43,26 +45,37 @@ const { invitation } = await createSpotInvitation({
   ],
 }, signing);
 const form = await loadSpotForm(invitation, signing.did, localFetch);
-const response = await prepareSpotResponse(form, { name: 'サンプル太郎', note: '受付、"午前"\n2人' });
-const callWhileOffline = () => { throw new Error('Network used during offline collection'); };
-const offline = await collectSpotRoster(form, keys, [response], { offlineOnly: true, fetchImpl: callWhileOffline });
-assert.equal(offline.rows.length, 1);
-
-const submitted = await submitSpotResponse(form, response, localFetch);
-assert.equal(submitted.succeeded.length, 1, JSON.stringify(submitted.failed));
-const collected = await collectSpotRoster(form, keys, [response], { fetchImpl: localFetch });
-assert.deepEqual(collected.rows, offline.rows);
-assert.deepEqual(collected.relayEnvelopeIds, [offline.rows[0].envelopeId]);
+await writeFile(join(out, 'invitation.txt'), invitation, { flag: 'wx', mode: 0o600 });
+if (browser) {
+  await writeFile(join(out, 'recipient.txt'), signing.did, { flag: 'wx', mode: 0o600 });
+  console.log(`Open ${new URL('/spot/', local)} and use invitation.txt and recipient.txt to open the form.`);
+  const input = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    await input.question('Press Enter when the browser displays 送信済み. ');
+  } finally {
+    input.close();
+  }
+}
+const offlineEnvelopes = [];
+if (!browser) {
+  const response = await prepareSpotResponse(form, { name: 'サンプル太郎', note: '受付、"午前"\n2人' });
+  const callWhileOffline = () => { throw new Error('Network used during offline collection'); };
+  const offline = await collectSpotRoster(form, keys, [response], { offlineOnly: true, fetchImpl: callWhileOffline });
+  assert.equal(offline.rows.length, 1);
+  const submitted = await submitSpotResponse(form, response, localFetch);
+  assert.equal(submitted.succeeded.length, 1, JSON.stringify(submitted.failed));
+  await writeFile(join(out, 'response.txt'), response, { flag: 'wx', mode: 0o600 });
+  offlineEnvelopes.push(response);
+}
+const collected = await collectSpotRoster(form, keys, offlineEnvelopes, { fetchImpl: localFetch });
 assert.deepEqual(collected.relayErrors, []);
 assert.equal(collected.rejected, 0);
+assert.equal(collected.rows.length, 1);
+assert.deepEqual(collected.relayEnvelopeIds, [collected.rows[0].envelopeId]);
 
-await Promise.all([
-  writeFile(join(out, 'invitation.txt'), invitation, { flag: 'wx', mode: 0o600 }),
-  writeFile(join(out, 'response.txt'), response, { flag: 'wx', mode: 0o600 }),
-  writeFile(join(out, 'roster.csv'), formatSpotRosterCsv(form.form, collected.rows), { flag: 'wx', mode: 0o600 }),
-]);
+await writeFile(join(out, 'roster.csv'), formatSpotRosterCsv(form.form, collected.rows), { flag: 'wx', mode: 0o600 });
 const ack = await ackInboxEnvelopes(manifest.relays, signing.privateJwk, signing.publicJwk, collected.relayEnvelopeIds, {
   fetchImpl: localFetch,
 });
 assert.equal(ack.removed, 1);
-console.log(`Saved one roster row. Invitation: ${invitation.length} bytes. Response: ${response.length} bytes.`);
+console.log('Saved one roster row and acknowledged its envelope.');

@@ -8,7 +8,7 @@ import {
 } from '../protocol/delivery-envelope.js';
 import {
   collectSpotRoster, createSpotInvitation, formatSpotRosterCsv, loadSpotForm,
-  prepareSpotResponse, SPOT_QR_MAX_BYTES, submitSpotResponse,
+  prepareSpotResponse, SPOT_QR_MAX_BYTES, spotResponseFromQr, spotResponseToQr, submitSpotResponse,
 } from '../protocol/spot-intake.js';
 import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
 
@@ -44,10 +44,12 @@ test('Spot accepts a response offline and after retrying online without duplicat
   await assert.rejects(prepareSpotResponse(openForm, { name: randomBytes(1300).toString('base64') }), /single-QR capacity/);
   const answers = { name: 'サンプル', note: '=1+2,"備考"\n2人' };
   const response = await prepareSpotResponse(openForm, answers);
+  const compactQr = spotResponseToQr(response);
+  assert.equal(spotResponseFromQr(compactQr), response);
   assert.ok(response.length <= SPOT_QR_MAX_BYTES);
   const keys = { signing, encryption: encryption.privateJwk };
   const offlineOnly = { offlineOnly: true, fetchImpl: noNetwork };
-  const offline = await collectSpotRoster(openForm, keys, [response, response, 'sdd1:bad'], offlineOnly);
+  const offline = await collectSpotRoster(openForm, keys, [compactQr, response, 'sdd1:bad'], offlineOnly);
   assert.equal(networkCalls, 0);
   assert.equal(offline.rows.length, 1);
   assert.deepEqual(offline.rows[0].answers, answers);
@@ -78,4 +80,12 @@ test('Spot accepts a response offline and after retrying online without duplicat
   const empty = await collectSpotRoster(openForm, keys, [], { fetchImpl: relayFetch });
   assert.deepEqual(empty.rows, []);
   assert.deepEqual(empty.relayErrors, []);
+});
+
+test('Spot QR uses canonical Base45 and rejects truncated and overflowing groups', () => {
+  assert.equal(spotResponseToQr('sdd1:QUI'), 'SPOT1:BB8');
+  assert.equal(spotResponseToQr('sdd1:QQ'), 'SPOT1:K1');
+  for (const value of ['SPOT1:', 'SPOT1:A', 'SPOT1:::','SPOT1::::', 'SPOT1:ab', 'SPOT1:' + 'A'.repeat(4296)]) {
+    assert.throws(() => spotResponseFromQr(value), /Invalid Spot response QR/);
+  }
 });

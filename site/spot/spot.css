@@ -1,0 +1,22 @@
+main.shell { max-width: 42rem; padding-block: 2rem 4rem; }
+[hidden] { display: none !important; }
+section, form { margin-block: 1rem; }
+h1 { margin-bottom: 1rem; overflow-wrap: anywhere; }
+label { display: block; margin-block: 1rem .35rem; font-weight: 650; overflow-wrap: anywhere; }
+input[type=text], textarea {
+  display: block;
+  width: 100%;
+  padding: .65rem;
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid #687487;
+  border-radius: .35rem;
+}
+textarea { resize: vertical; }
+button, a.button { margin: .4rem .4rem .35rem 0; font-family: inherit; font-size: inherit; }
+button:disabled { opacity: .55; cursor: wait; }
+#status { padding: .6rem .8rem; background: #edf3f8; border-radius: .4rem; }
+.hint { color: #46546a; font-size: .92rem; }
+#qr-panel { margin: 1rem 0; overflow: auto; }
+#qr { display: block; width: min(100%, 34rem); height: auto; image-rendering: pixelated; }

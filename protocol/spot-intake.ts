@@ -11,6 +11,10 @@ import {
 } from './delivery-envelope.js';
 
 const INVITE_PREFIX = 'sorane-spot:';
+const ENVELOPE_PREFIX = 'sdd1:';
+const RESPONSE_QR_PREFIX = 'SPOT1:';
+const BASE45 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+const MAX_ALPHANUMERIC_QR_LENGTH = 4296;
 const INVITE_SCHEMA = 'sorane.spot.form.v1';
 const CONTENT_TYPE = 'application/vnd.sorane.spot-v1+json';
 // QR Code Model 2, version 40, level L, byte mode. All published tokens are ASCII.
@@ -177,10 +181,46 @@ export async function submitSpotResponse(
   envelope: string,
   fetchImpl: FetchLike = fetch,
 ) {
-  qrValue(envelope, 'sdd1:');
-  const bytes = base64UrlDecode(envelope.slice('sdd1:'.length));
+  qrValue(envelope, ENVELOPE_PREFIX);
+  const bytes = base64UrlDecode(envelope.slice(ENVELOPE_PREFIX.length));
   const envelopeId = await sha256Hex(bytes);
   return deliverEnvelopeToRelays(manifest, { envelope, envelopeId, bytes }, { binary: true, fetchImpl });
+}
+
+/** Encode the same COSE bytes in QR alphanumeric mode for a smaller symbol. */
+export function spotResponseToQr(envelope: string): string {
+  qrValue(envelope, ENVELOPE_PREFIX);
+  const bytes = base64UrlDecode(envelope.slice(ENVELOPE_PREFIX.length));
+  let encoded = RESPONSE_QR_PREFIX;
+  for (let i = 0; i < bytes.length; i += 2) {
+    const hasPair = i + 1 < bytes.length;
+    const value = hasPair ? bytes[i] * 256 + bytes[i + 1] : bytes[i];
+    encoded += BASE45[value % 45] + BASE45[Math.floor(value / 45) % 45];
+    if (hasPair) encoded += BASE45[Math.floor(value / 2025)];
+  }
+  return encoded;
+}
+
+export function spotResponseFromQr(value: string): string {
+  if (!value.startsWith(RESPONSE_QR_PREFIX) || value.length > MAX_ALPHANUMERIC_QR_LENGTH) {
+    throw new Error('Invalid Spot response QR');
+  }
+  const encoded = value.slice(RESPONSE_QR_PREFIX.length);
+  if (!encoded.length || encoded.length % 3 === 1) throw new Error('Invalid Spot response QR');
+  const bytes: number[] = [];
+  for (let i = 0; i < encoded.length; i += 3) {
+    const hasPair = i + 2 < encoded.length;
+    const a = BASE45.indexOf(encoded[i]);
+    const b = BASE45.indexOf(encoded[i + 1]);
+    const c = hasPair ? BASE45.indexOf(encoded[i + 2]) : 0;
+    const group = a + b * 45 + c * 2025;
+    if (a < 0 || b < 0 || c < 0 || group > (hasPair ? 65535 : 255)) {
+      throw new Error('Invalid Spot response QR');
+    }
+    if (hasPair) bytes.push(group >> 8);
+    bytes.push(group & 255);
+  }
+  return qrValue(ENVELOPE_PREFIX + base64UrlEncode(Uint8Array.from(bytes)), ENVELOPE_PREFIX);
 }
 
 // QR data reaches the receiver directly. Relay data is fetched with the receiver's challenge proof.
@@ -205,7 +245,8 @@ export async function collectSpotRoster(
   let rejected = 0;
   async function read(envelope: string, relayId?: string) {
     try {
-      const opened = await openDeliveryEnvelope(qrValue(envelope, 'sdd1:'), {
+      const token = envelope.startsWith(RESPONSE_QR_PREFIX) ? spotResponseFromQr(envelope) : envelope;
+      const opened = await openDeliveryEnvelope(qrValue(token, ENVELOPE_PREFIX), {
         recipientPrivateJwk: keys.encryption,
         recipientDid: form.receiverDid,
       });
