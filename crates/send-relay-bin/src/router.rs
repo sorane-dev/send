@@ -2947,18 +2947,18 @@ async fn post_inbox_ack(
         let Some(issued) = saved.delivery_receipt else {
             continue;
         };
-        if issued == vc {
-            if let Some(sb) = saved.sender_bucket {
-                state.stream_hub.publish(
-                    &sb,
-                    StreamEvent::ReceiptIssued {
-                        recipient_bucket: sb,
-                        envelope_ids: vec![*eid],
-                        timestamp_ms: ms,
-                    },
-                );
-                sender_receipt_notify.entry(sb).or_default().push(*eid);
-            }
+        if issued == vc
+            && let Some(sb) = saved.sender_bucket
+        {
+            state.stream_hub.publish(
+                &sb,
+                StreamEvent::ReceiptIssued {
+                    recipient_bucket: sb,
+                    envelope_ids: vec![*eid],
+                    timestamp_ms: ms,
+                },
+            );
+            sender_receipt_notify.entry(sb).or_default().push(*eid);
         }
         delivery_receipts.push(issued);
         acknowledged.push(*eid);
@@ -8701,7 +8701,6 @@ mod tests {
         );
 
         // 3. Router with trusted_issuer_jwks + oidc_audience
-        let mut jwks = jwks;
         jwks.insert(
             "https://accounts.google.com".into(),
             vec![issuer.public_jwk.clone()],
