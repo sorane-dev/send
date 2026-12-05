@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v6`;
+const CACHE_NAME = `${CACHE_PREFIX}v7`;
 const ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,8 @@ const ASSETS = [
   './app.js',
   './wallet-codec.js',
   './manifest.webmanifest',
+  '../assets/sorane-send.svg',
+  '../assets/sorane-send-512.png',
   './protocol/agent-delegation.js',
   './protocol/agent-oid4vp.js',
   './protocol/agent-workflow.js',
@@ -15,6 +17,7 @@ const ASSETS = [
   './protocol/alias-resolver.js',
   './protocol/alias-vault.js',
   './protocol/cose-envelope.js',
+  './protocol/crypto-agility.js',
   './protocol/delivery-client.js',
   './protocol/delivery-envelope.js',
   './protocol/delivery-receipt.js',

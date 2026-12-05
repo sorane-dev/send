@@ -6,7 +6,8 @@ const root = new URL('../', import.meta.url);
 const repository = 'https://github.com/sorane-dev/send';
 const schemas = 'docs/schemas/';
 const validationStatus = `${repository}#validation-status`;
-const evaluationNotice = `<p><strong>評価用の working prototype</strong>です。本番運用や機密データの取扱いには使わず、合成データとテスト鍵で評価してください。<a href="${validationStatus}">検証範囲</a></p>`;
+const evaluationNotice = `<p class="evaluation">公開デモは技術評価用です。合成データとテスト鍵をご利用ください。<a href="${validationStatus}">検証範囲</a></p>`;
+const noticeEn = `<p class="evaluation">For evaluation with synthetic data and test keys. <a href="${validationStatus}">Validation status</a></p>`;
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
 const localBase = 'http://localhost:8080' + base;
@@ -28,14 +29,15 @@ function page(title, description, content, current = '/', locale = 'ja') {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="${escape(description)}">
   <title>${escape(title)}</title>
+  <link rel="icon" href="/assets/sorane-send.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/site.css">
 </head>
 <body>
   <a class="skip" href="#main">${ja ? '本文へ移動' : 'Skip to content'}</a>
   <header class="site-head"><div class="shell header-inner">
-    <a class="brand" href="${route('/')}"><span class="mark" aria-hidden="true">S</span> Sorane Send</a>
+    <a class="brand" href="${route('/')}"><img class="mark" src="/assets/sorane-send.svg" alt="" width="36" height="36"> Sorane Send</a>
     <nav aria-label="${ja ? 'メインメニュー' : 'Main navigation'}">
-      ${nav('/app/', ja ? 'Web クライアント' : 'Web app')}
+      ${nav('/app/', ja ? 'Web アプリ' : 'Web app')}
       ${nav('/developers/', ja ? '開発者ガイド' : 'Developer guide')}
       ${nav('/developers/phase4/', ja ? '統合ガイド' : 'Integration guide')}
       ${nav('/developers/reference/', ja ? 'API リファレンス' : 'API reference')}
@@ -50,6 +52,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
       <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
       <a href="${repository}/blob/main/docs/formal/delivery/README${ja ? '-ja' : ''}.md">${ja ? 'Lean 4 形式検証' : 'Lean 4 models'}</a>
+      <a href="${route('/android/privacy/')}">${ja ? 'Android プライバシーポリシー' : 'Android privacy policy'}</a>
       <a href="${repository}#origin-and-license">${ja ? 'ライセンス' : 'License'}</a>
     </nav>
   </div></footer>
@@ -58,42 +61,71 @@ function page(title, description, content, current = '/', locale = 'ja') {
 `;
 }
 
-const home = page('Sorane Send — 暗号化した文書を、宛先へ。', 'Sorane Send は暗号アジリティーと 3 層 DID・Social Graph に基づく分散文書配信の working prototype です。', `
+function landing(locale, copy) {
+  const design = (name) => `${repository}/blob/main/docs/design/${name}${locale === 'ja' ? '-ja' : ''}.md`;
+  return page(copy.title, copy.description, `
   <main id="main">
     <section class="hero"><div class="shell hero-inner">
       <div>
-        <h1>暗号化した文書を、<br>宛先へ。</h1>
-        <p class="intro">Sorane Send は、暗号アジリティー（X-Wing 優先 / P-256 フォールバック）と 3 層 <code>did:jwk</code>・2 プリミティブ（<code>Invite</code> / <code>Knock</code>）× 3 軸の Social Graph により、個人連絡・電子申請・マイナンバー収集・匿名相談・代理手続きまでを単一プロトコルで扱う分散文書配信の working prototype です。</p>
-        <p>本番品質には達していません。公開デモでは合成データとテスト鍵を使ってください。<a href="${validationStatus}">検証範囲</a></p>
+        <h1>${copy.heading}</h1>
+        <p class="intro">${copy.description}</p>
         <div class="actions">
-          <a class="button" href="/developers/">開発者ガイド</a>
-          <a class="button secondary" href="/developers/phase4/">統合ガイド</a>
-          <a class="button secondary" href="${repository}">GitHub</a>
+          <a class="button" href="/app/">${copy.open}</a>
+          <a class="button secondary" href="/developers/">${copy.guide}</a>
         </div>
+        ${locale === 'ja' ? evaluationNotice : noticeEn}
       </div>
       <figure class="flow">
-        <figcaption>チャネル確立から送達まで</figcaption>
+        <figcaption>${copy.flowTitle}</figcaption>
         <ol>
-          <li><strong>3 層 DID とチャネル確立</strong><span>公開 Anchor から <code>Invite</code> / <code>Knock</code> で非公開の Pairwise / Thread DID へ昇格</span></li>
-          <li><strong>送信側（COSE + S3）</strong><span>宛先の X-Wing 鍵で COSE 暗号化。大容量添付はチャンク AEAD で S3 に直接 PUT</span></li>
-          <li class="relay"><strong>Send リレー</strong><span>暗号化封筒と Push/Pull 認可・着信通知・受領証跡 VC を中継</span></li>
-          <li><strong>受信側</strong><span>手元の鍵で検証・復号し、<code>ContactVault</code> 同期と受領証明 VC を処理</span></li>
+          ${copy.flow.map(([title, detail]) => `<li><strong>${title}</strong><span>${detail}</span></li>`).join('')}
         </ol>
       </figure>
     </div></section>
     <section class="section"><div class="shell">
-      <h2>新しい仕様の柱</h2>
+      <h2>${copy.featuresTitle}</h2>
       <div class="columns">
-        <article><h3>3 層 DID &amp; Social Graph</h3><p>Public Anchor・Pairwise・Thread の 3 層 <code>did:jwk</code> と <code>Invite</code> / <code>Knock</code> × 3 軸モデルでスパム対策と多用途ワークフローを統一。5 状態 Lattice 同期の <code>ContactVault</code> を備えます。</p></article>
-        <article><h3>Core + Optional Profiles（A–E）</h3><p>COSE・3 段階 S3 転送（Push / Pull）の Core に加え、Directory・Realtime/WebRTC・3 層証跡 VC・OID4VCI/OID4VP・代理委任と HITL 監査（Profile E）を段階導入できます。</p></article>
-        <article><h3>形式検証と 5 スタック実装</h3><p>Lean 4（13 モジュール・<code>SocialGraph.lean</code> 25 定理含む）で主要不変条件を検証し、TypeScript・Rust・Go・Android・iOS・Web PWA・MCP/Skills で実装しています。</p></article>
+        ${copy.features.map(([title, detail]) => `<article><h3>${title}</h3><p>${detail}</p></article>`).join('')}
       </div>
     </div></section>
     <section class="section endpoint"><div class="shell">
-      <div><h2>開発を始める</h2><p><a href="/developers/">ローカルリレーで合成文書の送受信を試す</a> · <a href="/developers/phase4/">外部プロジェクト向け統合ガイド</a></p></div>
-      <p><a href="/developers/reference/">API リファレンス</a></p>
+      <h2>${copy.integrationTitle}</h2>
+      <p>${copy.integration}</p>
+      <ul class="doc-links">
+        <li><a href="/developers/phase4/">${copy.integrationGuide}</a></li>
+        <li><a href="/developers/reference/">${copy.api}</a></li>
+        <li><a href="${design('distributed-document-delivery')}">${copy.protocol}</a></li>
+        <li><a href="${design('ai-assistant-and-byoai')}">${copy.ai}</a></li>
+      </ul>
     </div></section>
-  </main>`, '/');
+  </main>`, '/', locale);
+}
+
+const home = landing('ja', {
+  title: 'Sorane Send | 暗号化メッセージと文書の送受信',
+  heading: 'メッセージも文書も、暗号化して宛先へ。',
+  description: 'Sorane Send は、暗号化したメッセージと文書をやり取りし、必要な証明書の属性をチャットから提示できる文書配信アプリです。',
+  open: 'Web アプリを開く',
+  guide: '開発者ガイド',
+  flowTitle: '文書の送信から受領確認まで',
+  flow: [
+    ['宛先を確認', '受信者が公開した署名付きの配信設定を検証します。'],
+    ['送信側で暗号化', '本文と添付を暗号化し、リレーとストレージを通じて届けます。'],
+    ['受信側で受領', '受信者が端末で検証・復号し、リレーに受領を通知します。'],
+  ],
+  featuresTitle: 'Web アプリで試せること',
+  features: [
+    ['チャット', 'メッセージや添付を暗号化して送り、受け取ったファイルは整合性を検証して保存できます。'],
+    ['AI アシスタント', '同梱ガイドを端末内で検索できます。対応ブラウザーでは端末内モデルを利用できます。GitHub Models への接続は任意で、別途設定が必要です。'],
+    ['ウォレット', 'テスト用の証明書プロフィールを暗号化して保存し、提示する項目を確認してからチャットで共有できます。'],
+  ],
+  integrationTitle: '外部システムから利用する',
+  integration: '署名付きの配信設定、COSE 封筒、受領確認を使ってクライアントやリレーを実装できます。大容量添付には S3 互換ストレージを利用できます。',
+  integrationGuide: '統合ガイド',
+  api: 'API リファレンス',
+  protocol: '文書配信の設計',
+  ai: 'AI アシスタントの設計',
+});
 
 const guide = page('開発者ガイド | Sorane Send', '合成データで Sorane Send の送受信と受領確認を試します。', `
   <main id="main" class="shell">
@@ -131,7 +163,7 @@ npm start</code></pre>
       </section>
       <section>
         <h2>リレーを運用する</h2>
-        <p>Cloudflare Workers、Node コンテナ、Firebase、Rust リレーを評価できます。利用者別 S3 は Node と Cloudflare Workers で評価できます。通知や本人確認などの対応範囲はアダプターによって異なります。</p>
+        <p>Cloudflare Workers、Node コンテナ、Rust リレーを評価できます。Google Cloud 向けには、Cloud Run 上のリレーで Firestore を使う構成を用意しています。通知や本人確認の対応範囲は、アダプターと配備設定によって異なります。</p>
         <p><a href="${repository}#local-development">起動方法と永続化の設定</a></p>
       </section>
     </div>
@@ -219,7 +251,7 @@ await downloadBlobToWritable(relays, opened.payload.blob_ref, opened.docId, dest
             <pre><code>{"type":"auth","did":"did:jwk:...","nonce":"&lt;GET /challenge&gt;","sig":"&lt;base64url COSE_Sign1&gt;"}</code></pre>
           </li>
           <li>リレーから <code>{"type":"auth_ok","bucket":"&lt;64hex&gt;"}</code> を受領後、バイナリフレーム <code>[32-byte recipient_bucket || raw COSE_Encrypt bytes (&lt;= 512 KiB)]</code> を送受信します。</li>
-          <li>WebSocket 非対応ノード（Firebase Functions 等）では自動的に SSE（<code>text/event-stream</code>）または HTTP <code>POST /api/delivery/v1/inbox/ephemeral</code> へフォールバックします。</li>
+          <li>WebSocket を利用できない場合、対応するクライアントは SSE（<code>text/event-stream</code>）または HTTP <code>POST /api/delivery/v1/inbox/ephemeral</code> を使用できます。</li>
         </ol>
 
         <h3>WebRTC 通話・P2P シグナリング（<code>webrtc.*</code>）</h3>
@@ -374,35 +406,36 @@ const androidPrivacy = page('プライバシーポリシー | soraneSend', 'sora
   </main>`, '/android/privacy/');
 
 const english = (title, description, content, path = '/') => page(title, description, content, path, 'en');
-const noticeEn = `<p><strong>Working prototype for cryptographic agility and decentralized document delivery.</strong> Use synthetic documents and test keys. Production readiness has not been established. <a href="${validationStatus}">Validation status</a></p>`;
 const protocolDesign = `${repository}/blob/main/docs/design/distributed-document-delivery.md`;
 const socialGraphDesign = `${repository}/blob/main/docs/design/did-management-and-social-graph.md`;
 const storageDesign = `${repository}/blob/main/docs/design/custom-s3-storage.md`;
 const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a> · <a href="${socialGraphDesign}">DID &amp; Social Graph</a></p>`;
 
-const homeEn = english('Sorane Send — Cryptographic agility & capability-based document delivery',
-  'A working prototype for cryptographic agility, 3-tier did:jwk Social Graph, and distributed document delivery.', `
-  <main id="main">
-    <section class="hero"><div class="shell hero-inner">
-      <div>
-        <h1>Cryptographic agility &amp; capability-based document delivery</h1>
-        <p class="intro">Sorane Send pairs post-quantum-first COSE envelopes (X-Wing preferred, P-256 fallback) with a 3-tier <code>did:jwk</code> model and a 2-primitive (<code>Invite</code> / <code>Knock</code>) × 3-axis Social Graph—unifying interpersonal messaging, e-applications, sensitive collection, anonymous intake, and delegated proxy workflows.</p>
-        ${noticeEn}
-        <div class="actions"><a class="button" href="/developers/">Run the local demo</a><a class="button secondary" href="/developers/phase4/">Integration guide</a><a class="button secondary" href="/app/">Open the Web app</a></div>
-      </div>
-      <figure class="flow"><figcaption>From channel establishment to receipt</figcaption><ol>
-        <li><strong>3-tier DID &amp; channel</strong><span>Upgrade from a Public Anchor via <code>Invite</code> or <code>Knock</code> to a private Pairwise or Thread DID.</span></li>
-        <li><strong>Sender (COSE + S3)</strong><span>Verifies the recipient manifest, seals with X-Wing, and streams large blobs to S3.</span></li>
-        <li class="relay"><strong>Relay</strong><span>Queues envelopes, enforces Push/Pull authz, and issues delivery receipt VCs.</span></li>
-        <li><strong>Recipient</strong><span>Verifies sender &amp; hashes, decrypts locally, syncs <code>ContactVault</code>, and acknowledges receipt.</span></li>
-      </ol></figure>
-    </div></section>
-    <section class="section"><div class="shell"><h2>Architectural pillars</h2><div class="columns">
-      <article><h3>3-tier DID &amp; Social Graph</h3><p>Public Anchor, Pairwise, and Thread <code>did:jwk</code> tiers with <code>Invite</code> / <code>Knock</code> × 3 axes, capability-based anti-spam, and a 5-state sync lattice in <code>ContactVault</code>.</p></article>
-      <article><h3>Core + Optional Profiles (A–E)</h3><p>Start with COSE envelopes and streaming S3 (Push/Pull), then layer Directory, Realtime/WebRTC, 3-layer eDelivery VCs, OID4VCI/OID4VP, and Profile E delegation &amp; HITL audit.</p></article>
-      <article><h3>Formal models &amp; 5-stack SDKs</h3><p>13 Lean 4 modules (including 25 zero-<code>sorry</code> theorems in <code>SocialGraph.lean</code>) paired with TypeScript, Rust, Go, Android, iOS, Web PWA, and MCP/Skills.</p></article>
-    </div></div></section>
-  </main>`);
+const homeEn = landing('en', {
+  title: 'Sorane Send | Encrypted messaging and document delivery',
+  heading: 'Send encrypted messages and documents',
+  description: 'Sorane Send lets you exchange encrypted messages and documents, and present selected credential details from a conversation.',
+  open: 'Open the web app',
+  guide: 'Developer guide',
+  flowTitle: 'From sending to acknowledgment',
+  flow: [
+    ['Verify the destination', 'The sender checks the recipient’s signed delivery manifest.'],
+    ['Encrypt before sending', 'The sender encrypts the message and attachments and delivers them through the relay and storage service.'],
+    ['Verify and receive', 'The recipient verifies and decrypts locally, then acknowledges receipt to the relay.'],
+  ],
+  featuresTitle: 'What you can do in the web app',
+  features: [
+    ['Chat', 'Exchange encrypted messages and attachments. Save received files after verifying their integrity.'],
+    ['AI assistant', 'Search the built-in guide on your device. Use an on-device model in supported browsers, or configure GitHub Models and opt in.'],
+    ['Wallet', 'Store encrypted test credential profiles and review which fields to share in a conversation.'],
+  ],
+  integrationTitle: 'Integrate with Sorane Send',
+  integration: 'Build a client or relay around signed delivery manifests, COSE envelopes, and receipt acknowledgment. Use S3-compatible storage for large attachments.',
+  integrationGuide: 'Integration guide',
+  api: 'API reference',
+  protocol: 'Document delivery design',
+  ai: 'AI assistant design',
+});
 
 const guideEn = english('Developer Guide | Sorane Send', 'Run a local relay and send a synthetic document.', `
   <main id="main" class="shell">
@@ -416,7 +449,7 @@ npm start</code></pre><p>The relay listens on <code>${localBase}</code>. Run <co
       <section><h2>Deliver a test document</h2><pre><code>node examples/quickstart.mjs</code></pre><p>The example registers and verifies a manifest, seals a document, opens it as the recipient, and acknowledges delivery.</p></section>
       <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>https://send.sorane.dev${base}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures and delegated agent sessions use <code>POST /auth/session</code>.</p>
       <p>See the <a href="/developers/phase4/">integration guide</a> for the 3-tier DID Social Graph, storage, authorization, notifications, receipts, and Profile E delegation.</p></section>
-      <section><h2>Choose an adapter</h2><p>Worker, Node, Firebase, and Rust adapters expose different optional capabilities. Evaluate per-account S3 with Node or Cloudflare Workers. Firebase direct upload keeps the bytes in memory.</p><p><a href="${repository}#local-development">Configuration and SDKs</a></p></section>
+      <section><h2>Choose an adapter</h2><p>Evaluate the Cloudflare Worker, Node container, or Rust relay. The Google Cloud deployment runs a relay on Cloud Run with Firestore. Optional features depend on the adapter and deployment configuration.</p><p><a href="${repository}#local-development">Configuration and SDKs</a></p></section>
     </div>
   </main>`, '/developers/');
 
@@ -543,25 +576,27 @@ await Promise.all([
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       '/\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/index.html\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/404.html\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/developers/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/android/privacy/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/ja/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/assets/*\n' +
-      "  Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
       "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n",
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
   ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),
   ...vendorFiles.map((f) => output('app/protocol/vendor/' + f, (target) => copyFile(new URL('protocol/vendor/' + f, root), target))),
+  output('assets/sorane-send.svg', (target) => copyFile(new URL('sdk/android/branding/sorane-send.svg', root), target)),
+  output('assets/sorane-send-512.png', (target) => copyFile(new URL('sdk/android/branding/sorane-send-512.png', root), target)),
   output('assets/site.css', (target) => copyFile(new URL('site/site.css', root), target)),
   output('developers/spec/delivery-relay-v1.openapi.json', (target) => writeFile(target, JSON.stringify({
     ...openapi, servers: [{ url: localBase, description: 'Local SQLite relay' }],

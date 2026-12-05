@@ -272,6 +272,7 @@ assumed the full inbox would be returned in one response.
 - [KVS backend, immutable containers, and Confidential Computing design](docs/design/kvs-stateless-containers.md)
 - [Custom S3 storage and streaming transfers](docs/design/custom-s3-storage.md)
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](docs/design/oid4vp-mdoc-dc-api.md)
+- [In-app guidance and AI assistant design](docs/design/ai-assistant-and-byoai.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)

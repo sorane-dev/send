@@ -1,29 +1,56 @@
-# Built-in AI Assistant, Tiered BYOAI, and GitHub App Integration
+# In-app guidance and AI assistant
 
 **English** · [日本語](ai-assistant-and-byoai-ja.md)
 
-> **Status**: Draft
-> **Related**: [Agent Delegation & MCP (Profile E)](agent-delegation-and-mcp.md) · [DID Name Resolution](did-name-resolution.md) · [DID Management & Social Graph](did-management-and-social-graph.md)
+Sorane Send uses its bundled guide to answer questions about encrypted delivery,
+the wallet, and delegated workflows. The public app is an evaluation environment
+for synthetic data and test keys.
 
-This document summarizes the architecture for integrating an in-app AI assistant between Sorane Send's **Chat** and **Wallet** modes, combining zero-login on-device AI with opt-in Bring Your Own AI (BYOAI). See the [Japanese specification](ai-assistant-and-byoai-ja.md) for full details, diagrams, and context-disclosure tables.
+## Platform support
 
-## Core principles
+| Client | Built-in guidance | Optional inference |
+| --- | --- | --- |
+| [Web app](../../site/app/app.js) | The AI workspace searches the bundled guide. Auto mode selects an on-device model when the browser's `LanguageModel` API reports support, otherwise it uses local search. Initial model setup may require a download. | GitHub Models is an explicit provider choice and requires a configured GitHub App and OAuth exchange endpoint. |
+| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and shows results in a question-and-answer interface. Questions and results are kept in memory. | Local article search is the shipped implementation. |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/SendAppScreen.swift) | The current app provides Chats and Wallet. | The native assistant and provider integrations are outside this implementation. |
 
-1. **Local-first & zero-login baseline**: Users can ask how-to questions and get local guidance without creating an external account or sending data to a cloud LLM.
-2. **Avoid static bearer tokens**: Prefer short-lived, refreshable tokens over pasted long-lived API keys. Start cloud BYOAI with a **GitHub App (Expiring User Tokens)** stored in Passkey PRF / OS Keychain/Keystore rather than plain browser storage.
-3. **Decouple inference from public identity**: Connecting GitHub for BYOAI remains strictly private and unlinked from the user's `did:jwk`. Public `github:<login>` (`idp_verified`) alias binding is an explicit, separate action inside Wallet.
-4. **Explicit local vs. cloud data boundaries**: Raw secrets, Passkey PRF keys, portraits, and physical ID payloads are never passed to any model. Sending selected Chat messages or Wallet metadata to a cloud provider requires explicit user confirmation.
-5. **Read-only proposals + HITL**: Align the built-in assistant with Profile E — AI may summarize and draft, while state-changing actions (sending, OID4VP presentation, delegation approval) always require explicit human confirmation and Passkey verification.
+The Web implementation exposes the `AiProvider` interface in
+[`protocol/ai-assistant.ts`](../../protocol/ai-assistant.ts). It supports local
+guide search, the browser's on-device model, and GitHub Models. Native model
+providers and custom OpenAI-compatible endpoints remain design options.
 
-## Tiered inference model
+## Web context and user controls
 
-- **Tier 0 (Deterministic fallback)**: Local search (BM25) over bundled help/FAQ chunks so guidance works offline and on low-end devices.
-- **Tier 1 (On-device AI, default)**: Local RAG + platform on-device LLM (Web Chrome Built-in AI, iOS Foundation Models, Android Gemini Nano / AICore).
-- **Tier 2 (GitHub Models via GitHub App OAuth)**: First cloud BYOAI provider using OpenAI-compatible Chat Completions with expiring user tokens (`models:read`).
-- **Tier 3 (Advanced settings, Phase 2+)**: OpenAI-compatible custom endpoints (keyless local Ollama/LM Studio first, encrypted BYOK only as an advanced fallback) and Google/OIDC providers.
+| Context | Data included | When GitHub Models receives it |
+| --- | --- | --- |
+| Guide | The typed question, relevant bundled guide excerpts, and current workspace mode | Whenever GitHub Models is selected and the question is submitted |
+| Chat | The latest text message in the active conversation and its sender label, when chat context is selected | After confirmation for the current request |
+| Wallet metadata | DID prefix, passkey protection status, delegated agent count, and pending approval count, when wallet context is selected | After confirmation for the current request |
 
-## Phased rollout
+The app assembles context through explicit fields. It keeps wallet records,
+portraits, attachment contents, and vault keys outside that path. Attached chat
+text is limited to 1,200 characters and passed as untrusted reference text.
+The field-level redaction covers specific key-like JSON fields. Keep sensitive
+information out of both the typed question and attached chat text.
 
-- **Phase 1**: Bundled help corpus, `AiProvider` abstraction (Tier 0–2), GitHub App OAuth (stateless token exchange for Web PWA, direct PKCE on mobile), and the Chat/AI/Wallet UI shell.
-- **Phase 2**: Explicit `github:<login>` `idp_verified` alias binding in Wallet, Chat-to-Wallet OID4VP explanation bridge, and unification with Profile E HITL approval UI.
-- **Phase 3**: Advanced OpenAI-compatible custom endpoints (local Ollama / BYOK) and Google Cloud / Gemini integration.
+The AI workspace identifies the active provider. Cloud requests can include up
+to six recent history entries from previous cloud turns without attached Chat
+or Wallet context. A cloud turn with attached context requires fresh confirmation.
+Model responses are displayed as text. Sending messages, presenting credentials,
+and approving delegated actions use their own app flows.
+See [Profile E delegation](agent-delegation-and-mcp.md) for scoped agent access
+and approval rules.
+
+## GitHub authentication and public aliases
+
+The Web app starts GitHub App OAuth with PKCE and checks the returned state.
+The [Worker OAuth handler](../../worker/github-oauth.ts) exchanges the code
+using its configured GitHub App client ID and secret. Operators can restrict
+callback URLs with `GITHUB_APP_ALLOWED_REDIRECT_URIS`.
+The browser keeps the inference session in memory and sends inference requests
+directly to GitHub Models. The relay exchange has no durable token store.
+
+The Wallet's public `github:<login>` binding requires a separate, explicit
+action. This flow verifies the GitHub account and registers the alias against the
+current signed manifest. See [alias resolution](did-name-resolution.md) for the
+trust model.

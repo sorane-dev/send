@@ -1,8 +1,8 @@
-# Distributed Document Delivery（汎用分散文書配信基盤）設計書
+# 分散文書配信プロトコルの設計
 
 [English reference](distributed-document-delivery.md) · 日本語
 
-> **ステータス**：暗号アジリティー（crypto agility）を検証する working prototype の仕様。Core と各 Profile の契約および実装差を記載する。本番品質には達していない。
+> **ステータス**：暗号アジリティーを検証する試作実装の仕様。Core と各 Profile の契約、クライアントとリレーの対応範囲を記載する。
 > **関連ドキュメント**: [DID 名前解決＆表記揺らぎ正規化設計書](did-name-resolution.md) / [Spot Relay プロトコル設計（PoC）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/spot-relay-protocol.md) / [フォーム入力支援 × Vault × VC 統合設計書](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/vault-form-vc-architecture.md) / [Phase 4 設計書（Web・モバイル・レシピ）](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/docs/design/phase4-web-mobile-vc.md)
 > **機械可読仕様・形式検証**: [Protocol JSON Schema](../schemas/delivery-protocol-v2.schema.json) / [Relay OpenAPI 3.1](../schemas/delivery-relay-v1.openapi.json) / [Lean 4 形式検証スイート](../formal/delivery/README.md)
 
@@ -11,6 +11,12 @@
 ## 1. 背景と目的
 
 Sorane Send は、署名付き Manifest で宛先鍵とアルゴリズムを提示し、COSE 封筒の鍵選択と署名検証を複数の実装で試すための試作実装である。ハイブリッド KEM と古典暗号へのフォールバック、署名アルゴリズムの追加、実装間の相互運用を評価する。公開デモや評価環境では合成データとテスト鍵を使う。[検証範囲](../../README.md#validation-status)
+
+### クライアントの操作とデータの境界
+
+Web・Android・iOS のクライアントは、トークとウォレットを提供する。メッセージ、添付ファイル、証明書の提示要求と応答には暗号化配信を使う。Web ウォレットでは、入力したテスト用プロフィールをパスキーの PRF またはパスフレーズで暗号化して保存し、確認画面で選んだ項目をトークで共有する。ローカルプロフィールからの開示は利用者が入力した属性の伝達である。発行者署名付きの提示には、発行者の信頼設定と要求へのバインディングを照合する検証経路を用いる。
+
+ネイティブアプリの書類読み取りとウォレットの対応は端末によって異なる。[Android SDK](../../sdk/android/README.md) と [OID4VP・Digital Credentials API の設計](oid4vp-mdoc-dc-api.md) を参照。クライアント別の案内機能と Web の推論先へのデータ送信は、[アプリ内ガイドと AI アシスタントの設計](ai-assistant-and-byoai-ja.md) に記載する。
 
 ### 1.1 既存資産（Spot Relay PoC v1）の成果と限界
 Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`worker/spot-relay.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-relay.ts)、[`worker/spot-entry.ts`](https://github.com/sorane-dev/docs/blob/ddf4e80a2e6515aae03cc235b9f6ab1bece5a134/worker/spot-entry.ts)）および **COSE_Encrypt0 封筒**（[`protocol/cose-envelope.ts`](../../protocol/cose-envelope.ts)）が実装されている。
@@ -28,7 +34,7 @@ Sorane Docs には、避難者名簿などの回収向けに **Spot Relay**（[`
 3. **Cloudflare 無料枠 ↔ ガバメントクラウド両立**: Cloudflare Workers と、コンテナまたはサーバーレスで動く他クラウドへの移植を設計目標とする。自治体・行政での利用には、対象環境での適合性、運用費用、可用性の確認が必要となる。
 4. **COSE による完全 E2EE**: すべてのメッセージ・文書に対し、送信者認証付きの End-to-End Encryption（Sign-then-Encrypt）を適用する。
 5. **取り違えの原理的防止と鍵ベース DID**: 文書内フィールドから宛先を指定して暗号学的にバインドし、特定ドメインやサーバーに依存しない **鍵ベース識別子（`did:jwk` / `did:key`）** を中核に据える。
-6. **大規模災害・リージョン断絶耐性（Survivable Delivery）**: 識別子（鍵）と置き場所（リレー）を分離し、初期 Public Node を **Cloudflare・Firebase 等の複数クラウド** に分散配置することで、単一クラウドや特定リージョンが停止しても任意の生きている置き場所経由で通信を継続できる基盤とする。
+6. **大規模災害・リージョン断絶耐性（Survivable Delivery）**: 識別子（鍵）と置き場所（リレー）を分離し、初期 Public Node を **Cloudflare・Google Cloud 等の複数クラウド** に分散配置することで、単一クラウドや特定リージョンが停止しても任意の生きている置き場所経由で通信を継続できる基盤とする。
 
 ### 1.3 仕様の階層分離（Core と Optional Profiles）
 単一リレー実装の肥大化を防ぎ、外部・ガバメントクラウドでの最小準拠実装を容易にするため、仕様を **Core（必須）** と **5 つの Optional Profile（任意拡張）** に分離する。
@@ -223,7 +229,7 @@ flowchart TB
 ```
 
 ### 5.3 ペイロードサイズ階層と大容量文書（S3 互換ハイブリッド暗号化配信・Worker 非経由）
-Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms）、Firebase Firestore の 1 MiB/ドキュメント上限、`GET /inbox` の一括回収性能、およびガバメントクラウドの API Gateway ペイロード制限を同時に満たしつつ、**短文・小容量のワンショット配信とギガバイト級のファイル E2EE 配信を両立** するため、圧縮後サイズに応じて 3 段階で切り替える。
+Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms）、Firestore の 1 MiB/ドキュメント上限、`GET /inbox` の一括回収性能、およびガバメントクラウドの API Gateway ペイロード制限を同時に満たしつつ、**短文・小容量のワンショット配信とギガバイト級のファイル E2EE 配信を両立** するため、圧縮後サイズに応じて 3 段階で切り替える。
 
 - **COSE ワンショット／インラインモード（平文圧縮後 `<= 512 KiB`）**:
   - `DeliveryPayload` 内に文書本体（`body_bytes`）やチャット・WebRTC シグナリング・OID4VCI/OID4VP を直接埋め込み、単発の COSE 封筒（WebSocket バイナリフレームまたは HTTP `POST /submit`）で完結させる。
@@ -287,7 +293,7 @@ Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms�
 
 ### 6.1 受信認可の独立性（IdP が落ちていても受信できる）と PQC セッション交換
 Inbox の読み取り認可を「IdP セッションのみ」に依存させると、災害時に GitHub や OIDC プロバイダが停止した際に自分の Inbox を回収できなくなる。
-そのため、受信認可の第一手段は **「自身のルート鍵（`did:jwk`）によるチャレンジ・レスポンス署名」** とし、IdP（GitHub 等）が停止していても手元の鍵さえあれば生存中の任意の Public Node（Cloudflare / Firebase 等）から未読文書を回収できるようにする。
+そのため、受信認可の第一手段は **「自身のルート鍵（`did:jwk`）によるチャレンジ・レスポンス署名」** とし、IdP（GitHub 等）が停止していても手元の鍵さえあれば生存中の任意の Public Node（Cloudflare / Google Cloud 等）から未読文書を回収できるようにする。
 また、`SLH-DSA-SHA2-128f` 等の PQC 署名は HTTP ヘッダー上限（8〜16 KB）を超えるため、クライアント（[`buildChallengeHeaders`](../../protocol/delivery-client.ts)）は署名が 6,000 文字を超える場合に自動的に `POST /api/delivery/v1/auth/session` へボディ署名を送って短命 `Bearer sdd_sess_...` トークンへ交換する。
 
 #### 受信箱のページングと Worker の受付制限
@@ -397,7 +403,7 @@ sequenceDiagram
 
 | 障害シナリオ | 影響範囲 | 自動縮退・継続メカニズム | 復旧・同期挙動 |
 | :--- | :--- | :--- | :--- |
-| **Primary HTTP Relay 障害**<br>（Cloudflare Workers / DO 停止等） | 優先度 1 リレーへの送信・取得不可 | `EndpointManifest.relays[]` の `priority` 順フォールバック（`mode: 'fallback'`）または並列マルチキャスト（`mode: 'fanout'`）で `priority: 2`（Firebase / GovCloud 等）へ自動切替 | `envelope_id = SHA-256(cose_bytes)` の冪等性により、復旧後に生存ノードと重複なく合流 |
+| **Primary HTTP Relay 障害**<br>（Cloudflare Workers / DO 停止等） | 優先度 1 リレーへの送信・取得不可 | `EndpointManifest.relays[]` の `priority` 順フォールバック（`mode: 'fallback'`）または並列マルチキャスト（`mode: 'fanout'`）で `priority: 2`（Google Cloud / GovCloud 等）へ自動切替 | `envelope_id = SHA-256(cose_bytes)` の冪等性により、復旧後に生存ノードと重複なく合流 |
 | **全 HTTP Relay 障害**<br>（主要クラウド全滅・広域通信制限） | HTTP `/api/delivery/v1` 全滅 | **Ad-hoc Dead Drop**（`github-drop`, `gitlab-drop`, `googledrive-drop`）へ自動縮退し、`<bucket64>-<envelope_id>.sdd`（旧 `<bucket12>-` も互換読取）を `createOnly` で非上書き配置 | `ackInboxEnvelopes` で `dropAuth` 指定時は Drop 先も GC 削除。制約: スレッド・大容量 Blob 非対応のためインラインモード（`<= 64 KiB`）へ縮退 |
 | **インターネット完全断絶**<br>（避難所・孤立拠点） | 全クラウド・Git API 到達不可 | `spot1:` / `sdd1:` による静止 QR コード輸送、ローカル Wi-Fi AP HTTP リレー、ブラウザ IndexedDB 送信キューで一時保持 | 回線回復後、キュー内封筒を生存リレーへ自動再送（冪等重複排除） |
 | **IdP / ディレクトリー障害**<br>（GitHub / Google / OIDC / 法人番号 DB 停止） | 新規エイリアス解決・OAuth ログイン不可 | **送信側**: `AliasVaultStore` の TOFU ピン留め済み `(did:jwk, EndpointManifest)` で暗号化継続<br>**受信側**: `GET /inbox`・`POST /inbox/ack`・`/threads*`・`DELETE /blobs/:id` は **ルート鍵（`did:jwk`）チャレンジ署名のみ**で認可・回収 | IdP 復旧後に `forceRefresh` で最新 `Manifest.seq` を再取得 |
@@ -458,10 +464,10 @@ sequenceDiagram
 
 評価用の公開リレーには合成データとテスト鍵を使う。サービスの可用性、負荷、障害復旧、鍵や資格情報のローテーションは、配備先ごとに検証する。[検証範囲](../../README.md#validation-status)
 
-### 9.1 Cloudflare Worker / コンテナ / Firebase 環境設定
+### 9.1 Cloudflare Worker とコンテナの環境設定
 - **Cloudflare Durable Object SQLite**: [`wrangler.jsonc`](../../wrangler.jsonc) に `DELIVERY_RELAY`（`DeliveryRelay`）をバインドし、[`worker/index.ts`](../../worker/index.ts) から `/api/delivery/v1/*` を SQLite 永続化で処理する。
 - **大容量 Blob 永続化（R2 / S3 互換）**: ワンショット上限（生バイナリ `512 KiB`、`sdd1:` JSON 文字列上限 `700 KiB`）超の暗号化添付（`BlobRef`）を永続化する場合は Cloudflare R2 バケット（`DELIVERY_BLOBS`）または S3 互換 Presign 設定をバインドする。
-- **環境変数 / シークレット**（[`deliveryRelayOptionsFromEnv`](../../worker/delivery-relay.ts) 経由で Cloudflare・コンテナ・Firebase が共通読込）:
+- **環境変数 / シークレット**（[`deliveryRelayOptionsFromEnv`](../../worker/delivery-relay.ts) 経由で Cloudflare Worker と Node コンテナが共通で読み込む）:
   - `VC_TRUSTED_ISSUER_JWKS`: `vc_attested` 登録時に検証する信頼済み Issuer（JPKI ブリッジ・商業登記 VC 等）の JWKS JSON マップ。未設定時はフェイルクローズ（`401`）。
   - `DELIVERY_TENANT_AUTH_TOKENS`: `person:blind:*` 解決用の `{ "<tenant_id>": "<bearer_token>" }` JSON マップ。
   - `DELIVERY_BLIND_READ_TOKEN`: 管理者/運用者向けの `person:blind:*` 読み取り用 Bearer トークン。

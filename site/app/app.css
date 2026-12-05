@@ -129,16 +129,10 @@ input[type="search"] {
 }
 .onboard-card .field { text-align: left; margin-top: 1.25rem; }
 .onboard-logo {
+  display: block;
   width: 3.5rem;
   height: 3.5rem;
   margin: 0 auto 0.75rem;
-  border-radius: 1rem;
-  background: var(--signal-blue);
-  color: #fff;
-  font-weight: 800;
-  font-size: 1.7rem;
-  display: grid;
-  place-items: center;
 }
 .onboard-card h1 { margin: 0 0 0.25rem; font-size: 1.4rem; }
 .onboard-links {

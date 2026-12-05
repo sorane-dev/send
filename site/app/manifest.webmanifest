@@ -1,10 +1,14 @@
 {
   "name": "Sorane Send",
   "short_name": "Sorane Send",
-  "description": "Cryptographic agility evaluation client for encrypted document delivery",
+  "description": "Encrypted messaging, attachments, and credential sharing",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "background_color": "#0b1120",
-  "theme_color": "#0f172a"
+  "theme_color": "#1b1c1f",
+  "icons": [
+    { "src": "../assets/sorane-send-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "../assets/sorane-send.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
 }

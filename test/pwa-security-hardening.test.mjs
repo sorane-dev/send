@@ -103,7 +103,7 @@ function createMockElement(id = '') {
   return el;
 }
 
-test('PWA static security invariants: strict CSP, zero inline styles, Lean count=13, and SW protocol precaching', async () => {
+test('PWA static security invariants: strict CSP, zero inline styles, and service worker precaching', async () => {
   const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
   const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
   const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
@@ -117,13 +117,12 @@ test('PWA static security invariants: strict CSP, zero inline styles, Lean count
   assert.equal(/connect-src[^;\n]*\bhttp:/.test(buildMjs), false, 'CSP connect-src must not include bare http:');
   assert.match(buildMjs, /form-action 'self'/);
 
-  // 3. Lean module count updated to 13
-  assert.match(buildMjs, /Lean 4（13 モジュール/);
-  assert.match(buildMjs, /13 Lean 4 modules/);
-  assert.equal(/Lean 4（1[12] モジュール/.test(buildMjs), false);
-  assert.equal(/1[12] Lean 4 modules/.test(buildMjs), false);
+  // Landing pages link the formal models without hard-coding a module count.
+  assert.match(buildMjs, /docs\/formal\/delivery\/README/);
 
-  // 4. Service Worker precaches ./protocol/*.js and ./protocol/vendor/*.mjs
+  // The service worker precaches branding and the runtime modules needed offline.
+  assert.match(swJs, /\.\.\/assets\/sorane-send\.svg/);
+  assert.match(swJs, /\.\/protocol\/crypto-agility\.js/);
   assert.match(swJs, /\.\/protocol\/delivery-envelope\.js/);
   assert.match(swJs, /\.\/protocol\/delivery-client\.js/);
   assert.match(swJs, /\.\/protocol\/agent-workflow\.js/);
@@ -131,7 +130,7 @@ test('PWA static security invariants: strict CSP, zero inline styles, Lean count
   assert.match(swJs, /\.\/protocol\/vendor\/slh-dsa\.mjs/);
   assert.match(swJs, /\.\/protocol\/vendor\/fn-dsa\.mjs/);
 
-  // 5. Key security mechanisms present in app.js
+  // Key security mechanisms present in app.js
   assert.match(appJs, /passkeyProtected/);
   assert.match(appJs, /keyHashFromDid/);
   assert.match(appJs, /verifyWellKnownDescriptor/);

@@ -4,8 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1b1c1f">
-  <meta name="description" content="Sorane Send — Web client for cryptographic agility evaluation">
+  <meta name="description" content="Sorane Send — Encrypted messaging, attachments, and credential sharing">
   <title>Sorane Send</title>
+  <link rel="icon" href="../assets/sorane-send.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../assets/sorane-send-512.png">
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="stylesheet" href="./app.css">
 </head>
@@ -16,10 +18,10 @@
   <!-- 1. Onboarding Screen (shown only before identity is created) -->
   <section id="onboarding" class="onboarding hidden">
     <div class="onboard-card">
-      <div class="onboard-logo" aria-hidden="true">S</div>
+      <img class="onboard-logo" src="../assets/sorane-send.svg" alt="" width="56" height="56">
       <h1>Sorane Send</h1>
-      <p class="muted">Working prototype for cryptographic agility</p>
-      <p class="small muted">Evaluate with synthetic data and test keys. Keep confidential and personal information out of the demo.</p>
+      <p class="muted">Encrypted messaging and document delivery</p>
+      <p class="small muted">This evaluation app is for synthetic data and test keys.</p>
       <div class="field">
         <label for="onboard-name">Your display name</label>
         <input id="onboard-name" type="text" placeholder="Example: Alex" value="Sorane User" autocomplete="name">

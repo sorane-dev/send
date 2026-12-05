@@ -88,6 +88,7 @@ Sorane Send は、自己検証可能な `did:jwk` と署名付き `EndpointManif
 - [KVS バックエンド・Immutable コンテナ・Confidential Computing](design/kvs-stateless-containers-ja.md)
 - [利用者別 S3 と大容量転送](design/custom-s3-storage-ja.md)
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](design/oid4vp-mdoc-dc-api.md)
+- [アプリ内ガイドと AI アシスタントの設計](design/ai-assistant-and-byoai-ja.md)
 - [エージェント委任・CLI・MCP・Skills 設計書](design/agent-delegation-and-mcp-ja.md)
 - [Relay OpenAPI 3.1](schemas/delivery-relay-v1.openapi.json) · [Protocol JSON Schema](schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 形式検証スイート](formal/delivery/README-ja.md)

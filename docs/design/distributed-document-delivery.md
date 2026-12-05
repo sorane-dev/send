@@ -10,6 +10,22 @@ The [protocol schema](../schemas/delivery-protocol-v2.schema.json) defines wire
 objects. [OpenAPI](../schemas/delivery-relay-v1.openapi.json) defines the relay
 contract. [Lean](../formal/delivery/README.md) models selected invariants.
 
+## Client workflows
+
+The Web, Android, and Swift clients combine conversations and a wallet.
+Conversation actions use the delivery protocol for encrypted messages,
+attachments, and credential requests or responses. The Web wallet encrypts
+locally entered test profiles with a passkey PRF or a passphrase. It shares
+only the fields confirmed in the disclosure dialog. This local profile flow
+conveys user-provided values. Issuer-signed presentations use a separate
+verification path with issuer trust and request binding.
+
+Android and iOS have native document-reading and wallet flows with
+platform-specific support. See the [Android SDK](../../sdk/android/README.md)
+and the [OID4VP and Digital Credentials API design](oid4vp-mdoc-dc-api.md).
+The [in-app guidance design](ai-assistant-and-byoai.md) documents each client's
+assistant capability and the Web provider data flows.
+
 ## Identity and discovery
 
 A root signing key identifies a party through a `did:jwk`. Its key hash
@@ -113,8 +129,10 @@ Independent relays do not share authentication or immediately replicate
 storage state. Validate failure recovery and the effect of prolonged outages
 before relying on this design for continuity.
 
-Cloudflare Worker, Node, Firebase, and Rust relays have different optional
-features and persistence. The Node and Worker adapters implement per-account
-S3 storage. Firebase direct-upload bytes are held in memory. Rust's protected
+The Cloudflare Worker, Node container, and Rust relay have different
+optional features and persistence. The Node and Worker adapters implement
+per-account S3 storage. The Google Cloud deployment runs a container on
+Cloud Run with Firestore for relay state and GCS for objects. Rust's protected
 submission path fails closed where the issuer-backed verifier is unavailable.
+[Google Cloud deployment](../../deploy/gcp/README.md)
 [Local deployment and adapter notes](../../README.md)
