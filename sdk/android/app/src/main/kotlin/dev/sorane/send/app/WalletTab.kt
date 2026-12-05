@@ -119,7 +119,7 @@ fun WalletTab(
                         activeCardKind = targetKind
                         cardBackSide = false
                         myNumberRevealed = false
-                    } else if (loaded.profiles.isEmpty()) {
+                    } else if (loaded.profiles.isEmpty() && !loaded.hasUnreadablePassport) {
                         notice = "保存済みの証明書はありません。"
                     }
                 }
@@ -134,6 +134,7 @@ fun WalletTab(
     }
 
     val isUnlocked = unlockedCards != null
+    val hasUnreadablePassport = unlockedCards?.hasUnreadablePassport == true
     val displayedKinds: List<PhysicalCardKind> = when {
         unlockedCards != null -> unlockedCards!!.profiles.keys.toList()
         storedSummaries.isNotEmpty() -> storedSummaries.map { it.kind }
@@ -241,7 +242,7 @@ fun WalletTab(
             }
         }
 
-        if (displayedKinds.isEmpty()) {
+        if (displayedKinds.isEmpty() && !hasUnreadablePassport) {
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -288,7 +289,7 @@ fun WalletTab(
                     }
                 }
             }
-        } else {
+        } else if (displayedKinds.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 displayedKinds.forEach { kind ->
                     val summary = storedSummaries.find { it.kind == kind }
@@ -309,6 +310,28 @@ fun WalletTab(
                             }
                         },
                     )
+                }
+            }
+        }
+
+        if (hasUnreadablePassport) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "保存した電子旅券のデータを読み出せません。NFCで読み直すか、旅券の控えを削除できます。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            rescanKind = PhysicalCardKind.PASSPORT
+                            scanOpen = true
+                        },
+                    ) { Text("旅券を再読取") }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { pendingDeleteKind = PhysicalCardKind.PASSPORT },
+                    ) { Text("旅券の控えを削除") }
                 }
             }
         }

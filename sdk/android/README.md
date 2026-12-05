@@ -69,17 +69,20 @@ The passkey RP ID is `send.sorane.dev`. In the site build environment set `SEND_
 
 ### Saving passport chip data
 
-With **保存用の旅券データも読む** selected, the reader collects the original DG1, DG2,
+With **旅券データをローカル控えとして保存** selected, the reader collects the original DG1, DG2,
 EF.SOD, and the other LDS1 groups listed by EF.SOD, including DG14 and DG15 when
 present. DG3 and DG4 have separate biometric access requirements and are excluded.
 It checks each acquired data group's digest against EF.SOD. Issuer validation
 requires verifying the CMS signature and building a trusted CSCA certificate
 chain. The reader retains the original bytes for that purpose.
 
-Tap **旅券データを暗号化して保存** to store one passport in the same passkey-protected
+Tap **Passkey暗号化して保存** to store one passport in the same passkey-protected
 local vault. The encrypted payload preserves a versioned CBOR map with `version`,
 `sod` and `data_groups` keyed by integer DG number. Open or delete the record from
-**保存したIC書類データ**. Previously saved portrait records remain readable.
+the unlocked Wallet. If the saved passport cannot be read,
+the Wallet keeps other cards accessible and offers to rescan or delete the
+passport record.
+
 The passport record stores chip evidence for future credential issuance. The
 APTITUDE PhotoID mdoc profile requires an issuer-signed Mobile Security Object
 and a wallet device key binding. [APTITUDE DTC profile](https://aptitude-consortium.github.io/aptitude-eudi-wallet-specs/v202609.8/rulebook/wp3/dtc-rulebook/)

@@ -4,6 +4,7 @@ package dev.sorane.send.android
 import uniffi.send_crypto_ffi.PassportDg1
 import uniffi.send_crypto_ffi.PassportReadException
 import uniffi.send_crypto_ffi.PassportTransport
+import uniffi.send_crypto_ffi.inspectPassportEvidence
 import uniffi.send_crypto_ffi.readPassportDg1
 import uniffi.send_crypto_ffi.readPassportEvidence
 
@@ -89,3 +90,12 @@ internal fun PassportDg1.toCardData(): PhysicalCardData = PhysicalCardData(
     nationality = nationality,
     expiryDate = expiryDate,
 )
+
+internal fun readSavedPassport(
+    evidence: ByteArray,
+    inspect: (ByteArray) -> PassportDg1 = ::inspectPassportEvidence,
+): PhysicalCardData? = try {
+    inspect(evidence).toCardData()
+} catch (_: PassportReadException.InvalidData) {
+    null
+}

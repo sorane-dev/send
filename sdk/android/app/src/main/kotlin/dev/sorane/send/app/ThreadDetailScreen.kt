@@ -942,6 +942,8 @@ private fun SelectiveDisclosureDialog(
                     if (firstKind != null) {
                         selectedCardKind = firstKind
                         initializeChecksFor(loaded.profiles.getValue(firstKind))
+                    } else if (loaded.hasUnreadablePassport) {
+                        errorMsg = "保存した電子旅券のデータを読み出せません。ウォレットタブから旅券を再読取してください。"
                     } else {
                         errorMsg = "端末内ウォレットに保存済みの証明書がありません。ウォレットタブからNFC取り込みを行ってください。"
                     }
