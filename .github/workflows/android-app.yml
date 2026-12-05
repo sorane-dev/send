@@ -47,10 +47,10 @@ jobs:
           unzip -q gradle.zip
           echo "$PWD/gradle-9.9.3/bin" >> "$GITHUB_PATH"
 
-      - name: Build host FFI library and run send-core tests
+      - name: Build host FFI library and run Android JVM tests
         run: |
           cargo build --locked -p send-crypto-ffi
-          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest
+          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest :app:testDebugUnitTest
 
       - name: Build Android jniLibs via cargo-ndk
         run: |

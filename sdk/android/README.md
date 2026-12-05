@@ -6,6 +6,13 @@ This SDK and the internal-test app are part of the Sorane Send cryptographic
 agility working prototype. Use synthetic documents and test credentials on an
 evaluation relay. [Validation status](../../README.md#validation-status)
 
+## In-app guide
+
+Open **AI** between **トーク (Chats)** and **ウォレット (Wallet)**. Enter a question
+or choose an example to search the bundled Japanese help. The guide accepts
+Japanese and common English keywords. Questions and results stay in app memory,
+and the guide has no access to chat messages or Wallet data.
+
 ## File transfers
 
 The app's Send tab offers file selection and S3 bucket management. The Inbox

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -60,9 +61,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.sorane.send.StorageBucketRegistration
 
+private const val CHATS_TAB = 0
+private const val WALLET_TAB = 1
+private const val GUIDE_TAB = 2
+
 /**
  * Integrated Messenger × Wallet shell for Sorane Send Android:
- * - Bottom navigation: トーク (Chats) and ウォレット (Wallet).
+ * - Bottom navigation: トーク (Chats), AI (Local Guide), and ウォレット (Wallet).
  * - Top-right settings gear opens SettingsScreen (where cryptographic keys/DIDs/PEM are isolated).
  * - Selecting a thread transitions cleanly to ThreadDetailScreen.
  */
@@ -70,7 +75,7 @@ import dev.sorane.send.StorageBucketRegistration
 @Composable
 fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
     val state by viewModel.uiState.collectAsState()
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(CHATS_TAB) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showStorage by rememberSaveable { mutableStateOf(false) }
     var showChatSearch by rememberSaveable { mutableStateOf(false) }
@@ -149,25 +154,29 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
         return
     }
 
-    // Route 3: Main 2-Tab Messenger × Wallet Shell
+    // Route 3: Workspace tabs
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
                     Text(
-                        text = if (selectedTab == 0) "Sorane Send" else "ウォレット",
+                        text = when (selectedTab) {
+                            GUIDE_TAB -> "AI"
+                            WALLET_TAB -> "ウォレット"
+                            else -> "Sorane Send"
+                        },
                         fontWeight = FontWeight.Bold,
                     )
                 },
                 actions = {
-                    if (selectedTab == 0) {
+                    if (selectedTab == CHATS_TAB) {
                         IconButton(onClick = { showChatSearch = !showChatSearch }) {
                             Icon(Icons.Default.Search, contentDescription = "検索")
                         }
                         IconButton(onClick = { viewModel.refreshInbox() }) {
                             Icon(Icons.Default.Refresh, contentDescription = "受信箱を更新")
                         }
-                    } else {
+                    } else if (selectedTab == WALLET_TAB) {
                         TextButton(onClick = { triggerWalletScan = true }) {
                             Icon(Icons.Default.Add, contentDescription = null)
                             Spacer(Modifier.width(4.dp))
@@ -182,7 +191,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
-            if (selectedTab == 0) {
+            if (selectedTab == CHATS_TAB) {
                 ExtendedFloatingActionButton(
                     onClick = { showNewChatDialog = true },
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },
@@ -193,8 +202,8 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
+                    selected = selectedTab == CHATS_TAB,
+                    onClick = { selectedTab = CHATS_TAB },
                     icon = {
                         BadgedBox(
                             badge = {
@@ -209,9 +218,15 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     label = { Text("トーク") },
                 )
                 NavigationBarItem(
-                    selected = selectedTab == 1,
+                    selected = selectedTab == GUIDE_TAB,
+                    onClick = { selectedTab = GUIDE_TAB },
+                    icon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
+                    label = { Text("AI") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == WALLET_TAB,
                     onClick = {
-                        selectedTab = 1
+                        selectedTab = WALLET_TAB
                         viewModel.refreshWalletIndex()
                     },
                     icon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = null) },
@@ -229,7 +244,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             when (selectedTab) {
-                0 -> ChatsTab(
+                CHATS_TAB -> ChatsTab(
                     threads = state.threads,
                     tofuEntries = state.tofuEntries,
                     showSearchBar = showChatSearch,
@@ -239,12 +254,13 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
                     openNewChatDialog = showNewChatDialog,
                     onDismissNewChatDialog = { showNewChatDialog = false },
                 )
-                1 -> WalletTab(
+                GUIDE_TAB -> LocalGuideTab()
+                WALLET_TAB -> WalletTab(
                     activity = activity,
                     storedSummaries = state.storedCardSummaries,
                     hasVaultFile = state.hasWalletVaultFile,
                     onRefreshIndex = { viewModel.refreshWalletIndex() },
-                    onNavigateToChatsForDisclosure = { selectedTab = 0 },
+                    onNavigateToChatsForDisclosure = { selectedTab = CHATS_TAB },
                     externalScanTrigger = triggerWalletScan,
                     onConsumeExternalScanTrigger = { triggerWalletScan = false },
                 )
