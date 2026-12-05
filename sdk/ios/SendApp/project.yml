@@ -1,0 +1,66 @@
+name: soraneSend
+options:
+  deploymentTarget:
+    iOS: "16.0"
+    macOS: "13.0"
+  developmentLanguage: ja
+packages:
+  SendKit:
+    path: ../SendKit
+settings:
+  base:
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    CODE_SIGN_STYLE: Automatic
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: B9XQU4JP48
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: soraneSend
+    MARKETING_VERSION: "1.0"
+    PRODUCT_BUNDLE_IDENTIFIER: dev.sorane.send
+    PRODUCT_NAME: soraneSend
+    SWIFT_VERSION: "5.0"
+targetTemplates:
+  SendApp:
+    type: application
+    sources:
+      - path: Sources/SendApp
+      - path: Distribution/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - package: SendKit
+targets:
+  soraneSend-iOS:
+    templates: [SendApp]
+    platform: iOS
+    sources:
+      - path: Distribution/iOS.xcassets
+    settings:
+      base:
+        ARCHS: arm64
+        CODE_SIGN_ENTITLEMENTS: Distribution/iOS.entitlements
+        INFOPLIST_FILE: Distribution/iOS-Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+  soraneSend-macOS:
+    templates: [SendApp]
+    platform: macOS
+    sources:
+      - path: Distribution/macOS.xcassets
+    settings:
+      base:
+        ARCHS: arm64
+        CODE_SIGN_ENTITLEMENTS: Distribution/macOS.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+schemes:
+  soraneSend-iOS:
+    build:
+      targets:
+        soraneSend-iOS: all
+    archive:
+      config: Release
+  soraneSend-macOS:
+    build:
+      targets:
+        soraneSend-macOS: all
+    archive:
+      config: Release

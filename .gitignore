@@ -15,3 +15,5 @@
 /sdk/android/**/build/
 /sdk/android/send-android/src/main/jniLibs/
 /artifacts/
+
+/sdk/ios/SendApp/soraneSend.xcodeproj/
