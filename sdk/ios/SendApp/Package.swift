@@ -16,5 +16,9 @@ let package = Package(
             dependencies: ["SendKit"],
             path: "Sources/SendApp"
         ),
+        .testTarget(
+            name: "SendAppTests",
+            dependencies: ["SendApp"]
+        ),
     ]
 )

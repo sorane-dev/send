@@ -3,11 +3,16 @@ import SwiftUI
 import SendKit
 
 /// Integrated Messenger × Wallet shell for iOS / macOS:
-/// - 2-tab TabView: トーク (Chats) and ウォレット (Wallet).
+/// - トーク (Chats), AI (Local Guide), and ウォレット (Wallet).
 /// - Settings sheet isolates cryptographic keys, DIDs, Relay URL, and IACA PEM.
 public struct SendAppScreen: View {
     @ObservedObject var viewModel: SendViewModel
-    @State private var selectedTab: Int = 0
+    private enum Tab: Hashable {
+        case chats, guide, wallet
+    }
+
+    @State private var selectedTab: Tab = .chats
+    @State private var guide = LocalGuideSession()
     @State private var showSettings: Bool = false
 
     public init(viewModel: SendViewModel) {
@@ -24,17 +29,23 @@ public struct SendAppScreen: View {
                 Label("トーク", systemImage: "bubble.left.and.bubble.right.fill")
             }
             .badge(viewModel.totalUnreadCount)
-            .tag(0)
+            .tag(Tab.chats)
+
+            LocalGuideTab(session: $guide, onOpenSettings: { showSettings = true })
+                .tabItem {
+                    Label("AI", systemImage: "sparkles")
+                }
+                .tag(Tab.guide)
 
             WalletTabView(
                 viewModel: viewModel,
                 onOpenSettings: { showSettings = true },
-                onNavigateToChats: { selectedTab = 0 }
+                onNavigateToChats: { selectedTab = .chats }
             )
             .tabItem {
                 Label("ウォレット", systemImage: "wallet.pass.fill")
             }
-            .tag(1)
+            .tag(Tab.wallet)
         }
         .tint(soraneBrandBlue)
         .sheet(isPresented: $showSettings) {

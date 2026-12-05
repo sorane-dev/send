@@ -6,6 +6,13 @@ SendKit and the SwiftUI SendApp are part of the Sorane Send cryptographic
 agility working prototype. Evaluate them with synthetic documents and test
 credentials. [Validation status](../../../README.md#validation-status)
 
+## In-app guide
+
+In SendApp, open **AI** between **トーク (Chats)** and **ウォレット (Wallet)**.
+Use a sample question or enter Japanese text or common English keywords to
+search the bundled help. The guide keeps questions and results in memory and
+runs independently of the chat and Wallet data.
+
 ## File transfers
 
 Use `SendClient.sendFile` for a file URL or `sendStream` for an `InputStream`
