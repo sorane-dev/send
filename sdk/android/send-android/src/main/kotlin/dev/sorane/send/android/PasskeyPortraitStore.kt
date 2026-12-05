@@ -23,7 +23,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import uniffi.send_crypto_ffi.inspectPassportEvidence
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
@@ -212,11 +211,18 @@ class PasskeyPortraitStore(
         }
     }
 
-    class SavedCards(
+    class SavedCards internal constructor(
         val portraits: Map<PhysicalCardKind, Bitmap>,
         val passport: PhysicalCardData?,
-        val profiles: Map<PhysicalCardKind, SavedCardProfile> = emptyMap(),
-    )
+        val profiles: Map<PhysicalCardKind, SavedCardProfile>,
+        val hasUnreadablePassport: Boolean,
+    ) {
+        constructor(
+            portraits: Map<PhysicalCardKind, Bitmap>,
+            passport: PhysicalCardData?,
+            profiles: Map<PhysicalCardKind, SavedCardProfile> = emptyMap(),
+        ) : this(portraits, passport, profiles, false)
+    }
 
     suspend fun load(activity: Activity): Map<PhysicalCardKind, Bitmap> =
         accessVaultPayload(activity, create = false) { _, _, payload -> decodePhotos(payload.records) }.orEmpty()
@@ -224,7 +230,8 @@ class PasskeyPortraitStore(
     suspend fun loadCards(activity: Activity): SavedCards =
         accessVaultPayload(activity, create = false) { _, _, payload ->
             val portraits = decodePhotos(payload.records)
-            val passport = payload.records[PhysicalCardKind.PASSPORT]?.let { inspectPassportEvidence(it).toCardData() }
+            val passportEvidence = payload.records[PhysicalCardKind.PASSPORT]
+            val passport = passportEvidence?.let { readSavedPassport(it) }
             val metaMap = decodeMetadataMap(payload.metadataJson)
             persistNonPiiIndex(payload.records, metaMap)
             val profiles = linkedMapOf<PhysicalCardKind, SavedCardProfile>()
@@ -256,7 +263,7 @@ class PasskeyPortraitStore(
                     hasPassportEvidence = true,
                 )
             }
-            SavedCards(portraits, passport, profiles)
+            SavedCards(portraits, passport, profiles, passportEvidence != null && passport == null)
         } ?: SavedCards(emptyMap(), null, emptyMap())
 
     private fun decodePhotos(records: Map<PhysicalCardKind, ByteArray>): Map<PhysicalCardKind, Bitmap> =

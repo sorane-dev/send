@@ -5,8 +5,11 @@ import dev.sorane.send.android.PhysicalCardReadException.Reason
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import uniffi.send_crypto_ffi.PassportDg1
+import uniffi.send_crypto_ffi.PassportReadException
 
 class PhysicalCardTest {
     @Test
@@ -235,6 +238,26 @@ class PhysicalCardTest {
         assertEquals(Reason.INCORRECT_PIN, error.reason)
         assertEquals(1, error.remainingAttempts)
         card.assertComplete()
+    }
+
+    @Test
+    fun rejectsUnreadableSavedPassportWithoutReturningCardAttributes() {
+        val evidence = byteArrayOf(1, 2, 3)
+        assertNull(readSavedPassport(evidence) { throw PassportReadException.InvalidData() })
+        assertArrayEquals(byteArrayOf(1, 2, 3), evidence)
+        assertThrows(IllegalStateException::class.java) {
+            readSavedPassport(evidence) { error("Unexpected bridge failure") }
+        }
+    }
+
+    @Test
+    fun loadsSavedPassportAttributesWithoutAttachingRawEvidence() {
+        val passport = requireNotNull(readSavedPassport(byteArrayOf(1)) {
+            PassportDg1("EXAMPLE PERSON", "1990-01-01", "2030-01-01", null, "UTO")
+        })
+        assertEquals(PhysicalCardKind.PASSPORT, passport.kind)
+        assertEquals("EXAMPLE PERSON", passport.name)
+        assertFalse(passport.hasPassportEvidence)
     }
 
     @Test
