@@ -88,9 +88,16 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
       body: JSON.stringify(aliceProfile.manifest),
     });
     assert.equal(putM.status, 200);
+    const { buildChallengeHeaders } = await import('../protocol/delivery-client.js');
+    const bindAliasHeaders = await buildChallengeHeaders(
+      aliceProfile.signingPrivateJwk,
+      aliceProfile.signingPublicJwk,
+      relayBase,
+      callRelay,
+    );
     const bindAlias = await callRelay(`${relayBase}/aliases/bind`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...bindAliasHeaders },
       body: JSON.stringify({
         alias_key: 'local:alice',
         display_name: 'Alice Principal',

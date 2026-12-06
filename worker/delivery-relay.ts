@@ -2295,6 +2295,12 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/accounts/bind' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    if (auth.delegated) {
+      return jsonResponse({ error: 'delegated_agent_root_op_forbidden' }, 403);
+    }
+
     const body = await readJsonObject(request, 64 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -2319,6 +2325,9 @@ export async function dispatchDeliveryRelay(
         { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
         400,
       );
+    }
+    if (auth.did !== manifest.subject_did) {
+      return jsonResponse({ error: 'manifest_owner_mismatch' }, 403);
     }
 
     let profile;
@@ -2374,6 +2383,12 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/accounts/bind-oidc' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    if (auth.delegated) {
+      return jsonResponse({ error: 'delegated_agent_root_op_forbidden' }, 403);
+    }
+
     const body = await readJsonObject(request, 64 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -2402,6 +2417,9 @@ export async function dispatchDeliveryRelay(
         { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
         400,
       );
+    }
+    if (auth.did !== manifest.subject_did) {
+      return jsonResponse({ error: 'manifest_owner_mismatch' }, 403);
     }
 
     const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
@@ -2472,6 +2490,12 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/aliases/bind' && request.method === 'POST') {
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    if (auth.delegated) {
+      return jsonResponse({ error: 'delegated_agent_root_op_forbidden' }, 403);
+    }
+
     const body = await readJsonObject(request, 64 * 1024).catch((err) => {
       if (err instanceof BodyTooLargeError) return 'too_large' as const;
       throw err;
@@ -2493,6 +2517,9 @@ export async function dispatchDeliveryRelay(
         { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
         400,
       );
+    }
+    if (auth.did !== manifest.subject_did) {
+      return jsonResponse({ error: 'manifest_owner_mismatch' }, 403);
     }
 
     const rawAlias = typeof body.alias_key === 'string' ? body.alias_key : '';

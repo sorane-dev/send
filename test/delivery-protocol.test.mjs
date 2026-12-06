@@ -214,10 +214,12 @@ test('GitHub and self-hosted GitLab providers bind accounts to key-based DIDs', 
     relays: [{ priority: 1, url: 'https://cf.example/api/delivery/v1', provider: 'cloudflare' }],
   });
 
+  const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), store, { fetchImpl: mockFetch });
+  const ghAuth = await buildChallengeHeaders(ghRoot.privateJwk, ghRoot.publicJwk, 'https://relay.example/api/delivery/v1', relayFetch);
   const bindGh = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...ghAuth },
       body: JSON.stringify({ provider: 'github', access_token: 'gh-tok', manifest: ghManifest }),
     }),
     store,
@@ -236,10 +238,11 @@ test('GitHub and self-hosted GitLab providers bind accounts to key-based DIDs', 
   });
 
   // Unallowlisted self-hosted GitLab host is rejected to prevent OAuth token exfiltration / SSRF.
+  const glAuth1 = await buildChallengeHeaders(glRoot.privateJwk, glRoot.publicJwk, 'https://relay.example/api/delivery/v1', relayFetch);
   const blockedGl = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...glAuth1 },
       body: JSON.stringify({
         provider: 'gitlab',
         host: 'gitlab.city.lg.jp',
@@ -252,10 +255,11 @@ test('GitHub and self-hosted GitLab providers bind accounts to key-based DIDs', 
   );
   assert.equal(blockedGl.status, 401);
 
+  const glAuth2 = await buildChallengeHeaders(glRoot.privateJwk, glRoot.publicJwk, 'https://relay.example/api/delivery/v1', relayFetch);
   const bindGl = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...glAuth2 },
       body: JSON.stringify({
         provider: 'gitlab',
         host: 'gitlab.city.lg.jp',
@@ -671,10 +675,13 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
     exp: nowSec + 3600,
   });
 
+  const oidcRelayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), store, oidcOptions);
+  const oidcAuth = () => buildChallengeHeaders(root.privateJwk, root.publicJwk, 'https://relay.example/api/delivery/v1', oidcRelayFetch);
+
   const bindRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(await oidcAuth()) },
       body: JSON.stringify({
         provider: 'google',
         id_token: validIdToken,
@@ -694,6 +701,7 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
 
   const replay = await dispatchDeliveryRelay(new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
     method: 'POST',
+    headers: { 'content-type': 'application/json', ...(await oidcAuth()) },
     body: JSON.stringify({ provider: 'google', id_token: validIdToken, expected_nonce: nonce, manifest }),
   }), store, oidcOptions);
   assert.equal(replay.status, 401);
@@ -709,11 +717,11 @@ test('Phase 3A: Generic OIDC RP binds Google Workspace (hd) account to key-based
   assert.equal(lookupData.binding.org_domain, 'city.example.lg.jp');
   assert.equal(lookupData.manifest.subject_did, root.did);
 
-  // Wrong audience must be rejected (401)
+  // Wrong audience must be rejected (403)
   const badAudRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(await oidcAuth()) },
       body: JSON.stringify({
         provider: 'google',
         id_token: validIdToken,
