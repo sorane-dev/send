@@ -44,8 +44,8 @@ test('PQC intake binds the signed policy and rejects classical fallback before d
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(activeManifest),
   }), store);
   assert.equal(publish.status, 200);
-  const post = (sealed) => dispatchDeliveryRelay(new Request(`${base}/submit`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
+  const post = (sealed, accept = 'application/json') => dispatchDeliveryRelay(new Request(`${base}/submit`, {
+    method: 'POST', headers: { 'content-type': 'application/json', accept },
     body: JSON.stringify({
       recipient_bucket: bucket, items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
     }),
@@ -53,6 +53,10 @@ test('PQC intake binds the signed policy and rejects classical fallback before d
   const rejected = await post(classicalEnvelope);
   assert.equal(rejected.status, 403);
   assert.equal((await rejected.json()).error, 'pqc_encryption_required');
+  const problem = await post(classicalEnvelope, 'application/problem+json');
+  assert.equal(problem.headers.get('content-type'), 'application/problem+json');
+  assert.equal((await problem.json()).status, 403);
+
   await assert.rejects(openDeliveryEnvelope(classicalEnvelope.envelope, {
     recipientPrivateJwk: classic.privateJwk, recipientDid: recipient.did, recipientSubmissionPolicy: policy,
   }), /pqc_encryption_required/);

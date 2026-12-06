@@ -1247,7 +1247,16 @@ export async function dispatchDeliveryRelay(
     if (!policy) return null;
     if (policy.require_pqc_encryption && envelopes?.some(({ envelope }) =>
       !envelope.startsWith('sdd1:') || !hasOnlyPqcRecipientWraps(base64UrlDecodeBytes(envelope.slice(5))))) {
-      return jsonResponse({ error: 'pqc_encryption_required' }, 403);
+      const headers = { ...CORS_HEADERS, 'cache-control': 'no-store', vary: 'Accept' };
+      const wantsProblem = request.headers.get('accept')?.split(',').some((range) =>
+        range.split(';')[0].trim().toLowerCase() === 'application/problem+json'
+          && !range.split(';').some((parameter) => /^q=0(?:\.0*)?$/.test(parameter.trim())),
+      );
+      if (wantsProblem) return Response.json({
+        type: 'about:blank', title: 'Forbidden', status: 403, error: 'pqc_encryption_required',
+        detail: 'The signed recipient policy requires X-Wing for every key wrap.',
+      }, { status: 403, headers: { ...headers, 'content-type': 'application/problem+json' } });
+      return Response.json({ error: 'pqc_encryption_required' }, { status: 403, headers });
     }
     if (policy.min_trust_level !== undefined) {
       const minimum = trustRank[policy.min_trust_level];

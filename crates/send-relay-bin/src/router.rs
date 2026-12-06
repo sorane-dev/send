@@ -1243,7 +1243,45 @@ async fn enforce_intake_policy(
                 .any(|(_, bytes)| !send_crypto::cose::has_only_pqc_recipient_wraps(bytes))
         })
     {
-        return Err(err_json(StatusCode::FORBIDDEN, "pqc_encryption_required"));
+        let mut response = err_json(StatusCode::FORBIDDEN, "pqc_encryption_required");
+        let wants_problem = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| {
+                accept.split(',').any(|range| {
+                    let mut fields = range.split(';');
+                    fields.next().is_some_and(|mime| {
+                        mime.trim().eq_ignore_ascii_case("application/problem+json")
+                    }) && !fields.any(|parameter| {
+                        matches!(
+                            parameter
+                                .trim()
+                                .strip_prefix("q=")
+                                .and_then(|q| q.parse::<f64>().ok()),
+                            Some(0.0)
+                        )
+                    })
+                })
+            });
+        if wants_problem {
+            response = (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "type": "about:blank", "title": "Forbidden", "status": 403,
+                    "error": "pqc_encryption_required",
+                    "detail": "The signed recipient policy requires X-Wing for every key wrap.",
+                })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+        }
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept"));
+        return Err(response);
     }
     if let Some(minimum) = policy.min_trust_level
         && intake_trust(state, headers, sender_auth).await? < Some(minimum)
