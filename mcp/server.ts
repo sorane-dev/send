@@ -97,6 +97,7 @@ import {
   type AgentProfileData,
   type DeliveryDraftRecord,
 } from './profile-store.js';
+import { handleRosterToolCall, ROSTER_MCP_TOOLS } from './roster-tools.js';
 
 export interface VerifiedX5ChainInfo {
   leafPublicJwk: P256PublicJwk;
@@ -451,6 +452,7 @@ const ALL_TOOLS: McpToolDef[] = [
       additionalProperties: false,
     },
   },
+  ...ROSTER_MCP_TOOLS,
 ];
 
 const MCP_RESOURCES = [
@@ -1007,6 +1009,37 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 true,
               ),
             };
+          }
+
+          if (toolName.startsWith('roster_')) {
+            const rosterResult = await handleRosterToolCall(toolName, args, {
+              baseDir,
+              profileName: ctx.profile.name,
+              principalDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+              agentDid: ctx.profile.agentDid,
+              delegationDigest: ctx.delegationDigest ?? '',
+              relayUrl: ctx.profile.relays[0]?.url ?? 'https://send.sorane.dev/api/delivery/v1',
+              appendAudit: async (action, outcome, detail) => {
+                const auditAction = outcome === 'denied'
+                  ? 'policy_denied'
+                  : action.includes('draft') && action !== 'roster_commit_draft'
+                    ? 'draft'
+                    : action === 'roster_commit_draft'
+                      ? 'send'
+                      : 'open';
+                await appendAuditEntry(
+                  ctx.profile,
+                  {
+                    action: auditAction,
+                    recipientDid: ctx.profile.principalDid ?? ctx.profile.agentDid,
+                    delegationDigest: ctx.delegationDigest,
+                    detail: `${action}: ${detail}`,
+                  },
+                  baseDir,
+                );
+              },
+            });
+            return { jsonrpc: '2.0', id, result: rosterResult };
           }
 
           if (toolName === 'send_whoami') {

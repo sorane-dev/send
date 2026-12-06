@@ -699,11 +699,13 @@ function selectRecipientKem(
   manifest: EndpointManifest,
   agilityPolicy?: AgilityPolicy,
   requirePqc = false,
+  allowedRoles?: readonly string[],
 ) {
   const pqcRequired = requirePqc || manifest.submission_policy?.require_pqc_encryption === true;
   const eligible = manifest.encryption_keys.flatMap((keyEntry) => {
     const provider = KEM_BY_ALG_NAME.get(keyEntry.alg);
     if (!provider || keyEntry.status === 'retiring'
+      || (allowedRoles !== undefined && (typeof keyEntry.role !== 'string' || !allowedRoles.includes(keyEntry.role)))
       || (pqcRequired && provider.coseAlgId !== COSE_ALG_XWING)
       || (agilityPolicy && !canMintState(effectiveLifecycleState(agilityPolicy, kemAlgFamilies(provider.algName))))) {
       return [];
@@ -736,10 +738,16 @@ export async function sealDeliveryEnvelope(input: {
   now?: number;
   agilityPolicy?: AgilityPolicy;
   requirePqcEncryption?: boolean;
+  allowedRoles?: readonly string[];
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
   await verifySignedManifest(input.recipientManifest, now, input.agilityPolicy);
-  const selectedRecipients = selectRecipientKem(input.recipientManifest, input.agilityPolicy, input.requirePqcEncryption);
+  const selectedRecipients = selectRecipientKem(
+    input.recipientManifest,
+    input.agilityPolicy,
+    input.requirePqcEncryption,
+    input.allowedRoles,
+  );
 
   const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
   const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);

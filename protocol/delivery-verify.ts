@@ -106,7 +106,11 @@ export type DelegationScope =
   | 'notification:read'
   | 'oid4vp:request'
   | 'oid4vp:verify'
-  | 'channel:establish';
+  | 'channel:establish'
+  | 'roster:read_summary'
+  | 'roster:read_general'
+  | 'roster:draft'
+  | 'roster:commit';
 
 export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'inbox:read',
@@ -125,6 +129,10 @@ export const ALL_DELEGATION_SCOPES: readonly DelegationScope[] = [
   'oid4vp:request',
   'oid4vp:verify',
   'channel:establish',
+  'roster:read_summary',
+  'roster:read_general',
+  'roster:draft',
+  'roster:commit',
 ] as const;
 
 export interface ManifestEncryptionKey {

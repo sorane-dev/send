@@ -12,3 +12,4 @@ import DeliverySpec.CustomStorage
 import DeliverySpec.SocialGraph
 import DeliverySpec.CryptoAgility
 import DeliverySpec.KvsStateless
+import DeliverySpec.Roster

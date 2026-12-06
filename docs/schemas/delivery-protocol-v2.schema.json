@@ -137,7 +137,11 @@
         "notification:read",
         "oid4vp:request",
         "oid4vp:verify",
-        "channel:establish"
+        "channel:establish",
+        "roster:read_summary",
+        "roster:read_general",
+        "roster:draft",
+        "roster:commit"
       ]
     },
     "StatutoryBasis": {
