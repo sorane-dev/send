@@ -198,8 +198,7 @@ pub fn compute_admin_audit_hash(entry: &AdminAuditEntry) -> String {
 
 pub fn verify_admin_audit_chain(entries: &[AdminAuditEntry]) -> bool {
     let mut expected_prev = GENESIS_ADMIN_AUDIT_HASH.to_owned();
-    let mut expected_seq = 1u64;
-    for entry in entries {
+    for (expected_seq, entry) in (1u64..).zip(entries.iter()) {
         if entry.seq != expected_seq || entry.prev_hash != expected_prev {
             return false;
         }
@@ -207,7 +206,6 @@ pub fn verify_admin_audit_chain(entries: &[AdminAuditEntry]) -> bool {
             return false;
         }
         expected_prev = entry.entry_hash.clone();
-        expected_seq += 1;
     }
     true
 }
