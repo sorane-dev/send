@@ -3270,6 +3270,7 @@ const OIDC_REGISTRATION_MESSAGES = {
   verification_failed: 'The provider response could not be verified. Try again.',
   alias_mismatch: 'The verified account does not match the requested alias.',
   organization_authorization_required: 'This account is not authorized to publish that organization alias.',
+  organization_authorization_unavailable: 'Organization authorization is temporarily unavailable. Try again later.',
   suspended: 'This Send identity or alias is suspended.',
   manifest_changed: 'Your published Send identity changed. Start verification again.',
   alias_already_bound: 'That alias is already bound to another Send identity.',

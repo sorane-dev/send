@@ -140,6 +140,59 @@ test('OIDC registration requires organization authority as well as an exact veri
   assert.equal(await bind('google:hd:example.jp'), 'bound');
 });
 
+test('organization alias publishing requires an AuthZEN permit for every delegated update', async () => {
+  const f = await fixture();
+  const alias = 'google:hd:example.jp';
+  const endpoint = 'https://policy.example/access/v1/evaluation';
+  const authzenEnv = {
+    DELIVERY_OIDC_ALIAS_AUTHZEN: JSON.stringify({ endpoint, issuer, aliases: [alias] }),
+    DELIVERY_OIDC_ALIAS_AUTHZEN_TOKEN: 'fixture-pep-key',
+  };
+  f.options.oidcAliasAuthzen = deliveryRelayOptionsFromEnv(authzenEnv).oidcAliasAuthzen;
+  f.options.oidcOrganizationAliasOwners = new Map([[alias, new Map([[issuer, new Set([subject])]])]]);
+  const oidcFetch = f.options.fetchImpl;
+  const evaluations = [];
+  let evaluate = () => Response.json({ decision: false });
+  f.options.fetchImpl = (url, init) => {
+    if (String(url) !== endpoint) return oidcFetch(url, init);
+    assert.equal(init.redirect, 'manual');
+    assert.equal(init.headers.authorization, 'Bearer fixture-pep-key');
+    assert.ok(init.signal instanceof AbortSignal);
+    evaluations.push(JSON.parse(init.body));
+    return evaluate(init);
+  };
+  const bind = async (requested = alias) => {
+    const { callback, cookie } = await f.start(requested);
+    return result(await f.send(callback, { headers: { cookie } }));
+  };
+
+  assert.equal(await bind('google:hd:another.example'), 'alias_mismatch');
+  assert.equal(evaluations.length, 0);
+  assert.equal(await bind(), 'organization_authorization_required');
+  assert.equal(await f.store.getAliasBinding(alias), null);
+  assert.deepEqual(evaluations[0], {
+    subject: { type: 'oidc-user', id: subject, properties: { issuer } },
+    action: { name: 'publish' },
+    resource: { type: 'send-organization-alias', id: alias },
+  });
+  evaluate = () => Response.json({ decision: 'true' });
+  assert.equal(await bind(), 'organization_authorization_unavailable');
+  evaluate = ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  assert.equal(await bind(), 'organization_authorization_unavailable');
+  assert.equal(await f.store.getAliasBinding(alias), null);
+
+  evaluate = () => Response.json({ decision: true });
+  assert.equal(await bind(), 'bound');
+  const existing = await f.store.getAliasBinding(alias);
+  f.advance(1000);
+  evaluate = () => new Response(null, { status: 302, headers: { location: 'https://other.example' } });
+  assert.equal(await bind(), 'organization_authorization_unavailable');
+  assert.deepEqual(await f.store.getAliasBinding(alias), existing);
+  f.options.oidcAliasAuthzen = deliveryRelayOptionsFromEnv({ ...authzenEnv, DELIVERY_OIDC_ALIAS_AUTHZEN_TOKEN: undefined }).oidcAliasAuthzen;
+  assert.equal(await bind(), 'organization_authorization_unavailable');
+  assert.equal(await bind('google:email:person@example.jp'), 'bound');
+});
+
 test('OIDC registration rejects expired transactions, invalid ID Tokens and mismatched UserInfo', async () => {
   const f = await fixture();
   const expired = await f.start();

@@ -55,6 +55,34 @@ resolving with its current evidence until it is updated, removed, or suspended.
 The relay retains the verified issuer-local subject internally for potential
 account lifecycle integration. Public resolution omits this internal field.
 
+## Delegate organization alias decisions to AuthZEN
+
+To use a separate [AuthZEN 1.0](https://openid.net/specs/authorization-api-1_0-final.html)
+policy decision point, set `DELIVERY_OIDC_ALIAS_AUTHZEN` on the relay.
+
+```json
+{
+  "endpoint": "https://idp.example.jp/access/v1/evaluation",
+  "issuer": "https://idp.example.jp",
+  "aliases": ["corp:jp:8000012010038"]
+}
+```
+
+Store the PEP's bearer credential as `DELIVERY_OIDC_ALIAS_AUTHZEN_TOKEN`.
+Bind the credential to an evaluation client on the PDP. Send checks the signed
+OIDC identity and matching organization claim before querying the PDP with an
+`oidc-user` subject identified by the verified `sub` and `properties.issuer`, a
+`publish` action, and the canonical alias as a `send-organization-alias`
+resource. Match those fields in your policy. The decision is evaluated on each
+publication and update. Other aliases use the configured local owners.
+
+A denied decision, a malformed response or an unavailable PDP prevents a new
+binding or update. Existing directory entries use their recorded binding and
+can be suspended with [Shared Signals](shared-signals.md) or relay administration.
+In the isolated monban test, the configured PDP allowed the owner, denied the
+second member with the same corporate claim, and denied the owner's next
+update when its policy was removed. Send's tests also check timeout behavior.
+
 ## Check a staging relay with a real provider
 
 Use an isolated relay store and a dedicated confidential client in the provider.

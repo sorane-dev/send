@@ -337,9 +337,10 @@
           "200": { "description": "OIDC account bound" },
           "400": { "description": "invalid_json | invalid_oidc_bind_request | invalid_manifest | oidc_provider_not_configured" },
           "401": { "description": "oidc_auth_failed | invalid_or_expired_oidc_nonce" },
-          "403": { "description": "oidc_audience_mismatch | organization_alias_authorization_required" },
+          "403": { "description": "oidc_audience_mismatch | organization_alias_authorization_required | oidc_account_disabled" },
           "409": { "description": "stale_manifest_seq | alias_already_bound" },
-          "413": { "description": "payload_too_large" }
+          "413": { "description": "payload_too_large" },
+          "503": { "description": "organization_alias_authorization_unavailable" }
         }
       }
     },
@@ -364,9 +365,10 @@
           "200": { "description": "Alias bound" },
           "400": { "description": "invalid_json | invalid_alias_bind_request | invalid_manifest | invalid_alias_key | invalid_vc_attestation | blind_alias_requires_tenant_id" },
           "401": { "description": "provider_auth_failed | oidc_auth_failed | vc_verification_failed" },
-          "403": { "description": "alias_key_mismatch | corp_requires_attestation | idp_alias_requires_verification | organization_alias_authorization_required" },
+          "403": { "description": "alias_key_mismatch | corp_requires_attestation | idp_alias_requires_verification | organization_alias_authorization_required | oidc_account_disabled" },
           "409": { "description": "alias_already_bound | stale_manifest_seq" },
-          "413": { "description": "payload_too_large" }
+          "413": { "description": "payload_too_large" },
+          "503": { "description": "organization_alias_authorization_unavailable" }
         }
       },
       "delete": {
