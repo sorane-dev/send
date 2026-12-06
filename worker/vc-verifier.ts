@@ -422,6 +422,27 @@ export async function verifySdJwtCredential(
   nowSec = Math.floor(Date.now() / 1000),
   discovery?: IssuerDiscoveryOptions,
 ): Promise<VerifiedSdJwt> {
+  return verifyBoundSdJwt(sdJwtCompact, trustedIssuerJwks, keyBinding, nowSec, { expectedHolderDid, discovery });
+}
+
+/** For an OID4VP presentation without a pre-registered holder DID. The key in the
+ * trusted issuer's credential is still required to sign the fresh key-binding JWT. */
+export async function verifySdJwtPresentation(
+  sdJwtCompact: string,
+  trustedIssuerJwks: TrustedIssuerJwksMap,
+  keyBinding: KeyBindingPolicy,
+  nowSec: number,
+): Promise<VerifiedSdJwt> {
+  return verifyBoundSdJwt(sdJwtCompact, trustedIssuerJwks, keyBinding, nowSec);
+}
+
+async function verifyBoundSdJwt(
+  sdJwtCompact: string,
+  trustedIssuerJwks: TrustedIssuerJwksMap,
+  keyBinding: KeyBindingPolicy,
+  nowSec: number,
+  holder?: { expectedHolderDid: string; discovery?: IssuerDiscoveryOptions },
+): Promise<VerifiedSdJwt> {
   const segments = sdJwtCompact.split('~');
   const issuerJwt = segments[0] ?? '';
   const jwtParts = issuerJwt.split('.');
@@ -432,7 +453,7 @@ export async function verifySdJwtCredential(
   const header = decodeJsonBase64Url<{ alg?: string; kid?: string }>(headerPart);
   const claims = decodeJsonBase64Url<Record<string, unknown>>(payloadPart);
 
-  const issuerKeys = await resolveTrustedKeysForIssuer(claims.iss, trustedIssuerJwks, discovery, nowSec * 1000);
+  const issuerKeys = await resolveTrustedKeysForIssuer(claims.iss, trustedIssuerJwks, holder?.discovery, nowSec * 1000);
   const sigOk = await verifyJwtWithKeys(
     `${headerPart}.${payloadPart}`,
     sigPart,
@@ -450,9 +471,11 @@ export async function verifySdJwtCredential(
     throw new Error('SD-JWT missing holder-binding cnf.jwk');
   }
   const holderJwk = canonicalPublicP256Jwk(cnf.jwk);
-  const holderDid = didJwkFromPublicJwk(holderJwk);
-  if (holderDid !== expectedHolderDid) {
-    throw new Error(`VC holder-binding mismatch: expected ${expectedHolderDid}, got ${holderDid}`);
+  if (holder) {
+    const holderDid = didJwkFromPublicJwk(holderJwk);
+    if (holderDid !== holder.expectedHolderDid) {
+      throw new Error(`VC holder-binding mismatch: expected ${holder.expectedHolderDid}, got ${holderDid}`);
+    }
   }
 
   const trailing = segments.slice(1);

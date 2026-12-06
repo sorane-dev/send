@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { createHash, createPrivateKey, randomBytes, sign, timingSafeEqual, X509Certificate } from 'node:crypto';
+import { createHash, createPrivateKey, randomBytes, sign, timingSafeEqual, verify, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer, request } from 'node:https';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +16,7 @@ import {
   verifyMdocStatusCwt,
   verifyX5chainAndExtractLeafP256Jwk,
 } from '../../protocol/oid4vp-mdoc.js';
+import { verifySdJwtPresentation } from '../../worker/vc-verifier.js';
 
 const ttlSeconds = 300;
 const maxSessions = 128;
@@ -23,6 +24,8 @@ const maxMessageBytes = 256 * 1024;
 const queryId = 'mdl';
 const docType = 'org.iso.18013.5.1.mDL';
 const claims = [{ namespace: 'org.iso.18013.5.1', claim_name: 'family_name' }];
+const sdJwtVct = 'urn:eudi:pid:1';
+const sdJwtClaim = 'family_name';
 const sha256 = (input) => createHash('sha256').update(input).digest();
 const randomId = () => randomBytes(32).toString('base64url');
 const encodeJson = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -108,17 +111,7 @@ async function verifyStatus(status, iaca, nowSec, statusOrigins, statusCa) {
   }
   if (list) {
     const entries = cwt.get(65533);
-    const index = ref.get('idx');
-    const bits = entries instanceof Map && entries.get('bits');
-    const compressed = entries instanceof Map && entries.get('lst');
-    if (!Number.isSafeInteger(index) || index < 0 || ![1, 2, 4, 8].includes(bits) ||
-        !(compressed instanceof Uint8Array)) throw new Error('Invalid status list');
-    const unpacked = inflateSync(compressed, { maxOutputLength: 1024 * 1024 });
-    const byte = Math.floor(index / (8 / bits));
-    const shift = (index % (8 / bits)) * bits;
-    if (byte >= unpacked.length || ((unpacked[byte] >> shift) & ((1 << bits) - 1)) !== 0) {
-      throw new Error('Credential status is not valid');
-    }
+    requireValidStatusIndex(ref.get('idx'), entries?.get('bits'), entries?.get('lst'));
   } else {
     const entries = cwt.get(65530);
     const ids = entries instanceof Map && entries.get('identifiers');
@@ -132,8 +125,74 @@ async function verifyStatus(status, iaca, nowSec, statusOrigins, statusCa) {
   }
 }
 
+function requireValidStatusIndex(index, bits, compressed) {
+  if (!Number.isSafeInteger(index) || index < 0 || ![1, 2, 4, 8].includes(bits) ||
+      !(compressed instanceof Uint8Array)) throw new Error('Invalid status list');
+  const unpacked = inflateSync(compressed, { maxOutputLength: 1024 * 1024 });
+  const byte = Math.floor(index / (8 / bits));
+  const shift = (index % (8 / bits)) * bits;
+  if (byte >= unpacked.length || ((unpacked[byte] >> shift) & ((1 << bits) - 1)) !== 0) {
+    throw new Error('Credential status is not valid');
+  }
+}
+
+function readJwt(jwt) {
+  const parts = jwt.split('.');
+  if (parts.length !== 3) throw new Error('Invalid JWT');
+  const json = (part) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(b64url(part)));
+  const [header, payload] = parts.slice(0, 2).map(json);
+  if (header?.alg !== 'ES256' || header.crit !== undefined || header.b64 !== undefined) {
+    throw new Error('Unsupported JWT signature');
+  }
+  return { header, payload, signature: b64url(parts[2]), signingInput: Buffer.from(parts.slice(0, 2).join('.')) };
+}
+
+async function validateSdJwtPresentation(token, { roots, issuers, origin, nonce, nowSec, statusOrigins, statusCa }) {
+  if (typeof token !== 'string') throw new Error('Expected an SD-JWT VC');
+  const [issuerJwt, ...parts] = token.split('~');
+  const { header, payload } = readJwt(issuerJwt);
+  const issuerUrl = new URL(payload.iss);
+  if (header.typ !== 'dc+sd-jwt' || issuerUrl.username || issuerUrl.password || issuerUrl.hash ||
+      !issuers.has(issuerUrl.origin) || payload.vct !== sdJwtVct ||
+      (payload._sd_alg !== undefined && payload._sd_alg !== 'sha-256') ||
+      !Array.isArray(header.x5c) || !header.x5c.length || header.x5c.length > 8) {
+    throw new Error('Unexpected SD-JWT VC issuer, type or signing parameters');
+  }
+  const chain = header.x5c.map((entry) => {
+    const der = Buffer.from(entry, 'base64');
+    if (der.toString('base64') !== entry) throw new Error('Invalid credential certificate chain');
+    return der;
+  });
+  if (new X509Certificate(chain[0]).ca) throw new Error('Expected a credential signer certificate');
+  const key = await verifyX5chainAndExtractLeafP256Jwk(chain, roots, nowSec);
+  const verified = await verifySdJwtPresentation(token, { [payload.iss]: key }, { audience: origin }, nowSec);
+  if (verified.keyBindingNonce !== nonce || typeof verified.claims[sdJwtClaim] !== 'string' ||
+      !verified.claims[sdJwtClaim]) throw new Error('SD-JWT VC nonce or DCQL claim mismatch');
+  const disclosures = parts.slice(0, -1);
+  if (disclosures.length !== 1 || JSON.parse(b64url(disclosures[0]).toString())[1] !== sdJwtClaim) {
+    throw new Error('SD-JWT VC disclosure does not match the DCQL query');
+  }
+
+  if (payload.status === undefined) return;
+  const reference = payload.status?.status_list;
+  if (typeof reference?.uri !== 'string' || !Number.isSafeInteger(reference.idx) || reference.idx < 0) {
+    throw new Error('Invalid SD-JWT VC status reference');
+  }
+  const serialized = await fetchStatus(reference.uri, 'application/statuslist+jwt', statusOrigins, statusCa);
+  const status = readJwt(serialized.toString());
+  if (status.header.typ !== 'statuslist+jwt' ||
+      !verify('sha256', status.signingInput, { key, format: 'jwk', dsaEncoding: 'ieee-p1363' }, status.signature) ||
+      status.payload.sub !== reference.uri || !Number.isSafeInteger(status.payload.iat) || status.payload.iat > nowSec + 30 ||
+      !Number.isSafeInteger(status.payload.exp) || status.payload.exp <= nowSec) {
+    throw new Error('Invalid SD-JWT VC status token');
+  }
+  const { bits, lst } = status.payload.status_list ?? {};
+  requireValidStatusIndex(reference.idx, bits, b64url(lst));
+}
+
 export function createVerifier({
   origin, signingKey, signingChainPem, iacaPem, adminToken, statusOrigins = [], statusCa, tls, onReject,
+  credentialFormat = 'iso_mdl', sdJwtIssuerRootsPem, sdJwtIssuerOrigins = [],
 }) {
   origin = httpsOrigin(origin);
   const allowedStatusOrigins = new Set(statusOrigins.map(httpsOrigin));
@@ -150,11 +209,20 @@ export function createVerifier({
   }
   const clientId = `x509_hash:${sha256(reader.raw).toString('base64url')}`;
   const jarHeader = encodeJson({ alg: 'ES256', typ: 'oauth-authz-req+jwt', x5c: signingChain.map((c) => c.raw.toString('base64')) });
-  const iacas = certsFromPem(iacaPem);
-  if (!iacas.length || iacas.some((cert) => !cert.ca)) throw new Error('Configure trusted IACA CA certificates');
-  const aki = [...new Set(iacas.map((cert) => mdocAuthorityKeyIdentifier(cert.raw)).filter(Boolean))];
-  const dcql = JSON.parse(buildStrictDcqlQuery(queryId, docType, claims));
+  if (!['iso_mdl', 'sd_jwt_vc'].includes(credentialFormat)) throw new Error('Unsupported credential format');
+  const sdJwt = credentialFormat === 'sd_jwt_vc';
+  const authorities = certsFromPem(sdJwt ? sdJwtIssuerRootsPem ?? '' : iacaPem ?? '');
+  if (!authorities.length || authorities.some((cert) => !cert.ca)) throw new Error('Configure trusted credential CA certificates');
+  const allowedSdJwtIssuers = new Set(sdJwtIssuerOrigins.map(httpsOrigin));
+  if (sdJwt && !allowedSdJwtIssuers.size) throw new Error('Configure trusted SD-JWT VC issuer origins');
+  const roots = authorities.map((cert) => cert.raw);
+  const dcql = sdJwt ? { credentials: [{
+    id: queryId, format: 'dc+sd-jwt', meta: { vct_values: [sdJwtVct] }, claims: [{ path: [sdJwtClaim] }],
+  }] } : JSON.parse(buildStrictDcqlQuery(queryId, docType, claims));
+  const aki = sdJwt ? [] : [...new Set(roots.map(mdocAuthorityKeyIdentifier).filter(Boolean))];
   if (aki.length) dcql.credentials[0].trusted_authorities = [{ type: 'aki', values: aki }];
+  const formats = sdJwt ? { 'dc+sd-jwt': { 'sd-jwt_alg_values': ['ES256'], 'kb-jwt_alg_values': ['ES256'] } }
+    : { mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] } };
   const sessions = new Map();
 
   function issueJar(session, walletNonce) {
@@ -173,7 +241,7 @@ export function createVerifier({
       client_metadata: {
         jwks: { keys: [{ ...session.encryption.publicJwk, use: 'enc', alg: 'ECDH-ES' }] },
         encrypted_response_enc_values_supported: ['A128GCM', 'A256GCM'],
-        vp_formats_supported: { mso_mdoc: { issuerauth_alg_values: [-7], deviceauth_alg_values: [-7] } },
+        vp_formats_supported: formats,
       },
     };
     if (walletNonce !== null) payload.wallet_nonce = walletNonce;
@@ -198,6 +266,13 @@ export function createVerifier({
         Object.keys(vp).length !== 1 || !Array.isArray(vp[queryId]) || vp[queryId].length !== 1) {
       throw new Error('Response DCQL mismatch');
     }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (sdJwt) {
+      return validateSdJwtPresentation(vp[queryId][0], {
+        roots, issuers: allowedSdJwtIssuers, origin: clientId, nonce: session.nonce, nowSec,
+        statusOrigins: allowedStatusOrigins, statusCa,
+      });
+    }
     const cbor = b64url(vp[queryId][0]);
     const deviceResponse = decodeMdocCborExact(cbor);
     if (!(deviceResponse instanceof Map) || deviceResponse.get('version') !== '1.0' ||
@@ -206,12 +281,11 @@ export function createVerifier({
     }
     const chains = extractX5chainFromDeviceResponse(cbor);
     if (chains.length !== 1 || chains[0].length === 0) throw new Error('Expected a single issuer-signed mdoc');
-    const nowSec = Math.floor(Date.now() / 1000);
     let issuer;
     let iaca;
-    for (const cert of iacas) {
-      issuer = await verifyX5chainAndExtractLeafP256Jwk(chains[0], [cert.raw], nowSec).catch(() => undefined);
-      if (issuer) { iaca = cert.raw; break; }
+    for (const root of roots) {
+      issuer = await verifyX5chainAndExtractLeafP256Jwk(chains[0], [root], nowSec).catch(() => undefined);
+      if (issuer) { iaca = root; break; }
     }
     if (!issuer) throw new Error('Untrusted mdoc issuer');
     const transcript = await buildOid4vpRedirectTranscript(clientId, session.nonce, session.encryption.publicJwk, session.responseUri);
@@ -324,12 +398,16 @@ export function createVerifier({
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env;
   const file = (name) => readFileSync(env[name], 'utf8');
+  const credentialFormat = env.OID4VP_CREDENTIAL_FORMAT ?? 'iso_mdl';
   const server = createVerifier({
     origin: env.OID4VP_ORIGIN,
     adminToken: env.OID4VP_ADMIN_TOKEN,
     signingKey: file('OID4VP_SIGNING_KEY'),
     signingChainPem: file('OID4VP_SIGNING_CHAIN'),
-    iacaPem: file('OID4VP_IACA_ROOTS'),
+    credentialFormat,
+    iacaPem: credentialFormat === 'iso_mdl' ? file('OID4VP_IACA_ROOTS') : undefined,
+    sdJwtIssuerRootsPem: credentialFormat === 'sd_jwt_vc' ? file('OID4VP_SD_JWT_ISSUER_ROOTS') : undefined,
+    sdJwtIssuerOrigins: (env.OID4VP_SD_JWT_ISSUER_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     statusOrigins: (env.OID4VP_STATUS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     statusCa: env.OID4VP_STATUS_TLS_CA ? file('OID4VP_STATUS_TLS_CA') : undefined,
     tls: { key: file('OID4VP_TLS_KEY'), cert: file('OID4VP_TLS_CERT') },
