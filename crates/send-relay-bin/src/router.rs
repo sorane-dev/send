@@ -4014,9 +4014,18 @@ struct BindAccountReq {
 
 async fn post_bind_account(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Json(req): Json<BindAccountReq>,
 ) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
     if req.provider != "github" && req.provider != "gitlab" {
         return err_json(StatusCode::BAD_REQUEST, "invalid_bind_request");
     }
@@ -4027,6 +4036,9 @@ async fn post_bind_account(
     let sec = ms / 1000;
     if verify_signed_manifest(&req.manifest, sec).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    if auth.did != req.manifest.subject_did {
+        return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
     }
     let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
@@ -4107,9 +4119,18 @@ struct BindOidcAccountReq {
 
 async fn post_bind_account_oidc(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Json(req): Json<BindOidcAccountReq>,
 ) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
     if !matches!(
         req.provider.as_str(),
         "google" | "gbizid" | "digital-auth" | "oidc"
@@ -4130,6 +4151,9 @@ async fn post_bind_account_oidc(
     let sec = ms / 1000;
     if verify_signed_manifest(&req.manifest, sec).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    if auth.did != req.manifest.subject_did {
+        return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
     }
     let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
@@ -4361,37 +4385,22 @@ async fn post_bind_alias(
 ) -> Response {
     let ms = now_ms();
     let sec = ms / 1000;
-    let (auth_did, auth_bucket) = if let Some(ref manifest) = req.manifest {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    if let Some(ref manifest) = req.manifest {
         if verify_signed_manifest(manifest, sec).is_err() {
             return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
         }
-        let Ok(kh) = key_hash_from_did(&manifest.subject_did) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
-        };
-        if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
-            let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await
-            {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(r) = auth.require_root() {
-                return r;
-            }
-            if auth.did != manifest.subject_did {
-                return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
-            }
+        if auth.did != manifest.subject_did {
+            return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
         }
-        (manifest.subject_did.clone(), kh)
-    } else {
-        let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        if let Err(r) = auth.require_root() {
-            return r;
-        }
-        (auth.did, auth.bucket)
-    };
+    }
+    let (auth_did, auth_bucket) = (auth.did, auth.bucket);
 
     let requested_alias = match req.alias_key.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match normalize_alias_key(raw) {
@@ -7856,12 +7865,16 @@ mod tests {
                 "exp": now_sec + 600,
             }),
         );
+        let mut req_bad_aud = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/accounts/bind-oidc")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_bad_aud = req_bad_aud.header(k, v);
+        }
         let (st_bad_aud, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
+            req_bad_aud
                 .body(Body::from(
                     serde_json::json!({
                         "provider": "google",
@@ -7876,12 +7889,16 @@ mod tests {
         .await;
         assert_eq!(st_bad_aud, StatusCode::FORBIDDEN);
 
+        let mut req_oidc_ok = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/accounts/bind-oidc")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_oidc_ok = req_oidc_ok.header(k, v);
+        }
         let (st_oidc_ok, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
+            req_oidc_ok
                 .body(Body::from(
                     serde_json::json!({
                         "provider": "google",
@@ -9039,12 +9056,16 @@ mod tests {
         assert_eq!(blk_j["error"], "manifest_already_succeeded");
 
         // POST /aliases/bind with a manifest clearing successor is also blocked (409 manifest_already_succeeded)
+        let mut req_alias_blk = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_alias_blk = req_alias_blk.header(k, v);
+        }
         let (st_alias_blk, alias_blk_j) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/aliases/bind")
-                .header("content-type", "application/json")
+            req_alias_blk
                 .body(Body::from(
                     serde_json::to_vec(&serde_json::json!({
                         "alias": "local:hijack-attempt",
@@ -9535,41 +9556,45 @@ mod tests {
 
         // 5. POST /accounts/bind (invalid paths) & POST /accounts/bind-oidc + GET /accounts
         let holder_m1 = make_signed_manifest(&holder, 1, vec![], None, None);
+        let post_holder =
+            |uri: &'static str, body: serde_json::Value, hdrs: Vec<(&'static str, String)>| {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json");
+                for (k, v) in hdrs {
+                    req = req.header(k, v);
+                }
+                req.body(Body::from(body.to_string())).unwrap()
+            };
+
         let (st_gp, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "bitbucket",
-                        "access_token": "tok",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind",
+                serde_json::json!({
+                    "provider": "bitbucket",
+                    "access_token": "tok",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_gp, StatusCode::BAD_REQUEST);
 
         let (st_gh_badhost, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "github",
-                        "access_token": "tok",
-                        "host": "evil.example.com",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind",
+                serde_json::json!({
+                    "provider": "github",
+                    "access_token": "tok",
+                    "host": "evil.example.com",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_gh_badhost, StatusCode::UNAUTHORIZED);
@@ -9577,39 +9602,31 @@ mod tests {
         // OIDC bind error branches: bad provider, pinned audience mismatch, wrong nonce, missing sub
         let (st_op, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "unknown",
-                        "id_token": "x.y.z",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "unknown",
+                    "id_token": "x.y.z",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_op, StatusCode::BAD_REQUEST);
 
         let (st_aud_mm, aud_mm_j) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": "x.y.z",
-                        "expected_audience": "wrong-aud",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": "x.y.z",
+                    "expected_audience": "wrong-aud",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_aud_mm, StatusCode::FORBIDDEN);
@@ -9644,20 +9661,16 @@ mod tests {
         // Wrong expected_nonce -> 401
         let (st_wn, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": oidc_jwt,
-                        "expected_nonce": "0".repeat(32),
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": oidc_jwt,
+                    "expected_nonce": "0".repeat(32),
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_wn, StatusCode::UNAUTHORIZED);
@@ -9665,20 +9678,16 @@ mod tests {
         // Valid Google OIDC bind -> 200 OK
         let (st_ok_oidc, ok_oidc) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": oidc_jwt,
-                        "expected_nonce": oidc_nonce,
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": oidc_jwt,
+                    "expected_nonce": oidc_nonce,
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_ok_oidc, StatusCode::OK);
@@ -9727,20 +9736,16 @@ mod tests {
         // Replaying a used ID token with its original nonce -> 401
         let (st_stale, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "expected_nonce": oidc_nonce,
-                        "id_token": oidc_jwt,
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "expected_nonce": oidc_nonce,
+                    "id_token": oidc_jwt,
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_stale, StatusCode::UNAUTHORIZED);
@@ -9776,13 +9781,37 @@ mod tests {
         let alice_m = make_signed_manifest(&alice, 1, vec![], None, None);
         let blind_alias = format!("person:blind:{}", "c".repeat(64));
 
-        // 1. Blind alias without tenant_id -> 400
-        let (st_not, not_j) = call_json(
+        // 0. Replaying a valid public manifest without challenge/session auth must fail (401)
+        let (st_unauth, _) = call_json(
             &app,
             Request::builder()
                 .method("POST")
                 .uri("/api/delivery/v1/aliases/bind")
                 .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "alias": blind_alias,
+                        "tenant_id": "tenant-alpha",
+                        "manifest": alice_m
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        // 1. Blind alias without tenant_id -> 400
+        let mut req_not = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &alice).await {
+            req_not = req_not.header(k, v);
+        }
+        let (st_not, not_j) = call_json(
+            &app,
+            req_not
                 .body(Body::from(
                     serde_json::json!({
                         "alias": blind_alias,
@@ -9823,12 +9852,16 @@ mod tests {
         assert_eq!(mm_j["error"], "manifest_owner_mismatch");
 
         // Valid blind alias bind with inline manifest & tenant_id
+        let mut req_bind = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &alice).await {
+            req_bind = req_bind.header(k, v);
+        }
         let (st_bind, bind_j) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/aliases/bind")
-                .header("content-type", "application/json")
+            req_bind
                 .body(Body::from(
                     serde_json::json!({
                         "alias": blind_alias,
