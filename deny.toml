@@ -27,7 +27,10 @@ allow = [
   "Unlicense",
   "MPL-2.0",
 ]
-exceptions = []
+exceptions = [
+  # License of the GJS full-edition dictionary, separate from the Rust code.
+  { name = "send-identity-match", allow = ["CC-BY-SA-2.1-JP"] },
+]
 
 [bans]
 multiple-versions = "warn"
