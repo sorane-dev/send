@@ -48,7 +48,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   const nav = (path, label) => `<a href="${route(path)}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
   const ja = locale === 'ja';
   if (ja) {
-    content = content.replace(/href="(\/(?:|developers\/|developers\/phase4\/|developers\/reference\/|android\/privacy\/))"/g,
+    content = content.replace(/href="(\/(?:|developers\/|developers\/phase4\/|developers\/reference\/|android\/privacy\/|legal\/terms\/|legal\/privacy\/|legal\/abuse\/))"/g,
       (_, path) => `href="${route(path)}"`);
   }
   return `<!doctype html>
@@ -82,6 +82,9 @@ function page(title, description, content, current = '/', locale = 'ja') {
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
       <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
       <a href="${repository}/blob/main/docs/formal/delivery/README${ja ? '-ja' : ''}.md">${ja ? 'Lean 4 形式検証' : 'Lean 4 models'}</a>
+      <a href="${route('/legal/terms/')}">${ja ? '利用規約' : 'Terms of Service'}</a>
+      <a href="${route('/legal/privacy/')}">${ja ? 'プライバシーポリシー' : 'Privacy Policy'}</a>
+      <a href="${route('/legal/abuse/')}">${ja ? '法務・権利侵害窓口' : 'Legal &amp; Abuse'}</a>
       <a href="${route('/android/privacy/')}">${ja ? 'Android プライバシーポリシー' : 'Android privacy policy'}</a>
       <a href="${repository}#origin-and-license">${ja ? 'ライセンス' : 'License'}</a>
     </nav>
@@ -573,6 +576,124 @@ const androidPrivacyEn = english('Privacy Policy | soraneSend', 'How the soraneS
     </div>
   </main>`, '/android/privacy/');
 
+const legalTerms = page('soraneSend — 利用規約（ドラフト）', 'soraneSend リレーおよびクライアント利用規約（弁護士レビュー用ドラフト）', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>soraneSend 利用規約（ドラフト）</h1>
+      <p><strong>注記:</strong> 本ページは法務レビュー用のドラフトです。本番運用開始前に顧問弁護士の確認を経て確定されます。</p>
+      <h2>1. 適用範囲と E2EE アーキテクチャ</h2>
+      <p>soraneSend は、エンドツーエンド暗号化（E2EE）を用いた文書・メッセージ配送プロトコルおよびリレーサービスです。公開リレーは暗号化されたエンベロープのみを中継し、メッセージ本文や添付ファイルの内容を復号・閲覧・ウイルススキャンすることは技術的にできません。受信ファイルの安全性検証（拡張子・MIME 検証およびローカル AV スキャン）は利用者の責任で行ってください。</p>
+      <h2>2. 禁止事項</h2>
+      <ul>
+        <li>マルウェア・ランサムウェア・フィッシング・不正アクセスを目的としたコンテンツの送信</li>
+        <li>児童性的虐待記録物（CSAM）その他法令で禁止される違法コンテンツの流通</li>
+        <li>第三者の著作権・商標権・プライバシー・名誉その他の権利を侵害する行為</li>
+        <li>なりすまし、スパム送信、リレーへの過負荷攻撃その他サービス運営を妨害する行為</li>
+      </ul>
+      <h2>3. 利用停止・テイクダウンおよびリピートインフリンジャー方針</h2>
+      <p>有効な法令上の要請、裁判所命令、DMCA 通知、または暗号学的に検証可能な通報（<code>POST /api/delivery/v1/abuse/report</code>）を受領した場合、運営者は対象アカウントまたはエンベロープの配送停止（HTTP <code>451 Unavailable For Legal Reasons</code>）および証拠保全（Legal Hold）を行うことがあります。著作権侵害等の違反を繰り返す利用者（リピートインフリンジャー：原則 3 回の有効なストライク）については、アカウントを恒久的に利用停止します。</p>
+      <h2>4. 理由説明および異議申立（EU DSA / DMCA）</h2>
+      <p>停止・制限措置を行った場合、運営者は理由説明書（Statement of Reasons）を記録し、対象者からの異議申立（DMCA Counter-Notice を含む）を非公開窓口 <a href="mailto:legal@sorane.dev">legal@sorane.dev</a> にて受け付けます。</p>
+    </div>
+  </main>`, '/legal/terms/', 'ja');
+
+const legalTermsEn = page('soraneSend — Terms of Service (Draft)', 'Terms of Service for soraneSend relay and clients (draft pending legal review)', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>soraneSend Terms of Service (Draft)</h1>
+      <p><strong>Notice:</strong> This document is a pre-launch draft pending final review by legal counsel.</p>
+      <h2>1. Scope &amp; End-to-End Encryption (E2EE)</h2>
+      <p>soraneSend provides an end-to-end encrypted document and message delivery protocol and relay service. Relays forward ciphertext only and cannot decrypt, inspect, or virus-scan message payloads or attachments. Recipients remain responsible for reviewing client-side safety warnings and running local endpoint antivirus checks.</p>
+      <h2>2. Prohibited Conduct</h2>
+      <ul>
+        <li>Distributing malware, ransomware, phishing lures, or exploits.</li>
+        <li>Distributing child sexual abuse material (CSAM) or other unlawful content.</li>
+        <li>Infringing third-party copyrights, trademarks, privacy, or other legal rights.</li>
+        <li>Impersonation, spam, abuse of relay capacity, or interference with service integrity.</li>
+      </ul>
+      <h2>3. Enforcement, Takedowns &amp; Repeat-Infringer Policy</h2>
+      <p>Upon receiving a valid statutory order, DMCA notice, or cryptographically verifiable abuse report (<code>POST /api/delivery/v1/abuse/report</code>), the operator may suspend delivery (HTTP <code>451 Unavailable For Legal Reasons</code>) and apply a Legal Hold. Accounts that repeatedly infringe third-party rights (repeat infringers; default threshold: 3 confirmed strikes) are subject to permanent termination.</p>
+      <h2>4. Statement of Reasons &amp; Redress (EU DSA / DMCA)</h2>
+      <p>Enforcement actions record a Statement of Reasons. Affected users may submit appeals or DMCA Counter-Notices via our confidential legal desk at <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
+    </div>
+  </main>`, '/legal/terms/', 'en');
+
+const legalPrivacy = page('soraneSend — プライバシーポリシー（ドラフト）', 'soraneSend サービス共通プライバシーポリシー（APPI / GDPR 対応ドラフト）', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>soraneSend プライバシーポリシー（ドラフト）</h1>
+      <p><strong>注記:</strong> 本ページは法務レビュー用のドラフトです。Android アプリ固有の権限詳細は <a href="/android/privacy/">Android プライバシーポリシー</a> もご参照ください。</p>
+      <h2>1. 取得する情報とデータ最小化</h2>
+      <ul>
+        <li><strong>公開鍵マニフェスト・エイリアス:</strong> 配送先解決のために利用者が自ら公開した公開鍵・表示名・エイリアス。</li>
+        <li><strong>暗号化エンベロープ:</strong> 受信者による ACK 後または最長 30 日で自動削除されます（Legal Hold 対象を除く）。</li>
+        <li><strong>アクセス監査ログ（Write-Only 暗号化）:</strong> 法令に基づく発信者情報開示請求等への対応のため、送信・公開操作時の接続元 IP・TCP 送信元ポート・UTC タイムスタンプを <strong>P-256 ECIES 公開鍵で Write-Only 暗号化</strong> して保存します。リレー本体は秘密鍵を保持せず、通常運用中に平文の接続元情報を閲覧できません。ログは原則 90 日で自動消去されます。</li>
+      </ul>
+      <h2>2. 利用者の権利（個人情報保護法・GDPR 自己開示 / 削除）</h2>
+      <p>利用者は Web アプリ設定画面または認証済み API（<code>GET /api/delivery/v1/self/export</code> / <code>DELETE /api/delivery/v1/self</code>）により、リレー上に保持されている自身のマニフェスト・通知購読・未受領エンベロープをいつでもエクスポートまたは即時削除できます。ただし、法令に基づく有効な Legal Hold 期間中は削除が保留（HTTP <code>423 Locked</code>）されます。</p>
+      <h2>3. お問い合わせ窓口</h2>
+      <p>保有個人データの開示・訂正・利用停止・削除に関するお問い合わせは <a href="mailto:legal@sorane.dev">legal@sorane.dev</a> までご連絡ください。</p>
+    </div>
+  </main>`, '/legal/privacy/', 'ja');
+
+const legalPrivacyEn = page('soraneSend — Privacy Policy (Draft)', 'Service-wide Privacy Policy for soraneSend (APPI / GDPR draft)', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>soraneSend Privacy Policy (Draft)</h1>
+      <p><strong>Notice:</strong> This document is a pre-launch draft pending final legal review. For Android-specific device permissions, see the <a href="/android/privacy/">Android Privacy Policy</a>.</p>
+      <h2>1. Data Minimization &amp; Retention</h2>
+      <ul>
+        <li><strong>Public Key Manifests &amp; Aliases:</strong> Public keys, display names, and aliases you choose to publish for discovery.</li>
+        <li><strong>Encrypted Envelopes:</strong> Deleted upon recipient acknowledgment or automatically after 30 days (unless subject to an active Legal Hold).</li>
+        <li><strong>Write-Only Encrypted Access Audit Logs:</strong> To comply with statutory disclosure orders, connection metadata (source IP, TCP source port, UTC millisecond timestamp) is sealed at write time with an offline <strong>P-256 ECIES public key</strong>. The relay runtime holds no decryption key and cannot read plaintext network logs. Records expire automatically after 90 days by default.</li>
+      </ul>
+      <h2>2. Your Rights (APPI / GDPR Self-Service Export &amp; Erasure)</h2>
+      <p>You may export or erase your published manifest, push subscriptions, and pending envelopes at any time via the Web app Settings or authenticated endpoints (<code>GET /api/delivery/v1/self/export</code> and <code>DELETE /api/delivery/v1/self</code>). Erasure is deferred (HTTP <code>423 Locked</code>) only while an active statutory Legal Hold applies.</p>
+      <h2>3. Contact</h2>
+      <p>For privacy inquiries or data-subject requests, contact <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
+    </div>
+  </main>`, '/legal/privacy/', 'en');
+
+const legalAbuse = page('soraneSend — 法務・権利侵害・通報窓口', '情報流通プラットフォーム対処法・DMCA §512・EU DSA・CSAM・脆弱性報告の非公開窓口', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>法務・権利侵害・不正利用通報窓口</h1>
+      <p>権利侵害・違法コンテンツ・マルウェア・発信者情報開示請求・DMCA 通知・EU DSA 通知は、公開の GitHub Issue ではなく以下の<strong>非公開専用窓口</strong>へご連絡ください。</p>
+      <ul>
+        <li><strong>法務・権利侵害・開示請求窓口（情プラ法 / DMCA / EU DSA / APPI）:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
+        <li><strong>セキュリティ脆弱性・EU CRA 報告窓口:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a>（<a href="/.well-known/security.txt">/.well-known/security.txt</a>）</li>
+      </ul>
+      <h2>1. アプリ内からの暗号学的通報（Message Franking）</h2>
+      <p>受信した不審メッセージ・マルウェアについては、Web アプリの受信メッセージ横にある「Report」ボタン、または <code>POST /api/delivery/v1/abuse/report</code> から署名付き通報を送信できます。送信者署名・リレー受領証明を検証することで、E2EE を維持したまま改ざん不能な証拠として審査します。</p>
+      <h2>2. 発信者情報開示請求・消去禁止命令（情報流通プラットフォーム対処法）</h2>
+      <p>裁判所命令または正当な開示・保全要請の際は、対象アカウントの <code>key_hash</code> または <code>envelope_id</code>、対象日時（UTC）、事件番号および法的根拠を添えて <a href="mailto:legal@sorane.dev">legal@sorane.dev</a> へお送りください。</p>
+      <h2>3. 米国 DMCA §512 通知 / 異議申立（Counter-Notice）</h2>
+      <p>17 U.S.C. § 512(c)(3) に基づく削除通知、および § 512(g) に基づく Counter-Notice は <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>（Designated Copyright Agent 宛）にて受け付けます。</p>
+      <h2>4. CSAM（児童性的虐待記録物）ゼロトレランス</h2>
+      <p>CSAM に関する通報を受領した場合、対象アカウント・エンベロープに対し自動的に 90 日間の証拠保全（Legal Hold）を適用し、速やかに関係法令（18 U.S.C. § 2258A / NCMEC CyberTipline 等）に基づき通報・停止措置を実施します。</p>
+    </div>
+  </main>`, '/legal/abuse/', 'ja');
+
+const legalAbuseEn = page('soraneSend — Legal, DMCA & Abuse Notice', 'Confidential legal, statutory disclosure, DMCA §512, EU DSA, CSAM, and security reporting desk', `
+  <main id="main" class="prose">
+    <div class="shell">
+      <h1>Legal, DMCA &amp; Abuse Reporting Desk</h1>
+      <p>Do <strong>not</strong> submit legal notices, personal data, or abuse evidence to public GitHub Issues. Use our confidential channels below:</p>
+      <ul>
+        <li><strong>Legal, Takedowns, Disclosure Orders, DMCA &amp; EU DSA:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
+        <li><strong>Security &amp; EU CRA Vulnerability Disclosure:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a> (<a href="/.well-known/security.txt">/.well-known/security.txt</a>)</li>
+      </ul>
+      <h2>1. Cryptographically Verified Abuse Reports (Message Franking)</h2>
+      <p>Recipients can report abusive or malicious messages directly via the Web app's per-message <em>Report</em> button or <code>POST /api/delivery/v1/abuse/report</code>. Reports carry cryptographic proofs without weakening general E2EE confidentiality.</p>
+      <h2>2. Statutory Disclosure Orders &amp; Legal Holds</h2>
+      <p>Law enforcement and statutory disclosure requests (including under Japan's Information Distribution Platform Act) should include the target <code>key_hash</code> or <code>envelope_id</code>, UTC timestamp range, case reference, and legal authority, sent to <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
+      <h2>3. US DMCA §512 Takedown &amp; Counter-Notice</h2>
+      <p>Copyright infringement notices under 17 U.S.C. § 512(c)(3) and Counter-Notices under § 512(g) may be sent to our Designated Copyright Agent at <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
+      <h2>4. CSAM Zero-Tolerance &amp; NCMEC Reporting</h2>
+      <p>Verified CSAM reports automatically trigger a 90-day Legal Hold, immediate account suspension, and mandatory reporting in accordance with applicable law (including 18 U.S.C. § 2258A / NCMEC CyberTipline).</p>
+    </div>
+  </main>`, '/legal/abuse/', 'en');
+
 async function output(path, write) {
   const target = new URL('dist/' + path, root);
   await mkdir(new URL(dirname(path) + '/', new URL('dist/', root)), { recursive: true });
@@ -596,7 +717,7 @@ const securityTxt = [
   'Contact: mailto:security@sorane.dev',
   'Contact: mailto:legal@sorane.dev',
   'Contact: https://github.com/sorane-dev/send/security/advisories/new',
-  'Policy: https://send.sorane.dev/android/privacy/',
+  'Policy: https://send.sorane.dev/legal/abuse/',
   'Preferred-Languages: ja, en',
   'Canonical: https://send.sorane.dev/.well-known/security.txt',
   'Expires: 2027-12-31T23:59:59.000Z',
@@ -622,15 +743,21 @@ await Promise.all([
     'llms.txt': llms,
     'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
       + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-      + ['/', '/developers/', '/developers/phase4/', '/developers/reference/'].flatMap(
+      + ['/', '/developers/', '/developers/phase4/', '/developers/reference/', '/legal/terms/', '/legal/privacy/', '/legal/abuse/'].flatMap(
         (route) => [route, '/ja' + route].map((pagePath) => `  <url><loc>${siteOrigin}${pagePath}</loc></url>\n`),
       ).join('') + '</urlset>\n',
     'android/privacy/index.html': androidPrivacyEn,
+    'legal/terms/index.html': legalTermsEn,
+    'legal/privacy/index.html': legalPrivacyEn,
+    'legal/abuse/index.html': legalAbuseEn,
     'ja/index.html': home,
     'ja/developers/index.html': guide,
     'ja/developers/phase4/index.html': phase4Guide,
     'ja/developers/reference/index.html': reference,
     'ja/android/privacy/index.html': androidPrivacy,
+    'ja/legal/terms/index.html': legalTerms,
+    'ja/legal/privacy/index.html': legalPrivacy,
+    'ja/legal/abuse/index.html': legalAbuse,
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
       `  Link: <${apiCatalogPath}>; rel="api-catalog"\n` +
@@ -645,6 +772,8 @@ await Promise.all([
       '/developers/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/android/privacy/*\n' +
+      "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/legal/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/ja/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
