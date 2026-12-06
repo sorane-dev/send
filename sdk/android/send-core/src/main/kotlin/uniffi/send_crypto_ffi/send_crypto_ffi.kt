@@ -819,6 +819,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_request_jwt_ffi(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption(
@@ -954,6 +956,8 @@ internal object UniffiLib {
     external fun uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response(`deviceResponseCbor`: RustBuffer.ByValue,`sessionTranscriptCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_mdoc_device_response_strict(`deviceResponseCbor`: RustBuffer.ByValue,`sessionTranscriptCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowRfc3339`: RustBuffer.ByValue,`allowedClaims`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_request_jwt_ffi(`jwt`: RustBuffer.ByValue,`expectedSignerJwkJson`: RustBuffer.ByValue,`expectedClientId`: RustBuffer.ByValue,`expectedAud`: RustBuffer.ByValue,`expectedNonce`: RustBuffer.ByValue,`nowSec`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1182,6 +1186,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() and 0xFFFF) != 3626) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_request_jwt_ffi() and 0xFFFF) != 9739) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() and 0xFFFF) != 41034) {
@@ -2726,6 +2733,79 @@ public object FfiConverterTypeVerifiedMdocInfo: FfiConverterRustBuffer<VerifiedM
 
 
 
+data class VerifiedOid4vpRequestJwtRecord (
+    var `iss`: kotlin.String
+    , 
+    var `clientId`: kotlin.String
+    , 
+    var `aud`: kotlin.String?
+    , 
+    var `nonce`: kotlin.String
+    , 
+    var `iat`: kotlin.ULong?
+    , 
+    var `exp`: kotlin.ULong
+    , 
+    var `dcqlQueryJson`: kotlin.String
+    , 
+    var `statutoryBasis`: StatutoryBasisRecord?
+    , 
+    var `signerJwkJson`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeVerifiedOid4vpRequestJwtRecord: FfiConverterRustBuffer<VerifiedOid4vpRequestJwtRecord> {
+    override fun read(buf: ByteBuffer): VerifiedOid4vpRequestJwtRecord {
+        return VerifiedOid4vpRequestJwtRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeStatutoryBasisRecord.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: VerifiedOid4vpRequestJwtRecord) = (
+            FfiConverterString.allocationSize(value.`iss`) +
+            FfiConverterString.allocationSize(value.`clientId`) +
+            FfiConverterOptionalString.allocationSize(value.`aud`) +
+            FfiConverterString.allocationSize(value.`nonce`) +
+            FfiConverterOptionalULong.allocationSize(value.`iat`) +
+            FfiConverterULong.allocationSize(value.`exp`) +
+            FfiConverterString.allocationSize(value.`dcqlQueryJson`) +
+            FfiConverterOptionalTypeStatutoryBasisRecord.allocationSize(value.`statutoryBasis`) +
+            FfiConverterString.allocationSize(value.`signerJwkJson`)
+    )
+
+    override fun write(value: VerifiedOid4vpRequestJwtRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`iss`, buf)
+            FfiConverterString.write(value.`clientId`, buf)
+            FfiConverterOptionalString.write(value.`aud`, buf)
+            FfiConverterString.write(value.`nonce`, buf)
+            FfiConverterOptionalULong.write(value.`iat`, buf)
+            FfiConverterULong.write(value.`exp`, buf)
+            FfiConverterString.write(value.`dcqlQueryJson`, buf)
+            FfiConverterOptionalTypeStatutoryBasisRecord.write(value.`statutoryBasis`, buf)
+            FfiConverterString.write(value.`signerJwkJson`, buf)
+    }
+}
+
+
+
 data class VerifiedSessionResult (
     var `updatedSessionJson`: kotlin.String
     , 
@@ -3793,6 +3873,23 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
         FfiConverterString.lower(`issuerPublicJwkJson`),
         FfiConverterOptionalString.lower(`nowRfc3339`),
         FfiConverterOptionalSequenceTypeDcqlClaimRecord.lower(`allowedClaims`),_status)
+}
+    )
+    }
+    
+
+    @Throws(CryptoFfiException::class) fun `verifyOid4vpRequestJwtFfi`(`jwt`: kotlin.String, `expectedSignerJwkJson`: kotlin.String?, `expectedClientId`: kotlin.String?, `expectedAud`: kotlin.String?, `expectedNonce`: kotlin.String?, `nowSec`: kotlin.ULong?): VerifiedOid4vpRequestJwtRecord {
+            return FfiConverterTypeVerifiedOid4vpRequestJwtRecord.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_verify_oid4vp_request_jwt_ffi(
+    
+        
+        FfiConverterString.lower(`jwt`),
+        FfiConverterOptionalString.lower(`expectedSignerJwkJson`),
+        FfiConverterOptionalString.lower(`expectedClientId`),
+        FfiConverterOptionalString.lower(`expectedAud`),
+        FfiConverterOptionalString.lower(`expectedNonce`),
+        FfiConverterOptionalULong.lower(`nowSec`),_status)
 }
     )
     }

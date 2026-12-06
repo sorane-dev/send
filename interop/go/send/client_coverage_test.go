@@ -1030,6 +1030,63 @@ func TestClientExtendedCoverage(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected DCQL policy rejection for unsigned individual_number")
 	}
+	// Signed request with bogus JAR MUST be rejected
+	basis := &StatutoryBasis{
+		LawName:              "番号法",
+		Provision:            "第14条",
+		Purpose:              "税務手続",
+		AuthorizedVerifierID: "jp-tax-01",
+	}
+	if _, err := client.SendOID4VPRequest(ctx, alice, bobKH, OID4VPRequestPayload{
+		Protocol:         "openid4vp-v1-signed",
+		Nonce:            "n-1234567890123456",
+		ClientID:         alice.Signing.DID,
+		DCQLQueryJSON:    myNumDCQL,
+		SignedRequestJWT: "not.a.valid.jar",
+		StatutoryBasis:   basis,
+	}); err == nil {
+		t.Fatal("expected rejection for forged signed_request_jwt")
+	}
+	// Valid signed JAR succeeds, and mismatched outer DCQL is rejected
+	ephKey, err := GenerateEphemeralP256JWEKey("eph-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowSec := time.Now().Unix()
+	signedJar, err := SignOID4VPRequestJWT(
+		alice.Signing,
+		alice.Signing.DID,
+		"n-1234567890123456",
+		myNumDCQL,
+		"",
+		&ephKey.PublicJWK,
+		basis,
+		nowSec,
+		300,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.SendOID4VPRequest(ctx, alice, bobKH, OID4VPRequestPayload{
+		Protocol:         "openid4vp-v1-signed",
+		Nonce:            "n-1234567890123456",
+		ClientID:         alice.Signing.DID,
+		DCQLQueryJSON:    validDCQL, // mismatch with inner myNumDCQL
+		SignedRequestJWT: signedJar,
+		StatutoryBasis:   basis,
+	}); err == nil {
+		t.Fatal("expected rejection when outer dcql_query_json differs from signed_request_jwt")
+	}
+	if _, err := client.SendOID4VPRequest(ctx, alice, bobKH, OID4VPRequestPayload{
+		Protocol:         "openid4vp-v1-signed",
+		Nonce:            "n-1234567890123456",
+		ClientID:         alice.Signing.DID,
+		DCQLQueryJSON:    myNumDCQL,
+		SignedRequestJWT: signedJar,
+		StatutoryBasis:   basis,
+	}); err != nil {
+		t.Fatalf("SendOID4VPRequest valid signed JAR: %v", err)
+	}
 	if _, err := client.SendOID4VPResponse(ctx, bob, bobKH, OID4VPResponsePayload{
 		Protocol:       "openid4vp-v1-signed",
 		CredentialJSON: `{"vp_token":"dummy"}`,

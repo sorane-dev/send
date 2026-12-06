@@ -1647,6 +1647,88 @@ public func FfiConverterTypeVerifiedMdocInfo_lift(_ buf: RustBuffer) throws -> V
 }
 
 
+public struct VerifiedOid4vpRequestJwtRecord: Equatable, Hashable {
+    public var iss: String
+    public var clientId: String
+    public var aud: String?
+    public var nonce: String
+    public var iat: UInt64?
+    public var exp: UInt64
+    public var dcqlQueryJson: String
+    public var statutoryBasis: StatutoryBasisRecord?
+    public var signerJwkJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(iss: String, clientId: String, aud: String?, nonce: String, iat: UInt64?, exp: UInt64, dcqlQueryJson: String, statutoryBasis: StatutoryBasisRecord?, signerJwkJson: String) {
+        self.iss = iss
+        self.clientId = clientId
+        self.aud = aud
+        self.nonce = nonce
+        self.iat = iat
+        self.exp = exp
+        self.dcqlQueryJson = dcqlQueryJson
+        self.statutoryBasis = statutoryBasis
+        self.signerJwkJson = signerJwkJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension VerifiedOid4vpRequestJwtRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeVerifiedOid4vpRequestJwtRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> VerifiedOid4vpRequestJwtRecord {
+        return
+            try VerifiedOid4vpRequestJwtRecord(
+                iss: FfiConverterString.read(from: &buf), 
+                clientId: FfiConverterString.read(from: &buf), 
+                aud: FfiConverterOptionString.read(from: &buf), 
+                nonce: FfiConverterString.read(from: &buf), 
+                iat: FfiConverterOptionUInt64.read(from: &buf), 
+                exp: FfiConverterUInt64.read(from: &buf), 
+                dcqlQueryJson: FfiConverterString.read(from: &buf), 
+                statutoryBasis: FfiConverterOptionTypeStatutoryBasisRecord.read(from: &buf), 
+                signerJwkJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: VerifiedOid4vpRequestJwtRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.iss, into: &buf)
+        FfiConverterString.write(value.clientId, into: &buf)
+        FfiConverterOptionString.write(value.aud, into: &buf)
+        FfiConverterString.write(value.nonce, into: &buf)
+        FfiConverterOptionUInt64.write(value.iat, into: &buf)
+        FfiConverterUInt64.write(value.exp, into: &buf)
+        FfiConverterString.write(value.dcqlQueryJson, into: &buf)
+        FfiConverterOptionTypeStatutoryBasisRecord.write(value.statutoryBasis, into: &buf)
+        FfiConverterString.write(value.signerJwkJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeVerifiedOid4vpRequestJwtRecord_lift(_ buf: RustBuffer) throws -> VerifiedOid4vpRequestJwtRecord {
+    return try FfiConverterTypeVerifiedOid4vpRequestJwtRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeVerifiedOid4vpRequestJwtRecord_lower(_ value: VerifiedOid4vpRequestJwtRecord) -> RustBuffer {
+    return FfiConverterTypeVerifiedOid4vpRequestJwtRecord.lower(value)
+}
+
+
 public struct VerifiedSessionResult: Equatable, Hashable {
     public var updatedSessionJson: String
     public var documents: [VerifiedMdocInfo]
@@ -2618,6 +2700,19 @@ public func verifyMdocDeviceResponseStrict(deviceResponseCbor: Data, sessionTran
     )
 })
 }
+public func verifyOid4vpRequestJwtFfi(jwt: String, expectedSignerJwkJson: String?, expectedClientId: String?, expectedAud: String?, expectedNonce: String?, nowSec: UInt64?)throws  -> VerifiedOid4vpRequestJwtRecord  {
+    return try  FfiConverterTypeVerifiedOid4vpRequestJwtRecord_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_oid4vp_request_jwt_ffi(
+        FfiConverterString.lower(jwt),
+        FfiConverterOptionString.lower(expectedSignerJwkJson),
+        FfiConverterOptionString.lower(expectedClientId),
+        FfiConverterOptionString.lower(expectedAud),
+        FfiConverterOptionString.lower(expectedNonce),
+        FfiConverterOptionUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
 public func verifyOid4vpVerifierSessionResponse(sessionJson: String, actualSenderDid: String, deviceResponseCbor: Data, issuerPublicJwkJson: String, nowSec: UInt64, nowRfc3339: String?)throws  -> VerifiedSessionResult  {
     return try  FfiConverterTypeVerifiedSessionResult_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
@@ -2805,6 +2900,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_mdoc_device_response_strict() != 3626) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_request_jwt_ffi() != 9739) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response() != 41034) {
