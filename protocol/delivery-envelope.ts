@@ -1095,15 +1095,21 @@ export async function openDeliveryEnvelope<T = unknown>(
     const blobRefObj = (parsedPayload?.blob_ref ?? (parsedPayload?.body as Record<string, unknown> | undefined)?.blob_ref) as
       | { plain_sha256?: unknown; size?: unknown }
       | undefined;
-    let effectiveDocSha256 =
-      input.docSha256
-      ?? (typeof parsedPayload?.doc_sha256 === 'string' ? parsedPayload.doc_sha256 : undefined)
-      ?? (typeof blobRefObj?.plain_sha256 === 'string' ? blobRefObj.plain_sha256 : undefined);
-    if (!effectiveDocSha256) {
-      const { act: _ignoredAct, ...docBody } = parsedPayload;
-      effectiveDocSha256 = await sha256Hex(
+    let computedDocSha256: string;
+    if (typeof blobRefObj?.plain_sha256 === 'string') {
+      computedDocSha256 = blobRefObj.plain_sha256;
+    } else {
+      const { act: _ignoredAct, doc_sha256: _ignoredDocSha256, ...docBody } = parsedPayload;
+      computedDocSha256 = await sha256Hex(
         new TextEncoder().encode(JSON.stringify(docBody)),
       );
+    }
+    const effectiveDocSha256 = input.docSha256 ?? computedDocSha256;
+    if (
+      typeof parsedPayload?.doc_sha256 === 'string'
+      && parsedPayload.doc_sha256 !== effectiveDocSha256
+    ) {
+      throw new Error('Payload doc_sha256 does not match computed document hash');
     }
     verifiedActor = await verifyDelegatedActorForEnvelope({
       senderDid,
