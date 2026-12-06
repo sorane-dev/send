@@ -23,3 +23,5 @@ The SD-JWT VC Verifier rejected a wrong credential type, revoked status, invalid
 Reproduce the runs using the [Wallet instructions](../../deploy/oid4vci-wallet/README.md#run-the-official-conformance-plan) and the [Verifier instructions](../design/oid4vp-mdoc-dc-api.md#oidf-suite-での再現). The evidence covers the Send Node.js Wallet and HTTPS Verifier with synthetic credentials, browser confirmation, and the suite's emulated peers. Production trust provisioning and formal certification have separate acceptance steps.
 
 The Android and browser DC API bridges still need external Wallet interoperability testing. The existing Send delivery path builds `OpenID4VPHandover` with the client ID and an encoded thumbprint. [OpenID4VP 1.0 Appendix B.2.6.2](https://openid.net/specs/openid-4-verifiable-presentations-1_0.html) specifies `OpenID4VPDCAPIHandover` with the origin, nonce, and a byte-string thumbprint for an encrypted response. The redirect-based Wallet plan uses Appendix B.2.6.1.
+
+The standalone Verifier's EUDI age profiles, browser DC API route, and unlinkability experiments have a separate [verification record](eudi-privacy.md).

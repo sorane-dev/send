@@ -35,6 +35,13 @@
     }
   },
   "dependencies": {
+    "@digitalbazaar/bbs-2023-cryptosuite": "2.0.1",
+    "@digitalbazaar/bls12-381-multikey": "2.2.0",
+    "@digitalbazaar/credentials-context": "3.2.0",
+    "@digitalbazaar/data-integrity": "2.5.0",
+    "@digitalbazaar/data-integrity-context": "2.0.1",
+    "@digitalbazaar/multikey-context": "2.0.1",
+    "jsonld-signatures": "11.6.0",
     "jsqr": "1.4.0",
     "qrcode-generator": "2.0.4"
   }
