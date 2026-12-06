@@ -360,6 +360,7 @@ export async function generateEphemeralP256JweKey(kid = 'send-oid4vp-1'): Promis
 export async function encryptJweCompactEcdhEs(
   recipientPublicJwk: JsonWebKeyWithKid,
   plaintext: Uint8Array,
+  enc: 'A128GCM' | 'A256GCM' = 'A256GCM',
 ): Promise<string> {
   if (recipientPublicJwk.kty !== 'EC' || recipientPublicJwk.crv !== 'P-256') {
     throw new Error('Expected EC P-256 recipient JWK');
@@ -378,14 +379,14 @@ export async function encryptJweCompactEcdhEs(
   );
   const cekBytes = await concatKdfSha256(
     sharedBits,
-    new TextEncoder().encode('A256GCM'),
+    new TextEncoder().encode(enc),
     new Uint8Array(0),
     new Uint8Array(0),
-    256,
+    enc === 'A128GCM' ? 128 : 256,
   );
   const header: Record<string, unknown> = {
     alg: 'ECDH-ES',
-    enc: 'A256GCM',
+    enc,
     epk: { kty: 'EC', crv: 'P-256', x: ephPub.x, y: ephPub.y },
   };
   if (recipientPublicJwk.kid) header.kid = recipientPublicJwk.kid;
@@ -923,22 +924,18 @@ export function extractX5chainFromDeviceResponse(deviceResponseCbor: Uint8Array)
   const allChains: Uint8Array[][] = [];
   for (const docVal of docs) {
     const doc = asMap(docVal, 'Document');
-    const issuerSigned = asMap(doc.get('issuerSigned'), 'issuerSigned');
-    const arr = unwrapTag(issuerSigned.get('issuerAuth'), 18);
-    if (!Array.isArray(arr) || arr.length !== 4) throw new Error('Invalid issuerAuth COSE_Sign1');
-    const unprot = asMap(arr[1], 'issuerAuth unprotected');
-    const x5 = unprot.get(33);
-    const chain: Uint8Array[] = [];
-    if (x5 instanceof Uint8Array) {
-      chain.push(x5);
-    } else if (Array.isArray(x5)) {
-      for (const item of x5) {
-        if (item instanceof Uint8Array) chain.push(item);
-      }
-    }
-    allChains.push(chain);
+    allChains.push(issuerSignedChain(asMap(doc.get('issuerSigned'), 'issuerSigned')));
   }
   return allChains;
+}
+
+function issuerSignedChain(issuerSigned: Map<unknown, unknown>): Uint8Array[] {
+  const arr = unwrapTag(issuerSigned.get('issuerAuth'), 18);
+  if (!Array.isArray(arr) || arr.length !== 4) throw new Error('Invalid issuerAuth COSE_Sign1');
+  const x5 = asMap(arr[1], 'issuerAuth unprotected').get(33);
+  if (x5 instanceof Uint8Array) return [x5];
+  if (Array.isArray(x5) && x5.every((item) => item instanceof Uint8Array)) return x5;
+  return [];
 }
 
 export async function verifyMdocDeviceResponse(
@@ -958,103 +955,130 @@ export async function verifyMdocDeviceResponse(
     if (typeof docType !== 'string') throw new Error('Document missing docType');
 
     const issuerSigned = asMap(doc.get('issuerSigned'), 'issuerSigned');
-    const { payload: msoRaw, unprotected: issuerUnprot } = await verifyCoseSign1Array(
-      issuerSigned.get('issuerAuth'),
-      null,
-      issuerPublicJwk,
-    );
-
-    const certChain: Uint8Array[] = [];
-    const x5 = issuerUnprot.get(33);
-    if (x5 instanceof Uint8Array) certChain.push(x5);
-    else if (Array.isArray(x5)) {
-      for (const c of x5) if (c instanceof Uint8Array) certChain.push(c);
-    }
-
-    const msoTagged = decodeMdocCborExact(msoRaw);
-    const msoInner = unwrapTag(msoTagged, 24);
-    const msoMap = asMap(
-      msoInner instanceof Uint8Array ? decodeMdocCborExact(msoInner) : msoInner,
-      'MobileSecurityObject',
-    );
-    if (msoMap.get('docType') !== docType) throw new Error('MSO docType mismatch');
-    const digestAlg = msoMap.get('digestAlgorithm');
-    if (digestAlg !== undefined && digestAlg !== 'SHA-256') {
-      throw new Error(`Unsupported MSO digestAlgorithm: ${String(digestAlg)}`);
-    }
-
-    const valueDigests = asMap(msoMap.get('valueDigests'), 'MSO valueDigests');
-    const claims = new Map<string, Record<string, unknown>>();
-    const nameSpaces = issuerSigned.get('nameSpaces');
-    if (nameSpaces instanceof Map) {
-      for (const [ns, items] of nameSpaces.entries()) {
-        if (typeof ns !== 'string' || !Array.isArray(items)) continue;
-        const nsDigests = asMap(valueDigests.get(ns), `MSO digests for ${ns}`);
-        const nsClaims = new Map<string, unknown>();
-        for (const taggedItem of items) {
-          const itemBytes = unwrapTag(taggedItem, 24);
-          if (!(itemBytes instanceof Uint8Array)) throw new Error('IssuerSignedItem must be Tag 24 bstr');
-          const reEncoded = encodeMdocCbor(new CborTag(24, itemBytes));
-          const computedDigest = new Uint8Array(
-            await crypto.subtle.digest('SHA-256', toArrayBuffer(reEncoded)),
-          );
-          const itemMap = asMap(decodeMdocCborExact(itemBytes), 'IssuerSignedItem');
-          const digestId = itemMap.get('digestID');
-          const elemId = itemMap.get('elementIdentifier');
-          const expectedDigest = nsDigests.get(digestId);
-          if (
-            typeof elemId !== 'string' ||
-            !(expectedDigest instanceof Uint8Array) ||
-            !bytesEqual(computedDigest, expectedDigest)
-          ) {
-            throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${String(elemId)}`);
-          }
-          if (nsClaims.has(elemId)) {
-            throw new Error(`Duplicate IssuerSignedItem elementIdentifier: ${ns}:${elemId}`);
-          }
-          nsClaims.set(elemId, itemMap.get('elementValue'));
-        }
-        claims.set(ns, Object.fromEntries(nsClaims));
-      }
-    }
-
-    const deviceKeyInfo = msoMap.get('deviceKeyInfo');
-    const deviceKeyJwk =
-      deviceKeyInfo instanceof Map && deviceKeyInfo.get('deviceKey')
-        ? coseKeyToP256Jwk(deviceKeyInfo.get('deviceKey'))
-        : null;
-
+    const verified = await verifyMdocIssuerSigned(issuerSigned, docType, issuerPublicJwk);
     const deviceSigned = asMap(doc.get('deviceSigned'), 'deviceSigned');
     const deviceNsVal = deviceSigned.get('nameSpaces');
     const deviceAuth = asMap(deviceSigned.get('deviceAuth'), 'deviceAuth');
     const deviceSig = deviceAuth.get('deviceSignature');
-    if (!deviceSig || !deviceKeyJwk) {
+    if (!deviceSig || !verified.device_key_jwk) {
       throw new Error('deviceSigned missing deviceSignature or MSO missing deviceKey');
     }
 
     const deviceAuthBytes = encodeMdocCbor(
       new CborTag(24, encodeMdocCbor(['DeviceAuthentication', transcriptVal, docType, deviceNsVal])),
     );
-    await verifyCoseSign1Array(deviceSig, deviceAuthBytes, deviceKeyJwk);
+    await verifyCoseSign1Array(deviceSig, deviceAuthBytes, verified.device_key_jwk);
+    verifiedDocs.push(verified);
+  }
+  return verifiedDocs;
+}
 
-    const validityMap = msoMap.get('validityInfo') instanceof Map ? (msoMap.get('validityInfo') as Map<unknown, unknown>) : null;
-    const readDate = (v: unknown): string | null => {
-      const inner = unwrapTag(v);
-      return typeof inner === 'string' ? inner : null;
-    };
+async function verifyMdocIssuerSigned(
+  issuerSigned: Map<unknown, unknown>,
+  docType: string,
+  issuerPublicJwk: JsonWebKey,
+): Promise<VerifiedMdocDocument> {
+  const { payload: msoRaw } = await verifyCoseSign1Array(
+    issuerSigned.get('issuerAuth'),
+    null,
+    issuerPublicJwk,
+  );
 
-    verifiedDocs.push({
-      doc_type: docType,
-      claims: Object.fromEntries(claims),
-      issuer_cert_chain_der: certChain,
-      device_key_jwk: deviceKeyJwk,
-      valid_from: validityMap ? readDate(validityMap.get('validFrom')) : null,
-      valid_until: validityMap ? readDate(validityMap.get('validUntil')) : null,
-      ...(msoMap.has('status') ? { status: msoMap.get('status') } : {}),
-    });
+  const msoTagged = decodeMdocCborExact(msoRaw);
+  const msoInner = unwrapTag(msoTagged, 24);
+  const msoMap = asMap(
+    msoInner instanceof Uint8Array ? decodeMdocCborExact(msoInner) : msoInner,
+    'MobileSecurityObject',
+  );
+  if (msoMap.get('docType') !== docType) throw new Error('MSO docType mismatch');
+  const digestAlg = msoMap.get('digestAlgorithm');
+  if (digestAlg !== undefined && digestAlg !== 'SHA-256') {
+    throw new Error(`Unsupported MSO digestAlgorithm: ${String(digestAlg)}`);
   }
 
-  return verifiedDocs;
+  const valueDigests = asMap(msoMap.get('valueDigests'), 'MSO valueDigests');
+  const claims = new Map<string, Record<string, unknown>>();
+  const nameSpaces = issuerSigned.get('nameSpaces');
+  if (nameSpaces instanceof Map) {
+    for (const [ns, items] of nameSpaces.entries()) {
+      if (typeof ns !== 'string' || !Array.isArray(items)) continue;
+      const nsDigests = asMap(valueDigests.get(ns), `MSO digests for ${ns}`);
+      const nsClaims = new Map<string, unknown>();
+      for (const taggedItem of items) {
+        const itemBytes = unwrapTag(taggedItem, 24);
+        if (!(itemBytes instanceof Uint8Array)) throw new Error('IssuerSignedItem must be Tag 24 bstr');
+        const reEncoded = encodeMdocCbor(new CborTag(24, itemBytes));
+        const computedDigest = new Uint8Array(
+          await crypto.subtle.digest('SHA-256', toArrayBuffer(reEncoded)),
+        );
+        const itemMap = asMap(decodeMdocCborExact(itemBytes), 'IssuerSignedItem');
+        const digestId = itemMap.get('digestID');
+        const elemId = itemMap.get('elementIdentifier');
+        const expectedDigest = nsDigests.get(digestId);
+        if (
+          typeof elemId !== 'string' ||
+          !(expectedDigest instanceof Uint8Array) ||
+          !bytesEqual(computedDigest, expectedDigest)
+        ) {
+          throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${String(elemId)}`);
+        }
+        if (nsClaims.has(elemId)) {
+          throw new Error(`Duplicate IssuerSignedItem elementIdentifier: ${ns}:${elemId}`);
+        }
+        nsClaims.set(elemId, itemMap.get('elementValue'));
+      }
+      claims.set(ns, Object.fromEntries(nsClaims));
+    }
+  }
+
+  const deviceKeyInfo = msoMap.get('deviceKeyInfo');
+  const deviceKeyJwk =
+    deviceKeyInfo instanceof Map && deviceKeyInfo.get('deviceKey')
+      ? coseKeyToP256Jwk(deviceKeyInfo.get('deviceKey'))
+      : null;
+
+  const validityMap = msoMap.get('validityInfo') instanceof Map ? (msoMap.get('validityInfo') as Map<unknown, unknown>) : null;
+  const readDate = (v: unknown): string | null => {
+    const inner = unwrapTag(v);
+    return typeof inner === 'string' ? inner : null;
+  };
+
+  return {
+    doc_type: docType,
+    claims: Object.fromEntries(claims),
+    issuer_cert_chain_der: issuerSignedChain(issuerSigned),
+    device_key_jwk: deviceKeyJwk,
+    valid_from: validityMap ? readDate(validityMap.get('validFrom')) : null,
+    valid_until: validityMap ? readDate(validityMap.get('validUntil')) : null,
+    ...(msoMap.has('status') ? { status: msoMap.get('status') } : {}),
+  };
+}
+
+/** Verify the IssuerSigned value delivered by OpenID4VCI, before matching its holder key. */
+export async function verifyIssuedMdoc(
+  credential: Uint8Array,
+  docType: string,
+  iacaRoots: Uint8Array[],
+  nowSec: number,
+): Promise<VerifiedMdocDocument> {
+  const issuerSigned = asMap(decodeMdocCborExact(credential), 'OID4VCI IssuerSigned');
+  const jwk = await verifyX5chainAndExtractLeafP256Jwk(issuerSignedChain(issuerSigned), iacaRoots, nowSec);
+  const doc = await verifyMdocIssuerSigned(issuerSigned, docType, jwk);
+  checkMdocValidity(doc, nowSec * 1000);
+  if (!doc.device_key_jwk) throw new Error('Issued mdoc lacks its holder key');
+  return doc;
+}
+
+function checkMdocValidity(doc: VerifiedMdocDocument, nowMs: number): void {
+  if (!Number.isFinite(nowMs)) throw new Error('Invalid mdoc verification time');
+  if (!doc.valid_from || !doc.valid_until) throw new Error('mdoc missing required validityInfo validFrom/validUntil');
+  const fromMs = Date.parse(doc.valid_from);
+  const untilMs = Date.parse(doc.valid_until);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
+    throw new Error('mdoc contains malformed RFC3339 validityInfo timestamps');
+  }
+  if (nowMs < fromMs) throw new Error('mdoc not yet valid');
+  if (nowMs > untilMs) throw new Error('mdoc expired');
 }
 
 export async function verifyMdocDeviceResponseStrict(
@@ -1066,18 +1090,7 @@ export async function verifyMdocDeviceResponseStrict(
   const docs = await verifyMdocDeviceResponse(deviceResponseCbor, sessionTranscriptCbor, issuerPublicJwk);
   for (const doc of docs) {
     if (options.nowRfc3339) {
-      const nowMs = Date.parse(options.nowRfc3339);
-      if (!Number.isFinite(nowMs)) throw new Error('Invalid nowRfc3339 timestamp');
-      if (!doc.valid_from || !doc.valid_until) {
-        throw new Error('mdoc missing required validityInfo validFrom/validUntil');
-      }
-      const fromMs = Date.parse(doc.valid_from);
-      const untilMs = Date.parse(doc.valid_until);
-      if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
-        throw new Error('mdoc contains malformed RFC3339 validityInfo timestamps');
-      }
-      if (nowMs < fromMs) throw new Error('mdoc not yet valid');
-      if (nowMs > untilMs) throw new Error('mdoc expired');
+      checkMdocValidity(doc, Date.parse(options.nowRfc3339));
     }
     if (options.allowedClaims) {
       for (const [ns, items] of Object.entries(doc.claims)) {
