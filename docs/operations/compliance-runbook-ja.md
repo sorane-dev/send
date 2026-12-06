@@ -36,7 +36,26 @@ npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 ```
 
 ### 1.3 非公開窓口の開通
-- `legal@sorane.dev`: 開示請求・削除申出・DMCA・DSA・APPI 窓口（公開 GitHub Issue とは分離し、法務・運用担当者のみアクセス許可）
+- `/ja/legal/abuse/` と `/legal/abuse/` の法務フォームで、開示・保全要請、権利侵害、個人データに関する請求を受け付けます。TLS のリレー URL と法務専用の受信者を用意し、受信用鍵と案件ファイルは担当者の管理下に置きます。
+
+```sh
+npm run build
+node mcp/cli.js principal init --name legal --relay "$LEGAL_RELAY_URL"
+node mcp/cli.js manifest publish --principal legal
+node mcp/cli.js legal configure --principal legal > legal-intake.json
+SEND_LEGAL_INTAKE="$(cat legal-intake.json)" npm run build:site
+```
+
+リレー URL は `https://…/api/delivery/v1` を指定し、公開したマニフェストが取得できることを確認します。別オリジンのリレーを使う場合は、公開サイトからのマニフェスト取得と暗号文送信の CORS を確認してください。`SEND_LEGAL_INTAKE` はサイトのビルド変数です。値は署名済みの招待、宛先 DID、リレー URL だけを含みます。未設定のビルドではフォームは受付を開始しません。
+
+担当者はファイル保存後に ACK します。出力先は担当者だけがアクセスできる暗号化ストレージ上の新規ファイルを指定します。CLI は復号した本文を標準出力に表示せず、ファイルへの同期が済んでから ACK します。`--ack` を省くとリレー上のデータが残ります。ACK 未確認の案件は次回の取得に含まれることがあるため、`envelopeId` を案件側の重複判定に使います。
+
+```sh
+node mcp/cli.js legal collect --principal legal --config legal-intake.json \
+  --output "$LEGAL_CASE_EXPORT" --ack
+```
+
+フォームの送信控えはリレーが受け付けた暗号文の ID です。担当者は要請者の身元・権限を別途確認し、返信先 DID が提示されていれば soraneSend で連絡します。書類の添付が必要な場合は、返信で暗号化配送を案内します。
 - `security@sorane.dev`: 脆弱性報告・EU CRA 窓口（`https://send.sorane.dev/.well-known/security.txt` に記載済み）
 
 ---
@@ -104,7 +123,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
       "decision_type": "account_suspension",
       "facts_and_circumstances": "Verified COSE_Sign1 abuse report confirming malicious payload distribution.",
       "legal_or_tos_ground": "ToS Section 4 (Prohibited Conduct: Malware)",
-      "redress_options": "Appeal within 30 days via legal@sorane.dev citing CASE-2026-001."
+      "redress_options": "Appeal within 30 days using the legal request form and cite CASE-2026-001."
     }
   }'
 ```
@@ -194,7 +213,7 @@ node scripts/generate-bom.mjs --out-dir bom-out
 ## 6. 外部手続き・ローンチ前チェックリスト
 
 - [ ] **鍵投入**: 本番リレーへ `DELIVERY_ADMIN_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
-- [ ] **メール窓口開通**: `legal@sorane.dev` / `security@sorane.dev` の受信確認・担当者権限設定・PGP 公開鍵設置
+- [ ] **窓口開通**: 日英の法務フォームから合成データを送信し、担当者による復号・保存・ACK を確認。セキュリティ窓口は別途確認
 - [ ] **法務レビュー**: 弁護士による `/legal/terms/`・`/legal/privacy/`・`/legal/abuse/` ドラフトおよび開示請求フローの最終承認
 - [ ] **DMCA Designated Agent 登録**: 米国著作権局（US Copyright Office DMCA Directory）への登録（米国向け運用時、3年更新）
 - [ ] **NCMEC CyberTipline ESP 登録**: 米国向け運用時の報告アカウント登録
