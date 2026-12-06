@@ -432,8 +432,10 @@ const androidPrivacy = page('プライバシーポリシー | soraneSend', 'sora
       <p>文書・メッセージ・受領通知を送信すると、暗号化データと配信に必要な識別子・通信情報が、設定したリレーと宛先のシステムに送られます。標準リレーは受領確認済みの封筒を受信箱から削除し、受領確認がない封筒は原則として30日間保持します。共有添付は全宛先の受領確認後に削除対象となります。宛先のリレーや利用者が設定した別のリレーには、その運営者の取り扱いが適用されます。</p>
       <p>公開を選んだ暗号鍵・宛先情報や、登録した別名と表示名は、宛先の検索に利用されます。標準リレーへの接続には、サービス運用のため通信メタデータが記録される場合があります。</p>
       <p>利用者がカスタム S3 バケットを登録すると、署名 URL を発行するために接続先リレーへアクセス資格情報を送信します。リレーは保存した資格情報を暗号化します。添付ファイルの暗号文は選択したストレージとクライアントの間で転送され、ストレージには運営者の取り扱いが適用されます。</p>
-      <h2>お問い合わせ</h2>
-      <p>プライバシーや公開情報の削除に関するお問い合わせは、<a href="${repository}/issues/new">soraneSend の問い合わせ窓口</a>へお寄せください。投稿欄は公開されています。顔写真、書類番号、暗証番号、文書本文などは投稿しないでください。</p>
+      <h2>法令対応・外部送信・削除申出および開示請求</h2>
+      <p>情報流通プラットフォーム対処法（旧プロバイダ責任制限法）に基づく権利侵害情報の送信防止措置（削除申出）・発信者情報開示請求、個人情報保護法に基づく保有個人データの開示・削除請求、および不正利用（マルウェア・なりすまし等）の通報は、公開の GitHub Issue ではなく<strong>非公開の専用法務・通報窓口（<a href="mailto:legal@sorane.dev">legal@sorane.dev</a>）</strong>またはアプリ内の暗号学的通報機能（<code>POST /api/delivery/v1/abuse/report</code>）をご利用ください。</p>
+      <p>電気通信事業法の外部送信規律に基づき、利用者が設定したリレー、通知エンドポイント（Web Push / Webhook）、カスタム S3 ストレージ、および利用者が明示的に連携した認証プロバイダ（GitHub / OIDC IdP）へ、配信・認証に必要な範囲の情報のみを送信します。リレーはエンドツーエンド暗号化（E2EE）された本文・添付ファイルを復号・ウイルス検査できないため、受信側での確認・セキュリティ対策を行ってください。</p>
+      <p>一般的な不具合報告や技術的な質問には <a href="${repository}/issues/new">GitHub Issues</a> を利用できますが、公開欄のため個人情報・顔写真・書類番号・暗証番号・文書本文・法的申出書面は絶対に投稿しないでください。</p>
     </div>
   </main>`, '/android/privacy/');
 
@@ -564,7 +566,10 @@ const androidPrivacyEn = english('Privacy Policy | soraneSend', 'How the soraneS
       <p>Sending a document, message, or receipt passes encrypted data and the identifiers and network information needed for delivery to the configured relay and destination system. The default relay removes acknowledged envelopes from the inbox and ordinarily retains unacknowledged envelopes for 30 days. Shared attachments are eligible for deletion after all recipients acknowledge them. Other relays are subject to their operators' policies.</p>
       <p>Discovery uses the public keys and destination details you choose to publish, as well as registered aliases and display names. The default relay may log network metadata to operate the service.</p>
       <p>When you register a custom S3 bucket, its access credentials are sent to the configured relay so it can sign upload and download requests. The relay encrypts stored credentials. Encrypted attachment content is transferred to and from the selected storage provider, whose policies apply.</p>
-      <h2>Contact</h2><p>For privacy questions or public-information removal, use the <a href="${repository}/issues/new">soraneSend contact channel</a>. Issues are public. Keep portraits, document numbers, PINs, and document contents out of issue reports.</p>
+      <h2>Legal requests, takedowns, and abuse reports</h2>
+      <p>For statutory takedown or sender-identification disclosure requests (including under the Japanese Information Distribution Platform Act), personal-data access/erasure requests (APPI), or abuse/malware reports, do <strong>not</strong> use public GitHub Issues. Contact our confidential legal/abuse desk at <a href="mailto:legal@sorane.dev">legal@sorane.dev</a> or submit a cryptographically verifiable report via <code>POST /api/delivery/v1/abuse/report</code>.</p>
+      <p>Because soraneSend uses end-to-end encryption (E2EE), relays cannot decrypt or virus-scan attachments. Recipients should inspect attachment warnings and use local endpoint security tools.</p>
+      <p>For non-confidential software bugs, you may use <a href="${repository}/issues/new">GitHub Issues</a>; never post portraits, document numbers, PINs, document contents, or legal notices there.</p>
     </div>
   </main>`, '/android/privacy/');
 
@@ -587,6 +592,17 @@ if (androidSigners.some((value) => !/^[A-F0-9]{2}(?::[A-F0-9]{2}){31}$/.test(val
   throw new Error('SEND_ANDROID_SIGNING_CERT_SHA256 must list comma-separated SHA-256 certificate fingerprints');
 }
 
+const securityTxt = [
+  'Contact: mailto:security@sorane.dev',
+  'Contact: mailto:legal@sorane.dev',
+  'Contact: https://github.com/sorane-dev/send/security/advisories/new',
+  'Policy: https://send.sorane.dev/android/privacy/',
+  'Preferred-Languages: ja, en',
+  'Canonical: https://send.sorane.dev/.well-known/security.txt',
+  'Expires: 2027-12-31T23:59:59.000Z',
+  '',
+].join('\n');
+
 const assetLinksPath = '.well-known/assetlinks.json';
 const assetLinks = androidSigners.length ? output(assetLinksPath, (target) => writeFile(target, JSON.stringify([{
   relation: ['delegate_permission/common.get_login_creds'],
@@ -602,6 +618,7 @@ await Promise.all([
     'developers/reference/index.html': referenceEn,
     '404.html': notFoundEn,
     [apiCatalogPath.slice(1)]: JSON.stringify(apiCatalog, null, 2) + '\n',
+    '.well-known/security.txt': securityTxt,
     'llms.txt': llms,
     'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
       + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'

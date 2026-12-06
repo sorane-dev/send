@@ -11,7 +11,7 @@ use send_relay_bin::router::{
     AppState, RouterOptions, build_router_with_options, normalize_custom_storage_origin,
 };
 use send_relay_bin::s3_object_store::S3ObjectStore;
-use send_relay_bin::sqlite_store::SqliteRelayStore;
+use send_relay_bin::sqlite_store::{SqliteComplianceStore, SqliteRelayStore};
 use send_relay_bin::storage_credentials::StorageCredentialCipher;
 use send_relay_bin::tee_gcp::{
     ConfidentialSpaceAttestationProvider, ConfidentialSpaceConfig, GcpKmsTeeUnwrapConfig,
@@ -270,6 +270,11 @@ struct ParsedServerConfig {
     tee_mode: String,
     tee_image_digest: Option<String>,
     maintenance_auth_token: Option<String>,
+    admin_auth_token: Option<String>,
+    access_log_enc_key: Option<String>,
+    appeal_url: Option<String>,
+    allow_public_submit: bool,
+    compliance_db_path: Option<String>,
     tenant_auth_tokens: std::collections::HashMap<String, String>,
     trusted_issuer_jwks: std::collections::HashMap<String, Vec<send_types::PublicJwk>>,
     allowed_git_hosts: std::collections::HashSet<String>,
@@ -331,6 +336,15 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default();
     let maintenance_auth_token = get("MAINTENANCE_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
+    let admin_auth_token = get("ADMIN_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
+    let access_log_enc_key = get("ACCESS_LOG_ENC_KEY").filter(|s| !s.trim().is_empty());
+    let appeal_url = get("LEGAL_APPEAL_URL").filter(|s| !s.trim().is_empty());
+    let allow_public_submit = get("RELAY_ALLOW_PUBLIC_SUBMIT")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    let compliance_db_path = get("COMPLIANCE_DB_PATH")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get("DB_PATH").filter(|s| !s.trim().is_empty()));
     let blind_read_token = get("DELIVERY_BLIND_READ_TOKEN")
         .filter(|s| !s.trim().is_empty())
         .or_else(|| get("BLIND_READ_TOKEN").filter(|s| !s.trim().is_empty()));
@@ -367,6 +381,11 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         tee_mode,
         tee_image_digest,
         maintenance_auth_token,
+        admin_auth_token,
+        access_log_enc_key,
+        appeal_url,
+        allow_public_submit,
+        compliance_db_path,
         tenant_auth_tokens,
         trusted_issuer_jwks,
         allowed_git_hosts,
@@ -416,10 +435,22 @@ fn build_app_state_and_options(
     s3_presign: Option<S3PresignConfig>,
     tee_provider: Option<Arc<dyn TeeAttestationProvider>>,
 ) -> (AppState, RouterOptions) {
+    let default_opts = RouterOptions::default();
+    let compliance: Arc<dyn send_relay_core::compliance::ComplianceStore> =
+        if let Some(ref path) = cfg.compliance_db_path {
+            Arc::new(SqliteComplianceStore::open(path).expect("open sqlite compliance store"))
+        } else {
+            default_opts.compliance
+        };
     let router_opts = RouterOptions {
         storage_kind,
         immutable,
         maintenance_auth_token: cfg.maintenance_auth_token,
+        admin_auth_token: cfg.admin_auth_token,
+        access_log_enc_key: cfg.access_log_enc_key,
+        appeal_url: cfg.appeal_url,
+        allow_public_submit: cfg.allow_public_submit,
+        compliance,
         tee_provider,
         tenant_auth_tokens: cfg.tenant_auth_tokens,
         trusted_issuer_jwks: cfg.trusted_issuer_jwks,
@@ -430,7 +461,7 @@ fn build_app_state_and_options(
         trust_proxy: cfg.trust_proxy,
         custom_storage_cipher: cfg.custom_storage_cipher,
         custom_storage_origins: cfg.custom_storage_origins,
-        ..RouterOptions::default()
+        ..default_opts
     };
     let state = AppState {
         store,

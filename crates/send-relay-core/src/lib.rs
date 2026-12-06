@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+pub mod compliance;
 pub mod directory;
 pub mod kvs;
 pub mod ssrf;

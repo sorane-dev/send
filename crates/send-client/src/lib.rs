@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Strict, compact Rust client library for soraneSend eDelivery.
 
+pub mod file_safety;
 mod storage;
 pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
 
