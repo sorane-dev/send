@@ -85,7 +85,9 @@ pub struct ParsedX509Cert {
     pub not_after_unix: u64,
     pub spki_p256_uncompressed: Option<[u8; 65]>,
     pub is_ca: bool,
+    pub path_len_constraint: Option<u32>,
     pub key_cert_sign: Option<bool>,
+    pub digital_signature: Option<bool>,
 }
 
 fn parse_two_digits(b: &[u8]) -> Result<u32, CoseError> {
@@ -196,36 +198,108 @@ fn parse_spki_p256(spki_value: &[u8]) -> Result<Option<[u8; 65]>, CoseError> {
     Ok(Some(point))
 }
 
-fn parse_extensions(ext_seq_value: &[u8]) -> Result<(bool, Option<bool>), CoseError> {
-    let mut is_ca = false;
-    let mut key_cert_sign: Option<bool> = None;
+#[derive(Debug, Default)]
+struct ParsedExtensions {
+    is_ca: bool,
+    path_len_constraint: Option<u32>,
+    key_cert_sign: Option<bool>,
+    digital_signature: Option<bool>,
+}
+
+fn parse_der_non_negative_u32(val: &[u8]) -> Result<u32, CoseError> {
+    if val.is_empty() || (val[0] & 0x80) != 0 {
+        return Err(CoseError::Malformed(
+            "invalid negative or empty DER INTEGER".into(),
+        ));
+    }
+    let digits = if val.len() > 1 && val[0] == 0x00 {
+        if (val[1] & 0x80) == 0 {
+            return Err(CoseError::Malformed(
+                "non-canonical DER INTEGER leading zero".into(),
+            ));
+        }
+        &val[1..]
+    } else {
+        val
+    };
+    if digits.len() > 4 {
+        return Err(CoseError::Malformed("DER INTEGER exceeds u32 range".into()));
+    }
+    let mut out = 0u32;
+    for &b in digits {
+        out = (out << 8) | (b as u32);
+    }
+    Ok(out)
+}
+
+fn parse_extensions(ext_seq_value: &[u8]) -> Result<ParsedExtensions, CoseError> {
+    let mut out = ParsedExtensions::default();
+    let mut seen_oids: Vec<&[u8]> = Vec::new();
     let mut cursor = ext_seq_value;
     while !cursor.is_empty() {
         let (ext, next) = expect_tlv(cursor, 0x30)?;
         cursor = next;
         let (oid, mut ext_rest) = expect_tlv(ext.value, 0x06)?;
+        if seen_oids.contains(&oid.value) {
+            return Err(CoseError::Malformed("duplicate X.509 extension OID".into()));
+        }
+        seen_oids.push(oid.value);
+
+        let mut critical = false;
         if !ext_rest.is_empty() && ext_rest[0] == 0x01 {
             // Optional critical BOOLEAN
-            let (_, after_crit) = expect_tlv(ext_rest, 0x01)?;
+            let (crit_bool, after_crit) = expect_tlv(ext_rest, 0x01)?;
+            critical = crit_bool.value.first().copied().unwrap_or(0) != 0;
             ext_rest = after_crit;
         }
-        let (octets, _) = expect_tlv(ext_rest, 0x04)?;
+        let (octets, ext_trailing) = expect_tlv(ext_rest, 0x04)?;
+        if !ext_trailing.is_empty() {
+            return Err(CoseError::Malformed(
+                "trailing bytes in X.509 Extension".into(),
+            ));
+        }
         if oid.value == OID_BASIC_CONSTRAINTS {
-            let (bc_seq, _) = expect_tlv(octets.value, 0x30)?;
-            if !bc_seq.value.is_empty() && bc_seq.value[0] == 0x01 {
-                let (ca_bool, _) = expect_tlv(bc_seq.value, 0x01)?;
-                is_ca = ca_bool.value.first().copied().unwrap_or(0) != 0;
+            let (bc_seq, bc_trailing) = expect_tlv(octets.value, 0x30)?;
+            if !bc_trailing.is_empty() {
+                return Err(CoseError::Malformed(
+                    "trailing bytes in BasicConstraints".into(),
+                ));
+            }
+            let mut bc_cur = bc_seq.value;
+            if !bc_cur.is_empty() && bc_cur[0] == 0x01 {
+                let (ca_bool, after_ca) = expect_tlv(bc_cur, 0x01)?;
+                out.is_ca = ca_bool.value.first().copied().unwrap_or(0) != 0;
+                bc_cur = after_ca;
+            }
+            if !bc_cur.is_empty() && bc_cur[0] == 0x02 {
+                let (path_len_tlv, after_pl) = expect_tlv(bc_cur, 0x02)?;
+                out.path_len_constraint = Some(parse_der_non_negative_u32(path_len_tlv.value)?);
+                bc_cur = after_pl;
+            }
+            if !bc_cur.is_empty() {
+                return Err(CoseError::Malformed(
+                    "unexpected trailing fields in BasicConstraints".into(),
+                ));
             }
         } else if oid.value == OID_KEY_USAGE {
-            let (ku_bits, _) = expect_tlv(octets.value, 0x03)?;
-            // BitString: first byte is unused-bit count, then MSB-first bit array.
-            // keyCertSign is bit 5 (0x04 in first content byte).
-            if ku_bits.value.len() >= 2 {
-                key_cert_sign = Some((ku_bits.value[1] & 0x04) != 0);
+            let (ku_bits, ku_trailing) = expect_tlv(octets.value, 0x03)?;
+            if !ku_trailing.is_empty() || ku_bits.value.is_empty() || ku_bits.value[0] > 7 {
+                return Err(CoseError::Malformed("invalid KeyUsage BIT STRING".into()));
             }
+            // BitString: first byte is unused-bit count, then MSB-first bit array.
+            // digitalSignature is bit 0 (0x80), keyCertSign is bit 5 (0x04) in first content byte.
+            if ku_bits.value.len() >= 2 {
+                out.digital_signature = Some((ku_bits.value[1] & 0x80) != 0);
+                out.key_cert_sign = Some((ku_bits.value[1] & 0x04) != 0);
+            }
+        } else if critical {
+            // RFC 5280 §4.2: reject certificates with unrecognized critical extensions.
+            return Err(CoseError::Malformed(
+                "unsupported critical X.509 extension".into(),
+            ));
         }
     }
-    Ok((is_ca, key_cert_sign))
+    Ok(out)
 }
 
 pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509Cert, CoseError> {
@@ -254,8 +328,13 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509Cert, CoseError> {
     }
     // serialNumber (INTEGER)
     let (_, cur) = expect_tlv(cur, 0x02)?;
-    // signature (AlgorithmIdentifier)
-    let (_, cur) = expect_tlv(cur, 0x30)?;
+    // signature (AlgorithmIdentifier) — RFC 5280 §4.1.1.2 MUST match Certificate.signatureAlgorithm
+    let (tbs_sig_alg_seq, cur) = expect_tlv(cur, 0x30)?;
+    if tbs_sig_alg_seq.raw != sig_alg_seq.raw {
+        return Err(CoseError::Malformed(
+            "tbsCertificate.signature does not match Certificate.signatureAlgorithm".into(),
+        ));
+    }
     // issuer (Name)
     let (issuer, cur) = expect_tlv(cur, 0x30)?;
     // validity (SEQUENCE { notBefore, notAfter })
@@ -270,17 +349,14 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509Cert, CoseError> {
     let (spki, mut cur) = expect_tlv(cur, 0x30)?;
     let spki_p256_uncompressed = parse_spki_p256(spki.value)?;
 
-    let mut is_ca = false;
-    let mut key_cert_sign = None;
+    let mut exts = ParsedExtensions::default();
     while !cur.is_empty() {
         let (field, next) = read_tlv(cur)?;
         cur = next;
         if field.tag == 0xa3 {
             // [3] EXPLICIT Extensions ::= SEQUENCE OF Extension
             let (exts_seq, _) = expect_tlv(field.value, 0x30)?;
-            let parsed = parse_extensions(exts_seq.value)?;
-            is_ca = parsed.0;
-            key_cert_sign = parsed.1;
+            exts = parse_extensions(exts_seq.value)?;
         }
     }
 
@@ -294,8 +370,10 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509Cert, CoseError> {
         not_before_unix,
         not_after_unix,
         spki_p256_uncompressed,
-        is_ca,
-        key_cert_sign,
+        is_ca: exts.is_ca,
+        path_len_constraint: exts.path_len_constraint,
+        key_cert_sign: exts.key_cert_sign,
+        digital_signature: exts.digital_signature,
     })
 }
 
@@ -371,8 +449,11 @@ pub fn verify_x5chain_and_extract_leaf_p256_jwk(
         .map(|d| parse_x509_der(d))
         .collect::<Result<_, _>>()?;
 
-    // Verify leaf certificate validity & P-256 key presence
+    // Verify leaf certificate validity, end-entity constraints, & P-256 key presence
     check_validity(&chain[0], now_unix_sec)?;
+    if chain[0].is_ca || chain[0].digital_signature == Some(false) {
+        return Err(CoseError::InvalidSignature);
+    }
     let leaf_point = chain[0].spki_p256_uncompressed.ok_or_else(|| {
         CoseError::UnsupportedAlg("leaf certificate public key is not P-256 EC".into())
     })?;
@@ -383,14 +464,28 @@ pub fn verify_x5chain_and_extract_leaf_p256_jwk(
         let current = &chain[idx];
         check_validity(current, now_unix_sec)?;
 
-        // If the current cert itself is in the trusted root store (exact DER match) and valid CA/leaf:
+        // If the current cert itself is in the trusted root store (exact DER match) and valid CA:
         if idx > 0 && roots.iter().any(|r| r.raw_der == current.raw_der) {
+            if !current.is_ca || current.key_cert_sign == Some(false) {
+                return Err(CoseError::InvalidSignature);
+            }
+            if let Some(max_len) = current.path_len_constraint
+                && ((idx - 1) as u32) > max_len
+            {
+                return Err(CoseError::InvalidSignature);
+            }
             anchored = true;
             break;
         }
         // Check if any trusted root directly signed `current`.
+        // There are `idx` intermediate CAs below this root (chain[1..=idx]).
         for root in &roots {
             if !root.is_ca || root.key_cert_sign == Some(false) {
+                continue;
+            }
+            if let Some(max_len) = root.path_len_constraint
+                && (idx as u32) > max_len
+            {
                 continue;
             }
             if current.issuer_der == root.subject_der
@@ -406,10 +501,16 @@ pub fn verify_x5chain_and_extract_leaf_p256_jwk(
         }
 
         // Otherwise verify against next intermediate in chain.
+        // `parent` is at chain[idx + 1], so there are `idx` intermediate CAs below `parent` (chain[1..=idx]).
         let Some(parent) = chain.get(idx + 1) else {
             break;
         };
         if !parent.is_ca || parent.key_cert_sign == Some(false) {
+            return Err(CoseError::InvalidSignature);
+        }
+        if let Some(max_len) = parent.path_len_constraint
+            && (idx as u32) > max_len
+        {
             return Err(CoseError::InvalidSignature);
         }
         if current.issuer_der != parent.subject_der {
@@ -1258,6 +1359,342 @@ mod tests {
         assert!(matches!(
             verify_cert_signature(&parsed_leaf, &parsed_rsa_parent),
             Err(CoseError::UnsupportedAlg(_))
+        ));
+    }
+
+    #[test]
+    fn pkix_hardening_enforces_pathlen_critical_exts_dup_oid_sigalg_and_leaf_usage() {
+        let root_kp = Es256SigningKeyPair::generate().unwrap();
+        let inter1_kp = Es256SigningKeyPair::generate().unwrap();
+        let inter2_kp = Es256SigningKeyPair::generate().unwrap();
+        let leaf_kp = Es256SigningKeyPair::generate().unwrap();
+        let now = ymd_hms_to_unix(2027, 6, 1, 0, 0, 0).unwrap();
+        let validity_utc = [
+            der_wrap(0x17, b"260101000000Z"),
+            der_wrap(0x17, b"300101000000Z"),
+        ]
+        .concat();
+        let v3 = der_wrap(0xa0, &der_wrap(0x02, &[0x02]));
+
+        let make_bc_ext = |is_ca: bool, path_len: Option<u8>| {
+            let mut inner = Vec::new();
+            if is_ca {
+                inner.extend_from_slice(&der_wrap(0x01, &[0xff]));
+            }
+            if let Some(pl) = path_len {
+                inner.extend_from_slice(&der_wrap(0x02, &[pl]));
+            }
+            der_wrap(
+                0x30,
+                &[
+                    der_wrap(0x06, OID_BASIC_CONSTRAINTS),
+                    der_wrap(0x01, &[0xff]),
+                    der_wrap(0x04, &der_wrap(0x30, &inner)),
+                ]
+                .concat(),
+            )
+        };
+        let make_ku_ext = |bits: u8| {
+            let ku_bits = der_wrap(0x03, &[0x00, bits]);
+            der_wrap(
+                0x30,
+                &[
+                    der_wrap(0x06, OID_KEY_USAGE),
+                    der_wrap(0x01, &[0xff]),
+                    der_wrap(0x04, &ku_bits),
+                ]
+                .concat(),
+            )
+        };
+
+        // 1. Root with pathLenConstraint = 0 allows Root -> Leaf, rejects Root -> Inter1 -> Leaf
+        let root_pl0 = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-PL0",
+            "Root-PL0",
+            &validity_utc,
+            spki_for_key(&root_kp),
+            Some(der_wrap(
+                0xa3,
+                &der_wrap(
+                    0x30,
+                    &[make_bc_ext(true, Some(0)), make_ku_ext(0x04)].concat(),
+                ),
+            )),
+            &root_kp,
+        );
+        let direct_leaf = issue_test_p256_x509_cert(
+            "Leaf-Direct",
+            "Root-PL0",
+            &leaf_kp,
+            &root_kp,
+            false,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        assert!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                std::slice::from_ref(&direct_leaf),
+                std::slice::from_ref(&root_pl0),
+                Some(now),
+            )
+            .is_ok()
+        );
+
+        let inter1_under_pl0 = issue_test_p256_x509_cert(
+            "Inter1",
+            "Root-PL0",
+            &inter1_kp,
+            &root_kp,
+            true,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let leaf_under_inter1 = issue_test_p256_x509_cert(
+            "Leaf-Inter1",
+            "Inter1",
+            &leaf_kp,
+            &inter1_kp,
+            false,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                &[leaf_under_inter1.clone(), inter1_under_pl0.clone()],
+                std::slice::from_ref(&root_pl0),
+                Some(now),
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+        // Even if root_pl0 is included in the chain itself, pathLenConstraint=0 still rejects Inter1
+        assert!(matches!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                &[leaf_under_inter1, inter1_under_pl0, root_pl0],
+                &[build_custom_cert(
+                    Some(&v3),
+                    OID_ECDSA_WITH_SHA256,
+                    "Root-PL0",
+                    "Root-PL0",
+                    &validity_utc,
+                    spki_for_key(&root_kp),
+                    Some(der_wrap(
+                        0xa3,
+                        &der_wrap(
+                            0x30,
+                            &[make_bc_ext(true, Some(0)), make_ku_ext(0x04)].concat()
+                        ),
+                    )),
+                    &root_kp,
+                )],
+                Some(now),
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        // 2. Intermediate with pathLenConstraint = 0 rejects deeper intermediate Inter2
+        let root_ok = issue_test_p256_x509_cert(
+            "Root-OK",
+            "Root-OK",
+            &root_kp,
+            &root_kp,
+            true,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let inter1_pl0 = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-OK",
+            "Inter1-PL0",
+            &validity_utc,
+            spki_for_key(&inter1_kp),
+            Some(der_wrap(
+                0xa3,
+                &der_wrap(
+                    0x30,
+                    &[make_bc_ext(true, Some(0)), make_ku_ext(0x04)].concat(),
+                ),
+            )),
+            &root_kp,
+        );
+        let inter2 = issue_test_p256_x509_cert(
+            "Inter2",
+            "Inter1-PL0",
+            &inter2_kp,
+            &inter1_kp,
+            true,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        let leaf_under_inter2 = issue_test_p256_x509_cert(
+            "Leaf-Inter2",
+            "Inter2",
+            &leaf_kp,
+            &inter2_kp,
+            false,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                &[leaf_under_inter2, inter2, inter1_pl0],
+                std::slice::from_ref(&root_ok),
+                Some(now),
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        // 3. Unrecognized critical extension is rejected; non-critical is accepted
+        let unknown_oid = &[0x55, 0x1d, 0x1e]; // NameConstraints (unsupported)
+        let crit_unknown_ext = der_wrap(
+            0x30,
+            &[
+                der_wrap(0x06, unknown_oid),
+                der_wrap(0x01, &[0xff]),
+                der_wrap(0x04, &der_wrap(0x30, &[])),
+            ]
+            .concat(),
+        );
+        let cert_with_crit_unknown = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-OK",
+            "Leaf-Crit",
+            &validity_utc,
+            spki_for_key(&leaf_kp),
+            Some(der_wrap(0xa3, &der_wrap(0x30, &crit_unknown_ext))),
+            &root_kp,
+        );
+        assert!(matches!(
+            parse_x509_der(&cert_with_crit_unknown),
+            Err(CoseError::Malformed(_))
+        ));
+
+        let noncrit_unknown_ext = der_wrap(
+            0x30,
+            &[
+                der_wrap(0x06, unknown_oid),
+                der_wrap(0x04, &der_wrap(0x30, &[])),
+            ]
+            .concat(),
+        );
+        let cert_with_noncrit_unknown = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-OK",
+            "Leaf-NonCrit",
+            &validity_utc,
+            spki_for_key(&leaf_kp),
+            Some(der_wrap(0xa3, &der_wrap(0x30, &noncrit_unknown_ext))),
+            &root_kp,
+        );
+        assert!(parse_x509_der(&cert_with_noncrit_unknown).is_ok());
+
+        // 4. Duplicate extension OID rejected
+        let dup_bc_exts = der_wrap(
+            0xa3,
+            &der_wrap(
+                0x30,
+                &[make_bc_ext(false, None), make_bc_ext(true, None)].concat(),
+            ),
+        );
+        let cert_dup_oid = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-OK",
+            "Leaf-Dup",
+            &validity_utc,
+            spki_for_key(&leaf_kp),
+            Some(dup_bc_exts),
+            &root_kp,
+        );
+        assert!(matches!(
+            parse_x509_der(&cert_dup_oid),
+            Err(CoseError::Malformed(_))
+        ));
+
+        // 5. Leaf with is_ca=true or missing digitalSignature KeyUsage rejected
+        let ca_leaf = issue_test_p256_x509_cert(
+            "CA-As-Leaf",
+            "Root-OK",
+            &leaf_kp,
+            &root_kp,
+            true,
+            "260101000000Z",
+            "300101000000Z",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                &[ca_leaf],
+                std::slice::from_ref(&root_ok),
+                Some(now),
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        let no_digsig_leaf = build_custom_cert(
+            Some(&v3),
+            OID_ECDSA_WITH_SHA256,
+            "Root-OK",
+            "Leaf-NoDigSig",
+            &validity_utc,
+            spki_for_key(&leaf_kp),
+            Some(der_wrap(
+                0xa3,
+                &der_wrap(
+                    0x30,
+                    &[make_bc_ext(false, None), make_ku_ext(0x04)].concat(),
+                ),
+            )),
+            &root_kp,
+        );
+        assert!(matches!(
+            verify_x5chain_and_extract_leaf_p256_jwk(
+                &[no_digsig_leaf],
+                std::slice::from_ref(&root_ok),
+                Some(now),
+            ),
+            Err(CoseError::InvalidSignature)
+        ));
+
+        // 6. tbsCertificate.signature != Certificate.signatureAlgorithm rejected
+        let tbs = der_wrap(
+            0x30,
+            &[
+                v3,
+                der_wrap(0x02, &[0x01]),
+                der_wrap(0x30, &der_wrap(0x06, OID_ECDSA_WITH_SHA256)),
+                der_name_cn("Root-OK"),
+                der_wrap(0x30, &validity_utc),
+                der_name_cn("Leaf-AlgMismatch"),
+                spki_for_key(&leaf_kp),
+            ]
+            .concat(),
+        );
+        let mismatched_outer_alg = der_wrap(
+            0x30,
+            &der_wrap(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]),
+        );
+        let raw_sig = root_kp.sign(&tbs).unwrap();
+        let sig_der = EcdsaSignature::from_slice(&raw_sig).unwrap().to_der();
+        let mut sig_bits = vec![0x00];
+        sig_bits.extend_from_slice(sig_der.as_bytes());
+        let mismatched_cert = der_wrap(
+            0x30,
+            &[tbs, mismatched_outer_alg, der_wrap(0x03, &sig_bits)].concat(),
+        );
+        assert!(matches!(
+            parse_x509_der(&mismatched_cert),
+            Err(CoseError::Malformed(_))
         ));
     }
 }
