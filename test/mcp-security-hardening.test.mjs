@@ -1038,3 +1038,11 @@ test('MCP allowed_recipients bypass blocked, send_deliver_document re-verifies c
     rmSync(outerDir, { recursive: true, force: true });
   }
 });
+
+test('profile-store rejects "." and ".." path traversal profile names', async () => {
+  const { agentDirPath, principalProfilePath } = await import('../mcp/profile-store.js');
+  for (const bad of ['.', '..', 'a..b', '.hidden', '../escape']) {
+    assert.throws(() => agentDirPath(bad, '/tmp/send-home'), /Invalid profile name/);
+    assert.throws(() => principalProfilePath(bad, '/tmp/send-home'), /Invalid profile name/);
+  }
+});
