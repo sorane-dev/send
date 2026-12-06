@@ -159,6 +159,7 @@ export function effectiveLifecycleState(
   policy: AgilityPolicy,
   families: readonly CryptoFamily[],
 ): LifecycleState {
+  if (families.length === 0) return 'denied';
   let acc: LifecycleState = 'preferred';
   for (const f of families) {
     acc = minLifecycleState(acc, policy.families[f] ?? 'denied');

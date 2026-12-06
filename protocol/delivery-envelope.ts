@@ -738,7 +738,7 @@ export async function sealDeliveryEnvelope(input: {
   requirePqcEncryption?: boolean;
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
-  await verifySignedManifest(input.recipientManifest, now);
+  await verifySignedManifest(input.recipientManifest, now, input.agilityPolicy);
   const selectedRecipients = selectRecipientKem(input.recipientManifest, input.agilityPolicy, input.requirePqcEncryption);
 
   const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
@@ -1062,7 +1062,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     if (!input.senderManifest) {
       throw new Error(`Sender manifest required to verify operational subkey ${sign1Kid}`);
     }
-    await verifySignedManifest(input.senderManifest, nowSec);
+    await verifySignedManifest(input.senderManifest, nowSec, input.agilityPolicy);
     if (input.senderManifest.subject_did !== senderDid) {
       throw new Error(`Sender manifest subject_did mismatch: expected ${senderDid}, got ${input.senderManifest.subject_did}`);
     }

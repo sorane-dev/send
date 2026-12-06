@@ -841,6 +841,7 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
 export async function verifySignedManifest(
   manifest: EndpointManifest,
   now = Math.floor(Date.now() / 1000),
+  agilityPolicy?: AgilityPolicy,
 ): Promise<EndpointManifest> {
   if (manifest.schema !== 'sorane.delivery.manifest.v2') {
     throw new Error('Invalid manifest schema');
@@ -848,7 +849,7 @@ export async function verifySignedManifest(
   if (!Number.isInteger(manifest.seq) || manifest.seq < 1) {
     throw new Error('Invalid manifest seq');
   }
-  if (manifest.expires_at <= now) {
+  if (!Number.isSafeInteger(manifest.expires_at) || manifest.expires_at <= now) {
     throw new Error('Manifest has expired');
   }
   if (!Array.isArray(manifest.encryption_keys) || manifest.encryption_keys.length === 0) {
@@ -856,7 +857,7 @@ export async function verifySignedManifest(
   }
   const rootPublicJwk = publicJwkFromDidJwk(manifest.subject_did);
   const { proof, ...body } = manifest;
-  const verified = await verifyCoseSign1(base64UrlDecodeBytes(proof), rootPublicJwk);
+  const verified = await verifyCoseSign1(base64UrlDecodeBytes(proof), rootPublicJwk, undefined, agilityPolicy);
   const expectedBytes = canonicalManifestPayloadBytes(body);
   if (
     verified.payload.length !== expectedBytes.length
@@ -865,7 +866,7 @@ export async function verifySignedManifest(
     throw new Error('Manifest payload mismatch');
   }
   if (manifest.successor !== undefined) {
-    await verifyKeySuccessionCert(manifest.successor);
+    await verifyKeySuccessionCert(manifest.successor, undefined, undefined, agilityPolicy);
     if (
       manifest.successor.old_did !== manifest.subject_did
       && manifest.successor.new_did !== manifest.subject_did
