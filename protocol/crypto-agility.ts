@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Full-Stack Cryptographic Agility & Crypto-Break Fire Drill module.
-// Runtime-neutral pure TypeScript (Browser DOM, Cloudflare Workers, Node.js 22).
+// Runtime-neutral pure TypeScript (Browser DOM, Cloudflare Workers, Node.js 26).
 // Matches:
 //   - docs/design/crypto-agility-and-fire-drill.md
 //   - docs/formal/delivery/DeliverySpec/CryptoAgility.lean

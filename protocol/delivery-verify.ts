@@ -2,6 +2,8 @@
 // Runtime-neutral verification module for Distributed Document Delivery v2.
 // Compatible with both Browser DOM and Cloudflare Workers TypeScript environments.
 
+import { base64UrlDecodeBytes, base64UrlEncodeBytes } from './base64url.js';
+export { base64UrlDecodeBytes, base64UrlEncodeBytes };
 import {
   COSE_ALG_AES_CAMELLIA_CASCADE,
   COSE_ALG_CAMELLIA_256_GCM,
@@ -13,6 +15,11 @@ import {
   type AgilityPolicy,
   type CryptoCapabilities,
 } from './crypto-agility.js';
+
+import {
+  COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65, canonicalPublicMlDsaJwk, verifyMlDsa65,
+  type MlDsaPublicJwk,
+} from './ml-dsa.js';
 
 export {
   COSE_ALG_AES_CAMELLIA_CASCADE,
@@ -73,7 +80,7 @@ export interface FnDsaPublicJwk {
   kid?: string;
 }
 
-export type DeliveryPublicJwk = P256PublicJwk | XWingPublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk;
+export type DeliveryPublicJwk = P256PublicJwk | XWingPublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk;
 
 export interface RelayEndpoint {
   priority: number;
@@ -167,6 +174,7 @@ export interface SubmissionPolicy {
   allow_delegated_agents?: boolean;
   require_human_countersign_for_agents?: boolean;
   blocked_agent_payload_kinds?: string[];
+  require_pqc_encryption?: boolean;
 }
 
 export interface EndpointManifest {
@@ -201,25 +209,7 @@ export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 
 const toBuffer = toArrayBuffer;
 
-export function base64UrlEncodeBytes(bytes: Uint8Array): string {
-  const CHUNK_SIZE = 0x8000;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
-    parts.push(String.fromCharCode(...slice));
-  }
-  return btoa(parts.join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
 
-export function base64UrlDecodeBytes(text: string): Uint8Array {
-  const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
-  const binary = atob(padded);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
 
 export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
   const total = chunks.reduce((sum, c) => sum + c.length, 0);
@@ -456,18 +446,24 @@ export function canonicalPublicJwk(jwk: Record<string, unknown>): DeliveryPublic
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) {
     return canonicalPublicSlhDsaJwk(jwk);
   }
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) {
+    return canonicalPublicMlDsaJwk(jwk);
+  }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) {
     return canonicalPublicFnDsaJwk(jwk);
   }
   throw new Error(`Unsupported JWK type/algorithm: kty=${String(jwk.kty)} alg=${String(jwk.alg ?? jwk.crv ?? '')}`);
 }
 
-export function canonicalPublicSigningJwk(jwk: Record<string, unknown>): P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk {
+export function canonicalPublicSigningJwk(jwk: Record<string, unknown>): P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk {
   if (jwk.kty === 'EC' && jwk.crv === 'P-256') {
     return canonicalPublicP256Jwk(jwk);
   }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) {
     return canonicalPublicSlhDsaJwk(jwk);
+  }
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) {
+    return canonicalPublicMlDsaJwk(jwk);
   }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) {
     return canonicalPublicFnDsaJwk(jwk);
@@ -481,7 +477,7 @@ export function didJwkFromPublicJwk(publicJwk: DeliveryPublicJwk | Record<string
   return `did:jwk:${base64UrlEncodeBytes(bytes)}`;
 }
 
-export function publicJwkFromDidJwk(did: string): P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk {
+export function publicJwkFromDidJwk(did: string): P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk {
   if (!did.startsWith('did:jwk:')) {
     throw new Error(`Unsupported DID method (expected did:jwk): ${did}`);
   }
@@ -537,6 +533,10 @@ const COSE_SIGN1_VERIFIERS = new Map<number, CoseSign1Verifier>([
     },
   ],
   [
+    COSE_ALG_ML_DSA_65,
+    { verify: (key, message, signature) => verifyMlDsa65(message, signature, key) },
+  ],
+  [
     COSE_ALG_FN_DSA_512,
     {
       async verify(signingPublicJwk, toBeSigned, signature) {
@@ -554,6 +554,8 @@ function signingAlgNameFromCoseAlg(alg: number): string | null {
       return SIGNING_ALG_ES256;
     case COSE_ALG_SLH_DSA_SHA2_128F:
       return SIGNING_ALG_SLH_DSA_SHA2_128F;
+    case COSE_ALG_ML_DSA_65:
+      return SIGNING_ALG_ML_DSA_65;
     case COSE_ALG_FN_DSA_512:
       return SIGNING_ALG_FN_DSA_512;
     default:
@@ -811,6 +813,9 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
               : {}),
             ...(manifest.submission_policy.blocked_agent_payload_kinds !== undefined
               ? { blocked_agent_payload_kinds: manifest.submission_policy.blocked_agent_payload_kinds }
+              : {}),
+            ...(typeof manifest.submission_policy.require_pqc_encryption === 'boolean'
+              ? { require_pqc_encryption: manifest.submission_policy.require_pqc_encryption }
               : {}),
           },
         }

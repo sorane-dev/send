@@ -8,12 +8,16 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  fsyncSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -34,6 +38,7 @@ import type {
   DeliverySigningPublicJwk,
   EndpointManifest,
   RelayEndpoint,
+  SealedDeliveryEnvelope,
 } from '../protocol/delivery-envelope.js';
 import type {
   EphemeralP256JweKeyPair,
@@ -106,6 +111,19 @@ export interface DeliveryDraftRecord {
   payload: Record<string, unknown>;
   requires_human_approval: boolean;
   approval?: ApprovalAttestation;
+}
+
+export interface PreparedDraftEnvelope {
+  envelopeId: string;
+  envelope: string;
+  envelopeBytes: number;
+  selectedSuite: SealedDeliveryEnvelope['selectedSuite'];
+  manifestSeq: number;
+  manifestDigest: string;
+  delegationDigest: string;
+  draftDigest: string;
+  relayUrl: string;
+  taskId: string | null;
 }
 
 export interface IsolatedOid4vpSessionRecord {
@@ -295,6 +313,57 @@ export function loadDraft(
     throw new Error(`Draft not found: ${draftId}`);
   }
   return JSON.parse(readFileSync(path, 'utf8')) as DeliveryDraftRecord;
+}
+
+export function loadPreparedDraftEnvelope(
+  agentName: string,
+  draftId: string,
+  baseDir: string,
+): PreparedDraftEnvelope | undefined {
+  const path = `${agentDraftPath(agentName, draftId, baseDir)}.outbox`;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as PreparedDraftEnvelope;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+/** Atomically select one ciphertext for this draft before any process submits it. */
+export function prepareDraftEnvelope(
+  agentName: string,
+  draftId: string,
+  candidate: PreparedDraftEnvelope,
+  baseDir: string,
+): PreparedDraftEnvelope {
+  const path = `${agentDraftPath(agentName, draftId, baseDir)}.outbox`;
+  const tempPath = `${path}.${randomUUID()}.tmp`;
+  const fd = openSync(tempPath, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(candidate));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tempPath, path);
+      const directory = openSync(dirname(path), 'r');
+      try {
+        fsyncSync(directory);
+      } finally {
+        closeSync(directory);
+      }
+      return candidate;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const winner = loadPreparedDraftEnvelope(agentName, draftId, baseDir);
+      if (!winner) throw new Error('Prepared draft envelope is unavailable');
+      return winner;
+    }
+  } finally {
+    unlinkSync(tempPath);
+  }
 }
 
 export function saveOid4vpSession(

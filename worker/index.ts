@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { DurableObject } from 'cloudflare:workers';
+import { deliveryApiRateLimitScope } from './api-rate-limit';
 import { configureCustomStorage, maintainCustomUpload, storageMaintenanceAt, type StorageRecordStore } from './custom-storage';
 import {
   MAX_COSE_BINARY_BYTES,
@@ -1210,12 +1211,13 @@ export default {
       return Response.json({ error: 'not_found' }, { status: 404, headers: { 'cache-control': 'no-store' } });
     }
 
-    if ((pathname === '/api/delivery/v1/challenge' && request.method === 'GET')
-      || (pathname === '/api/delivery/v1/submit' && request.method === 'POST')
-      || (pathname === '/api/delivery/v1/oauth/github/exchange' && request.method === 'POST')
-      || (pathname === '/api/delivery/v1/oauth/github/refresh' && request.method === 'POST')) {
+    const rateLimitScope = deliveryApiRateLimitScope(request.method, pathname);
+    if (rateLimitScope) {
       const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ip));
+      const digest = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(`${rateLimitScope}:${ip}`),
+      );
       const bytes = new Uint8Array(digest);
       const client = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
       const limiter = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName(`write-limit:${bytes[0] % 16}`));

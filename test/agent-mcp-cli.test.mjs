@@ -137,6 +137,9 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     const resolved = parseToolText(resolveResp);
     assert.equal(resolved.did, principalDid);
     assert.equal(resolved.tofu_status, 'new');
+    assert.equal(resolved.preflight.selected_kem, 'X-Wing');
+    assert.equal(resolved.preflight.requires_human_approval, true);
+    assert.deepEqual(resolved.preflight.blocking_reasons, []);
 
     // Anti-misdelivery: mismatched markdown frontmatter recipient_did must fail
     const misdeliveryResp = await mcp.handleMessage({
@@ -246,6 +249,19 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     const acked = parseToolText(ackResp);
     assert.equal(acked.removed, 1);
     assert.equal(acked.agent_recipient_receipt.credentialSubject.receipt_level, 'agent_intake');
+
+    // A restarted MCP process retries with the persisted ciphertext. ACK stays effective.
+    const restarted = createSendMcpHandler({ profileName: 'worker-bot', baseDir: workDir, fetchImpl: callRelay });
+    const afterAck = parseToolText(await restarted.handleMessage({
+      jsonrpc: '2.0', id: 181, method: 'tools/call',
+      params: { name: 'send_deliver_document', arguments: { draft_id: draft.draft_id, task_id: 'task-e2e-1' } },
+    }));
+    assert.equal(afterAck.envelope_id, delivered.envelope_id);
+    assert.deepEqual(afterAck.submission_receipt, delivered.submission_receipt);
+    assert.deepEqual(parseToolText(await restarted.handleMessage({
+      jsonrpc: '2.0', id: 182, method: 'tools/call',
+      params: { name: 'send_list_inbox', arguments: {} },
+    })).items, []);
 
     // Export complete audit bundle & verify via MCP tool and CLI
     const bundleResp = await mcp.handleMessage({

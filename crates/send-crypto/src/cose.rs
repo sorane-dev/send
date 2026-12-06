@@ -822,6 +822,14 @@ fn seal_delivery_envelope_inner(
     let target_keys = if !xwing_keys.is_empty() {
         xwing_keys
     } else {
+        if recipient_manifest
+            .submission_policy
+            .as_ref()
+            .and_then(|policy| policy.require_pqc_encryption)
+            == Some(true)
+        {
+            return Err(CoseError::UnsupportedAlg("pqc_encryption_required".into()));
+        }
         active_keys
             .into_iter()
             .filter(|k| k.alg == "ECDH-ES+HKDF-256")
@@ -1049,6 +1057,38 @@ pub fn open_delivery_envelope(
     .envelope)
 }
 
+fn uses_only_pqc_wraps(recipients: &[Value]) -> bool {
+    !recipients.is_empty()
+        && recipients.iter().all(|recipient| {
+            let Value::Array(fields) = recipient else {
+                return false;
+            };
+            let [Value::Bytes(protected), _, _] = fields.as_slice() else {
+                return false;
+            };
+            let Ok(Value::Map(header)) = decode_cbor_exact(protected) else {
+                return false;
+            };
+            header.iter().any(|(key, value)| {
+                key == &Value::Integer(1.into()) && value == &Value::Integer(COSE_ALG_XWING.into())
+            })
+        })
+}
+
+/// Inspect outer recipient headers. The recipient still verifies and decrypts the envelope.
+pub fn has_only_pqc_recipient_wraps(cose_bytes: &[u8]) -> bool {
+    let Ok(Value::Tag(COSE_ENCRYPT_TAG, boxed)) = decode_cbor_exact(cose_bytes) else {
+        return false;
+    };
+    let Value::Array(fields) = *boxed else {
+        return false;
+    };
+    let [_, _, _, Value::Array(recipients)] = fields.as_slice() else {
+        return false;
+    };
+    uses_only_pqc_wraps(recipients)
+}
+
 pub fn open_delivery_envelope_with_manifest(
     cose_bytes: &[u8],
     recipient_keys: &[&EncryptionPrivateKey],
@@ -1077,6 +1117,14 @@ pub fn open_delivery_envelope_with_manifest(
         Value::Array(r) => r,
         _ => return Err(CoseError::Malformed("invalid recipients".into())),
     };
+    if opts
+        .recipient_submission_policy
+        .and_then(|policy| policy.require_pqc_encryption)
+        == Some(true)
+        && !uses_only_pqc_wraps(&recipients)
+    {
+        return Err(CoseError::UnsupportedAlg("pqc_encryption_required".into()));
+    }
     let ciphertext = match arr.pop().unwrap() {
         Value::Bytes(b) => b,
         _ => return Err(CoseError::Malformed("invalid ciphertext".into())),

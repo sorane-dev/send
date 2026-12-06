@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Zero-dependency Node.js 22 container server for Distributed Document Delivery v2
+// Zero-dependency Node.js 26 container server for Distributed Document Delivery v2
 // (Cloud Run, AWS ECS/Fargate, Azure Container Apps, OCI, Sakura, or on-prem Docker).
 // Supports immutable stateless KVS mode (Firestore + S3/GCS ObjectStore) and local node:sqlite dev mode.
 
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { deliveryApiRateLimitScope } from '../../worker/api-rate-limit.js';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import {
   DEFAULT_DELIVERY_TTL_MS,
@@ -724,25 +726,24 @@ export function createSqliteReceiptStore(dbPathOrConn) {
   };
 }
 
-function resolveRequestOrigin(req, port, env, options) {
+function resolveConfiguredRelayOrigin(env, options) {
   const configuredPublic = options.relayPublicUrl ?? env.RELAY_PUBLIC_URL;
-  if (typeof configuredPublic === 'string' && configuredPublic.trim()) {
-    try {
-      return new URL(configuredPublic.trim()).origin;
-    } catch {
-      // Fall back to request headers below
-    }
+  if (typeof configuredPublic !== 'string' || !configuredPublic.trim()) {
+    return undefined;
   }
-  const trustProxy = options.trustProxy ?? (String(env.TRUST_PROXY ?? '').toLowerCase() === 'true');
-  const forwardedProto = trustProxy && typeof req.headers['x-forwarded-proto'] === 'string'
-    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
-    : '';
-  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : 'http';
-  const forwardedHost = trustProxy && typeof req.headers['x-forwarded-host'] === 'string'
-    ? req.headers['x-forwarded-host'].split(',')[0].trim()
-    : '';
-  const host = forwardedHost || req.headers.host || `127.0.0.1:${port}`;
-  return `${proto}://${host}`;
+  let parsed;
+  try {
+    parsed = new URL(configuredPublic.trim());
+  } catch {
+    throw new Error('RELAY_PUBLIC_URL must be an absolute URL');
+  }
+  const localHttp = parsed.protocol === 'http:'
+    && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]');
+  if ((parsed.protocol !== 'https:' && !localHttp)
+    || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('RELAY_PUBLIC_URL must be HTTPS (or loopback HTTP) without credentials, query, or fragment');
+  }
+  return parsed.origin;
 }
 
 function resolveClientKey(req, trustProxy) {
@@ -752,7 +753,7 @@ function resolveClientKey(req, trustProxy) {
       .map((s) => s.trim())
       .filter(Boolean);
     const rightmost = parts[parts.length - 1];
-    if (rightmost) return rightmost;
+    if (rightmost && isIP(rightmost) !== 0) return rightmost;
   }
   return req.socket?.remoteAddress ?? 'unknown';
 }
@@ -763,6 +764,7 @@ export function startContainerServer(options = {}) {
   const trustProxy = options.trustProxy ?? (String(env.TRUST_PROXY ?? '').toLowerCase() === 'true');
   const maintenanceAuthToken = options.maintenanceAuthToken ?? (typeof env.MAINTENANCE_AUTH_TOKEN === 'string' && env.MAINTENANCE_AUTH_TOKEN.trim() ? env.MAINTENANCE_AUTH_TOKEN.trim() : undefined);
   const rateLimitPerMin = options.rateLimitPerMin ?? (Number(env.RATE_LIMIT_PER_MIN ?? 0) || 0);
+  const configuredRelayOrigin = resolveConfiguredRelayOrigin(env, options);
 
   const explicitBackend = String(options.storageBackend ?? env.STORAGE_BACKEND ?? '').trim().toLowerCase();
   const autoDetect = !options.dbPath && (!explicitBackend || explicitBackend === 'kvs');
@@ -1076,7 +1078,9 @@ export function startContainerServer(options = {}) {
   }
 
   const server = createServer(async (req, res) => {
-    const origin = resolveRequestOrigin(req, port, env, options);
+    const address = server.address();
+    const localPort = typeof address === 'object' && address ? address.port : port;
+    const origin = configuredRelayOrigin ?? `http://127.0.0.1:${localPort}`;
     const reqPath = req.url ?? '/';
     const url = `${origin}${reqPath}`;
 
@@ -1118,15 +1122,13 @@ export function startContainerServer(options = {}) {
 
     try {
       const parsedPathname = new URL(url).pathname;
+      const rateLimitScope = deliveryApiRateLimitScope(req.method ?? 'GET', parsedPathname);
       if (
         rateLimitPerMin > 0
         && rateLimiter
-        && ((parsedPathname === '/api/delivery/v1/challenge' && req.method === 'GET')
-          || (parsedPathname === '/api/delivery/v1/submit' && req.method === 'POST')
-          || (parsedPathname === '/api/delivery/v1/oauth/github/exchange' && req.method === 'POST')
-          || (parsedPathname === '/api/delivery/v1/oauth/github/refresh' && req.method === 'POST'))
+        && rateLimitScope
       ) {
-        const clientKey = resolveClientKey(req, trustProxy);
+        const clientKey = `${rateLimitScope}:${resolveClientKey(req, trustProxy)}`;
         const now = options.nowMs ? options.nowMs() : Date.now();
         if (!await rateLimiter.admit(clientKey, rateLimitPerMin, now)) {
           res.writeHead(429, {

@@ -28,6 +28,6 @@ AI 画面には現在の推論先を表示する。クラウド推論には、�
 
 ## GitHub 認証と公開別名
 
-Web アプリは PKCE を用いて GitHub App OAuth を開始し、コールバックの `state` を照合する。[Worker の OAuth ハンドラー](../../worker/github-oauth.ts) は、配備時に設定した GitHub App のクライアント ID とシークレットを使ってコードを交換する。`GITHUB_APP_ALLOWED_REDIRECT_URIS` でコールバック URL を制限できる。ブラウザーは推論セッションをメモリに保持し、GitHub Models に直接リクエストする。リレーにはトークンの永続ストアを設けない。
+Web アプリは PKCE を用いて GitHub App OAuth を開始し、コールバックの `state` を照合する。[Worker の OAuth ハンドラー](../../worker/github-oauth.ts) は、配備時に設定した GitHub App のクライアント ID とシークレットを使ってコードを交換する。運用者は許可するコールバック URL を `GITHUB_APP_ALLOWED_REDIRECT_URIS` に完全一致で設定しなければならず、未設定または空の場合はコード交換を拒否する。ブラウザーは推論セッションをメモリに保持し、GitHub Models に直接リクエストする。リレーにはトークンの永続ストアを設けない。
 
 公開別名 `github:<login>` を登録するには、ウォレットから別途操作する。GitHub アカウントを確認した上で、現在の署名付き Manifest に別名を紐づける。信頼モデルは [DID 名前解決の設計](did-name-resolution-ja.md) を参照。

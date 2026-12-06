@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Zero-dependency Model Context Protocol (MCP) Server for soraneSend.
 // Enforces Profile E AgentDelegationCredential scopes dynamically at tools/list
@@ -9,6 +10,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import {
   computeDelegationDigest,
   matchesAllowedRecipient,
@@ -24,6 +26,7 @@ import {
 } from '../protocol/agent-delegation.js';
 import {
   DEFAULT_BLOB_CHUNK_SIZE,
+  RecipientEncryptionPolicyError,
   assertRecipientMatches,
   decryptBlobBytes,
   encryptBlobChunks,
@@ -31,6 +34,7 @@ import {
   keyHashFromDid,
   openDeliveryEnvelope,
   sealDeliveryEnvelope,
+  selectRecipientEncryptionAlgorithm,
   verifySignedManifest,
   type DeliveryBlobRef,
   type EndpointManifest,
@@ -41,6 +45,7 @@ import {
   toArrayBuffer,
 } from '../protocol/cose-envelope.js';
 import {
+  canonicalManifestPayloadBytes,
   canonicalPublicP256Jwk,
   type P256PublicJwk,
 } from '../protocol/delivery-verify.js';
@@ -80,8 +85,10 @@ import {
   loadAgentProfile,
   loadDraft,
   loadOid4vpSession,
+  loadPreparedDraftEnvelope,
   loadTofuContacts,
   pinOrVerifyTofuContact,
+  prepareDraftEnvelope,
   readAuditEntries,
   saveDraft,
   saveIsolatedPiiRecord,
@@ -178,7 +185,10 @@ interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_PROTOCOL_VERSION = '2025-03-26';
+const MCP_PROTOCOL_VERSION = '2026-07-28';
+const LEGACY_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const MCP_VERSIONS = [MCP_PROTOCOL_VERSION, ...LEGACY_MCP_VERSIONS];
+const MCP_VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const SERVER_INFO = { name: 'sorane-send-mcp', version: '0.1.0' };
 
 const ALL_TOOLS: McpToolDef[] = [
@@ -196,6 +206,8 @@ const ALL_TOOLS: McpToolDef[] = [
       properties: {
         alias_or_key_hash: { type: 'string', description: 'Normalized AliasKey or 64-char hex key_hash' },
         relay_url: { type: 'string', description: 'Optional override relay base URL' },
+        payload_kind: { type: 'string', description: 'Check delivery policy for this payload kind' },
+        require_pqc: { type: 'boolean', description: 'Require post-quantum envelope encryption' },
       },
       additionalProperties: false,
     },
@@ -237,6 +249,7 @@ const ALL_TOOLS: McpToolDef[] = [
       properties: {
         recipient_did: { type: 'string' },
         recipient_alias: { type: 'string' },
+        require_pqc: { type: 'boolean', description: 'Refuse delivery of this draft without post-quantum encryption' },
         doc_id: { type: 'string' },
         kind: { type: 'string' },
         text: { type: 'string' },
@@ -719,10 +732,57 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
   const jsonToolResult = (data: unknown, isError = false) => ({
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+    ...(data && typeof data === 'object' && !Array.isArray(data) ? { structuredContent: data } : {}),
     ...(isError ? { isError: true } : {}),
   });
 
   let executionQueue: Promise<unknown> = Promise.resolve();
+
+  const recipientPreflight = async (
+    ctx: Awaited<ReturnType<typeof loadContext>>,
+    did: string,
+    manifest: EndpointManifest | undefined,
+    args: Record<string, unknown>,
+  ) => {
+    const reasons: string[] = [];
+    const kind = typeof args.payload_kind === 'string' ? args.payload_kind.trim() : undefined;
+    const tofu = await getVerifiedRecipientTofuInfo(ctx.profile.name, did);
+    const policy = manifest?.submission_policy;
+    const pqcRequired = args.require_pqc === true || policy?.require_pqc_encryption === true;
+    let selectedKem: string | null = null;
+    if (!ctx.activeScopes.has('envelope:send')) reasons.push('missing_send_scope');
+    if (!matchesAllowedRecipient(did, [tofu.keyHash, ...tofu.verifiedAliases], ctx.constraints?.allowed_recipients)) {
+      reasons.push('recipient_not_allowed_by_delegation');
+    }
+    if (kind && ctx.constraints?.allowed_payload_kinds?.length && !ctx.constraints.allowed_payload_kinds.includes(kind)) {
+      reasons.push('payload_kind_not_allowed');
+    }
+    if (policy?.allow_delegated_agents === false) reasons.push('recipient_disallows_delegated_agents');
+    if (kind && policy?.blocked_agent_payload_kinds?.includes(kind)) reasons.push('recipient_blocks_payload_kind');
+    if (!manifest) reasons.push('manifest_unavailable');
+    else {
+      try {
+        selectedKem = selectRecipientEncryptionAlgorithm(manifest, pqcRequired);
+      } catch (err) {
+        if (!(err instanceof RecipientEncryptionPolicyError)) throw err;
+        reasons.push(err.code);
+      }
+    }
+    if (policy?.require_oid4vp) reasons.push('oid4vp_required');
+    if (policy?.pow_difficulty) reasons.push('proof_of_work_required');
+    const requiresApproval = Boolean(policy?.require_human_countersign_for_agents
+      || ctx.constraints?.require_human_countersign_for?.includes('envelope:send'));
+    return {
+      manifest_seq: manifest?.seq ?? null,
+      manifest_expires_at: manifest?.expires_at ?? null,
+      payload_kind: kind ?? null,
+      delegated_payload_kinds: ctx.constraints?.allowed_payload_kinds ?? null,
+      selected_kem: selectedKem,
+      pqc_required: pqcRequired,
+      requires_human_approval: requiresApproval,
+      blocking_reasons: reasons,
+    };
+  };
 
   const handleMessageInner = async (req: JsonRpcRequest): Promise<JsonRpcResponse | null> => {
       const id = req.id ?? null;
@@ -736,12 +796,27 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           return { jsonrpc: '2.0', id, result: {} };
         }
 
-        if (req.method === 'initialize') {
+        if (req.method === 'server/discover') {
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              protocolVersion: MCP_PROTOCOL_VERSION,
+              supportedVersions: MCP_VERSIONS,
+              capabilities: { tools: {}, resources: {}, prompts: {} },
+              _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
+            },
+          };
+        }
+
+        if (req.method === 'initialize') {
+          const requested = req.params?.protocolVersion;
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: typeof requested === 'string' && LEGACY_MCP_VERSIONS.includes(requested)
+                ? requested
+                : LEGACY_MCP_VERSIONS[0],
               capabilities: {
                 tools: { listChanged: false },
                 resources: { subscribe: false, listChanged: false },
@@ -1006,6 +1081,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   trust_level: 'self_asserted',
                   tofu_status: pinned.status,
                   submission_policy: manifest.submission_policy ?? null,
+                  preflight: await recipientPreflight(ctx, manifest.subject_did, manifest, args),
                   relays: manifest.relays,
                 }),
               };
@@ -1064,6 +1140,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 verified_name: resolved.verified_name ?? null,
                 tofu_status: pinned.status,
                 submission_policy: resolved.manifest?.submission_policy ?? null,
+                preflight: await recipientPreflight(ctx, resolved.did, resolved.manifest, args),
                 relays: resolved.manifest?.relays ?? [],
               }),
             };
@@ -1143,23 +1220,25 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
             // Attempt opening with sender manifest fetched on demand if subkey-signed
             const principalDid = ctx.profile.principalDid!;
+            const contacts = loadTofuContacts(ctx.profile.name, baseDir);
+            const selfHash = await keyHashFromDid(principalDid);
+            const pinned = Object.values(contacts).flatMap((contact) =>
+              contact.did === principalDid && contact.key_hash === selfHash && contact.manifest ? [contact.manifest] : [],
+            ).sort((a, b) => b.seq - a.seq)[0];
+            const fetched = await fetchManifestByKeyHash(relayUrl, selfHash).catch(() => undefined);
+            const local = fetched && (!pinned || fetched.seq >= pinned.seq) ? fetched : pinned;
             let opened;
             try {
               opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                 recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                 recipientDid: principalDid,
+                recipientSubmissionPolicy: local?.submission_policy,
                 nowMs: getNowMs(),
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (msg.includes('Sender manifest required')) {
-                const contacts = loadTofuContacts(ctx.profile.name, baseDir);
-                const candidateManifests: EndpointManifest[] = [];
-                try {
-                  candidateManifests.push(await fetchManifestByKeyHash(relayUrl, await keyHashFromDid(principalDid)));
-                } catch {
-                  // ignore
-                }
+                const candidateManifests: EndpointManifest[] = local ? [local] : [];
                 for (const c of Object.values(contacts)) {
                   if (c.manifest) candidateManifests.push(c.manifest);
                   else {
@@ -1176,6 +1255,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                     opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                       recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                       recipientDid: principalDid,
+                      recipientSubmissionPolicy: local?.submission_policy,
                       senderManifest: sm,
                       nowMs: getNowMs(),
                     });
@@ -1319,6 +1399,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               : tofuInfo.verifiedAliases[0];
             const payload: Record<string, unknown> = {
               kind,
+              ...(args.require_pqc === true ? { require_pqc: true } : {}),
               ...(typeof args.text === 'string' ? { text: args.text } : {}),
               ...(typeof args.filename === 'string' ? { filename: args.filename } : {}),
               ...(attachedBlobRef ? { blob_ref: attachedBlobRef } : {}),
@@ -1513,11 +1594,33 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const relayUrl = primaryRelayUrl(ctx.profile);
             const recipientBucket = tofuInfo.keyHash;
             const recipientManifest = await fetchManifestByKeyHash(relayUrl, recipientBucket);
+            const pinnedContacts = Object.values(loadTofuContacts(ctx.profile.name, baseDir));
+            if (pinnedContacts.some((contact) => contact.did === draft.recipient_did
+              && (contact.manifest?.seq ?? 0) > recipientManifest.seq)) {
+              return { jsonrpc: '2.0', id, result: jsonToolResult({ error_code: 'recipient_manifest_rollback' }, true) };
+            }
+            const preflight = await recipientPreflight(ctx, draft.recipient_did, recipientManifest, {
+              payload_kind: draftKind,
+              require_pqc: draft.payload.require_pqc,
+            });
+            if (preflight.blocking_reasons.length) {
+              await appendAuditEntry(ctx.profile, {
+                action: 'policy_denied',
+                recipientDid: draft.recipient_did,
+                docId: draft.doc_id,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: preflight.blocking_reasons.join(', '),
+              }, baseDir);
+              return {
+                jsonrpc: '2.0', id,
+                result: jsonToolResult({ error_code: preflight.blocking_reasons[0], preflight }, true),
+              };
+            }
 
             const needsHumanApproval = Boolean(
               draft.requires_human_approval
-              || ctx.constraints?.require_human_countersign_for?.includes('envelope:send')
-              || recipientManifest.submission_policy?.require_human_countersign_for_agents,
+              || preflight.requires_human_approval,
             );
 
             if (needsHumanApproval) {
@@ -1579,22 +1682,51 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               ...(approval ? { human_approval: approval } : {}),
             };
 
-            const sealed = await sealDeliveryEnvelope({
-              senderPrivateJwk: ctx.profile.signingPrivateJwk,
-              senderPublicJwk: ctx.profile.signingPublicJwk,
-              senderDid: ctx.profile.principalDid!,
-              senderSigningKeyId: `${ctx.profile.principalDid!}${ctx.profile.signingKeyId!}`,
-              recipientManifest,
-              docId: draft.doc_id,
-              contentType: draft.content_type,
-              payload: { ...draft.payload, doc_sha256: computedDocSha256, act },
-              now: Math.floor(nowMs / 1000),
-            });
+            const { proof: _proof, ...manifestBody } = recipientManifest;
+            const manifestDigest = await sha256HexBytes(canonicalManifestPayloadBytes(manifestBody));
+            let sealed = loadPreparedDraftEnvelope(ctx.profile.name, draftId, baseDir);
+            if (!sealed) {
+              const candidate = await sealDeliveryEnvelope({
+                senderPrivateJwk: ctx.profile.signingPrivateJwk,
+                senderPublicJwk: ctx.profile.signingPublicJwk,
+                senderDid: ctx.profile.principalDid!,
+                senderSigningKeyId: `${ctx.profile.principalDid!}${ctx.profile.signingKeyId!}`,
+                recipientManifest,
+                docId: draft.doc_id,
+                contentType: draft.content_type,
+                payload: { ...draft.payload, doc_sha256: computedDocSha256, act },
+                requirePqcEncryption: preflight.pqc_required,
+                now: Math.floor(nowMs / 1000),
+              });
+              sealed = prepareDraftEnvelope(ctx.profile.name, draftId, {
+                envelopeId: candidate.envelopeId,
+                envelope: candidate.envelope,
+                envelopeBytes: candidate.bytes.byteLength,
+                selectedSuite: candidate.selectedSuite,
+                manifestSeq: recipientManifest.seq,
+                manifestDigest,
+                delegationDigest: ctx.delegationDigest!,
+                draftDigest: computedDocSha256,
+                relayUrl,
+                taskId: taskId ?? null,
+              }, baseDir);
+            }
+            if (sealed.manifestSeq !== recipientManifest.seq || sealed.manifestDigest !== manifestDigest || sealed.relayUrl !== relayUrl
+              || sealed.delegationDigest !== ctx.delegationDigest || sealed.draftDigest !== computedDocSha256
+              || sealed.taskId !== (taskId ?? null) || sealed.selectedSuite?.kem !== preflight.selected_kem) {
+              return {
+                jsonrpc: '2.0', id,
+                result: jsonToolResult({
+                  error_code: 'prepared_delivery_context_changed',
+                  envelope_id: sealed.envelopeId,
+                }, true),
+              };
+            }
 
             // Re-verify max_envelope_bytes BEFORE transmitting to relay
             if (
               ctx.constraints?.max_envelope_bytes !== undefined
-              && sealed.bytes.byteLength > ctx.constraints.max_envelope_bytes
+              && sealed.envelopeBytes > ctx.constraints.max_envelope_bytes
             ) {
               await appendAuditEntry(
                 ctx.profile,
@@ -1604,7 +1736,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   recipientDid: draft.recipient_did,
                   delegationDigest: ctx.delegationDigest,
                   taskId,
-                  detail: `Delivery blocked: sealed envelope (${sealed.bytes.byteLength} bytes) exceeds max_envelope_bytes (${ctx.constraints.max_envelope_bytes})`,
+                  detail: `Delivery blocked: sealed envelope (${sealed.envelopeBytes} bytes) exceeds max_envelope_bytes (${ctx.constraints.max_envelope_bytes})`,
                 },
                 baseDir,
               );
@@ -1614,7 +1746,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 result: jsonToolResult(
                   {
                     error_code: 'envelope_size_exceeds_delegation_limit',
-                    envelope_bytes: sealed.bytes.byteLength,
+                    envelope_bytes: sealed.envelopeBytes,
                     max_envelope_bytes: ctx.constraints.max_envelope_bytes,
                   },
                   true,
@@ -1665,6 +1797,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 doc_id: draft.doc_id,
                 doc_sha256: computedDocSha256,
                 human_approved: Boolean(approval),
+                encryption: sealed.selectedSuite,
                 submission_receipt: submitJson.submission_receipt ?? null,
                 audit_seq: auditEntry.seq,
               }),
@@ -2724,11 +2857,32 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
   return {
     handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-      const next = executionQueue.then(() => handleMessageInner(req));
-      executionQueue = next.then(
-        () => undefined,
-        () => undefined,
-      );
+      if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+        return Promise.resolve({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } });
+      }
+      const meta = req.params?._meta as Record<string, unknown> | undefined;
+      const version = meta?.[MCP_VERSION_META];
+      if (version !== undefined && version !== MCP_PROTOCOL_VERSION) {
+        return Promise.resolve({
+          jsonrpc: '2.0', id: req.id ?? null,
+          error: {
+            code: -32022, message: 'Unsupported protocol version',
+            data: { supported: MCP_VERSIONS, requested: version },
+          },
+        });
+      }
+      const next = executionQueue.then(async () => {
+        const response = await handleMessageInner(req);
+        if (response?.result && (version === MCP_PROTOCOL_VERSION || req.method === 'server/discover')) {
+          return { ...response, result: { ...response.result, resultType: 'complete' } };
+        }
+        if (response?.result && typeof response.result === 'object' && 'structuredContent' in response.result) {
+          const { structuredContent: _structuredContent, ...result } = response.result;
+          return { ...response, result };
+        }
+        return response;
+      });
+      executionQueue = next.then(() => undefined, () => undefined);
       return next;
     },
   };
@@ -2772,7 +2926,7 @@ export function runStdioMcpServer(options: SendMcpOptions): void {
 }
 
 // Allow direct execution: node mcp/server.js --profile <name>
-if (process.argv[1] && process.argv[1].endsWith('/server.js')) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const idx = process.argv.indexOf('--profile');
   const profileName = idx >= 0 ? process.argv[idx + 1] : process.env.SORANE_SEND_AGENT_PROFILE;
   if (!profileName) {

@@ -26,13 +26,14 @@ send の利用者は、自分のアカウントに複数の非公開 S3 互換�
 
 - `GET /api/delivery/v1/storage/buckets` は自分の登録先と既定を返す。`POST` で登録し、`PATCH` で `storage_id` を既定に設定する。既定を解除するときは `null` を渡す。`DELETE` で新規送信への利用を停止する。停止後も既存 Blob の取得と削除に必要な設定を保持する。1アカウントに最大32登録を保持する。
 - TypeScript の `requestStorageBuckets` で登録先を管理する。`sealAndDeliverDocumentAuto` の `storageBucketId` で登録先を指定する。`"default"` はリレー上の既定先を使う指定。外部ストレージへの転送はマルチパートを使う。
-- Node リレーと Worker で `S3_CUSTOM_STORAGE_KEY` にランダムな32バイト鍵の base64url 表現を秘密として設定すると、利用者別ストレージを有効にできる。`S3_CUSTOM_ENDPOINTS` は運用側が信頼する HTTPS オリジンのカンマ区切り。`S3_CUSTOM_VERIFIED_10GB_BUCKETS` は確認済みの `https://endpoint.example/bucket` のカンマ区切り。鍵の更新時は既存資格情報を再暗号化する移行が必要。
+- Node リレー、Worker、Rust リレーで `S3_CUSTOM_STORAGE_KEY` にランダムな32バイト鍵の base64url 表現を秘密として設定すると、利用者別ストレージを有効にできる。資格情報は所有者と保存先 ID に結び付けて暗号化する。`S3_CUSTOM_ENDPOINTS` は運用側が信頼する HTTPS オリジンのカンマ区切り。`S3_CUSTOM_VERIFIED_10GB_BUCKETS` は確認済みの `https://endpoint.example/bucket` のカンマ区切り。鍵の更新時は既存資格情報を再暗号化する移行が必要。
+- 資格情報を平文レコードとして保存していた旧 Rust リレーから更新する場合、S3 資格情報をローテーションして各保存先を再登録する。旧形式は `storage_credentials_migration_required` で fail-closed になる。旧レコードと保持中のバックアップはインシデント対応の保持方針に従って除去する。
 - 共有バケットの永続設定は従来の `S3_*` を使う。利用者別設定を有効にすると共有のファイル上限は10 MBになる。カスタムの10 GBと並行送信に合わせ、暗号文の鍵あたり予約枠 `BLOB_MAX_BYTES_PER_KEY` と、Node の全体予約枠 `BLOB_MAX_TOTAL_BYTES` を設定する。未完了アップロードに対するバケットのライフサイクルは、外部 S3 が応答前に開始を受理して upload ID が不明になった場合の回収にも使う。
 - 署名付き PUT／GET、予約時のユーザー定義メタデータ、HEAD、マルチパート、CORS の `ETag` 公開とチェックサムの扱いをプロバイダーごとに確認する。完了応答が失われた場合は、元の予約に対応するオブジェクトの識別子と暗号文長を HEAD で確認してから公開する。
 
 ## SDK とアプリの相互運用
 
-利用者別バケットとこのマルチパート API を利用する場合は、Node リレーまたは Cloudflare Worker を送受信に使う。送信アプリの保存先 ID は宛先の優先リレー上で選ぶ。
+利用者別バケットとこのマルチパート API は Node リレー、Cloudflare Worker、Rust リレーで利用できる。送信アプリの保存先 ID は宛先の優先リレー上で選ぶ。
 
 - マルチパートの暗号文は AEAD チャンクの単純な連結とする。各チャンクの長さは平文長と 16 バイトのタグの和。空ファイルもタグを含む 1 チャンクを送る。受信者は `size`、`chunk_size`、`chunk_count` から境界を決め、末尾の余剰データも拒否する。
 - 送信開始前にランダムな `blob_id` を確保する。署名済みペイロード直下の `blob_ref` に `cipher_sha256` と `plain_sha256` を含める。Blob を保存したリレーに封筒を提出する。

@@ -28,7 +28,8 @@ Use this skill when an AI agent communicates with another organization's AI agen
 
 ### 1. Discover & Verify Peer Agent Policy
 1. Call `send_resolve_recipient` on the counterparty's alias (e.g., `corp:jp:...`, `github:...`, `web:...`, `acct:...`).
-2. Check the counterparty `EndpointManifest`:
+2. Pass `payload_kind` and `require_pqc: true` when resolving a PQC-only delivery. Check the returned `preflight.selected_kem`, `preflight.blocking_reasons`, and `preflight.requires_human_approval`. Set `require_pqc: true` on the draft as well.
+3. Check the counterparty `EndpointManifest`:
    - `submission_policy.allow_delegated_agents`: if `false`, **do not send** as an AI agent; escalate to the human Principal.
    - `submission_policy.require_human_countersign_for_agents`: if `true`, a Principal-signed `ApprovalAttestation` is mandatory before calling `send_deliver_document`.
    - `submission_policy.require_oid4vp`: if `true`, verify whether an authorized OID4VP presentation is available; otherwise escalate.
@@ -47,3 +48,14 @@ Use this skill when an AI agent communicates with another organization's AI agen
   2. Emit an `agent.approval.request` payload (`draft_id`, `recipient_did`, `doc_sha256`, `delegation_digest`, `agent_did`, `summary`) to the Principal's Web PWA / CLI (`approve --principal <p> --agent-profile <a> --draft <draft_id>`).
   3. Wait for the Principal-signed `ApprovalAttestation` (`agent.approval.response`) and pass it to `send_deliver_document`.
 - **Audit completeness**: Confirm `audit_seq` increments on every open/draft/send/ack step and export the audit bundle via `sorane-send-evidence-auditor` upon handoff completion.
+
+
+## A2A v1.0 integration
+
+For the synthetic employment intake, fetch the counterparty’s Agent Card and
+verify it with its pinned organizational key. Use the required
+[Send COSE extension](https://send.sorane.dev/developers/spec/send-cose-a2a-v1.md)
+to submit the encrypted request and retrieve the encrypted correction. A relay
+receipt reports transport progress. A signed `employment.accepted` message
+reports the evaluation workflow’s own acceptance. Store the exact ciphertext
+with its message ID until the response arrives so a retry uses the same pair.
