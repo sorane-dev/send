@@ -32,8 +32,44 @@ export interface SuspensionRecord {
   case_ref?: string;
   appeal_url?: string;
   takedown: boolean;
+  /** US DMCA §512: temporary quarantine that can be restored on valid counter-notice without permanent deletion. */
+  dispute_hold?: boolean;
+  /** EU DSA Art. 17: whether automated detection/decision-making was used. */
+  automated_decision?: boolean;
+  /** EU DSA Art. 17: available redress mechanisms (e.g. internal_complaint, out_of_court_dispute, judicial_redress). */
+  redress_options?: string[];
   created_at: number;
   expires_at?: number;
+}
+
+export interface StatementOfReasons {
+  reason_code: string;
+  legal_basis?: string;
+  case_ref?: string;
+  action_taken: 'takedown' | 'dispute_hold' | 'suspension';
+  automated_decision: boolean;
+  redress_options: string[];
+  appeal_url?: string;
+  decision_at_ms: number;
+}
+
+export function buildStatementOfReasons(
+  susp: SuspensionRecord,
+  defaultAppealUrl?: string,
+): StatementOfReasons {
+  const appealUrl = susp.appeal_url ?? defaultAppealUrl;
+  return {
+    reason_code: susp.reason_code,
+    ...(susp.legal_basis ? { legal_basis: susp.legal_basis } : {}),
+    ...(susp.case_ref ? { case_ref: susp.case_ref } : {}),
+    action_taken: susp.dispute_hold ? 'dispute_hold' : susp.takedown ? 'takedown' : 'suspension',
+    automated_decision: Boolean(susp.automated_decision),
+    redress_options: susp.redress_options && susp.redress_options.length > 0
+      ? susp.redress_options
+      : ['internal_complaint', 'counter_notice', 'judicial_redress'],
+    ...(appealUrl ? { appeal_url: appealUrl } : {}),
+    decision_at_ms: susp.created_at,
+  };
 }
 
 export interface LegalHoldRecord {
@@ -61,7 +97,7 @@ export interface AccessAuditRecord {
   target_id: string;
   actor_bucket?: string;
   occurred_at_ms: number;
-  /** AES-256-GCM sealed JSON of ClientNetworkInfo, or plaintext-redacted marker when encryption key is unset. */
+  /** Write-only P-256 ECIES (`eciesp256v1:...`), AES-256-GCM (`aesgcm1:...`), or non-reversible hash marker. */
   sealed_network_info: string;
   expires_at: number;
 }
@@ -79,6 +115,8 @@ export interface AdminAuditEntry {
   entry_hash: string;
 }
 
+export type AbuseFlaggerTier = 'standard' | 'trusted_flagger';
+
 export interface StoredAbuseReport {
   report_id: string;
   envelope_id: string;
@@ -86,6 +124,8 @@ export interface StoredAbuseReport {
   sender_did?: string;
   reason_code: string;
   verified: boolean;
+  /** EU DSA Art. 22 priority tier for certified trusted flaggers. */
+  flagger_tier?: AbuseFlaggerTier;
   report_json: string;
   submitted_at: number;
 }
@@ -94,6 +134,11 @@ export interface DeliveryComplianceStore {
   putSuspension(record: SuspensionRecord): Promise<void>;
   getSuspension(targetKind: ComplianceTargetKind, targetId: string, nowMs: number): Promise<SuspensionRecord | null>;
   deleteSuspension(targetKind: ComplianceTargetKind, targetId: string): Promise<boolean>;
+  listSuspensions?(nowMs: number, limit?: number): Promise<SuspensionRecord[]>;
+
+  /** US DMCA §512(i) repeat-infringer strike tracking per key_hash. */
+  recordInfringementStrike?(keyHash: string, caseRef: string, nowMs: number): Promise<number>;
+  getInfringementStrikes?(keyHash: string): Promise<number>;
 
   putLegalHold(record: LegalHoldRecord): Promise<void>;
   getActiveLegalHolds(targetKind: ComplianceTargetKind, targetId: string, nowMs: number): Promise<LegalHoldRecord[]>;
@@ -242,6 +287,99 @@ export async function openAccessNetworkInfo(
   return JSON.parse(new TextDecoder().decode(plainBuf)) as ClientNetworkInfo;
 }
 
+const ECIES_ACCESS_LOG_INFO = new TextEncoder().encode('sorane.access-log.ecies-p256.v1');
+
+/**
+ * Write-only asymmetric sealing using ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM.
+ * The live relay only holds the public JWK and cannot decrypt historical IP/port logs
+ * even if compromised; decryption requires the offline/KMS private JWK.
+ */
+export async function sealAccessNetworkInfoWithPublicJwk(
+  info: ClientNetworkInfo,
+  recipientPublicJwk: JsonWebKey,
+): Promise<string> {
+  const recipientPub = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: recipientPublicJwk.x, y: recipientPublicJwk.y },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const eph = (await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  )) as CryptoKeyPair;
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: recipientPub } as unknown as Parameters<typeof crypto.subtle.deriveBits>[0],
+    eph.privateKey,
+    256,
+  );
+  const epkRaw = new Uint8Array((await crypto.subtle.exportKey('raw', eph.publicKey)) as ArrayBuffer);
+  const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: epkRaw, info: ECIES_ACCESS_LOG_INFO },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt'],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(JSON.stringify(info));
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: epkRaw }, aesKey, plaintext),
+  );
+  return `eciesp256v1:${encodeBase64Url(epkRaw)}.${encodeBase64Url(iv)}.${encodeBase64Url(ciphertext)}`;
+}
+
+export async function openAccessNetworkInfoWithPrivateJwk(
+  sealed: string,
+  recipientPrivateJwk: JsonWebKey,
+): Promise<ClientNetworkInfo> {
+  if (!sealed.startsWith('eciesp256v1:')) {
+    throw new Error('Access audit entry is not P-256 ECIES sealed');
+  }
+  const parts = sealed.slice('eciesp256v1:'.length).split('.');
+  if (parts.length !== 3) throw new Error('Malformed ECIES access audit entry');
+  const epkRaw = decodeBase64Url(parts[0]);
+  const iv = decodeBase64Url(parts[1]);
+  const ciphertext = decodeBase64Url(parts[2]);
+
+  const recipientPriv = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: recipientPrivateJwk.x, y: recipientPrivateJwk.y, d: recipientPrivateJwk.d },
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits'],
+  );
+  const epkPub = await crypto.subtle.importKey(
+    'raw',
+    epkRaw,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: epkPub } as unknown as Parameters<typeof crypto.subtle.deriveBits>[0],
+    recipientPriv,
+    256,
+  );
+  const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: epkRaw, info: ECIES_ACCESS_LOG_INFO },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['decrypt'],
+  );
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: epkRaw },
+    aesKey,
+    ciphertext,
+  );
+  return JSON.parse(new TextDecoder().decode(plainBuf)) as ClientNetworkInfo;
+}
+
 export async function computeAdminAuditHash(entry: Omit<AdminAuditEntry, 'entry_hash'>): Promise<string> {
   const canonical = JSON.stringify({
     seq: entry.seq,
@@ -282,6 +420,7 @@ export async function verifyAdminAuditChain(entries: readonly AdminAuditEntry[])
 
 export function createMemoryComplianceStore(): DeliveryComplianceStore {
   const suspensions = new Map<string, SuspensionRecord>();
+  const strikes = new Map<string, Array<{ case_ref: string; recorded_at: number }>>();
   const holds = new Map<string, LegalHoldRecord>();
   const preserved: PreservedEvidenceRecord[] = [];
   const accessLogs: AccessAuditRecord[] = [];
@@ -305,6 +444,27 @@ export function createMemoryComplianceStore(): DeliveryComplianceStore {
     },
     async deleteSuspension(targetKind, targetId) {
       return suspensions.delete(suspKey(targetKind, targetId));
+    },
+    async listSuspensions(nowMs, limit = 500) {
+      const out: SuspensionRecord[] = [];
+      for (const [k, rec] of suspensions.entries()) {
+        if (rec.expires_at !== undefined && rec.expires_at <= nowMs) {
+          suspensions.delete(k);
+          continue;
+        }
+        out.push({ ...rec });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    async recordInfringementStrike(keyHash, caseRef, nowMs) {
+      const list = strikes.get(keyHash) ?? [];
+      list.push({ case_ref: caseRef, recorded_at: nowMs });
+      strikes.set(keyHash, list);
+      return list.length;
+    },
+    async getInfringementStrikes(keyHash) {
+      return strikes.get(keyHash)?.length ?? 0;
     },
 
     async putLegalHold(record) {

@@ -1734,6 +1734,51 @@ async function exportBackup() {
   toast('Backup saved');
 }
 
+async function exportRelayData() {
+  if (!state.identity) return;
+  ensureUnlockedPrivateKeys();
+  const base = (state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL).replace(/\/+$/, '');
+  const headers = await buildChallengeHeaders(
+    state.identity.signingPrivateJwk,
+    state.identity.signingPublicJwk,
+    base,
+  );
+  const res = await fetch(`${base}/self/export`, { headers });
+  if (!res.ok) throw new Error(`Relay export failed (${res.status})`);
+  const data = await res.json();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `sorane-send-relay-data-${state.identity.keyHash.slice(0, 8)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('Relay data exported');
+}
+
+async function deleteRelayData() {
+  if (!state.identity) return;
+  ensureUnlockedPrivateKeys();
+  if (typeof window.confirm === 'function' && !window.confirm(
+    'Delete your published manifest, notification subscriptions, and pending envelopes from the relay? '
+    + 'Items under an active legal hold cannot be erased.',
+  )) {
+    return;
+  }
+  const base = (state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL).replace(/\/+$/, '');
+  const headers = await buildChallengeHeaders(
+    state.identity.signingPrivateJwk,
+    state.identity.signingPublicJwk,
+    base,
+  );
+  const res = await fetch(`${base}/self`, { method: 'DELETE', headers });
+  if (res.status === 423) {
+    throw new Error('Erasure deferred: account is currently under an active legal hold');
+  }
+  if (!res.ok) throw new Error(`Relay erasure failed (${res.status})`);
+  toast('Relay data deleted');
+}
+
 async function importBackupFile(file) {
   const envelope = JSON.parse(await file.text());
   if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
@@ -2814,6 +2859,8 @@ function init() {
   $('btn-passkey-protect').addEventListener('click', () => protectWithPasskey().catch((e) => toast(e.message, 'err')));
   $('btn-passkey-restore').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
   $('btn-export-backup').addEventListener('click', () => exportBackup().catch((e) => toast(e.message, 'err')));
+  $('btn-export-relay-data')?.addEventListener('click', () => exportRelayData().catch((e) => toast(e.message, 'err')));
+  $('btn-delete-relay-data')?.addEventListener('click', () => deleteRelayData().catch((e) => toast(e.message, 'err')));
   $('input-import-backup').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));

@@ -3320,6 +3320,7 @@ async fn post_submit(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<SubmitQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -3412,6 +3413,28 @@ async fn post_submit(
             (req.recipient_bucket, parsed)
         };
 
+    if !opts.allow_public_submit && sender_bucket.is_none() {
+        return err_json(StatusCode::FORBIDDEN, "public_submit_disabled");
+    }
+    let recipient_bucket_str = recipient_bucket.to_string();
+    if let Some(ref allowed) = opts.allowed_recipient_buckets
+        && !allowed.contains(&recipient_bucket_str)
+    {
+        return err_json(StatusCode::FORBIDDEN, "recipient_not_allowed");
+    }
+    if let Some(resp) =
+        check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &recipient_bucket_str)
+    {
+        return resp;
+    }
+    if let Some(sb) = sender_bucket {
+        let sb_str = sb.to_string();
+        if let Some(resp) = check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &sb_str)
+        {
+            return resp;
+        }
+    }
+
     if let Err(resp) = enforce_intake_policy(
         &state,
         &opts,
@@ -3469,6 +3492,20 @@ async fn post_submit(
             Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
         }
     };
+    let peer_addr = peer.map(|Extension(ConnectInfo(a))| a);
+    let actor_str = sender_bucket
+        .map(|b| b.to_string())
+        .or(Some(recipient_bucket_str));
+    for eid in &accepted {
+        record_access_audit_rust(
+            &opts,
+            &headers,
+            peer_addr,
+            AccessAuditEventType::Submit,
+            eid.to_string(),
+            actor_str.clone(),
+        );
+    }
     duplicates.extend(acknowledged);
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
@@ -3774,6 +3811,51 @@ async fn post_inbox_ack(
         delivery_receipts.push(issued);
         acknowledged.push(*eid);
     }
+    if !acknowledged.is_empty() {
+        let caller_str = caller_bucket.to_string();
+        let bucket_holds =
+            opts.compliance
+                .get_active_legal_holds(ComplianceTargetKind::KeyHash, &caller_str, ms);
+        let inbox_snapshot = if !bucket_holds.is_empty()
+            || acknowledged.iter().any(|eid| {
+                !opts
+                    .compliance
+                    .get_active_legal_holds(ComplianceTargetKind::EnvelopeId, &eid.to_string(), ms)
+                    .is_empty()
+            }) {
+            state
+                .store
+                .list_inbox(&caller_bucket, 0, None)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for eid in &acknowledged {
+            let eid_str = eid.to_string();
+            let mut holds = opts.compliance.get_active_legal_holds(
+                ComplianceTargetKind::EnvelopeId,
+                &eid_str,
+                ms,
+            );
+            holds.extend(bucket_holds.iter().cloned());
+            if let Some(max_exp) = holds.iter().map(|h| h.expires_at).max()
+                && let Some(env) = inbox_snapshot.iter().find(|e| e.envelope_id == *eid)
+            {
+                opts.compliance.preserve_evidence(
+                    send_relay_core::compliance::PreservedEvidenceRecord {
+                        preserve_id: random_hex(16),
+                        target_kind: ComplianceTargetKind::EnvelopeId,
+                        target_id: eid_str,
+                        recipient_bucket: Some(caller_str.clone()),
+                        payload_json: serde_json::to_string(env).unwrap_or_default(),
+                        preserved_at: ms,
+                        expires_at: max_exp,
+                    },
+                );
+            }
+        }
+    }
     let removed = match state
         .store
         .ack_envelopes(&caller_bucket, &acknowledged)
@@ -3785,6 +3867,24 @@ async fn post_inbox_ack(
     let mut blobs_deleted = 0usize;
     if !acknowledged.is_empty() {
         for bid in &req.blob_ids {
+            let bid_str = bid.to_string();
+            let blob_holds =
+                opts.compliance
+                    .get_active_legal_holds(ComplianceTargetKind::BlobId, &bid_str, ms);
+            if let Some(max_exp) = blob_holds.iter().map(|h| h.expires_at).max() {
+                opts.compliance.preserve_evidence(
+                    send_relay_core::compliance::PreservedEvidenceRecord {
+                        preserve_id: random_hex(16),
+                        target_kind: ComplianceTargetKind::BlobId,
+                        target_id: bid_str,
+                        recipient_bucket: Some(caller_bucket.to_string()),
+                        payload_json: serde_json::json!({ "blob_id": bid }).to_string(),
+                        preserved_at: ms,
+                        expires_at: max_exp,
+                    },
+                );
+                continue;
+            }
             let owner_opt = state
                 .store
                 .get_blob_meta(bid)
@@ -5182,6 +5282,11 @@ async fn get_resolve_alias(
         return err_json(StatusCode::UNAUTHORIZED, "blind_alias_requires_tenant_auth");
     }
 
+    if let Some(resp) = check_suspended_response(&opts, ComplianceTargetKind::AliasKey, &alias_key)
+    {
+        return resp;
+    }
+
     let rec_opt = match state.store.get_alias(&alias_key).await {
         Ok(v) => v,
         Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
@@ -5536,6 +5641,120 @@ async fn get_threads_list(
     Json(serde_json::json!({ "recipient_bucket": auth.bucket, "items": items })).into_response()
 }
 
+async fn get_self_export(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let manifest = state.store.get_manifest(&auth.bucket).await.ok().flatten();
+    let inbox = state
+        .store
+        .list_inbox(&auth.bucket, 0, None)
+        .await
+        .unwrap_or_default();
+    let subs = state
+        .store
+        .list_subscriptions(&auth.bucket)
+        .await
+        .unwrap_or_default();
+    let safe_subs: Vec<serde_json::Value> = subs
+        .into_iter()
+        .map(|mut s| {
+            s.webhook_secret = None;
+            serde_json::to_value(s).unwrap_or_default()
+        })
+        .collect();
+    let pending_ids: Vec<serde_json::Value> = inbox
+        .into_iter()
+        .map(|e| {
+            serde_json::json!({
+                "envelope_id": e.envelope_id,
+                "received_at": e.received_at,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "ok": true,
+        "exported_at_ms": now_ms(),
+        "did": auth.did,
+        "key_hash": auth.bucket,
+        "manifest": manifest,
+        "pending_envelope_ids": pending_ids,
+        "notification_subscriptions": safe_subs,
+    }))
+    .into_response()
+}
+
+async fn delete_self(
+    State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    let ms = now_ms();
+    let bucket_str = auth.bucket.to_string();
+    if !opts
+        .compliance
+        .get_active_legal_holds(ComplianceTargetKind::KeyHash, &bucket_str, ms)
+        .is_empty()
+    {
+        return err_json(StatusCode::LOCKED, "erasure_deferred_legal_hold");
+    }
+    let subs = state
+        .store
+        .list_subscriptions(&auth.bucket)
+        .await
+        .unwrap_or_default();
+    let mut subs_deleted = 0usize;
+    for sub in subs {
+        if state
+            .store
+            .delete_subscription(&auth.bucket, &sub.subscription_id)
+            .await
+            .unwrap_or(false)
+        {
+            subs_deleted += 1;
+        }
+    }
+    let pending = state
+        .store
+        .list_inbox(&auth.bucket, 0, None)
+        .await
+        .unwrap_or_default();
+    let eids: Vec<EnvelopeId> = pending.into_iter().map(|e| e.envelope_id).collect();
+    let envelopes_deleted = if eids.is_empty() {
+        0
+    } else {
+        state
+            .store
+            .ack_envelopes(&auth.bucket, &eids)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0)
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "deleted_at_ms": ms,
+        "subscriptions_deleted": subs_deleted,
+        "envelopes_deleted": envelopes_deleted,
+    }))
+    .into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     build_router_with_options(state, RouterOptions::default())
 }
@@ -5571,6 +5790,8 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_admin_disclosure_export),
         )
         .route("/internal/admin/audit-log", get(get_admin_audit_log))
+        .route("/api/delivery/v1/self/export", get(get_self_export))
+        .route("/api/delivery/v1/self", axum::routing::delete(delete_self))
         .route("/api/delivery/v1/receipt-issuer", get(get_receipt_issuer))
         .route("/api/delivery/v1/attestation", get(get_attestation))
         .route("/api/delivery/v1/challenge", get(get_challenge))
