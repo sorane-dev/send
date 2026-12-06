@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import {
-  loadSpotForm, loadSpotFormV2, prepareSpotResponse, prepareSpotResponseV2,
-  SPOT_QR_MAX_BYTES, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
+  inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
+  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
 import { openSpotStorage, spotState } from './storage.js';
 
@@ -295,16 +295,79 @@ element('invitation-form').addEventListener('submit', (event) => {
   }, '帳票を開けませんでした。招待コード、主催者の宛先 DID、接続を確認してください。');
 });
 
+let inviteScanner = null;
+
+function stopInviteCamera() {
+  if (inviteScanner) {
+    inviteScanner.stop();
+    inviteScanner = null;
+  }
+  const video = element('invite-camera-video');
+  if (video) video.hidden = true;
+  const stopBtn = element('btn-invite-camera-stop');
+  if (stopBtn) stopBtn.hidden = true;
+}
+
+async function applyInvitationToken(token) {
+  element('invitation').value = token;
+  const fpEl = element('organizer-fingerprint');
+  try {
+    const preview = await inspectSpotInvitationUnverified(token);
+    if (!element('recipient').value.trim()) {
+      element('recipient').value = preview.receiverDid;
+    }
+    if (fpEl) {
+      fpEl.textContent = `主催者確認コード: ${preview.keyHashShort}${preview.title ? `（${preview.title}）` : ''} — 避難所掲示板のコードと一致しているか確認して「帳票を開く」を押してください。`;
+      fpEl.hidden = false;
+    }
+    status.textContent = '招待 QR を読み取りました。主催者確認コードを確認して「帳票を開く」を押してください。';
+  } catch {
+    if (fpEl) fpEl.hidden = true;
+    status.textContent = '招待 QR を読み取りました。主催者の宛先 DID を入力してください。';
+  }
+}
+
+element('btn-invite-camera')?.addEventListener('click', () => {
+  void act(async () => {
+    stopInviteCamera();
+    const { startCameraQrScanner } = await import('./qr.js');
+    const video = element('invite-camera-video');
+    video.hidden = false;
+    element('btn-invite-camera-stop').hidden = false;
+    status.textContent = 'カメラを起動しました。掲示板の招待 QR を映してください。';
+    inviteScanner = await startCameraQrScanner(video, {
+      acceptPrefixes: ['sorane-spot:', 'sorane-spot-ref:'],
+      onDetect: async (data) => {
+        stopInviteCamera();
+        await applyInvitationToken(data);
+      },
+    });
+  }, 'カメラを起動できませんでした。権限を確認するか、画像ファイルを選択してください。');
+});
+
+element('btn-invite-camera-stop')?.addEventListener('click', () => {
+  stopInviteCamera();
+  status.textContent = 'カメラを停止しました。';
+});
+
 element('invite-image').addEventListener('change', (event) => {
   const [file] = event.target.files;
   if (!file) return;
   event.target.value = '';
   void act(async () => {
     const { readInvitationImage } = await import('./qr.js');
-    element('invitation').value = await readInvitationImage(file);
-    status.textContent = '招待 QR を読み取りました。主催者の宛先 DID を入力してください。';
+    const token = await readInvitationImage(file);
+    await applyInvitationToken(token);
   }, '招待 QR を読み取れませんでした。画像を選び直すか、招待コードを入力してください。');
 });
+
+// Support one-scan URL fragment: /spot/#invite=sorane-spot:...
+if (location.hash.startsWith('#invite=')) {
+  const raw = decodeURIComponent(location.hash.slice('#invite='.length)).trim();
+  if (raw.startsWith('sorane-spot:') || raw.startsWith('sorane-spot-ref:')) {
+    void applyInvitationToken(raw);
+  }
+}
 
 responseForm.addEventListener('submit', (event) => {
   event.preventDefault();

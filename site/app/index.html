@@ -284,8 +284,11 @@
           <!-- KPI Summary (PII-free) -->
           <div id="roster-summary-grid" class="roster-kpi-grid" aria-live="polite"></div>
 
-          <!-- Duplicate Alert Banner -->
+          <!-- Duplicate Alert Banner (with one-click merge actions) -->
           <div id="roster-dup-alert" class="roster-alert hidden" role="status"></div>
+
+          <!-- Decrypted Medical Notes Panel (role_restricted + audit log) -->
+          <div id="roster-decrypted-box" class="roster-decrypted hidden" role="region" aria-label="復号済み要配慮情報"></div>
 
           <!-- QR Intake & Collection -->
           <article class="roster-card">
@@ -294,6 +297,7 @@
               <div class="btn-row">
                 <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 QR を生成</button>
                 <button type="button" id="btn-roster-collect-online" class="btn small-btn">オンライン回収</button>
+                <button type="button" id="btn-roster-enable-medical" class="btn small-btn">🩺 救護班鍵を有効化</button>
               </div>
             </div>
             <div id="roster-invite-box" class="roster-invite-box hidden">
@@ -306,14 +310,16 @@
                 <div class="btn-row">
                   <button type="button" id="btn-roster-copy-invite" class="btn small-btn">招待コードをコピー</button>
                   <button type="button" id="btn-roster-copy-did" class="btn small-btn">主催者 DID をコピー</button>
-                  <a class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
+                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
                 </div>
               </div>
             </div>
 
             <div class="roster-offline-intake">
-              <label class="small muted" for="roster-offline-input">オフライン受付（<code>SPOT1:</code> / <code>sdd1:</code> を貼付または QR 画像読取）</label>
+              <label class="small muted" for="roster-offline-input">オフライン受付（カメラ連続スキャン / <code>SPOT1:</code> 貼付 / QR 画像読取）</label>
               <div class="roster-create-row">
+                <button type="button" id="btn-roster-cam-scan" class="btn primary small-btn">📷 カメラ連続スキャン</button>
+                <button type="button" id="btn-roster-cam-stop" class="btn small-btn hidden">カメラ停止</button>
                 <input id="roster-offline-input" type="text" placeholder="SPOT1:... または sdd1:..." spellcheck="false">
                 <button type="button" id="btn-roster-ingest-text" class="btn small-btn">復号して登載</button>
                 <label class="btn small-btn">
@@ -321,14 +327,50 @@
                   <input id="input-roster-qr-image" type="file" accept="image/*" hidden>
                 </label>
               </div>
+              <video id="roster-cam-video" class="roster-cam-video hidden" muted playsinline></video>
             </div>
           </article>
 
-          <!-- Entries Table -->
+          <!-- Staff Proxy / Household Direct Registration (No-Smartphone Evacuees) -->
+          <article class="roster-card">
+            <details id="roster-manual-details">
+              <summary class="roster-summary-head">➕ スタッフ代理登録（スマホ非所持者・世帯まとめ入力）</summary>
+              <form id="roster-manual-form" class="roster-manual-grid">
+                <input id="manual-full-name" type="text" placeholder="氏名（必須）" required>
+                <input id="manual-kana" type="text" placeholder="フリガナ">
+                <input id="manual-birth-date" type="date" aria-label="生年月日">
+                <input id="manual-address" type="text" placeholder="被災前住所（例: ○○市△△町1-2）">
+                <select id="manual-shelter-type" class="ai-select" aria-label="避難区分">
+                  <option value="避難所内">避難所内</option>
+                  <option value="車中泊">車中泊</option>
+                  <option value="在宅避難">在宅避難（物資受給）</option>
+                  <option value="親戚宅">親戚・知人宅</option>
+                  <option value="福祉避難所">福祉避難所</option>
+                </select>
+                <input id="manual-zone" type="text" placeholder="区画・班（例: 体育館 A班）">
+                <input id="manual-household-id" type="text" placeholder="世帯ID（同じIDで家族を連結）">
+                <input id="manual-household-size" type="number" min="1" placeholder="世帯人数（例: 3）">
+                <select id="manual-consent" class="ai-select" aria-label="安否照会への公開同意">
+                  <option value="公開可">安否照会：公開可（自治体・家族照会可）</option>
+                  <option value="非公開">安否照会：非公開</option>
+                  <option value="支援措置（厳格非公開）">安否照会：支援措置対象（厳格非公開）</option>
+                </select>
+                <label class="roster-check"><input id="manual-needs-assistance" type="checkbox"> 要配慮事項あり</label>
+                <textarea id="manual-medical-notes" rows="2" placeholder="持病・服薬・アレルギー等（救護班鍵で暗号化）"></textarea>
+                <div class="btn-row">
+                  <button type="submit" class="btn primary small-btn">代理登録して登載</button>
+                  <button type="button" id="btn-manual-keep-hh" class="btn small-btn">世帯ID維持で次家族入力</button>
+                </div>
+              </form>
+            </details>
+          </article>
+
+          <!-- Entries Table & Supply Distribution Round -->
           <article class="roster-card">
             <div class="roster-card-head">
-              <h3>名簿一覧</h3>
+              <h3>名簿一覧・物資配給打刻</h3>
               <div class="roster-filter-row">
+                <input id="roster-supply-round" type="text" value="supply:配給1回目" aria-label="配給ラウンドID" placeholder="配給ラウンドID">
                 <select id="roster-filter-status" class="ai-select" aria-label="ステータス絞り込み">
                   <option value="all">すべて（抹消除く）</option>
                   <option value="pending">受付待ち (pending)</option>
@@ -346,7 +388,7 @@
                   <tr>
                     <th>主要項目</th>
                     <th>ステータス</th>
-                    <th>本人確認</th>
+                    <th>本人確認 / 安否公開</th>
                     <th>世帯 / 機微</th>
                     <th>打刻</th>
                     <th>操作</th>
@@ -357,15 +399,28 @@
             </div>
           </article>
 
-          <!-- Export & Offline Sync Footer -->
+          <!-- Disaster HQ Periodic Report (PII-free) -->
           <article class="roster-card">
             <div class="roster-card-head">
-              <h3>安全な出力・オフライン CRDT 同期</h3>
+              <h3>📊 災害対策本部 定時報告（PII なし集計）</h3>
               <div class="btn-row">
+                <button type="button" id="btn-roster-export-hq" class="btn small-btn">定時報告 JSON 出力</button>
+                <button type="button" id="btn-roster-export-safety-csv" class="btn small-btn">安否照会可リスト CSV</button>
+              </div>
+            </div>
+            <div id="roster-hq-report" class="roster-hq-grid small"></div>
+          </article>
+
+          <!-- Export & Sync Footer -->
+          <article class="roster-card">
+            <div class="roster-card-head">
+              <h3>安全な出力・CRDT 同期（案 E）</h3>
+              <div class="btn-row">
+                <button type="button" id="btn-roster-relay-sync" class="btn primary small-btn">☁ リレー同期 (Push/Pull)</button>
                 <button type="button" id="btn-roster-export-csv" class="btn small-btn">マスク済 CSV 出力</button>
-                <button type="button" id="btn-roster-export-bundle" class="btn small-btn">同期バンドル書出</button>
+                <button type="button" id="btn-roster-export-bundle" class="btn small-btn">オフラインバンドル書出</button>
                 <label class="btn small-btn">
-                  同期バンドル取込
+                  オフラインバンドル取込
                   <input id="input-roster-import-bundle" type="file" accept="application/json" hidden>
                 </label>
               </div>

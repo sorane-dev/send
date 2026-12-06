@@ -98,7 +98,7 @@ export function extractIdentityRecordFromRosterEntry(entry: RosterEntry): Identi
     former_name: asOptionalString(g.former_name),
     kana: asOptionalString(g.kana ?? g.full_name_kana),
     birth_date: asOptionalString(g.birth_date),
-    address: asOptionalString(g.address),
+    address: asOptionalString(g.address ?? g.pre_disaster_address),
   };
 }
 

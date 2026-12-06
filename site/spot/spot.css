@@ -36,3 +36,5 @@ button:disabled { opacity: .55; cursor: wait; }
 .hint { color: #46546a; font-size: .92rem; }
 #qr-panel { margin: 1rem 0; overflow: auto; }
 #qr { display: block; width: min(100%, 34rem); height: auto; image-rendering: pixelated; }
+.camera-actions { margin-block: .5rem; }
+.camera-preview { display: block; width: min(100%, 24rem); border-radius: .4rem; border: 1px solid #687487; margin-block: .5rem; background: #000; }

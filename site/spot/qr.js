@@ -60,3 +60,85 @@ export async function readResponseQrImage(file) {
   }
   return data;
 }
+
+/**
+ * Starts a continuous live camera QR scanner using `getUserMedia` + native `BarcodeDetector`
+ * (with automatic `jsQR` canvas fallback). Deduplicates repeated reads within `cooldownMs`.
+ */
+export async function startCameraQrScanner(videoEl, {
+  acceptPrefixes = ['SPOT1:', 'sdd1:'],
+  onDetect,
+  onError,
+  cooldownMs = 2500,
+}) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('このブラウザではカメラを利用できません。');
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' } },
+    audio: false,
+  });
+  videoEl.srcObject = stream;
+  videoEl.playsInline = true;
+  await videoEl.play();
+
+  const detector = typeof globalThis.BarcodeDetector === 'function'
+    ? new globalThis.BarcodeDetector({ formats: ['qr_code'] })
+    : null;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const recent = new Map();
+  let stopped = false;
+  let timer = null;
+
+  function matchesPrefix(value) {
+    return typeof value === 'string' && acceptPrefixes.some((p) => value.startsWith(p));
+  }
+
+  async function scanFrame() {
+    if (stopped) return;
+    try {
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        let found = '';
+        if (detector) {
+          const codes = await detector.detect(videoEl);
+          const hit = codes.find((c) => matchesPrefix(c.rawValue));
+          if (hit) found = hit.rawValue;
+        }
+        if (!found) {
+          const factor = Math.min(1, 960 / Math.max(videoEl.videoWidth, videoEl.videoHeight));
+          canvas.width = Math.max(1, Math.round(videoEl.videoWidth * factor));
+          canvas.height = Math.max(1, Math.round(videoEl.videoHeight * factor));
+          ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+          const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const res = globalThis.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'dontInvert' });
+          if (res && matchesPrefix(res.data)) found = res.data;
+        }
+        if (found) {
+          const now = Date.now();
+          const last = recent.get(found) || 0;
+          if (now - last >= cooldownMs) {
+            recent.set(found, now);
+            await onDetect(found);
+          }
+        }
+      }
+    } catch (err) {
+      if (onError) onError(err);
+    }
+    if (!stopped) {
+      timer = setTimeout(scanFrame, 250);
+    }
+  }
+
+  timer = setTimeout(scanFrame, 250);
+
+  return {
+    stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      for (const track of stream.getTracks()) track.stop();
+      videoEl.srcObject = null;
+    },
+  };
+}
