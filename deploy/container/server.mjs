@@ -5,6 +5,7 @@
 
 import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -752,7 +753,7 @@ function resolveClientKey(req, trustProxy) {
       .map((s) => s.trim())
       .filter(Boolean);
     const rightmost = parts[parts.length - 1];
-    if (rightmost) return rightmost;
+    if (rightmost && isIP(rightmost) !== 0) return rightmost;
   }
   return req.socket?.remoteAddress ?? 'unknown';
 }

@@ -304,11 +304,11 @@ test('Node and Worker rate-limit scopes cover mutating APIs before body parsing'
   try {
     await new Promise((resolve) => server.once('listening', resolve));
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
-    const malformedWrite = () => fetch(`${baseUrl}/api/delivery/v1/manifests/${'a'.repeat(64)}`, {
+    const malformedWrite = (forwardedFor = 'attacker-controlled') => fetch(`${baseUrl}/api/delivery/v1/manifests/${'a'.repeat(64)}`, {
       method: 'PUT',
       headers: {
         'content-type': 'application/json',
-        'x-forwarded-for': '203.0.113.90',
+        'x-forwarded-for': forwardedFor,
       },
       body: '{',
     });
@@ -316,6 +316,7 @@ test('Node and Worker rate-limit scopes cover mutating APIs before body parsing'
     const limited = await malformedWrite();
     assert.equal(limited.status, 429);
     assert.equal(limited.headers.get('retry-after'), '60');
+    assert.equal((await malformedWrite('203.0.113.91')).status, 400);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
