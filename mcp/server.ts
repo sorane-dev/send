@@ -384,11 +384,11 @@ const ALL_TOOLS: McpToolDef[] = [
     requiredScope: 'oid4vp:verify',
     inputSchema: {
       type: 'object',
-      required: ['session_id'],
+      required: ['session_id', 'envelope_id'],
       properties: {
         session_id: { type: 'string', description: 'Verifier session ID returned by send_create_oid4vp_request.' },
         envelope_id: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Opened inbox envelope_id used to bind the verified sender_did from inboxCache.' },
-        actual_sender_did: { type: 'string', description: 'Verified sender_did from send_open_envelope (verified against inboxCache when envelope_id is supplied).' },
+        actual_sender_did: { type: 'string', description: 'Optional assertion checked against the verified sender_did from send_open_envelope.' },
         credential_json: { type: 'string', description: 'oid4vp.response credential_json (JWE or plaintext vp_token).' },
         device_response_b64u: { type: 'string', description: 'Optional raw base64url ISO 18013-5 DeviceResponse CBOR.' },
         query_id: { type: 'string', description: 'DCQL query ID (defaults to mdl).' },
@@ -2211,46 +2211,47 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const queryId = typeof args.query_id === 'string' && args.query_id.trim() ? args.query_id.trim() : 'mdl';
             const taskId = typeof args.task_id === 'string' ? args.task_id : undefined;
 
-            let actualSenderDid: string;
-            if (envelopeIdArg) {
-              const cached = inboxCache.get(envelopeIdArg);
-              if (!cached || !cached.opened_sender_did) {
-                return {
-                  jsonrpc: '2.0',
-                  id,
-                  result: jsonToolResult(
-                    {
-                      error_code: 'oid4vp_envelope_not_opened',
-                      detail: 'Envelope must be opened via send_open_envelope before verifying its OID4VP response',
-                    },
-                    true,
-                  ),
-                };
-              }
-              if (callerSenderDid && callerSenderDid !== cached.opened_sender_did) {
-                return {
-                  jsonrpc: '2.0',
-                  id,
-                  result: jsonToolResult(
-                    {
-                      error_code: 'oid4vp_sender_did_mismatch',
-                      detail: 'Caller-supplied actual_sender_did does not match verified envelope sender_did',
-                    },
-                    true,
-                  ),
-                };
-              }
-              actualSenderDid = cached.opened_sender_did;
-            } else {
-              if (!callerSenderDid) {
-                return {
-                  jsonrpc: '2.0',
-                  id,
-                  result: jsonToolResult({ error_code: 'missing_actual_sender_did' }, true),
-                };
-              }
-              actualSenderDid = callerSenderDid;
+            if (!envelopeIdArg) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  {
+                    error_code: 'oid4vp_envelope_id_required',
+                    detail: 'envelope_id from send_open_envelope is required to bind verified sender_did',
+                  },
+                  true,
+                ),
+              };
             }
+            const cached = inboxCache.get(envelopeIdArg);
+            if (!cached || !cached.opened_sender_did) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  {
+                    error_code: 'oid4vp_envelope_not_opened',
+                    detail: 'Envelope must be opened via send_open_envelope before verifying its OID4VP response',
+                  },
+                  true,
+                ),
+              };
+            }
+            if (callerSenderDid && callerSenderDid !== cached.opened_sender_did) {
+              return {
+                jsonrpc: '2.0',
+                id,
+                result: jsonToolResult(
+                  {
+                    error_code: 'oid4vp_sender_did_mismatch',
+                    detail: 'Caller-supplied actual_sender_did does not match verified envelope sender_did',
+                  },
+                  true,
+                ),
+              };
+            }
+            const actualSenderDid = cached.opened_sender_did;
 
             const stored = loadOid4vpSession(ctx.profile.name, sessionId, baseDir);
             let isJweEncrypted = false;
@@ -2780,7 +2781,49 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'ssrf_blocked_blob_url', reason }, true),
                 };
               }
-              const dlRes = await fetchImpl(externalUrl, { redirect: 'error' });
+              const maxEncryptedBytes =
+                Math.min(ctx.constraints?.max_blob_bytes ?? 64 * 1024 * 1024, 64 * 1024 * 1024) + 65_536;
+              const readBoundedResponse = async (res: Response): Promise<Uint8Array | null> => {
+                const contentLen = Number(res.headers.get('content-length') ?? '0');
+                if (Number.isFinite(contentLen) && contentLen > maxEncryptedBytes) {
+                  await res.body?.cancel().catch(() => undefined);
+                  return null;
+                }
+                if (!res.body) {
+                  const buf = new Uint8Array(await res.arrayBuffer());
+                  return buf.byteLength > maxEncryptedBytes ? null : buf;
+                }
+                const reader = res.body.getReader();
+                const chunks: Uint8Array[] = [];
+                let total = 0;
+                try {
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) {
+                      total += value.byteLength;
+                      if (total > maxEncryptedBytes) {
+                        await reader.cancel().catch(() => undefined);
+                        return null;
+                      }
+                      chunks.push(value);
+                    }
+                  }
+                } finally {
+                  reader.releaseLock();
+                }
+                const merged = new Uint8Array(total);
+                let offset = 0;
+                for (const c of chunks) {
+                  merged.set(c, offset);
+                  offset += c.byteLength;
+                }
+                return merged;
+              };
+              const dlRes = await fetchImpl(externalUrl, {
+                redirect: 'error',
+                signal: AbortSignal.timeout(30_000),
+              });
               if (!dlRes.ok) {
                 return {
                   jsonrpc: '2.0',
@@ -2788,14 +2831,25 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'blob_download_failed', status: dlRes.status }, true),
                 };
               }
-              encryptedBytes = new Uint8Array(await dlRes.arrayBuffer());
+              const boundedExt = await readBoundedResponse(dlRes);
+              if (!boundedExt) {
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'blob_too_large', max_bytes: maxEncryptedBytes }, true),
+                };
+              }
+              encryptedBytes = boundedExt;
             } else {
+              const maxEncryptedBytes =
+                Math.min(ctx.constraints?.max_blob_bytes ?? 64 * 1024 * 1024, 64 * 1024 * 1024) + 65_536;
               const relayUrl = primaryRelayUrl(ctx.profile);
               const sess = await obtainDelegatedSession(ctx.profile, relayUrl);
               let dlRes: Response | null = null;
               const presignRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}/presign-download`, {
                 headers: sess.headers,
                 redirect: 'error',
+                signal: AbortSignal.timeout(30_000),
               });
               if (presignRes.ok) {
                 const presignJson = (await presignRes.json()) as { download_url?: string };
@@ -2822,13 +2876,17 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                       result: jsonToolResult({ error_code: 'ssrf_blocked_presign_url', reason }, true),
                     };
                   }
-                  dlRes = await fetchImpl(presignJson.download_url, { redirect: 'error' });
+                  dlRes = await fetchImpl(presignJson.download_url, {
+                    redirect: 'error',
+                    signal: AbortSignal.timeout(30_000),
+                  });
                 }
               }
               if (!dlRes) {
                 dlRes = await fetchImpl(`${relayUrl}/blobs/${blobRef.blob_id}`, {
                   headers: sess.headers,
                   redirect: 'error',
+                  signal: AbortSignal.timeout(30_000),
                 });
               }
               if (!dlRes.ok) {
@@ -2838,7 +2896,56 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   result: jsonToolResult({ error_code: 'blob_download_failed', status: dlRes.status }, true),
                 };
               }
-              encryptedBytes = new Uint8Array(await dlRes.arrayBuffer());
+              const contentLen = Number(dlRes.headers.get('content-length') ?? '0');
+              if (Number.isFinite(contentLen) && contentLen > maxEncryptedBytes) {
+                await dlRes.body?.cancel().catch(() => undefined);
+                return {
+                  jsonrpc: '2.0',
+                  id,
+                  result: jsonToolResult({ error_code: 'blob_too_large', max_bytes: maxEncryptedBytes }, true),
+                };
+              }
+              if (!dlRes.body) {
+                const buf = new Uint8Array(await dlRes.arrayBuffer());
+                if (buf.byteLength > maxEncryptedBytes) {
+                  return {
+                    jsonrpc: '2.0',
+                    id,
+                    result: jsonToolResult({ error_code: 'blob_too_large', max_bytes: maxEncryptedBytes }, true),
+                  };
+                }
+                encryptedBytes = buf;
+              } else {
+                const reader = dlRes.body.getReader();
+                const chunks: Uint8Array[] = [];
+                let total = 0;
+                try {
+                  while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value) {
+                      total += value.byteLength;
+                      if (total > maxEncryptedBytes) {
+                        await reader.cancel().catch(() => undefined);
+                        return {
+                          jsonrpc: '2.0',
+                          id,
+                          result: jsonToolResult({ error_code: 'blob_too_large', max_bytes: maxEncryptedBytes }, true),
+                        };
+                      }
+                      chunks.push(value);
+                    }
+                  }
+                } finally {
+                  reader.releaseLock();
+                }
+                encryptedBytes = new Uint8Array(total);
+                let offset = 0;
+                for (const c of chunks) {
+                  encryptedBytes.set(c, offset);
+                  offset += c.byteLength;
+                }
+              }
             }
 
             const plainBytes = await decryptBlobBytes(encryptedBytes, blobRef, docId);
