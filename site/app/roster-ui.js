@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Organizer Roster UI controller for soraneSend Web PWA (Field-Ready Shelter Edition).
 
+import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
+import { deliverEnvelopeToRelays } from './protocol/delivery-client.js';
 import {
   createSignedManifest,
   generateEncryptionKeyPair,
+  keyHashFromDid,
+  publicJwkFromDidJwk,
+  sealDeliveryEnvelope,
+  verifySignedManifest,
 } from './protocol/delivery-envelope.js';
+import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
 import {
   computeDedupDigests,
   createAttendeeRosterTemplate,
   createEmployeeRosterTemplate,
   createEvacueeRosterTemplate,
   createRelayEnvelopeRosterSyncAdapter,
+  createS3SnapshotRosterSyncAdapter,
   createSignedRosterEvent,
   exportRosterEventsBundle,
   filterForSafetyInquiry,
@@ -19,6 +27,7 @@ import {
   generateShelterSituationReport,
   hasReceivedSupplyRound,
   importRosterEventsBundle,
+  listCredentialsRequiringRevocation,
   materializeRosterEntries,
   mergeRosterEvents,
   openRestrictedRosterFields,
@@ -27,6 +36,10 @@ import {
   sealRestrictedRosterFields,
   summarizeRoster,
 } from './protocol/roster.js';
+import {
+  createLocalWebCryptoSdJwtSigner,
+  issueSdJwtFromRosterEntry,
+} from './protocol/sdjwt-issuer.js';
 import {
   collectSpotRosterV2,
   createSpotInvitationV2,
@@ -453,11 +466,17 @@ export function initRosterUi({ state, saveState, toast, $ }) {
     if (!rec) return;
 
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
+    const summary = summarizeRoster(rec.roster, entries);
     renderSummary(rec.roster, entries);
     renderDuplicateBanner(rec);
     renderInviteBox(rec);
     renderEntries(rec, entries);
     renderHqReport(rec.roster, entries);
+
+    const vcStatusEl = $('roster-vc-status');
+    if (vcStatusEl) {
+      vcStatusEl.textContent = `発行済アクティブ VC: ${summary.credentials_active} 件 / 失効済: ${summary.credentials_revoked} 件 / ステータス連動で要失効: ${summary.credentials_needing_revocation} 件`;
+    }
 
     const medBtn = $('btn-roster-enable-medical');
     if (medBtn) {
@@ -870,6 +889,226 @@ export function initRosterUi({ state, saveState, toast, $ }) {
       toast(`同期バンドルを取込: 有効 ${accepted.length} 件 / 拒否 ${rejected} 件`);
     } catch (err) {
       toast(err.message || '同期バンドルの取込に失敗しました', 'err');
+    }
+  });
+
+  $('btn-roster-batch-issue-vc')?.addEventListener('click', async () => {
+    const rec = currentRecord();
+    if (!rec || !state.identity?.signing) return;
+    const format = $('roster-vc-format')?.value || 'mso_mdoc';
+    const template = rec.roster.credential_templates?.[0];
+    if (!template) { toast('この名簿には VC テンプレートがありません', 'err'); return; }
+
+    const entries = materializeRosterEntries(rec.roster, rec.events || []);
+    const eligible = entries.filter((e) => (
+      e.status === 'active'
+      && !e.issued_credentials.some((c) => c.template_id === template.template_id && c.status === 'active')
+    ));
+    if (eligible.length === 0) {
+      toast('新規 VC 発行対象の在籍者（active・未発行）がいません');
+      return;
+    }
+
+    try {
+      const issuedArtifacts = [];
+      const newEvents = [];
+      let nextIdx = entries.reduce((max, e) => Math.max(max, ...e.issued_credentials.map((c) => (c.status_list_index ?? -1) + 1)), 0);
+
+      for (const entry of eligible) {
+        if (format === 'dc+sd-jwt') {
+          const holderPub = entry.reply_target?.did?.startsWith('did:jwk:')
+            ? publicJwkFromDidJwk(entry.reply_target.did)
+            : state.identity.signing.publicJwk;
+          const signer = createLocalWebCryptoSdJwtSigner(state.identity.did, state.identity.signing.privateJwk);
+          const issued = await issueSdJwtFromRosterEntry(signer, {
+            roster: rec.roster,
+            entry,
+            templateId: template.template_id,
+            holderPublicJwk: holderPub,
+            statusListIndex: nextIdx++,
+          });
+          newEvents.push(await createSignedRosterEvent({
+            rosterId: rec.roster.roster_id,
+            entryId: entry.entry_id,
+            actorSigning: state.identity.signing,
+            body: { kind: 'entry.credential_issued', credential: issued.credentialRef },
+          }));
+          issuedArtifacts.push({
+            entry_id: entry.entry_id,
+            name: entry.general_values.full_name || entry.entry_id,
+            format: 'dc+sd-jwt',
+            credential_id: issued.credentialId,
+            sd_jwt: issued.sdJwtCompact,
+          });
+        } else {
+          const { uri, preAuthorizedCode } = createOid4vciPreAuthorizedOffer({
+            credentialIssuerUrl: location.origin,
+            configurationId: template.mdoc?.doctype || template.template_id,
+            requireTxCode: true,
+          });
+          const credId = `mdoc_${Date.now()}_${nextIdx}`;
+          newEvents.push(await createSignedRosterEvent({
+            rosterId: rec.roster.roster_id,
+            entryId: entry.entry_id,
+            actorSigning: state.identity.signing,
+            body: {
+              kind: 'entry.credential_issued',
+              credential: {
+                credential_id: credId,
+                template_id: template.template_id,
+                format: 'mso_mdoc',
+                issued_at: Date.now(),
+                status_list_index: nextIdx++,
+              },
+            },
+          }));
+          issuedArtifacts.push({
+            entry_id: entry.entry_id,
+            name: entry.general_values.full_name || entry.entry_id,
+            format: 'mso_mdoc',
+            credential_id: credId,
+            oid4vci_offer_uri: uri,
+            pre_authorized_code: preAuthorizedCode,
+          });
+        }
+      }
+
+      rec.events = mergeRosterEvents(rec.events || [], newEvents);
+      saveState();
+      renderRosterView();
+
+      const outBox = $('roster-vc-output-box');
+      if (outBox) {
+        const head = document.createElement('strong');
+        head.textContent = `🪪 ${issuedArtifacts.length} 件の ${format} 発行データを生成しました`;
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'btn small-btn';
+        dlBtn.textContent = '発行バンドル JSON を保存';
+        dlBtn.addEventListener('click', () => {
+          downloadText(`${rec.roster.roster_id}-issued-${format}.json`, JSON.stringify(issuedArtifacts, null, 2), 'application/json;charset=utf-8');
+        });
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'btn small-btn';
+        closeBtn.textContent = '閉じる';
+        closeBtn.addEventListener('click', () => { outBox.classList.add('hidden'); outBox.replaceChildren(); });
+        const row = document.createElement('div');
+        row.className = 'btn-row';
+        row.append(dlBtn, closeBtn);
+        outBox.replaceChildren(head, row);
+        outBox.classList.remove('hidden');
+      }
+      toast(`${issuedArtifacts.length} 件の VC（${format}）を発行記録しました`);
+    } catch (err) {
+      toast(err.message || 'VC 発行に失敗しました', 'err');
+    }
+  });
+
+  $('btn-roster-revoke-due-vc')?.addEventListener('click', async () => {
+    const rec = currentRecord();
+    if (!rec || !state.identity?.signing) return;
+    const entries = materializeRosterEntries(rec.roster, rec.events || []);
+    const due = listCredentialsRequiringRevocation(rec.roster, entries);
+    if (due.length === 0) {
+      toast('現在、失効が必要な VC はありません');
+      return;
+    }
+    const revokeEvents = [];
+    for (const item of due) {
+      revokeEvents.push(await createSignedRosterEvent({
+        rosterId: rec.roster.roster_id,
+        entryId: item.entry_id,
+        actorSigning: state.identity.signing,
+        body: {
+          kind: 'entry.credential_revoked',
+          credential_id: item.credential.credential_id,
+          reason: `名簿ステータス変更 (${item.entry_status}) による自動失効`,
+        },
+      }));
+    }
+    rec.events = mergeRosterEvents(rec.events || [], revokeEvents);
+    saveState();
+    renderRosterView();
+    toast(`${revokeEvents.length} 件の VC を失効登録しました（Status List 更新対象）`);
+  });
+
+  $('btn-roster-broadcast-send')?.addEventListener('click', async () => {
+    const rec = currentRecord();
+    const textInput = $('roster-broadcast-text');
+    const text = (textInput?.value || '').trim();
+    if (!rec || !text || !state.identity?.signing) {
+      toast('一斉連絡の本文を入力してください', 'err');
+      return;
+    }
+    const entries = materializeRosterEntries(rec.roster, rec.events || []);
+    const targets = entries.filter((e) => e.status !== 'removed' && e.reply_target?.did);
+    if (targets.length === 0) {
+      toast('返信先 DID を持つメンバーがいません', 'err');
+      return;
+    }
+    let sent = 0;
+    let failed = 0;
+    for (const entry of targets) {
+      try {
+        let targetManifest = entry.reply_target.manifest;
+        if (!targetManifest) {
+          const kh = await keyHashFromDid(entry.reply_target.did);
+          const res = await fetch(`${state.identity.relayUrl}/manifests/${kh}`, { redirect: 'error' });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          targetManifest = await verifySignedManifest(await res.json());
+        }
+        const sealed = await sealDeliveryEnvelope({
+          senderPrivateJwk: state.identity.signing.privateJwk,
+          senderPublicJwk: state.identity.signing.publicJwk,
+          recipientManifest: targetManifest,
+          docId: `bcast_${rec.roster.roster_id}_${Date.now()}_${sent}`,
+          contentType: 'application/json',
+          payload: {
+            kind: 'roster.broadcast',
+            roster_id: rec.roster.roster_id,
+            roster_title: rec.roster.title,
+            text,
+            sent_at: Date.now(),
+          },
+        });
+        const bytes = base64UrlDecode(sealed.envelope.slice('sdd1:'.length));
+        const envelopeId = await sha256Hex(bytes);
+        const delivered = await deliverEnvelopeToRelays(targetManifest, { envelope: sealed.envelope, envelopeId, bytes }, { binary: true });
+        if (delivered.succeeded.length > 0) sent++;
+        else failed++;
+      } catch {
+        failed++;
+      }
+    }
+    if (sent > 0 && textInput) textInput.value = '';
+    toast(`E2EE 一斉連絡完了: 送信成功 ${sent} 件 / 失敗 ${failed} 件`, failed > 0 && sent === 0 ? 'err' : 'ok');
+  });
+
+  $('btn-roster-s3-sync')?.addEventListener('click', async () => {
+    const rec = currentRecord();
+    if (!rec || !state.identity?.signing || !state.identity?.encryption || !state.identity?.manifest) return;
+    try {
+      const adapter = createS3SnapshotRosterSyncAdapter({
+        rosterId: rec.roster.roster_id,
+        senderSigning: state.identity.signing,
+        syncRecipientManifest: state.identity.manifest,
+        syncRecipientKeys: {
+          signing: state.identity.signing,
+          encryption: state.identity.encryption.privateJwk,
+        },
+        storageBucketId: 'default',
+      });
+      const pushed = await adapter.pushSnapshot(rec.events || []);
+      const pulled = await adapter.pullEvents();
+      if (pulled.events.length > 0) {
+        rec.events = mergeRosterEvents(rec.events || [], pulled.events);
+        saveState();
+        renderRosterView();
+      }
+      toast(`S3 スナップショット同期完了 (${pushed.tier}): 送信 ${pushed.pushed} 件 / 受信 ${pulled.events.length} 件`);
+    } catch (err) {
+      toast(err.message || 'S3 スナップショット同期に失敗しました', 'err');
     }
   });
 

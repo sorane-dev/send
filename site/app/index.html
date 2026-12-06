@@ -399,6 +399,34 @@
             </div>
           </article>
 
+          <!-- VC Issuance & Revocation (mdoc / SD-JWT VC) -->
+          <article class="roster-card" id="roster-vc-card">
+            <div class="roster-card-head">
+              <h3>🪪 資格証明（社員証 / 避難者証 / 参加証 VC）発行・失効</h3>
+              <div class="btn-row">
+                <select id="roster-vc-format" class="ai-select" aria-label="VC フォーマット">
+                  <option value="mso_mdoc">ISO mdoc (OID4VCI Offer)</option>
+                  <option value="dc+sd-jwt">SD-JWT VC (選択的開示・即時署名)</option>
+                </select>
+                <button type="button" id="btn-roster-batch-issue-vc" class="btn primary small-btn">在籍者へ一括 VC 発行</button>
+                <button type="button" id="btn-roster-revoke-due-vc" class="btn small-btn">🚫 要失効 VC を一括失効</button>
+              </div>
+            </div>
+            <p id="roster-vc-status" class="small muted"></p>
+            <div id="roster-vc-output-box" class="roster-decrypted hidden"></div>
+          </article>
+
+          <!-- Pairwise Broadcast Messaging -->
+          <article class="roster-card" id="roster-broadcast-card">
+            <div class="roster-card-head">
+              <h3>📢 返信可メンバーへの E2EE 一斉連絡</h3>
+            </div>
+            <div class="roster-create-row">
+              <input id="roster-broadcast-text" type="text" placeholder="例: 本日 18:00 より体育館前で温かい食事を配布します。" maxlength="1000">
+              <button type="button" id="btn-roster-broadcast-send" class="btn primary small-btn">一斉送信</button>
+            </div>
+          </article>
+
           <!-- Disaster HQ Periodic Report (PII-free) -->
           <article class="roster-card">
             <div class="roster-card-head">
@@ -417,6 +445,7 @@
               <h3>安全な出力・CRDT 同期（案 E）</h3>
               <div class="btn-row">
                 <button type="button" id="btn-roster-relay-sync" class="btn primary small-btn">☁ リレー同期 (Push/Pull)</button>
+                <button type="button" id="btn-roster-s3-sync" class="btn small-btn">🗄 S3 スナップショット同期</button>
                 <button type="button" id="btn-roster-export-csv" class="btn small-btn">マスク済 CSV 出力</button>
                 <button type="button" id="btn-roster-export-bundle" class="btn small-btn">オフラインバンドル書出</button>
                 <label class="btn small-btn">
