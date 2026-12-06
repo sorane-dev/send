@@ -1166,6 +1166,7 @@ export function startContainerServer(options = {}) {
     threadStore = bundle.threadStore;
     notificationStore = bundle.notificationStore;
     receiptStore = bundle.receiptStore;
+    complianceStore = bundle.complianceStore;
     blobStore = bundle.blobStore;
     storageRecords = bundle.storageRecords;
     sessionStore = bundle.sessionStore;
