@@ -1029,14 +1029,22 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
       });
       if (created) return 'stored';
       // Someone created it between our check and our put.
-      const winner = await ownerOf(blobId);
-      if (winner === owner) return 'duplicate';
+      const existing = await headMeta(blobId);
+      const existingSize = Number(existing?.head.customMetadata?.size ?? existing?.head.size ?? 0) || 0;
+      if (existing?.head.customMetadata?.owner === owner && existingSize === bytes.byteLength) {
+        return 'duplicate';
+      }
       await bucket.delete(marker(owner, blobId));
       return 'conflict';
     },
     async reserveBlob(blobId, owner, sizeBytes, limits) {
-      const current = await ownerOf(blobId);
-      if (current !== null) return current === owner ? 'duplicate' : 'conflict';
+      const existing = await headMeta(blobId);
+      if (existing?.head.customMetadata?.owner) {
+        const existingSize = Number(existing.head.customMetadata.size ?? existing.head.size ?? 0) || 0;
+        return existing.head.customMetadata.owner === owner && existingSize === sizeBytes
+          ? 'duplicate'
+          : 'conflict';
+      }
       await bucket.put(marker(owner, blobId), new Uint8Array(0), { customMetadata: { size: String(sizeBytes) } });
       if (await usage(owner) > limits.maxOwnerBytes) {
         await bucket.delete(marker(owner, blobId));
@@ -1055,8 +1063,11 @@ export function createR2BlobStore(bucket: R2Bucket): DeliveryBlobStore {
         onlyIf: new Headers({ 'If-None-Match': '*' }),
       });
       if (created) return 'stored';
-      const winner = await ownerOf(blobId);
-      if (winner === owner) return 'duplicate';
+      const winner = await headMeta(blobId);
+      const winnerSize = Number(winner?.head.customMetadata?.size ?? winner?.head.size ?? 0) || 0;
+      if (winner?.head.customMetadata?.owner === owner && winnerSize === sizeBytes) {
+        return 'duplicate';
+      }
       await bucket.delete(marker(owner, blobId));
       return 'conflict';
     },
