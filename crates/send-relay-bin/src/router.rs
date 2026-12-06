@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Axum HTTP/WebSocket/SSE router for soraneSend Relay.
 
+use crate::storage_credentials::StorageCredentialCipher;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
@@ -47,6 +48,7 @@ use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 64;
 const MAX_MULTIPART_PARTS: u32 = 10_000;
@@ -88,6 +90,7 @@ pub struct RouterOptions {
     pub rate_limit_per_min: u32,
     pub trust_proxy: bool,
     pub http_client: reqwest::Client,
+    pub custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
 }
 
 impl Default for RouterOptions {
@@ -108,6 +111,7 @@ impl Default for RouterOptions {
             rate_limit_per_min: 120,
             trust_proxy: false,
             http_client: default_http_client(),
+            custom_storage_cipher: None,
         }
     }
 }
@@ -1323,15 +1327,38 @@ fn storage_bucket_summary(rec: &StorageBucketRecord) -> serde_json::Value {
     })
 }
 
-fn s3_config_from_bucket(rec: &StorageBucketRecord) -> S3PresignConfig {
-    S3PresignConfig {
+fn s3_config_from_bucket(
+    rec: &StorageBucketRecord,
+    cipher: Option<&StorageCredentialCipher>,
+) -> Result<S3PresignConfig, Response> {
+    let Some(cipher) = cipher else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "custom_storage_not_configured",
+        ));
+    };
+    let Some(encrypted) = rec.credentials.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_credentials_migration_required",
+        ));
+    };
+    let credentials = cipher
+        .decrypt(&rec.owner.to_string(), &rec.storage_id, encrypted)
+        .map_err(|_| {
+            err_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_credentials_unavailable",
+            )
+        })?;
+    Ok(S3PresignConfig {
         endpoint: rec.endpoint.clone(),
         region: rec.region.clone(),
         bucket: rec.bucket.clone(),
-        access_key_id: rec.access_key_id.clone(),
-        secret_access_key: rec.secret_access_key.clone(),
+        access_key_id: credentials.access_key_id,
+        secret_access_key: credentials.secret_access_key,
         force_path_style: rec.path_style,
-    }
+    })
 }
 
 fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
@@ -1346,6 +1373,7 @@ fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
 
 async fn resolve_s3_config(
     state: &AppState,
+    opts: &RouterOptions,
     owner: &KeyHash,
     requested_storage_id: Option<&str>,
 ) -> Result<(S3PresignConfig, Option<String>), Response> {
@@ -1357,7 +1385,10 @@ async fn resolve_s3_config(
             return Err(err_json(StatusCode::BAD_REQUEST, "invalid_storage_id"));
         }
         match state.store.get_storage_bucket(owner, raw_id).await {
-            Ok(Some(rec)) => return Ok((s3_config_from_bucket(&rec), rec.prefix)),
+            Ok(Some(rec)) => {
+                let config = s3_config_from_bucket(&rec, opts.custom_storage_cipher.as_deref())?;
+                return Ok((config, rec.prefix));
+            }
             Ok(None) => return Err(err_json(StatusCode::NOT_FOUND, "storage_not_found")),
             Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
         }
@@ -1365,7 +1396,8 @@ async fn resolve_s3_config(
     if let Ok(buckets) = state.store.list_storage_buckets(owner).await
         && let Some(def) = buckets.into_iter().find(|b| b.is_default)
     {
-        return Ok((s3_config_from_bucket(&def), def.prefix));
+        let config = s3_config_from_bucket(&def, opts.custom_storage_cipher.as_deref())?;
+        return Ok((config, def.prefix));
     }
     match &state.s3_presign {
         Some(cfg) => Ok((cfg.clone(), None)),
@@ -1464,10 +1496,11 @@ async fn post_presign_upload(
             return resp;
         }
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     if req.size_bytes == 0 || req.size_bytes > MAX_PRESIGN_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_size_bytes");
     }
@@ -1517,6 +1550,7 @@ async fn post_presign_upload(
 async fn get_presign_download(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
 ) -> Response {
@@ -1536,7 +1570,7 @@ async fn get_presign_download(
     if meta.owner != caller && !meta.recipients.contains(&caller) {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &meta.owner, None).await {
+    let (s3, prefix) = match resolve_s3_config(&state, &opts, &meta.owner, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1663,10 +1697,11 @@ async fn post_multipart_init(
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_size_bytes");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let ms = now_ms();
     match state
         .store
@@ -1738,6 +1773,7 @@ async fn post_multipart_init(
 async fn post_multipart_part_url(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<MultipartPartReq>,
 ) -> Response {
@@ -1760,10 +1796,11 @@ async fn post_multipart_part_url(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
 
     let is_batch = req.parts.is_some();
     let specs: Vec<MultipartPartSpec> = match req.parts {
@@ -1870,10 +1907,11 @@ async fn post_multipart_complete(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
 
     let mut xml = String::from("<CompleteMultipartUpload>");
     for part in &req.parts {
@@ -1944,10 +1982,11 @@ async fn post_multipart_abort(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let mut query = BTreeMap::new();
     query.insert("uploadId".into(), req.upload_id);
     let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
@@ -1995,6 +2034,13 @@ struct StorageBucketCreateReq {
     label: Option<String>,
 }
 
+impl Drop for StorageBucketCreateReq {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+    }
+}
+
 fn default_s3_region() -> String {
     "auto".into()
 }
@@ -2039,8 +2085,9 @@ async fn get_storage_buckets(
 async fn post_storage_bucket(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
-    Json(req): Json<StorageBucketCreateReq>,
+    Json(mut req): Json<StorageBucketCreateReq>,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -2051,7 +2098,9 @@ async fn post_storage_bucket(
     }
     let storage_id = req
         .storage_id
-        .map(|s| s.trim().to_owned())
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_owned)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("bkt_{}", random_hex(8)));
     if !is_valid_storage_id(&storage_id)
@@ -2062,6 +2111,29 @@ async fn post_storage_bucket(
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
     }
+    let Some(cipher) = opts.custom_storage_cipher.as_deref() else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "custom_storage_not_configured",
+        );
+    };
+    let credentials_result = cipher.encrypt(
+        &auth.bucket.to_string(),
+        &storage_id,
+        req.access_key_id.trim(),
+        &req.secret_access_key,
+    );
+    req.access_key_id.zeroize();
+    req.secret_access_key.zeroize();
+    let credentials = match credentials_result {
+        Ok(value) => value,
+        Err(_) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_credentials_encrypt_failed",
+            );
+        }
+    };
     let Ok(existing_list) = state.store.list_storage_buckets(&auth.bucket).await else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
@@ -2085,12 +2157,13 @@ async fn post_storage_bucket(
         endpoint: req.endpoint.trim().trim_end_matches('/').to_owned(),
         region: req.region.trim().to_owned(),
         bucket: req.bucket.trim().to_owned(),
-        prefix: req.prefix.map(|p| p.trim_matches('/').to_owned()),
+        prefix: req.prefix.take().map(|p| p.trim_matches('/').to_owned()),
         path_style: req.path_style,
-        access_key_id: req.access_key_id.trim().to_owned(),
-        secret_access_key: req.secret_access_key,
+        access_key_id: String::new(),
+        secret_access_key: String::new(),
+        credentials: Some(credentials),
         is_default: req.is_default,
-        label: req.label,
+        label: req.label.take(),
         created_at: ms,
         updated_at: ms,
     };
@@ -2390,7 +2463,7 @@ async fn delete_fallback_blob(
     match state.store.ack_blob_recipient(&blob_id, &auth.bucket).await {
         Ok(BlobAckOutcome::Deleted) => {
             if let Some(owner) = owner_opt
-                && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+                && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
             {
                 let key = s3_key_for_blob(&blob_id, prefix.as_deref());
                 s3_delete_blob_best_effort(&opts.http_client, &s3, &key, now_ms()).await;
@@ -2986,7 +3059,7 @@ async fn post_inbox_ack(
             {
                 blobs_deleted += 1;
                 if let Some(owner) = owner_opt
-                    && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+                    && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
                 {
                     let key = s3_key_for_blob(bid, prefix.as_deref());
                     s3_delete_blob_best_effort(&opts.http_client, &s3, &key, ms).await;
@@ -4838,6 +4911,45 @@ mod tests {
         (status, json)
     }
 
+    fn storage_router_options() -> RouterOptions {
+        RouterOptions {
+            custom_storage_cipher: Some(Arc::new(StorageCredentialCipher::for_tests())),
+            ..RouterOptions::default()
+        }
+    }
+
+    #[test]
+    fn custom_storage_credentials_fail_closed_without_key_or_migration() {
+        let record = StorageBucketRecord {
+            storage_id: "legacy-bucket".into(),
+            owner: KeyHash(Digest32::from_bytes([0x11; 32])),
+            endpoint: "https://s3.example.jp".into(),
+            region: "auto".into(),
+            bucket: "documents".into(),
+            prefix: None,
+            path_style: true,
+            access_key_id: "LEGACY_ACCESS".into(),
+            secret_access_key: "LEGACY_SECRET".into(),
+            credentials: None,
+            is_default: true,
+            label: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert_eq!(
+            s3_config_from_bucket(&record, None).err().unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let cipher = StorageCredentialCipher::for_tests();
+        assert_eq!(
+            s3_config_from_bucket(&record, Some(&cipher))
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     async fn auth_headers(app: &Router, kp: &Es256SigningKeyPair) -> Vec<(&'static str, String)> {
         let bucket = key_hash_from_did(&kp.did).unwrap();
         let (st, ch) = call_json(
@@ -6376,7 +6488,7 @@ mod tests {
             blind_read_token: None,
             notification_hosts: Default::default(),
         };
-        let app = build_router(state);
+        let app = build_router_with_options(state, storage_router_options());
 
         let principal = Es256SigningKeyPair::generate().unwrap();
         let agent = Es256SigningKeyPair::generate().unwrap();
@@ -7710,7 +7822,7 @@ mod tests {
             blind_read_token: None,
             notification_hosts: HashSet::new(),
         };
-        let app = build_router(state);
+        let app = build_router_with_options(state, storage_router_options());
 
         // Receipt issuer endpoint + CORS preflight
         let (st_ri, ri_json) = call_json(
@@ -9453,16 +9565,19 @@ mod tests {
     async fn storage_buckets_full_crud_and_s3_resolution() {
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
         let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
-        let app = build_router(AppState {
-            store,
-            stream_hub: StreamHub::new(),
-            relay_key,
-            s3_presign: None,
-            max_blob_bytes_per_key: 1024 * 1024,
-            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
-            blind_read_token: None,
-            notification_hosts: HashSet::new(),
-        });
+        let app = build_router_with_options(
+            AppState {
+                store: store.clone(),
+                stream_hub: StreamHub::new(),
+                relay_key,
+                s3_presign: None,
+                max_blob_bytes_per_key: 1024 * 1024,
+                relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+                blind_read_token: None,
+                notification_hosts: HashSet::new(),
+            },
+            storage_router_options(),
+        );
 
         let alice = Es256SigningKeyPair::generate().unwrap();
         let bob = Es256SigningKeyPair::generate().unwrap();
@@ -9558,6 +9673,18 @@ mod tests {
             assert_eq!(st, StatusCode::CREATED);
             assert!(j["bucket"].get("secret_access_key").is_none());
         }
+
+        let alice_bucket = key_hash_from_did(&alice.did).unwrap();
+        let persisted = store
+            .get_storage_bucket(&alice_bucket, "bkt-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(persisted.access_key_id.is_empty());
+        assert!(persisted.secret_access_key.is_empty());
+        let encrypted = persisted.credentials.as_deref().unwrap();
+        assert!(!encrypted.contains("AK_TEST"));
+        assert!(!encrypted.contains("NEVER_EXPOSE"));
 
         // GET /storage/buckets lists both & default_id == bkt-2
         let (st_list, list_j) = call_json(

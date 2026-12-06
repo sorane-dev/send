@@ -57,8 +57,12 @@ pub struct StorageBucketRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     pub path_style: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub access_key_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<String>,
     #[serde(default)]
     pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,6 +1393,7 @@ pub(crate) mod tests {
             path_style: true,
             access_key_id: "AKIA_TEST".into(),
             secret_access_key: "SECRET_TEST".into(),
+            credentials: None,
             is_default,
             label: Some(storage_id.into()),
             created_at,

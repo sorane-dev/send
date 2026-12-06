@@ -10,6 +10,7 @@ use send_relay_bin::oci_nosql_kv::{OciNoSqlKvBackend, OciNoSqlKvConfig};
 use send_relay_bin::router::{AppState, RouterOptions, build_router_with_options};
 use send_relay_bin::s3_object_store::S3ObjectStore;
 use send_relay_bin::sqlite_store::SqliteRelayStore;
+use send_relay_bin::storage_credentials::StorageCredentialCipher;
 use send_relay_bin::tee_gcp::{
     ConfidentialSpaceAttestationProvider, ConfidentialSpaceConfig, GcpKmsTeeUnwrapConfig,
     unwrap_secret_via_gcp_kms,
@@ -276,6 +277,7 @@ struct ParsedServerConfig {
     oidc_issuers: std::collections::HashMap<String, Vec<String>>,
     blind_read_token: Option<String>,
     notification_hosts: std::collections::HashSet<String>,
+    custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
 }
 
 fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConfig {
@@ -336,6 +338,12 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         .filter(|host| !host.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
+    let custom_storage_cipher = get("S3_CUSTOM_STORAGE_KEY").map(|encoded| {
+        Arc::new(
+            StorageCredentialCipher::from_base64url(&encoded)
+                .expect("S3_CUSTOM_STORAGE_KEY must be a base64url-encoded 32-byte key"),
+        )
+    });
 
     ParsedServerConfig {
         port,
@@ -354,6 +362,7 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         oidc_issuers,
         blind_read_token,
         notification_hosts,
+        custom_storage_cipher,
     }
 }
 
@@ -404,6 +413,7 @@ fn build_app_state_and_options(
         oidc_issuers: cfg.oidc_issuers,
         rate_limit_per_min: cfg.rate_limit_per_min,
         trust_proxy: cfg.trust_proxy,
+        custom_storage_cipher: cfg.custom_storage_cipher,
         ..RouterOptions::default()
     };
     let state = AppState {
@@ -545,6 +555,7 @@ mod tests {
         assert!(def.allowed_git_hosts.contains("gitlab.com"));
         assert!(def.blind_read_token.is_none());
         assert!(def.notification_hosts.is_empty());
+        assert!(def.custom_storage_cipher.is_none());
 
         let custom = parse_server_config(|k| match k {
             "PORT" => Some("9090".into()),
@@ -562,6 +573,7 @@ mod tests {
             "MAINTENANCE_AUTH_TOKEN" => Some("maint-tok".into()),
             "BLIND_READ_TOKEN" => Some("fallback-blind".into()),
             "DELIVERY_NOTIFICATION_HOSTS" => Some("Hooks.Example.JP, , web.example.jp".into()),
+            "S3_CUSTOM_STORAGE_KEY" => Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
             _ => None,
         });
         assert_eq!(custom.port, 9090);
@@ -586,6 +598,7 @@ mod tests {
         assert_eq!(custom.blind_read_token.as_deref(), Some("fallback-blind"));
         assert!(custom.notification_hosts.contains("hooks.example.jp"));
         assert!(custom.notification_hosts.contains("web.example.jp"));
+        assert!(custom.custom_storage_cipher.is_some());
 
         // Zero rate limit falls back to 120; DELIVERY_BLIND_READ_TOKEN takes precedence
         let prec = parse_server_config(|k| match k {

@@ -1978,6 +1978,7 @@ mod tests {
             path_style: true,
             access_key_id: "ak".into(),
             secret_access_key: "sk".into(),
+            credentials: None,
             is_default: def,
             label: None,
             created_at: ts,
