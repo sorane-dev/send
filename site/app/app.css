@@ -1028,6 +1028,13 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   margin-bottom: 0.65rem;
 }
 .roster-card-head h3 { margin: 0; }
+
+.procedure-guide {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow: auto;
+}
 .roster-create-row, .roster-filter-row {
   display: flex;
   gap: 0.5rem;

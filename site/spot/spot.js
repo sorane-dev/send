@@ -317,7 +317,7 @@ async function applyInvitationToken(token) {
       element('recipient').value = preview.receiverDid;
     }
     if (fpEl) {
-      fpEl.textContent = `主催者確認コード: ${preview.keyHashShort}${preview.title ? `（${preview.title}）` : ''} — 避難所掲示板のコードと一致しているか確認して「帳票を開く」を押してください。`;
+      fpEl.textContent = `主催者確認コード: ${preview.keyHashShort}${preview.title ? `（${preview.title}）` : ''}。主催者から案内されたコードと照合して「帳票を開く」を押してください。`;
       fpEl.hidden = false;
     }
     status.textContent = '招待 QR を読み取りました。主催者確認コードを確認して「帳票を開く」を押してください。';

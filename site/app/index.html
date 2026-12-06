@@ -130,6 +130,7 @@
           <span class="small muted">Context:</span>
           <label class="ai-check"><input id="ai-attach-chat" type="checkbox"> Selected chat message (L1)</label>
           <label class="ai-check"><input id="ai-attach-wallet" type="checkbox"> Wallet metadata only (L2)</label>
+          <label id="ai-procedure-context" class="ai-check hidden"><input id="ai-attach-procedure" type="checkbox"> <span id="ai-procedure-title"></span></label>
         </div>
         <div id="ai-cloud-consent-row" class="ai-consent-row hidden">
           <label class="ai-check warn">
@@ -261,6 +262,17 @@
       </header>
 
       <div class="roster-body">
+        <article class="roster-card" id="procedure-import">
+          <h3>申請テンプレートを読み込む</h3>
+          <label for="procedure-file" class="small">soraneDocs で保存した .procedure.md</label>
+          <input id="procedure-file" type="file" accept=".md,text/markdown">
+          <p id="procedure-import-status" class="small" role="status"></p>
+          <div id="procedure-preview" class="hidden">
+            <div id="procedure-preview-content"></div>
+            <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
+          </div>
+        </article>
+
         <!-- Create Roster Bar -->
         <article class="roster-card">
           <h3>新しい名簿を作成</h3>
@@ -281,6 +293,14 @@
         </div>
 
         <div id="roster-workspace" class="hidden">
+          <article class="roster-card hidden" id="procedure-active">
+            <div id="procedure-active-content"></div>
+            <div class="btn-row">
+              <button type="button" id="btn-procedure-export" class="btn small-btn">テンプレートを保存</button>
+              <button type="button" id="btn-procedure-ask-ai" class="btn small-btn">申請案内を AI に添付</button>
+            </div>
+            <p id="procedure-intake-status" class="small" role="status"></p>
+          </article>
           <!-- KPI Summary (PII-free) -->
           <div id="roster-summary-grid" class="roster-kpi-grid" aria-live="polite"></div>
 
@@ -332,7 +352,7 @@
           </article>
 
           <!-- Staff Proxy / Household Direct Registration (No-Smartphone Evacuees) -->
-          <article class="roster-card">
+          <article class="roster-card" id="roster-manual-card">
             <details id="roster-manual-details">
               <summary class="roster-summary-head">➕ スタッフ代理登録（スマホ非所持者・世帯まとめ入力）</summary>
               <form id="roster-manual-form" class="roster-manual-grid">
@@ -428,7 +448,7 @@
           </article>
 
           <!-- Disaster HQ Periodic Report (PII-free) -->
-          <article class="roster-card">
+          <article class="roster-card" id="roster-hq-card">
             <div class="roster-card-head">
               <h3>📊 災害対策本部 定時報告（PII なし集計）</h3>
               <div class="btn-row">
