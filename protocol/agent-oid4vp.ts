@@ -7,7 +7,7 @@
 // - Holder-side incoming oid4vp.request triage & mobile wallet escalation
 
 import { base64UrlDecode, base64UrlEncode, toArrayBuffer } from './cose-envelope.js';
-import { canonicalPublicP256Jwk, type P256PublicJwk } from './delivery-verify.js';
+import { canonicalPublicP256Jwk, publicJwkFromDidJwk, type P256PublicJwk } from './delivery-verify.js';
 import type { DelegationConstraints } from './agent-delegation.js';
 import {
   buildOid4vpSessionTranscript,
@@ -402,8 +402,29 @@ export async function verifyOid4vpRequestJwt(
     throw new Error('invalid_jar_jwt: missing dcql_query');
   }
 
+  const didFromClientId = clientId.startsWith('did:jwk:')
+    ? clientId
+    : clientId.startsWith('decentralized_identifier:did:jwk:')
+      ? clientId.slice('decentralized_identifier:'.length)
+      : null;
+
   let verifyJwk: P256PublicJwk;
-  if (options.expectedSignerPublicJwk) {
+  if (didFromClientId) {
+    const didJwk = canonicalPublicP256Jwk(publicJwkFromDidJwk(didFromClientId) as unknown as Record<string, unknown>);
+    if (options.expectedSignerPublicJwk) {
+      const expJwk = canonicalPublicP256Jwk(options.expectedSignerPublicJwk);
+      if (expJwk.x !== didJwk.x || expJwk.y !== didJwk.y) {
+        throw new Error('invalid_jar_jwt: client_id did:jwk does not match expected signer');
+      }
+    }
+    if (header.jwk && typeof header.jwk === 'object') {
+      const hdrJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
+      if (hdrJwk.x !== didJwk.x || hdrJwk.y !== didJwk.y) {
+        throw new Error('invalid_jar_jwt: header jwk does not match client_id did:jwk');
+      }
+    }
+    verifyJwk = didJwk;
+  } else if (options.expectedSignerPublicJwk) {
     verifyJwk = canonicalPublicP256Jwk(options.expectedSignerPublicJwk);
     if (header.jwk && typeof header.jwk === 'object') {
       const hdrJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
@@ -411,10 +432,8 @@ export async function verifyOid4vpRequestJwt(
         throw new Error('invalid_jar_jwt: header jwk does not match expected signer');
       }
     }
-  } else if (header.jwk && typeof header.jwk === 'object') {
-    verifyJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
   } else {
-    throw new Error('invalid_jar_jwt: missing verification public key');
+    throw new Error('invalid_jar_jwt: missing trusted verification public key (did:jwk client_id or expectedSignerPublicJwk required)');
   }
 
   const cryptoKey = await crypto.subtle.importKey(
