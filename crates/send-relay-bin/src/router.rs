@@ -266,6 +266,57 @@ async fn check_rate_limit(
     }
 }
 
+fn api_rate_limit_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if method == Method::OPTIONS || !path.starts_with("/api/delivery/v1/") {
+        return None;
+    }
+    if method == Method::GET && path == "/api/delivery/v1/challenge" {
+        return Some("challenge");
+    }
+    if method == Method::GET && path == "/api/delivery/v1/attestation" {
+        return Some("attestation");
+    }
+    if method == Method::POST && path == "/api/delivery/v1/submit" {
+        return Some("submit");
+    }
+    if method == Method::POST
+        || method == Method::PUT
+        || method == Method::PATCH
+        || method == Method::DELETE
+    {
+        return Some("write");
+    }
+    None
+}
+
+async fn api_rate_limit(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    req: HttpRequest<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(scope) = api_rate_limit_scope(req.method(), req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let ip = extract_client_ip(req.headers(), opts.trust_proxy);
+    if let Err(mut response) = check_rate_limit(
+        &state,
+        &limiter,
+        &opts,
+        &format!("api:{scope}:{ip}"),
+        now_ms(),
+    )
+    .await
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return response;
+    }
+    next.run(req).await
+}
+
 async fn cors_and_security_headers(req: HttpRequest<axum::body::Body>, next: Next) -> Response {
     let mut resp = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -417,18 +468,10 @@ struct AttestationQuery {
 
 async fn get_attestation(
     State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
-    headers: HeaderMap,
     Query(q): Query<AttestationQuery>,
 ) -> Response {
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) =
-        check_rate_limit(&state, &limiter, &opts, &format!("attestation:{ip}"), ms).await
-    {
-        return r;
-    }
     let Some(ref provider) = opts.tee_provider else {
         return err_json(StatusCode::NOT_FOUND, "tee_attestation_not_enabled");
     };
@@ -527,26 +570,8 @@ struct ChallengeQuery {
     purpose: Option<String>,
 }
 
-async fn get_challenge(
-    State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
-    Extension(opts): Extension<Arc<RouterOptions>>,
-    headers: HeaderMap,
-    Query(q): Query<ChallengeQuery>,
-) -> Response {
+async fn get_challenge(State(state): State<AppState>, Query(q): Query<ChallengeQuery>) -> Response {
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) = check_rate_limit(
-        &state,
-        &limiter,
-        &opts,
-        &format!("challenge:{ip}:{}", q.recipient_bucket),
-        ms,
-    )
-    .await
-    {
-        return r;
-    }
     let nonce = random_hex(16);
     let exp = ms + CHALLENGE_TTL_MS;
     let scope = match q.purpose.as_deref() {
@@ -2705,7 +2730,6 @@ struct SubmitJsonReq {
 
 async fn post_submit(
     State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
     Query(query): Query<SubmitQuery>,
@@ -2814,18 +2838,6 @@ async fn post_submit(
     }
 
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) = check_rate_limit(
-        &state,
-        &limiter,
-        &opts,
-        &format!("submit:{ip}:{recipient_bucket}"),
-        ms,
-    )
-    .await
-    {
-        return r;
-    }
     match state.store.count_inbox(&recipient_bucket).await {
         Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
             return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
@@ -4889,6 +4901,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
+    let rate_limit_state = state.clone();
     let limiter = Arc::new(RateLimiter::new(options.rate_limit_per_min.max(1), 60_000));
     let delegated_sessions = Arc::new(DelegatedSessionStore);
     let options = Arc::new(options);
@@ -4995,6 +5008,10 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_bind_alias).delete(delete_bind_alias),
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
+        .layer(middleware::from_fn_with_state(
+            rate_limit_state,
+            api_rate_limit,
+        ))
         .layer(middleware::from_fn(cors_and_security_headers))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
@@ -8541,6 +8558,23 @@ mod tests {
         .await;
         assert_eq!(st_s2, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(s2["error"], "rate_limit_exceeded");
+
+        // Rate limiting runs before JSON extraction and signature verification on other writes.
+        let manifest_path = format!("/api/delivery/v1/manifests/{rec_b}");
+        let malformed_manifest = || {
+            Request::builder()
+                .method("PUT")
+                .uri(&manifest_path)
+                .header("content-type", "application/json")
+                .header("cf-connecting-ip", "203.0.113.80")
+                .body(Body::from("{"))
+                .unwrap()
+        };
+        let first = rep1.clone().oneshot(malformed_manifest()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+        let second = rep2.clone().oneshot(malformed_manifest()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second.headers().get(header::RETRY_AFTER).unwrap(), "60");
     }
 
     #[tokio::test]
