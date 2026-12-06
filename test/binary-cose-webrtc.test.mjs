@@ -104,7 +104,7 @@ test('sealAndDeliverDocumentAuto routes across inline, presign_single, and multi
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const s3Presign = {
-    endpoint: 'https://s3.mock.local',
+    endpoint: 'https://s3.mock.example',
     region: 'auto',
     bucket: 'send-blobs',
     accessKeyId: 'test-key',
@@ -117,7 +117,7 @@ test('sealAndDeliverDocumentAuto routes across inline, presign_single, and multi
   const fetchImpl = async (input, init = {}) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
     const url = new URL(req.url);
-    if (url.origin === 'https://s3.mock.local') {
+    if (url.origin === 'https://s3.mock.example') {
       const key = url.pathname.replace(/^\/send-blobs\//, '');
       if (req.method === 'POST' && url.searchParams.has('uploads')) {
         const id = `up-${++uploadSeq}`;
