@@ -2,7 +2,7 @@
 // Production Verifiable Credential (SD-JWT / JWT-VC / Domain Linkage) verifier
 // for Distributed Document Delivery v2 alias attestation.
 // Uses only Web Standard APIs (crypto.subtle) so it runs identically on
-// Cloudflare Workers, Firebase Cloud Functions, and Node.js 22 containers.
+// Cloudflare Workers, Firebase Cloud Functions, and Node.js 26 containers.
 
 import { normalizeJapaneseCorporateNumber } from '../protocol/alias-normalization.js';
 import {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Profile E Phase 4: Principal-side Agent Delegation Management & HITL Approval
 // workflow helpers shared between the Web PWA (Passkey-protected) and Node tests.
-// Runtime-neutral: compatible with Browsers, Node.js 22, and Workers.
+// Runtime-neutral: compatible with Browsers, Node.js 26, and Workers.
 
 import {
   computeDelegationDigest,

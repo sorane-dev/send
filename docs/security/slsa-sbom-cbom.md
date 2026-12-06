@@ -9,7 +9,7 @@ assessment and operational validation belong to the separate
 
 ## Generate and check inventories
 
-Run the following commands with Node.js 22:
+Run the following commands with Node.js 26 LTS:
 
 ```sh
 npm ci

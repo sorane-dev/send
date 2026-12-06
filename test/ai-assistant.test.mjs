@@ -308,14 +308,30 @@ test('Relay stateless GitHub App OAuth exchange & refresh endpoints enforce conf
   assert.equal(unconfiguredRes.status, 503);
   assert.equal(unconfiguredRes.headers.get('cache-control'), 'no-store');
 
-  // 2. OPTIONS preflight returns 204
+  // 2. Client credentials alone cannot turn the relay into an unrestricted code exchanger.
+  const missingAllowlistRes = await dispatchDeliveryRelay(
+    new Request('https://send.sorane.dev/api/delivery/v1/oauth/github/exchange', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'abc', code_verifier: 'v'.repeat(43), redirect_uri: 'https://evil.example/cb' }),
+    }),
+    store,
+    deliveryRelayOptionsFromEnv({
+      GITHUB_APP_CLIENT_ID: 'Iv1.relayclient',
+      GITHUB_APP_CLIENT_SECRET: 'relay-secret-value',
+    }),
+  );
+  assert.equal(missingAllowlistRes.status, 400);
+  assert.equal((await missingAllowlistRes.json()).error, 'invalid_redirect_uri');
+
+  // 3. OPTIONS preflight returns 204
   const preflight = await dispatchDeliveryRelay(
     new Request('https://send.sorane.dev/api/delivery/v1/oauth/github/exchange', { method: 'OPTIONS' }),
     store,
   );
   assert.equal(preflight.status, 204);
 
-  // 3. Configured relay enforces redirect_uri allowlist and PKCE verifier format
+  // 4. Configured relay enforces redirect_uri allowlist and PKCE verifier format
   const upstreamCalls = [];
   const mockFetch = async (url, init) => {
     const u = String(url);

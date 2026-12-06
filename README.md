@@ -145,7 +145,7 @@ The charts track first-party implementation and test code size across stacks and
 
 ## Local development
 
-Use Node.js 22.
+Use Node.js 26 LTS.
 
 ```sh
 npm ci
@@ -301,7 +301,7 @@ bounds DEFLATE expansion at 64 MiB and applies a 200× ratio cap with a 1 MiB
 allowance for small messages.
 
 The release uses Workers Builds on `sorane-dev/send`'s `main` branch. The Worker
-runs the Node.js 22 tests, type-check and site build before Wrangler deploys.
+runs the Node.js 26 LTS tests, type-check and site build before Wrangler deploys.
 For pull requests, Workers Builds generates the site and runs a Wrangler
 dry run so branch checks can validate packaging without provisioning preview
 storage.

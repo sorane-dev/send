@@ -2391,6 +2391,7 @@ dependencies = [
 name = "send-relay-bin"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "axum",
  "base64ct",
@@ -2415,6 +2416,7 @@ dependencies = [
  "tower",
  "url",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
