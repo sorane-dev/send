@@ -368,8 +368,8 @@ assumed the full inbox would be returned in one response.
 - [In-app guidance and AI assistant design](docs/design/ai-assistant-and-byoai.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)
 - [A2A extension (`send-cose-a2a-v1`)](docs/design/send-cose-a2a-v1.md) · [OAuth-protected MCP HTTP transport](docs/design/mcp-http.md)
-- [Roster management, QR intake, VC issuance, and AI assistance design (JA)](docs/design/roster-management-ja.md) · [Declarative procedure template example (`risai-shomei.procedure.md`)](docs/templates/risai-shomei.procedure.md)
-- [Legal compliance, E2EE abuse reporting, and client file safety design (JA)](docs/design/legal-compliance-and-safety-ja.md) · [Compliance operations runbook (JA)](docs/operations/compliance-runbook-ja.md)
+- [Roster management, QR intake, VC issuance, and AI assistance design](docs/design/roster-management.md) · [Declarative procedure template example (`risai-shomei.procedure.md`)](docs/templates/risai-shomei.procedure.md)
+- [Legal compliance, E2EE abuse reporting, and client file safety design](docs/design/legal-compliance-and-safety.md) · [Compliance operations runbook](docs/operations/compliance-runbook.md)
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 formal specification](docs/formal/delivery/README.md)
@@ -470,7 +470,7 @@ and [did-management-and-social-graph.md](docs/design/did-management-and-social-g
 
 - **SBOM, CBOM & EU CRA VEX (CycloneDX 1.6)**: Generate deterministic SBOM (`sbom.cdx.json`), CBOM (`cbom.cdx.json`), EU CRA VEX (`vex.cdx.json`), and unified BOM (`bom.cdx.json`) across npm, Cargo, vendored PQC bundles, and digest-pinned container images with `npm run bom:generate`; validate schema, drift against [docs/security/cbom.cdx.json](docs/security/cbom.cdx.json), weak-crypto absence, and workflow/Dockerfile pinning with `npm run bom:check`.
 - **SLSA Build Level 3 & Attestations**: Tagged releases (`v*.*.*`) run [`.github/workflows/release.yml`](.github/workflows/release.yml) with GitHub Artifact Attestations (`actions/attest-build-provenance`, `actions/attest`) and an isolated `slsa-framework/actions` SLSA L3 observer workflow.
-- **Policies, Compliance & Verification Guide**: See [SECURITY.md](SECURITY.md), [SLSA / SBOM / CBOM guide](docs/security/slsa-sbom-cbom.md), [deny.toml](deny.toml), [legal compliance design (JA)](docs/design/legal-compliance-and-safety-ja.md), [compliance runbook (JA)](docs/operations/compliance-runbook-ja.md), and the offline compliance CLI [`scripts/compliance-ops.mjs`](scripts/compliance-ops.mjs).
+- **Policies, Compliance & Verification Guide**: See [SECURITY.md](SECURITY.md), [SLSA / SBOM / CBOM guide](docs/security/slsa-sbom-cbom.md), [deny.toml](deny.toml), [legal compliance design](docs/design/legal-compliance-and-safety.md), [compliance runbook](docs/operations/compliance-runbook.md), and the offline compliance CLI [`scripts/compliance-ops.mjs`](scripts/compliance-ops.mjs).
 
 ## Origin and license
 
