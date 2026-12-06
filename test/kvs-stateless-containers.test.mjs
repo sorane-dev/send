@@ -22,6 +22,7 @@ import {
 } from '../protocol/delivery-envelope.js';
 import { base64UrlEncodeBytes, keyHashFromDid } from '../protocol/delivery-verify.js';
 import { generateRelaySigningKey } from '../worker/delivery-relay.js';
+import { deliveryApiRateLimitScope } from '../worker/api-rate-limit.js';
 import { createFirestoreRestKvBackend, encodeFirestoreDocId } from '../worker/firestore-kv.js';
 import { createMemoryKvBackend } from '../worker/kvs-store.js';
 import { startContainerServer } from '../deploy/container/server.mjs';
@@ -280,6 +281,43 @@ test('KvBackend conformance passes on MemoryKvBackend and FirestoreRestKvBackend
     assert.ok(longId.length < 200);
   } finally {
     await fs.close();
+  }
+});
+
+test('Node and Worker rate-limit scopes cover mutating APIs before body parsing', async () => {
+  assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/challenge'), 'challenge');
+  assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/attestation'), 'attestation');
+  assert.equal(deliveryApiRateLimitScope('POST', '/api/delivery/v1/submit'), 'submit');
+  assert.equal(deliveryApiRateLimitScope('POST', '/api/delivery/v1/oauth/github/exchange'), 'oauth');
+  assert.equal(deliveryApiRateLimitScope('PUT', '/api/delivery/v1/manifests/test'), 'write');
+  assert.equal(deliveryApiRateLimitScope('POST', '/api/delivery/v1/auth/session'), 'write');
+  assert.equal(deliveryApiRateLimitScope('OPTIONS', '/api/delivery/v1/manifests/test'), undefined);
+  assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/manifests/test'), undefined);
+
+  const server = startContainerServer({
+    port: 0,
+    storageBackend: 'memory',
+    rateLimitPerMin: 1,
+    trustProxy: true,
+    env: {},
+  });
+  try {
+    await new Promise((resolve) => server.once('listening', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const malformedWrite = () => fetch(`${baseUrl}/api/delivery/v1/manifests/${'a'.repeat(64)}`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': '203.0.113.90',
+      },
+      body: '{',
+    });
+    assert.equal((await malformedWrite()).status, 400);
+    const limited = await malformedWrite();
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers.get('retry-after'), '60');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

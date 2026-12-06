@@ -11,6 +11,7 @@ import { pipeline } from 'node:stream/promises';
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { deliveryApiRateLimitScope } from '../../worker/api-rate-limit.js';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import {
   DEFAULT_DELIVERY_TTL_MS,
@@ -1120,15 +1121,13 @@ export function startContainerServer(options = {}) {
 
     try {
       const parsedPathname = new URL(url).pathname;
+      const rateLimitScope = deliveryApiRateLimitScope(req.method ?? 'GET', parsedPathname);
       if (
         rateLimitPerMin > 0
         && rateLimiter
-        && ((parsedPathname === '/api/delivery/v1/challenge' && req.method === 'GET')
-          || (parsedPathname === '/api/delivery/v1/submit' && req.method === 'POST')
-          || (parsedPathname === '/api/delivery/v1/oauth/github/exchange' && req.method === 'POST')
-          || (parsedPathname === '/api/delivery/v1/oauth/github/refresh' && req.method === 'POST'))
+        && rateLimitScope
       ) {
-        const clientKey = resolveClientKey(req, trustProxy);
+        const clientKey = `${rateLimitScope}:${resolveClientKey(req, trustProxy)}`;
         const now = options.nowMs ? options.nowMs() : Date.now();
         if (!await rateLimiter.admit(clientKey, rateLimitPerMin, now)) {
           res.writeHead(429, {
