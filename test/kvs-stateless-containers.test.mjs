@@ -287,6 +287,7 @@ test('KvBackend conformance passes on MemoryKvBackend and FirestoreRestKvBackend
 test('Node and Worker rate-limit scopes cover mutating APIs before body parsing', async () => {
   assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/challenge'), 'challenge');
   assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/attestation'), 'attestation');
+  assert.equal(deliveryApiRateLimitScope('GET', '/api/delivery/v1/aliases/resolve'), 'resolve');
   assert.equal(deliveryApiRateLimitScope('POST', '/api/delivery/v1/submit'), 'submit');
   assert.equal(deliveryApiRateLimitScope('POST', '/api/delivery/v1/oauth/github/exchange'), 'oauth');
   assert.equal(deliveryApiRateLimitScope('PUT', '/api/delivery/v1/manifests/test'), 'write');

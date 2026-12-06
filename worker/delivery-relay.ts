@@ -2806,6 +2806,7 @@ export async function dispatchDeliveryRelay(
             audience: options.vcAudience ?? url.origin,
             trustedIssuerJwks: options.trustedIssuerJwks,
             fetchImpl: options.issuerFetch,
+            allowDynamicDiscovery: verified,
             nowSec,
             replayCache: options.tenantJwtReplayCache,
           });

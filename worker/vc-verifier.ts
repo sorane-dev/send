@@ -335,7 +335,22 @@ async function fetchIssuerKeysDynamic(iss: string, fetchImpl: typeof fetch): Pro
       if (typeof oidcDoc.issuer !== 'string' || normalizeIssuerIdentifier(oidcDoc.issuer) !== base) {
         throw new Error(`OpenID configuration issuer does not match ${iss}`);
       }
-      const jwksDoc = await fetchJsonSafe(oidcDoc.jwks_uri.trim(), fetchImpl);
+      const jwksUri = oidcDoc.jwks_uri.trim();
+      let jwksUrl: URL;
+      let baseUrl: URL;
+      try {
+        jwksUrl = new URL(jwksUri);
+        baseUrl = new URL(base);
+      } catch {
+        throw new Error(`Invalid jwks_uri for ${iss}`);
+      }
+      const jwksHost = jwksUrl.hostname.toLowerCase();
+      const baseHost = baseUrl.hostname.toLowerCase();
+      const sameOrSubdomain = jwksHost === baseHost || jwksHost.endsWith(`.${baseHost}`);
+      if (jwksUrl.protocol !== 'https:' || !sameOrSubdomain || (jwksUrl.port && jwksUrl.port !== '443')) {
+        throw new Error(`Unsafe issuer discovery URL: OpenID configuration jwks_uri origin mismatch for ${iss}`);
+      }
+      const jwksDoc = await fetchJsonSafe(jwksUri, fetchImpl);
       const keys = jwksDoc ? extractJwksKeys(jwksDoc) : [];
       if (keys.length > 0) return keys;
     }
@@ -859,6 +874,7 @@ export async function verifyTenantBearerJwt(input: {
   audience: string | readonly string[];
   trustedIssuerJwks?: TrustedIssuerJwksMap;
   fetchImpl?: typeof fetch;
+  allowDynamicDiscovery?: boolean;
   nowSec?: number;
   replayCache?: TenantJwtReplayCache;
 }): Promise<{ issuer: string; sub?: string } | null> {
@@ -890,10 +906,13 @@ export async function verifyTenantBearerJwt(input: {
   try {
     validateTimeClaims(claims, nowSec);
     const exp = validateTenantJwtFreshness(claims, nowSec);
+    const discovery = input.allowDynamicDiscovery === false
+      ? undefined
+      : { trustedIssuers: issuers, fetchImpl: input.fetchImpl };
     const keys = await resolveTrustedKeysForIssuer(
       normalizedIss,
       input.trustedIssuerJwks,
-      { trustedIssuers: issuers, fetchImpl: input.fetchImpl },
+      discovery,
       nowSec * 1000,
     );
     const sigOk = await verifyJwtWithKeys(
