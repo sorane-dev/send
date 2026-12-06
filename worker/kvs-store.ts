@@ -351,6 +351,7 @@ interface StoredInboxRecord {
 interface StoredEnvIdRecord {
   received_at: number;
   sk: string;
+  verified_sender?: boolean;
 }
 
 interface StoredBlobRecord {
@@ -525,8 +526,9 @@ export function createKvRelayBundle(
         && await kv.deleteIfRev(pk, '_', item.rev);
     },
 
-    async putEnvelopes(recipientBucket, items, now) {
+    async putEnvelopes(recipientBucket, items, now, verifiedSender = false) {
       const ttlAt = now + DEFAULT_DELIVERY_TTL_MS;
+      const maxUnverified = Math.min(64, maxInboxEnvelopes);
       const accepted: string[] = [];
       const duplicates: string[] = [];
       const seenBatch = new Set<string>();
@@ -552,6 +554,35 @@ export function createKvRelayBundle(
         }
       };
 
+      const reconcileUnverifiedCount = async (): Promise<void> => {
+        const liveRows = await kv.queryRange(
+          `inbox#${recipientBucket}`,
+          { ascending: true, limit: maxInboxEnvelopes + 1 },
+          now,
+        );
+        let liveUnverified = 0;
+        for (const row of liveRows) {
+          const rec = JSON.parse(row.value) as StoredInboxRecord;
+          const envMetaRaw = await kv.get(`envid#${recipientBucket}#${rec.envelope_id}`, '_', now);
+          if (envMetaRaw) {
+            const envMeta = JSON.parse(envMetaRaw.value) as StoredEnvIdRecord;
+            if (!envMeta.verified_sender) liveUnverified++;
+          }
+        }
+        for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+          const cur = await kv.get(`inbox_unverified_cnt#${recipientBucket}`, '_', now);
+          const ok = await kv.compareAndSwap(
+            `inbox_unverified_cnt#${recipientBucket}`,
+            '_',
+            cur?.rev ?? 0,
+            JSON.stringify({ value: liveUnverified }),
+            now,
+            ttlAt,
+          );
+          if (ok) return;
+        }
+      };
+
       for (const item of items) {
         if (seenBatch.has(item.envelope_id)) {
           duplicates.push(item.envelope_id);
@@ -564,6 +595,33 @@ export function createKvRelayBundle(
         if (existing) {
           duplicates.push(item.envelope_id);
           continue;
+        }
+
+        if (!verifiedSender) {
+          let unvRes = await kv.atomicAddBounded(
+            `inbox_unverified_cnt#${recipientBucket}`,
+            '_',
+            1,
+            0,
+            maxUnverified,
+            now,
+            ttlAt,
+          );
+          if (!unvRes.ok) {
+            await reconcileUnverifiedCount();
+            unvRes = await kv.atomicAddBounded(
+              `inbox_unverified_cnt#${recipientBucket}`,
+              '_',
+              1,
+              0,
+              maxUnverified,
+              now,
+              ttlAt,
+            );
+          }
+          if (!unvRes.ok) {
+            return { accepted, duplicates, quotaExceeded: true };
+          }
         }
 
         let countRes = await kv.atomicAddBounded(
@@ -589,6 +647,9 @@ export function createKvRelayBundle(
           );
         }
         if (!countRes.ok) {
+          if (!verifiedSender) {
+            await kv.atomicAddBounded(`inbox_unverified_cnt#${recipientBucket}`, '_', -1, 0, maxUnverified, now, ttlAt);
+          }
           return { accepted, duplicates, quotaExceeded: true };
         }
 
@@ -596,12 +657,15 @@ export function createKvRelayBundle(
         const reserved = await kv.putIfAbsent(
           dedupPk,
           '_',
-          JSON.stringify({ received_at: now, sk } satisfies StoredEnvIdRecord),
+          JSON.stringify({ received_at: now, sk, verified_sender: verifiedSender } satisfies StoredEnvIdRecord),
           now,
           ttlAt,
         );
         if (!reserved) {
           await kv.atomicAddBounded(`inbox_cnt#${recipientBucket}`, '_', -1, 0, maxInboxEnvelopes, now, ttlAt);
+          if (!verifiedSender) {
+            await kv.atomicAddBounded(`inbox_unverified_cnt#${recipientBucket}`, '_', -1, 0, maxUnverified, now, ttlAt);
+          }
           duplicates.push(item.envelope_id);
           continue;
         }
@@ -719,6 +783,17 @@ export function createKvRelayBundle(
           now,
           now + DEFAULT_DELIVERY_TTL_MS,
         );
+        if (!meta.verified_sender) {
+          await kv.atomicAddBounded(
+            `inbox_unverified_cnt#${recipientBucket}`,
+            '_',
+            -1,
+            0,
+            Math.min(64, maxInboxEnvelopes),
+            now,
+            now + DEFAULT_DELIVERY_TTL_MS,
+          );
+        }
         removed.push(id);
       }
       return removed;

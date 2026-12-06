@@ -1451,3 +1451,44 @@ test('verifyEmbeddedSdJwtHolderBinding enforces cnf.jwk, ES256 alg, exp/nbf, and
     /sd_hash mismatch/,
   );
 });
+
+test('Memory, KVS, and SQLite DeliveryRelayStore adapters enforce 64-envelope unverified-sender inbox cap', async () => {
+  const bucket = 'a'.repeat(64);
+  const now = Date.now();
+  const makeItem = (i) => ({
+    envelope_id: i.toString(16).padStart(64, '0'),
+    envelope: `sdd1:stub-${i}`,
+  });
+
+  const { createSqliteDeliveryRelayStore } = await import('../deploy/container/server.mjs');
+  const sqlite = createSqliteDeliveryRelayStore(':memory:');
+  const { store: kvs } = createKvRelayBundle(createMemoryKvBackend());
+  const stores = [
+    ['memory', createMemoryDeliveryRelayStore()],
+    ['kvs', kvs],
+    ['sqlite', sqlite],
+  ];
+  try {
+    for (const [label, store] of stores) {
+      for (let i = 0; i < 64; i++) {
+        const res = await store.putEnvelopes(bucket, [makeItem(i)], now + i, false);
+        assert.equal(res.quotaExceeded, undefined, `${label} should accept unverified #${i}`);
+        assert.equal(res.accepted.length, 1);
+      }
+      // 65th unverified envelope MUST be rejected
+      const blocked = await store.putEnvelopes(bucket, [makeItem(64)], now + 64, false);
+      assert.equal(blocked.quotaExceeded, true, `${label} must cap unverified senders at 64`);
+      // Verified sender MUST still be accepted (up to 256)
+      const verifiedOk = await store.putEnvelopes(bucket, [makeItem(100)], now + 100, true);
+      assert.equal(verifiedOk.quotaExceeded, undefined, `${label} must still allow verified senders`);
+      assert.equal(verifiedOk.accepted.length, 1);
+      // Acking one unverified envelope frees one unverified slot
+      await store.ackEnvelopes(bucket, [makeItem(0).envelope_id]);
+      const reopened = await store.putEnvelopes(bucket, [makeItem(65)], now + 101, false);
+      assert.equal(reopened.quotaExceeded, undefined, `${label} should allow unverified after ack`);
+      assert.equal(reopened.accepted.length, 1);
+    }
+  } finally {
+    sqlite.close();
+  }
+});
