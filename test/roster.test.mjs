@@ -46,6 +46,13 @@ import {
   dispatchDeliveryRelay,
 } from '../worker/delivery-relay.js';
 
+test('masked CSV omits a field with an unrecognized policy from an older roster', () => {
+  const roster = { fields: [{ id: 'note', label: '試験欄', sensitivity: 'general', export_mask: 'omti' }] };
+  const entries = [{ entry_id: 'synthetic', status: 'pending', trust_level: 'self_asserted', general_values: { note: '試験用の合成文字列' } }];
+  const masked = formatRosterCsv(roster, entries);
+  assert.doesNotMatch(masked, /試験欄|試験用の合成文字列/);
+});
+
 test('Spot v2 + RosterCore: role_restricted column encryption, bidirectional reply, dedup, CRDT, and masked export', async () => {
   const relay = 'https://spot.example/api/delivery/v1';
   const store = createMemoryDeliveryRelayStore();
