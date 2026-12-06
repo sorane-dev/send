@@ -865,6 +865,23 @@ test('MCP allowed_recipients bypass blocked, send_deliver_document re-verifies c
     assert.equal(spoofedTrustDl.result.isError, true);
     assert.equal(parseToolText(spoofedTrustDl).error_code, 'external_blob_url_quarantined');
 
+    // Supplying a pinned trusted contact's sender_did without a verified envelope_id must also remain quarantined
+    const spoofedSenderDidDl = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 801,
+      method: 'tools/call',
+      params: {
+        name: 'send_download_blob',
+        arguments: {
+          blob_ref: { blob_id: 'd'.repeat(64), blob_url: 'https://cdn.example.jp/file.bin', size: 10 },
+          sender_did: allowedPeer.did,
+          output_path: join(fileRoot, 'quarantined-sender-did.bin'),
+        },
+      },
+    });
+    assert.equal(spoofedSenderDidDl.result.isError, true);
+    assert.equal(parseToolText(spoofedSenderDidDl).error_code, 'external_blob_url_quarantined');
+
     const evilPresignMcp = createSendMcpHandler({
       profileName: 'sender-bot',
       baseDir: workDir,
