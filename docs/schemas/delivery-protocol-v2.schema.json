@@ -479,6 +479,10 @@
         "blocked_agent_payload_kinds": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "require_pqc_encryption": {
+          "type": "boolean",
+          "description": "Require X-Wing for all recipient wraps of new envelopes. Missing or retiring X-Wing keys block sending."
         }
       }
     },

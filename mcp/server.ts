@@ -24,6 +24,7 @@ import {
 } from '../protocol/agent-delegation.js';
 import {
   DEFAULT_BLOB_CHUNK_SIZE,
+  RecipientEncryptionPolicyError,
   assertRecipientMatches,
   decryptBlobBytes,
   encryptBlobChunks,
@@ -31,6 +32,7 @@ import {
   keyHashFromDid,
   openDeliveryEnvelope,
   sealDeliveryEnvelope,
+  selectRecipientEncryptionAlgorithm,
   verifySignedManifest,
   type DeliveryBlobRef,
   type EndpointManifest,
@@ -80,8 +82,10 @@ import {
   loadAgentProfile,
   loadDraft,
   loadOid4vpSession,
+  loadPreparedDraftEnvelope,
   loadTofuContacts,
   pinOrVerifyTofuContact,
+  prepareDraftEnvelope,
   readAuditEntries,
   saveDraft,
   saveIsolatedPiiRecord,
@@ -196,6 +200,8 @@ const ALL_TOOLS: McpToolDef[] = [
       properties: {
         alias_or_key_hash: { type: 'string', description: 'Normalized AliasKey or 64-char hex key_hash' },
         relay_url: { type: 'string', description: 'Optional override relay base URL' },
+        payload_kind: { type: 'string', description: 'Check delivery policy for this payload kind' },
+        require_pqc: { type: 'boolean', description: 'Require post-quantum envelope encryption' },
       },
       additionalProperties: false,
     },
@@ -237,6 +243,7 @@ const ALL_TOOLS: McpToolDef[] = [
       properties: {
         recipient_did: { type: 'string' },
         recipient_alias: { type: 'string' },
+        require_pqc: { type: 'boolean', description: 'Refuse delivery of this draft without post-quantum encryption' },
         doc_id: { type: 'string' },
         kind: { type: 'string' },
         text: { type: 'string' },
@@ -724,6 +731,52 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
   let executionQueue: Promise<unknown> = Promise.resolve();
 
+  const recipientPreflight = async (
+    ctx: Awaited<ReturnType<typeof loadContext>>,
+    did: string,
+    manifest: EndpointManifest | undefined,
+    args: Record<string, unknown>,
+  ) => {
+    const reasons: string[] = [];
+    const kind = typeof args.payload_kind === 'string' ? args.payload_kind.trim() : undefined;
+    const tofu = await getVerifiedRecipientTofuInfo(ctx.profile.name, did);
+    const policy = manifest?.submission_policy;
+    const pqcRequired = args.require_pqc === true || policy?.require_pqc_encryption === true;
+    let selectedKem: string | null = null;
+    if (!ctx.activeScopes.has('envelope:send')) reasons.push('missing_send_scope');
+    if (!matchesAllowedRecipient(did, [tofu.keyHash, ...tofu.verifiedAliases], ctx.constraints?.allowed_recipients)) {
+      reasons.push('recipient_not_allowed_by_delegation');
+    }
+    if (kind && ctx.constraints?.allowed_payload_kinds?.length && !ctx.constraints.allowed_payload_kinds.includes(kind)) {
+      reasons.push('payload_kind_not_allowed');
+    }
+    if (policy?.allow_delegated_agents === false) reasons.push('recipient_disallows_delegated_agents');
+    if (kind && policy?.blocked_agent_payload_kinds?.includes(kind)) reasons.push('recipient_blocks_payload_kind');
+    if (!manifest) reasons.push('manifest_unavailable');
+    else {
+      try {
+        selectedKem = selectRecipientEncryptionAlgorithm(manifest, pqcRequired);
+      } catch (err) {
+        if (!(err instanceof RecipientEncryptionPolicyError)) throw err;
+        reasons.push(err.code);
+      }
+    }
+    if (policy?.require_oid4vp) reasons.push('oid4vp_required');
+    if (policy?.pow_difficulty) reasons.push('proof_of_work_required');
+    const requiresApproval = Boolean(policy?.require_human_countersign_for_agents
+      || ctx.constraints?.require_human_countersign_for?.includes('envelope:send'));
+    return {
+      manifest_seq: manifest?.seq ?? null,
+      manifest_expires_at: manifest?.expires_at ?? null,
+      payload_kind: kind ?? null,
+      delegated_payload_kinds: ctx.constraints?.allowed_payload_kinds ?? null,
+      selected_kem: selectedKem,
+      pqc_required: pqcRequired,
+      requires_human_approval: requiresApproval,
+      blocking_reasons: reasons,
+    };
+  };
+
   const handleMessageInner = async (req: JsonRpcRequest): Promise<JsonRpcResponse | null> => {
       const id = req.id ?? null;
       // Notifications (no id) do not receive a JSON-RPC response.
@@ -1006,6 +1059,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   trust_level: 'self_asserted',
                   tofu_status: pinned.status,
                   submission_policy: manifest.submission_policy ?? null,
+                  preflight: await recipientPreflight(ctx, manifest.subject_did, manifest, args),
                   relays: manifest.relays,
                 }),
               };
@@ -1064,6 +1118,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 verified_name: resolved.verified_name ?? null,
                 tofu_status: pinned.status,
                 submission_policy: resolved.manifest?.submission_policy ?? null,
+                preflight: await recipientPreflight(ctx, resolved.did, resolved.manifest, args),
                 relays: resolved.manifest?.relays ?? [],
               }),
             };
@@ -1319,6 +1374,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               : tofuInfo.verifiedAliases[0];
             const payload: Record<string, unknown> = {
               kind,
+              ...(args.require_pqc === true ? { require_pqc: true } : {}),
               ...(typeof args.text === 'string' ? { text: args.text } : {}),
               ...(typeof args.filename === 'string' ? { filename: args.filename } : {}),
               ...(attachedBlobRef ? { blob_ref: attachedBlobRef } : {}),
@@ -1513,11 +1569,33 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
             const relayUrl = primaryRelayUrl(ctx.profile);
             const recipientBucket = tofuInfo.keyHash;
             const recipientManifest = await fetchManifestByKeyHash(relayUrl, recipientBucket);
+            const pinnedContacts = Object.values(loadTofuContacts(ctx.profile.name, baseDir));
+            if (pinnedContacts.some((contact) => contact.did === draft.recipient_did
+              && (contact.manifest?.seq ?? 0) > recipientManifest.seq)) {
+              return { jsonrpc: '2.0', id, result: jsonToolResult({ error_code: 'recipient_manifest_rollback' }, true) };
+            }
+            const preflight = await recipientPreflight(ctx, draft.recipient_did, recipientManifest, {
+              payload_kind: draftKind,
+              require_pqc: draft.payload.require_pqc,
+            });
+            if (preflight.blocking_reasons.length) {
+              await appendAuditEntry(ctx.profile, {
+                action: 'policy_denied',
+                recipientDid: draft.recipient_did,
+                docId: draft.doc_id,
+                delegationDigest: ctx.delegationDigest,
+                taskId,
+                detail: preflight.blocking_reasons.join(', '),
+              }, baseDir);
+              return {
+                jsonrpc: '2.0', id,
+                result: jsonToolResult({ error_code: preflight.blocking_reasons[0], preflight }, true),
+              };
+            }
 
             const needsHumanApproval = Boolean(
               draft.requires_human_approval
-              || ctx.constraints?.require_human_countersign_for?.includes('envelope:send')
-              || recipientManifest.submission_policy?.require_human_countersign_for_agents,
+              || preflight.requires_human_approval,
             );
 
             if (needsHumanApproval) {
@@ -1579,22 +1657,48 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               ...(approval ? { human_approval: approval } : {}),
             };
 
-            const sealed = await sealDeliveryEnvelope({
-              senderPrivateJwk: ctx.profile.signingPrivateJwk,
-              senderPublicJwk: ctx.profile.signingPublicJwk,
-              senderDid: ctx.profile.principalDid!,
-              senderSigningKeyId: `${ctx.profile.principalDid!}${ctx.profile.signingKeyId!}`,
-              recipientManifest,
-              docId: draft.doc_id,
-              contentType: draft.content_type,
-              payload: { ...draft.payload, doc_sha256: computedDocSha256, act },
-              now: Math.floor(nowMs / 1000),
-            });
+            let sealed = loadPreparedDraftEnvelope(ctx.profile.name, draftId, baseDir);
+            if (!sealed) {
+              const candidate = await sealDeliveryEnvelope({
+                senderPrivateJwk: ctx.profile.signingPrivateJwk,
+                senderPublicJwk: ctx.profile.signingPublicJwk,
+                senderDid: ctx.profile.principalDid!,
+                senderSigningKeyId: `${ctx.profile.principalDid!}${ctx.profile.signingKeyId!}`,
+                recipientManifest,
+                docId: draft.doc_id,
+                contentType: draft.content_type,
+                payload: { ...draft.payload, doc_sha256: computedDocSha256, act },
+                requirePqcEncryption: preflight.pqc_required,
+                now: Math.floor(nowMs / 1000),
+              });
+              sealed = prepareDraftEnvelope(ctx.profile.name, draftId, {
+                envelopeId: candidate.envelopeId,
+                envelope: candidate.envelope,
+                envelopeBytes: candidate.bytes.byteLength,
+                selectedSuite: candidate.selectedSuite,
+                manifestSeq: recipientManifest.seq,
+                delegationDigest: ctx.delegationDigest!,
+                draftDigest: computedDocSha256,
+                relayUrl,
+                taskId: taskId ?? null,
+              }, baseDir);
+            }
+            if (sealed.manifestSeq !== recipientManifest.seq || sealed.relayUrl !== relayUrl
+              || sealed.delegationDigest !== ctx.delegationDigest || sealed.draftDigest !== computedDocSha256
+              || sealed.taskId !== (taskId ?? null) || sealed.selectedSuite?.kem !== preflight.selected_kem) {
+              return {
+                jsonrpc: '2.0', id,
+                result: jsonToolResult({
+                  error_code: 'prepared_delivery_context_changed',
+                  envelope_id: sealed.envelopeId,
+                }, true),
+              };
+            }
 
             // Re-verify max_envelope_bytes BEFORE transmitting to relay
             if (
               ctx.constraints?.max_envelope_bytes !== undefined
-              && sealed.bytes.byteLength > ctx.constraints.max_envelope_bytes
+              && sealed.envelopeBytes > ctx.constraints.max_envelope_bytes
             ) {
               await appendAuditEntry(
                 ctx.profile,
@@ -1604,7 +1708,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                   recipientDid: draft.recipient_did,
                   delegationDigest: ctx.delegationDigest,
                   taskId,
-                  detail: `Delivery blocked: sealed envelope (${sealed.bytes.byteLength} bytes) exceeds max_envelope_bytes (${ctx.constraints.max_envelope_bytes})`,
+                  detail: `Delivery blocked: sealed envelope (${sealed.envelopeBytes} bytes) exceeds max_envelope_bytes (${ctx.constraints.max_envelope_bytes})`,
                 },
                 baseDir,
               );
@@ -1614,7 +1718,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 result: jsonToolResult(
                   {
                     error_code: 'envelope_size_exceeds_delegation_limit',
-                    envelope_bytes: sealed.bytes.byteLength,
+                    envelope_bytes: sealed.envelopeBytes,
                     max_envelope_bytes: ctx.constraints.max_envelope_bytes,
                   },
                   true,
@@ -1665,6 +1769,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 doc_id: draft.doc_id,
                 doc_sha256: computedDocSha256,
                 human_approved: Boolean(approval),
+                encryption: sealed.selectedSuite,
                 submission_receipt: submitJson.submission_receipt ?? null,
                 audit_seq: auditEntry.seq,
               }),

@@ -503,6 +503,8 @@ pub struct SubmissionPolicy {
     pub require_human_countersign_for_agents: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_agent_payload_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_pqc_encryption: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

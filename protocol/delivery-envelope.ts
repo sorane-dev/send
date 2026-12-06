@@ -687,6 +687,39 @@ function signingAlgOfPrivateJwk(jwk: DeliverySigningPrivateJwk): DeliverySigning
   throw new Error('Unsupported signing private key JWK');
 }
 
+export class RecipientEncryptionPolicyError extends Error {
+  constructor(readonly code: 'pqc_encryption_required' | 'no_supported_recipient_key') {
+    super(code);
+  }
+}
+
+function selectRecipientKem(
+  manifest: EndpointManifest,
+  agilityPolicy?: AgilityPolicy,
+  requirePqc = false,
+) {
+  const pqcRequired = requirePqc || manifest.submission_policy?.require_pqc_encryption === true;
+  const eligible = manifest.encryption_keys.flatMap((keyEntry) => {
+    const provider = KEM_BY_ALG_NAME.get(keyEntry.alg);
+    if (!provider || keyEntry.status === 'retiring'
+      || (pqcRequired && provider.coseAlgId !== COSE_ALG_XWING)
+      || (agilityPolicy && !canMintState(effectiveLifecycleState(agilityPolicy, kemAlgFamilies(provider.algName))))) {
+      return [];
+    }
+    return [{ keyEntry, provider }];
+  }).sort((a, b) => b.provider.priority - a.provider.priority);
+  const provider = eligible[0]?.provider;
+  if (!provider) {
+    throw new RecipientEncryptionPolicyError(pqcRequired ? 'pqc_encryption_required' : 'no_supported_recipient_key');
+  }
+  return eligible.filter((entry) => entry.provider === provider);
+}
+
+/** Inspect the key selection for a manifest already verified by the caller. */
+export function selectRecipientEncryptionAlgorithm(manifest: EndpointManifest, requirePqc = false) {
+  return selectRecipientKem(manifest, undefined, requirePqc)[0].provider.algName;
+}
+
 export async function sealDeliveryEnvelope(input: {
   senderPrivateJwk: DeliverySigningPrivateJwk;
   senderPublicJwk?: DeliverySigningPublicJwk;
@@ -700,9 +733,11 @@ export async function sealDeliveryEnvelope(input: {
   callId?: string;
   now?: number;
   agilityPolicy?: AgilityPolicy;
+  requirePqcEncryption?: boolean;
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
   await verifySignedManifest(input.recipientManifest, now);
+  const selectedRecipients = selectRecipientKem(input.recipientManifest, input.agilityPolicy, input.requirePqcEncryption);
 
   const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
   const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);
@@ -774,37 +809,13 @@ export async function sealDeliveryEnvelope(input: {
   const encAad = encodeCbor(['Encrypt', encProtectedBytes, externalAad]);
   const ciphertext = await aeadProvider.encrypt(cekRaw, encIv, compressedSign1, encAad);
 
-  const activeEncryptionKeys = input.recipientManifest.encryption_keys.filter(
-    (keyEntry) => (keyEntry as ManifestEncryptionKey & { status?: string }).status !== 'retiring',
-  );
-  if (activeEncryptionKeys.length === 0) {
-    throw new Error('Recipient manifest has no active encryption keys');
-  }
-  const supportedEntries = activeEncryptionKeys
-    .map((keyEntry) => ({
-      keyEntry,
-      provider: KEM_BY_ALG_NAME.get(keyEntry.alg),
-    }))
-    .filter((item): item is { keyEntry: ManifestEncryptionKey; provider: KemProvider } => {
-      if (!item.provider) return false;
-      if (input.agilityPolicy && !canMintState(effectiveLifecycleState(policy, kemAlgFamilies(item.provider.algName)))) {
-        return false;
-      }
-      return true;
-    })
-    .sort((a, b) => b.provider.priority - a.provider.priority);
-
-  if (supportedEntries.length === 0) {
-    throw new Error('No supported encryption key algorithm found in recipient manifest');
-  }
-
   // Wrap the CEK only to keys of the strongest supported algorithm (X-Wing before P-256). Each of the recipient's
   // devices keeps its own key of that algorithm, so all of them still open it, but a weaker classical key (P-256)
   // listed beside X-Wing must not get a copy: it would let a harvest-now-decrypt-later attacker in.
   // open() still accepts envelopes that carry recipient blocks of several algorithms.
-  const strongestAlg = supportedEntries[0].provider.algName;
+  const strongestAlg = selectedRecipients[0].provider.algName;
   const recipients: unknown[] = [];
-  for (const { keyEntry, provider } of supportedEntries.filter((entry) => entry.provider.algName === strongestAlg)) {
+  for (const { keyEntry, provider } of selectedRecipients) {
     const recipProtectedMap = new Map<number | string, number | Uint8Array>([
       [1, provider.coseAlgId],
       [4, new TextEncoder().encode(keyEntry.id)],
@@ -859,6 +870,25 @@ export async function sealDeliveryEnvelope(input: {
   };
 }
 
+function usesOnlyPqcWraps(recipients: unknown[]): boolean {
+  return recipients.length > 0 && recipients.every((entry) => {
+    if (!Array.isArray(entry) || entry.length !== 3 || !(entry[0] instanceof Uint8Array)) return false;
+    const header = decodeCborExact(entry[0]).value;
+    return header instanceof Map && header.get(1) === COSE_ALG_XWING;
+  });
+}
+
+/** Inspect the outer recipient headers. The recipient still verifies and decrypts the envelope. */
+export function hasOnlyPqcRecipientWraps(bytes: Uint8Array): boolean {
+  try {
+    const { tag, value } = decodeCborExact(bytes);
+    return tag === COSE_ENCRYPT_TAG && Array.isArray(value) && value.length === 4
+      && Array.isArray(value[3]) && usesOnlyPqcWraps(value[3]);
+  } catch {
+    return false;
+  }
+}
+
 export async function openDeliveryEnvelope<T = unknown>(
   envelopeInput: string | Uint8Array,
   input: {
@@ -866,6 +896,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     recipientDid: string;
     recipientAliases?: string[];
     recipientSubmissionPolicy?: SubmissionPolicy;
+    requirePqcEncryption?: boolean;
     requiredAgentAction?: DelegationScope;
     expectedSenderDid?: string;
     senderManifest?: EndpointManifest;
@@ -898,6 +929,10 @@ export async function openDeliveryEnvelope<T = unknown>(
     || !Array.isArray(recipients)
   ) {
     throw new Error('Malformed COSE_Encrypt fields');
+  }
+  if ((input.requirePqcEncryption || input.recipientSubmissionPolicy?.require_pqc_encryption)
+    && !usesOnlyPqcWraps(recipients)) {
+    throw new RecipientEncryptionPolicyError('pqc_encryption_required');
   }
   const encProtectedMap = decodeCborExact(encProtectedBytes).value;
   const encAlgId = encProtectedMap instanceof Map ? encProtectedMap.get(1) : undefined;

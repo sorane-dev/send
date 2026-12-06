@@ -167,6 +167,7 @@ export interface SubmissionPolicy {
   allow_delegated_agents?: boolean;
   require_human_countersign_for_agents?: boolean;
   blocked_agent_payload_kinds?: string[];
+  require_pqc_encryption?: boolean;
 }
 
 export interface EndpointManifest {
@@ -811,6 +812,9 @@ export function canonicalManifestPayloadBytes(manifest: Omit<EndpointManifest, '
               : {}),
             ...(manifest.submission_policy.blocked_agent_payload_kinds !== undefined
               ? { blocked_agent_payload_kinds: manifest.submission_policy.blocked_agent_payload_kinds }
+              : {}),
+            ...(typeof manifest.submission_policy.require_pqc_encryption === 'boolean'
+              ? { require_pqc_encryption: manifest.submission_policy.require_pqc_encryption }
               : {}),
           },
         }

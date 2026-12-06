@@ -137,6 +137,9 @@ test('CLI + MCP Server end-to-end: dynamic scoped tools, HITL draft/approve/send
     const resolved = parseToolText(resolveResp);
     assert.equal(resolved.did, principalDid);
     assert.equal(resolved.tofu_status, 'new');
+    assert.equal(resolved.preflight.selected_kem, 'X-Wing');
+    assert.equal(resolved.preflight.requires_human_approval, true);
+    assert.deepEqual(resolved.preflight.blocking_reasons, []);
 
     // Anti-misdelivery: mismatched markdown frontmatter recipient_did must fail
     const misdeliveryResp = await mcp.handleMessage({

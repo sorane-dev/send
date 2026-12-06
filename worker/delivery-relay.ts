@@ -3,6 +3,7 @@
 // Uses only Web Standard APIs (Request/Response/crypto.subtle) so it runs identically
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
+import { hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
 import {
   base64UrlDecodeBytes,
   didJwkFromPublicJwk,
@@ -1239,10 +1240,15 @@ export async function dispatchDeliveryRelay(
     targetBucket: string,
     callerDid?: string,
     callerBucket?: string,
+    envelopes?: DeliveryEnvelopeInput[],
   ): Promise<Response | null> => {
     const targetManifest = await store.getManifest(targetBucket);
     const policy = targetManifest?.submission_policy;
     if (!policy) return null;
+    if (policy.require_pqc_encryption && envelopes?.some(({ envelope }) =>
+      !envelope.startsWith('sdd1:') || !hasOnlyPqcRecipientWraps(base64UrlDecodeBytes(envelope.slice(5))))) {
+      return jsonResponse({ error: 'pqc_encryption_required' }, 403);
+    }
     if (policy.min_trust_level !== undefined) {
       const minimum = trustRank[policy.min_trust_level];
       if (!minimum || await senderTrust(request, store, callerDid) < minimum) {
@@ -2937,12 +2943,22 @@ export async function dispatchDeliveryRelay(
       }
     }
 
-    const gateError = await enforceIntakePolicy(recipientBucket, senderDid, senderBucket);
+    const gateError = await enforceIntakePolicy(recipientBucket, senderDid, senderBucket, validItems);
     if (gateError) return gateError;
 
     const relayKey = await resolveRelaySigningKey(options);
     const trusted = await senderTrust(request, store, senderDid) >= trustRank.idp_verified;
-    const result = await store.putEnvelopes(recipientBucket, validItems, nowMs, trusted);
+    const pending: DeliveryEnvelopeInput[] = [];
+    const acknowledged: string[] = [];
+    for (const item of validItems) {
+      const receipt = await receiptStore.getReceipts(item.envelope_id, recipientBucket);
+      if (receipt?.delivery_receipt) acknowledged.push(item.envelope_id);
+      else pending.push(item);
+    }
+    const result = pending.length
+      ? await store.putEnvelopes(recipientBucket, pending, nowMs, trusted)
+      : { accepted: [], duplicates: [] };
+    result.duplicates.push(...acknowledged);
     if (result.quotaExceeded) return jsonResponse({ error: 'inbox_quota_exceeded' }, 429);
     const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
     for (const item of validItems) {
