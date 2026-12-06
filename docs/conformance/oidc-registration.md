@@ -84,13 +84,14 @@ second member with the same corporate claim, and denied the owner's next
 update when its policy was removed. Send's tests also check timeout behavior.
 
 The [OIDF AuthZEN Basic PDP plan](https://openid.net/certification/authzen_testing/)
-was run separately against monban `ad131ef7` with the Suite 5.3.5 fixture, static
-metadata and bearer API key. Local plan `JRBEhR9AawmVc` recorded **18 PASSED,
-2 WARNING, 21 FAILED**. The passing cases included allow and deny decisions.
-Of the failures, 19 concerned missing `X-Request-ID` on errors and two
-concerned accepting strings for `context` or `subject.properties`. The warnings
-concerned the status for unsupported HTTP methods. This plan tests the PDP.
-Send's PEP and enforcement were exercised in the isolated integration test above.
+recorded **41 PASSED** against monban `6bdf2d63`, which includes the AuthZEN fix
+`9302269c`. The rerun used Suite 5.3.5 (`246b2c1`), static metadata, and a bearer
+API key with the properties fixture (local plan `o11ruFjdNbXC1`). It cleared the
+earlier failures for missing `X-Request-ID` on errors and malformed request
+objects, plus the warnings for unsupported HTTP methods (local plan
+`JRBEhR9AawmVc` on `ad131ef7`). The browser integration above was repeated with
+the same fixed monban revision and confirmed allow, deny, and rejection of a
+subsequent update after policy removal.
 
 ## Check a staging relay with a real provider
 
