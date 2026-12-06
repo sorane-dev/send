@@ -56,5 +56,17 @@ end-to-end encryption have separate verification paths.
    For an HTTPS reverse proxy, set `publicOrigin` to its externally visible
    origin before starting the service.
 
-The automated client uses independent JSON-RPC requests to exercise discovery,
-verification, correction, and retry across process restart on loopback.
+The automated client uses two SQLite Send relays and independent A2A JSON-RPC
+requests on loopback. It submits the encrypted request through the intake
+relay, passes the exact COSE bytes to the A2A adapter, and sends the encrypted
+correction through the requesting peer's relay. The adapter's SQLite journal
+preserves the A2A response across restart. A deployment can use the standalone
+A2A interface directly and verify the recipient receipt returned on the task.
+
+
+## Cryptographic profile versions
+
+This extension currently uses Send's X-Wing COSE envelope and supports RFC 9964
+ML-DSA-65 signing in TypeScript. The IETF PQ HPKE and COSE HPKE PQ/T drafts are
+candidates for a future negotiated envelope version. Their wire encodings and
+algorithm registrations are tracked independently of the current format.

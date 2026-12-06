@@ -1220,23 +1220,20 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
             // Attempt opening with sender manifest fetched on demand if subkey-signed
             const principalDid = ctx.profile.principalDid!;
+            const local = await fetchManifestByKeyHash(relayUrl, await keyHashFromDid(principalDid));
             let opened;
             try {
               opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                 recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                 recipientDid: principalDid,
+                recipientSubmissionPolicy: local.submission_policy,
                 nowMs: getNowMs(),
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (msg.includes('Sender manifest required')) {
                 const contacts = loadTofuContacts(ctx.profile.name, baseDir);
-                const candidateManifests: EndpointManifest[] = [];
-                try {
-                  candidateManifests.push(await fetchManifestByKeyHash(relayUrl, await keyHashFromDid(principalDid)));
-                } catch {
-                  // ignore
-                }
+                const candidateManifests: EndpointManifest[] = [local];
                 for (const c of Object.values(contacts)) {
                   if (c.manifest) candidateManifests.push(c.manifest);
                   else {
@@ -1253,6 +1250,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                     opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                       recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                       recipientDid: principalDid,
+                      recipientSubmissionPolicy: local.submission_policy,
                       senderManifest: sm,
                       nowMs: getNowMs(),
                     });

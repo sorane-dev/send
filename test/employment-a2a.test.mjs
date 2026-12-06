@@ -7,10 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { startContainerServer } from '../deploy/container/server.mjs';
+import { runSendCli } from '../mcp/cli.js';
+import { loadPrincipalProfile } from '../mcp/profile-store.js';
+import { ackInboxEnvelopes, collectInboxFromRelays, deliverEnvelopeToRelays } from '../protocol/delivery-client.js';
 import { listenEmploymentAgent } from '../mcp/employment-a2a.js';
 import {
-  SIGNING_ALG_ML_DSA_65, generateSigningKeyPair, generateEncryptionKeyPair, createSignedManifest,
-  verifySignedManifest, sealDeliveryEnvelope, openDeliveryEnvelope,
+  keyHashFromDid, verifySignedManifest, sealDeliveryEnvelope, openDeliveryEnvelope,
 } from '../protocol/delivery-envelope.js';
 import { verifyMlDsa65 } from '../protocol/ml-dsa.js';
 import { verifyDeliveryReceiptCredential } from '../protocol/delivery-receipt.js';
@@ -18,18 +21,38 @@ import { verifyDeliveryReceiptCredential } from '../protocol/delivery-receipt.js
 test('A2A v1 discovers an encrypted intake, replays after restart and accepts a bound correction once', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'send-employment-'));
   const dbPath = join(directory, 'agent.sqlite');
-  const identity = async (name) => {
-    const signing = await generateSigningKeyPair(name === 'intake' ? SIGNING_ALG_ML_DSA_65 : undefined);
-    const enc = await generateEncryptionKeyPair();
-    const manifest = await createSignedManifest({
-      rootPrivateJwk: signing.privateJwk, rootPublicJwk: signing.publicJwk, seq: 1,
-      encryptionKeys: [{ id: enc.id, alg: enc.alg, publicKeyJwk: enc.publicJwk }],
-      submissionPolicy: { require_pqc_encryption: true },
-      relays: [{ priority: 1, url: `https://${name}.example/api/delivery/v1`, provider: 'custom' }],
+  const relay = async (name) => {
+    const server = startContainerServer({
+      port: 0, env: {}, blobDir: join(directory, name + '-blobs'), dbPath: join(directory, name + '.sqlite'),
     });
-    return { signing, enc, manifest };
+    await once(server, 'listening');
+    t.after(async () => {
+      const closed = once(server, 'close');
+      server.close();
+      await closed;
+    });
+    return `http://127.0.0.1:${server.address().port}/api/delivery/v1`;
   };
-  const [client, agent, stranger] = await Promise.all([identity('client'), identity('intake'), identity('stranger')]);
+  const [clientRelay, intakeRelay] = await Promise.all([relay('client'), relay('intake')]);
+  const identity = async (name, relayUrl, signature) => {
+    const init = await runSendCli(['principal', 'init', '--name', name, '--relay', relayUrl,
+      '--require-pqc', '--signing-alg', signature], directory);
+    assert.equal(init.code, 0);
+    const profile = loadPrincipalProfile(name, directory);
+    const advertised = await runSendCli(['manifest', 'publish', '--principal', name], directory);
+    assert.equal(advertised.output.ok, true);
+    const registered = await fetch(`${relayUrl}/manifests/${await keyHashFromDid(profile.did)}`);
+    assert.equal(registered.status, 200);
+    return {
+      signing: { did: profile.did, privateJwk: profile.signingPrivateJwk, publicJwk: profile.signingPublicJwk },
+      enc: profile.encryptionKeys[0], manifest: await verifySignedManifest(await registered.json()),
+    };
+  };
+  const [client, agent, stranger] = await Promise.all([
+    identity('client', clientRelay, 'ES256'),
+    identity('intake', intakeRelay, 'ML-DSA-65'),
+    identity('stranger', clientRelay, 'ES256'),
+  ]);
   const bearer = randomBytes(32).toString('base64url');
   const otherBearer = randomBytes(32).toString('base64url');
   const cfg = { manifest: agent.manifest, signingKey: agent.signing.privateJwk,
@@ -111,6 +134,15 @@ test('A2A v1 discovers an encrypted intake, replays after restart and accepts a 
     },
   );
   const request = await seal({ kind: 'employment.request' });
+  // Send through the intake relay, then hand the exact received bytes to the A2A adapter.
+  const posted = await deliverEnvelopeToRelays(manifest, request.sealed);
+  assert.equal(posted.succeeded.length, 1);
+  const inbox = await collectInboxFromRelays(manifest.relays, agent.signing.privateJwk, agent.signing.publicJwk);
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.items[0].envelope, request.sealed.envelope);
+  const relayedRaw = Buffer.from(inbox.items[0].envelope.slice(5), 'base64url').toString('base64');
+  assert.equal(relayedRaw, request.a2a.parts[0].raw);
+
   const { result: { task: correction } } = await rpc('SendMessage', { message: request.a2a });
   assert.equal(correction.status.state, 'TASK_STATE_INPUT_REQUIRED');
   const feedback = await open(correction);
@@ -119,6 +151,19 @@ test('A2A v1 discovers an encrypted intake, replays after restart and accepts a 
   const evidence = await verifyDeliveryReceiptCredential(correction.metadata.recipientReceipt);
   assert.equal(evidence.valid, true);
   assert.equal(correction.metadata.recipientReceipt.credentialSubject.envelope_id, request.sealed.envelopeId);
+  const ack = await ackInboxEnvelopes(manifest.relays, agent.signing.privateJwk, agent.signing.publicJwk, [
+    request.sealed.envelopeId,
+  ]);
+  assert.equal(ack.removed, 1);
+  const correctionBytes = Buffer.from(correction.status.message.parts[0].raw, 'base64');
+  const feedbackDelivery = await deliverEnvelopeToRelays(client.manifest, {
+    envelope: `sdd1:${correctionBytes.toString('base64url')}`,
+    envelopeId: feedback.envelopeId, bytes: correctionBytes,
+  });
+  assert.equal(feedbackDelivery.succeeded.length, 1);
+  const clientInbox = await collectInboxFromRelays(client.manifest.relays, client.signing.privateJwk, client.signing.publicJwk);
+  assert.equal(clientInbox.items[0].envelope_id, feedback.envelopeId);
+
   assert.equal((await rpc('GetTask', { id: correction.id }, otherBearer)).error.code, -32001);
   const impostor = await seal({ kind: 'employment.request' }, stranger);
   assert.equal((await rpc('SendMessage', { message: impostor.a2a })).error.code, -32602);
