@@ -26,10 +26,20 @@ test('OID4VCI validates discovered authorities and rejects a bad callback before
   const respond = (body, status = 200) => ({ status, body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
   let parForm;
   let exchanges = 0;
+  let fetchedOffers = 0;
+  const offer = {
+    credential_issuer: issuer, credential_configuration_ids: [credentialId],
+    grants: { authorization_code: { issuer_state: 'issuer%state+with / reserved characters' } },
+  };
+  const offerLink = (params) => `openid-credential-offer://?${new URLSearchParams(params)}`;
   const wallet = createIssuanceWallet({
     issuer, configurationId: credentialId, docType, clientId: 'send', redirectUri,
     trustedIacas: [new Uint8Array()], attestClient: async () => 'test-fixture', save: async () => assert.fail('Unexpected credential'),
     transport: async (url, options) => {
+      if (url.href === `${issuer}offer`) {
+        fetchedOffers++;
+        return respond(offer);
+      }
       if (url.pathname === '/.well-known/openid-credential-issuer/identity/') return respond(ci);
       if (url.pathname === '/.well-known/oauth-authorization-server/identity') return respond(as);
       if (url.href === as.pushed_authorization_request_endpoint) {
@@ -56,6 +66,19 @@ test('OID4VCI validates discovered authorities and rejects a bad callback before
   callback.searchParams.set('iss', issuer);
   await assert.rejects(receive(callback.href), /Token exchange returned HTTP 500/);
   await assert.rejects(receive(callback.href), /authorization callback/);
+  assert.equal(exchanges, 1);
+
+  await wallet.begin({ credentialOffer: offerLink({ credential_offer: JSON.stringify(offer) }) });
+  assert.equal(parForm.get('issuer_state'), offer.grants.authorization_code.issuer_state);
+  await wallet.begin({ credentialOffer: offerLink({ credential_offer_uri: `${issuer}offer` }) });
+  assert.equal(parForm.get('issuer_state'), offer.grants.authorization_code.issuer_state);
+  assert.equal(fetchedOffers, 1);
+  await assert.rejects(wallet.begin({ credentialOffer: offerLink({
+    credential_offer_uri: 'https://another.example/offer',
+  }) }), /outside its configured authority/);
+  await assert.rejects(wallet.begin({ credentialOffer: offerLink({ credential_offer: JSON.stringify({
+    ...offer, credential_issuer: 'https://another.example/',
+  }) }) }), /does not match/);
   assert.equal(exchanges, 1);
 });
 

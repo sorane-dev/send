@@ -127,7 +127,38 @@ export function createIssuanceWallet({
   requireString(docType, 'mdoc doctype', 256);
   if (typeof attestClient !== 'function' || typeof save !== 'function') throw new Error('Configure a Wallet attester and vault');
 
-  async function begin() {
+  async function readOffer(value) {
+    const link = new URL(requireString(value, 'credential offer link', 64 * 1024));
+    if (link.protocol !== 'openid-credential-offer:' || link.host || link.username || link.password ||
+        (link.pathname !== '' && link.pathname !== '/') || link.hash) {
+      throw new Error('Invalid credential offer link');
+    }
+    const embedded = link.searchParams.getAll('credential_offer');
+    const references = link.searchParams.getAll('credential_offer_uri');
+    if (embedded.length + references.length !== 1) throw new Error('Expected exactly one credential offer');
+    const offer = embedded.length
+      ? JSON.parse(embedded[0])
+      : json(checkStatus(await transport(trustedEndpoint(references[0], issuerUrl), {
+        headers: { accept: 'application/json' },
+      }), [200], 'Credential offer'));
+    if (offer?.credential_issuer !== issuer || !Array.isArray(offer.credential_configuration_ids) ||
+        !offer.credential_configuration_ids.includes(configurationId) ||
+        !offer.credential_configuration_ids.every((id) => typeof id === 'string')) {
+      throw new Error('Credential offer does not match the configured issuer and credential');
+    }
+    if (offer.grants === undefined) return {};
+    const grant = offer.grants?.authorization_code;
+    if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
+        (grant.authorization_server !== undefined && grant.authorization_server !== authorizationServer)) {
+      throw new Error('Credential offer does not authorize the configured authorization code flow');
+    }
+    return grant.issuer_state === undefined ? {} : {
+      issuer_state: requireString(grant.issuer_state, 'issuer state', 8192),
+    };
+  }
+
+  async function begin({ credentialOffer } = {}) {
+    const offerParameters = credentialOffer === undefined ? {} : await readOffer(credentialOffer);
     const ci = json(checkStatus(await transport(discovery(issuerUrl, 'openid-credential-issuer')), [200], 'Issuer metadata'));
     if (ci.credential_issuer !== issuer || !(ci.authorization_servers ?? [issuer]).includes(authorizationServer)) {
       throw new Error('Credential issuer metadata mismatch');
@@ -197,7 +228,7 @@ export function createIssuanceWallet({
     const pushed = json(checkStatus(await dpopRequest(par, form({
       response_type: 'code', client_id: clientId, scope, redirect_uri: redirectUri,
       state, code_challenge_method: 'S256', code_challenge: sha(verifier),
-      dpop_jkt: await jwkThumbprintSha256(dpop.jwk),
+      dpop_jkt: await jwkThumbprintSha256(dpop.jwk), ...offerParameters,
     }), 'as', { clientAuth: true }), [201], 'PAR'));
     authorization.searchParams.set('client_id', clientId);
     authorization.searchParams.set('request_uri', requireString(pushed.request_uri, 'PAR reference', 2048));
