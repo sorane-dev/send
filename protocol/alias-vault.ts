@@ -470,7 +470,7 @@ export function stripSdJwtDisclosures(
 export async function presentSdJwtWithKeyBinding(input: {
   sdJwt: string;
   holderDid: string;
-  holderPrivateJwk: JsonWebKey;
+  holderPrivateJwk: JsonWebKey | { kty: 'AKP'; alg: 'ML-DSA-65'; pub: string; priv: string };
   relayBaseUrl: string;
   fetchImpl?: FetchLike;
   nowSec?: number;
@@ -491,18 +491,32 @@ export async function presentSdJwtWithKeyBinding(input: {
   const withoutKb = parts.length > 1 && last.split('.').length === 3 ? parts.slice(0, -1) : parts;
   const presented = `${withoutKb.filter((part, i) => i === 0 || part.length > 0).join('~')}~`;
 
+  const isMlDsa = input.holderPrivateJwk.kty === 'AKP' && input.holderPrivateJwk.alg === 'ML-DSA-65';
   const encoder = new TextEncoder();
   const sdHash = base64UrlEncodeBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(presented))));
-  const header = base64UrlEncodeBytes(encoder.encode(JSON.stringify({ alg: 'ES256', typ: 'kb+jwt' })));
+  const header = base64UrlEncodeBytes(encoder.encode(JSON.stringify({
+    alg: isMlDsa ? 'ML-DSA-65' : 'ES256',
+    typ: 'kb+jwt',
+  })));
   const payload = base64UrlEncodeBytes(encoder.encode(JSON.stringify({
     aud: audience,
     nonce: challenge.nonce,
     iat: input.nowSec ?? Math.floor(Date.now() / 1000),
     sd_hash: sdHash,
   })));
-  const key = await crypto.subtle.importKey('jwk', input.holderPrivateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
-  const signature = new Uint8Array(
-    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, encoder.encode(`${header}.${payload}`)),
-  );
+  const signingInput = encoder.encode(`${header}.${payload}`);
+  let signature: Uint8Array;
+  if (isMlDsa) {
+    const { signMlDsa65 } = await import('./ml-dsa.js');
+    signature = await signMlDsa65(
+      signingInput,
+      input.holderPrivateJwk as { kty: 'AKP'; alg: 'ML-DSA-65'; pub: string; priv: string },
+    );
+  } else {
+    const key = await crypto.subtle.importKey('jwk', input.holderPrivateJwk as JsonWebKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    signature = new Uint8Array(
+      await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, signingInput),
+    );
+  }
   return `${presented}${header}.${payload}.${base64UrlEncodeBytes(signature)}`;
 }

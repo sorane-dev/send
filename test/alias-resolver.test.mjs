@@ -926,3 +926,68 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
   const rebind = await bind(victim, { alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: victimManifest });
   assert.equal(rebind.status, 200);
 });
+
+test('PQC ML-DSA-65 supports OID4VP JAR sign/verify and SD-JWT holder key-binding on relay aliases/bind', async () => {
+  const { signOid4vpRequestJwt, verifyOid4vpRequestJwt } = await import('../protocol/agent-oid4vp.js');
+  const { generateEphemeralP256JweKey } = await import('../protocol/oid4vp-mdoc.js');
+
+  const pqcHolder = await generateSigningKeyPair('ML-DSA-65');
+  const pqcEnc = await generateEncryptionKeyPair('#enc-1');
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1. ML-DSA-65 OID4VP JAR sign & verify (bound to did:jwk client_id)
+  const eph = await generateEphemeralP256JweKey('eph-pqc-1');
+  const dcql = JSON.stringify({ credentials: [{ id: 'mdl', format: 'mso_mdoc' }] });
+  const jar = await signOid4vpRequestJwt({
+    signerPrivateJwk: pqcHolder.privateJwk,
+    signerPublicJwk: pqcHolder.publicJwk,
+    clientId: pqcHolder.did,
+    nonce: 'pqc-jar-nonce-1',
+    dcqlQueryJson: dcql,
+    ephemeralPublicJwk: eph.publicJwk,
+    iatSec: nowSec,
+    expSec: nowSec + 300,
+  });
+  const verifiedJar = await verifyOid4vpRequestJwt(jar, {
+    expectedClientId: pqcHolder.did,
+    expectedNonce: 'pqc-jar-nonce-1',
+    nowSec: nowSec + 10,
+  });
+  assert.equal(verifiedJar.clientId, pqcHolder.did);
+  assert.equal(verifiedJar.nonce, 'pqc-jar-nonce-1');
+  assert.equal(verifiedJar.signerPublicJwk.kty, 'AKP');
+
+  // 2. ML-DSA-65 SD-JWT key-binding JWT accepted by relay /aliases/bind
+  const store = createMemoryDeliveryRelayStore();
+  const issuer = await generateSigningKeyPair();
+  const pqcManifest = await createSignedManifest({
+    rootPrivateJwk: pqcHolder.privateJwk,
+    rootPublicJwk: pqcHolder.publicJwk,
+    seq: 1,
+    encryptionKeys: [{ id: pqcEnc.id, alg: pqcEnc.alg, publicKeyJwk: pqcEnc.publicJwk }],
+    relays: [{ priority: 1, url: RELAY_BASE, provider: 'cloudflare' }],
+  });
+  const options = {
+    nowMs: () => nowSec * 1000,
+    trustedIssuerJwks: { 'https://issuer.example': [{ ...issuer.publicJwk, kid: 'i1', alg: 'ES256' }] },
+  };
+  const issuerJwt = await signTestJwt(
+    {
+      iss: 'https://issuer.example',
+      cnf: { jwk: pqcHolder.publicJwk },
+      corporate_number: '8000012010038',
+      iat: nowSec - 10,
+      exp: nowSec + 600,
+    },
+    issuer.privateJwk,
+    'i1',
+  );
+  const presented = await presentWithKb(`${issuerJwt}~`, pqcHolder, store, options, nowSec);
+  const res = await bindVc(store, options, {
+    alias_key: 'corp:jp:8000012010038',
+    attestation: { format: 'sd-jwt', credential: presented },
+    manifest: pqcManifest,
+  }, pqcHolder);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).binding.did, pqcHolder.did);
+});
