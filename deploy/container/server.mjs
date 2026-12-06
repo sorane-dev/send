@@ -90,11 +90,17 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
       recipient_bucket TEXT NOT NULL,
       envelope TEXT NOT NULL,
       received_at INTEGER NOT NULL,
+      verified_sender INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (recipient_bucket, envelope_id)
     );
     CREATE INDEX IF NOT EXISTS idx_delivery_envelopes_bucket_time
       ON delivery_envelopes(recipient_bucket, received_at);
   `);
+  try {
+    db.exec('ALTER TABLE delivery_envelopes ADD COLUMN verified_sender INTEGER NOT NULL DEFAULT 0');
+  } catch {
+    // Column already exists on fresh or migrated databases.
+  }
 
   const stmtGetManifest = db.prepare('SELECT seq, manifest_json FROM delivery_manifests WHERE key_hash = ? LIMIT 1');
   const stmtUpsertManifest = db.prepare(`
@@ -125,8 +131,11 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
   const stmtCountInbox = db.prepare(
     'SELECT COUNT(*) AS cnt FROM delivery_envelopes WHERE recipient_bucket = ?',
   );
+  const stmtCountUnverifiedInbox = db.prepare(
+    'SELECT COUNT(*) AS cnt FROM delivery_envelopes WHERE recipient_bucket = ? AND verified_sender = 0',
+  );
   const stmtInsertEnvelope = db.prepare(
-    'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at) VALUES (?, ?, ?, ?)',
+    'INSERT INTO delivery_envelopes (envelope_id, recipient_bucket, envelope, received_at, verified_sender) VALUES (?, ?, ?, ?, ?)',
   );
   const stmtListInbox = db.prepare(
     `SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes
@@ -193,7 +202,7 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
     async consumeChallenge(nonce, recipientBucket, now) {
       return Number(stmtDeleteChallenge.run(nonce, recipientBucket, now).changes ?? 0) > 0;
     },
-    async putEnvelopes(recipientBucket, items, now) {
+    async putEnvelopes(recipientBucket, items, now, verifiedSender = false) {
       stmtPruneExpiredEnvelopes.run(recipientBucket, now - DEFAULT_DELIVERY_TTL_MS);
       const countRow = stmtCountInbox.get(recipientBucket);
       const currentCount = Number(countRow?.cnt ?? 0);
@@ -210,9 +219,16 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
       if (currentCount + pending.size > KVS_DEFAULT_MAX_INBOX_ENVELOPES) {
         return { accepted: [], duplicates, quotaExceeded: true };
       }
+      if (!verifiedSender && pending.size > 0) {
+        const unverifiedRow = stmtCountUnverifiedInbox.get(recipientBucket);
+        const unverifiedCount = Number(unverifiedRow?.cnt ?? 0);
+        if (unverifiedCount + pending.size > 64) {
+          return { accepted: [], duplicates, quotaExceeded: true };
+        }
+      }
       const accepted = [];
       for (const item of pending.values()) {
-        stmtInsertEnvelope.run(item.envelope_id, recipientBucket, item.envelope, now);
+        stmtInsertEnvelope.run(item.envelope_id, recipientBucket, item.envelope, now, verifiedSender ? 1 : 0);
         accepted.push(item.envelope_id);
       }
       return { accepted, duplicates };

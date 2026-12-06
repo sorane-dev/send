@@ -376,6 +376,7 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
   const aliases = new Map<string, AliasBindingRecord>();
   const challenges = new Map<string, { bucket: string; expiresAt: number }>();
   const inboxes = new Map<string, Map<string, DeliveryStoredEnvelope>>();
+  const unverifiedEnvelopes = new Map<string, Set<string>>();
 
   return {
     async putManifest(keyHash, manifest) {
@@ -414,24 +415,40 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
       if (!entry || entry.bucket !== recipientBucket || entry.expiresAt <= now) return false;
       return challenges.delete(nonce);
     },
-    async putEnvelopes(recipientBucket, items, now) {
+    async putEnvelopes(recipientBucket, items, now, verifiedSender = false) {
       let bucket = inboxes.get(recipientBucket);
       if (!bucket) {
         bucket = new Map();
         inboxes.set(recipientBucket, bucket);
       }
-      const accepted: string[] = [];
+      let unverified = unverifiedEnvelopes.get(recipientBucket);
+      if (!unverified) {
+        unverified = new Set();
+        unverifiedEnvelopes.set(recipientBucket, unverified);
+      }
+      const pending = new Map<string, DeliveryEnvelopeInput>();
       const duplicates: string[] = [];
       for (const item of items) {
-        if (bucket.has(item.envelope_id)) {
+        if (bucket.has(item.envelope_id) || pending.has(item.envelope_id)) {
           duplicates.push(item.envelope_id);
           continue;
         }
+        pending.set(item.envelope_id, item);
+      }
+      if (bucket.size + pending.size > 256) {
+        return { accepted: [], duplicates, quotaExceeded: true };
+      }
+      if (!verifiedSender && pending.size > 0 && unverified.size + pending.size > 64) {
+        return { accepted: [], duplicates, quotaExceeded: true };
+      }
+      const accepted: string[] = [];
+      for (const item of pending.values()) {
         bucket.set(item.envelope_id, {
           ...item,
           recipient_bucket: recipientBucket,
           received_at: now,
         });
+        if (!verifiedSender) unverified.add(item.envelope_id);
         accepted.push(item.envelope_id);
       }
       return { accepted, duplicates };
@@ -456,19 +473,25 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const bucket = inboxes.get(recipientBucket);
       if (!bucket) return [];
+      const unverified = unverifiedEnvelopes.get(recipientBucket);
       const removed: string[] = [];
       for (const id of envelopeIds) {
-        if (bucket.delete(id)) removed.push(id);
+        if (bucket.delete(id)) {
+          unverified?.delete(id);
+          removed.push(id);
+        }
       }
       return removed;
     },
     async pruneExpiredEnvelopes(recipientBucket, cutoffMs) {
       const bucket = inboxes.get(recipientBucket);
       if (!bucket) return 0;
+      const unverified = unverifiedEnvelopes.get(recipientBucket);
       let removed = 0;
       for (const [id, item] of bucket.entries()) {
         if (item.received_at <= cutoffMs) {
           bucket.delete(id);
+          unverified?.delete(id);
           removed++;
         }
       }
