@@ -372,3 +372,326 @@ test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec ->
   assert.equal(dueRevoke.length, 1);
   assert.equal(dueRevoke[0].credential.credential_id, issuedVc.credentialId);
 });
+
+test('Spot form-view.js renders and reads all field types, v2 options, summary, guidance, and preview', async () => {
+  const {
+    checkApplicantAnswers,
+    checkedFieldAnswer,
+    formatApplicantAnswer,
+    readFieldControl,
+    renderAnswerSummary,
+    renderApplicantGuidance,
+    renderApplicantPreview,
+    renderFieldControl,
+    renderV2Options,
+  } = await import('../dist/spot/form-view.js');
+
+  function makeMockNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      type: '',
+      name: '',
+      id: '',
+      value: '',
+      checked: false,
+      required: false,
+      disabled: false,
+      selected: false,
+      className: '',
+      textContent: '',
+      dataset: {},
+      children: [],
+      options: [],
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...items) {
+        for (const it of items) {
+          if (typeof it === 'string') {
+            this.children.push({ textContent: it, children: [], tagName: '#TEXT' });
+          } else if (it) {
+            this.children.push(it);
+            if (this.tagName === 'SELECT' && it.tagName === 'OPTION') this.options.push(it);
+          }
+        }
+      },
+      appendChild(it) { this.append(it); return it; },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      click() { listeners.get('click')?.(); },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (el) => {
+          for (const c of el.children || []) {
+            if (!c || typeof c !== 'object') continue;
+            let match = false;
+            if (sel.startsWith('#')) {
+              match = c.id === sel.slice(1);
+            } else if (sel.includes('name=')) {
+              const m = sel.match(/name="([^"]+)"/);
+              const checkedOnly = sel.includes(':checked');
+              match = Boolean(m && c.name === m[1] && (!checkedOnly || c.checked));
+            } else if (sel.startsWith('input')) {
+              match = c.tagName === 'INPUT';
+            } else {
+              match = c.tagName === sel.toUpperCase();
+            }
+            if (match) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => makeMockNode(tag),
+    createTextNode: (text) => ({ textContent: String(text), children: [], tagName: '#TEXT' }),
+  };
+
+  try {
+    const fields = [
+      { id: 'full_name', label: '氏名', type: 'text', required: true, max_length: 60 },
+      { id: 'notes', label: '備考', type: 'textarea', max_length: 200 },
+      { id: 'count', label: '人数', type: 'number', required: true },
+      { id: 'birth', label: '生年月日', type: 'date' },
+      { id: 'level', label: '被害区分', type: 'select', required: true, options: ['全壊', '半壊'] },
+      { id: 'needs', label: '必要支援', type: 'multiselect', options: ['水', '毛布'] },
+      { id: 'consent', label: '同意', type: 'boolean', required: true },
+      { id: 'assist', label: '配慮要否', type: 'boolean', sensitivity: 'restricted', allowed_roles: ['medical_officer'] },
+    ];
+
+    const container = makeMockNode('div');
+    for (const f of fields) {
+      const ctrl = renderFieldControl(f, true, {
+        value: f.id === 'full_name' ? '山田 太郎'
+          : f.id === 'notes' ? '特になし'
+          : f.id === 'count' ? 3
+          : f.id === 'birth' ? '1990-01-02'
+          : f.id === 'level' ? '全壊'
+          : f.id === 'needs' ? ['水']
+          : f.id === 'consent' ? true
+          : false,
+        explicitBoolean: f.id === 'consent',
+      });
+      container.append(ctrl);
+    }
+
+    assert.equal(readFieldControl(container, fields[0]), '山田 太郎');
+    assert.equal(readFieldControl(container, fields[1]), '特になし');
+    assert.equal(readFieldControl(container, fields[2]), 3);
+    assert.equal(readFieldControl(container, fields[3]), '1990-01-02');
+    assert.equal(readFieldControl(container, fields[4]), '全壊');
+    assert.deepEqual(readFieldControl(container, fields[5]), ['水']);
+    assert.equal(readFieldControl(container, fields[6]), true);
+    assert.equal(readFieldControl(container, fields[7]), false);
+
+    assert.throws(() => checkedFieldAnswer(fields[0], '  '), /入力してください/);
+    assert.throws(() => checkedFieldAnswer(fields[2], 'NaN'), /入力形式を確認してください/);
+    assert.throws(() => checkedFieldAnswer(fields[4], '不正'), /入力形式を確認してください/);
+    checkApplicantAnswers(fields, {
+      full_name: '山田 太郎',
+      notes: '特になし',
+      count: 3,
+      birth: '1990-01-02',
+      level: '全壊',
+      needs: ['水'],
+      consent: true,
+      assist: false,
+    });
+
+    const v2Opts = renderV2Options(
+      { allowProxy: true, allowReplyChannel: true },
+      { householdId: 'hh-1', proxyRelation: '家族', replyDid: 'did:jwk:test' },
+    );
+    assert.ok(v2Opts);
+
+    assert.equal(formatApplicantAnswer(true), 'はい');
+    assert.equal(formatApplicantAnswer(false), 'いいえ');
+    assert.equal(formatApplicantAnswer(['水', '毛布']), '水、毛布');
+    assert.equal(formatApplicantAnswer(''), '未入力');
+
+    let editedId = null;
+    const summary = renderAnswerSummary(
+      fields,
+      { full_name: '山田 太郎', count: 3, level: '全壊', consent: true },
+      { householdId: 'hh-1', proxyRelation: '家族', replyDid: 'did:jwk:test' },
+      (id) => { editedId = id; },
+    );
+    const firstBtn = summary.querySelector('button');
+    firstBtn?.click();
+    assert.equal(editedId, 'full_name');
+
+    const guideNode = renderApplicantGuidance({
+      title: '申請ガイド',
+      summary: '罹災証明の申請手順です。',
+      steps: ['本人確認を行う', '被害写真を添付する'],
+      warnings: ['虚偽申請は不可'],
+    });
+    assert.ok(guideNode.children.length > 0);
+
+    const preview = renderApplicantPreview({
+      version: 2,
+      title: '罹災証明書申請',
+      description: 'オンライン申請フォーム',
+      fields,
+      allowProxy: true,
+      allowReplyChannel: true,
+      guidance: { title: '案内', summary: '概要', steps: ['手順1'] },
+    });
+    assert.ok(preview.children.length > 0);
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and renders roster views', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { initRosterUi } = await import('../dist/app/roster-ui.js');
+  const { generateEncryptionKeyPair, createSignedManifest, didJwkFromPublicJwk, keyHashFromDid } = await import('../protocol/delivery-envelope.js');
+  const siteEntryMd = await readFile(new URL('../docs/templates/site-entry.procedure.md', import.meta.url), 'utf8');
+
+  const elements = new Map();
+  function makeEl(id = '', tag = 'DIV') {
+    const listeners = new Map();
+    const classes = new Set();
+    return {
+      id,
+      tagName: tag.toUpperCase(),
+      value: '',
+      checked: false,
+      disabled: false,
+      open: false,
+      hidden: false,
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      dataset: {},
+      children: [],
+      options: [],
+      files: [],
+      classList: {
+        add(...c) { c.forEach((x) => classes.add(x)); },
+        remove(...c) { c.forEach((x) => classes.delete(x)); },
+        toggle(c, force) { if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (force) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute() {},
+      append(...items) {
+        for (const it of items) {
+          this.children.push(it);
+          if (it?.tagName === 'OPTION') this.options.push(it);
+        }
+      },
+      appendChild(it) { this.append(it); return it; },
+      replaceChildren(...items) { this.children = []; this.options = []; this.append(...items); },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      async trigger(type, event = {}) {
+        return listeners.get(type)?.({ preventDefault() {}, target: this, currentTarget: this, ...event });
+      },
+      reset() {},
+      click() {},
+      select() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+  const $ = (id) => {
+    if (!elements.has(id)) {
+      const el = makeEl(id);
+      if (id === 'roster-filter-status') {
+        for (const v of ['all', 'pending', 'active', 'checked_out', 'removed']) {
+          const opt = makeEl('', 'OPTION');
+          opt.value = v;
+          el.append(opt);
+        }
+      }
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  };
+
+  const origDoc = globalThis.document;
+  const origUrl = globalThis.URL;
+  globalThis.document = {
+    createElement: (tag) => makeEl('', tag),
+    createTextNode: (t) => ({ textContent: String(t) }),
+    body: makeEl('body', 'BODY'),
+  };
+
+  const signing = await generateSigningKeyPair('ES256');
+  const encryption = await generateEncryptionKeyPair('#enc-xwing-1', 'X-Wing');
+  const did = didJwkFromPublicJwk(signing.publicJwk);
+  const keyHash = await keyHashFromDid(did);
+  const relayUrl = 'https://send.sorane.dev';
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: signing.privateJwk,
+    rootPublicJwk: signing.publicJwk,
+    encryptionKeys: [{ id: encryption.id, alg: encryption.alg, publicKeyJwk: encryption.publicJwk }],
+    relays: [{ priority: 1, url: `${relayUrl}/api/delivery/v1`, provider: 'cloudflare' }],
+    seq: 1,
+  });
+
+  const state = {
+    identity: { displayName: 'Staff', relayUrl, did, keyHash, signing, encryption, manifest },
+    rosters: {},
+  };
+  const toasts = [];
+  let saved = 0;
+  let attachedGuide = null;
+
+  try {
+    const { renderRosterView } = initRosterUi({
+      state,
+      saveState: () => { saved += 1; },
+      toast: (msg, kind) => toasts.push({ msg, kind }),
+      $,
+      attachProcedureGuide: (g) => { attachedGuide = g; },
+      getRelayApiBase: (u) => `${(u || relayUrl).replace(/\/+$/, '')}/api/delivery/v1`,
+      ensureManifest: async () => manifest,
+    });
+
+    // 1. Empty state render
+    renderRosterView();
+
+    // 2. Import site-entry.procedure.md and install as procedure ledger
+    $('procedure-file').files = [{
+      name: 'site-entry.procedure.md',
+      size: Buffer.byteLength(siteEntryMd),
+      async text() { return siteEntryMd; },
+    }];
+    await $('procedure-file').trigger('change');
+    await $('btn-procedure-install').trigger('click');
+    assert.ok(Object.keys(state.rosters).length >= 1, `Procedure ledger should be installed (status=${$('procedure-import-status').textContent})`);
+    assert.ok(saved >= 1);
+
+    // 3. Attach guide to AI & render view
+    await $('btn-procedure-ask-ai').trigger('click');
+    assert.ok(attachedGuide !== null);
+
+    // 4. Create an evacuee roster and enable medical role
+    $('roster-create-title').value = '第一避難所名簿';
+    $('roster-template-kind').value = 'evacuee';
+    await $('roster-create-form').trigger('submit');
+    assert.equal(Object.keys(state.rosters).length, 2);
+    await $('btn-roster-enable-medical').trigger('click');
+
+    // 5. Render view and trigger status/search filters
+    $('roster-filter-status').value = 'all';
+    $('roster-search').value = '';
+    renderRosterView();
+    assert.ok(toasts.length > 0);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.URL = origUrl;
+  }
+});
+
+
