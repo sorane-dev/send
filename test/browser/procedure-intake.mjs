@@ -77,16 +77,37 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('#onboard-name').fill('テスト受付');
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
     await owner.locator('#btn-start').click();
-    await owner.locator('#procedure-file').waitFor();
-    await owner.locator('#procedure-file').setInputFiles({
-      name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: await readFile(sample),
+    const uploadControl = owner.locator('#procedure-file');
+    await uploadControl.waitFor();
+    const source = await readFile(sample, 'utf8');
+    const upload = (markdown) => uploadControl.setInputFiles({
+      name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown),
     });
     const preview = owner.locator('#procedure-preview');
+    const importStatus = owner.locator('#procedure-import-status');
+    await upload(source.replace('required: true', 'requred: true'));
+    await importStatus.getByText('Unknown procedure setting', { exact: false }).waitFor();
+    assert.equal(await preview.isVisible(), false);
+    await upload(source);
     await preview.getByText('添付の受け取りや締切による受付停止が必須', { exact: false }).waitFor();
     await preview.locator('summary').filter({ hasText: '申請者として試す' }).click();
     await preview.getByText('修了記録に記載されている氏名', { exact: false }).waitFor();
+    await preview.getByRole('button', { name: '確認画面を試す' }).click();
+    await preview.getByText('「申請者氏名」を入力してください。').waitFor();
+    await preview.locator('#preview-answer-applicant_name').fill('テスト 入力者');
+    await preview.locator('#preview-answer-training_name').selectOption('入構基礎研修');
+    await preview.locator('#preview-answer-completion_date').fill('2026-12-01');
+    await preview.getByRole('button', { name: '確認画面を試す' }).click();
+    await preview.locator('.answer-summary').getByText('テスト 入力者').waitFor();
+    assert.equal(submissions.length, 0);
     await owner.locator('#btn-procedure-install').click();
-    await owner.locator('#procedure-import-status').getByText('申請台帳に登録しました', { exact: false }).waitFor();
+    await importStatus.getByText('申請台帳に登録しました', { exact: false }).waitFor();
+    await owner.locator('#btn-procedure-ask-ai').click();
+    await owner.locator('#ai-provider-select').selectOption('local-search');
+    await owner.locator('#ai-input').fill('申請方法は？');
+    await owner.locator('#ai-input').press('Enter');
+    await owner.locator('#ai-messages').getByText('入構研修を修了した人が使う架空の申請です。', { exact: false }).waitFor();
+    await owner.locator('#btn-mode-roster').click();
     await owner.locator('#btn-roster-gen-qr').click();
     const publishedCode = owner.locator('#roster-organizer-code');
     await publishedCode.waitFor();
@@ -107,6 +128,9 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await applicant.locator('#chat-answer-applicant_name').fill('試験 花子');
     await applicant.locator('#chat-next').click();
     await applicant.locator('#chat-answer-training_name').selectOption('入構基礎研修');
+    await applicant.locator('#chat-next').click();
+    await applicant.locator('#chat-back').click();
+    assert.equal(await applicant.locator('#chat-answer-training_name').inputValue(), '入構基礎研修');
     await applicant.locator('#chat-next').click();
     await applicant.locator('#chat-answer-completion_date').fill('2026-12-01');
     await applicant.locator('#mode-form').click();
@@ -139,6 +163,14 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     await entries.getByText('自己申告').waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    await upload(source);
+    await preview.waitFor();
+    await owner.locator('#btn-procedure-install').click();
+    await importStatus.getByText('このテンプレートは登録済みです。').waitFor();
+    await upload(source.replace('入構申請（試用サンプル）', '内容が変更された申請'));
+    await preview.getByText('内容が変更された申請', { exact: false }).waitFor();
+    await owner.locator('#btn-procedure-install').click();
+    await importStatus.getByText('内容を変更した場合は version を更新してください', { exact: false }).waitFor();
     assert.deepEqual(pageErrors, []);
     if (lcovPath) {
       const profiles = await Promise.all([owner, applicant].map((page) => page.coverage.stopJSCoverage()));
