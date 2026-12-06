@@ -1352,3 +1352,94 @@ test('Crypto hardening: verifyKeyChallenge enforces header size caps and does no
   assert.equal(replayRes.status, 401);
   assert.equal((await replayRes.json()).error, 'invalid_or_expired_nonce');
 });
+
+test('verifyEmbeddedSdJwtHolderBinding enforces cnf.jwk, ES256 alg, exp/nbf, and KB-JWT sd_hash', async () => {
+  const { base64UrlEncode } = await import('../protocol/cose-envelope.js');
+  const issuer = await generateSigningKeyPair();
+  const holder = await generateSigningKeyPair();
+  const nowSec = 1_800_000_000;
+
+  async function signEs256Jwt(header, payload, privateJwk) {
+    const h = base64UrlEncode(new TextEncoder().encode(JSON.stringify(header)));
+    const p = base64UrlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      privateJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        key,
+        new TextEncoder().encode(`${h}.${p}`),
+      ),
+    );
+    return `${h}.${p}.${base64UrlEncode(sig)}`;
+  }
+
+  // 1. Valid SD-JWT with cnf.jwk and valid KB-JWT passes
+  const validIssuerJwt = await signEs256Jwt(
+    { alg: 'ES256', typ: 'vc+sd-jwt' },
+    { iss: 'https://issuer.example', exp: nowSec + 3600, cnf: { jwk: holder.publicJwk } },
+    issuer.privateJwk,
+  );
+  const sdPrefix = `${validIssuerJwt}~`;
+  const sdHash = base64UrlEncode(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sdPrefix))),
+  );
+  const validKbJwt = await signEs256Jwt(
+    { alg: 'ES256', typ: 'kb+jwt' },
+    { sd_hash: sdHash, iat: nowSec, aud: 'https://relay.example' },
+    holder.privateJwk,
+  );
+  const res = await verifyEmbeddedSdJwtHolderBinding(
+    `${sdPrefix}${validKbJwt}`,
+    holder.did,
+    issuer.publicJwk,
+    { nowSec },
+  );
+  assert.equal(res.holderDid, holder.did);
+  assert.equal(res.issuerVerified, true);
+
+  // 2. Missing cnf.jwk must fail closed
+  const unboundJwt = await signEs256Jwt(
+    { alg: 'ES256' },
+    { iss: 'https://issuer.example', exp: nowSec + 3600 },
+    issuer.privateJwk,
+  );
+  await assert.rejects(
+    () => verifyEmbeddedSdJwtHolderBinding(unboundJwt, holder.did, issuer.publicJwk, { nowSec }),
+    /missing cnf\.jwk/,
+  );
+
+  // 3. Expired SD-JWT must be rejected
+  const expiredJwt = await signEs256Jwt(
+    { alg: 'ES256' },
+    { iss: 'https://issuer.example', exp: nowSec - 10, cnf: { jwk: holder.publicJwk } },
+    issuer.privateJwk,
+  );
+  await assert.rejects(
+    () => verifyEmbeddedSdJwtHolderBinding(expiredJwt, holder.did, issuer.publicJwk, { nowSec }),
+    /expired/,
+  );
+
+  // 4. alg: 'none' must be rejected even without issuerPublicJwk
+  const algNoneJwt = `${base64UrlEncode(new TextEncoder().encode(JSON.stringify({ alg: 'none' })))}.${base64UrlEncode(new TextEncoder().encode(JSON.stringify({ cnf: { jwk: holder.publicJwk } })))}.`;
+  await assert.rejects(
+    () => verifyEmbeddedSdJwtHolderBinding(algNoneJwt, holder.did, undefined, { nowSec }),
+    /Unsupported SD-JWT alg/,
+  );
+
+  // 5. Tampered KB-JWT sd_hash must be rejected
+  const badKbJwt = await signEs256Jwt(
+    { alg: 'ES256', typ: 'kb+jwt' },
+    { sd_hash: 'tampered', iat: nowSec },
+    holder.privateJwk,
+  );
+  await assert.rejects(
+    () => verifyEmbeddedSdJwtHolderBinding(`${sdPrefix}${badKbJwt}`, holder.did, issuer.publicJwk, { nowSec }),
+    /sd_hash mismatch/,
+  );
+});
