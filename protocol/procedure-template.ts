@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Declarative Procedure Template (Markdown + YAML Frontmatter) parser and mechanical compiler.
+// Compiles a single `.procedure.md` file into:
+//   1. AI Guide document (for in-app AI assistant & MCP)
+//   2. OID4VP DCQL identity-verification specification (with statutory basis)
+//   3. RosterCore `Roster` definition (intake + review fields + dual mdoc/SD-JWT CredentialTemplate)
+//   4. Applicant-only `SpotFormV2` QR intake definition (excluding internal review fields)
+//   5. Machine-generated ISO mdoc schema & SD-JWT VC Type Metadata / JSON Schema
+
+import { base64UrlEncode } from './cose-envelope.js';
+import {
+  ROSTER_SCHEMA,
+  validateRosterFieldDefinition,
+  type CredentialTemplate,
+  type Roster,
+  type RosterEntryStatus,
+  type RosterExportMask,
+  type RosterField,
+  type RosterFieldType,
+} from './roster.js';
+import type { SpotFormV2 } from './spot-intake.js';
+
+export const PROCEDURE_TEMPLATE_SCHEMA = 'sorane.procedure.template.v1';
+
+export interface ProcedureIdClaimSpec {
+  id: string;
+  doctype: string;
+  namespace: string;
+  element: string;
+  required: boolean;
+}
+
+export interface ProcedureIdentityVerification {
+  required: boolean;
+  accepted_documents: string[];
+  require_identity_match: boolean;
+  statutory_basis?: {
+    law: string;
+    purpose: string;
+  };
+  claims: ProcedureIdClaimSpec[];
+}
+
+export interface ProcedureFieldSpec {
+  id: string;
+  label: string;
+  type: RosterFieldType;
+  options?: string[];
+  required: boolean;
+  sensitivity: 'general' | 'restricted';
+  allowed_roles?: string[];
+  dedup_key?: boolean;
+  export_mask?: RosterExportMask;
+  from_id_claim?: string;
+}
+
+export interface ProcedureWorkflowSpec {
+  initial_status: 'pending' | 'active';
+  issue_allowed_statuses: RosterEntryStatus[];
+  auto_revoke_on_statuses: RosterEntryStatus[];
+  require_hitl_for_issue: boolean;
+  allow_reinspection_supersede: boolean;
+}
+
+export interface ProcedureCredentialClaimSpec {
+  name: string;
+  source_field: string;
+  selective_disclosure: boolean;
+}
+
+export interface ProcedureCredentialSpec {
+  template_id: string;
+  formats: Array<'mso_mdoc' | 'dc+sd-jwt'>;
+  validity_days: number;
+  mdoc?: { doctype: string; namespace: string };
+  sd_jwt?: { vct: string };
+  claims: ProcedureCredentialClaimSpec[];
+}
+
+export interface ParsedProcedureTemplate {
+  schema: typeof PROCEDURE_TEMPLATE_SCHEMA;
+  id: string;
+  version: string;
+  title: string;
+  category: string;
+  legal_basis?: string;
+  issuer_role?: string;
+  identity_verification?: ProcedureIdentityVerification;
+  intake_fields: ProcedureFieldSpec[];
+  review_fields: ProcedureFieldSpec[];
+  workflow: ProcedureWorkflowSpec;
+  credential: ProcedureCredentialSpec;
+  guide_markdown: string;
+  guide_sections: Array<{ heading: string; content: string }>;
+}
+
+export interface GeneratedMdocSchema {
+  format: 'mso_mdoc';
+  doctype: string;
+  namespace: string;
+  validity_days: number;
+  elements: Record<string, {
+    type: RosterFieldType;
+    label: string;
+    source_field: string;
+    required: boolean;
+    enum?: string[];
+  }>;
+}
+
+export interface GeneratedSdJwtVcSchema {
+  $schema: 'https://json-schema.org/draft/2020-12/schema';
+  format: 'dc+sd-jwt';
+  vct: string;
+  name: string;
+  description: string;
+  validity_days: number;
+  claims: Array<{
+    path: [string];
+    sd: 'always' | 'never';
+    label: string;
+    source_field: string;
+  }>;
+  json_schema: {
+    type: 'object';
+    properties: Record<string, Record<string, unknown>>;
+    required: string[];
+    additionalProperties: boolean;
+  };
+}
+
+export interface CompiledProcedureArtifacts {
+  template: ParsedProcedureTemplate;
+  aiGuide: {
+    id: string;
+    title: string;
+    legal_basis?: string;
+    markdown: string;
+    sections: Array<{ heading: string; content: string }>;
+    accepted_id_documents: string[];
+    intake_field_labels: string[];
+    review_field_labels: string[];
+  };
+  oid4vpSpec: {
+    required: boolean;
+    accepted_documents: string[];
+    require_identity_match: boolean;
+    statutory_basis?: { law: string; purpose: string };
+    dcql_claims: Array<{
+      id: string;
+      doctype: string;
+      namespace: string;
+      element: string;
+      required: boolean;
+    }>;
+  };
+  roster: Roster;
+  spotFormV2: Omit<SpotFormV2, 'schema' | 'receiverDid'>;
+  vcSchemas: {
+    mdoc?: GeneratedMdocSchema;
+    sd_jwt?: GeneratedSdJwtVcSchema;
+  };
+}
+
+// ============================================================================
+// Minimal, strict zero-dependency YAML subset parser for procedure frontmatter
+// ============================================================================
+
+function parseYamlScalar(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null' || trimmed === '~') return null;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(',').map((item) => parseYamlScalar(item));
+  }
+  return trimmed;
+}
+
+interface YamlLine {
+  indent: number;
+  text: string;
+}
+
+function tokenizeYaml(src: string): YamlLine[] {
+  const out: YamlLine[] = [];
+  for (const rawLine of src.split(/\r?\n/)) {
+    const noComment = rawLine.replace(/^\s*#.*$/, '');
+    if (!noComment.trim()) continue;
+    const indent = noComment.length - noComment.trimStart().length;
+    out.push({ indent, text: noComment.trim() });
+  }
+  return out;
+}
+
+function parseYamlBlock(lines: YamlLine[], startIdx: number, baseIndent: number): { value: unknown; nextIdx: number } {
+  if (startIdx >= lines.length || lines[startIdx].indent < baseIndent) {
+    return { value: null, nextIdx: startIdx };
+  }
+
+  // Sequence block (`- ...`)
+  if (lines[startIdx].text.startsWith('- ') || lines[startIdx].text === '-') {
+    const arr: unknown[] = [];
+    let i = startIdx;
+    while (i < lines.length && lines[i].indent === baseIndent && (lines[i].text.startsWith('- ') || lines[i].text === '-')) {
+      const rest = lines[i].text.slice(1).trim();
+      if (!rest) {
+        const child = parseYamlBlock(lines, i + 1, baseIndent + 2);
+        arr.push(child.value);
+        i = child.nextIdx;
+        continue;
+      }
+      const colonIdx = rest.indexOf(':');
+      if (colonIdx > 0 && (rest[colonIdx + 1] === ' ' || colonIdx === rest.length - 1)) {
+        // Inline start of mapping item inside list (`- id: foo`)
+        const obj: Record<string, unknown> = {};
+        const key = rest.slice(0, colonIdx).trim();
+        const valRaw = rest.slice(colonIdx + 1).trim();
+        if (valRaw) {
+          obj[key] = parseYamlScalar(valRaw);
+          i++;
+        } else {
+          const nested = parseYamlBlock(lines, i + 1, baseIndent + 4);
+          obj[key] = nested.value;
+          i = nested.nextIdx;
+        }
+        // Parse remaining keys belonging to this list-item object
+        const itemIndent = baseIndent + 2;
+        while (i < lines.length && lines[i].indent >= itemIndent) {
+          if (lines[i].indent > itemIndent) break;
+          const line = lines[i].text;
+          const c = line.indexOf(':');
+          if (c <= 0) throw new Error(`Invalid YAML mapping line: ${line}`);
+          const k = line.slice(0, c).trim();
+          const v = line.slice(c + 1).trim();
+          if (v) {
+            obj[k] = parseYamlScalar(v);
+            i++;
+          } else {
+            const nested = parseYamlBlock(lines, i + 1, itemIndent + 2);
+            obj[k] = nested.value;
+            i = nested.nextIdx;
+          }
+        }
+        arr.push(obj);
+      } else {
+        arr.push(parseYamlScalar(rest));
+        i++;
+      }
+    }
+    return { value: arr, nextIdx: i };
+  }
+
+  // Mapping block (`key: value`)
+  const obj: Record<string, unknown> = {};
+  let i = startIdx;
+  while (i < lines.length && lines[i].indent === baseIndent) {
+    const line = lines[i].text;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) throw new Error(`Invalid YAML mapping line: ${line}`);
+    const key = line.slice(0, colonIdx).trim();
+    const valRaw = line.slice(colonIdx + 1).trim();
+    if (valRaw) {
+      obj[key] = parseYamlScalar(valRaw);
+      i++;
+    } else {
+      const nextLine = lines[i + 1];
+      if (!nextLine || nextLine.indent <= baseIndent) {
+        obj[key] = null;
+        i++;
+      } else {
+        const nested = parseYamlBlock(lines, i + 1, nextLine.indent);
+        obj[key] = nested.value;
+        i = nested.nextIdx;
+      }
+    }
+  }
+  return { value: obj, nextIdx: i };
+}
+
+function parseMarkdownSections(md: string): Array<{ heading: string; content: string }> {
+  const sections: Array<{ heading: string; content: string }> = [];
+  let currentHeading = '概要';
+  let currentLines: string[] = [];
+
+  for (const line of md.split(/\r?\n/)) {
+    const match = /^#{1,3}\s+(.+)$/.exec(line);
+    if (match) {
+      if (currentLines.join('\n').trim()) {
+        sections.push({ heading: currentHeading, content: currentLines.join('\n').trim() });
+      }
+      currentHeading = match[1].trim();
+      currentLines = [];
+    } else {
+      currentLines.push(line);
+    }
+  }
+  if (currentLines.join('\n').trim()) {
+    sections.push({ heading: currentHeading, content: currentLines.join('\n').trim() });
+  }
+  return sections;
+}
+
+function normalizeFieldSpec(raw: Record<string, unknown>): ProcedureFieldSpec {
+  const spec: ProcedureFieldSpec = {
+    id: String(raw.id ?? ''),
+    label: String(raw.label ?? ''),
+    type: String(raw.type ?? 'text') as RosterFieldType,
+    required: Boolean(raw.required ?? false),
+    sensitivity: raw.sensitivity === 'restricted' ? 'restricted' : 'general',
+    ...(Array.isArray(raw.options) ? { options: raw.options.map(String) } : {}),
+    ...(Array.isArray(raw.allowed_roles) ? { allowed_roles: raw.allowed_roles.map(String) } : {}),
+    ...(raw.dedup_key ? { dedup_key: true } : {}),
+    ...(typeof raw.export_mask === 'string' ? { export_mask: raw.export_mask as RosterExportMask } : {}),
+    ...(typeof raw.from_id_claim === 'string' ? { from_id_claim: raw.from_id_claim } : {}),
+  };
+  validateRosterFieldDefinition(spec);
+  return spec;
+}
+
+/** Parses and validates a `.procedure.md` (YAML frontmatter + Markdown guide) document. */
+export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProcedureTemplate {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(markdownText.trimStart());
+  if (!match) {
+    throw new Error('Procedure template must start with YAML frontmatter delimited by ---');
+  }
+  const [, yamlText, guideBody] = match;
+  const lines = tokenizeYaml(yamlText);
+  const parsed = parseYamlBlock(lines, 0, lines[0]?.indent ?? 0).value;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Procedure template frontmatter must be a YAML mapping');
+  }
+  const fm = parsed as Record<string, unknown>;
+  if (fm.schema !== PROCEDURE_TEMPLATE_SCHEMA) {
+    throw new Error(`Unsupported procedure template schema: ${String(fm.schema)}`);
+  }
+  if (typeof fm.id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(fm.id)) {
+    throw new Error('Invalid procedure template id');
+  }
+  if (typeof fm.title !== 'string' || !fm.title.trim()) {
+    throw new Error('Procedure template requires a title');
+  }
+
+  const intakeRaw = Array.isArray(fm.intake_fields) ? (fm.intake_fields as Record<string, unknown>[]) : [];
+  const reviewRaw = Array.isArray(fm.review_fields) ? (fm.review_fields as Record<string, unknown>[]) : [];
+  if (intakeRaw.length === 0) throw new Error('Procedure template requires at least one intake_field');
+
+  const intakeFields = intakeRaw.map(normalizeFieldSpec);
+  const reviewFields = reviewRaw.map(normalizeFieldSpec);
+  const allFieldIds = new Set<string>();
+  for (const f of [...intakeFields, ...reviewFields]) {
+    if (allFieldIds.has(f.id)) throw new Error(`Duplicate procedure field id: ${f.id}`);
+    allFieldIds.add(f.id);
+  }
+
+  const credRaw = (fm.credential ?? {}) as Record<string, unknown>;
+  const credClaimsRaw = Array.isArray(credRaw.claims) ? (credRaw.claims as Record<string, unknown>[]) : [];
+  if (typeof credRaw.template_id !== 'string' || credClaimsRaw.length === 0) {
+    throw new Error('Procedure template requires credential.template_id and claims');
+  }
+  const credClaims: ProcedureCredentialClaimSpec[] = credClaimsRaw.map((c) => {
+    const sourceField = String(c.source_field ?? '');
+    if (!allFieldIds.has(sourceField)) {
+      throw new Error(`Credential claim ${String(c.name)} references unknown field: ${sourceField}`);
+    }
+    return {
+      name: String(c.name ?? ''),
+      source_field: sourceField,
+      selective_disclosure: c.selective_disclosure !== false,
+    };
+  });
+
+  const wfRaw = (fm.workflow ?? {}) as Record<string, unknown>;
+  const workflow: ProcedureWorkflowSpec = {
+    initial_status: wfRaw.initial_status === 'active' ? 'active' : 'pending',
+    issue_allowed_statuses: Array.isArray(wfRaw.issue_allowed_statuses)
+      ? (wfRaw.issue_allowed_statuses as RosterEntryStatus[])
+      : ['active'],
+    auto_revoke_on_statuses: Array.isArray(wfRaw.auto_revoke_on_statuses)
+      ? (wfRaw.auto_revoke_on_statuses as RosterEntryStatus[])
+      : ['checked_out', 'removed'],
+    require_hitl_for_issue: wfRaw.require_hitl_for_issue !== false,
+    allow_reinspection_supersede: wfRaw.allow_reinspection_supersede !== false,
+  };
+
+  let idVer: ProcedureIdentityVerification | undefined;
+  if (fm.identity_verification && typeof fm.identity_verification === 'object') {
+    const iv = fm.identity_verification as Record<string, unknown>;
+    const idClaims = Array.isArray(iv.claims)
+      ? (iv.claims as Record<string, unknown>[]).map((c) => ({
+          id: String(c.id ?? ''),
+          doctype: String(c.doctype ?? ''),
+          namespace: String(c.namespace ?? ''),
+          element: String(c.element ?? ''),
+          required: Boolean(c.required ?? false),
+        }))
+      : [];
+    const sb = iv.statutory_basis && typeof iv.statutory_basis === 'object'
+      ? {
+          law: String((iv.statutory_basis as Record<string, unknown>).law ?? ''),
+          purpose: String((iv.statutory_basis as Record<string, unknown>).purpose ?? ''),
+        }
+      : undefined;
+    idVer = {
+      required: Boolean(iv.required ?? false),
+      accepted_documents: Array.isArray(iv.accepted_documents) ? iv.accepted_documents.map(String) : [],
+      require_identity_match: Boolean(iv.require_identity_match ?? false),
+      ...(sb ? { statutory_basis: sb } : {}),
+      claims: idClaims,
+    };
+  }
+
+  const formats: Array<'mso_mdoc' | 'dc+sd-jwt'> = Array.isArray(credRaw.formats)
+    ? (credRaw.formats as Array<'mso_mdoc' | 'dc+sd-jwt'>)
+    : ['mso_mdoc', 'dc+sd-jwt'];
+
+  return {
+    schema: PROCEDURE_TEMPLATE_SCHEMA,
+    id: fm.id,
+    version: String(fm.version ?? '1.0.0'),
+    title: fm.title.trim(),
+    category: String(fm.category ?? 'custom'),
+    ...(typeof fm.legal_basis === 'string' ? { legal_basis: fm.legal_basis } : {}),
+    ...(typeof fm.issuer_role === 'string' ? { issuer_role: fm.issuer_role } : {}),
+    ...(idVer ? { identity_verification: idVer } : {}),
+    intake_fields: intakeFields,
+    review_fields: reviewFields,
+    workflow,
+    credential: {
+      template_id: credRaw.template_id,
+      formats,
+      validity_days: typeof credRaw.validity_days === 'number' ? credRaw.validity_days : 365,
+      ...(credRaw.mdoc && typeof credRaw.mdoc === 'object'
+        ? {
+            mdoc: {
+              doctype: String((credRaw.mdoc as Record<string, unknown>).doctype ?? ''),
+              namespace: String((credRaw.mdoc as Record<string, unknown>).namespace ?? ''),
+            },
+          }
+        : {}),
+      ...(credRaw.sd_jwt && typeof credRaw.sd_jwt === 'object'
+        ? { sd_jwt: { vct: String((credRaw.sd_jwt as Record<string, unknown>).vct ?? '') } }
+        : {}),
+      claims: credClaims,
+    },
+    guide_markdown: guideBody.trim(),
+    guide_sections: parseMarkdownSections(guideBody.trim()),
+  };
+}
+
+function fieldTypeToJsonSchema(field: ProcedureFieldSpec): Record<string, unknown> {
+  switch (field.type) {
+    case 'number':
+      return { type: 'number', title: field.label };
+    case 'boolean':
+      return { type: 'boolean', title: field.label };
+    case 'date':
+      return { type: 'string', format: 'date', title: field.label };
+    case 'select':
+      return { type: 'string', enum: field.options ?? [], title: field.label };
+    case 'multiselect':
+      return { type: 'array', items: { type: 'string', enum: field.options ?? [] }, title: field.label };
+    default:
+      return { type: 'string', title: field.label };
+  }
+}
+
+/**
+ * Mechanically compiles a parsed `.procedure.md` template into all soraneSend runtime artifacts:
+ * AI Guide, OID4VP DCQL spec, RosterCore Roster, applicant-only SpotFormV2, and mdoc/SD-JWT VC schemas.
+ */
+export function compileProcedureTemplate(
+  template: ParsedProcedureTemplate,
+  options: {
+    ownerAnchorDid: string;
+    relayUrl: string;
+    rosterId?: string;
+    statusListUrl?: string;
+  },
+): CompiledProcedureArtifacts {
+  const now = Date.now();
+  const rosterId = options.rosterId ?? `rst_${template.id}`;
+  const idClaimsById = new Map((template.identity_verification?.claims ?? []).map((c) => [c.id, c]));
+
+  const toRosterField = (f: ProcedureFieldSpec): RosterField => {
+    const idHint = f.from_id_claim ? idClaimsById.get(f.from_id_claim) : undefined;
+    return {
+      id: f.id,
+      label: f.label,
+      type: f.type,
+      required: f.required,
+      sensitivity: f.sensitivity,
+      ...(f.options ? { options: [...f.options] } : {}),
+      ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
+      ...(f.dedup_key ? { dedup_key: true } : {}),
+      ...(f.export_mask ? { export_mask: f.export_mask } : {}),
+      ...(idHint
+        ? {
+            oid4vp_claim_hint: {
+              doctype: idHint.doctype,
+              namespace: idHint.namespace,
+              element: idHint.element,
+            },
+          }
+        : {}),
+    };
+  };
+
+  // Review fields are optional during applicant intake, required only at review/issuance time
+  const allRosterFields: RosterField[] = [
+    ...template.intake_fields.map(toRosterField),
+    ...template.review_fields.map((rf) => ({ ...toRosterField(rf), required: false })),
+  ];
+  const fieldSpecById = new Map([...template.intake_fields, ...template.review_fields].map((f) => [f.id, f]));
+
+  const claimMap: Record<string, string> = {};
+  for (const c of template.credential.claims) {
+    claimMap[c.name] = c.source_field;
+  }
+
+  const credTemplate: CredentialTemplate = {
+    template_id: template.credential.template_id,
+    formats: [...template.credential.formats],
+    ...(template.credential.mdoc
+      ? {
+          mdoc: {
+            doctype: template.credential.mdoc.doctype,
+            namespace: template.credential.mdoc.namespace,
+            validity_days: template.credential.validity_days,
+            claim_map: { ...claimMap },
+          },
+        }
+      : {}),
+    ...(template.credential.sd_jwt
+      ? {
+          sd_jwt: {
+            vct: template.credential.sd_jwt.vct,
+            validity_days: template.credential.validity_days,
+            claim_map: { ...claimMap },
+          },
+        }
+      : {}),
+    ...(options.statusListUrl ? { status_list_url: options.statusListUrl } : {}),
+    auto_revoke_on_statuses: [...template.workflow.auto_revoke_on_statuses],
+  };
+
+  const staffRoles: Record<string, string[]> = { general: [options.ownerAnchorDid] };
+  for (const f of allRosterFields) {
+    for (const role of f.allowed_roles ?? []) {
+      staffRoles[role] ??= [];
+    }
+  }
+
+  const roster: Roster = {
+    schema: ROSTER_SCHEMA,
+    roster_id: rosterId,
+    template_kind: 'custom',
+    title: template.title,
+    owner_anchor_did: options.ownerAnchorDid,
+    dedup_salt: base64UrlEncode(crypto.getRandomValues(new Uint8Array(16))),
+    fields: allRosterFields,
+    retention_policy: {
+      crypto_shred_key_id: `dek_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`,
+    },
+    credential_templates: [credTemplate],
+    staff_roles: staffRoles,
+    created_at: now,
+    updated_at: now,
+  };
+
+  // Applicant-only SpotFormV2 (strictly excludes internal review_fields!)
+  const spotFormV2: Omit<SpotFormV2, 'schema' | 'receiverDid'> = {
+    id: `${template.id}-intake`,
+    rosterId,
+    title: template.title,
+    relay: options.relayUrl,
+    fields: template.intake_fields.map((f) => ({
+      id: f.id,
+      label: f.label,
+      type: f.type,
+      required: f.required,
+      sensitivity: f.sensitivity,
+      ...(f.options ? { options: [...f.options] } : {}),
+      ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
+    })),
+    allowReplyChannel: true,
+    allowProxy: true,
+    allowOid4vp: Boolean(template.identity_verification?.required),
+  };
+
+  // Mechanically generate ISO mdoc schema
+  const mdocSchema: GeneratedMdocSchema | undefined = template.credential.mdoc
+    ? {
+        format: 'mso_mdoc',
+        doctype: template.credential.mdoc.doctype,
+        namespace: template.credential.mdoc.namespace,
+        validity_days: template.credential.validity_days,
+        elements: Object.fromEntries(
+          template.credential.claims.map((c) => {
+            const spec = fieldSpecById.get(c.source_field)!;
+            return [
+              c.name,
+              {
+                type: spec.type,
+                label: spec.label,
+                source_field: c.source_field,
+                required: spec.required,
+                ...(spec.options ? { enum: [...spec.options] } : {}),
+              },
+            ];
+          }),
+        ),
+      }
+    : undefined;
+
+  // Mechanically generate SD-JWT VC Type Metadata + JSON Schema
+  const sdJwtProperties: Record<string, Record<string, unknown>> = {};
+  const sdJwtRequired: string[] = [];
+  for (const c of template.credential.claims) {
+    const spec = fieldSpecById.get(c.source_field)!;
+    sdJwtProperties[c.name] = fieldTypeToJsonSchema(spec);
+    if (spec.required) sdJwtRequired.push(c.name);
+  }
+  const sdJwtSchema: GeneratedSdJwtVcSchema | undefined = template.credential.sd_jwt
+    ? {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        format: 'dc+sd-jwt',
+        vct: template.credential.sd_jwt.vct,
+        name: template.title,
+        description: template.legal_basis ? `${template.title} (${template.legal_basis})` : template.title,
+        validity_days: template.credential.validity_days,
+        claims: template.credential.claims.map((c) => ({
+          path: [c.name],
+          sd: c.selective_disclosure ? 'always' : 'never',
+          label: fieldSpecById.get(c.source_field)!.label,
+          source_field: c.source_field,
+        })),
+        json_schema: {
+          type: 'object',
+          properties: sdJwtProperties,
+          required: sdJwtRequired,
+          additionalProperties: false,
+        },
+      }
+    : undefined;
+
+  return {
+    template,
+    aiGuide: {
+      id: template.id,
+      title: template.title,
+      legal_basis: template.legal_basis,
+      markdown: template.guide_markdown,
+      sections: template.guide_sections,
+      accepted_id_documents: template.identity_verification?.accepted_documents ?? [],
+      intake_field_labels: template.intake_fields.map((f) => f.label),
+      review_field_labels: template.review_fields.map((f) => f.label),
+    },
+    oid4vpSpec: {
+      required: Boolean(template.identity_verification?.required),
+      accepted_documents: template.identity_verification?.accepted_documents ?? [],
+      require_identity_match: Boolean(template.identity_verification?.require_identity_match),
+      statutory_basis: template.identity_verification?.statutory_basis,
+      dcql_claims: template.identity_verification?.claims ?? [],
+    },
+    roster,
+    spotFormV2,
+    vcSchemas: {
+      ...(mdocSchema ? { mdoc: mdocSchema } : {}),
+      ...(sdJwtSchema ? { sd_jwt: sdJwtSchema } : {}),
+    },
+  };
+}

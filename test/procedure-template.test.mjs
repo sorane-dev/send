@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  createSignedManifest,
+  generateEncryptionKeyPair,
+  generateSigningKeyPair,
+  keyHashFromDid,
+} from '../protocol/delivery-envelope.js';
+import {
+  compileProcedureTemplate,
+  parseProcedureTemplateMarkdown,
+} from '../protocol/procedure-template.js';
+import {
+  createSignedRosterEvent,
+  listCredentialsRequiringRevocation,
+  materializeRosterEntries,
+  mergeRosterEvents,
+  openRestrictedRosterFields,
+} from '../protocol/roster.js';
+import {
+  createLocalWebCryptoSdJwtSigner,
+  createSdJwtIssuerAdapter,
+  createSdJwtPresentation,
+} from '../protocol/sdjwt-issuer.js';
+import {
+  collectSpotRosterV2,
+  createSpotInvitationV2,
+  loadSpotFormV2,
+  prepareSpotResponseV2,
+  spotRowV2ToRosterCreatedEvent,
+  submitSpotResponseV2,
+} from '../protocol/spot-intake.js';
+import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
+import { verifySdJwtCredential } from '../worker/vc-verifier.js';
+
+test('Declarative Procedure Template (risai-shomei.procedure.md): AI guide -> OID4VP -> Spot intake -> review -> SD-JWT VC selective disclosure -> reinspection revoke', async () => {
+  const relay = 'https://municipality.example/api/delivery/v1';
+  const store = createMemoryDeliveryRelayStore();
+  const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), store);
+
+  // 1. Parse and mechanically compile docs/templates/risai-shomei.procedure.md
+  const markdown = readFileSync(new URL('../docs/templates/risai-shomei.procedure.md', import.meta.url), 'utf8');
+  const parsed = parseProcedureTemplateMarkdown(markdown);
+  assert.equal(parsed.id, 'risai-shomei-v1');
+  assert.equal(parsed.legal_basis, '災害対策基本法 第90条の2');
+
+  const municipality = await generateSigningKeyPair();
+  const generalKey = await generateEncryptionKeyPair('#general', 'X-Wing');
+  const inspectorKey = await generateEncryptionKeyPair('#inspector', 'X-Wing');
+  const muniManifest = await createSignedManifest({
+    rootPrivateJwk: municipality.privateJwk,
+    rootPublicJwk: municipality.publicJwk,
+    seq: 1,
+    encryptionKeys: [
+      { id: generalKey.id, alg: generalKey.alg, publicKeyJwk: generalKey.publicJwk, role: 'general' },
+      { id: inspectorKey.id, alg: inspectorKey.alg, publicKeyJwk: inspectorKey.publicJwk, role: 'damage_inspector' },
+    ],
+    relays: [{ url: relay, provider: 'custom', priority: 1 }],
+  });
+  await relayFetch(`${relay}/manifests/${await keyHashFromDid(municipality.did)}`, {
+    method: 'PUT',
+    body: JSON.stringify(muniManifest),
+  });
+
+  const compiled = compileProcedureTemplate(parsed, {
+    ownerAnchorDid: municipality.did,
+    relayUrl: relay,
+    statusListUrl: 'https://municipality.example/status/risai-list-1',
+  });
+
+  // Verify AI guide extraction
+  assert.ok(compiled.aiGuide.sections.some((s) => s.heading.includes('罹災証明書と被災証明書の違い')));
+  assert.ok(compiled.aiGuide.sections.some((s) => s.heading.includes('被害の程度')));
+  assert.deepEqual(compiled.oid4vpSpec.accepted_documents, ['my_number_card', 'iso_mdl']);
+  assert.equal(compiled.oid4vpSpec.dcql_claims.length, 3);
+
+  // Verify applicant SpotFormV2 strictly excludes internal review_fields
+  const spotFieldIds = compiled.spotFormV2.fields.map((f) => f.id);
+  assert.ok(spotFieldIds.includes('disaster_name'));
+  assert.ok(!spotFieldIds.includes('damage_level'));
+  assert.ok(!spotFieldIds.includes('certificate_no'));
+
+  // Verify mechanically generated mdoc & SD-JWT VC schemas
+  assert.equal(compiled.vcSchemas.mdoc?.doctype, 'dev.sorane.disaster-certificate.1');
+  assert.deepEqual(compiled.vcSchemas.mdoc?.elements.damage_level.enum, [
+    '全壊', '大規模半壊', '中規模半壊', '半壊', '準半壊', '準半壊に至らない（一部損壊）',
+  ]);
+  assert.equal(compiled.vcSchemas.sd_jwt?.vct, 'https://send.sorane.dev/vct/disaster-certificate/v1');
+  assert.equal(compiled.vcSchemas.sd_jwt?.json_schema.properties.damage_level.enum.length, 6);
+
+  // 2. Citizen submits Spot v2 intake with ID-attested claims + inspector-restricted notes
+  const inv = await createSpotInvitationV2(compiled.spotFormV2, municipality);
+  assert.equal(inv.mode, 'inline');
+  const openForm = await loadSpotFormV2(inv.invitation, municipality.did, relayFetch);
+
+  const citizen = await generateSigningKeyPair();
+  const prepared = await prepareSpotResponseV2(
+    openForm,
+    {
+      full_name: '高橋 花子',
+      birth_date: '1985-04-15',
+      pre_disaster_address: 'そらね市中央1-2-3',
+      disaster_name: '令和8年〇〇地震',
+      disaster_date: '2026-12-01',
+      damage_summary: '1階外壁に大きな亀裂、基礎の一部沈下あり',
+      evidence_photo_hash: 'sha256:abcdef0123456789',
+      special_circumstances: '高齢者同居のため午後立会い希望',
+    },
+    {
+      replyTarget: { did: citizen.did },
+      vcAttestedFields: ['full_name', 'birth_date', 'pre_disaster_address'],
+    },
+  );
+  await submitSpotResponseV2(openForm, prepared.envelope, relayFetch);
+
+  const collected = await collectSpotRosterV2(
+    openForm,
+    { signing: municipality, encryption: generalKey.privateJwk },
+    [],
+    { fetchImpl: relayFetch },
+  );
+  assert.equal(collected.rows.length, 1);
+  const row = collected.rows[0];
+  assert.equal(row.trustLevel, 'vc_attested');
+
+  // Inspector decrypts damage_inspector restricted notes (general staff cannot)
+  await assert.rejects(
+    openRestrictedRosterFields({
+      envelope: row.restrictedEnvelopes.damage_inspector,
+      recipientPrivateJwk: generalKey.privateJwk,
+      recipientDid: municipality.did,
+      expectedRosterId: compiled.roster.roster_id,
+      expectedEntryId: row.entryId,
+    }),
+  );
+  const medOpened = await openRestrictedRosterFields({
+    envelope: row.restrictedEnvelopes.damage_inspector,
+    recipientPrivateJwk: inspectorKey.privateJwk,
+    recipientDid: municipality.did,
+    expectedRosterId: compiled.roster.roster_id,
+    expectedEntryId: row.entryId,
+  });
+  assert.equal(medOpened.values.special_circumstances, '高齢者同居のため午後立会い希望');
+
+  // 3. Municipality accepts intake, records inspection review result, and approves entry
+  const evCreated = await spotRowV2ToRosterCreatedEvent(compiled.roster, row, municipality, { hlc: 1000 });
+  const evReviewed = await createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId: row.entryId,
+    actorSigning: municipality,
+    hlc: 2000,
+    body: {
+      kind: 'entry.updated',
+      trust_level: 'staff_verified',
+      general_values: {
+        damage_level: '大規模半壊',
+        inspection_date: '2026-12-05',
+        certificate_no: 'R8-00123',
+        issuing_municipality: 'そらね市',
+      },
+    },
+  });
+  const evApproved = await createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId: row.entryId,
+    actorSigning: municipality,
+    hlc: 3000,
+    body: { kind: 'entry.status_changed', status: 'active', reason: '被害認定完了' },
+  });
+
+  let events = mergeRosterEvents([evCreated], [evReviewed, evApproved]);
+  let [entry] = materializeRosterEntries(compiled.roster, events);
+  assert.equal(entry.status, 'active');
+  assert.equal(entry.general_values.damage_level, '大規模半壊');
+
+  // 4. Issue SD-JWT VC from compiled Roster + CredentialTemplate -> citizen selectively discloses ONLY disaster_name & damage_level
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sdSigner = createLocalWebCryptoSdJwtSigner(municipality.did, municipality.privateJwk);
+  const sdAdapter = createSdJwtIssuerAdapter(sdSigner);
+  const issuedVc = await sdAdapter.issueForRosterEntry({
+    roster: compiled.roster,
+    entry,
+    templateId: 'risai-certificate-v1',
+    holderPublicJwk: citizen.publicJwk,
+    statusListIndex: 12,
+    nowMs: nowSec * 1000,
+  });
+  assert.equal(issuedVc.vct, 'https://send.sorane.dev/vct/disaster-certificate/v1');
+
+  const presentation = await createSdJwtPresentation({
+    issued: issuedVc,
+    discloseClaims: ['disaster_name', 'damage_level'],
+    holderPrivateJwk: citizen.privateJwk,
+    aud: 'https://bank-relief.example',
+    nonce: 'relief-nonce-1',
+    iat: nowSec,
+  });
+  const verified = await verifySdJwtCredential(
+    presentation,
+    citizen.did,
+    { [municipality.did]: [{ ...municipality.publicJwk, kid: `${municipality.did}#root` }] },
+    { audience: 'https://bank-relief.example' },
+    nowSec,
+  );
+  assert.equal(verified.claims.disaster_name, '令和8年〇〇地震');
+  assert.equal(verified.claims.damage_level, '大規模半壊');
+  assert.equal(verified.claims.dwelling_address, undefined); // Hidden via selective disclosure!
+  assert.equal(verified.claims.holder_name, undefined); // Hidden via selective disclosure!
+
+  // 5. Re-inspection supersedes old certificate -> auto-revocation triggers
+  const evIssued = await createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId: row.entryId,
+    actorSigning: municipality,
+    hlc: 4000,
+    body: { kind: 'entry.credential_issued', credential: issuedVc.credentialRef },
+  });
+  const evSupersede = await createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId: row.entryId,
+    actorSigning: municipality,
+    hlc: 5000,
+    body: { kind: 'entry.status_changed', status: 'checked_out', reason: '再調査による再交付のため旧証失効' },
+  });
+  events = mergeRosterEvents(events, [evIssued, evSupersede]);
+  const updatedEntries = materializeRosterEntries(compiled.roster, events);
+  const dueRevoke = listCredentialsRequiringRevocation(compiled.roster, updatedEntries);
+  assert.equal(dueRevoke.length, 1);
+  assert.equal(dueRevoke[0].credential.credential_id, issuedVc.credentialId);
+});
