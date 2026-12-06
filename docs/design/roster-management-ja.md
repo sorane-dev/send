@@ -1,5 +1,7 @@
 # 名簿管理・QR 調製・VC 発行・AI 補助 設計書
 
+[English](roster-management.md) · **日本語**
+
 > **ステータス**: M1〜M4・案 E Stage 2（S3 Snapshot 同期）・Lean 4 形式仕様（[`DeliverySpec/Roster.lean`](../formal/delivery/DeliverySpec/Roster.lean) 15 定理）実装済み（`protocol/roster.ts`・`protocol/spot-intake.ts` v2・`site/spot/` v2・`site/app/roster-ui.js`・`protocol/mdoc-issuer.ts`・`mcp/roster-tools.ts`・Profile E スコープ拡張）
 > **優先方針**: QR 起点の名簿調製（避難者名簿・参加者名簿等）を先行して厚く作り込みつつ、社員名簿・社員証 VC 発行等とも共有できる共通基盤（`RosterCore`）を整備する。VC 形式は **ISO mdoc 優先（SD-JWT VC 両対応）**、運用形態は **AI エージェント補助（MCP + Profile E 委任）** を並行整備する。
 > **関連ドキュメント**: [DID 管理モデル・Social Graph 設計書](did-management-and-social-graph-ja.md) / [KVS バックエンド・Immutable コンテナ設計書](kvs-stateless-containers-ja.md) / [利用者別 S3 と大容量転送](custom-s3-storage-ja.md) / [OID4VP / ISO 18013-5 mdoc](oid4vp-mdoc-dc-api.md) / [エージェント委任・CLI・MCP 設計書](agent-delegation-and-mcp-ja.md) / [アプリ内ガイドと AI アシスタントの設計](ai-assistant-and-byoai-ja.md)

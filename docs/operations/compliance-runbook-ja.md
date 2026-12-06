@@ -1,5 +1,7 @@
 # soraneSend 法令対応・運用ランブック（Operations Runbook）
 
+[English](compliance-runbook.md) · **日本語**
+
 本ドキュメントは、`soraneSend` リレー運用者向けの標準運用手順書（SOP）です。
 情報流通プラットフォーム対処法（日本）、DMCA §512 / 18 U.S.C. § 2258A（米国）、EU DSA / GDPR / CRA、個人情報保護法（APPI）に基づく実務フローと、本番シークレット管理・監査手順を定義します。
 
