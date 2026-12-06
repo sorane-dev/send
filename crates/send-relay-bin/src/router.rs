@@ -794,30 +794,47 @@ async fn put_manifest(
     if actual_hash != key_hash {
         return err_json(StatusCode::BAD_REQUEST, "key_hash_mismatch");
     }
-    if let Ok(Some(existing)) = state.store.get_manifest(&key_hash).await {
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &manifest).await {
+        return resp;
+    }
+    Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
+        .into_response()
+}
+
+fn same_succession_cert(a: &KeySuccessionCert, b: &KeySuccessionCert) -> bool {
+    a.old_did == b.old_did
+        && a.new_did == b.new_did
+        && a.issued_at == b.issued_at
+        && a.old_sig == b.old_sig
+        && a.new_sig == b.new_sig
+}
+
+async fn store_manifest_checked(
+    state: &AppState,
+    key_hash: &KeyHash,
+    manifest: &EndpointManifest,
+) -> Result<(), Response> {
+    if let Ok(Some(existing)) = state.store.get_manifest(key_hash).await {
         if existing.subject_did != manifest.subject_did {
-            return err_json(StatusCode::FORBIDDEN, "existing_subject_did_mismatch");
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "existing_subject_did_mismatch",
+            ));
         }
         if let Some(ref existing_succ) = existing.successor {
-            let same_succ = manifest.successor.as_ref().is_some_and(|s| {
-                s.old_did == existing_succ.old_did
-                    && s.new_did == existing_succ.new_did
-                    && s.issued_at == existing_succ.issued_at
-                    && s.old_sig == existing_succ.old_sig
-                    && s.new_sig == existing_succ.new_sig
-            });
+            let same_succ = manifest
+                .successor
+                .as_ref()
+                .is_some_and(|s| same_succession_cert(s, existing_succ));
             if !same_succ {
-                return err_json(StatusCode::CONFLICT, "manifest_already_succeeded");
+                return Err(err_json(StatusCode::CONFLICT, "manifest_already_succeeded"));
             }
         }
     }
-    match state.store.put_manifest(&key_hash, &manifest).await {
-        Ok(true) => {
-            Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
-                .into_response()
-        }
-        Ok(false) => err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    match state.store.put_manifest(key_hash, manifest).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(err_json(StatusCode::CONFLICT, "stale_manifest_seq")),
+        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
     }
 }
 
@@ -867,6 +884,12 @@ async fn post_manifest_succeed(
     if req.alias_keys.len() > MAX_SUCCESSION_ALIASES {
         return err_json(StatusCode::BAD_REQUEST, "too_many_alias_keys");
     }
+    if let Ok(Some(existing_old)) = state.store.get_manifest(&key_hash).await
+        && let Some(ref existing_succ) = existing_old.successor
+        && !same_succession_cert(existing_succ, &req.cert)
+    {
+        return err_json(StatusCode::CONFLICT, "manifest_already_succeeded");
+    }
     if let Some(ref old_manifest) = req.old_manifest {
         if verify_signed_manifest(old_manifest, sec).is_err() {
             return err_json(StatusCode::BAD_REQUEST, "invalid_old_manifest_signature");
@@ -874,29 +897,19 @@ async fn post_manifest_succeed(
         if old_manifest.subject_did != req.cert.old_did {
             return err_json(StatusCode::BAD_REQUEST, "old_manifest_did_mismatch");
         }
-        if let Some(ref succ) = old_manifest.successor
-            && (succ.old_did != req.cert.old_did
-                || succ.new_did != req.cert.new_did
-                || succ.issued_at != req.cert.issued_at
-                || succ.old_sig != req.cert.old_sig
-                || succ.new_sig != req.cert.new_sig)
+        if !old_manifest
+            .successor
+            .as_ref()
+            .is_some_and(|succ| same_succession_cert(succ, &req.cert))
         {
             return err_json(StatusCode::BAD_REQUEST, "old_manifest_successor_mismatch");
         }
-        match state.store.put_manifest(&key_hash, old_manifest).await {
-            Ok(true) => {}
-            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        if let Err(resp) = store_manifest_checked(&state, &key_hash, old_manifest).await {
+            return resp;
         }
     }
-    match state
-        .store
-        .put_manifest(&new_key_hash, &req.new_manifest)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &new_key_hash, &req.new_manifest).await {
+        return resp;
     }
 
     let mut migrated_aliases = Vec::new();
@@ -3948,10 +3961,8 @@ async fn post_bind_account(
     else {
         return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
     };
-    match state.store.put_manifest(&key_hash, &req.manifest).await {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+        return resp;
     }
     let record = AccountBindingRecord {
         subject: profile.subject.clone(),
@@ -4130,10 +4141,8 @@ async fn post_bind_account_oidc(
             Base64UrlUnpadded::encode_string(sub.as_bytes())
         )
     };
-    match state.store.put_manifest(&key_hash, &req.manifest).await {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+        return resp;
     }
     let record = AccountBindingRecord {
         subject: subject.clone(),
@@ -4513,12 +4522,10 @@ async fn post_bind_alias(
         return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
     }
 
-    if let Some(ref manifest) = req.manifest {
-        match state.store.put_manifest(&auth_bucket, manifest).await {
-            Ok(true) => {}
-            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-        }
+    if let Some(ref manifest) = req.manifest
+        && let Err(resp) = store_manifest_checked(&state, &auth_bucket, manifest).await
+    {
+        return resp;
     }
 
     let record = AliasBindingRecord {
@@ -8949,6 +8956,49 @@ mod tests {
         .await;
         assert_eq!(st_blk, StatusCode::CONFLICT);
         assert_eq!(blk_j["error"], "manifest_already_succeeded");
+
+        // POST /aliases/bind with a manifest clearing successor is also blocked (409 manifest_already_succeeded)
+        let (st_alias_blk, alias_blk_j) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/aliases/bind")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "alias": "local:hijack-attempt",
+                        "manifest": m_old_3_no_succ,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_alias_blk, StatusCode::CONFLICT);
+        assert_eq!(alias_blk_j["error"], "manifest_already_succeeded");
+
+        // POST /manifests/{old}/succeed with a different successor cert is blocked (409 manifest_already_succeeded)
+        let hijack_cert = sign_key_succession(&old_kp, &other_kp, now_ms() / 1000).unwrap();
+        let m_hijacker = make_signed_manifest(&other_kp, 1, vec![], None, None);
+        let (st_succ_blk, succ_blk_j) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/delivery/v1/manifests/{old_kh}/succeed"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "cert": hijack_cert,
+                        "new_manifest": m_hijacker,
+                        "alias_keys": ["local:migrate-me"],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_succ_blk, StatusCode::CONFLICT);
+        assert_eq!(succ_blk_j["error"], "manifest_already_succeeded");
 
         // PUT /manifests/{old} with identical successor cert IS allowed
         let m_old_3_same = make_signed_manifest(&old_kp, 3, vec![], Some(valid_cert), None);
