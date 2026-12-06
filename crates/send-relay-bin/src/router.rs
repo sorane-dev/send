@@ -5146,6 +5146,8 @@ async fn post_bind_alias(
                 || alias_key.starts_with("gitlab:")
                 || alias_key.starts_with("google:")
                 || alias_key.starts_with("corp:jp:")
+                || alias_key.starts_with("web:")
+                || alias_key.starts_with("matrix:")
             {
                 return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
             }

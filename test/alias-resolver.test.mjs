@@ -214,6 +214,16 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
   assert.equal(selfGitRes.status, 403);
   assert.equal((await selfGitRes.json()).error, 'idp_alias_requires_verification');
 
+  for (const reserved of ['web:example.gov.jp', 'matrix:@alice:example.org']) {
+    const res = await bindAuthed(alice, store, options, {
+      alias_key: reserved,
+      trust_level: 'self_asserted',
+      manifest: aliceManifest,
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, 'idp_alias_requires_verification');
+  }
+
   // 2. GitHub OAuth bind & public resolve (case-insensitive normalization)
   const gitBindRes = await bindAuthed(alice, store, options, {
     provider: 'github',
