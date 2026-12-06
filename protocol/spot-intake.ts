@@ -249,6 +249,7 @@ export async function collectSpotRoster(
       const opened = await openDeliveryEnvelope(qrValue(token, ENVELOPE_PREFIX), {
         recipientPrivateJwk: keys.encryption,
         recipientDid: form.receiverDid,
+        recipientSubmissionPolicy: manifest.submission_policy,
       });
       const payload = object(opened.payload);
       const submittedAt = payload.submitted_at;
