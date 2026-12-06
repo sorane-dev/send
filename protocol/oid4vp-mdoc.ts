@@ -596,8 +596,26 @@ interface ParsedX509Cert {
   notAfterUnix: number;
   p256Jwk: JsonWebKey | null;
   isCa: boolean;
+  pathLenConstraint: number | null;
   keyCertSign: boolean | null;
+  digitalSignature: boolean | null;
   subjectKeyIdentifier?: Uint8Array;
+}
+
+function parseDerNonNegativeInt(val: Uint8Array): number {
+  if (val.length === 0 || (val[0] & 0x80) !== 0) {
+    throw new Error('Invalid negative or empty DER INTEGER');
+  }
+  const digits = val.length > 1 && val[0] === 0x00 ? val.slice(1) : val;
+  if (val.length > 1 && val[0] === 0x00 && (val[1] & 0x80) === 0) {
+    throw new Error('Non-canonical DER INTEGER leading zero');
+  }
+  if (digits.length > 4) {
+    throw new Error('DER INTEGER exceeds 32-bit range');
+  }
+  let out = 0;
+  for (const b of digits) out = (out * 256) + b;
+  return out;
 }
 
 function parseX509Der(der: Uint8Array): ParsedX509Cert {
@@ -617,7 +635,11 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
     pos = readDerTlv(tbs.value, pos).next;
   }
   pos = expectDerTlv(tbs.value, pos, 0x02).next; // serialNumber
-  pos = expectDerTlv(tbs.value, pos, 0x30).next; // signature alg
+  const tbsSigAlg = expectDerTlv(tbs.value, pos, 0x30); // signature alg
+  if (!bytesEqual(tbsSigAlg.raw, sigAlg.raw)) {
+    throw new Error('tbsCertificate.signature does not match Certificate.signatureAlgorithm');
+  }
+  pos = tbsSigAlg.next;
   const issuer = expectDerTlv(tbs.value, pos, 0x30);
   pos = issuer.next;
   const validity = expectDerTlv(tbs.value, pos, 0x30);
@@ -649,36 +671,68 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
   }
 
   let isCa = false;
+  let pathLenConstraint: number | null = null;
   let keyCertSign: boolean | null = null;
+  let digitalSignature: boolean | null = null;
   let subjectKeyIdentifier: Uint8Array | undefined;
   while (pos < tbs.value.length) {
     const field = readDerTlv(tbs.value, pos);
     pos = field.next;
     if (field.tag === 0xa3) {
       const extsSeq = expectDerTlv(field.value, 0, 0x30);
+      const seenOids: Uint8Array[] = [];
       let epos = 0;
       while (epos < extsSeq.value.length) {
         const ext = expectDerTlv(extsSeq.value, epos, 0x30);
         epos = ext.next;
         const oid = expectDerTlv(ext.value, 0, 0x06);
+        if (seenOids.some((s) => bytesEqual(s, oid.value))) {
+          throw new Error('Duplicate X.509 extension OID');
+        }
+        seenOids.push(oid.value);
         let cur = oid.next;
+        let critical = false;
         if (cur < ext.value.length && ext.value[cur] === 0x01) {
-          cur = expectDerTlv(ext.value, cur, 0x01).next;
+          const critBool = expectDerTlv(ext.value, cur, 0x01);
+          critical = critBool.value.length > 0 && critBool.value[0] !== 0;
+          cur = critBool.next;
         }
         const octets = expectDerTlv(ext.value, cur, 0x04);
+        if (octets.next !== ext.value.length) {
+          throw new Error('Trailing bytes in X.509 Extension');
+        }
         if (bytesEqual(oid.value, OID_BASIC_CONSTRAINTS)) {
           const bcSeq = expectDerTlv(octets.value, 0, 0x30);
-          if (bcSeq.value.length > 0 && bcSeq.value[0] === 0x01) {
-            const caBool = expectDerTlv(bcSeq.value, 0, 0x01);
+          if (bcSeq.next !== octets.value.length) {
+            throw new Error('Trailing bytes in BasicConstraints');
+          }
+          let bcPos = 0;
+          if (bcPos < bcSeq.value.length && bcSeq.value[bcPos] === 0x01) {
+            const caBool = expectDerTlv(bcSeq.value, bcPos, 0x01);
             isCa = caBool.value.length > 0 && caBool.value[0] !== 0;
+            bcPos = caBool.next;
+          }
+          if (bcPos < bcSeq.value.length && bcSeq.value[bcPos] === 0x02) {
+            const plInt = expectDerTlv(bcSeq.value, bcPos, 0x02);
+            pathLenConstraint = parseDerNonNegativeInt(plInt.value);
+            bcPos = plInt.next;
+          }
+          if (bcPos !== bcSeq.value.length) {
+            throw new Error('Unexpected trailing fields in BasicConstraints');
           }
         } else if (bytesEqual(oid.value, OID_KEY_USAGE)) {
           const kuBits = expectDerTlv(octets.value, 0, 0x03);
+          if (kuBits.next !== octets.value.length || kuBits.value.length === 0 || kuBits.value[0] > 7) {
+            throw new Error('Invalid KeyUsage BIT STRING');
+          }
           if (kuBits.value.length >= 2) {
+            digitalSignature = (kuBits.value[1] & 0x80) !== 0;
             keyCertSign = (kuBits.value[1] & 0x04) !== 0;
           }
         } else if (bytesEqual(oid.value, OID_SUBJECT_KEY_IDENTIFIER)) {
           subjectKeyIdentifier = expectDerTlv(octets.value, 0, 0x04).value;
+        } else if (critical) {
+          throw new Error('Unsupported critical X.509 extension');
         }
       }
     }
@@ -695,7 +749,9 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
     notAfterUnix: parseAsn1TimeToUnix(na),
     p256Jwk,
     isCa,
+    pathLenConstraint,
     keyCertSign,
+    digitalSignature,
     subjectKeyIdentifier,
   };
 }
@@ -726,7 +782,7 @@ async function verifyX509Signature(child: ParsedX509Cert, parent: ParsedX509Cert
 export async function verifyX5chainAndExtractLeafP256Jwk(
   certChainDer: Uint8Array[],
   trustedIacaRootsDer: Uint8Array[],
-  nowUnixSec?: number,
+  nowUnixSec: number = Math.floor(Date.now() / 1000),
 ): Promise<JsonWebKey> {
   if (!certChainDer || certChainDer.length === 0) {
     throw new Error('Missing x5chain certificates in mdoc issuerAuth');
@@ -741,9 +797,12 @@ export async function verifyX5chainAndExtractLeafP256Jwk(
   const chain = certChainDer.map(parseX509Der);
   const roots = trustedIacaRootsDer.map(parseX509Der);
   const checkValid = (c: ParsedX509Cert): boolean =>
-    nowUnixSec === undefined || (nowUnixSec >= c.notBeforeUnix && nowUnixSec <= c.notAfterUnix);
+    nowUnixSec >= c.notBeforeUnix && nowUnixSec <= c.notAfterUnix;
 
   if (!checkValid(chain[0])) throw new Error('Leaf certificate expired or not yet valid');
+  if (chain[0].isCa || chain[0].digitalSignature === false) {
+    throw new Error('Leaf certificate violates end-entity BasicConstraints or digitalSignature KeyUsage');
+  }
   if (!chain[0].p256Jwk) throw new Error('Leaf certificate public key is not P-256 EC');
 
   let anchored = false;
@@ -752,11 +811,18 @@ export async function verifyX5chainAndExtractLeafP256Jwk(
     if (!checkValid(cur)) throw new Error('Certificate in x5chain expired or not yet valid');
 
     if (i > 0 && roots.some((r) => bytesEqual(r.rawDer, cur.rawDer))) {
+      if (!cur.isCa || cur.keyCertSign === false) {
+        throw new Error('Trust anchor certificate lacks CA BasicConstraints or keyCertSign');
+      }
+      if (cur.pathLenConstraint !== null && (i - 1) > cur.pathLenConstraint) {
+        throw new Error('x5chain exceeds root pathLenConstraint');
+      }
       anchored = true;
       break;
     }
     for (const root of roots) {
       if (!root.isCa || root.keyCertSign === false) continue;
+      if (root.pathLenConstraint !== null && i > root.pathLenConstraint) continue;
       if (
         bytesEqual(cur.issuerDer, root.subjectDer) &&
         checkValid(root) &&
@@ -772,6 +838,9 @@ export async function verifyX5chainAndExtractLeafP256Jwk(
     if (!parent) break;
     if (!parent.isCa || parent.keyCertSign === false) {
       throw new Error('Intermediate certificate lacks CA BasicConstraints or keyCertSign');
+    }
+    if (parent.pathLenConstraint !== null && i > parent.pathLenConstraint) {
+      throw new Error('x5chain exceeds intermediate pathLenConstraint');
     }
     if (!bytesEqual(cur.issuerDer, parent.subjectDer)) {
       throw new Error('x5chain issuer/subject mismatch');
@@ -925,7 +994,26 @@ export async function verifyMdocStatusCwt(
   if (!certs.every((cert) => cert instanceof Uint8Array)) throw new Error('Invalid status CWT chain');
   const jwk = await verifyX5chainAndExtractLeafP256Jwk(certs, [iaca], nowSec);
   const { payload } = await verifyCoseSign1Array(cose, null, jwk);
-  return asMap(decodeMdocCborExact(payload), 'status CWT claims');
+  const claims = asMap(decodeMdocCborExact(payload), 'status CWT claims');
+  const exp = claims.get(4);
+  if (exp !== undefined) {
+    if (typeof exp !== 'number' || !Number.isFinite(exp)) {
+      throw new Error('Invalid status CWT exp claim');
+    }
+    if (nowSec >= exp) {
+      throw new Error('Status CWT expired');
+    }
+  }
+  const nbf = claims.get(5);
+  if (nbf !== undefined) {
+    if (typeof nbf !== 'number' || !Number.isFinite(nbf)) {
+      throw new Error('Invalid status CWT nbf claim');
+    }
+    if (nowSec < nbf) {
+      throw new Error('Status CWT not yet valid');
+    }
+  }
+  return claims;
 }
 
 export function extractX5chainFromDeviceResponse(deviceResponseCbor: Uint8Array): Uint8Array[][] {
@@ -1099,10 +1187,12 @@ export async function verifyMdocDeviceResponseStrict(
   options: { nowRfc3339?: string; allowedClaims?: DcqlClaimSpec[] } = {},
 ): Promise<VerifiedMdocDocument[]> {
   const docs = await verifyMdocDeviceResponse(deviceResponseCbor, sessionTranscriptCbor, issuerPublicJwk);
+  const nowMs = options.nowRfc3339 ? Date.parse(options.nowRfc3339) : Date.now();
+  if (!Number.isFinite(nowMs)) {
+    throw new Error('Invalid nowRfc3339 timestamp');
+  }
   for (const doc of docs) {
-    if (options.nowRfc3339) {
-      checkMdocValidity(doc, Date.parse(options.nowRfc3339));
-    }
+    checkMdocValidity(doc, nowMs);
     if (options.allowedClaims) {
       for (const [ns, items] of Object.entries(doc.claims)) {
         for (const claimName of Object.keys(items)) {
@@ -1214,6 +1304,9 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
 
   const parsedRoot = JSON.parse(params.credentialJson) as { data?: { response?: unknown } };
   const isJweEncrypted = typeof parsedRoot?.data?.response === 'string';
+  if (session.ephemeral_jwe_key && !isJweEncrypted) {
+    throw new Error('OID4VP verifier session requires JWE-encrypted response');
+  }
 
   const cbor = await extractDeviceResponseCbor(
     params.credentialJson,
