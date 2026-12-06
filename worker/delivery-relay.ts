@@ -62,6 +62,20 @@ import {
   type DeliveryThreadStore,
 } from './delivery-threads.js';
 import {
+  DEFAULT_ACCESS_LOG_TTL_MS,
+  extractClientNetworkInfo,
+  sealAccessNetworkInfo,
+  verifyAdminAuditChain,
+  type AccessAuditEventType,
+  type ComplianceTargetKind,
+  type DeliveryComplianceStore,
+  type SuspensionRecord,
+} from './compliance.js';
+import {
+  verifyAbuseReport,
+  type SignedAbuseReport,
+} from '../protocol/abuse-report.js';
+import {
   presignS3Url,
   s3PresignConfigFromEnv,
   signS3Request,
@@ -186,8 +200,11 @@ export interface DeliveryRelayStore {
   ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }>;
   listInbox(recipientBucket: string, since: number, cursor?: DeliveryInboxCursor): Promise<DeliveryStoredEnvelope[]>;
   hasEnvelope(recipientBucket: string, envelopeId: string): Promise<boolean>;
+  getEnvelope?(recipientBucket: string, envelopeId: string): Promise<DeliveryStoredEnvelope | null>;
   ackEnvelopes(recipientBucket: string, envelopeIds: string[]): Promise<string[]>;
   pruneExpiredEnvelopes?(recipientBucket: string, cutoffMs: number): Promise<number>;
+  deleteManifest?(keyHash: string): Promise<boolean>;
+  forceDeleteAlias?(aliasKey: string): Promise<boolean>;
 }
 
 export interface BlobPutLimits {
@@ -430,6 +447,10 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
     async hasEnvelope(recipientBucket, envelopeId) {
       return !!inboxes.get(recipientBucket)?.has(envelopeId);
     },
+    async getEnvelope(recipientBucket, envelopeId) {
+      const env = inboxes.get(recipientBucket)?.get(envelopeId);
+      return env ? { ...env } : null;
+    },
     async ackEnvelopes(recipientBucket, envelopeIds) {
       const bucket = inboxes.get(recipientBucket);
       if (!bucket) return [];
@@ -450,6 +471,12 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
         }
       }
       return removed;
+    },
+    async deleteManifest(keyHash) {
+      return manifests.delete(keyHash);
+    },
+    async forceDeleteAlias(aliasKey) {
+      return aliases.delete(aliasKey);
     },
   };
 }
@@ -985,6 +1012,27 @@ export interface DeliveryRelayOptions {
     acceptedVcTypes?: string[];
     nowMs: number;
   }) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** Legal compliance store for takedown, suspension, legal hold, encrypted access audit, and abuse reports. */
+  complianceStore?: DeliveryComplianceStore;
+  /** Bearer token protecting `/internal/admin/*` endpoints. */
+  adminAuthToken?: string;
+  /** Symmetric secret used to AES-256-GCM seal client IP + TCP port in access audit logs. */
+  accessLogEncKey?: string;
+  /** Retention window for encrypted access audit logs (defaults to 90 days). */
+  accessLogTtlMs?: number;
+  /** Whether reverse-proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Forwarded-Port`, `Forwarded`) are trusted. */
+  trustProxy?: boolean;
+  /** Direct socket peer IP/port supplied by container adapters. */
+  peerIp?: string;
+  peerPort?: number;
+  /** Public URL explaining legal takedown appeals and contact procedures. */
+  appealUrl?: string;
+  /** When false, unauthenticated public submissions are rejected (closed-organization mode). */
+  allowPublicSubmit?: boolean;
+  /** Optional allowlist of recipient buckets permitted on this relay (closed-organization mode). */
+  allowedRecipientBuckets?: ReadonlySet<string>;
+  /** Optional stricter maximum envelope TTL (e.g. for My Number / high-sensitivity profiles). */
+  maxEnvelopeTtlMs?: number;
 }
 
 export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | undefined {
@@ -1060,6 +1108,7 @@ export function deliveryRelayOptionsFromEnv(
     | 'tenantAuthTokens'
     | 'blindAliasReadToken'
     | 'oidcAudience'
+    | 'complianceStore'
   > & { storageRecords?: StorageRecordStore } = {},
 ): DeliveryRelayOptions {
   const jwksRaw = typeof env.VC_TRUSTED_ISSUER_JWKS === 'string' ? env.VC_TRUSTED_ISSUER_JWKS : undefined;
@@ -1067,6 +1116,19 @@ export function deliveryRelayOptionsFromEnv(
   const tenantRaw = typeof env.DELIVERY_TENANT_AUTH_TOKENS === 'string' ? env.DELIVERY_TENANT_AUTH_TOKENS : undefined;
   const blindRaw = typeof env.DELIVERY_BLIND_READ_TOKEN === 'string' && env.DELIVERY_BLIND_READ_TOKEN.trim()
     ? env.DELIVERY_BLIND_READ_TOKEN.trim()
+    : undefined;
+  const adminTokenRaw = typeof env.ADMIN_AUTH_TOKEN === 'string' && env.ADMIN_AUTH_TOKEN.trim()
+    ? env.ADMIN_AUTH_TOKEN.trim()
+    : undefined;
+  const accessLogEncKeyRaw = typeof env.ACCESS_LOG_ENC_KEY === 'string' && env.ACCESS_LOG_ENC_KEY.trim()
+    ? env.ACCESS_LOG_ENC_KEY.trim()
+    : undefined;
+  const accessLogTtlDays = positiveIntegerEnv(env.ACCESS_LOG_TTL_DAYS);
+  const appealUrlRaw = typeof env.LEGAL_APPEAL_URL === 'string' && env.LEGAL_APPEAL_URL.trim()
+    ? env.LEGAL_APPEAL_URL.trim()
+    : undefined;
+  const allowedBucketsRaw = typeof env.ALLOWED_RECIPIENT_BUCKETS === 'string' && env.ALLOWED_RECIPIENT_BUCKETS.trim()
+    ? new Set(env.ALLOWED_RECIPIENT_BUCKETS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
     : undefined;
   const audienceValue = env.OIDC_AUDIENCE ?? env.GOOGLE_OAUTH_CLIENT_ID;
   const oidcAudienceRaw = typeof audienceValue === 'string' ? audienceValue.trim() || undefined : undefined;
@@ -1081,6 +1143,15 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.receiptStore ? { receiptStore: extra.receiptStore } : {}),
     ...(extra.sessionStore ? { sessionStore: extra.sessionStore } : {}),
     ...(extra.tenantJwtReplayCache ? { tenantJwtReplayCache: extra.tenantJwtReplayCache } : {}),
+    ...(extra.complianceStore ? { complianceStore: extra.complianceStore } : {}),
+    ...(adminTokenRaw ? { adminAuthToken: adminTokenRaw } : {}),
+    ...(accessLogEncKeyRaw ? { accessLogEncKey: accessLogEncKeyRaw } : {}),
+    ...(accessLogTtlDays ? { accessLogTtlMs: accessLogTtlDays * 24 * 60 * 60 * 1000 } : {}),
+    ...(env.TRUST_PROXY === 'true' ? { trustProxy: true } : {}),
+    ...(appealUrlRaw ? { appealUrl: appealUrlRaw } : {}),
+    ...(env.RELAY_ALLOW_PUBLIC_SUBMIT === 'false' ? { allowPublicSubmit: false } : {}),
+    ...(allowedBucketsRaw ? { allowedRecipientBuckets: allowedBucketsRaw } : {}),
+    ...(positiveIntegerEnv(env.MAX_ENVELOPE_TTL_MS) ? { maxEnvelopeTtlMs: positiveIntegerEnv(env.MAX_ENVELOPE_TTL_MS) } : {}),
     ...(relaySigningKey ? { relaySigningKey } : {}),
     ...(extra.getRelaySigningKey ? { getRelaySigningKey: extra.getRelaySigningKey } : {}),
     notificationHosts: new Set(
@@ -1139,12 +1210,297 @@ export async function dispatchDeliveryRelay(
   options: DeliveryRelayOptions = {},
 ): Promise<Response | null> {
   const url = new URL(request.url);
-  if (!url.pathname.startsWith('/api/delivery/v1/')) {
+  const isAdminRoute = url.pathname.startsWith('/internal/admin/');
+  if (!url.pathname.startsWith('/api/delivery/v1/') && !isAdminRoute) {
     return null;
   }
 
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  const blobStore = options.blobStore ?? defaultBlobStore;
+  const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
+  const complianceStore = options.complianceStore;
+  const nowMs = options.nowMs ? options.nowMs() : Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  const constantTimeStringEq = (a: string, b: string): boolean => {
+    const ab = new TextEncoder().encode(a);
+    const bb = new TextEncoder().encode(b);
+    if (ab.length !== bb.length) return false;
+    let diff = 0;
+    for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+    return diff === 0;
+  };
+
+  const VALID_COMPLIANCE_KINDS = new Set<ComplianceTargetKind>([
+    'key_hash', 'alias_key', 'envelope_id', 'blob_id', 'account_subject',
+  ]);
+
+  const checkSuspended = async (
+    targetKind: ComplianceTargetKind,
+    targetId: string,
+  ): Promise<Response | null> => {
+    if (!complianceStore) return null;
+    const susp: SuspensionRecord | null = await complianceStore.getSuspension(targetKind, targetId, nowMs);
+    if (!susp) return null;
+    if (susp.takedown) {
+      return jsonResponse(
+        {
+          error: 'unavailable_for_legal_reasons',
+          reason_code: susp.reason_code,
+          ...(susp.appeal_url ?? options.appealUrl ? { appeal_url: susp.appeal_url ?? options.appealUrl } : {}),
+        },
+        451,
+      );
+    }
+    return jsonResponse(
+      {
+        error: 'target_suspended',
+        reason_code: susp.reason_code,
+        ...(susp.appeal_url ?? options.appealUrl ? { appeal_url: susp.appeal_url ?? options.appealUrl } : {}),
+      },
+      403,
+    );
+  };
+
+  const recordAccessAudit = async (
+    eventType: AccessAuditEventType,
+    targetId: string,
+    actorBucket?: string,
+  ): Promise<void> => {
+    if (!complianceStore) return;
+    const netInfo = extractClientNetworkInfo(request, {
+      trustProxy: options.trustProxy,
+      peerIp: options.peerIp,
+      peerPort: options.peerPort,
+    });
+    const sealed = await sealAccessNetworkInfo(netInfo, options.accessLogEncKey);
+    const ttlMs = options.accessLogTtlMs ?? DEFAULT_ACCESS_LOG_TTL_MS;
+    await complianceStore.appendAccessAudit({
+      event_id: crypto.randomUUID(),
+      event_type: eventType,
+      target_id: targetId,
+      ...(actorBucket ? { actor_bucket: actorBucket } : {}),
+      occurred_at_ms: nowMs,
+      sealed_network_info: sealed,
+      expires_at: nowMs + ttlMs,
+    });
+  };
+
+  if (isAdminRoute) {
+    if (!options.adminAuthToken || !complianceStore) {
+      return jsonResponse({ error: 'admin_compliance_not_configured' }, 503);
+    }
+    const authHeader = request.headers.get('authorization') ?? '';
+    const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!provided || !constantTimeStringEq(provided, options.adminAuthToken)) {
+      return jsonResponse({ error: 'unauthorized' }, 401);
+    }
+    const adminActor = (request.headers.get('x-admin-actor') ?? 'admin').trim().slice(0, 128) || 'admin';
+
+    if (url.pathname === '/internal/admin/takedown' && request.method === 'POST') {
+      const body = await readJsonObject(request, 64 * 1024).catch(() => null);
+      const targetKind = body?.target_kind as ComplianceTargetKind;
+      const targetId = typeof body?.target_id === 'string' ? body.target_id.trim() : '';
+      const reasonCode = typeof body?.reason_code === 'string' && body.reason_code.trim()
+        ? body.reason_code.trim()
+        : 'legal_takedown';
+      if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId) {
+        return jsonResponse({ error: 'invalid_takedown_request' }, 400);
+      }
+      let deleted = false;
+      if (targetKind === 'alias_key' && store.forceDeleteAlias) {
+        deleted = await store.forceDeleteAlias(targetId);
+      } else if (targetKind === 'key_hash' && store.deleteManifest) {
+        deleted = await store.deleteManifest(targetId);
+      } else if (targetKind === 'blob_id') {
+        deleted = await blobStore.delete(targetId);
+      } else if (targetKind === 'envelope_id' && typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)) {
+        const removed = await store.ackEnvelopes(body.recipient_bucket, [targetId]);
+        deleted = removed.length > 0;
+      }
+      await complianceStore.putSuspension({
+        target_kind: targetKind,
+        target_id: targetId,
+        reason_code: reasonCode,
+        legal_basis: typeof body?.legal_basis === 'string' ? body.legal_basis : undefined,
+        case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
+        appeal_url: typeof body?.appeal_url === 'string' ? body.appeal_url : options.appealUrl,
+        takedown: true,
+        created_at: nowMs,
+      });
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'takedown',
+        actor: adminActor,
+        target_kind: targetKind,
+        target_id: targetId,
+        case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
+        detail: { reason_code: reasonCode, deleted },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, deleted, audit_seq: audit.seq, entry_hash: audit.entry_hash }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/suspend' && request.method === 'POST') {
+      const body = await readJsonObject(request, 64 * 1024).catch(() => null);
+      const targetKind = body?.target_kind as ComplianceTargetKind;
+      const targetId = typeof body?.target_id === 'string' ? body.target_id.trim() : '';
+      const reasonCode = typeof body?.reason_code === 'string' && body.reason_code.trim()
+        ? body.reason_code.trim()
+        : 'policy_suspension';
+      if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId) {
+        return jsonResponse({ error: 'invalid_suspend_request' }, 400);
+      }
+      const expiresAt = typeof body?.ttl_seconds === 'number' && body.ttl_seconds > 0
+        ? nowMs + Math.round(body.ttl_seconds * 1000)
+        : undefined;
+      await complianceStore.putSuspension({
+        target_kind: targetKind,
+        target_id: targetId,
+        reason_code: reasonCode,
+        case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
+        appeal_url: typeof body?.appeal_url === 'string' ? body.appeal_url : options.appealUrl,
+        takedown: Boolean(body?.takedown),
+        created_at: nowMs,
+        ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+      });
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'suspend',
+        actor: adminActor,
+        target_kind: targetKind,
+        target_id: targetId,
+        case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
+        detail: { reason_code: reasonCode, takedown: Boolean(body?.takedown) },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, audit_seq: audit.seq }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/suspend' && request.method === 'DELETE') {
+      const body = await readJsonObject(request, 16 * 1024).catch(() => null);
+      const targetKind = body?.target_kind as ComplianceTargetKind;
+      const targetId = typeof body?.target_id === 'string' ? body.target_id.trim() : '';
+      if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId) {
+        return jsonResponse({ error: 'invalid_suspend_request' }, 400);
+      }
+      const removed = await complianceStore.deleteSuspension(targetKind, targetId);
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'unsuspend',
+        actor: adminActor,
+        target_kind: targetKind,
+        target_id: targetId,
+        detail: { removed },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, removed, audit_seq: audit.seq }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/legal-hold' && request.method === 'POST') {
+      const body = await readJsonObject(request, 64 * 1024).catch(() => null);
+      const targetKind = body?.target_kind as ComplianceTargetKind;
+      const targetId = typeof body?.target_id === 'string' ? body.target_id.trim() : '';
+      const caseRef = typeof body?.case_ref === 'string' && body.case_ref.trim() ? body.case_ref.trim() : '';
+      const holdDays = typeof body?.hold_days === 'number' && body.hold_days > 0 && body.hold_days <= 365
+        ? body.hold_days
+        : 90;
+      if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId || !caseRef) {
+        return jsonResponse({ error: 'invalid_legal_hold_request' }, 400);
+      }
+      const holdId = crypto.randomUUID();
+      const expiresAt = nowMs + Math.round(holdDays * 24 * 60 * 60 * 1000);
+      await complianceStore.putLegalHold({
+        hold_id: holdId,
+        target_kind: targetKind,
+        target_id: targetId,
+        case_ref: caseRef,
+        created_at: nowMs,
+        expires_at: expiresAt,
+      });
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'legal_hold_create',
+        actor: adminActor,
+        target_kind: targetKind,
+        target_id: targetId,
+        case_ref: caseRef,
+        detail: { hold_id: holdId, expires_at: expiresAt },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, hold_id: holdId, expires_at: expiresAt, audit_seq: audit.seq }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/legal-hold' && request.method === 'DELETE') {
+      const body = await readJsonObject(request, 16 * 1024).catch(() => null);
+      const holdId = typeof body?.hold_id === 'string' ? body.hold_id.trim() : '';
+      if (!holdId) return jsonResponse({ error: 'invalid_hold_id' }, 400);
+      const removed = await complianceStore.deleteLegalHold(holdId);
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'legal_hold_release',
+        actor: adminActor,
+        detail: { hold_id: holdId, removed },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, removed, audit_seq: audit.seq }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/disclosure-export' && request.method === 'POST') {
+      const body = await readJsonObject(request, 32 * 1024).catch(() => null);
+      const caseRef = typeof body?.case_ref === 'string' && body.case_ref.trim() ? body.case_ref.trim() : '';
+      if (!caseRef) return jsonResponse({ error: 'case_ref_required' }, 400);
+      const targetId = typeof body?.target_id === 'string' && body.target_id.trim() ? body.target_id.trim() : undefined;
+      const actorBucket = typeof body?.actor_bucket === 'string' && body.actor_bucket.trim() ? body.actor_bucket.trim() : undefined;
+      const accessRecords = await complianceStore.queryAccessAudit({
+        target_id: targetId,
+        actor_bucket: actorBucket,
+        from_ms: typeof body?.from_ms === 'number' ? body.from_ms : undefined,
+        to_ms: typeof body?.to_ms === 'number' ? body.to_ms : undefined,
+        limit: typeof body?.limit === 'number' ? body.limit : 200,
+      });
+      const preservedEnvelopes = targetId
+        ? await complianceStore.listPreservedEvidence('envelope_id', targetId)
+        : [];
+      const preservedBlobs = targetId
+        ? await complianceStore.listPreservedEvidence('blob_id', targetId)
+        : [];
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'disclosure_export',
+        actor: adminActor,
+        target_id: targetId ?? actorBucket,
+        case_ref: caseRef,
+        detail: {
+          access_record_count: accessRecords.length,
+          preserved_envelope_count: preservedEnvelopes.length,
+          preserved_blob_count: preservedBlobs.length,
+        },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse(
+        {
+          ok: true,
+          case_ref: caseRef,
+          exported_at_ms: nowMs,
+          access_audit_records: accessRecords,
+          preserved_envelopes: preservedEnvelopes,
+          preserved_blobs: preservedBlobs,
+          audit_seq: audit.seq,
+        },
+        200,
+      );
+    }
+
+    if (url.pathname === '/internal/admin/audit-log' && request.method === 'GET') {
+      const entries = await complianceStore.listAdminAudit(500);
+      const chainValid = await verifyAdminAuditChain(entries);
+      return jsonResponse({ ok: true, chain_valid: chainValid, entries }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/abuse-reports' && request.method === 'GET') {
+      const reports = await complianceStore.listAbuseReports(200);
+      return jsonResponse({ ok: true, reports }, 200);
+    }
+
+    return jsonResponse({ error: 'not_found' }, 404);
   }
 
   const githubOAuthResponse = await handleGitHubAppOAuthRequest(
@@ -1157,11 +1513,6 @@ export async function dispatchDeliveryRelay(
   if (githubOAuthResponse) {
     return githubOAuthResponse;
   }
-
-  const blobStore = options.blobStore ?? defaultBlobStore;
-  const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
-  const nowMs = options.nowMs ? options.nowMs() : Date.now();
-  const nowSec = Math.floor(nowMs / 1000);
 
   const verifyOidcBinding = async (
     provider: OidcProviderKind, idToken: string, body: Record<string, unknown>, keyHash: string,
@@ -1855,6 +2206,8 @@ export async function dispatchDeliveryRelay(
   const presignDownloadMatch = url.pathname.match(/^\/api\/delivery\/v1\/blobs\/([a-f0-9]{64})\/presign-download$/);
   if (presignDownloadMatch && request.method === 'GET') {
     const blobId = presignDownloadMatch[1];
+    const suspResp = await checkSuspended('blob_id', blobId);
+    if (suspResp) return suspResp;
     const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
     if (!auth.ok) return auth.response;
     const scopeErr = requireDelegatedScope(auth, 'blob:download');
@@ -2162,6 +2515,8 @@ export async function dispatchDeliveryRelay(
   const manifestMatch = url.pathname.match(/^\/api\/delivery\/v1\/manifests\/([a-f0-9]{64})$/);
   if (manifestMatch) {
     const keyHash = manifestMatch[1];
+    const suspResp = await checkSuspended('key_hash', keyHash);
+    if (suspResp) return suspResp;
     if (request.method === 'GET') {
       const manifest = await store.getManifest(keyHash);
       if (!manifest) return jsonResponse({ error: 'manifest_not_found' }, 404);
@@ -2193,6 +2548,7 @@ export async function dispatchDeliveryRelay(
       if (outcome === 'stale_seq') {
         return jsonResponse({ error: 'stale_manifest_seq' }, 409);
       }
+      await recordAccessAudit('manifest_put', keyHash, keyHash);
       return jsonResponse({ ok: true, key_hash: keyHash, seq: manifest.seq }, 200);
     }
   }
@@ -2724,6 +3080,10 @@ export async function dispatchDeliveryRelay(
     ) {
       return jsonResponse({ error: 'stale_manifest_seq' }, 409);
     }
+    const aliasSusp = await checkSuspended('alias_key', aliasKey);
+    if (aliasSusp) return aliasSusp;
+    const keySusp = await checkSuspended('key_hash', keyHash);
+    if (keySusp) return keySusp;
     await store.putManifest(keyHash, manifest);
     const record: AliasBindingRecord = {
       alias_key: aliasKey,
@@ -2737,6 +3097,7 @@ export async function dispatchDeliveryRelay(
       updated_at: nowMs,
     };
     if (!await store.bindAlias(record)) return jsonResponse({ error: 'alias_already_bound' }, 409);
+    await recordAccessAudit('alias_bind', aliasKey, keyHash);
     return jsonResponse({ ok: true, binding: record }, 200);
   }
 
@@ -2786,6 +3147,9 @@ export async function dispatchDeliveryRelay(
     if (isBlind && !bearer && !hasKeyChallenge) {
       return jsonResponse({ error: 'blind_alias_requires_tenant_auth' }, 401);
     }
+
+    const aliasSusp = await checkSuspended('alias_key', aliasKey);
+    if (aliasSusp) return aliasSusp;
 
     const binding = await store.getAliasBinding(aliasKey);
     const verified = binding?.attestation?.verification_version === 2 && binding.trust_level !== 'self_asserted';
@@ -2953,6 +3317,19 @@ export async function dispatchDeliveryRelay(
       }
     }
 
+    if (options.allowPublicSubmit === false && !senderBucket) {
+      return jsonResponse({ error: 'public_submit_disabled' }, 403);
+    }
+    if (options.allowedRecipientBuckets && !options.allowedRecipientBuckets.has(recipientBucket)) {
+      return jsonResponse({ error: 'recipient_not_allowed' }, 403);
+    }
+    const recipientSusp = await checkSuspended('key_hash', recipientBucket);
+    if (recipientSusp) return recipientSusp;
+    if (senderBucket) {
+      const senderSusp = await checkSuspended('key_hash', senderBucket);
+      if (senderSusp) return senderSusp;
+    }
+
     const gateError = await enforceIntakePolicy(recipientBucket, senderDid, senderBucket, validItems);
     if (gateError) return gateError;
 
@@ -2970,6 +3347,9 @@ export async function dispatchDeliveryRelay(
       : { accepted: [], duplicates: [] };
     result.duplicates.push(...acknowledged);
     if (result.quotaExceeded) return jsonResponse({ error: 'inbox_quota_exceeded' }, 429);
+    for (const eid of result.accepted) {
+      await recordAccessAudit('submit', eid, senderBucket ?? recipientBucket);
+    }
     const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
     for (const item of validItems) {
       const existingRec = await receiptStore.getReceipts(item.envelope_id, recipientBucket);
@@ -3272,6 +3652,29 @@ export async function dispatchDeliveryRelay(
         senderNotifyMap.set(saved.sender_bucket, list);
       }
     }
+    if (complianceStore && acknowledged.length > 0) {
+      for (const eid of acknowledged) {
+        const holds = [
+          ...(await complianceStore.getActiveLegalHolds('envelope_id', eid, nowMs)),
+          ...(await complianceStore.getActiveLegalHolds('key_hash', auth.bucket, nowMs)),
+        ];
+        if (holds.length > 0 && store.getEnvelope) {
+          const env = await store.getEnvelope(auth.bucket, eid);
+          if (env) {
+            const maxExpiry = Math.max(...holds.map((h) => h.expires_at));
+            await complianceStore.preserveEvidence({
+              preserve_id: crypto.randomUUID(),
+              target_kind: 'envelope_id',
+              target_id: eid,
+              recipient_bucket: auth.bucket,
+              payload_json: JSON.stringify(env),
+              preserved_at: nowMs,
+              expires_at: maxExpiry,
+            });
+          }
+        }
+      }
+    }
     const removed = (await store.ackEnvelopes(auth.bucket, acknowledged)).length;
     let blobsDeleted = 0;
     if (Array.isArray(body.blob_ids)) {
@@ -3279,6 +3682,24 @@ export async function dispatchDeliveryRelay(
         .filter((id): id is string => typeof id === 'string' && HEX_SHA256_RE.test(id))
         .slice(0, MAX_BATCH_ITEMS);
       for (const blobId of blobIds) {
+        if (complianceStore) {
+          const blobHolds = await complianceStore.getActiveLegalHolds('blob_id', blobId, nowMs);
+          if (blobHolds.length > 0) {
+            const meta = blobStore.getBlobMeta ? await blobStore.getBlobMeta(blobId) : null;
+            const maxExpiry = Math.max(...blobHolds.map((h) => h.expires_at));
+            await complianceStore.preserveEvidence({
+              preserve_id: crypto.randomUUID(),
+              target_kind: 'blob_id',
+              target_id: blobId,
+              recipient_bucket: auth.bucket,
+              payload_json: JSON.stringify({ blob_id: blobId, meta }),
+              preserved_at: nowMs,
+              expires_at: maxExpiry,
+            });
+            // Skip physical deletion while under active legal hold
+            continue;
+          }
+        }
         const pending = await customStorage?.upload(blobId);
         if (pending && (acknowledged.length > 0 || pending.state === 'deleting' || pending.state === 'released')) {
           if (await deleteCustomBlob(blobId, auth.bucket, true) === 'deleted') blobsDeleted++;
@@ -3429,6 +3850,107 @@ export async function dispatchDeliveryRelay(
       const deleted = await notificationStore.deleteSubscription(auth.bucket, subId);
       return jsonResponse({ ok: true, deleted }, deleted ? 200 : 404);
     }
+  }
+
+  if (url.pathname === '/api/delivery/v1/abuse/report' && request.method === 'POST') {
+    if (!complianceStore) {
+      return jsonResponse({ error: 'abuse_reporting_not_configured' }, 503);
+    }
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    const body = await readJsonObject(request, 256 * 1024).catch((err) => {
+      if (err instanceof BodyTooLargeError) return 'too_large' as const;
+      throw err;
+    });
+    if (body === 'too_large') return jsonResponse({ error: 'payload_too_large' }, 413);
+    if (!body) return jsonResponse({ error: 'invalid_json' }, 400);
+
+    const report = body as unknown as SignedAbuseReport;
+    if (report.body?.reporter_did !== auth.did) {
+      return jsonResponse({ error: 'reporter_did_mismatch' }, 403);
+    }
+    const relayKey = await resolveRelaySigningKey(options);
+    const verified = await verifyAbuseReport(report, {
+      expectedRelayIssuerDid: relayKey.did,
+    });
+    if (!verified.valid) {
+      return jsonResponse({ error: 'invalid_abuse_report', detail: verified.reason }, 400);
+    }
+    await complianceStore.putAbuseReport({
+      report_id: report.body.report_id,
+      envelope_id: report.body.envelope_id,
+      reporter_bucket: auth.bucket,
+      sender_did: report.body.sender_did,
+      reason_code: report.body.reason_code,
+      verified: verified.receiptVerified || verified.senderSignatureVerified,
+      report_json: JSON.stringify(report),
+      submitted_at: nowMs,
+    });
+    await recordAccessAudit('abuse_report', report.body.envelope_id, auth.bucket);
+    return jsonResponse(
+      {
+        ok: true,
+        report_id: report.body.report_id,
+        receipt_verified: verified.receiptVerified,
+        sender_signature_verified: verified.senderSignatureVerified,
+      },
+      200,
+    );
+  }
+
+  if (url.pathname === '/api/delivery/v1/self/export' && request.method === 'GET') {
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    const rootErr = requireRootAuth(auth);
+    if (rootErr) return rootErr;
+    const manifest = await store.getManifest(auth.bucket);
+    const inbox = await store.listInbox(auth.bucket, 0);
+    const subscriptions = await notificationStore.listSubscriptions(auth.bucket);
+    const safeSubs = subscriptions.map(({ webhook_secret: _s, ...rest }) => rest);
+    return jsonResponse(
+      {
+        ok: true,
+        exported_at_ms: nowMs,
+        did: auth.did,
+        key_hash: auth.bucket,
+        manifest,
+        pending_envelope_ids: inbox.map((e) => ({ envelope_id: e.envelope_id, received_at: e.received_at })),
+        notification_subscriptions: safeSubs,
+      },
+      200,
+    );
+  }
+
+  if (url.pathname === '/api/delivery/v1/self' && request.method === 'DELETE') {
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    const rootErr = requireRootAuth(auth);
+    if (rootErr) return rootErr;
+    const held = complianceStore
+      ? (await complianceStore.getActiveLegalHolds('key_hash', auth.bucket, nowMs)).length > 0
+      : false;
+    if (held) {
+      return jsonResponse({ error: 'erasure_deferred_legal_hold' }, 423);
+    }
+    const manifestDeleted = store.deleteManifest ? await store.deleteManifest(auth.bucket) : false;
+    const subs = await notificationStore.listSubscriptions(auth.bucket);
+    for (const sub of subs) {
+      await notificationStore.deleteSubscription(auth.bucket, sub.subscription_id);
+    }
+    const pending = await store.listInbox(auth.bucket, 0);
+    const removedEnvelopes = pending.length > 0
+      ? (await store.ackEnvelopes(auth.bucket, pending.map((e) => e.envelope_id))).length
+      : 0;
+    return jsonResponse(
+      {
+        ok: true,
+        deleted_at_ms: nowMs,
+        manifest_deleted: manifestDeleted,
+        subscriptions_deleted: subs.length,
+        envelopes_deleted: removedEnvelopes,
+      },
+      200,
+    );
   }
 
   const threadResponse = await handleDeliveryThreadRoutes(

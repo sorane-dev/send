@@ -39,6 +39,18 @@ import type {
 } from './delivery-threads';
 import { isDelegationScope } from '../protocol/agent-delegation.js';
 import type { EndpointManifest } from '../protocol/delivery-verify';
+import {
+  computeAdminAuditHash,
+  GENESIS_ADMIN_AUDIT_HASH,
+  type AccessAuditRecord,
+  type AdminAuditEntry,
+  type ComplianceTargetKind,
+  type DeliveryComplianceStore,
+  type LegalHoldRecord,
+  type PreservedEvidenceRecord,
+  type StoredAbuseReport,
+  type SuspensionRecord,
+} from './compliance';
 
 interface WebSocketAuthorization {
   authenticated: true;
@@ -154,6 +166,74 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
         recipient_bucket TEXT NOT NULL,
         record_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS compliance_suspensions (
+        target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        expires_at INTEGER,
+        PRIMARY KEY (target_kind, target_id)
+      );
+      CREATE TABLE IF NOT EXISTS compliance_legal_holds (
+        hold_id TEXT PRIMARY KEY,
+        target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        case_ref TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_compliance_holds_target
+        ON compliance_legal_holds(target_kind, target_id, expires_at);
+      CREATE TABLE IF NOT EXISTS compliance_preserved_evidence (
+        preserve_id TEXT PRIMARY KEY,
+        target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        recipient_bucket TEXT,
+        payload_json TEXT NOT NULL,
+        preserved_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_compliance_preserved_target
+        ON compliance_preserved_evidence(target_kind, target_id);
+      CREATE TABLE IF NOT EXISTS compliance_access_audit (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        actor_bucket TEXT,
+        occurred_at_ms INTEGER NOT NULL,
+        sealed_network_info TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_compliance_access_target
+        ON compliance_access_audit(target_id, occurred_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_compliance_access_actor
+        ON compliance_access_audit(actor_bucket, occurred_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_compliance_access_expires
+        ON compliance_access_audit(expires_at);
+      CREATE TABLE IF NOT EXISTS compliance_admin_audit (
+        seq INTEGER PRIMARY KEY,
+        entry_json TEXT NOT NULL,
+        entry_hash TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS trg_compliance_admin_audit_no_update
+      BEFORE UPDATE ON compliance_admin_audit BEGIN
+        SELECT RAISE(ABORT, 'compliance_admin_audit is append-only');
+      END;
+      CREATE TRIGGER IF NOT EXISTS trg_compliance_admin_audit_no_delete
+      BEFORE DELETE ON compliance_admin_audit BEGIN
+        SELECT RAISE(ABORT, 'compliance_admin_audit is append-only');
+      END;
+      CREATE TABLE IF NOT EXISTS compliance_abuse_reports (
+        report_id TEXT PRIMARY KEY,
+        envelope_id TEXT NOT NULL,
+        reporter_bucket TEXT NOT NULL,
+        sender_did TEXT,
+        reason_code TEXT NOT NULL,
+        verified INTEGER NOT NULL,
+        report_json TEXT NOT NULL,
+        submitted_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_compliance_abuse_submitted
+        ON compliance_abuse_reports(submitted_at DESC);
     `);
     const envelopeColumns = this.ctx.storage.sql.exec('PRAGMA table_info(delivery_envelopes)').toArray();
     if (!envelopeColumns.some((column) => column.name === 'verified_sender')) {
@@ -298,12 +378,24 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     const sql = this.ctx.storage.sql;
     sql.exec('DELETE FROM delivery_challenges WHERE expires_at <= ?1', now);
     sql.exec('DELETE FROM delivery_envelopes WHERE received_at <= ?1', now - DEFAULT_DELIVERY_TTL_MS);
+    const expiredAuditCount = sql.exec<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM compliance_access_audit WHERE expires_at <= ?1',
+      now,
+    ).one().c;
+    if (expiredAuditCount > 0) {
+      const heldIds = await this.env.DELIVERY_RELAY
+        .get(this.env.DELIVERY_RELAY.idFromName('compliance:admin'))
+        .listAllActiveLegalHoldTargetIds(now);
+      await this.purgeExpiredComplianceAccessAudit(now, heldIds);
+    }
     const next = sql.exec<{ at: number | null }>(`
       SELECT MIN(at) AS at FROM (
         SELECT MIN(expires_at) AS at FROM delivery_challenges
         UNION ALL
         SELECT MIN(received_at) + ?1 AS at FROM delivery_envelopes
-      )`, DEFAULT_DELIVERY_TTL_MS).one().at;
+        UNION ALL
+        SELECT MIN(expires_at) AS at FROM compliance_access_audit WHERE expires_at > ?2
+      )`, DEFAULT_DELIVERY_TTL_MS, now).one().at;
     if (next !== null) await this.scheduleExpiry(next);
   }
 
@@ -886,6 +978,418 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
     return sent;
   }
+
+  async deleteDeliveryManifest(keyHash: string): Promise<boolean> {
+    this.ensureSchema();
+    const before = this.ctx.storage.sql
+      .exec('SELECT 1 FROM delivery_manifests WHERE key_hash = ?1 LIMIT 1', keyHash)
+      .toArray().length;
+    if (!before) return false;
+    this.ctx.storage.sql.exec('DELETE FROM delivery_manifests WHERE key_hash = ?1', keyHash);
+    return true;
+  }
+
+  async forceDeleteDeliveryAlias(aliasKey: string): Promise<boolean> {
+    this.ensureSchema();
+    const before = this.ctx.storage.sql
+      .exec('SELECT 1 FROM delivery_aliases WHERE alias_key = ?1 LIMIT 1', aliasKey)
+      .toArray().length;
+    if (!before) return false;
+    this.ctx.storage.sql.exec('DELETE FROM delivery_aliases WHERE alias_key = ?1', aliasKey);
+    return true;
+  }
+
+  async getDeliveryEnvelope(recipientBucket: string, envelopeId: string): Promise<DeliveryStoredEnvelope | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT envelope_id, recipient_bucket, envelope, received_at FROM delivery_envelopes WHERE recipient_bucket = ?1 AND envelope_id = ?2 LIMIT 1',
+        recipientBucket,
+        envelopeId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    return {
+      envelope_id: String(row.envelope_id),
+      recipient_bucket: String(row.recipient_bucket),
+      envelope: String(row.envelope),
+      received_at: Number(row.received_at),
+    };
+  }
+
+  async putComplianceSuspension(record: SuspensionRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO compliance_suspensions (target_kind, target_id, record_json, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(target_kind, target_id) DO UPDATE SET
+         record_json = excluded.record_json,
+         expires_at = excluded.expires_at`,
+      record.target_kind,
+      record.target_id,
+      JSON.stringify(record),
+      record.expires_at ?? null,
+    );
+  }
+
+  async getComplianceSuspension(
+    targetKind: ComplianceTargetKind,
+    targetId: string,
+    nowMs: number,
+  ): Promise<SuspensionRecord | null> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT record_json, expires_at FROM compliance_suspensions WHERE target_kind = ?1 AND target_id = ?2 LIMIT 1',
+        targetKind,
+        targetId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const exp = rows[0].expires_at !== null ? Number(rows[0].expires_at) : undefined;
+    if (exp !== undefined && exp <= nowMs) {
+      this.ctx.storage.sql.exec(
+        'DELETE FROM compliance_suspensions WHERE target_kind = ?1 AND target_id = ?2',
+        targetKind,
+        targetId,
+      );
+      return null;
+    }
+    return JSON.parse(String(rows[0].record_json)) as SuspensionRecord;
+  }
+
+  async deleteComplianceSuspension(targetKind: ComplianceTargetKind, targetId: string): Promise<boolean> {
+    this.ensureSchema();
+    const exists = this.ctx.storage.sql
+      .exec('SELECT 1 FROM compliance_suspensions WHERE target_kind = ?1 AND target_id = ?2 LIMIT 1', targetKind, targetId)
+      .toArray().length > 0;
+    if (!exists) return false;
+    this.ctx.storage.sql.exec(
+      'DELETE FROM compliance_suspensions WHERE target_kind = ?1 AND target_id = ?2',
+      targetKind,
+      targetId,
+    );
+    return true;
+  }
+
+  async putComplianceLegalHold(record: LegalHoldRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO compliance_legal_holds (hold_id, target_kind, target_id, case_ref, created_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(hold_id) DO UPDATE SET case_ref = excluded.case_ref, expires_at = excluded.expires_at`,
+      record.hold_id,
+      record.target_kind,
+      record.target_id,
+      record.case_ref,
+      record.created_at,
+      record.expires_at,
+    );
+  }
+
+  async getActiveComplianceLegalHolds(
+    targetKind: ComplianceTargetKind,
+    targetId: string,
+    nowMs: number,
+  ): Promise<LegalHoldRecord[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT hold_id, target_kind, target_id, case_ref, created_at, expires_at FROM compliance_legal_holds WHERE target_kind = ?1 AND target_id = ?2 AND expires_at > ?3',
+        targetKind,
+        targetId,
+        nowMs,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      hold_id: String(r.hold_id),
+      target_kind: String(r.target_kind) as ComplianceTargetKind,
+      target_id: String(r.target_id),
+      case_ref: String(r.case_ref),
+      created_at: Number(r.created_at),
+      expires_at: Number(r.expires_at),
+    }));
+  }
+
+  async deleteComplianceLegalHold(holdId: string): Promise<boolean> {
+    this.ensureSchema();
+    const exists = this.ctx.storage.sql
+      .exec('SELECT 1 FROM compliance_legal_holds WHERE hold_id = ?1 LIMIT 1', holdId)
+      .toArray().length > 0;
+    if (!exists) return false;
+    this.ctx.storage.sql.exec('DELETE FROM compliance_legal_holds WHERE hold_id = ?1', holdId);
+    return true;
+  }
+
+  async preserveComplianceEvidence(record: PreservedEvidenceRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO compliance_preserved_evidence
+         (preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      record.preserve_id,
+      record.target_kind,
+      record.target_id,
+      record.recipient_bucket ?? null,
+      record.payload_json,
+      record.preserved_at,
+      record.expires_at,
+    );
+  }
+
+  async listPreservedComplianceEvidence(
+    targetKind: 'envelope_id' | 'blob_id',
+    targetId: string,
+  ): Promise<PreservedEvidenceRecord[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at FROM compliance_preserved_evidence WHERE target_kind = ?1 AND target_id = ?2 ORDER BY preserved_at ASC',
+        targetKind,
+        targetId,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      preserve_id: String(r.preserve_id),
+      target_kind: String(r.target_kind) as 'envelope_id' | 'blob_id',
+      target_id: String(r.target_id),
+      ...(r.recipient_bucket !== null ? { recipient_bucket: String(r.recipient_bucket) } : {}),
+      payload_json: String(r.payload_json),
+      preserved_at: Number(r.preserved_at),
+      expires_at: Number(r.expires_at),
+    }));
+  }
+
+  async appendComplianceAccessAudit(record: AccessAuditRecord): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO compliance_access_audit
+         (event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+      record.event_id,
+      record.event_type,
+      record.target_id,
+      record.actor_bucket ?? null,
+      record.occurred_at_ms,
+      record.sealed_network_info,
+      record.expires_at,
+    );
+    await this.scheduleExpiry(record.expires_at);
+  }
+
+  async queryComplianceAccessAudit(filter: {
+    target_id?: string;
+    actor_bucket?: string;
+    from_ms?: number;
+    to_ms?: number;
+    limit?: number;
+  }): Promise<AccessAuditRecord[]> {
+    this.ensureSchema();
+    const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
+    const rows = this.ctx.storage.sql
+      .exec(
+        `SELECT event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at
+         FROM compliance_access_audit
+         WHERE (?1 IS NULL OR target_id = ?1)
+           AND (?2 IS NULL OR actor_bucket = ?2)
+           AND (?3 IS NULL OR occurred_at_ms >= ?3)
+           AND (?4 IS NULL OR occurred_at_ms <= ?4)
+         ORDER BY occurred_at_ms ASC
+         LIMIT ?5`,
+        filter.target_id ?? null,
+        filter.actor_bucket ?? null,
+        filter.from_ms ?? null,
+        filter.to_ms ?? null,
+        limit,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      event_id: String(r.event_id),
+      event_type: String(r.event_type) as AccessAuditRecord['event_type'],
+      target_id: String(r.target_id),
+      ...(r.actor_bucket !== null ? { actor_bucket: String(r.actor_bucket) } : {}),
+      occurred_at_ms: Number(r.occurred_at_ms),
+      sealed_network_info: String(r.sealed_network_info),
+      expires_at: Number(r.expires_at),
+    }));
+  }
+
+  async purgeExpiredComplianceAccessAudit(nowMs: number, heldTargetIds: string[]): Promise<number> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT event_id, target_id, actor_bucket FROM compliance_access_audit WHERE expires_at <= ?1', nowMs)
+      .toArray();
+    const held = new Set(heldTargetIds);
+    let removed = 0;
+    for (const r of rows) {
+      const tid = String(r.target_id);
+      const actor = r.actor_bucket !== null ? String(r.actor_bucket) : '';
+      if (held.has(tid) || (actor && held.has(actor))) continue;
+      this.ctx.storage.sql.exec('DELETE FROM compliance_access_audit WHERE event_id = ?1', String(r.event_id));
+      removed += 1;
+    }
+    return removed;
+  }
+
+  async listAllActiveLegalHoldTargetIds(nowMs: number): Promise<string[]> {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec('SELECT DISTINCT target_id FROM compliance_legal_holds WHERE expires_at > ?1', nowMs)
+      .toArray();
+    return rows.map((r) => String(r.target_id));
+  }
+
+  async appendComplianceAdminAudit(
+    input: Omit<AdminAuditEntry, 'seq' | 'prev_hash' | 'entry_hash'>,
+  ): Promise<AdminAuditEntry> {
+    this.ensureSchema();
+    const last = this.ctx.storage.sql
+      .exec('SELECT seq, entry_hash FROM compliance_admin_audit ORDER BY seq DESC LIMIT 1')
+      .toArray();
+    const seq = last.length > 0 ? Number(last[0].seq) + 1 : 1;
+    const prev_hash = last.length > 0 ? String(last[0].entry_hash) : GENESIS_ADMIN_AUDIT_HASH;
+    const base: Omit<AdminAuditEntry, 'entry_hash'> = { ...input, seq, prev_hash };
+    const entry_hash = await computeAdminAuditHash(base);
+    const entry: AdminAuditEntry = { ...base, entry_hash };
+    this.ctx.storage.sql.exec(
+      'INSERT INTO compliance_admin_audit (seq, entry_json, entry_hash) VALUES (?1, ?2, ?3)',
+      seq,
+      JSON.stringify(entry),
+      entry_hash,
+    );
+    return entry;
+  }
+
+  async listComplianceAdminAudit(limit = 200): Promise<AdminAuditEntry[]> {
+    this.ensureSchema();
+    const cap = Math.min(Math.max(limit, 1), 1000);
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT entry_json FROM (SELECT seq, entry_json FROM compliance_admin_audit ORDER BY seq DESC LIMIT ?1) ORDER BY seq ASC',
+        cap,
+      )
+      .toArray();
+    return rows.map((r) => JSON.parse(String(r.entry_json)) as AdminAuditEntry);
+  }
+
+  async putComplianceAbuseReport(record: StoredAbuseReport): Promise<void> {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO compliance_abuse_reports
+         (report_id, envelope_id, reporter_bucket, sender_did, reason_code, verified, report_json, submitted_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      record.report_id,
+      record.envelope_id,
+      record.reporter_bucket,
+      record.sender_did ?? null,
+      record.reason_code,
+      record.verified ? 1 : 0,
+      record.report_json,
+      record.submitted_at,
+    );
+  }
+
+  async listComplianceAbuseReports(limit = 200): Promise<StoredAbuseReport[]> {
+    this.ensureSchema();
+    const cap = Math.min(Math.max(limit, 1), 1000);
+    const rows = this.ctx.storage.sql
+      .exec(
+        'SELECT report_id, envelope_id, reporter_bucket, sender_did, reason_code, verified, report_json, submitted_at FROM compliance_abuse_reports ORDER BY submitted_at DESC LIMIT ?1',
+        cap,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      report_id: String(r.report_id),
+      envelope_id: String(r.envelope_id),
+      reporter_bucket: String(r.reporter_bucket),
+      ...(r.sender_did !== null ? { sender_did: String(r.sender_did) } : {}),
+      reason_code: String(r.reason_code),
+      verified: Number(r.verified) !== 0,
+      report_json: String(r.report_json),
+      submitted_at: Number(r.submitted_at),
+    }));
+  }
+}
+
+export function createDurableComplianceStore(
+  namespace: DurableObjectNamespace<DeliveryRelay>,
+): DeliveryComplianceStore {
+  const adminStub = () => namespace.get(namespace.idFromName('compliance:admin'));
+  const suspStub = (kind: ComplianceTargetKind, id: string) =>
+    namespace.get(namespace.idFromName(`compliance:susp:${kind}:${id}`));
+  const auditShardIndex = (key: string): number => {
+    let h = 0;
+    for (let i = 0; i < key.length; i++) h = ((h * 31) + key.charCodeAt(i)) & 0xff;
+    return h % 16;
+  };
+  const auditStub = (shard: number) => namespace.get(namespace.idFromName(`compliance:audit:${shard}`));
+
+  return {
+    putSuspension(record) {
+      return suspStub(record.target_kind, record.target_id).putComplianceSuspension(record);
+    },
+    getSuspension(targetKind, targetId, nowMs) {
+      return suspStub(targetKind, targetId).getComplianceSuspension(targetKind, targetId, nowMs);
+    },
+    deleteSuspension(targetKind, targetId) {
+      return suspStub(targetKind, targetId).deleteComplianceSuspension(targetKind, targetId);
+    },
+
+    putLegalHold(record) {
+      return adminStub().putComplianceLegalHold(record);
+    },
+    getActiveLegalHolds(targetKind, targetId, nowMs) {
+      return adminStub().getActiveComplianceLegalHolds(targetKind, targetId, nowMs);
+    },
+    deleteLegalHold(holdId) {
+      return adminStub().deleteComplianceLegalHold(holdId);
+    },
+    preserveEvidence(record) {
+      return adminStub().preserveComplianceEvidence(record);
+    },
+    listPreservedEvidence(targetKind, targetId) {
+      return adminStub().listPreservedComplianceEvidence(targetKind, targetId);
+    },
+
+    appendAccessAudit(record) {
+      return auditStub(auditShardIndex(record.target_id)).appendComplianceAccessAudit(record);
+    },
+    async queryAccessAudit(filter) {
+      const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
+      if (filter.target_id) {
+        return auditStub(auditShardIndex(filter.target_id)).queryComplianceAccessAudit(filter);
+      }
+      const chunks = await Promise.all(
+        Array.from({ length: 16 }, (_, i) => auditStub(i).queryComplianceAccessAudit(filter)),
+      );
+      return chunks
+        .flat()
+        .sort((a, b) => a.occurred_at_ms - b.occurred_at_ms)
+        .slice(0, limit);
+    },
+    async purgeExpiredAccessAudit(nowMs) {
+      const heldIds = await adminStub().listAllActiveLegalHoldTargetIds(nowMs);
+      const counts = await Promise.all(
+        Array.from({ length: 16 }, (_, i) => auditStub(i).purgeExpiredComplianceAccessAudit(nowMs, heldIds)),
+      );
+      return counts.reduce((sum, n) => sum + n, 0);
+    },
+
+    appendAdminAudit(input) {
+      return adminStub().appendComplianceAdminAudit(input);
+    },
+    listAdminAudit(limit) {
+      return adminStub().listComplianceAdminAudit(limit);
+    },
+
+    putAbuseReport(record) {
+      return adminStub().putComplianceAbuseReport(record);
+    },
+    listAbuseReports(limit) {
+      return adminStub().listComplianceAbuseReports(limit);
+    },
+  };
 }
 
 function createDurableSessionStore(namespace: DurableObjectNamespace<DeliveryRelay>): AuthSessionStore {
@@ -961,11 +1465,20 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
     hasEnvelope(recipientBucket, envelopeId) {
       return bucketStub(recipientBucket).hasDeliveryEnvelope(recipientBucket, envelopeId);
     },
+    getEnvelope(recipientBucket, envelopeId) {
+      return bucketStub(recipientBucket).getDeliveryEnvelope(recipientBucket, envelopeId);
+    },
     ackEnvelopes(recipientBucket, envelopeIds) {
       return bucketStub(recipientBucket).ackDeliveryEnvelopes(recipientBucket, envelopeIds);
     },
     pruneExpiredEnvelopes(recipientBucket, cutoffMs) {
       return bucketStub(recipientBucket).pruneExpiredDeliveryEnvelopes(recipientBucket, cutoffMs);
+    },
+    deleteManifest(keyHash) {
+      return bucketStub(keyHash).deleteDeliveryManifest(keyHash);
+    },
+    forceDeleteAlias(aliasKey) {
+      return aliasStub(aliasKey).forceDeleteDeliveryAlias(aliasKey);
     },
   };
 }
@@ -1252,6 +1765,7 @@ export default {
         receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
         sessionStore: createDurableSessionStore(env.DELIVERY_RELAY),
         tenantJwtReplayCache: createDurableTenantJwtReplayCache(env.DELIVERY_RELAY),
+        complianceStore: createDurableComplianceStore(env.DELIVERY_RELAY),
         getRelaySigningKey: () => env.DELIVERY_RELAY
           .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
           .getReceiptSigningKey(),

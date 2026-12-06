@@ -4,6 +4,11 @@
 
 import { base64UrlEncode } from './cose-envelope.js';
 import {
+  assessAttachmentSafety,
+  FileBlockedBySafetyPolicyError,
+  type BeforeSaveScanHook,
+} from './file-safety.js';
+import {
   blobChunkLayout,
   createSignedManifest,
   decryptBlobBytes,
@@ -1403,6 +1408,10 @@ export interface BlobDownloadOptions {
   policy?: SubmissionPolicy;
   senderTrustLevel?: 'vc_attested' | 'idp_verified' | 'self_asserted';
   userApproved?: boolean;
+  /** When true, also enforces quarantine_unknown_senders for relay-hosted Push blobs. */
+  quarantinePushAttachments?: boolean;
+  /** Optional client-side malware/safety scan hook executed on decrypted bytes before committing output. */
+  onBeforeSaveScan?: BeforeSaveScanHook;
 }
 
 async function fetchBlobFromRef<T>(
@@ -1412,12 +1421,17 @@ async function fetchBlobFromRef<T>(
   accept: (response: Response) => Promise<T>,
 ): Promise<T> {
   assertBlobId(ref.blob_id);
+  const senderTrust = options.senderTrustLevel ?? 'self_asserted';
+  const mustQuarantine = Boolean(ref.blob_url || options.quarantinePushAttachments);
+  if (mustQuarantine && !options.userApproved && options.policy?.quarantine_unknown_senders &&
+      !isTrustSufficient(options.policy.min_trust_level ?? 'idp_verified', senderTrust)) {
+    throw new BlobQuarantinedError(
+      ref.blob_url
+        ? 'Sender-hosted blob_url fetch blocked by quarantine policy'
+        : 'Push attachment download blocked by quarantine policy for unverified sender',
+    );
+  }
   if (ref.blob_url) {
-    const senderTrust = options.senderTrustLevel ?? 'self_asserted';
-    if (!options.userApproved && options.policy?.quarantine_unknown_senders &&
-        !isTrustSufficient(options.policy.min_trust_level ?? 'idp_verified', senderTrust)) {
-      throw new BlobQuarantinedError();
-    }
     const safeUrl = validateSafeHttpsUrl(ref.blob_url);
     const res = await (options.fetchImpl ?? fetch)(safeUrl.toString(), { method: 'GET', redirect: 'error' });
     if (!res.ok) throw new Error(`Sender-hosted blob fetch failed: ${res.status}`);
@@ -1471,13 +1485,39 @@ export async function downloadBlobToWritable(
     async function* encryptedChunks() {
       for await (const { chunk } of frames) yield chunk;
     }
+    let scannedHead = false;
+    const scanChunkIfFirst = async (plain: Uint8Array) => {
+      if (scannedHead || !options.onBeforeSaveScan) return;
+      scannedHead = true;
+      const filename = ref.filename || 'attachment.bin';
+      const assessment = assessAttachmentSafety({
+        filename,
+        declaredMimeType: ref.mime_type,
+        headBytes: plain.subarray(0, Math.min(plain.length, 512)),
+      });
+      const decision = await options.onBeforeSaveScan({
+        filename: assessment.sanitizedFilename,
+        declaredMimeType: ref.mime_type,
+        bytes: plain,
+        assessment,
+      });
+      if (!decision.allowed) {
+        throw new FileBlockedBySafetyPolicyError(
+          decision.reason || 'Attachment blocked by client-side safety/AV scan policy',
+          assessment,
+        );
+      }
+    };
     if (chunked) {
       for await (const plain of decryptBlobChunks(encryptedChunks(), ref, docId)) {
+        await scanChunkIfFirst(plain);
         await writer.write(plain);
       }
     } else {
       for await (const encrypted of encryptedChunks()) {
-        await writer.write(await decryptBlobBytes(encrypted, ref, docId));
+        const plain = await decryptBlobBytes(encrypted, ref, docId);
+        await scanChunkIfFirst(plain);
+        await writer.write(plain);
       }
     }
     await writer.close();
