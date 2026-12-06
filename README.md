@@ -121,10 +121,11 @@ optional profiles independently:
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
-- In the local OIDF HAIP 1.0 suite, Send's OpenID4VCI 1.0 Final mdoc Wallet
-  passed all 23 modules of the wallet-initiated authorization-code plan.
-  The OpenID4VP 1.0 Final mdoc Verifier finished 7 modules with `3 PASSED`
-  and `4 REVIEW` (screenshots submitted).
+- In the local OIDF HAIP 1.0 suite, Send's OpenID4VCI mdoc Wallet passed
+  all 23 modules in each wallet-initiated and issuer-initiated offer variant.
+  OpenID4VP testing covered presentation of the same issued mdoc by Send
+  Wallet and verification of mdoc and SD-JWT VC. Modules requiring visual
+  evidence finished in `REVIEW` with screenshots attached.
   [Conformance results and scope](docs/conformance/openid4vc.md).
 - Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android

@@ -12,6 +12,9 @@ const suite = 'https://localhost.emobix.co.uk:8443';
 const origin = 'https://host.docker.internal:8793';
 const local = 'https://localhost:8793';
 const fixtureDir = process.argv[2];
+const format = process.env.OIDF_VERIFIER_FORMAT ?? 'iso_mdl';
+assert.ok(['iso_mdl', 'sd_jwt_vc'].includes(format), 'Unknown Verifier format');
+const sdJwt = format === 'sd_jwt_vc';
 if (!fixtureDir || !process.env.PLAYWRIGHT_MODULE) {
   throw new Error('Usage: PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs node test-oidf-local.mjs /path/to/fixture-dir');
 }
@@ -70,11 +73,15 @@ async function until(get, condition) {
 const adminToken = randomBytes(32).toString('base64url');
 const root = await localRequest(`${suite}/mdoc-iaca-root.pem`);
 assert.equal(root.status, 200);
+const credentialKey = sdJwt ? JSON.parse(await fixture('issuer.json')) : undefined;
 const server = createVerifier({
   origin, adminToken, tls: { key, cert },
   signingKey: createPrivateKey({ key: reader, format: 'jwk' }).export({ type: 'pkcs8', format: 'pem' }),
   signingChainPem: reader.x5c.map((der) => `-----BEGIN CERTIFICATE-----\n${der.match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----`).join('\n'),
   iacaPem: root.body,
+  credentialFormat: format,
+  sdJwtIssuerRootsPem: readerCa,
+  sdJwtIssuerOrigins: [suite],
   statusOrigins: [suite], statusCa: suiteCa,
 });
 await new Promise((done, reject) => server.listen(8793, '0.0.0.0', done).once('error', reject));
@@ -85,18 +92,19 @@ try {
   assert.equal(version.version, '5.3.5');
   const plan = await suiteApi('/api/plan', 'POST', {
     planName: 'oid4vp-1final-verifier-haip-test-plan',
-    variant: JSON.stringify({ credential_format: 'iso_mdl', response_mode: 'direct_post.jwt' }),
+    variant: JSON.stringify({ credential_format: format, response_mode: 'direct_post.jwt' }),
   }, {
     alias: `send-mdoc-${randomBytes(8).toString('hex')}`,
-    description: 'Local Send OID4VP Verifier, synthetic mDL',
+    description: `Local Send OID4VP Verifier, synthetic ${format}`,
     client: { request_object_trust_anchor_pem: readerCa },
+    ...(credentialKey && { credential: { signing_jwk: credentialKey } }),
     waitTimeoutSeconds: 120,
   });
-  assert.equal(plan.modules.length, 7);
+  assert.equal(plan.modules.length, sdJwt ? 14 : 7);
   console.log(JSON.stringify({ plan: plan.id, suite: version.version, revision: version.revision }));
   let failures = 0;
   for (const { testModule: name } of plan.modules) {
-    const positive = /happy-flow|request-uri|without-status/.test(name);
+    const positive = /happy-flow|request-uri|without-status|minimal-cnf/.test(name);
     const started = await localRequest(`${local}/sessions`, {
       method: 'POST', headers: { authorization: `Bearer ${adminToken}` },
     });
@@ -128,7 +136,7 @@ try {
         const replay = await localRequest(redirect.replace(origin, local), { headers: { cookie: `${name}=${value}` } });
         assert.equal(replay.status, 400);
         await suiteApi(`/api/log/${id}/images/${slot.upload}`, 'POST',
-          { description: 'Send synthetic mdoc verification result' }, `data:image/png;base64,${image}`);
+          { description: `Send synthetic ${format} verification result` }, `data:image/png;base64,${image}`);
       } finally { await context.close(); }
     }
     const verdict = await until(info, (run) => ['FINISHED', 'INTERRUPTED'].includes(run.status));
