@@ -10,6 +10,16 @@ export interface SpotRecipientJwk extends JsonWebKey {
   d?: string;
 }
 
+export interface SpotRecipientXWingJwk {
+  kty: 'AKP';
+  alg: 'X-Wing';
+  kid?: string;
+  pub: string;
+  priv?: string;
+}
+
+export type SpotRecipientKey = SpotRecipientJwk | SpotRecipientXWingJwk;
+
 export interface SpotEnvelopeContext {
   tenantId: string;
   formId: string;
@@ -29,6 +39,10 @@ export interface OpenedSpotEnvelope<T = unknown> {
 }
 
 import {
+  COSE_ALG_XWING,
+  XWING_CIPHERTEXT_BYTES,
+  XWING_PUBLIC_KEY_BYTES,
+  XWING_SECRET_KEY_BYTES,
   base64UrlDecodeBytes,
   base64UrlEncodeBytes,
   concatBytes,
@@ -39,6 +53,7 @@ import {
   toArrayBuffer,
   type CborValue,
 } from './delivery-verify.js';
+import { ml_kem768_x25519 } from './vendor/xwing.mjs';
 
 const ENVELOPE_PREFIX = 'spot1:';
 const COSE_ENCRYPT0_TAG = 16;
@@ -154,13 +169,12 @@ export function deriveP256Bits(privateKey: CryptoKey, publicKey: CryptoKey): Pro
   return crypto.subtle.deriveBits(algorithm, privateKey, 256);
 }
 
-async function deriveAesKey(
-  privateKey: CryptoKey,
-  publicKey: CryptoKey,
+async function deriveAesKeyFromSharedSecret(
+  sharedSecret: ArrayBuffer | Uint8Array,
   protectedBytes: Uint8Array,
 ): Promise<CryptoKey> {
-  const sharedBits = await deriveP256Bits(privateKey, publicKey);
-  const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+  const raw = sharedSecret instanceof Uint8Array ? toArrayBuffer(sharedSecret) : sharedSecret;
+  const hkdfKey = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
   const info = encodeCbor(['sorane.spot.hkdf.v1', protectedBytes]);
   return crypto.subtle.deriveKey(
     { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: toArrayBuffer(info) },
@@ -169,6 +183,15 @@ async function deriveAesKey(
     false,
     ['encrypt', 'decrypt'],
   );
+}
+
+async function deriveAesKey(
+  privateKey: CryptoKey,
+  publicKey: CryptoKey,
+  protectedBytes: Uint8Array,
+): Promise<CryptoKey> {
+  const sharedBits = await deriveP256Bits(privateKey, publicKey);
+  return deriveAesKeyFromSharedSecret(sharedBits, protectedBytes);
 }
 
 export function coseKeyFromP256Jwk(jwk: JsonWebKey): Map<number | string, CborValue> {
@@ -202,28 +225,57 @@ export async function generateRecipientKeyPair(kid: string): Promise<{
   return { publicJwk, privateJwk };
 }
 
+export async function generateXWingRecipientKeyPair(kid: string): Promise<{
+  publicJwk: SpotRecipientXWingJwk;
+  privateJwk: SpotRecipientXWingJwk;
+}> {
+  const { publicKey, secretKey } = ml_kem768_x25519.keygen();
+  const pub = base64UrlEncode(publicKey);
+  const priv = base64UrlEncode(secretKey);
+  return {
+    publicJwk: { kty: 'AKP', alg: 'X-Wing', kid, pub },
+    privateJwk: { kty: 'AKP', alg: 'X-Wing', kid, pub, priv },
+  };
+}
+
 export async function sealSpotEnvelope(
-  recipientPublicJwk: SpotRecipientJwk,
+  recipientPublicJwk: SpotRecipientKey,
   context: SpotEnvelopeContext,
   payload: unknown,
 ): Promise<SealedSpotEnvelope> {
-  const recipientKey = await crypto.subtle.importKey(
-    'jwk',
-    recipientPublicJwk,
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
-  const ephemeral = await generateP256KeyPair('ECDH');
-  const ephemeralJwk = await exportP256Jwk(ephemeral.publicKey);
-
-  const protectedMap = new Map<number | string, CborValue>([[1, ALG_ECDH_ES_HKDF_256]]);
+  const isXWing = recipientPublicJwk.kty === 'AKP' && recipientPublicJwk.alg === 'X-Wing';
+  const protectedMap = new Map<number | string, CborValue>([
+    [1, isXWing ? COSE_ALG_XWING : ALG_ECDH_ES_HKDF_256],
+  ]);
   if (recipientPublicJwk.kid) {
     protectedMap.set(4, new TextEncoder().encode(recipientPublicJwk.kid));
   }
   const protectedBytes = encodeCbor(protectedMap);
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aesKey = await deriveAesKey(ephemeral.privateKey, recipientKey, protectedBytes);
+
+  let aesKey: CryptoKey;
+  let kemHeaderVal: CborValue;
+  if (isXWing) {
+    const pubBytes = base64UrlDecode(recipientPublicJwk.pub);
+    if (pubBytes.length !== XWING_PUBLIC_KEY_BYTES) {
+      throw new Error('Invalid X-Wing public key length');
+    }
+    const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(pubBytes);
+    aesKey = await deriveAesKeyFromSharedSecret(sharedSecret, protectedBytes);
+    kemHeaderVal = cipherText;
+  } else {
+    const recipientKey = await crypto.subtle.importKey(
+      'jwk',
+      recipientPublicJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      [],
+    );
+    const ephemeral = await generateP256KeyPair('ECDH');
+    const ephemeralJwk = await exportP256Jwk(ephemeral.publicKey);
+    aesKey = await deriveAesKey(ephemeral.privateKey, recipientKey, protectedBytes);
+    kemHeaderVal = coseKeyFromP256Jwk(ephemeralJwk);
+  }
 
   const rawJson = new TextEncoder().encode(JSON.stringify(payload));
   const plaintext = await compressPayload(rawJson);
@@ -237,7 +289,7 @@ export async function sealSpotEnvelope(
   );
 
   const unprotectedMap = new Map<number | string, CborValue>([
-    [-1, coseKeyFromP256Jwk(ephemeralJwk)],
+    [-1, kemHeaderVal],
     [5, iv],
   ]);
   const bodyBytes = encodeCbor([protectedBytes, unprotectedMap, ciphertext]);
@@ -252,7 +304,7 @@ export async function sealSpotEnvelope(
 
 export async function openSpotEnvelope<T = unknown>(
   envelopeStr: string,
-  recipientPrivateJwk: SpotRecipientJwk,
+  recipientPrivateJwk: SpotRecipientKey,
   context: SpotEnvelopeContext,
 ): Promise<OpenedSpotEnvelope<T>> {
   if (!envelopeStr.startsWith(ENVELOPE_PREFIX)) {
@@ -271,34 +323,61 @@ export async function openSpotEnvelope<T = unknown>(
   }
 
   const protectedDecoded = decodeCborExact(protectedBytes).value;
-  if (!(protectedDecoded instanceof Map) || protectedDecoded.get(1) !== ALG_ECDH_ES_HKDF_256) {
+  if (!(protectedDecoded instanceof Map)) {
+    throw new Error('Unsupported COSE algorithm');
+  }
+  const alg = protectedDecoded.get(1);
+  if (alg !== ALG_ECDH_ES_HKDF_256 && alg !== COSE_ALG_XWING) {
     throw new Error('Unsupported COSE algorithm');
   }
   const rawKid = protectedDecoded.get(4);
   const kid = rawKid instanceof Uint8Array ? new TextDecoder().decode(rawKid) : null;
 
-  const epkCose = unprotectedMap.get(-1);
   const iv = unprotectedMap.get(5);
-  if (!(epkCose instanceof Map) || !(iv instanceof Uint8Array) || iv.length !== 12) {
+  if (!(iv instanceof Uint8Array) || iv.length !== 12) {
     throw new Error('Missing ephemeral key or IV');
   }
 
-  const privateKey = await crypto.subtle.importKey(
-    'jwk',
-    recipientPrivateJwk,
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    ['deriveBits'],
-  );
-  const ephemeralPublicKey = await crypto.subtle.importKey(
-    'jwk',
-    p256JwkFromCoseKey(epkCose),
-    { name: 'ECDH', namedCurve: 'P-256' },
-    false,
-    [],
-  );
+  let aesKey: CryptoKey;
+  if (alg === COSE_ALG_XWING) {
+    if (recipientPrivateJwk.kty !== 'AKP' || recipientPrivateJwk.alg !== 'X-Wing' || !recipientPrivateJwk.priv) {
+      throw new Error('Private key is not an X-Wing AKP key');
+    }
+    const privBytes = base64UrlDecode(recipientPrivateJwk.priv);
+    if (privBytes.length !== XWING_SECRET_KEY_BYTES) {
+      throw new Error('Invalid X-Wing private key length');
+    }
+    const kemCt = unprotectedMap.get(-1);
+    if (!(kemCt instanceof Uint8Array) || kemCt.length !== XWING_CIPHERTEXT_BYTES) {
+      throw new Error('Missing or invalid X-Wing ciphertext');
+    }
+    const sharedSecret = ml_kem768_x25519.decapsulate(kemCt, privBytes);
+    aesKey = await deriveAesKeyFromSharedSecret(sharedSecret, protectedBytes);
+  } else {
+    if (recipientPrivateJwk.kty !== 'EC') {
+      throw new Error('Private key is not an EC P-256 key');
+    }
+    const epkCose = unprotectedMap.get(-1);
+    if (!(epkCose instanceof Map)) {
+      throw new Error('Missing ephemeral key or IV');
+    }
+    const privateKey = await crypto.subtle.importKey(
+      'jwk',
+      recipientPrivateJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveBits'],
+    );
+    const ephemeralPublicKey = await crypto.subtle.importKey(
+      'jwk',
+      p256JwkFromCoseKey(epkCose),
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      [],
+    );
+    aesKey = await deriveAesKey(privateKey, ephemeralPublicKey, protectedBytes);
+  }
 
-  const aesKey = await deriveAesKey(privateKey, ephemeralPublicKey, protectedBytes);
   const aad = buildEncStructure(protectedBytes, buildExternalAad(context));
   const decrypted = new Uint8Array(
     await crypto.subtle.decrypt(
