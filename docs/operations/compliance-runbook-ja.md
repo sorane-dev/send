@@ -26,14 +26,14 @@ node scripts/compliance-ops.mjs keygen \
 
 | 環境変数 | 設定先 | 内容・注意点 |
 | --- | --- | --- |
-| `DELIVERY_ADMIN_TOKEN` | Secret | 32バイト以上の高エントロピー文字列（管理 API `Authorization: Bearer ...` 用） |
+| `ADMIN_AUTH_TOKEN` | Secret | 32バイト以上の高エントロピー文字列（管理 API `Authorization: Bearer ...` 用） |
 | `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | 1.1 で生成した **公開鍵 JWK のみ**（`d` パラメータを含まないこと） |
 | `DELIVERY_TRUSTED_FLAGGER_DIDS` | Env | EU DSA Art. 22 認定 Trusted Flagger の DID をカンマ区切りで指定（任意） |
-| `DELIVERY_ACCESS_AUDIT_TTL_MS` | Env | アクセス監査ログの自動消去期間（デフォルト: `7776000000` = 90日） |
+| `ACCESS_LOG_TTL_DAYS` | Env | アクセス監査ログの自動消去期間（デフォルト: `90` 日） |
 
 **Cloudflare Workers の例:**
 ```bash
-npx wrangler secret put DELIVERY_ADMIN_TOKEN
+npx wrangler secret put ADMIN_AUTH_TOKEN
 npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 ```
 
@@ -66,18 +66,18 @@ node mcp/cli.js legal collect --principal legal --config legal-intake.json \
 
 ### 2.1 受領時の初動（消去禁止命令 / 証拠保全）
 
-裁判所の消去禁止命令または正当な保全要請を受領した場合、90日 TTL や受信者 ACK による自動削除を止めるため、直ちに **Legal Hold** を設定します。
+裁判所の消去禁止命令または正当な保全要請を受領した場合、配送データの保存期限は30日、監査ログは既定で90日です。対象が期限切れや受領確認で失われないよう、直ちに **Legal Hold** を設定します。
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/legal-hold" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
     "target_id": "<対象アカウントの64文字hex key_hash または envelope_id>",
     "case_ref": "JP-COURT-2026-XXXX",
     "operator_id": "legal-ops-01",
-    "ttl_days": 180
+    "hold_days": 180
   }'
 ```
 
@@ -89,8 +89,10 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/legal-hold" \
 
 ```bash
 # 1. リレーから暗号化済みアクセス監査ログを取得
-curl -sS "${RELAY_URL}/internal/admin/access-audit?target_id=<target_id>&from_ms=<開始UTC_ms>&to_ms=<終了UTC_ms>" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+curl --fail-with-body -sS -X POST "${RELAY_URL}/internal/admin/disclosure-export" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"case_ref":"CASE-2026-001","target_id":"<target_id>","from_ms":1760000000000,"to_ms":1760000001000}' \
   -o /tmp/audit-sealed.json
 
 # 2. オフライン環境へ移送し、保管中の秘密鍵で復号（出力は mode 0600）
@@ -103,7 +105,9 @@ node scripts/compliance-ops.mjs decrypt-audit \
 rm -f /tmp/audit-sealed.json
 ```
 
-出力には `occurred_at_utc`（UTC ミリ秒精度）、`network_info.ip`（送信元 IP）、`network_info.port`（TCP 送信元ポート）、`action`、`target_id` が含まれます。
+出力には `occurred_at_utc`（UTC ミリ秒精度）、`network_info.ip`（送信元 IP）、`action`、`target_id` が含まれます。Cloudflare Worker はエッジから渡された IP を使い、TCP 送信元ポートは記録しません。
+
+保全中で受信箱に残っている配送データは、対象の `envelope_id` を `target_id` に指定し、`recipient_bucket` を添えると暗号文を取得できます。
 
 ---
 
@@ -113,7 +117,7 @@ rm -f /tmp/audit-sealed.json
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -139,7 +143,7 @@ DMCA 通知に基づく措置では `status: "dispute_hold"` と `record_strike:
 ```bash
 # DMCA 暫定停止（dispute_hold + ストライク加算）
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -156,7 +160,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -185,7 +189,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
 ```bash
 node scripts/compliance-ops.mjs verify-chain \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}"
+  --token "${ADMIN_AUTH_TOKEN}"
 ```
 
 `OK: Admin audit hash chain verified (...)` が出力されることを確認します。失敗した場合は直ちにセキュリティインシデントとしてエスカレーションしてください。
@@ -195,7 +199,7 @@ node scripts/compliance-ops.mjs verify-chain \
 ```bash
 node scripts/compliance-ops.mjs transparency-report \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}" \
+  --token "${ADMIN_AUTH_TOKEN}" \
   --period 2026-Q4 \
   --out ./transparency-2026-Q4.md
 ```
@@ -214,7 +218,7 @@ node scripts/generate-bom.mjs --out-dir bom-out
 
 ## 6. 外部手続き・ローンチ前チェックリスト
 
-- [ ] **鍵投入**: 本番リレーへ `DELIVERY_ADMIN_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
+- [ ] **鍵投入**: 本番リレーへ `ADMIN_AUTH_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
 - [ ] **窓口開通**: 日英の法務フォームから合成データを送信し、担当者による復号・保存・ACK を確認。セキュリティ窓口は別途確認
 - [ ] **法務レビュー**: 弁護士による `/legal/terms/`・`/legal/privacy/`・`/legal/abuse/` ドラフトおよび開示請求フローの最終承認
 - [ ] **DMCA Designated Agent 登録**: 米国著作権局（US Copyright Office DMCA Directory）への登録（米国向け運用時、3年更新）

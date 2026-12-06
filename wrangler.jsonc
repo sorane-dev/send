@@ -9,7 +9,7 @@
   "routes": [{ "pattern": "send.sorane.dev", "custom_domain": true, "zone_name": "sorane.dev" }],
   "assets": {
     "directory": "./dist",
-    "run_worker_first": ["/api/*", "/healthz"],
+    "run_worker_first": ["/api/*", "/internal/admin/*", "/healthz"],
     "not_found_handling": "404-page"
   },
   "durable_objects": {

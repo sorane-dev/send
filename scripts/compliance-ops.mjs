@@ -46,9 +46,10 @@ export async function decryptAccessAuditRecords(records, privateJwk) {
   for (const rec of records) {
     let networkInfo = null;
     let decryptError = null;
-    if (rec.network_info_sealed) {
+    const sealed = rec.sealed_network_info ?? rec.network_info_sealed;
+    if (sealed) {
       try {
-        networkInfo = await openAccessNetworkInfoWithPrivateJwk(rec.network_info_sealed, privateJwk);
+        networkInfo = await openAccessNetworkInfoWithPrivateJwk(sealed, privateJwk);
       } catch (err) {
         decryptError = err instanceof Error ? err.message : String(err);
       }
@@ -59,7 +60,7 @@ export async function decryptAccessAuditRecords(records, privateJwk) {
       occurred_at_utc: typeof rec.occurred_at_ms === 'number'
         ? new Date(rec.occurred_at_ms).toISOString()
         : null,
-      action: rec.action,
+      action: rec.event_type ?? rec.action,
       actor_bucket: rec.actor_bucket ?? null,
       target_id: rec.target_id,
       network_info: networkInfo,
@@ -227,7 +228,8 @@ async function main() {
     }
     const privateJwk = JSON.parse(readFileSync(resolve(String(flags['private-key'])), 'utf8'));
     const raw = JSON.parse(readFileSync(resolve(String(flags.input)), 'utf8'));
-    const records = Array.isArray(raw) ? raw : Array.isArray(raw.records) ? raw.records : Array.isArray(raw.events) ? raw.events : [];
+    const records = Array.isArray(raw) ? raw : raw?.access_audit_records ?? raw?.records ?? raw?.events;
+    if (!Array.isArray(records)) throw new Error('Input does not contain access audit records');
     const decrypted = await decryptAccessAuditRecords(records, privateJwk);
     const jsonOut = JSON.stringify({ count: decrypted.length, records: decrypted }, null, 2) + '\n';
     if (flags.out) {
@@ -240,7 +242,7 @@ async function main() {
   }
 
   if (cmd === 'verify-chain') {
-    const raw = await loadJsonSource(flags, '/internal/admin/audit?limit=1000');
+    const raw = await loadJsonSource(flags, '/internal/admin/audit-log');
     const entries = Array.isArray(raw) ? raw : Array.isArray(raw.entries) ? raw.entries : [];
     const ok = await verifyAdminAuditChain(entries);
     if (!ok) {

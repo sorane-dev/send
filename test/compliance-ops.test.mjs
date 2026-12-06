@@ -74,13 +74,13 @@ test('compliance-ops CLI: keygen (0600), decrypt-audit, verify-chain, and transp
     writeFileSync(
       auditInPath,
       JSON.stringify({
-        records: [
+        access_audit_records: [
           {
             event_id: 'evt-cli-1',
             occurred_at_ms: 1_760_000_123_456,
-            action: 'submit',
+            event_type: 'submit',
             target_id: 'c'.repeat(64),
-            network_info_sealed: sealed,
+            sealed_network_info: sealed,
           },
         ],
       }),
@@ -93,6 +93,7 @@ test('compliance-ops CLI: keygen (0600), decrypt-audit, verify-chain, and transp
     assert.equal(statSync(auditOutPath).mode & 0o777, 0o600);
     const disclosed = JSON.parse(readFileSync(auditOutPath, 'utf8'));
     assert.equal(disclosed.count, 1);
+    assert.equal(disclosed.records[0].action, 'submit');
     assert.equal(disclosed.records[0].network_info.ip, '198.51.100.7');
     assert.equal(disclosed.records[0].network_info.port, 44310);
 
