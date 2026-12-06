@@ -423,8 +423,15 @@ test('Container createFileBlobStore supports reserveBlob, getBlobMeta, quota enf
 
     assert.equal(await fileStore.reserveBlob(id1, ownerA, 600, { maxOwnerBytes: 1000, recipients: [rec] }), 'stored');
     assert.equal(await fileStore.reserveBlob(id1, ownerA, 600, { maxOwnerBytes: 1000 }), 'duplicate');
+    assert.equal(await fileStore.reserveBlob(id1, ownerA, 999999, { maxOwnerBytes: 1000 }), 'conflict');
+    assert.equal(await fileStore.put(id1, new Uint8Array(900), ownerA, { maxOwnerBytes: 1000 }), 'conflict');
     assert.equal(await fileStore.reserveBlob(id1, ownerB, 600, { maxOwnerBytes: 1000 }), 'conflict');
     assert.equal(await fileStore.reserveBlob(id2, ownerA, 500, { maxOwnerBytes: 1000 }), 'quota');
+
+    const memStore = createMemoryBlobStore(1024 * 1024);
+    assert.equal(await memStore.reserveBlob(id1, ownerA, 1, { maxOwnerBytes: 1000 }), 'stored');
+    assert.equal(await memStore.reserveBlob(id1, ownerA, 999999, { maxOwnerBytes: 1000 }), 'conflict');
+    assert.equal(await memStore.put(id1, new Uint8Array(900), ownerA, { maxOwnerBytes: 1000 }), 'conflict');
 
     const meta = await fileStore.getBlobMeta(id1);
     assert.deepEqual(meta, { owner: ownerA, recipients: [rec], sizeBytes: 600 });

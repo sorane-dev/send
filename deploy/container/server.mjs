@@ -478,7 +478,7 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       } catch (error) {
         if (error?.code !== 'EEXIST') throw error;
         const meta = await readOwner(blobId);
-        if (meta?.owner !== owner) return 'conflict';
+        if (meta?.owner !== owner || meta?.size !== bytes.byteLength) return 'conflict';
         // Our own claim without its blob (an earlier upload stopped midway): finish it.
         const present = await readFile(safePath(blobId)).then(() => true, () => false);
         if (present) return 'duplicate';
@@ -509,7 +509,7 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       } catch (error) {
         if (error?.code !== 'EEXIST') throw error;
         const meta = await readOwner(blobId);
-        if (meta?.owner !== owner) return 'conflict';
+        if (meta?.owner !== owner || meta?.size !== sizeBytes) return 'conflict';
         return 'duplicate';
       }
       const { mine, total } = await sums(owner);
