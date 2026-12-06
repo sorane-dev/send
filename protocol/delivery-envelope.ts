@@ -11,6 +11,9 @@ import {
   coseKeyFromP256Jwk,
   decodeCborExact,
   decompressPayload,
+  deriveP256Bits,
+  exportP256Jwk,
+  generateP256KeyPair,
   encodeCbor,
   encodeHeader,
   p256JwkFromCoseKey,
@@ -65,6 +68,12 @@ import {
   type DelegationScope,
   type VerifiedActor,
 } from './agent-delegation.js';
+import {
+  COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65, generateMlDsaKey, signMlDsa65,
+  type MlDsaPublicJwk, type MlDsaPrivateJwk,
+} from './ml-dsa.js';
+export { COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65 };
+export type { MlDsaPublicJwk, MlDsaPrivateJwk };
 import { ml_kem768_x25519 } from './vendor/xwing.mjs';
 import {
   AEAD_ALG_AES_256_GCM,
@@ -170,13 +179,14 @@ export interface FnDsaJwk {
 }
 
 export type DeliveryPrivateJwk = P256Jwk | XWingJwk;
-export type DeliverySigningPublicJwk = P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk;
-export type DeliverySigningPrivateJwk = P256Jwk | SlhDsaJwk | FnDsaJwk;
+export type DeliverySigningPublicJwk = P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk;
+export type DeliverySigningPrivateJwk = P256Jwk | SlhDsaJwk | FnDsaJwk | MlDsaPrivateJwk;
 export type DeliveryEncryptionAlg = typeof ENCRYPTION_ALG_XWING | typeof ENCRYPTION_ALG_ECDH_P256;
 export type DeliverySigningAlg =
   | typeof SIGNING_ALG_ES256
   | typeof SIGNING_ALG_SLH_DSA_SHA2_128F
-  | typeof SIGNING_ALG_FN_DSA_512;
+  | typeof SIGNING_ALG_FN_DSA_512
+  | typeof SIGNING_ALG_ML_DSA_65;
 
 export interface DeliveryEnvelopeContext {
   senderDid: string;
@@ -229,15 +239,11 @@ export async function generateSigningKeyPair(
   privateJwk: DeliverySigningPrivateJwk;
 }> {
   if (alg === SIGNING_ALG_ES256) {
-    const pair = await crypto.subtle.generateKey(
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      true,
-      ['sign', 'verify'],
-    );
+    const pair = await generateP256KeyPair('ECDSA');
     const publicJwk = canonicalPublicP256Jwk(
-      (await crypto.subtle.exportKey('jwk', pair.publicKey)) as P256Jwk,
+      (await exportP256Jwk(pair.publicKey)) as P256Jwk,
     );
-    const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as P256Jwk;
+    const privateJwk = (await exportP256Jwk(pair.privateKey)) as P256Jwk;
     return {
       did: didJwkFromPublicJwk(publicJwk),
       alg: SIGNING_ALG_ES256,
@@ -257,6 +263,10 @@ export async function generateSigningKeyPair(
       publicJwk,
       privateJwk: { ...publicJwk, priv },
     };
+  }
+  if (alg === SIGNING_ALG_ML_DSA_65) {
+    const pair = await generateMlDsaKey();
+    return { ...pair, alg, did: didJwkFromPublicJwk(pair.publicJwk) };
   }
   if (alg === SIGNING_ALG_FN_DSA_512) {
     const { falcon512 } = await import('./vendor/fn-dsa.mjs');
@@ -295,16 +305,12 @@ export async function generateEncryptionKeyPair(
     };
   }
   if (alg === ENCRYPTION_ALG_ECDH_P256) {
-    const pair = await crypto.subtle.generateKey(
-      { name: 'ECDH', namedCurve: 'P-256' },
-      true,
-      ['deriveBits'],
-    );
+    const pair = await generateP256KeyPair('ECDH');
     const publicJwk = canonicalPublicP256Jwk(
-      (await crypto.subtle.exportKey('jwk', pair.publicKey)) as P256Jwk,
+      (await exportP256Jwk(pair.publicKey)) as P256Jwk,
     );
     publicJwk.kid = id;
-    const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as P256Jwk;
+    const privateJwk = (await exportP256Jwk(pair.privateKey)) as P256Jwk;
     privateJwk.kid = id;
     return { id, alg: ENCRYPTION_ALG_ECDH_P256, publicJwk, privateJwk };
   }
@@ -358,6 +364,13 @@ const COSE_SIGN1_SIGNERS: CoseSign1Signer[] = [
       const { slh_dsa_sha2_128f } = await import('./vendor/slh-dsa.mjs');
       return slh_dsa_sha2_128f.sign(toBeSigned, privBytes);
     },
+  },
+  {
+    coseAlgId: COSE_ALG_ML_DSA_65,
+    matchesPrivateKey(jwk): jwk is MlDsaPrivateJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65 && typeof jwk.priv === 'string';
+    },
+    sign: (key, message) => signMlDsa65(message, key as MlDsaPrivateJwk),
   },
   {
     coseAlgId: COSE_ALG_FN_DSA_512,
@@ -624,17 +637,9 @@ const KEM_PROVIDERS: KemProvider[] = [
         false,
         [],
       );
-      const eph = await crypto.subtle.generateKey(
-        { name: 'ECDH', namedCurve: 'P-256' },
-        true,
-        ['deriveBits'],
-      );
-      const ephPubJwk = await crypto.subtle.exportKey('jwk', eph.publicKey);
-      const sharedBits = await crypto.subtle.deriveBits(
-        { name: 'ECDH', public: recipPub },
-        eph.privateKey,
-        256,
-      );
+      const eph = await generateP256KeyPair('ECDH');
+      const ephPubJwk = await exportP256Jwk(eph.publicKey);
+      const sharedBits = await deriveP256Bits(eph.privateKey, recipPub);
       const kekRaw = await deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
       return {
         kekRaw,
@@ -663,11 +668,7 @@ const KEM_PROVIDERS: KemProvider[] = [
         false,
         [],
       );
-      const sharedBits = await crypto.subtle.deriveBits(
-        { name: 'ECDH', public: ephPubKey },
-        recipientPrivKey,
-        256,
-      );
+      const sharedBits = await deriveP256Bits(recipientPrivKey, ephPubKey);
       return deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
     },
   },
@@ -683,6 +684,7 @@ const KEM_BY_COSE_ALG = new Map<number, KemProvider>(
 function signingAlgOfPrivateJwk(jwk: DeliverySigningPrivateJwk): DeliverySigningAlg {
   if (jwk.kty === 'EC' && jwk.crv === 'P-256') return SIGNING_ALG_ES256;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) return SIGNING_ALG_SLH_DSA_SHA2_128F;
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) return SIGNING_ALG_ML_DSA_65;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) return SIGNING_ALG_FN_DSA_512;
   throw new Error('Unsupported signing private key JWK');
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65 } from '../protocol/ml-dsa.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -73,12 +74,14 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
     SIGNING_ALG_ES256,
     SIGNING_ALG_SLH_DSA_SHA2_128F,
     SIGNING_ALG_FN_DSA_512,
+    SIGNING_ALG_ML_DSA_65,
   ]);
   assert.deepEqual(schema.$defs.CoseAlgId.enum, [
     COSE_ALG_ES256,
     COSE_ALG_A256GCM,
     COSE_ALG_CHACHA20_POLY1305,
     COSE_ALG_ECDH_ES_HKDF_256,
+    COSE_ALG_ML_DSA_65,
     COSE_ALG_XWING,
     COSE_ALG_SLH_DSA_SHA2_128F,
     COSE_ALG_FN_DSA_512,

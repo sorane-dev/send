@@ -23,12 +23,12 @@
     },
     "SigningAlg": {
       "type": "string",
-      "enum": ["ES256", "SLH-DSA-SHA2-128f", "FN-DSA-512"]
+      "enum": ["ES256", "SLH-DSA-SHA2-128f", "FN-DSA-512", "ML-DSA-65"]
     },
     "CoseAlgId": {
       "type": "integer",
-      "enum": [-7, 3, 24, -29, -65537, -65538, -65539, -65540, -65541],
-      "description": "-7: ES256, 3: A256GCM, 24: ChaCha20-Poly1305, -29: ECDH-ES+HKDF-256, -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512, -65540: Camellia-256-GCM, -65541: AES256GCM+Camellia256GCM"
+      "enum": [-7, 3, 24, -29, -49, -65537, -65538, -65539, -65540, -65541],
+      "description": "-7: ES256, 3: A256GCM, 24: ChaCha20-Poly1305, -29: ECDH-ES+HKDF-256, -49: ML-DSA-65 (RFC 9964), -65537: X-Wing, -65538: SLH-DSA-SHA2-128f, -65539: FN-DSA-512, -65540: Camellia-256-GCM, -65541: AES256GCM+Camellia256GCM"
     },
     "AeadAlg": {
       "type": "string",
@@ -110,7 +110,7 @@
       "required": ["kty", "alg", "pub"],
       "properties": {
         "kty": { "const": "AKP" },
-        "alg": { "enum": ["X-Wing", "SLH-DSA-SHA2-128f", "FN-DSA-512"] },
+        "alg": { "enum": ["X-Wing", "SLH-DSA-SHA2-128f", "FN-DSA-512", "ML-DSA-65"] },
         "pub": { "type": "string", "minLength": 1 },
         "kid": { "type": "string" }
       }

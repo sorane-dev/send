@@ -20,6 +20,8 @@ import {
   type SubmissionPolicy,
 } from './delivery-verify.js';
 
+import { SIGNING_ALG_ML_DSA_65, type MlDsaPrivateJwk } from './ml-dsa.js';
+
 export type { ActorType, DelegationScope };
 export { ALL_DELEGATION_SCOPES };
 
@@ -230,8 +232,11 @@ async function signEs256CoseSign1(
   privateJwk: DelegationSigningPrivateJwk,
   kid: string,
 ): Promise<Uint8Array> {
+  if (privateJwk.kty === 'AKP' && privateJwk.alg === SIGNING_ALG_ML_DSA_65) {
+    return (await import('./delivery-envelope.js')).signCoseSign1(payload, privateJwk as MlDsaPrivateJwk, { kid });
+  }
   if (privateJwk.kty !== 'EC' || privateJwk.crv !== 'P-256') {
-    throw new Error('Default signer requires ES256 P-256 private JWK; provide custom signFn for PQC keys');
+    throw new Error('Default signer requires ES256 or ML-DSA-65; provide signFn for other keys');
   }
   const kidBytes = new TextEncoder().encode(kid);
   // Protected header: { 1 (alg): -7 (ES256), 4 (kid): kidBytes }
