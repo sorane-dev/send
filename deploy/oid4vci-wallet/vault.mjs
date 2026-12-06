@@ -61,9 +61,13 @@ export async function openIssuanceVault(directory, key) {
       const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
       decipher.setAAD(Buffer.from(`${version}:${id}`));
       decipher.setAuthTag(tag);
-      return JSON.parse(Buffer.concat([
-        decipher.update(Buffer.from(envelope.ciphertext, 'base64url')), decipher.final(),
-      ]).toString('utf8'));
+      try {
+        return JSON.parse(Buffer.concat([
+          decipher.update(Buffer.from(envelope.ciphertext, 'base64url')), decipher.final(),
+        ]).toString('utf8'));
+      } catch (cause) {
+        throw new Error('Could not authenticate encrypted wallet record', { cause });
+      }
     },
   };
 }

@@ -254,6 +254,7 @@ type SubmissionPolicy struct {
 	AllowDelegatedAgents             *bool    `json:"allow_delegated_agents,omitempty"`
 	RequireHumanCountersignForAgents *bool    `json:"require_human_countersign_for_agents,omitempty"`
 	BlockedAgentPayloadKinds         []string `json:"blocked_agent_payload_kinds,omitempty"`
+	RequirePQCEncryption             *bool    `json:"require_pqc_encryption,omitempty"`
 }
 
 type EndpointManifest struct {

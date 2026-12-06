@@ -46,7 +46,6 @@ Cloudflare deployments achieve serverless persistence without a standing RDB via
   - `delivery_envelopes` uses `envelope_id` alone as primary key, risking collisions if a CC envelope is submitted to multiple recipient buckets on the same relay (DO shards per bucket so it does not collide).
   - Hardcodes `http://${host}` and ignores `X-Forwarded-Proto: https`, breaking default `vcAudience` (`url.origin`) behind TLS-terminating proxies.
   - Missing `SIGTERM`/`SIGINT` graceful shutdown.
-  - `Dockerfile` pins `node:25-alpine` while `package.json` declares `node: "22"`, and the builder stage installs Firebase dependencies unused by the container.
 - **Rust container ([`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs), [`Dockerfile`](../../deploy/rust/Dockerfile))**:
   - `ack_blob_recipient` and `delete_blob` delete `blob_meta` without deleting the corresponding `blob_data` row.
   - `oid4vp_nonces` is never purged in `purge_expired`.
@@ -62,7 +61,7 @@ Cloudflare deployments achieve serverless persistence without a standing RDB via
 Every cloud container deployment (Node and Rust) conforms to this contract. Local SQLite/memory backends remain available only for local development and unit tests via explicit opt-in (`STORAGE_BACKEND=sqlite|memory`); cloud deployments default to `kvs`.
 
 1. **Read-Only Root Filesystem**: Containers write no persistent state to local disk (`--read-only`, no attached volumes).
-2. **Proxy & Origin Resolution**: Prefer explicit `RELAY_PUBLIC_URL`; otherwise honor `X-Forwarded-Proto` / `X-Forwarded-Host` only when `TRUST_PROXY=true`.
+2. **Proxy & Origin Resolution**: Production deployments must set an HTTPS `RELAY_PUBLIC_URL`. Signed receipts, OID4VP audiences, storage grants, and notification payloads never derive their origin from `Host`, `X-Forwarded-Host`, or `X-Forwarded-Proto`; an unconfigured local process uses its loopback listener only. Rate-limit identity uses the validated rightmost IP in `X-Forwarded-For` only when `TRUST_PROXY=true` and otherwise uses the TCP peer address; unrelated client-supplied IP headers are ignored. Enable proxy trust only when the relay is reachable exclusively through a proxy that appends or replaces `X-Forwarded-For`.
 3. **Graceful Shutdown**: On `SIGTERM` / `SIGINT`, stop accepting new connections, drain in-flight requests within the platform grace window, and close backend clients cleanly.
 4. **No Background GC Timers; Protected Maintenance Endpoint**:
    - Expiration of `challenges`, `sessions`, `nonces`, `envelopes`, and `rate_limits` is delegated to **KVS native TTL** (eliminating in-process `setInterval` / `tokio::spawn` sweepers that misbehave under scale-to-zero CPU throttling).
@@ -71,7 +70,7 @@ Every cloud container deployment (Node and Rust) conforms to this contract. Loca
    - Cluster-wide notifications rely on **Web Push / CloudEvents Webhook + `GET /inbox` polling**.
    - `GET /inbox/stream` (SSE / WebSocket) and `POST /inbox/ephemeral` default to best-effort intra-instance fanout; cross-instance live streaming and WebRTC signaling are enabled only when an optional Pub/Sub backend (e.g., Valkey / Redis) is configured.
 6. **Minimal Digest-Pinned Container Images**:
-   - Node container ([`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)): digest-pinned `node:25-alpine` (`USER node`, zero runtime npm dependencies; compatible with `package.json` Node 22+ baseline).
+   - Node container ([`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)): digest-pinned `node:26-alpine` (`USER node`, zero runtime npm dependencies; aligned with the `package.json` Node 26 LTS baseline).
    - Rust container ([`deploy/rust/Dockerfile`](../../deploy/rust/Dockerfile)): digest-pinned `debian:bookworm-slim` (`USER send`, `rustls`, `ca-certificates`); distroless/scratch static builds remain an optional hardening profile for TEE deployments.
 
 ---
@@ -169,7 +168,7 @@ To keep the protocol's one-shot COSE ceiling (`512 KiB` binary / `700 KiB` `sdd1
 ## 6. Five-Cloud Rollout Plan (In Priority Order)
 
 ### 6.1 Phase 1 (Reference Implementation): Google Cloud
-- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node `node:25-alpine` and Rust `debian:bookworm-slim` verified, deployed by immutable `@sha256:` image digest).
+- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node `node:26-alpine` and Rust `debian:bookworm-slim` verified, deployed by immutable `@sha256:` image digest).
 - **KVS**: **Cloud Firestore (Native Mode)** using a single collection `sdd_kv`.
   - Document ID: `${encodeKey(pk)}__${encodeKey(sk)}`.
   - Fields: `{ pk, sk, rev, val, expireAt? }`.

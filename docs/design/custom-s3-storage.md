@@ -20,10 +20,16 @@ The relay separately reserves ciphertext bytes, including one 16-byte AEAD tag
 per part. An empty file still has one tagged part. Account and deployment
 reservations, retention, and provider part and object limits also apply.
 
-- Set `S3_CUSTOM_STORAGE_KEY` to a secret containing a random 32-byte key encoded
-  as base64url. The relay encrypts stored credentials with that key and binds
+- Set `S3_CUSTOM_STORAGE_KEY` on Node, Worker, and Rust deployments to a secret
+  containing a random 32-byte key encoded as base64url. The relay encrypts
+  stored credentials with that key and binds
   the ciphertext to the owner and bucket ID. Rotating it requires migrating
   existing encrypted credentials.
+- Rust deployments upgrading from a build that stored `access_key_id` and
+  `secret_access_key` directly must rotate those S3 credentials and re-register
+  each profile. Legacy plaintext records fail closed with
+  `storage_credentials_migration_required`; remove them and any retained
+  backups according to the incident-response retention policy.
 - Set `S3_CUSTOM_ENDPOINTS` to a comma-separated allowlist of trusted HTTPS
   origins. External storage API redirects are rejected. Set
   `S3_CUSTOM_VERIFIED_10GB_BUCKETS` to the validated `https://endpoint/bucket`

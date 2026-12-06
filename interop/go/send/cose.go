@@ -977,6 +977,9 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 	}
 	targetKeys := xwingKeys
 	if len(targetKeys) == 0 {
+		if p := req.RecipientManifest.SubmissionPolicy; p != nil && p.RequirePQCEncryption != nil && *p.RequirePQCEncryption {
+			return nil, fmt.Errorf("%w: pqc_encryption_required", ErrUnsupportedAlg)
+		}
 		targetKeys = p256Keys
 	}
 	if len(targetKeys) == 0 {
@@ -1127,6 +1130,32 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 	recipients, ok := cborAsSlice(arr[3])
 	if !ok {
 		return nil, fmt.Errorf("%w: invalid recipients", ErrMalformedCOSE)
+	}
+
+	if p := opts.RecipientSubmissionPolicy; p != nil && p.RequirePQCEncryption != nil && *p.RequirePQCEncryption {
+		if len(recipients) == 0 {
+			return nil, fmt.Errorf("%w: pqc_encryption_required", ErrUnsupportedAlg)
+		}
+		for _, recipient := range recipients {
+			fields, ok := cborAsSlice(recipient)
+			if !ok || len(fields) != 3 {
+				return nil, ErrMalformedCOSE
+			}
+			protected, ok := cborAsBytes(fields[0])
+			if !ok {
+				return nil, ErrMalformedCOSE
+			}
+			value, err := DecodeCBORExact(protected)
+			if err != nil {
+				return nil, err
+			}
+			header, _ := cborAsMap(value)
+			algorithm, _ := cborMapGetInt(header, 1)
+			algID, _ := cborAsInt64(algorithm)
+			if algID != COSEAlgXWing {
+				return nil, fmt.Errorf("%w: pqc_encryption_required", ErrUnsupportedAlg)
+			}
+		}
 	}
 
 	encProtVal, err := DecodeCBORExact(encProtected)

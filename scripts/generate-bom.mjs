@@ -326,6 +326,14 @@ function buildVendoredPqcComponents(rootDir) {
       upstream: '@noble/post-quantum',
     },
     {
+      bomRef: 'vendor:noble-ml-dsa',
+      name: 'noble-post-quantum-ml-dsa-bundle',
+      file: 'protocol/vendor/ml-dsa.mjs',
+      typesFile: 'protocol/vendor/ml-dsa.d.mts',
+      description: 'Vendored ESM bundle of @noble/post-quantum 0.7.1, ML-DSA-65 (FIPS 204)',
+      upstream: '@noble/post-quantum, @noble/hashes, @noble/curves',
+    },
+    {
       bomRef: 'vendor:noble-fn-dsa',
       name: 'noble-post-quantum-fn-dsa-bundle',
       file: 'protocol/vendor/fn-dsa.mjs',
@@ -638,6 +646,35 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         { name: 'send:pqc-category', value: 'pqc-signature' },
         { name: 'send:agility-scope', value: 'protocol-agile' },
         { name: 'send:rust-parity', value: 'primitive-verified' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:ml-dsa-65',
+      name: 'ML-DSA-65',
+      description: 'FIPS 204 Module-Lattice-Based Digital Signature Standard with RFC 9964 seed and COSE encoding.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.3.18',
+        algorithmProperties: {
+          primitive: 'signature',
+          parameterSetIdentifier: '65',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keygen', 'sign', 'verify'],
+          nistQuantumSecurityLevel: 3,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/ml-dsa.ts', symbol: 'COSE_ALG_ML_DSA_65' },
+          { location: 'protocol/vendor/ml-dsa.mjs', symbol: 'ml_dsa65' },
+        ],
+      },
+      properties: [
+        { name: 'send:cose-alg', value: '-49' },
+        { name: 'send:standard', value: 'FIPS-204, RFC 9964' },
+        { name: 'send:pqc-category', value: 'pqc-signature' },
       ],
     },
     {
@@ -1590,6 +1627,8 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'vendor:noble-xwing',
         'vendor:noble-slh-dsa',
         'vendor:noble-fn-dsa',
+        'vendor:noble-ml-dsa',
+        'crypto:alg:ml-dsa-65',
         'crypto:alg:x-wing',
         'crypto:alg:slh-dsa-sha2-128f',
         'crypto:alg:fn-dsa-512',
@@ -1638,6 +1677,10 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     {
       ref: 'vendor:noble-slh-dsa',
       provides: ['crypto:alg:slh-dsa-sha2-128f'],
+    },
+    {
+      ref: 'vendor:noble-ml-dsa',
+      provides: ['crypto:alg:ml-dsa-65'],
     },
     {
       ref: 'vendor:noble-fn-dsa',

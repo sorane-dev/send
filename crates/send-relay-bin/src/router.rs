@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Axum HTTP/WebSocket/SSE router for soraneSend Relay.
 
+use crate::storage_credentials::StorageCredentialCipher;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,7 +24,7 @@ use send_crypto::sigv4::{S3PresignConfig, presign_s3_url, sign_s3_request_with_q
 use send_relay_core::directory::{
     is_blind_alias, normalize_alias_key, verify_oid4vp_kb_jwt_strict,
 };
-use send_relay_core::ssrf::{resolve_and_validate_https_url, validate_notification_url};
+use send_relay_core::ssrf::{SsrfError, resolve_and_validate_https_url, validate_notification_url};
 use send_relay_core::store::{
     AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobOutcome,
     CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryThreadMessage,
@@ -44,14 +45,18 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 64;
 const MAX_MULTIPART_PARTS: u32 = 10_000;
 const MAX_ACK_ITEMS: usize = 50;
 const MAX_SUCCESSION_ALIASES: usize = 64;
+const MAX_LOCAL_RATE_LIMIT_BUCKETS: usize = 50_000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -88,6 +93,8 @@ pub struct RouterOptions {
     pub rate_limit_per_min: u32,
     pub trust_proxy: bool,
     pub http_client: reqwest::Client,
+    pub custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
+    pub custom_storage_origins: HashSet<String>,
 }
 
 impl Default for RouterOptions {
@@ -108,6 +115,8 @@ impl Default for RouterOptions {
             rate_limit_per_min: 120,
             trust_proxy: false,
             http_client: default_http_client(),
+            custom_storage_cipher: None,
+            custom_storage_origins: HashSet::new(),
         }
     }
 }
@@ -206,31 +215,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
-    if trust_proxy {
-        if let Some(cf) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
+fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool, peer_ip: Option<IpAddr>) -> String {
+    if trust_proxy
+        && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(ip) = xff
+            .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return cf.to_owned();
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(rightmost) = xff.split(',').map(str::trim).rfind(|s| !s.is_empty())
-        {
-            return rightmost.to_owned();
-        }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return real_ip.to_owned();
-        }
+            .rfind(|s| !s.is_empty())
+            .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+    {
+        return ip.to_string();
     }
-    "direct".to_owned()
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "direct".to_owned())
 }
 
 async fn check_rate_limit(
@@ -258,6 +256,61 @@ async fn check_rate_limit(
         )),
         Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
     }
+}
+
+fn api_rate_limit_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if method == Method::OPTIONS || !path.starts_with("/api/delivery/v1/") {
+        return None;
+    }
+    if method == Method::GET && path == "/api/delivery/v1/challenge" {
+        return Some("challenge");
+    }
+    if method == Method::GET && path == "/api/delivery/v1/attestation" {
+        return Some("attestation");
+    }
+    if method == Method::POST && path == "/api/delivery/v1/submit" {
+        return Some("submit");
+    }
+    if method == Method::POST
+        || method == Method::PUT
+        || method == Method::PATCH
+        || method == Method::DELETE
+    {
+        return Some("write");
+    }
+    None
+}
+
+async fn api_rate_limit(
+    State(state): State<AppState>,
+    Extension(limiter): Extension<Arc<RateLimiter>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    req: HttpRequest<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(scope) = api_rate_limit_scope(req.method(), req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let ip = extract_client_ip(req.headers(), opts.trust_proxy, peer_ip);
+    if let Err(mut response) = check_rate_limit(
+        &state,
+        &limiter,
+        &opts,
+        &format!("api:{scope}:{ip}"),
+        now_ms(),
+    )
+    .await
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return response;
+    }
+    next.run(req).await
 }
 
 async fn cors_and_security_headers(req: HttpRequest<axum::body::Body>, next: Next) -> Response {
@@ -411,18 +464,10 @@ struct AttestationQuery {
 
 async fn get_attestation(
     State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
-    headers: HeaderMap,
     Query(q): Query<AttestationQuery>,
 ) -> Response {
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) =
-        check_rate_limit(&state, &limiter, &opts, &format!("attestation:{ip}"), ms).await
-    {
-        return r;
-    }
     let Some(ref provider) = opts.tee_provider else {
         return err_json(StatusCode::NOT_FOUND, "tee_attestation_not_enabled");
     };
@@ -484,6 +529,7 @@ pub struct RateLimiter {
     max_requests: u32,
     window_ms: u64,
     buckets: Arc<Mutex<HashMap<String, (u32, u64)>>>,
+    next_cleanup_ms: Arc<AtomicU64>,
 }
 
 impl RateLimiter {
@@ -492,13 +538,22 @@ impl RateLimiter {
             max_requests,
             window_ms,
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            next_cleanup_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn allow(&self, key: &str, now_ms: u64) -> bool {
         let mut guard = self.buckets.lock().unwrap();
-        if guard.len() > 10_000 {
+        if guard.len() > 10_000 && now_ms >= self.next_cleanup_ms.load(Ordering::Relaxed) {
             guard.retain(|_, (_, reset_at)| *reset_at > now_ms);
+            self.next_cleanup_ms
+                .store(now_ms.saturating_add(self.window_ms), Ordering::Relaxed);
+        }
+        if guard.len() >= MAX_LOCAL_RATE_LIMIT_BUCKETS && !guard.contains_key(key) {
+            let victim = guard.keys().next().cloned();
+            if let Some(victim) = victim {
+                guard.remove(&victim);
+            }
         }
         let entry = guard
             .entry(key.to_string())
@@ -521,26 +576,8 @@ struct ChallengeQuery {
     purpose: Option<String>,
 }
 
-async fn get_challenge(
-    State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
-    Extension(opts): Extension<Arc<RouterOptions>>,
-    headers: HeaderMap,
-    Query(q): Query<ChallengeQuery>,
-) -> Response {
+async fn get_challenge(State(state): State<AppState>, Query(q): Query<ChallengeQuery>) -> Response {
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) = check_rate_limit(
-        &state,
-        &limiter,
-        &opts,
-        &format!("challenge:{ip}:{}", q.recipient_bucket),
-        ms,
-    )
-    .await
-    {
-        return r;
-    }
     let nonce = random_hex(16);
     let exp = ms + CHALLENGE_TTL_MS;
     let scope = match q.purpose.as_deref() {
@@ -1189,6 +1226,7 @@ async fn enforce_intake_policy(
     headers: &HeaderMap,
     sender_auth: Option<&AuthContext>,
     target: &str,
+    envelopes: Option<&[(EnvelopeId, Vec<u8>)]>,
 ) -> Result<(), Response> {
     let manifest = match state.store.get_manifest(recipient_bucket).await {
         Ok(Some(m)) => m,
@@ -1198,6 +1236,53 @@ async fn enforce_intake_policy(
     let Some(policy) = manifest.submission_policy.as_ref() else {
         return Ok(());
     };
+    if policy.require_pqc_encryption == Some(true)
+        && envelopes.is_some_and(|items| {
+            items
+                .iter()
+                .any(|(_, bytes)| !send_crypto::cose::has_only_pqc_recipient_wraps(bytes))
+        })
+    {
+        let mut response = err_json(StatusCode::FORBIDDEN, "pqc_encryption_required");
+        let wants_problem = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| {
+                accept.split(',').any(|range| {
+                    let mut fields = range.split(';');
+                    fields.next().is_some_and(|mime| {
+                        mime.trim().eq_ignore_ascii_case("application/problem+json")
+                    }) && !fields.any(|parameter| {
+                        matches!(
+                            parameter
+                                .trim()
+                                .strip_prefix("q=")
+                                .and_then(|q| q.parse::<f64>().ok()),
+                            Some(0.0)
+                        )
+                    })
+                })
+            });
+        if wants_problem {
+            response = (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "type": "about:blank", "title": "Forbidden", "status": 403,
+                    "error": "pqc_encryption_required",
+                    "detail": "The signed recipient policy requires X-Wing for every key wrap.",
+                })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+        }
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept"));
+        return Err(response);
+    }
     if let Some(minimum) = policy.min_trust_level
         && intake_trust(state, headers, sender_auth).await? < Some(minimum)
     {
@@ -1323,15 +1408,81 @@ fn storage_bucket_summary(rec: &StorageBucketRecord) -> serde_json::Value {
     })
 }
 
-fn s3_config_from_bucket(rec: &StorageBucketRecord) -> S3PresignConfig {
-    S3PresignConfig {
-        endpoint: rec.endpoint.clone(),
+pub fn normalize_custom_storage_origin(raw: &str) -> Result<String, SsrfError> {
+    let url = validate_notification_url(raw)?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(SsrfError::InvalidUrl(
+            "custom storage endpoint must be an origin without a path, query, or fragment".into(),
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn is_valid_custom_bucket_name(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn s3_config_from_bucket(
+    rec: &StorageBucketRecord,
+    cipher: Option<&StorageCredentialCipher>,
+    allowed_origins: &HashSet<String>,
+) -> Result<S3PresignConfig, Response> {
+    let Some(cipher) = cipher else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "custom_storage_not_configured",
+        ));
+    };
+    let Some(encrypted) = rec.credentials.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_credentials_migration_required",
+        ));
+    };
+    let credentials = cipher
+        .decrypt(&rec.owner.to_string(), &rec.storage_id, encrypted)
+        .map_err(|_| {
+            err_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_credentials_unavailable",
+            )
+        })?;
+    let origin = normalize_custom_storage_origin(&rec.endpoint).map_err(|_| {
+        err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_endpoint_not_allowed",
+        )
+    })?;
+    if !allowed_origins.contains(&origin) {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_endpoint_not_allowed",
+        ));
+    }
+    if !is_valid_custom_bucket_name(&rec.bucket) {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_profile_invalid",
+        ));
+    }
+    Ok(S3PresignConfig {
+        endpoint: origin,
         region: rec.region.clone(),
         bucket: rec.bucket.clone(),
-        access_key_id: rec.access_key_id.clone(),
-        secret_access_key: rec.secret_access_key.clone(),
+        access_key_id: credentials.access_key_id,
+        secret_access_key: credentials.secret_access_key,
         force_path_style: rec.path_style,
-    }
+    })
 }
 
 fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
@@ -1346,6 +1497,7 @@ fn s3_key_for_blob(blob_id: &BlobId, prefix: Option<&str>) -> String {
 
 async fn resolve_s3_config(
     state: &AppState,
+    opts: &RouterOptions,
     owner: &KeyHash,
     requested_storage_id: Option<&str>,
 ) -> Result<(S3PresignConfig, Option<String>), Response> {
@@ -1357,7 +1509,14 @@ async fn resolve_s3_config(
             return Err(err_json(StatusCode::BAD_REQUEST, "invalid_storage_id"));
         }
         match state.store.get_storage_bucket(owner, raw_id).await {
-            Ok(Some(rec)) => return Ok((s3_config_from_bucket(&rec), rec.prefix)),
+            Ok(Some(rec)) => {
+                let config = s3_config_from_bucket(
+                    &rec,
+                    opts.custom_storage_cipher.as_deref(),
+                    &opts.custom_storage_origins,
+                )?;
+                return Ok((config, rec.prefix));
+            }
             Ok(None) => return Err(err_json(StatusCode::NOT_FOUND, "storage_not_found")),
             Err(_) => return Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
         }
@@ -1365,7 +1524,12 @@ async fn resolve_s3_config(
     if let Ok(buckets) = state.store.list_storage_buckets(owner).await
         && let Some(def) = buckets.into_iter().find(|b| b.is_default)
     {
-        return Ok((s3_config_from_bucket(&def), def.prefix));
+        let config = s3_config_from_bucket(
+            &def,
+            opts.custom_storage_cipher.as_deref(),
+            &opts.custom_storage_origins,
+        )?;
+        return Ok((config, def.prefix));
     }
     match &state.s3_presign {
         Some(cfg) => Ok((cfg.clone(), None)),
@@ -1376,8 +1540,34 @@ async fn resolve_s3_config(
     }
 }
 
+fn is_custom_storage_endpoint(opts: &RouterOptions, s3: &S3PresignConfig) -> bool {
+    normalize_custom_storage_origin(&s3.endpoint)
+        .is_ok_and(|origin| opts.custom_storage_origins.contains(&origin))
+}
+
+async fn s3_request_client(
+    opts: &RouterOptions,
+    s3: &S3PresignConfig,
+    request_url: &str,
+) -> Result<reqwest::Client, ()> {
+    if !is_custom_storage_endpoint(opts, s3) {
+        return Ok(opts.http_client.clone());
+    }
+    let (url, addrs) = resolve_and_validate_https_url(request_url)
+        .await
+        .map_err(|_| ())?;
+    let host = url.host_str().ok_or(())?;
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|_| ())
+}
+
 async fn s3_delete_blob_best_effort(
-    client: &reqwest::Client,
+    opts: &RouterOptions,
     s3: &S3PresignConfig,
     key: &str,
     ms: u64,
@@ -1391,6 +1581,9 @@ async fn s3_delete_blob_best_effort(
         &[],
         ms,
     ) else {
+        return;
+    };
+    let Ok(client) = s3_request_client(opts, s3, &signed.url).await else {
         return;
     };
     let mut req = client.delete(signed.url);
@@ -1458,16 +1651,18 @@ async fn post_presign_upload(
             &headers,
             Some(&auth),
             "POST:/api/delivery/v1/blobs/presign-upload",
+            None,
         )
         .await
         {
             return resp;
         }
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     if req.size_bytes == 0 || req.size_bytes > MAX_PRESIGN_BLOB_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_size_bytes");
     }
@@ -1517,6 +1712,7 @@ async fn post_presign_upload(
 async fn get_presign_download(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     Path(blob_id): Path<BlobId>,
     headers: HeaderMap,
 ) -> Response {
@@ -1536,7 +1732,7 @@ async fn get_presign_download(
     if meta.owner != caller && !meta.recipients.contains(&caller) {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &meta.owner, None).await {
+    let (s3, prefix) = match resolve_s3_config(&state, &opts, &meta.owner, None).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1647,6 +1843,7 @@ async fn post_multipart_init(
             &headers,
             Some(&auth),
             "POST:/api/delivery/v1/blobs/multipart/initiate",
+            None,
         )
         .await
         {
@@ -1663,10 +1860,11 @@ async fn post_multipart_init(
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_size_bytes");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let ms = now_ms();
     match state
         .store
@@ -1703,7 +1901,11 @@ async fn post_multipart_init(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
 
-    let mut s3_req = opts.http_client.post(&signed.url);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        let _ = state.store.delete_blob(&req.blob_id).await;
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.post(&signed.url);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -1738,6 +1940,7 @@ async fn post_multipart_init(
 async fn post_multipart_part_url(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
     Json(req): Json<MultipartPartReq>,
 ) -> Response {
@@ -1760,10 +1963,11 @@ async fn post_multipart_part_url(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
 
     let is_batch = req.parts.is_some();
     let specs: Vec<MultipartPartSpec> = match req.parts {
@@ -1870,10 +2074,11 @@ async fn post_multipart_complete(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
 
     let mut xml = String::from("<CompleteMultipartUpload>");
     for part in &req.parts {
@@ -1896,7 +2101,10 @@ async fn post_multipart_complete(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
 
-    let mut s3_req = opts.http_client.post(&signed.url).body(xml);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.post(&signed.url).body(xml);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -1944,10 +2152,11 @@ async fn post_multipart_abort(
     if meta.owner != caller {
         return err_json(StatusCode::FORBIDDEN, "forbidden");
     }
-    let (s3, prefix) = match resolve_s3_config(&state, &caller, req.storage_id.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (s3, prefix) =
+        match resolve_s3_config(&state, &opts, &caller, req.storage_id.as_deref()).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
     let mut query = BTreeMap::new();
     query.insert("uploadId".into(), req.upload_id);
     let key = s3_key_for_blob(&req.blob_id, prefix.as_deref());
@@ -1956,7 +2165,10 @@ async fn post_multipart_abort(
     else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
-    let mut s3_req = opts.http_client.delete(&signed.url);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.delete(&signed.url);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -1993,6 +2205,13 @@ struct StorageBucketCreateReq {
     is_default: bool,
     #[serde(default)]
     label: Option<String>,
+}
+
+impl Drop for StorageBucketCreateReq {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+    }
 }
 
 fn default_s3_region() -> String {
@@ -2039,8 +2258,9 @@ async fn get_storage_buckets(
 async fn post_storage_bucket(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
     headers: HeaderMap,
-    Json(req): Json<StorageBucketCreateReq>,
+    Json(mut req): Json<StorageBucketCreateReq>,
 ) -> Response {
     let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
         Ok(v) => v,
@@ -2051,17 +2271,63 @@ async fn post_storage_bucket(
     }
     let storage_id = req
         .storage_id
-        .map(|s| s.trim().to_owned())
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_owned)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("bkt_{}", random_hex(8)));
     if !is_valid_storage_id(&storage_id)
-        || req.bucket.trim().is_empty()
+        || !is_valid_custom_bucket_name(req.bucket.trim())
+        || req.region.is_empty()
+        || req.region.len() > 64
+        || !req
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || req.access_key_id.trim().is_empty()
+        || req.access_key_id.len() > 256
+        || !req
+            .access_key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b'-'))
         || req.secret_access_key.trim().is_empty()
-        || validate_notification_url(&req.endpoint).is_err()
+        || req.secret_access_key.len() > 512
+        || req
+            .label
+            .as_ref()
+            .is_some_and(|label| label.is_empty() || label.len() > 120)
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
     }
+    let Ok(endpoint) = normalize_custom_storage_origin(&req.endpoint) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
+    };
+    if !opts.custom_storage_origins.contains(&endpoint) {
+        return err_json(StatusCode::BAD_REQUEST, "storage_endpoint_not_allowed");
+    }
+    let Some(cipher) = opts.custom_storage_cipher.as_deref() else {
+        return err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "custom_storage_not_configured",
+        );
+    };
+    let credentials_result = cipher.encrypt(
+        &auth.bucket.to_string(),
+        &storage_id,
+        req.access_key_id.trim(),
+        &req.secret_access_key,
+    );
+    req.access_key_id.zeroize();
+    req.secret_access_key.zeroize();
+    let credentials = match credentials_result {
+        Ok(value) => value,
+        Err(_) => {
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_credentials_encrypt_failed",
+            );
+        }
+    };
     let Ok(existing_list) = state.store.list_storage_buckets(&auth.bucket).await else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     };
@@ -2082,15 +2348,16 @@ async fn post_storage_bucket(
     let record = StorageBucketRecord {
         storage_id,
         owner: auth.bucket,
-        endpoint: req.endpoint.trim().trim_end_matches('/').to_owned(),
+        endpoint,
         region: req.region.trim().to_owned(),
         bucket: req.bucket.trim().to_owned(),
-        prefix: req.prefix.map(|p| p.trim_matches('/').to_owned()),
+        prefix: req.prefix.take().map(|p| p.trim_matches('/').to_owned()),
         path_style: req.path_style,
-        access_key_id: req.access_key_id.trim().to_owned(),
-        secret_access_key: req.secret_access_key,
+        access_key_id: String::new(),
+        secret_access_key: String::new(),
+        credentials: Some(credentials),
         is_default: req.is_default,
-        label: req.label,
+        label: req.label.take(),
         created_at: ms,
         updated_at: ms,
     };
@@ -2284,6 +2551,7 @@ async fn put_fallback_blob(
             &headers,
             Some(&auth),
             &format!("PUT:/api/delivery/v1/blobs/{}", blob_id.0.to_hex()),
+            None,
         )
         .await
         {
@@ -2390,10 +2658,10 @@ async fn delete_fallback_blob(
     match state.store.ack_blob_recipient(&blob_id, &auth.bucket).await {
         Ok(BlobAckOutcome::Deleted) => {
             if let Some(owner) = owner_opt
-                && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+                && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
             {
                 let key = s3_key_for_blob(&blob_id, prefix.as_deref());
-                s3_delete_blob_best_effort(&opts.http_client, &s3, &key, now_ms()).await;
+                s3_delete_blob_best_effort(&opts, &s3, &key, now_ms()).await;
             }
             Json(serde_json::json!({
                 "ok": true,
@@ -2519,7 +2787,6 @@ struct SubmitJsonReq {
 
 async fn post_submit(
     State(state): State<AppState>,
-    Extension(limiter): Extension<Arc<RateLimiter>>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
     Query(query): Query<SubmitQuery>,
@@ -2621,6 +2888,7 @@ async fn post_submit(
         &headers,
         sender_auth.as_ref(),
         "POST:/api/delivery/v1/submit",
+        Some(&items),
     )
     .await
     {
@@ -2628,37 +2896,49 @@ async fn post_submit(
     }
 
     let ms = now_ms();
-    let ip = extract_client_ip(&headers, opts.trust_proxy);
-    if let Err(r) = check_rate_limit(
-        &state,
-        &limiter,
-        &opts,
-        &format!("submit:{ip}:{recipient_bucket}"),
-        ms,
-    )
-    .await
-    {
-        return r;
-    }
-    match state.store.count_inbox(&recipient_bucket).await {
-        Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
-            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
-        }
-        Ok(_) => {}
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
-    let (accepted, duplicates) = match state
-        .store
-        .put_envelopes(&recipient_bucket, items, ms)
-        .await
-    {
-        Ok(v) => v,
-        Err(StoreError::InboxQuotaExceeded) => {
-            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+    let mut pending = Vec::with_capacity(items.len());
+    let mut acknowledged = Vec::new();
+    for item in items {
+        match state
+            .store
+            .list_receipts(&item.0, Some(recipient_bucket))
+            .await
+        {
+            Ok(records)
+                if records
+                    .iter()
+                    .any(|record| record.delivery_receipt.is_some()) =>
+            {
+                acknowledged.push(item.0);
+            }
+            Ok(_) => pending.push(item),
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
         }
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let (accepted, mut duplicates) = if pending.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        match state.store.count_inbox(&recipient_bucket).await {
+            Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
+                return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+            }
+            Ok(_) => {}
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
+        match state
+            .store
+            .put_envelopes(&recipient_bucket, pending, ms)
+            .await
+        {
+            Ok(v) => v,
+            Err(StoreError::InboxQuotaExceeded) => {
+                return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+            }
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
     };
+    duplicates.extend(acknowledged);
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
     for eid in &item_ids {
@@ -2986,10 +3266,10 @@ async fn post_inbox_ack(
             {
                 blobs_deleted += 1;
                 if let Some(owner) = owner_opt
-                    && let Ok((s3, prefix)) = resolve_s3_config(&state, &owner, None).await
+                    && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
                 {
                     let key = s3_key_for_blob(bid, prefix.as_deref());
-                    s3_delete_blob_best_effort(&opts.http_client, &s3, &key, ms).await;
+                    s3_delete_blob_best_effort(&opts, &s3, &key, ms).await;
                 }
             }
         }
@@ -3307,6 +3587,7 @@ async fn post_ephemeral(
         &headers,
         Some(&auth),
         "POST:/api/delivery/v1/inbox/ephemeral",
+        None,
     )
     .await
     {
@@ -4703,6 +4984,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Router {
+    let rate_limit_state = state.clone();
     let limiter = Arc::new(RateLimiter::new(options.rate_limit_per_min.max(1), 60_000));
     let delegated_sessions = Arc::new(DelegatedSessionStore);
     let options = Arc::new(options);
@@ -4809,6 +5091,10 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_bind_alias).delete(delete_bind_alias),
         )
         .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
+        .layer(middleware::from_fn_with_state(
+            rate_limit_state,
+            api_rate_limit,
+        ))
         .layer(middleware::from_fn(cors_and_security_headers))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
@@ -4836,6 +5122,94 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    fn storage_router_options() -> RouterOptions {
+        RouterOptions {
+            custom_storage_cipher: Some(Arc::new(StorageCredentialCipher::for_tests())),
+            custom_storage_origins: ["https://s3.example.jp".into()].into_iter().collect(),
+            ..RouterOptions::default()
+        }
+    }
+
+    #[test]
+    fn custom_storage_credentials_fail_closed_without_key_or_migration() {
+        let record = StorageBucketRecord {
+            storage_id: "legacy-bucket".into(),
+            owner: KeyHash(Digest32::from_bytes([0x11; 32])),
+            endpoint: "https://s3.example.jp".into(),
+            region: "auto".into(),
+            bucket: "documents".into(),
+            prefix: None,
+            path_style: true,
+            access_key_id: "LEGACY_ACCESS".into(),
+            secret_access_key: "LEGACY_SECRET".into(),
+            credentials: None,
+            is_default: true,
+            label: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let allowed_origins = ["https://s3.example.jp".into()].into_iter().collect();
+        assert_eq!(
+            s3_config_from_bucket(&record, None, &allowed_origins)
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let cipher = StorageCredentialCipher::for_tests();
+        assert_eq!(
+            s3_config_from_bucket(&record, Some(&cipher), &allowed_origins)
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn custom_storage_origins_are_exact_https_origins() {
+        assert_eq!(
+            normalize_custom_storage_origin("https://S3.Example.JP/").unwrap(),
+            "https://s3.example.jp"
+        );
+        for rejected in [
+            "http://s3.example.jp",
+            "https://s3.example.jp/path",
+            "https://s3.example.jp/?query=1",
+            "https://user@s3.example.jp/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(normalize_custom_storage_origin(rejected).is_err());
+        }
+        assert!(is_valid_custom_bucket_name("documents-2026"));
+        for rejected in ["b", "evil.example#", "../private", "Uppercase"] {
+            assert!(!is_valid_custom_bucket_name(rejected));
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_storage_server_requests_reject_private_destinations() {
+        let opts = storage_router_options();
+        let s3 = S3PresignConfig {
+            endpoint: "https://s3.example.jp".into(),
+            region: "auto".into(),
+            bucket: "documents".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+            force_path_style: true,
+        };
+        assert!(
+            s3_request_client(&opts, &s3, "https://127.0.0.1/private")
+                .await
+                .is_err()
+        );
+        assert!(
+            s3_request_client(&opts, &s3, "https://93.184.216.34/object")
+                .await
+                .is_ok()
+        );
     }
 
     async fn auth_headers(app: &Router, kp: &Es256SigningKeyPair) -> Vec<(&'static str, String)> {
@@ -6376,7 +6750,7 @@ mod tests {
             blind_read_token: None,
             notification_hosts: Default::default(),
         };
-        let app = build_router(state);
+        let app = build_router_with_options(state, storage_router_options());
 
         let principal = Es256SigningKeyPair::generate().unwrap();
         let agent = Es256SigningKeyPair::generate().unwrap();
@@ -7662,13 +8036,17 @@ mod tests {
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-forwarded-for", "203.0.113.5, 10.0.0.1".parse().unwrap());
-        assert_eq!(extract_client_ip(&hdrs, true), "10.0.0.1");
-        assert_eq!(extract_client_ip(&hdrs, false), "direct");
+        let peer: IpAddr = "192.0.2.9".parse().unwrap();
+        assert_eq!(extract_client_ip(&hdrs, true, Some(peer)), "10.0.0.1");
+        assert_eq!(extract_client_ip(&hdrs, false, Some(peer)), "192.0.2.9");
         hdrs.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
-        assert_eq!(extract_client_ip(&hdrs, true), "198.51.100.7");
+        assert_eq!(extract_client_ip(&hdrs, true, Some(peer)), "10.0.0.1");
         let mut real_ip_hdrs = HeaderMap::new();
         real_ip_hdrs.insert("x-real-ip", "198.51.100.8".parse().unwrap());
-        assert_eq!(extract_client_ip(&real_ip_hdrs, true), "198.51.100.8");
+        assert_eq!(
+            extract_client_ip(&real_ip_hdrs, true, Some(peer)),
+            "192.0.2.9"
+        );
 
         assert_eq!(
             next_thread_status(
@@ -7710,7 +8088,7 @@ mod tests {
             blind_read_token: None,
             notification_hosts: HashSet::new(),
         };
-        let app = build_router(state);
+        let app = build_router_with_options(state, storage_router_options());
 
         // Receipt issuer endpoint + CORS preflight
         let (st_ri, ri_json) = call_json(
@@ -8031,14 +8409,29 @@ mod tests {
             "198.51.100.1, 203.0.113.20".parse().unwrap(),
         );
         h.insert("x-real-ip", "203.0.113.30".parse().unwrap());
-        assert_eq!(extract_client_ip(&h, false), "direct");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.10");
+        let peer: IpAddr = "192.0.2.40".parse().unwrap();
+        assert_eq!(extract_client_ip(&h, false, Some(peer)), "192.0.2.40");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "203.0.113.20");
         h.remove("cf-connecting-ip");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.20");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "203.0.113.20");
+        h.insert(
+            "x-forwarded-for",
+            "198.51.100.1, attacker-controlled".parse().unwrap(),
+        );
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "192.0.2.40");
         h.remove("x-forwarded-for");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.30");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "192.0.2.40");
         h.remove("x-real-ip");
-        assert_eq!(extract_client_ip(&h, true), "direct");
+        assert_eq!(extract_client_ip(&h, true, None), "direct");
+
+        let bounded_limiter = RateLimiter::new(1, 60_000);
+        for i in 0..(MAX_LOCAL_RATE_LIMIT_BUCKETS + 100) {
+            assert!(bounded_limiter.allow(&format!("client-{i}"), 1_000));
+        }
+        assert!(
+            bounded_limiter.buckets.lock().unwrap().len() <= MAX_LOCAL_RATE_LIMIT_BUCKETS,
+            "local rate-limit buckets must remain bounded within a live window"
+        );
 
         // 2. Maintenance not configured (503) & attestation disabled (404) & receipt-issuer (200)
         let store_plain = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
@@ -8162,7 +8555,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=short")
-                .header("cf-connecting-ip", "198.51.100.9")
+                .header("x-forwarded-for", "198.51.100.9")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8176,7 +8569,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=valid_nonce_abc1")
-                .header("cf-connecting-ip", "203.0.113.50")
+                .header("x-forwarded-for", "203.0.113.50")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8187,7 +8580,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=valid_nonce_abc2")
-                .header("cf-connecting-ip", "203.0.113.50")
+                .header("x-forwarded-for", "203.0.113.50")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8232,7 +8625,7 @@ mod tests {
                 .uri(format!(
                     "/api/delivery/v1/challenge?recipient_bucket={rec_b}"
                 ))
-                .header("x-real-ip", "203.0.113.61")
+                .header("x-forwarded-for", "203.0.113.61")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8247,7 +8640,7 @@ mod tests {
                 .uri("/api/delivery/v1/submit")
                 .header("content-type", "application/cose")
                 .header("x-delivery-recipient-bucket", rec_b.to_string())
-                .header("cf-connecting-ip", "203.0.113.70")
+                .header("x-forwarded-for", "203.0.113.70")
                 .body(Body::from(b"cose-bytes-1".to_vec()))
                 .unwrap(),
         )
@@ -8260,13 +8653,30 @@ mod tests {
                 .uri("/api/delivery/v1/submit")
                 .header("content-type", "application/cose")
                 .header("x-delivery-recipient-bucket", rec_b.to_string())
-                .header("cf-connecting-ip", "203.0.113.70")
+                .header("x-forwarded-for", "203.0.113.70")
                 .body(Body::from(b"cose-bytes-2".to_vec()))
                 .unwrap(),
         )
         .await;
         assert_eq!(st_s2, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(s2["error"], "rate_limit_exceeded");
+
+        // Rate limiting runs before JSON extraction and signature verification on other writes.
+        let manifest_path = format!("/api/delivery/v1/manifests/{rec_b}");
+        let malformed_manifest = || {
+            Request::builder()
+                .method("PUT")
+                .uri(&manifest_path)
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.80")
+                .body(Body::from("{"))
+                .unwrap()
+        };
+        let first = rep1.clone().oneshot(malformed_manifest()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+        let second = rep2.clone().oneshot(malformed_manifest()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second.headers().get(header::RETRY_AFTER).unwrap(), "60");
     }
 
     #[tokio::test]
@@ -9453,16 +9863,19 @@ mod tests {
     async fn storage_buckets_full_crud_and_s3_resolution() {
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
         let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
-        let app = build_router(AppState {
-            store,
-            stream_hub: StreamHub::new(),
-            relay_key,
-            s3_presign: None,
-            max_blob_bytes_per_key: 1024 * 1024,
-            relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
-            blind_read_token: None,
-            notification_hosts: HashSet::new(),
-        });
+        let app = build_router_with_options(
+            AppState {
+                store: store.clone(),
+                stream_hub: StreamHub::new(),
+                relay_key,
+                s3_presign: None,
+                max_blob_bytes_per_key: 1024 * 1024,
+                relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
+                blind_read_token: None,
+                notification_hosts: HashSet::new(),
+            },
+            storage_router_options(),
+        );
 
         let alice = Es256SigningKeyPair::generate().unwrap();
         let bob = Es256SigningKeyPair::generate().unwrap();
@@ -9519,7 +9932,7 @@ mod tests {
                     serde_json::json!({
                         "storage_id": "bkt-bad",
                         "endpoint": "http://127.0.0.1:9000",
-                        "bucket": "b",
+                        "bucket": "valid-bucket",
                         "access_key_id": "ak",
                         "secret_access_key": "sk"
                     })
@@ -9529,6 +9942,29 @@ mod tests {
         )
         .await;
         assert_eq!(st_bad_prof, StatusCode::BAD_REQUEST);
+
+        let (st_unlisted, unlisted) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/storage/buckets")
+                .header("authorization", format!("Bearer {tok_a}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "storage_id": "bkt-unlisted",
+                        "endpoint": "https://unlisted.example.jp",
+                        "bucket": "valid-bucket",
+                        "access_key_id": "ak",
+                        "secret_access_key": "sk"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unlisted, StatusCode::BAD_REQUEST);
+        assert_eq!(unlisted["error"], "storage_endpoint_not_allowed");
 
         // 3. Create bkt-1 (default) then bkt-2 (default switches)
         for (sid, prefix) in [("bkt-1", "/pfx1/"), ("bkt-2", "/pfx2/")] {
@@ -9558,6 +9994,18 @@ mod tests {
             assert_eq!(st, StatusCode::CREATED);
             assert!(j["bucket"].get("secret_access_key").is_none());
         }
+
+        let alice_bucket = key_hash_from_did(&alice.did).unwrap();
+        let persisted = store
+            .get_storage_bucket(&alice_bucket, "bkt-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(persisted.access_key_id.is_empty());
+        assert!(persisted.secret_access_key.is_empty());
+        let encrypted = persisted.credentials.as_deref().unwrap();
+        assert!(!encrypted.contains("AK_TEST"));
+        assert!(!encrypted.contains("NEVER_EXPOSE"));
 
         // GET /storage/buckets lists both & default_id == bkt-2
         let (st_list, list_j) = call_json(

@@ -68,7 +68,7 @@ test('SBOM covers npm, Cargo workspace & crates, vendored PQC bundles, and diges
 
   // Digest-pinned container base images
   const containers = sbom.components.filter((c) => c.type === 'container');
-  assert.equal(containers.length, 3, 'expected node:22-alpine, rust:1.89-bookworm, debian:bookworm-slim');
+  assert.equal(containers.length, 3, 'expected node:26-alpine, rust:1.89-bookworm, debian:bookworm-slim');
   for (const c of containers) {
     assert.equal(c.hashes?.[0]?.alg, 'SHA-256', `container ${c['bom-ref']} must carry SHA-256 digest`);
   }

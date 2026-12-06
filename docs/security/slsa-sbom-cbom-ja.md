@@ -56,7 +56,7 @@ flowchart LR
 ## 2. SBOM（Software Bill of Materials）の整備
 
 ### 2.1 生成対象とフォーマット
-[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) は外部ネットワーク依存ゼロの Node.js 22 スクリプトとして、**OWASP CycloneDX 1.6 JSON Schema** に厳密準拠した 3 ファイルを決定論的に生成する。
+[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) は外部ネットワーク依存ゼロの Node.js 26 LTS スクリプトとして、**OWASP CycloneDX 1.6 JSON Schema** に厳密準拠した 3 ファイルを決定論的に生成する。
 
 | 生成ファイル | 用途 | 収録範囲 |
 | :--- | :--- | :--- |

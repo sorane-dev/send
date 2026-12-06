@@ -146,7 +146,7 @@ The charts track first-party implementation and test code size across stacks and
 
 ## Local development
 
-Use Node.js 22.
+Use Node.js 26 LTS.
 
 ```sh
 npm ci
@@ -218,7 +218,9 @@ data require a separate cutover.
 
 Build the product and developer pages with `npm run build:site`. The build
 renders the API reference from the checked-in OpenAPI and publishes both
-schema files alongside it. The published OpenAPI points to the local relay.
+schema files alongside it. The [API catalog](https://send.sorane.dev/.well-known/api-catalog)
+links to the OpenAPI (public evaluation and local endpoints), protocol schema,
+and developer guides.
 To deploy the site to the configured Cloudflare account,
 build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
 available.
@@ -302,7 +304,7 @@ bounds DEFLATE expansion at 64 MiB and applies a 200× ratio cap with a 1 MiB
 allowance for small messages.
 
 The release uses Workers Builds on `sorane-dev/send`'s `main` branch. The Worker
-runs the Node.js 22 tests, type-check and site build before Wrangler deploys.
+runs the Node.js 26 LTS tests, type-check and site build before Wrangler deploys.
 For pull requests, Workers Builds generates the site and runs a Wrangler
 dry run so branch checks can validate packaging without provisioning preview
 storage.
@@ -429,6 +431,26 @@ and [did-management-and-social-graph.md](docs/design/did-management-and-social-g
   npm run send:mcp -- --profile triage-bot
   ```
 - **Agent Skills (`skills/`)**: [`sorane-send-operator`](skills/sorane-send-operator/SKILL.md), [`sorane-send-intake-triage`](skills/sorane-send-intake-triage/SKILL.md), [`sorane-send-oid4vp-verifier`](skills/sorane-send-oid4vp-verifier/SKILL.md), [`sorane-send-evidence-auditor`](skills/sorane-send-evidence-auditor/SKILL.md), [`sorane-send-delegation-admin`](skills/sorane-send-delegation-admin/SKILL.md), [`sorane-send-a2a-bridge`](skills/sorane-send-a2a-bridge/SKILL.md), and [`sorane-send-bcp-ops`](skills/sorane-send-bcp-ops/SKILL.md).
+
+## Evaluate agent-to-agent messaging
+
+- Discover the relay and developer guides through the [API catalog](https://send.sorane.dev/.well-known/api-catalog).
+- Use `send_resolve_recipient` with `payload_kind` and `require_pqc: true` to check
+  the selected KEM, delegation limits, and approval requirements. Carry the
+  PQC requirement to `send_create_draft`. Reusing the draft ID retries the same
+  ciphertext. Recipient operators can publish a signed PQC-required policy
+  with `principal init --require-pqc`.
+- Run the synthetic employment exchange over an actual loopback A2A endpoint
+  with `npm run build && node --test test/employment-a2a.test.mjs`.
+  The [A2A extension and operator setup](docs/design/send-cose-a2a-v1.md)
+  cover the standalone listener, task lifecycle, and encrypted receipts.
+- Build the installable stdio MCP package with `npm run pack:mcp`. Install its
+  tarball from `artifacts/` and configure the client to invoke
+  `send-mcp --profile <name>`. For the OAuth-protected HTTP transport, see
+  the [HTTP setup](docs/design/mcp-http.md).
+- TypeScript supports `--signing-alg ML-DSA-65` for test principal/agent
+  profiles, including RFC 9964 COSE signing and verification. Use compatible
+  clients and relays for these profiles.
 
 ## Supply Chain Security (SBOM / CBOM / SLSA L3)
 
