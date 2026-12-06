@@ -6,9 +6,9 @@ import { httpsTransport, randomToken } from './wallet.mjs';
 import { prepareMdocPresentation, readerCertificates } from './presentation.mjs';
 import { openIssuanceVault } from './vault.mjs';
 
-const [configFile, receiptId, requestFile, ...extra] = process.argv.slice(2);
-if (!configFile || !receiptId || !requestFile || extra.length) {
-  throw new Error('Usage: node present-cli.mjs /path/to/wallet-config.json receipt-id /path/to/request-link.txt');
+const [configFile, receiptId, requestFile, fallback, ...extra] = process.argv.slice(2);
+if (!configFile || !receiptId || !requestFile || extra.length || (fallback && fallback !== '--offline-fallback')) {
+  throw new Error('Usage: node present-cli.mjs /path/to/wallet-config.json receipt-id /path/to/request-link.txt [--offline-fallback]');
 }
 const config = JSON.parse(await readFile(configFile, 'utf8'));
 const path = (name) => resolve(dirname(configFile), config[name]);
@@ -52,6 +52,7 @@ const server = createServer({ key, cert, requestTimeout: 20_000, headersTimeout:
       try {
         presentation = await prepareMdocPresentation({
           link: link.trim(), record, verifierOrigin: config.verifierOrigin, readerRoots, issuerRoots,
+          vault, offlineFallback: fallback === '--offline-fallback',
           transport: httpsTransport({ ca }),
         });
         state = 'confirming';
@@ -62,11 +63,13 @@ const server = createServer({ key, cert, requestTimeout: 20_000, headersTimeout:
     if (state === 'rejected') return page(400, 'Request rejected', '<p>Send Wallet could not validate the presentation request.</p>');
     if (state !== 'confirming') return page(404, 'Page unavailable');
     const disclosure = presentation.disclosure;
+    const renewal = presentation.renewalSuggested ? '<p>Obtain a new credential from the issuer before the next presentation.</p>' : '';
+    const reuse = presentation.reusing ? '<p>This credential was used before. Sharing it again can link the presentations.</p>' : '';
     const details = disclosure?.map(({ docType, claims }) =>
       `<h2>${escape(docType)}</h2>${claims.length ? `<ul>${claims.map(([ns, name]) =>
         `<li>${escape(ns)} / ${escape(name)}</li>`).join('')}</ul>` : '<p>No attributes requested.</p>'}`).join('') ?? '';
     return page(200, disclosure ? 'Share credential' : 'No matching credential',
-      `<p>Verifier: ${escape(config.verifierOrigin)}</p>${details}<form method="post" action="${launch}/decline">` +
+      `<p>Verifier: ${escape(config.verifierOrigin)}</p>${renewal}${reuse}${details}<form method="post" action="${launch}/decline">` +
       (disclosure ? `<button formaction="${launch}/approve">Share</button>` : '') +
       `<button>${disclosure ? 'Decline' : 'Return to Verifier'}</button></form>`);
   }

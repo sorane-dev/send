@@ -236,7 +236,7 @@ function deviceResponse({ issuerSigned, holder, claims }, transcript, docType) {
 
 /** Prepare a response for a trusted Reader and an explicitly selected vault record. */
 export async function prepareMdocPresentation({
-  link, verifierOrigin, readerRoots, issuerRoots, record, transport = httpsTransport(),
+  link, verifierOrigin, readerRoots, issuerRoots, record, vault, offlineFallback = false, transport = httpsTransport(),
 }) {
   const origin = new URL(verifierOrigin).origin;
   if (origin !== verifierOrigin) throw new Error('Configure an exact HTTPS Verifier origin');
@@ -245,15 +245,26 @@ export async function prepareMdocPresentation({
   if (responseUri.search) throw new Error('Invalid OID4VP response_uri');
   const encryption = await responseEncryption(request.client_metadata);
   const entries = record?.credentials;
-  if (!Array.isArray(entries) || !entries.length || entries.length > 16 || typeof record.docType !== 'string') {
+  if (!Array.isArray(entries) || !entries.length || entries.length > 32 || typeof record.docType !== 'string') {
     throw new Error('Invalid mdoc vault record');
   }
+  const policy = record.reusePolicy;
+  if (policy && !['once_only', 'limited_time'].includes(policy.method)) throw new Error('Unknown stored reuse policy');
+  const onceOnly = policy?.method === 'once_only';
+  if (onceOnly && (!vault?.isUsed || !vault?.reserveOnce)) throw new Error('Once-only credentials require a persistent vault ledger');
   const candidates = [];
+  const previouslyUsed = [];
   for (const entry of entries) {
     const encoded = bytes(entry.credential);
     const holder = createPrivateKey(entry.holderKey);
     const holderJwk = holder.export({ format: 'jwk' });
-    const verified = await verifyIssuedMdoc(encoded, record.docType, issuerRoots, seconds());
+    let verified;
+    try {
+      verified = await verifyIssuedMdoc(encoded, record.docType, issuerRoots, seconds());
+    } catch (error) {
+      if (policy && error.message === 'mdoc expired') continue;
+      throw error;
+    }
     if (await jwkThumbprintSha256(verified.device_key_jwk) !== await jwkThumbprintSha256(holderJwk)) {
       throw new Error('Vault holder key does not match the credential');
     }
@@ -263,15 +274,28 @@ export async function prepareMdocPresentation({
       return root;
     }));
     const issuerSigned = decodeMdocCborExact(encoded);
-    candidates.push({ issuerSigned, holder, items: mdocItems(issuerSigned), aki: mdocAuthorityKeyIdentifier(issuerRoot) });
+    const candidate = {
+      issuerSigned, holder, items: mdocItems(issuerSigned), aki: mdocAuthorityKeyIdentifier(issuerRoot),
+      credential: entry.credential, validUntil: Date.parse(verified.valid_until),
+    };
+    if (onceOnly && await vault.isUsed(entry.credential)) previouslyUsed.push(candidate);
+    else candidates.push(candidate);
   }
-  const selected = selectCredentials(request.dcql_query, record, candidates);
+  const reusing = onceOnly && offlineFallback && !candidates.length && previouslyUsed.length > 0;
+  const selected = selectCredentials(request.dcql_query, record, reusing ? previouslyUsed : candidates);
+  const reserved = new Map(Array.from(selected?.values() ?? [], (item) => [item.credential, item]));
+  const remaining = candidates.length - (reusing ? 0 : reserved.size);
+  const renewalSuggested = onceOnly ? remaining <= policy.renewBelow :
+    policy?.method === 'limited_time' && (!candidates.length ||
+      candidates.every((item) => item.validUntil - Date.now() <= policy.renewBefore * 1000));
   const disclosure = selected && Array.from(selected, ([id, item]) => ({
     id, docType: record.docType, claims: item.claims.map(({ namespace, name }) => [namespace, name]),
   }));
   let used = false;
   return {
     disclosure,
+    reusing,
+    renewalSuggested,
     async submit(approved) {
       if (typeof approved !== 'boolean' || used || (request.exp !== undefined && request.exp <= seconds())) {
         throw new Error('Invalid, expired or already used confirmation');
@@ -281,6 +305,11 @@ export async function prepareMdocPresentation({
       if (!approved || !selected) {
         payload.error = 'access_denied';
       } else {
+        if ([...reserved.values()].some((item) => item.validUntil <= Date.now())) throw new Error('Credential expired before approval');
+        if (onceOnly && !reusing) {
+          // Complete durable reservation before any of the selected credentials leave the Wallet.
+          for (const credential of reserved.keys()) await vault.reserveOnce(credential);
+        }
         const transcript = await buildOid4vpRedirectTranscript(request.client_id, request.nonce, encryption.key, responseUri.href);
         const entries = [];
         for (const [id, item] of selected) entries.push([id, [deviceResponse(item, transcript, record.docType)]]);
