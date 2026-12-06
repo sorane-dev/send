@@ -152,7 +152,7 @@ Node 版と Rust 版で 1 バイトの差異もなく同一 KVS を読み書き�
 | **Replay Nonce / `jti`** | `nonce#<scope>#<sha256_hex>` | `_` | `{ "used": true }` | 発行 + 5 分（`exp + skew`） |
 | **Inbox 重複排除** | `envid#<bucket>#<envelope_id>` | `_` | `{ "received_at": number, "sk": "<ts16>#<envelope_id>" }` | `received_at + 30d` |
 | **Inbox 時系列** | `inbox#<bucket>` | `<ts16>#<envelope_id>` | `{ "envelope_id", "recipient_bucket", "received_at", "format": "sdd1"\|"cose_b64u", "inline"?: string, "storage_key"?: string, "byte_length": number }` | `received_at + 30d` |
-| **Inbox 件数** | `inbox_cnt#<bucket>` | `_` | `{ "count": number }`（上限 256 / 1000） | 最終更新 + 30d |
+| **Inbox 件数** | `inbox_cnt#<bucket>` | `_` | `{ "count": number }`（上限 256 / 1000；未検証送信者の 64/256 スロット制限を Memory / KVS / SQLite / DO 全ストアで強制、PR #97） | 最終更新 + 30d |
 | **Receipt** | `rcpt#<envelope_id>` | `_` | `DeliveryReceiptRecord` | 任意（既定なし or 運用ポリシー） |
 | **Notification 購読** | `notif#<bucket>` | `<subscription_id>` | `NotificationSubscriptionRecord`（最大 8 件） | なし |
 | **Blob メタデータ** | `blob#<blob_id>` | `_` | `{ "owner", "recipients": string[], "size_bytes", "storage_id"?, "multipart_part_bytes"?, "expires_at"?, "object_key" }` | `expires_at`（実体削除はメンテ/Lifecycle 併用） |
@@ -164,6 +164,7 @@ Node 版と Rust 版で 1 バイトの差異もなく同一 KVS を読み書き�
 | **Thread Msg 重複排除** | `tmsgid#<thread_id>#<message_id>` | `_` | `{ "created_at": number }` | なし |
 | **Thread 参加者逆引き** | `pthr#<bucket>` | `<thread_id>` | `DeliveryThreadRecord`（取得後 `updated_at DESC` 整列） | なし |
 | **Rate Limit** | `rl#<client_hash>#<window_min>` | `_` | `{ "count": number }` | ウィンドウ終了 + 60 秒 |
+| **Compliance Store（PR #92）** | `comp_susp#all`, `comp_strike#<key_hash>`, `comp_hold#all`, `comp_pres#<kind>#<id>`, `comp_audit_t#<target>`, `comp_audit_a#<actor>`, `comp_admin#head`/`chain`, `comp_abuse#all` | `<kind>#<id>` / `<ts16>#...` / `<seq>` | 凍結・テイクダウン・Legal Hold・保全証拠・暗号化アクセス証跡・CAS 連鎖管理者監査ログ・検証済み E2EE 通報 | 項目別 TTL（アクセス証跡は既定 90 日） |
 | **Relay 署名鍵（任意）** | `sys#receipt_signing_key` | `_` | 暗号化または平文 `RelaySigningKeyPair`（Secret Manager 優先） | なし |
 
 > **CC 封筒のバケット独立性**: Inbox 重複排除キーを `envid#<bucket>#<envelope_id>` とバケット単位に分離することで、同一 `COSE_Encrypt` 封筒を同一リレー上の複数受信者（CC）へ投入するケースでも衝突しない。

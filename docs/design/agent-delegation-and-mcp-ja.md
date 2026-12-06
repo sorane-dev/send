@@ -398,7 +398,7 @@ AI エージェントが直接シェル経由で CLI を叩く構成では、エ
 2. **委任スコープ連動の動的ツール公開**: 起動時に読み込んだ `AgentDelegationCredential` の `scopes` および `constraints` を解釈し、許可されていないツール（例：`inbox:read` のみのエージェントに対する `send_deliver_document` や `send_ack_envelope`）は **`tools/list` に公開しない**。
 3. **決定論的な強制監査ログ**: LLM のプロンプト遵守に頼らず、MCP Server 側が全ツール実行（およびポリシー拒否）のたびに自動で `OrgOpenAuditEntry` v2 へ署名追記する。
 
-### 6.2 MCP Tools カタログ（実装済み 13 ツール：`mcp/server.ts`）
+### 6.2 MCP Tools カタログ（実装済み 19 ツール：`mcp/server.ts` 13 種＋`mcp/roster-tools.ts` 6 種）
 
 | ツール名 | 必要スコープ | 入力概要 | 出力・安全動作 |
 | :--- | :--- | :--- | :--- |
@@ -407,14 +407,15 @@ AI エージェントが直接シェル経由で CLI を叩く構成では、エ
 | `send_list_inbox` | `inbox:read` | `{ since? }` | 未読封筒メタデータ配列（`envelope_id`, `received_at`）。**本文は含めない** |
 | `send_open_envelope` | `inbox:read` | `{ envelope_id, task_id? }` | 復号済みペイロード（`untrusted_external_content: true` マーキング付き）、`verified_actor`、`oid4vp_triage`。`OrgOpenAuditEntry` v2 を強制追記 |
 | `send_create_draft` | `envelope:draft` | `{ recipient_did, recipient_alias?, doc_id?, kind, text?, filename?, blob_ref?, document_markdown?, task_id? }` | 文書内宛先と解決結果の突合検証・`allowed_recipients` 検証を実施し、`draft_id`・`doc_sha256`・`requires_human_approval` を返却（送信なし） |
-| `send_deliver_document` | `envelope:send` | `{ draft_id, approval?, task_id? }` | `constraints`（宛先・種別・サイズ・HITL 要件）を厳格検査。違反時はブロック。通過時は送信＋`SubmissionReceiptCredential` 返却＋監査追記 |
+| `send_deliver_document` | `envelope:send` | `{ draft_id, approval?, task_id? }` | `constraints`（宛先・種別・サイズ・HITL 要件および算出文書ハッシュ照合）を厳格検査。違反時はブロック。通過時は送信＋`SubmissionReceiptCredential` 返却＋監査追記 |
 | `send_ack_envelope` | `inbox:ack` | `{ envelope_id, blob_ids?, doc_sha256?, sender_did?, issue_agent_receipt?, task_id? }` | 冪等 ACK ＋ 代理 `RecipientReceiptCredential`（`receipt_level: "agent_intake"`）発行 ＋ 監査追記 |
-| `send_verify_evidence` | なし（Read-Only） | `{ delegation_vc?, receipt_vc?, expected_receipt_issuer?, approval_attestation?, expected_principal_did?, expected_recipient_did?, expected_doc_sha256?, expected_delegation_digest?, audit_entries? }` | 委任 VC・送達証跡 VC・`ApprovalAttestation`・監査チェーンの暗号学的検証結果 |
+| `send_verify_evidence` | なし（Read-Only） | `{ delegation_vc?, receipt_vc?, expected_receipt_issuer?, approval_attestation?, expected_principal_did?, expected_recipient_did?, expected_doc_sha256?, expected_delegation_digest?, audit_entries? }` | 委任 VC・送達証跡 VC・`ApprovalAttestation`・監査チェーンの暗号学的検証結果（再委任時の親 `min_manifest_seq` 下限継承を検証） |
 | `send_export_audit_bundle` | `inbox:read` | `{ envelope_id? }` | `AgentDelegationCredential`・リレー 3 層証跡 VC・ローカル署名付き監査チェーンの検証済み証跡バンドルを出力 |
-| `send_create_oid4vp_request` | `oid4vp:request` | `{ expected_holder_did, doc_type, query_id?, claims, client_id, expected_origin, ... }` | 署名付き OpenID4VP Verifier セッションおよび JAR リクエスト生成（DCQL 最小化・個人番号法定ガード・JWE 秘密鍵隔離） |
-| `send_verify_oid4vp_response` | `oid4vp:verify` | `{ session_id, jwe_response? \| device_response_b64u?, ... }` | JWE 復号・`x5chain` PKIX 検証・`SessionTranscript` / `DeviceAuth` 検証・1 回消費・個人番号 `pii-vault` 隔離 |
+| `send_create_oid4vp_request` | `oid4vp:request` | `{ expected_holder_did, doc_type, query_id?, claims, client_id, expected_origin, ... }` | 署名付き OpenID4VP Verifier セッションおよび JAR リクエスト生成（DCQL 最小化・個人番号法定ガード・JWE 秘密鍵隔離・`ML-DSA-65` JAR 対応） |
+| `send_verify_oid4vp_response` | `oid4vp:verify` | `{ envelope_id, session_id, jwe_response? \| device_response_b64u?, ... }` | **開封済み `envelope_id` 必須（PR #95）**。JWE 復号・`x5chain` PKIX 検証・`SessionTranscript` / `DeviceAuth` 検証・1 回消費・個人番号 `pii-vault` 隔離 |
 | `send_upload_blob` | `blob:upload` | `{ file_path, recipient_dids, storage_id?, task_id? }` | サンドボックス内ファイルのチャンク AEAD 暗号化・ストリーミング S3 アップロード（`DeliveryBlobRef` 返却） |
-| `send_download_blob` | `blob:download` | `{ blob_ref, doc_id, output_path, task_id? }` | 復号・二重ハッシュ検証しつつサンドボックス内 `output_path` へ安全保存 |
+| `send_download_blob` | `blob:download` | `{ blob_ref, doc_id, output_path, task_id? }` | 復号・二重ハッシュ検証・上限付きストリーミング＋タイムアウト（PR #95）・外部 `blob_url` の呼出元偽装 `sender_did` 検疫バイパス遮断（PR #68）のうえサンドボックス内へ安全保存 |
+| `roster_*`（6 ツール） | `roster:*` | `roster_draft_form` / `roster_summarize` / `roster_triage_entries` / `roster_reconcile_subject` / `roster_draft_vc_batch` / `roster_commit_draft` | 名簿調製・要約・表記揺れトリアージ・`send-identity-match` 突合・VC バッチ下書き・HITL 承認済みコミット（詳細は [roster-management-ja.md](roster-management-ja.md#62-実装済み-mcp-ツール群mcproster-toolsts)） |
 
 ### 6.3 MCP Resources（実装済み 3 種：`mcp/server.ts`）
 - **実装済み Resources**:
@@ -425,8 +426,8 @@ AI エージェントが直接シェル経由で CLI を叩く構成では、エ
   - `send://inbox/unread`（WebSocket 連動の未読通知リソース）、`send://threads/active` およびスレッド系 MCP ツール（`thread:read` / `thread:post:<kind>` はリレー API 実装済み）。
 
 ### 6.4 実装戦略（TypeScript 先行 vs Rust 統合）
-- **TypeScript 実装（`mcp/`）**: [`protocol/`](../../protocol/) の全機能（X-Wing + P-256、SLH-DSA / FN-DSA、S3 Presign / Chunked AEAD、OID4VP/mDOC、Git/Drive Drop、`AliasVaultStore`）を再利用し、ゼロ依存 stdio MCP サーバー（`npm run send:mcp`）と CLI（`npm run send:cli`）を提供済み。
-- **Rust 実装（`crates/send-client`）**: シングルバイナリ CLI として委任発行・検証・監査チェーン検証・OID4VP 検証・S3 マルチパートを実装済み。
+- **TypeScript 実装（`mcp/`）**: [`protocol/`](../../protocol/) の全機能（X-Wing + P-256、`ML-DSA-65` / `SLH-DSA` / `FN-DSA` エージェント DID（PR #100）、S3 Presign / Chunked AEAD、OID4VP/mDOC、Git/Drive Drop、`AliasVaultStore`）を再利用し、ゼロ依存 stdio MCP サーバー（`npm run send:mcp`）、OAuth 保護 HTTP 転送（[mcp-http.md](mcp-http.md)）、および CLI（`npm run send:cli`）を提供済み。
+- **Rust 実装（`crates/send-client`）**: シングルバイナリ CLI として委任発行・検証・監査チェーン検証・OID4VP 検証・S3 マルチパート・オフライン属性照合（`match-identity`）を実装済み。
 
 ---
 

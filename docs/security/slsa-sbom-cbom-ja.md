@@ -2,7 +2,7 @@
 
 [English reference](slsa-sbom-cbom.md) · 日本語
 
-> **ステータス**: CycloneDX 1.6 SBOM/CBOM 生成・検証基盤、ワークフロー/Dockerfile 固定化、`cargo-deny`、GitHub Artifact Attestations、独立オブザーバ型 SLSA Build L3 パイプラインを実装済み。
+> **ステータス**: CycloneDX 1.6 SBOM / CBOM / EU CRA VEX（`vex.cdx.json`）生成・検証基盤、ワークフロー/Dockerfile 固定化、`cargo-deny`、GitHub Artifact Attestations、独立オブザーバ型 SLSA Build L3 パイプラインを実装済み。
 > **関連ファイル**:
 > - チェックイン済み CBOM: [`docs/security/cbom.cdx.json`](cbom.cdx.json)
 > - BOM 生成・検証スクリプト: [`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs)
@@ -12,11 +12,11 @@
 
 ---
 
-SBOM と CBOM は構成要素を記録し、SLSA の来歴証明は成果物がどのワークフローで作られたかを検証するために使う。暗号実装や配備環境のセキュリティー評価は別途必要であり、soraneSend は評価用の working prototype として提供する。[検証範囲](../../README.md#validation-status)
+SBOM・CBOM・VEX は構成要素や脆弱性影響評価を記録し、SLSA の来歴証明は成果物がどのワークフローで作られたかを検証するために使う。暗号実装や配備環境のセキュリティー評価は別途必要であり、soraneSend は評価用の working prototype として提供する。[検証範囲](../../README.md#validation-status)
 
 ## 1. 全体アーキテクチャ
 
-soraneSend は TypeScript/Node.js（Cloudflare Workers・PWA・プロトコルライブラリ）、Rust（単一バイナリリレー・CLI）、ベンダー同梱 PQC 暗号バンドル（`protocol/vendor/*.mjs`）、および OCI コンテナから成るマルチエコシステム構成を採用している。本整備では **CycloneDX 1.6** を共通フォーマットとして SBOM と CBOM を一元管理し、**SLSA v1.0/v1.1 Build Level 3** に適合するビルド・来歴署名・検証パイプラインを構築した。
+soraneSend は TypeScript/Node.js（Cloudflare Workers・PWA・プロトコルライブラリ）、Rust（単一バイナリリレー・CLI）、ベンダー同梱 PQC 暗号バンドル（`protocol/vendor/*.mjs`）、および OCI コンテナから成るマルチエコシステム構成を採用している。本整備では **CycloneDX 1.6** を共通フォーマットとして SBOM・CBOM・EU CRA VEX を一元管理し、**SLSA v1.0/v1.1 Build Level 3** に適合するビルド・来歴署名・検証パイプラインを構築した。
 
 ```mermaid
 flowchart LR
@@ -30,6 +30,7 @@ flowchart LR
   subgraph BOM["scripts/generate-bom.mjs (CycloneDX 1.6)"]
     SBOM["sbom.cdx.json"]
     CBOM["cbom.cdx.json (docs/security/ にチェックイン)"]
+    VEX["vex.cdx.json (EU CRA VEX)"]
     UBOM["bom.cdx.json (統合 SBOM+CBOM)"]
   end
 
@@ -56,7 +57,7 @@ flowchart LR
 ## 2. SBOM（Software Bill of Materials）の整備
 
 ### 2.1 生成対象とフォーマット
-[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) は外部ネットワーク依存ゼロの Node.js 26 LTS スクリプトとして、**OWASP CycloneDX 1.6 JSON Schema** に厳密準拠した 3 ファイルを決定論的に生成する。
+[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) は外部ネットワーク依存ゼロの Node.js 26 LTS スクリプトとして、**OWASP CycloneDX 1.6 JSON Schema** に厳密準拠した 4 ファイル（`sbom.cdx.json`, `cbom.cdx.json`, `vex.cdx.json`, `bom.cdx.json`）を決定論的に生成する（PR #92 で EU CRA VEX を追加）。
 
 | 生成ファイル | 用途 | 収録範囲 |
 | :--- | :--- | :--- |

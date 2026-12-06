@@ -22,10 +22,14 @@ self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents:
   and encrypted (`COSE_Encrypt`) with external AAD binding the recipient DID,
   document ID, and metadata.
 - **Post-quantum-first key selection**: `X-Wing` (ML-KEM-768 + X25519) is the
-  preferred KEM (wrapped exclusively when available to preserve HNDL security),
-  with `P-256` (`ECDH-ES+HKDF-256`) fallback for classical-only recipients.
-  Signing defaults to `ES256`; TypeScript also exercises `SLH-DSA` and `FN-DSA`
-  as experimental signature options. Algorithm availability varies by SDK.
+  preferred KEM (wrapped exclusively when available to preserve HNDL security,
+  including soraneSpot `COSE_Encrypt0` envelopes), with `P-256`
+  (`ECDH-ES+HKDF-256`) fallback for classical-only recipients. Signing defaults
+  to `ES256`; TypeScript also supports `ML-DSA-65` (FIPS 204 / RFC 9964,
+  including OID4VP JAR, SD-JWT holder key-binding, and agent DIDs),
+  `SLH-DSA`, and `FN-DSA`, plus one-click PQC identity migration and readiness
+  auditing ([`protocol/pqc-migration.ts`](protocol/pqc-migration.ts)). Algorithm
+  availability varies by SDK.
 - **Three-tier payload transport (Push & Pull)**: inline COSE envelopes
   (`<= 512 KiB` binary), single presigned S3 PUT (`< 10 MiB`), and streaming
   chunked-AEAD multipart (`>= 10 MiB` or custom storage profiles), supporting
@@ -93,20 +97,20 @@ optional profiles independently:
 
 | Stack | Path | Scope |
 | :--- | :--- | :--- |
-| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/container/`](deploy/container) | Reference COSE/X-Wing/SLH-DSA/FN-DSA, Social Graph, Profiles A–E, Node/SQLite, 5-cloud stateless KVS (`worker/firestore-kv.ts`, DynamoDB, Valkey, OCI NoSQL, Cosmos DB), Cloudflare Worker/DO/R2 |
-| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & 5-cloud stateless KVS relay (full parity with TS/OpenAPI: server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, CORS, SHA-256 fallback blob verification, TEE foundation), `send-client` CLI, `send-crypto` (`social_graph`, `delegation`, `mdoc`, `x509`), UniFFI bindings |
+| **TypeScript protocol & relays** | [`protocol/`](protocol), [`worker/`](worker), [`deploy/container/`](deploy/container) | Reference COSE/X-Wing/ML-DSA-65/SLH-DSA/FN-DSA, PQC migration & audit, Social Graph, Roster/shelter ops, mdoc/SD-JWT VC issuance, declarative procedure template compiler ([`procedure-template.ts`](protocol/procedure-template.ts)), Profiles A–E, legal compliance & 5-cloud `ComplianceStore`, Node/SQLite, 5-cloud stateless KVS (`worker/firestore-kv.ts`, DynamoDB, Valkey, OCI NoSQL, Cosmos DB), Cloudflare Worker/DO/R2 |
+| **Rust runtime, CLI & FFI** | [`crates/`](crates) | Strict single-binary Axum/SQLite & 5-cloud stateless KVS relay (full parity with TS/OpenAPI: server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, compliance/Write-Only ECIES audit, CORS, SHA-256 fallback blob verification, TEE foundation), `send-client` CLI (with client file safety), `send-crypto` (`social_graph`, `delegation`, `mdoc`, `x509`), offline identity matching ([`send-identity-match`](crates/send-identity-match/README.md)), UniFFI bindings |
 | **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph, Profile E delegation |
 | **Android / Kotlin SDK & App** | [`sdk/android/`](sdk/android) | Kotlin/Coroutines SDK, Compose app, NFC physical ID/passport reader, Passkey PRF vault, OID4VP/DC API, Social Graph, Profile E HITL |
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
-| **Web PWA** | [`site/app/`](site/app/index.html) | Static browser client built to `dist/app/` with Passkey PRF vault, S3 bucket management, and HITL delegation modal |
-| **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server, principal/agent/delegation CLI, 7 operational Agent Skills |
-| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 14 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
+| **Web PWA** | [`site/app/`](site/app/index.html), [`site/spot/`](site/spot/index.html) | Static browser client built to `dist/app/` and `dist/spot/` with Passkey PRF vault, S3 bucket management, HITL delegation modal, Roster & shelter ops UI (camera QR scan, proxy intake, DV safety consent, supply rounds, HQ reports, VC issuance/auto-revocation, S3 sync), and APPI/GDPR & E2EE abuse report UI |
+| **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server (`send_*` 13 tools + `roster_*` 6 tools, OAuth-protected HTTP transport), principal/agent/delegation CLI, 7 operational Agent Skills |
+| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 15 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
 
 ---
 
 ## Validation status
 
-- Lean 4 checks selected protocol invariants in explicit models across **14
+- Lean 4 checks selected protocol invariants in explicit models across **15
   modules**, including algorithm selection and HNDL exclusivity, recipient
   binding, directory non-interference, BCP survivability, atomic-step
   interleaving & split-phase TOCTOU analysis, Dolev-Yao adversary bounds,
@@ -114,10 +118,13 @@ optional profiles independently:
   framing, OID4VP authorization, Profile E delegation and audit chains, custom
   S3 storage, **25 zero-`sorry` theorems** in
   [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean),
-  and 5-cloud stateless KVS / Claim Check / delimiter-aware TEE attestation
-  binding in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean),
-  plus algorithm lifecycle and Fire Drill invariants in
-  [`DeliverySpec/CryptoAgility.lean`](docs/formal/delivery/DeliverySpec/CryptoAgility.lean).
+  5-cloud stateless KVS / Claim Check / delimiter-aware TEE attestation binding
+  in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean),
+  algorithm lifecycle and Fire Drill invariants in
+  [`DeliverySpec/CryptoAgility.lean`](docs/formal/delivery/DeliverySpec/CryptoAgility.lean),
+  and **16 zero-`sorry` theorems** covering roster column isolation, CRDT
+  removal dominance, VC auto-revocation, and HITL-gated commits in
+  [`DeliverySpec/Roster.lean`](docs/formal/delivery/DeliverySpec/Roster.lean).
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
@@ -335,9 +342,11 @@ must start with the specified number of zero bits. Proofs are single-use.
 Provide fresh proofs for each recipient or operation. Use HTTP for a
 restricted recipient; binary WebSocket frames carry no intake proofs.
 Reconnect streams with fresh authentication at least every five minutes.
-The Cloudflare inbox reserves 192 of its 256 slots from unauthenticated or
-self-asserted deliveries. Senders with a verified binding present their
-alias to use the reserved capacity.
+All relay stores (Cloudflare DO, Memory, 5-cloud KVS, and SQLite) enforce a
+64/256 unverified-sender inbox stuffing cap (reserving 192 of 256 slots for
+senders with a verified binding who present their alias). Binding an alias via
+`/aliases/bind` or `/accounts/bind*` requires root challenge/session PoP, and
+self-asserted bindings on reserved `web:` and `matrix:` namespaces are rejected.
 
 Receipt identity includes the recipient bucket. When the same ciphertext
 was sent to multiple recipients, supply `recipient_bucket` in receipt
@@ -358,6 +367,9 @@ assumed the full inbox would be returned in one response.
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](docs/design/oid4vp-mdoc-dc-api.md)
 - [In-app guidance and AI assistant design](docs/design/ai-assistant-and-byoai.md)
 - [AI agent delegation, CLI, MCP, and Skills design](docs/design/agent-delegation-and-mcp.md)
+- [A2A extension (`send-cose-a2a-v1`)](docs/design/send-cose-a2a-v1.md) · [OAuth-protected MCP HTTP transport](docs/design/mcp-http.md)
+- [Roster management, QR intake, VC issuance, and AI assistance design (JA)](docs/design/roster-management-ja.md) · [Declarative procedure template example (`risai-shomei.procedure.md`)](docs/templates/risai-shomei.procedure.md)
+- [Legal compliance, E2EE abuse reporting, and client file safety design (JA)](docs/design/legal-compliance-and-safety-ja.md) · [Compliance operations runbook (JA)](docs/operations/compliance-runbook-ja.md)
 - [Relay OpenAPI](docs/schemas/delivery-relay-v1.openapi.json)
 - [Delivery JSON Schema](docs/schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 formal specification](docs/formal/delivery/README.md)
@@ -374,6 +386,7 @@ assumed the full inbox would be returned in one response.
 | `AES256GCM+Camellia256GCM` (Cascade) | `-65541` | Experimental hybrid | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
 | `SHA-256` / `SHA3-256` / `KMAC256` | — | FIPS 180-4 / 202 / SP 800-185 | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
 | `ES256` (ECDSA P-256) | `-7` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go); lifecycle-governed (`verify-only` / `denied` Fire Drill) |
+| `ML-DSA-65` | `-49` | FIPS 204 / RFC 9964 (Final) | Yes | — | — | Verified in TS (COSE, agent DIDs, OID4VP JAR, SD-JWT KB-JWT, PQC migration) |
 | `SLH-DSA-SHA2-128f` | `-65538` | FIPS 205 (Final) | Yes | Yes | — | Byte-identical keygen/verify (TS ↔ Rust) |
 | `SLH-DSA-SHAKE-128f` | — | FIPS 205 (Final) | — | Yes | — | Verified in Rust (SHA-2-free) |
 | `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
@@ -453,11 +466,11 @@ and [did-management-and-social-graph.md](docs/design/did-management-and-social-g
   profiles, including RFC 9964 COSE signing and verification. Use compatible
   clients and relays for these profiles.
 
-## Supply Chain Security (SBOM / CBOM / SLSA L3)
+## Supply Chain Security (SBOM / CBOM / VEX / SLSA L3)
 
-- **SBOM & CBOM (CycloneDX 1.6)**: Generate deterministic SBOM (`sbom.cdx.json`), CBOM (`cbom.cdx.json`), and unified BOM (`bom.cdx.json`) across npm, Cargo, vendored PQC bundles, and digest-pinned container images with `npm run bom:generate`; validate schema, drift against [docs/security/cbom.cdx.json](docs/security/cbom.cdx.json), weak-crypto absence, and workflow/Dockerfile pinning with `npm run bom:check`.
+- **SBOM, CBOM & EU CRA VEX (CycloneDX 1.6)**: Generate deterministic SBOM (`sbom.cdx.json`), CBOM (`cbom.cdx.json`), EU CRA VEX (`vex.cdx.json`), and unified BOM (`bom.cdx.json`) across npm, Cargo, vendored PQC bundles, and digest-pinned container images with `npm run bom:generate`; validate schema, drift against [docs/security/cbom.cdx.json](docs/security/cbom.cdx.json), weak-crypto absence, and workflow/Dockerfile pinning with `npm run bom:check`.
 - **SLSA Build Level 3 & Attestations**: Tagged releases (`v*.*.*`) run [`.github/workflows/release.yml`](.github/workflows/release.yml) with GitHub Artifact Attestations (`actions/attest-build-provenance`, `actions/attest`) and an isolated `slsa-framework/actions` SLSA L3 observer workflow.
-- **Policies & Verification Guide**: See [SECURITY.md](SECURITY.md), [SLSA / SBOM / CBOM guide](docs/security/slsa-sbom-cbom.md), and [deny.toml](deny.toml).
+- **Policies, Compliance & Verification Guide**: See [SECURITY.md](SECURITY.md), [SLSA / SBOM / CBOM guide](docs/security/slsa-sbom-cbom.md), [deny.toml](deny.toml), [legal compliance design (JA)](docs/design/legal-compliance-and-safety-ja.md), [compliance runbook (JA)](docs/operations/compliance-runbook-ja.md), and the offline compliance CLI [`scripts/compliance-ops.mjs`](scripts/compliance-ops.mjs).
 
 ## Origin and license
 

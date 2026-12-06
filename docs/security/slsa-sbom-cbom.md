@@ -17,12 +17,15 @@ npm run bom:generate
 npm run bom:check
 ```
 
-The generator writes CycloneDX 1.6 SBOM, CBOM, and combined output under
-`bom-out/`. It inventories npm and Cargo dependencies, vendored cryptographic
-bundles, pinned container images, algorithms, protocols, and key classes.
-The checked-in [CBOM](cbom.cdx.json) is compared against generated output in CI.
-Run `npm run bom:update-cbom` when an intentional cryptographic inventory change
-requires updating it. Review the diff and run the BOM checks again.
+The generator writes CycloneDX 1.6 SBOM (`sbom.cdx.json`), CBOM
+(`cbom.cdx.json`), EU CRA VEX (`vex.cdx.json`, seeded from
+`docs/security/vex-advisories.json` when present), and combined output
+(`bom.cdx.json`) under `bom-out/`. It inventories npm and Cargo dependencies,
+vendored cryptographic bundles, pinned container images, algorithms, protocols,
+and key classes. The checked-in [CBOM](cbom.cdx.json) is compared against
+generated output in CI. Run `npm run bom:update-cbom` when an intentional
+cryptographic inventory change requires updating it. Review the diff and run
+the BOM checks again.
 
 ## Verify release artifacts
 

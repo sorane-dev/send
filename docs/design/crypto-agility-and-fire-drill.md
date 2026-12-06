@@ -97,6 +97,7 @@ Manifests omitting `crypto_capabilities` default to `aead: ["AES-256-GCM"]`, `ha
 | **Phase 1 (Complete)** | Design & Lean 4 | Bilingual design specification and 9 machine-checked theorems in [`DeliverySpec/CryptoAgility.lean`](../formal/delivery/DeliverySpec/CryptoAgility.lean) |
 | **Phase 2 (Complete)** | `protocol/`, `docs/schemas/`, `scripts/generate-bom.mjs` | [`protocol/crypto-agility.ts`](../../protocol/crypto-agility.ts) (`AEAD_PROVIDERS`, `HASH_PROVIDERS`, `KDF_PROVIDERS`, `AgilityPolicy`), 3 Fire Drill E2E tests ([`test/crypto-agility-fire-drill.test.mjs`](../../test/crypto-agility-fire-drill.test.mjs)), CBOM `agility-scope` tags |
 | **Phase 3 (Complete w/ Draft Interop Matrix)** | `crates/send-crypto`, `interop/go/send` | Rust [`crates/send-crypto/src/agility.rs`](../../crates/send-crypto/src/agility.rs) + [`cose.rs`](../../crates/send-crypto/src/cose.rs) (`Camellia-256-GCM`, `ChaCha20-Poly1305`, Cascade, `KMAC256`, `SLH-DSA`, `FN-DSA-512`), Go [`interop/go/send/agility.go`](../../interop/go/send/agility.go) (`Camellia-256-GCM`, `ChaCha20-Poly1305`, Cascade, `KMAC256`), and cross-SDK regression matrix |
+| **Phase 4 (Complete — PQC Rollout & Migration)** | `protocol/`, `worker/` | Fail-closed unknown-algorithm rejection & manifest `agilityPolicy` enforcement (PR #70); `ML-DSA-65` / `FN-DSA-512` / `SLH-DSA` agent DIDs across `agent-workflow`, `agent-delegation`, and `delivery-receipt` (PR #100); `X-Wing` KEM in soraneSpot `COSE_Encrypt0` envelopes (PR #102); `ML-DSA-65` for OID4VP JAR signing/verification and SD-JWT holder key-binding (PR #103); one-click PQC identity migration (`KeySuccessionCert` + `ML-DSA-65` / `X-Wing` manifest) and organization readiness audit in [`protocol/pqc-migration.ts`](../../protocol/pqc-migration.ts) (PR #104) |
 
 ---
 
@@ -111,6 +112,7 @@ To preserve full visibility into draft-standard vs. finalized-standard agility b
 | **ChaCha20-Poly1305** (`24`) | RFC 8439 (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **AES×Camellia Cascade** (`-65541`) | Experimental Hybrid | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **SHA3-256 / KMAC256** | FIPS 202 / SP 800-185 (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
+| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964 (Final) | Yes | — | — | Verified in TS (COSE, agent DIDs, OID4VP JAR, SD-JWT KB-JWT, PQC migration) | `pqc-migration.test.mjs`, `agent-delegation.test.mjs`, `alias-resolver.test.mjs` |
 | **SLH-DSA-SHA2-128f** (`-65538`) | FIPS 205 (Final) | Yes | Yes | — | **Byte-identical (TS ↔ Rust)** | `agility.rs` (`slh_dsa_sha2_and_shake_sign_verify_and_match_ts_keygen`) |
 | **SLH-DSA-SHAKE-128f** | FIPS 205 (Final) | — | Yes | — | Verified in Rust | `agility.rs` |
 | **FN-DSA-512** (`-65539`) | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Divergent (3 gaps measured below)** | `agility.rs` (`fn_dsa_512_rust_roundtrip_and_draft_interop_gap_diagnostic`) |
