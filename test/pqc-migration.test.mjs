@@ -86,4 +86,22 @@ test('migrateIdentityToPqc rotates classical ES256/P-256 identity to ML-DSA-65 +
   assert.equal(report.pqc_policy_enforced_pct, 50);
   assert.equal(report.hndl_vulnerable_count, 1);
   assert.ok(report.recommendations.length > 0);
+
+  const mixedReport = assessManifestPqcReadiness({
+    ...oldManifest,
+    subject_did: 'did:example:unknown',
+    encryption_keys: [
+      { id: '#xwing', alg: 'X-Wing', publicKeyJwk: { kty: 'AKP', alg: 'X-Wing', pub: 'AA' }, status: 'active' },
+      { id: '#p256', alg: 'ECDH-ES+HKDF-256', publicKeyJwk: classicalEnc.publicJwk, status: 'active' },
+    ],
+    signing_keys: [
+      { id: '#agent-1', alg: 'ES256', publicKeyJwk: classicalRoot.publicJwk },
+    ],
+  });
+  assert.equal(mixedReport.root_signing_alg, 'unknown');
+  assert.equal(mixedReport.delegated_agents_total, 1);
+  assert.equal(mixedReport.delegated_agents_pqc, 0);
+  assert.ok(mixedReport.risks.some((r) => r.startsWith('CLASSICAL_DELEGATED_AGENTS')));
+  assert.ok(mixedReport.recommendations.some((r) => r.includes('Retire classical P-256')));
 });
+
