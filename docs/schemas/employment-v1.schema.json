@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "soraneSend synthetic employment confirmation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "case_ref", "message_id", "kind"],
+  "properties": {
+    "schema": { "const": "sorane.employment.v1" },
+    "case_ref": { "type": "string", "pattern": "^demo-[A-Za-z0-9_-]{1,64}$" },
+    "message_id": { "$ref": "#/$defs/id" },
+    "kind": { "enum": ["employment.request", "employment.correction_requested", "employment.resubmission", "employment.accepted"] },
+    "in_reply_to": { "$ref": "#/$defs/id" },
+    "employment_start": { "type": "string", "format": "date" },
+    "missing": { "const": "employment_start" }
+  },
+  "oneOf": [
+    {
+      "properties": { "kind": { "const": "employment.request" }, "in_reply_to": false, "missing": false }
+    },
+    {
+      "properties": { "kind": { "const": "employment.correction_requested" }, "employment_start": false },
+      "required": ["in_reply_to", "missing"]
+    },
+    {
+      "properties": { "kind": { "const": "employment.resubmission" }, "missing": false },
+      "required": ["in_reply_to", "employment_start"]
+    },
+    {
+      "properties": { "kind": { "const": "employment.accepted" }, "employment_start": false, "missing": false },
+      "required": ["in_reply_to"]
+    }
+  ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$" }
+  }
+}

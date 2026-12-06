@@ -37,6 +37,7 @@ const llms = `# soraneSend
 - [Developer quickstart](${siteOrigin}/developers/): run a local relay, deliver a document, and acknowledge receipt.
 - [開発者ガイド](${siteOrigin}/ja/developers/): 合成文書で送受信と受領確認を試す。
 - [Runnable JavaScript example](${quickstartSource})
+- [Send COSE A2A extension](${siteOrigin}/developers/spec/send-cose-a2a-v1.md): encrypted synthetic employment intake.
 - [Agent delegation and MCP](${repository}/blob/main/docs/design/agent-delegation-and-mcp.md): set up a scoped agent.
 `;
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -650,6 +651,10 @@ await Promise.all([
       { url: localBase, description: 'Local SQLite relay' },
     ],
   }, null, 2) + '\n')),
+  output('developers/spec/send-cose-a2a-v1.md', (target) =>
+    copyFile(new URL('docs/design/send-cose-a2a-v1.md', root), target)),
+  output('developers/spec/employment-v1.schema.json', (target) =>
+    copyFile(new URL(schemas + 'employment-v1.schema.json', root), target)),
   output(protocolSchemaPath.slice(1), (target) =>
     copyFile(new URL(schemas + 'delivery-protocol-v2.schema.json', root), target)),
 ]);
