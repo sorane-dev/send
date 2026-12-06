@@ -466,14 +466,23 @@ func (c *Client) SendPayload(
 	for _, r := range relays {
 		targetBase := strings.TrimRight(r.URL, "/")
 		var authSigner *ES256SigningKey
+		submitClient := c
 		if targetBase == "" || targetBase == trustedBase {
 			authSigner = sender.Signing
+		} else if !isLoopbackHTTPURL(trustedBase) || !isLoopbackHTTPURL(targetBase) {
+			if _, err := ValidateHTTPSURL(targetBase); err != nil {
+				lastErr = err
+				continue
+			}
+			copied := *c
+			copied.HTTPClient = NewSSRFSafeHTTPClient(30 * time.Second)
+			submitClient = &copied
 		}
 		var res *SendResult
 		if binary {
-			res, err = c.SubmitEnvelopeBinary(ctx, r.URL, recipientKeyHash, sealed.Bytes, authSigner)
+			res, err = submitClient.SubmitEnvelopeBinary(ctx, r.URL, recipientKeyHash, sealed.Bytes, authSigner)
 		} else {
-			res, err = c.SubmitEnvelopeJSON(ctx, r.URL, recipientKeyHash, sealed, authSigner)
+			res, err = submitClient.SubmitEnvelopeJSON(ctx, r.URL, recipientKeyHash, sealed, authSigner)
 		}
 		if err == nil {
 			return res, nil

@@ -601,13 +601,20 @@ class SendClient(
                             put("part_size_bytes", encrypted.size)
                             put("sha256_base64", checksum)
                         })
-                        val request = Request.Builder().url(signed.getValue("upload_url").jsonPrimitive.content)
+                        val uploadUrl = signed.getValue("upload_url").jsonPrimitive.content
+                        val useSsrf = validatePresignedUrl(uploadUrl)
+                        val request = Request.Builder().url(uploadUrl)
                             .put(encrypted.toRequestBody())
                         signed["required_headers"]?.jsonObject?.forEach { (key, value) ->
                             request.header(key, value.jsonPrimitive.content)
                         }
+                        val partClient = if (useSsrf) {
+                            storage.newBuilder().dns(SsrfGuard.createSafeDns()).build()
+                        } else {
+                            storage
+                        }
                         try {
-                            etag = storage.newCall(request.build()).execute().use { response ->
+                            etag = partClient.newCall(request.build()).execute().use { response ->
                                 if (!response.isSuccessful) throw RelayStatusException(response.code, "")
                                 response.header("etag") ?: throw SendException("Storage response is missing ETag")
                             }
@@ -689,6 +696,7 @@ class SendClient(
         validateHex64(blobRef.blobId, "blobId")
 
         val isSenderHosted = (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) == BlobHostingMode.SENDER_HOSTED
+        var isPresignedSsrfGuarded = false
         var downloadAuthHeaders: Map<String, String> = emptyMap()
         val downloadUrl = when (blobRef.hostingMode ?: BlobHostingMode.RELAY_HOSTED) {
             BlobHostingMode.SENDER_HOSTED -> {
@@ -718,14 +726,18 @@ class SendClient(
                     "$relayBase/blobs/${blobRef.blobId}"
                 } else {
                     val presignObj = json.parseToJsonElement(presignResult).jsonObject
-                    presignObj["download_url"]?.jsonPrimitive?.content
+                    val presigned = presignObj["download_url"]?.jsonPrimitive?.content
                         ?: throw SendException("Missing download_url")
+                    if (validatePresignedUrl(presigned)) {
+                        isPresignedSsrfGuarded = true
+                    }
+                    presigned
                 }
             }
         }
 
         val dlClientBuilder = noRedirectClient.newBuilder()
-        if (isSenderHosted) {
+        if (isSenderHosted || isPresignedSsrfGuarded) {
             dlClientBuilder.dns(SsrfGuard.createSafeDns())
         }
         val dlClient = dlClientBuilder.build()
@@ -791,6 +803,26 @@ class SendClient(
             dec.finish()
         }
         destination.flush()
+    }
+
+    private fun isLoopbackHttpUrl(raw: String): Boolean {
+        val uri = try {
+            java.net.URI(raw)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase() ?: return false
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    }
+
+    private fun validatePresignedUrl(rawUrl: String): Boolean {
+        if (isLoopbackHttpUrl(relayBase) && isLoopbackHttpUrl(rawUrl)) {
+            return false
+        }
+        SsrfGuard.validateHttpsUrl(rawUrl)
+        return true
     }
 
     companion object {
