@@ -29,6 +29,7 @@ import {
   createSignedManifest,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
+  keyHashFromDid,
   sealDeliveryEnvelope,
 } from '../protocol/delivery-envelope.js';
 import {
@@ -52,10 +53,12 @@ import { runSendCli } from '../mcp/cli.js';
 import {
   loadAgentProfile,
   loadIsolatedPiiRecord,
+  loadPrincipalProfile,
   saveAgentProfile,
   verifyProfileAuditChain,
 } from '../mcp/profile-store.js';
 import { createSendMcpHandler, verifyX5ChainWithIacaPems } from '../mcp/server.js';
+import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
 import { createVerifier } from '../deploy/oid4vp-verifier/server.mjs';
 import { prepareMdocPresentation } from '../deploy/oid4vci-wallet/presentation.mjs';
 import { openIssuanceVault } from '../deploy/oid4vci-wallet/vault.mjs';
@@ -696,8 +699,9 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
     const deviceKey = await generateSigningKeyPair();
 
     // Provision Principal + Verifier Agent via CLI
-    await runSendCli(['principal', 'init', '--name', 'verifier-corp', '--relay', 'https://relay.test'], dir);
-    await runSendCli(['agent', 'init', '--profile', 'kyc-bot', '--relay', 'https://relay.test'], dir);
+    const relayBase = 'https://relay.test/api/delivery/v1';
+    await runSendCli(['principal', 'init', '--name', 'verifier-corp', '--relay', relayBase], dir);
+    await runSendCli(['agent', 'init', '--profile', 'kyc-bot', '--relay', relayBase, '--with-decrypt-key'], dir);
     const grantRes = await runSendCli(
       [
         'delegate', 'grant',
@@ -705,13 +709,55 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         '--agent-profile', 'kyc-bot',
         '--label', 'KYC Verifier Agent',
         '--scopes', 'oid4vp:request,oid4vp:verify,inbox:read',
+        '--grant-decrypt',
         '--allow-oid4vp-claims', 'org.iso.18013.5.1:age_over_20,org.iso.18013.5.1:family_name',
       ],
       dir,
     );
     assert.equal(grantRes.code, 0);
 
-    const mcp = createSendMcpHandler({ profileName: 'kyc-bot', baseDir: dir });
+    const relayStore = createMemoryDeliveryRelayStore();
+    const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), relayStore);
+    const verifierPrincipal = loadPrincipalProfile('verifier-corp', dir);
+    const verifierKh = await keyHashFromDid(verifierPrincipal.did);
+    await relayFetch(`${relayBase}/manifests/${verifierKh}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(verifierPrincipal.manifest),
+    });
+    const deliverAndOpenFrom = async (senderKeys, mcpHandler) => {
+      const sealed = await sealDeliveryEnvelope({
+        senderPrivateJwk: senderKeys.privateJwk,
+        senderPublicJwk: senderKeys.publicJwk,
+        recipientManifest: verifierPrincipal.manifest,
+        docId: `oid4vp_${randomBytes(4).toString('hex')}`,
+        contentType: 'application/json',
+        payload: { kind: 'oid4vp.response', protocol: 'openid4vp-v1-signed' },
+      });
+      const subRes = await relayFetch(`${relayBase}/submit`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/cose',
+          'x-delivery-recipient-bucket': verifierKh,
+        },
+        body: sealed.bytes,
+      });
+      assert.equal(subRes.status, 200);
+      await mcpHandler.handleMessage({ jsonrpc: '2.0', id: 900, method: 'tools/call', params: { name: 'send_list_inbox', arguments: {} } });
+      const openR = await mcpHandler.handleMessage({
+        jsonrpc: '2.0',
+        id: 901,
+        method: 'tools/call',
+        params: { name: 'send_open_envelope', arguments: { envelope_id: sealed.envelopeId } },
+      });
+      assert.equal(openR.error, undefined);
+      return sealed.envelopeId;
+    };
+
+    const mcp = createSendMcpHandler({ profileName: 'kyc-bot', baseDir: dir, fetchImpl: relayFetch });
+    const holderEnvelopeId = await deliverAndOpenFrom(holder, mcp);
+    const attacker = await generateSigningKeyPair();
+    const attackerEnvelopeId = await deliverAndOpenFrom(attacker, mcp);
 
     // tools/list should expose send_create_oid4vp_request and send_verify_oid4vp_response
     const listResp = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
@@ -820,7 +866,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: holderEnvelopeId,
           credential_json: JSON.stringify({ data: { response: excessJwe } }),
           trusted_iaca_pems: [pki.rootCertPem],
         },
@@ -841,7 +887,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: holderEnvelopeId,
           credential_json: JSON.stringify({ data: { response: excessJwe } }),
         },
       },
@@ -875,7 +921,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: holderEnvelopeId,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
         },
       },
@@ -886,7 +932,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
     // Restore valid pinned IACA root in profile
     saveAgentProfile({ ...kycProfile, trustedIacaPems: [pki.rootCertPem] }, dir);
 
-    // Wrong actual_sender_did MUST fail holder binding check
+    // Envelope from wrong sender MUST fail holder binding check
     const wrongHolderResp = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 7,
@@ -895,7 +941,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: 'did:jwk:attacker',
+          envelope_id: attackerEnvelopeId,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
         },
       },
@@ -912,7 +958,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: holderEnvelopeId,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
         },
       },
@@ -933,7 +979,7 @@ test('MCP E2E: OID4VP mDL verification with real x5chain PKIX, JWE, excess-claim
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: holderEnvelopeId,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
         },
       },
@@ -958,22 +1004,56 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
     const deviceKey = await generateSigningKeyPair();
     const secretMyNumber = '123456789012';
 
-    await runSendCli(['principal', 'init', '--name', 'tax-office', '--relay', 'https://relay.test'], dir);
-    await runSendCli(['agent', 'init', '--profile', 'tax-bot', '--relay', 'https://relay.test'], dir);
+    const relayBase = 'https://relay.test/api/delivery/v1';
+    await runSendCli(['principal', 'init', '--name', 'tax-office', '--relay', relayBase], dir);
+    await runSendCli(['agent', 'init', '--profile', 'tax-bot', '--relay', relayBase, '--with-decrypt-key'], dir);
     await runSendCli(
       [
         'delegate', 'grant',
         '--principal', 'tax-office',
         '--agent-profile', 'tax-bot',
         '--label', 'Tax Filing Verifier',
-        '--scopes', 'oid4vp:request,oid4vp:verify',
+        '--scopes', 'oid4vp:request,oid4vp:verify,inbox:read',
+        '--grant-decrypt',
         '--allow-oid4vp-claims', 'org.iso.18013.5.1.jp:individual_number,org.iso.18013.5.1.jp:family_name',
         '--allow-statutory-mynumber',
       ],
       dir,
     );
 
-    const mcp = createSendMcpHandler({ profileName: 'tax-bot', baseDir: dir });
+    const relayStore = createMemoryDeliveryRelayStore();
+    const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), relayStore);
+    const taxPrincipal = loadPrincipalProfile('tax-office', dir);
+    const taxKh = await keyHashFromDid(taxPrincipal.did);
+    await relayFetch(`${relayBase}/manifests/${taxKh}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(taxPrincipal.manifest),
+    });
+    const sealedHolder = await sealDeliveryEnvelope({
+      senderPrivateJwk: holder.privateJwk,
+      senderPublicJwk: holder.publicJwk,
+      recipientManifest: taxPrincipal.manifest,
+      docId: 'oid4vp_tax_resp',
+      contentType: 'application/json',
+      payload: { kind: 'oid4vp.response', protocol: 'openid4vp-v1-signed' },
+    });
+    const subRes = await relayFetch(`${relayBase}/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/cose', 'x-delivery-recipient-bucket': taxKh },
+      body: sealedHolder.bytes,
+    });
+    assert.equal(subRes.status, 200);
+
+    const mcp = createSendMcpHandler({ profileName: 'tax-bot', baseDir: dir, fetchImpl: relayFetch });
+    await mcp.handleMessage({ jsonrpc: '2.0', id: 900, method: 'tools/call', params: { name: 'send_list_inbox', arguments: {} } });
+    const openTaxEnv = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'tools/call',
+      params: { name: 'send_open_envelope', arguments: { envelope_id: sealedHolder.envelopeId } },
+    });
+    assert.equal(openTaxEnv.error, undefined);
     const basis = {
       law_name: '行政手続における特定の個人を識別するための番号の利用等に関する法律',
       provision: '第9条第1項',
@@ -1058,7 +1138,7 @@ test('MCP E2E: Statutory Individual Number requires Principal approval and isola
         name: 'send_verify_oid4vp_response',
         arguments: {
           session_id: created.session_id,
-          actual_sender_did: holder.did,
+          envelope_id: sealedHolder.envelopeId,
           credential_json: JSON.stringify({ data: { response: jwe } }),
         },
       },

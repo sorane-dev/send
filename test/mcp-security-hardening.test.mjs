@@ -469,10 +469,10 @@ test('MCP OID4VP hardening: raw device_response_b64u sets isJweEncrypted=false, 
       new TextEncoder().encode(JSON.stringify({ vp_token: { mdl: [base64UrlEncode(mdocCbor)] } })),
     );
 
-    // 1. Caller-supplied issuer_public_jwk rejected without SORANE_SEND_ALLOW_DEV_ISSUER_JWK=1
-    const blockedDevJwk = await mcp.handleMessage({
+    // 0. Omitting envelope_id is rejected unconditionally (cannot spoof actual_sender_did)
+    const missingEnvId = await mcp.handleMessage({
       jsonrpc: '2.0',
-      id: 2,
+      id: 20,
       method: 'tools/call',
       params: {
         name: 'send_verify_oid4vp_response',
@@ -480,55 +480,13 @@ test('MCP OID4VP hardening: raw device_response_b64u sets isJweEncrypted=false, 
           session_id: created.session_id,
           actual_sender_did: holder.did,
           credential_json: JSON.stringify({ data: { response: validJwe } }),
-          issuer_public_jwk: pki.dsPublicJwk,
         },
       },
     });
-    assert.equal(blockedDevJwk.result.isError, true);
-    assert.equal(parseToolText(blockedDevJwk).error_code, 'dev_issuer_jwk_disabled');
+    assert.equal(missingEnvId.result.isError, true);
+    assert.equal(parseToolText(missingEnvId).error_code, 'oid4vp_envelope_id_required');
 
-    // 2. Caller-supplied trusted_iaca_pems alone is rejected when profile has no trustedIacaPems
-    const missingProfileAnchor = await mcp.handleMessage({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: {
-        name: 'send_verify_oid4vp_response',
-        arguments: {
-          session_id: created.session_id,
-          actual_sender_did: holder.did,
-          credential_json: JSON.stringify({ data: { response: validJwe } }),
-          trusted_iaca_pems: [pki.rootCertPem],
-        },
-      },
-    });
-    assert.equal(missingProfileAnchor.result.isError, true);
-    assert.equal(parseToolText(missingProfileAnchor).error_code, 'missing_issuer_trust_anchor');
-
-    // Configure trustedIacaPems in agent profile
-    const agentProfile = loadAgentProfile('kyc-bot', workDir);
-    agentProfile.trustedIacaPems = [pki.rootCertPem];
-    saveAgentProfile(agentProfile, workDir);
-
-    // 3. Raw device_response_b64u sets isJweEncrypted=false -> SessionTranscript uses jwkThumbprint=null,
-    // so a JWE-bound mdoc fails DeviceSignature verification (previously bypassed when isJweEncrypted stayed true!)
-    const rawUnencrypted = await mcp.handleMessage({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: {
-        name: 'send_verify_oid4vp_response',
-        arguments: {
-          session_id: created.session_id,
-          actual_sender_did: holder.did,
-          device_response_b64u: base64UrlEncode(mdocCbor),
-        },
-      },
-    });
-    assert.ok(rawUnencrypted.error);
-    assert.match(rawUnencrypted.error.message, /COSE_Sign1 ES256 signature invalid|jwe|encrypted/i);
-
-    // 4. envelope_id not yet opened in inboxCache -> rejected
+    // 1. envelope_id not yet opened in inboxCache -> rejected
     const unopenedEnv = await mcp.handleMessage({
       jsonrpc: '2.0',
       id: 5,
@@ -553,6 +511,65 @@ test('MCP OID4VP hardening: raw device_response_b64u sets isJweEncrypted=false, 
       params: { name: 'send_open_envelope', arguments: { envelope_id: sealedFromHolder.envelopeId } },
     });
     assert.equal(openResp.error, undefined);
+
+    // 2. Caller-supplied issuer_public_jwk rejected without SORANE_SEND_ALLOW_DEV_ISSUER_JWK=1
+    const blockedDevJwk = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          envelope_id: sealedFromHolder.envelopeId,
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          issuer_public_jwk: pki.dsPublicJwk,
+        },
+      },
+    });
+    assert.equal(blockedDevJwk.result.isError, true);
+    assert.equal(parseToolText(blockedDevJwk).error_code, 'dev_issuer_jwk_disabled');
+
+    // 3. Caller-supplied trusted_iaca_pems alone is rejected when profile has no trustedIacaPems
+    const missingProfileAnchor = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          envelope_id: sealedFromHolder.envelopeId,
+          credential_json: JSON.stringify({ data: { response: validJwe } }),
+          trusted_iaca_pems: [pki.rootCertPem],
+        },
+      },
+    });
+    assert.equal(missingProfileAnchor.result.isError, true);
+    assert.equal(parseToolText(missingProfileAnchor).error_code, 'missing_issuer_trust_anchor');
+
+    // Configure trustedIacaPems in agent profile
+    const agentProfile = loadAgentProfile('kyc-bot', workDir);
+    agentProfile.trustedIacaPems = [pki.rootCertPem];
+    saveAgentProfile(agentProfile, workDir);
+
+    // 4. Raw device_response_b64u sets isJweEncrypted=false -> SessionTranscript uses jwkThumbprint=null,
+    // so a JWE-bound mdoc fails DeviceSignature verification (previously bypassed when isJweEncrypted stayed true!)
+    const rawUnencrypted = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'send_verify_oid4vp_response',
+        arguments: {
+          session_id: created.session_id,
+          envelope_id: sealedFromHolder.envelopeId,
+          device_response_b64u: base64UrlEncode(mdocCbor),
+        },
+      },
+    });
+    assert.ok(rawUnencrypted.error);
+    assert.match(rawUnencrypted.error.message, /COSE_Sign1 ES256 signature invalid|jwe|encrypted/i);
 
     // 5. Mismatched caller actual_sender_did with opened envelope_id -> rejected
     const spoofedSender = await mcp.handleMessage({
