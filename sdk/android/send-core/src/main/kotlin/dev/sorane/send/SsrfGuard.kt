@@ -114,9 +114,8 @@ object SsrfGuard {
 
     internal fun isBlockedIPv6(bytes: ByteArray): Boolean {
         if (bytes.size != 16) return true
-        // :: (unspecified) or ::1 (loopback)
-        val prefixZero = (0 until 15).all { bytes[it].toInt() == 0 }
-        if (prefixZero && (bytes[15].toInt() == 0 || bytes[15].toInt() == 1)) return true
+        // ::/96 (IPv4-compatible IPv6, including :: and ::1)
+        if ((0 until 12).all { bytes[it].toInt() == 0 }) return true
         // ::ffff:0:0/96 (IPv4-mapped IPv6)
         val mappedPrefix = (0 until 10).all { bytes[it].toInt() == 0 } &&
             (bytes[10].toInt() and 0xFF) == 0xFF &&
@@ -130,10 +129,14 @@ object SsrfGuard {
         val b3 = bytes[3].toInt() and 0xFF
         // 64:ff9b::/96 (well-known NAT64) and 64:ff9b:1::/48 (local-use NAT64)
         if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
+        // 2002::/16 (6to4 tunneling)
+        if (b0 == 0x20 && b1 == 0x02) return true
         // fc00::/7 (Unique Local Address)
         if ((b0 and 0xFE) == 0xFC) return true
         // fe80::/10 (Link-Local)
         if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
+        // fec0::/10 (deprecated Site-Local)
+        if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) return true
         // ff00::/8 (Multicast)
         if (b0 == 0xFF) return true
         return false

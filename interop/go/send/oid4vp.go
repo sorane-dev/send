@@ -367,6 +367,9 @@ func (k *EphemeralP256JWEKey) DecryptJWECompact(jweCompact string) ([]byte, erro
 	if len(parts) != 5 {
 		return nil, errors.New("send: expected 5-part compact JWE")
 	}
+	if parts[1] != "" {
+		return nil, errors.New("send: ECDH-ES direct JWE must have empty encrypted key")
+	}
 	protBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
 		return nil, errors.New("send: invalid JWE protected header")
@@ -388,6 +391,9 @@ func (k *EphemeralP256JWEKey) DecryptJWECompact(jweCompact string) ([]byte, erro
 	}
 	if hdr.Alg != "ECDH-ES" {
 		return nil, fmt.Errorf("send: unsupported JWE alg %q", hdr.Alg)
+	}
+	if hdr.EPK.Kty != "EC" || hdr.EPK.Crv != "P-256" {
+		return nil, errors.New("send: JWE epk must be EC P-256")
 	}
 	var keyLenBits uint32
 	switch hdr.Enc {
@@ -420,10 +426,16 @@ func (k *EphemeralP256JWEKey) DecryptJWECompact(jweCompact string) ([]byte, erro
 	}
 	var apu, apv []byte
 	if hdr.APU != "" {
-		apu, _ = base64.RawURLEncoding.DecodeString(hdr.APU)
+		apu, err = base64.RawURLEncoding.DecodeString(hdr.APU)
+		if err != nil {
+			return nil, errors.New("send: invalid JWE apu")
+		}
 	}
 	if hdr.APV != "" {
-		apv, _ = base64.RawURLEncoding.DecodeString(hdr.APV)
+		apv, err = base64.RawURLEncoding.DecodeString(hdr.APV)
+		if err != nil {
+			return nil, errors.New("send: invalid JWE apv")
+		}
 	}
 	cek := concatKDFSHA256(shared, []byte(hdr.Enc), apu, apv, keyLenBits)
 	defer clear(cek)
@@ -765,18 +777,25 @@ func VerifyMdocDeviceResponse(deviceResponseCBOR, sessionTranscriptCBOR []byte, 
 		if msoMap["docType"] != docType {
 			return nil, errors.New("send: MSO docType mismatch")
 		}
+		if digestAlg, _ := msoMap["digestAlgorithm"].(string); digestAlg != "SHA-256" {
+			return nil, fmt.Errorf("send: unsupported MSO digestAlgorithm %q", digestAlg)
+		}
 		valueDigests, err := mdocAsMap(msoMap["valueDigests"], "MSO valueDigests")
 		if err != nil {
 			return nil, err
 		}
 
 		claims := make(map[string]map[string]any)
-		if nsMap, ok := issuerSigned["nameSpaces"].(map[any]any); ok {
+		if rawNS, hasNS := issuerSigned["nameSpaces"]; hasNS && rawNS != nil {
+			nsMap, ok := rawNS.(map[any]any)
+			if !ok {
+				return nil, errors.New("send: issuerSigned nameSpaces must be a map")
+			}
 			for nsK, itemsV := range nsMap {
 				ns, ok1 := nsK.(string)
 				items, ok2 := itemsV.([]any)
 				if !ok1 || !ok2 {
-					continue
+					return nil, errors.New("send: malformed issuerSigned nameSpaces entry")
 				}
 				nsDigests, err := mdocAsMap(valueDigests[ns], "MSO namespace digests")
 				if err != nil {

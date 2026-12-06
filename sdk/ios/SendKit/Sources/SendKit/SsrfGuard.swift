@@ -119,8 +119,8 @@ public enum SsrfGuard {
 
     static func isBlockedIPv6(_ bytes: [UInt8]) -> Bool {
         guard bytes.count == 16 else { return true }
-        // :: (unspecified) or ::1 (loopback)
-        if bytes.prefix(15).allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) {
+        // ::/96 (IPv4-compatible IPv6, including :: and ::1)
+        if bytes.prefix(12).allSatisfy({ $0 == 0 }) {
             return true
         }
         // ::ffff:0:0/96 (IPv4-mapped IPv6)
@@ -132,10 +132,14 @@ public enum SsrfGuard {
         if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B {
             return true
         }
+        // 2002::/16 (6to4 tunneling)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return true }
         // fc00::/7 (Unique Local Address)
         if (bytes[0] & 0xFE) == 0xFC { return true }
         // fe80::/10 (Link-Local)
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
+        // fec0::/10 (deprecated Site-Local)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return true }
         // ff00::/8 (Multicast)
         if bytes[0] == 0xFF { return true }
         return false
