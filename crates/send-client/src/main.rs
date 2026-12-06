@@ -65,7 +65,8 @@ fn print_usage() {
   send-client audit-verify <audit_log.jsonl> <expected_actor_did>
   send-client oid4vp-dcql-check <dcql.json> [--signed] [--statutory-basis <basis.json>]
   send-client oid4vp-session-create <verifier_did> <holder_did> <origin> <client_id> <claims_csv> [ttl_sec]
-  send-client oid4vp-verify <session.json> <sender_did> <credential.json> <issuer_jwk.json> [query_id]"
+  send-client oid4vp-verify <session.json> <sender_did> <credential.json> <issuer_jwk.json> [query_id]
+  send-client match-identity [request.json|-]"
     );
 }
 
@@ -498,12 +499,140 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
+        "match-identity" => {
+            use std::io::Read;
+            let raw = match args.get(2).map(String::as_str) {
+                Some("-") | None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+                Some(path) => std::fs::read_to_string(path)?,
+            };
+            let out = run_match_identity_json(&raw)?;
+            println!("{}", serde_json::to_string(&out)?);
+        }
         _ => {
             print_usage();
             return Err("unknown subcommand".into());
         }
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize, Default)]
+struct IdentityRecordInput {
+    name: Option<String>,
+    former_name: Option<String>,
+    kana: Option<String>,
+    birth_date: Option<String>,
+    address: Option<String>,
+}
+
+impl IdentityRecordInput {
+    fn as_borrowed(&self) -> send_identity_match::IdentityRecord<'_> {
+        send_identity_match::IdentityRecord {
+            name: self.name.as_deref(),
+            former_name: self.former_name.as_deref(),
+            kana: self.kana.as_deref(),
+            birth_date: self.birth_date.as_deref(),
+            address: self.address.as_deref(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum MatchIdentityRequest {
+    Compare {
+        left: IdentityRecordInput,
+        right: IdentityRecordInput,
+    },
+    FindCandidates {
+        subject: IdentityRecordInput,
+        roster: Vec<IdentityRecordInput>,
+    },
+}
+
+fn serialize_field_match(fm: send_identity_match::FieldMatch) -> serde_json::Value {
+    use send_identity_match::{FieldMatch, ReviewReason, UnavailableReason};
+    match fm {
+        FieldMatch::Exact => serde_json::json!({ "status": "exact" }),
+        FieldMatch::Different => serde_json::json!({ "status": "different" }),
+        FieldMatch::Review(reason) => {
+            let r = match reason {
+                ReviewReason::VariantCharacter => "VariantCharacter",
+                ReviewReason::SubstituteCharacter => "SubstituteCharacter",
+                ReviewReason::FormerName => "FormerName",
+                ReviewReason::LongVowel => "LongVowel",
+                ReviewReason::PartialDate => "PartialDate",
+                ReviewReason::AddressSpelling => "AddressSpelling",
+            };
+            serde_json::json!({ "status": "review", "reason": r })
+        }
+        FieldMatch::Unavailable(reason) => {
+            let r = match reason {
+                UnavailableReason::Missing => "Missing",
+                UnavailableReason::UnsupportedValue => "UnsupportedValue",
+                UnavailableReason::IncomparableScripts => "IncomparableScripts",
+                UnavailableReason::InsufficientText => "InsufficientText",
+            };
+            serde_json::json!({ "status": "unavailable", "reason": r })
+        }
+    }
+}
+
+fn serialize_comparison(c: send_identity_match::Comparison) -> serde_json::Value {
+    serde_json::json!({
+        "name": serialize_field_match(c.name),
+        "kana": serialize_field_match(c.kana),
+        "birth_date": serialize_field_match(c.birth_date),
+        "address": serialize_field_match(c.address),
+    })
+}
+
+fn run_match_identity_json(raw: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let req: MatchIdentityRequest = serde_json::from_str(raw)?;
+    match req {
+        MatchIdentityRequest::Compare { left, right } => {
+            let cmp = send_identity_match::compare(left.as_borrowed(), right.as_borrowed());
+            let candidate = send_identity_match::RosterCandidate {
+                row_index: 0,
+                comparison: cmp,
+            };
+            Ok(serde_json::json!({
+                "variant_data_revision": send_identity_match::VARIANT_DATA_REVISION,
+                "has_exact_core": candidate.has_exact_core(),
+                "comparison": serialize_comparison(cmp),
+            }))
+        }
+        MatchIdentityRequest::FindCandidates { subject, roster } => {
+            let borrowed: Vec<_> = roster.iter().map(IdentityRecordInput::as_borrowed).collect();
+            match send_identity_match::find_candidates(subject.as_borrowed(), &borrowed) {
+                Ok(candidates) => {
+                    let list: Vec<_> = candidates
+                        .into_iter()
+                        .map(|c| {
+                            serde_json::json!({
+                                "row_index": c.row_index,
+                                "has_exact_core": c.has_exact_core(),
+                                "comparison": serialize_comparison(c.comparison),
+                            })
+                        })
+                        .collect();
+                    Ok(serde_json::json!({
+                        "variant_data_revision": send_identity_match::VARIANT_DATA_REVISION,
+                        "candidates": list,
+                    }))
+                }
+                Err(err) => Ok(serde_json::json!({
+                    "variant_data_revision": send_identity_match::VARIANT_DATA_REVISION,
+                    "error": err.to_string(),
+                    "candidates": [],
+                })),
+            }
+        }
+    }
 }
 
 #[tokio::main]

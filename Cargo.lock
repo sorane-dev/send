@@ -2333,6 +2333,7 @@ dependencies = [
  "hex",
  "reqwest",
  "send-crypto",
+ "send-identity-match",
  "send-relay-bin",
  "send-relay-core",
  "send-types",
