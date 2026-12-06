@@ -288,7 +288,7 @@ test('S3 presigned upload/download enforces key ownership, recipient authorizati
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const s3Presign = {
-    endpoint: 'https://s3.mock.local',
+    endpoint: 'https://s3.mock.example',
     region: 'auto',
     bucket: 'send-blobs',
     accessKeyId: 'test-key',
@@ -363,7 +363,7 @@ test('Chunked multipart S3 upload and presigned download round-trip end-to-end',
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const s3Presign = {
-    endpoint: 'https://s3.mock.local',
+    endpoint: 'https://s3.mock.example',
     region: 'auto',
     bucket: 'send-blobs',
     accessKeyId: 'test-key',
@@ -446,7 +446,7 @@ test('Auto delivery reads a non-replayable stream once and verifies a fragmented
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const s3 = createMockS3AndRelayFetch(store, blobStore, {
-    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'send-blobs',
+    endpoint: 'https://s3.mock.example', region: 'auto', bucket: 'send-blobs',
     accessKeyId: 'test-key', secretAccessKey: 'test-secret',
   });
   const sender = await generateSigningKeyPair();
@@ -492,7 +492,7 @@ test('Auto delivery reads a non-replayable stream once and verifies a fragmented
   const options = {
     auth: { rootPrivateJwk: recipient.privateJwk, rootPublicJwk: recipient.publicJwk },
     fetchImpl: async (input, init) => {
-      if (new URL(input).origin !== 'https://s3.mock.local') return s3.fetchImpl(input, init);
+      if (new URL(input).origin !== 'https://s3.mock.example') return s3.fetchImpl(input, init);
       const encrypted = s3.s3Objects.get(`blobs/${ref.blob_id}`);
       let offset = 0;
       const response = new Response(new ReadableStream({
@@ -529,7 +529,7 @@ test('Multipart limits reject before storage and upload errors abort the reserva
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const s3 = createMockS3AndRelayFetch(store, blobStore, {
-    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'send-blobs',
+    endpoint: 'https://s3.mock.example', region: 'auto', bucket: 'send-blobs',
     accessKeyId: 'test-key', secretAccessKey: 'test-secret',
   }, {
     failComplete: true,
@@ -562,8 +562,8 @@ test('Custom buckets are account-scoped, pin routing through default changes, an
   const key = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
   const customStorage = configureCustomStorage({
     S3_CUSTOM_STORAGE_KEY: key,
-    S3_CUSTOM_ENDPOINTS: 'https://s3.mock.local',
-    S3_CUSTOM_VERIFIED_10GB_BUCKETS: 'https://s3.mock.local/second-bucket',
+    S3_CUSTOM_ENDPOINTS: 'https://s3.mock.example',
+    S3_CUSTOM_VERIFIED_10GB_BUCKETS: 'https://s3.mock.example/second-bucket',
   }, {
     async read(scope) { return records.get(scope) ?? null; },
     async write(scope, expected, json) {
@@ -575,7 +575,7 @@ test('Custom buckets are account-scoped, pin routing through default changes, an
   const relay = { priority: 1, url: 'https://relay.mock.local/api/delivery/v1', provider: 'cloudflare' };
   const blobStore = createMemoryBlobStore(24_000_000_000);
   const s3 = createMockS3AndRelayFetch(createMemoryDeliveryRelayStore(), blobStore, {
-    endpoint: 'https://s3.mock.local', region: 'auto', bucket: 'shared',
+    endpoint: 'https://s3.mock.example', region: 'auto', bucket: 'shared',
     accessKeyId: 'test-key', secretAccessKey: 'test-secret',
   }, {
     allBuckets: true,
@@ -604,7 +604,7 @@ test('Custom buckets are account-scoped, pin routing through default changes, an
   const options = { auth: sender, fetchImpl: s3.fetchImpl };
   const recipientBucket = await keyHashFromDid(didJwkFromPublicJwk(recipient.rootPublicJwk));
   const registration = {
-    label: 'First', endpoint: 'https://s3.mock.local', bucket: 'first-bucket', region: 'auto',
+    label: 'First', endpoint: 'https://s3.mock.example', bucket: 'first-bucket', region: 'auto',
     access_key_id: 'first-key', secret_access_key: 'first-secret',
   };
   const { bucket: first } = await requestStorageBuckets(relay, { method: 'POST', body: registration }, options);

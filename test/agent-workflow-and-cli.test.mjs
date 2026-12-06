@@ -27,6 +27,8 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   sealDeliveryEnvelope,
+  SIGNING_ALG_SLH_DSA_SHA2_128F,
+  verifySignedManifest,
 } from '../protocol/delivery-envelope.js';
 import { base64UrlEncodeBytes } from '../protocol/delivery-verify.js';
 import {
@@ -169,22 +171,19 @@ test('grantAgentDelegationInManifest covers validation errors, key-ID collisions
       /1〜8760/,
     );
   }
-  // Non-P-256 did:jwk (valid SLH-DSA-SHA2-128f AKP key passes publicJwkFromDidJwk, then rejected by P-256 check)
-  const nonP256Did = `did:jwk:${base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({
-    kty: 'AKP',
-    alg: 'SLH-DSA-SHA2-128f',
-    pub: base64UrlEncodeBytes(new Uint8Array(32).fill(1)),
-  })))}`;
-  await assert.rejects(
-    () => grantAgentDelegationInManifest({
-      identity: principal,
-      agentDid: nonP256Did,
-      agentLabel: 'bot',
-      scopes: ['inbox:read'],
-      ttlHours: 1,
-    }),
-    /ES256 \(P-256\)/,
-  );
+  const pqcAgent = await generateSigningKeyPair(SIGNING_ALG_SLH_DSA_SHA2_128F);
+  const pqcGrant = await grantAgentDelegationInManifest({
+    identity: principal,
+    agentDid: pqcAgent.did,
+    agentLabel: 'PQC agent',
+    scopes: ['inbox:read'],
+    ttlHours: 1,
+  });
+  const verifiedManifest = await verifySignedManifest(pqcGrant.manifest);
+  const pqcKey = verifiedManifest.signing_keys.find((key) => key.id === pqcGrant.signingKeyId);
+  assert.equal(pqcKey.alg, SIGNING_ALG_SLH_DSA_SHA2_128F);
+  assert.equal(pqcKey.actor_did, pqcAgent.did);
+  assert.deepEqual(pqcKey.publicKeyJwk, pqcAgent.publicJwk);
 
   // 2. Fallback when prevManifest lacks encryption_keys/relays/signing_keys, plus non-ASCII label slug fallback & all constraints
   const sparsePrincipal = {
@@ -665,7 +664,7 @@ test('runSendCli covers storage (list/register/default/disable) and file (send/s
     const blobStore = createMemoryBlobStore();
     const threadStore = createMemoryDeliveryThreadStore();
     const s3Presign = {
-      endpoint: 'https://s3.cli-mock.local',
+      endpoint: 'https://s3.cli-mock.example',
       region: 'auto',
       bucket: 'send-blobs',
       accessKeyId: 'cli-key',
@@ -701,7 +700,7 @@ test('runSendCli covers storage (list/register/default/disable) and file (send/s
     const relayFetch = async (input, init) => {
       const req = input instanceof Request ? input : new Request(String(input), init);
       const url = new URL(req.url);
-      if (url.origin === 'https://s3.cli-mock.local') {
+      if (url.origin === 'https://s3.cli-mock.example') {
         const key = url.pathname.replace(/^\/send-blobs\//, '');
         if (req.method === 'POST' && url.searchParams.has('uploads')) {
           const uploadId = `up-${++uploadSeq}`;
