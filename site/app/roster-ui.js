@@ -56,6 +56,14 @@ const STATUS_OPTIONS = [
   ['removed', '抹消済み'],
 ];
 
+const PROCEDURE_STATUS_OPTIONS = [
+  ['pending', '審査待ち'],
+  ['active', '審査済み'],
+  ['temporarily_away', '保留'],
+  ['checked_out', '手続き完了'],
+  ['removed', '取り消し済み'],
+];
+
 const TRUST_LABEL = {
   vc_attested: '🪪 VC確認済',
   staff_verified: '✓ スタッフ確認',
@@ -167,7 +175,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const rec = rosters[id];
       const opt = document.createElement('option');
       opt.value = id;
-      opt.textContent = `${rec.roster.title} (${rec.roster.template_kind})`;
+      opt.textContent = `${rec.roster.title} (${rec.procedure ? '申請' : rec.roster.template_kind})`;
       opts.push(opt);
     }
     select.replaceChildren(...opts);
@@ -309,7 +317,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (visible.length === 0) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 6;
+      td.colSpan = rec.procedure ? 4 : 6;
       td.className = 'muted small';
       td.textContent = rec.procedure
         ? '申請が届いたら「オンライン回収」で台帳に取り込みます。'
@@ -347,7 +355,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const statusSel = document.createElement('select');
       statusSel.className = 'ai-select roster-status-select';
       statusSel.disabled = entry.status === 'removed';
-      for (const [val, lbl] of STATUS_OPTIONS) {
+      for (const [val, lbl] of rec.procedure ? PROCEDURE_STATUS_OPTIONS : STATUS_OPTIONS) {
         const o = document.createElement('option');
         o.value = val;
         o.textContent = lbl;
@@ -491,6 +499,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
       tdAct.append(actWrap);
       tr.append(tdMain, tdStatus, tdTrust, tdMeta, tdCheckin, tdAct);
+      if (rec.procedure) {
+        tdCheckin.hidden = true;
+        tdAct.hidden = true;
+      }
       return tr;
     });
 
@@ -531,6 +543,14 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       $(id)?.classList.toggle('hidden', Boolean(procedure));
     }
     $('procedure-active')?.classList.toggle('hidden', !procedure);
+    $('roster-checkin-heading').hidden = Boolean(procedure);
+    $('roster-actions-heading').hidden = Boolean(procedure);
+    const filters = $('roster-filter-status').options;
+    filters[0].textContent = procedure ? 'すべて（取り消し除く）' : 'すべて（抹消除く）';
+    for (const [value, label] of procedure ? PROCEDURE_STATUS_OPTIONS : STATUS_OPTIONS) {
+      const option = [...filters].find((filter) => filter.value === value);
+      if (option) option.textContent = procedure ? label : `${label} (${value})`;
+    }
     const blocked = procedure && intakeBlock(procedure.template);
     if (procedure) {
       renderProcedure($('procedure-active-content'), procedure.template);
@@ -658,6 +678,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       }
       procedureDraft = { source, template };
       renderProcedure($('procedure-preview-content'), template);
+      status.textContent = intakeBlock(template);
       preview.classList.remove('hidden');
     } catch (error) {
       if (revision === procedureReading) status.textContent = error.message;
