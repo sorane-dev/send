@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -147,15 +148,81 @@ func (c *Client) SendInline(
 	return c.SendPayload(ctx, sender, recipientKeyHash, "", contentType, payload, true)
 }
 
-// SendOID4VPRequest validates DCQL & My Number statutory policy before sending an E2EE `oid4vp.request`.
+// VerifyOID4VPRequestPayload validates an OID4VPRequestPayload policy and, when
+// `Protocol == "openid4vp-v1-signed"`, cryptographically verifies `SignedRequestJWT`
+// against `expectedSignerDID` and enforces equality between inner JAR and outer
+// `dcql_query` / `statutory_basis` / `client_id` / `nonce`.
+func VerifyOID4VPRequestPayload(
+	reqPayload OID4VPRequestPayload,
+	expectedSignerDID string,
+	nowSec int64,
+) ([]DCQLClaimSpec, error) {
+	isSigned := reqPayload.Protocol == "openid4vp-v1-signed"
+	effectiveDCQL := reqPayload.DCQLQueryJSON
+	effectiveBasis := reqPayload.StatutoryBasis
+	if isSigned {
+		jar := strings.TrimSpace(reqPayload.SignedRequestJWT)
+		if jar == "" {
+			return nil, errors.New("send: signed OID4VP request requires non-empty signed_request_jwt")
+		}
+		claims, err := VerifyOID4VPRequestJWT(jar, expectedSignerDID, nowSec)
+		if err != nil {
+			return nil, fmt.Errorf("send: signed_request_jwt verification failed: %w", err)
+		}
+		if cid, _ := claims["client_id"].(string); cid != reqPayload.ClientID {
+			return nil, errors.New("send: signed_request_jwt client_id does not match outer client_id")
+		}
+		if nonce, _ := claims["nonce"].(string); nonce != reqPayload.Nonce {
+			return nil, errors.New("send: signed_request_jwt nonce does not match outer nonce")
+		}
+		innerDCQLObj, ok := claims["dcql_query"]
+		if !ok {
+			return nil, errors.New("send: signed_request_jwt missing dcql_query")
+		}
+		var outerDCQLObj any
+		if err := json.Unmarshal([]byte(reqPayload.DCQLQueryJSON), &outerDCQLObj); err != nil {
+			return nil, fmt.Errorf("send: invalid outer dcql_query_json: %w", err)
+		}
+		innerDCQLBytes, err := json.Marshal(innerDCQLObj)
+		if err != nil {
+			return nil, err
+		}
+		var normalizedInner any
+		if err := json.Unmarshal(innerDCQLBytes, &normalizedInner); err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(normalizedInner, outerDCQLObj) {
+			return nil, errors.New("send: signed_request_jwt dcql_query does not match outer dcql_query_json")
+		}
+		var innerBasis *StatutoryBasis
+		if rawBasis, hasBasis := claims["statutory_basis"]; hasBasis && rawBasis != nil {
+			bBytes, err := json.Marshal(rawBasis)
+			if err != nil {
+				return nil, err
+			}
+			var sb StatutoryBasis
+			if err := json.Unmarshal(bBytes, &sb); err != nil {
+				return nil, fmt.Errorf("send: invalid statutory_basis in signed_request_jwt: %w", err)
+			}
+			innerBasis = &sb
+		}
+		if !reflect.DeepEqual(innerBasis, reqPayload.StatutoryBasis) {
+			return nil, errors.New("send: signed_request_jwt statutory_basis does not match outer statutory_basis")
+		}
+		effectiveDCQL = string(innerDCQLBytes)
+		effectiveBasis = innerBasis
+	}
+	return ValidateDCQLPolicy(effectiveDCQL, isSigned, effectiveBasis)
+}
+
+// SendOID4VPRequest validates DCQL, JAR signature, & My Number statutory policy before sending an E2EE `oid4vp.request`.
 func (c *Client) SendOID4VPRequest(
 	ctx context.Context,
 	sender *Identity,
 	recipientKeyHash string,
 	reqPayload OID4VPRequestPayload,
 ) (*SendResult, error) {
-	isSigned := reqPayload.Protocol == "openid4vp-v1-signed" && strings.TrimSpace(reqPayload.SignedRequestJWT) != ""
-	if _, err := ValidateDCQLPolicy(reqPayload.DCQLQueryJSON, isSigned, reqPayload.StatutoryBasis); err != nil {
+	if _, err := VerifyOID4VPRequestPayload(reqPayload, sender.Signing.DID, time.Now().Unix()); err != nil {
 		return nil, err
 	}
 	rawJSON, err := marshalJSONNoEscape(reqPayload)

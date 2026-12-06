@@ -137,17 +137,83 @@ public enum Oid4vpDcApiBridge {
         }
     }
 
+    /// Cryptographically verifies an OpenID4VP 1.0 JAR (`oauth-authz-req+jwt`) via Rust FFI.
+    public static func verifyRequestJwt(
+        jwt: String,
+        expectedSignerJwkJson: String? = nil,
+        expectedClientId: String? = nil,
+        expectedAud: String? = nil,
+        expectedNonce: String? = nil,
+        nowSec: UInt64? = UInt64(Date().timeIntervalSince1970)
+    ) throws -> VerifiedOid4vpRequestJwtRecord {
+        do {
+            return try verifyOid4vpRequestJwtFfi(
+                jwt: jwt,
+                expectedSignerJwkJson: expectedSignerJwkJson,
+                expectedClientId: expectedClientId,
+                expectedAud: expectedAud,
+                expectedNonce: expectedNonce,
+                nowSec: nowSec
+            )
+        } catch {
+            throw SendClientError.ffiError(error.localizedDescription)
+        }
+    }
+
+    private static func canonicalJsonData(_ rawJson: String) throws -> Data {
+        guard let data = rawJson.data(using: .utf8) else {
+            throw SendClientError.encodingError("Invalid UTF-8 JSON")
+        }
+        let obj = try JSONSerialization.jsonObject(with: data, options: [])
+        return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+    }
+
     /// Validates an incoming `Oid4vpRequestPayload` policy before invoking OS Credential Manager.
-    /// Rejects unsigned requests or missing `StatutoryBasisDto` if Individual Number is requested.
+    /// When `protocolName == "openid4vp-v1-signed"`, cryptographically verifies `signedRequestJwt`
+    /// and enforces equality between inner JAR and outer `dcqlQueryJson` / `statutoryBasis`.
     @discardableResult
-    public static func validateRequestPolicy(_ req: Oid4vpRequestPayload) throws -> [DcqlClaimDto] {
+    public static func validateRequestPolicy(
+        _ req: Oid4vpRequestPayload,
+        expectedSignerJwkJson: String? = nil,
+        nowSec: UInt64? = UInt64(Date().timeIntervalSince1970)
+    ) throws -> [DcqlClaimDto] {
         let isSigned = req.protocolName == "openid4vp-v1-signed"
-            && !(req.signedRequestJwt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let effectiveDcqlJson: String
+        let effectiveStatutoryBasis: StatutoryBasisRecord?
+        if isSigned {
+            guard let jar = req.signedRequestJwt?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !jar.isEmpty
+            else {
+                throw SendClientError.encodingError("signed OID4VP request requires non-empty signed_request_jwt")
+            }
+            let verified = try verifyRequestJwt(
+                jwt: jar,
+                expectedSignerJwkJson: expectedSignerJwkJson,
+                expectedClientId: req.clientId,
+                expectedAud: nil,
+                expectedNonce: req.nonce,
+                nowSec: nowSec
+            )
+            let innerDcql = try canonicalJsonData(verified.dcqlQueryJson)
+            let outerDcql = try canonicalJsonData(req.dcqlQueryJson)
+            guard innerDcql == outerDcql else {
+                throw SendClientError.encodingError("signed_request_jwt dcql_query does not match outer dcql_query_json")
+            }
+            let outerBasis = req.statutoryBasis?.toFfi()
+            guard verified.statutoryBasis == outerBasis else {
+                throw SendClientError.encodingError("signed_request_jwt statutory_basis does not match outer statutory_basis")
+            }
+            effectiveDcqlJson = verified.dcqlQueryJson
+            effectiveStatutoryBasis = verified.statutoryBasis
+        } else {
+            effectiveDcqlJson = req.dcqlQueryJson
+            effectiveStatutoryBasis = req.statutoryBasis?.toFfi()
+        }
         do {
             let parsed = try validateOid4vpDcqlPolicy(
-                dcqlJson: req.dcqlQueryJson,
+                dcqlJson: effectiveDcqlJson,
                 isSignedRequest: isSigned,
-                statutoryBasis: req.statutoryBasis?.toFfi()
+                statutoryBasis: effectiveStatutoryBasis
             )
             return parsed.map { DcqlClaimDto(namespace: $0.namespace, claimName: $0.claimName) }
         } catch {

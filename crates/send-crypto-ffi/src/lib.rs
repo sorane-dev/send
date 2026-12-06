@@ -21,7 +21,7 @@ use send_crypto::mdoc::{
     DcqlClaimSpec, EphemeralP256JweKey, Oid4vpVerifierSession, StatutoryBasis, build_dcql_query,
     build_oid4vp_session_transcript, extract_x5chain_from_device_response, jwk_thumbprint_sha256,
     sign_oid4vp_request_jwt, validate_dcql_policy, verify_device_response,
-    verify_device_response_strict,
+    verify_device_response_strict, verify_oid4vp_request_jwt,
 };
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_crypto::x509::verify_x5chain_and_extract_leaf_p256_jwk;
@@ -1159,6 +1159,58 @@ pub fn sign_oid4vp_request_jwt_ffi(
     )?)
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VerifiedOid4vpRequestJwtRecord {
+    pub iss: String,
+    pub client_id: String,
+    pub aud: Option<String>,
+    pub nonce: String,
+    pub iat: Option<u64>,
+    pub exp: u64,
+    pub dcql_query_json: String,
+    pub statutory_basis: Option<StatutoryBasisRecord>,
+    pub signer_jwk_json: String,
+}
+
+#[uniffi::export]
+pub fn verify_oid4vp_request_jwt_ffi(
+    jwt: &str,
+    expected_signer_jwk_json: Option<String>,
+    expected_client_id: Option<String>,
+    expected_aud: Option<String>,
+    expected_nonce: Option<String>,
+    now_sec: Option<u64>,
+) -> Result<VerifiedOid4vpRequestJwtRecord, CryptoFfiError> {
+    let expected_signer: Option<PublicJwk> = match expected_signer_jwk_json {
+        Some(ref s) if !s.trim().is_empty() => Some(serde_json::from_str(s)?),
+        _ => None,
+    };
+    let verified = verify_oid4vp_request_jwt(
+        jwt,
+        expected_signer.as_ref(),
+        expected_client_id.as_deref(),
+        expected_aud.as_deref(),
+        expected_nonce.as_deref(),
+        now_sec,
+    )?;
+    Ok(VerifiedOid4vpRequestJwtRecord {
+        iss: verified.iss,
+        client_id: verified.client_id,
+        aud: verified.aud,
+        nonce: verified.nonce,
+        iat: verified.iat,
+        exp: verified.exp,
+        dcql_query_json: verified.dcql_query_json,
+        statutory_basis: verified.statutory_basis.map(|b| StatutoryBasisRecord {
+            law_name: b.law_name,
+            provision: b.provision,
+            purpose: b.purpose,
+            authorized_verifier_id: b.authorized_verifier_id,
+        }),
+        signer_jwk_json: serde_json::to_string(&verified.signer_jwk)?,
+    })
+}
+
 #[uniffi::export]
 pub fn verify_oid4vp_verifier_session_response_with_encryption(
     session_json: &str,
@@ -1701,6 +1753,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(jar.split('.').count(), 3);
+        let verifier_pub_jwk_json = serde_json::to_string(
+            &serde_json::from_str::<IdentityBundleJson>(&verifier_json)
+                .unwrap()
+                .signing
+                .public_jwk,
+        )
+        .unwrap();
+        let verified_jar = verify_oid4vp_request_jwt_ffi(
+            &jar,
+            Some(verifier_pub_jwk_json.clone()),
+            Some("https://verifier.example.jp".into()),
+            None,
+            Some("nonce-123".into()),
+            Some(now + 10),
+        )
+        .unwrap();
+        assert_eq!(verified_jar.nonce, "nonce-123");
+        assert_eq!(verified_jar.client_id, "https://verifier.example.jp");
+        // Unanchored self-signed without expected_signer and wrong nonce must fail
+        assert!(
+            verify_oid4vp_request_jwt_ffi(
+                &jar,
+                None,
+                Some("https://verifier.example.jp".into()),
+                None,
+                Some("nonce-123".into()),
+                Some(now + 10),
+            )
+            .is_err()
+        );
+        assert!(
+            verify_oid4vp_request_jwt_ffi(
+                &jar,
+                Some(verifier_pub_jwk_json),
+                Some("https://verifier.example.jp".into()),
+                None,
+                Some("wrong-nonce".into()),
+                Some(now + 10),
+            )
+            .is_err()
+        );
 
         // Verifier session creation & negative checks on malformed CBOR / bad sender / unencrypted
         let session_json = create_oid4vp_verifier_session_json(
