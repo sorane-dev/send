@@ -45,8 +45,9 @@ and approval rules.
 
 The Web app starts GitHub App OAuth with PKCE and checks the returned state.
 The [Worker OAuth handler](../../worker/github-oauth.ts) exchanges the code
-using its configured GitHub App client ID and secret. Operators can restrict
-callback URLs with `GITHUB_APP_ALLOWED_REDIRECT_URIS`.
+using its configured GitHub App client ID and secret. Operators must configure
+the exact callback URLs in `GITHUB_APP_ALLOWED_REDIRECT_URIS`; code exchange
+fails closed when the allowlist is absent or empty.
 The browser keeps the inference session in memory and sends inference requests
 directly to GitHub Models. The relay exchange has no durable token store.
 

@@ -13,8 +13,8 @@ const PKCE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 export interface GitHubAppOAuthConfig {
   clientId: string;
   clientSecret: string;
-  /** Optional strict allowlist of exact redirect URIs. */
-  allowedRedirectUris?: ReadonlySet<string>;
+  /** Strict allowlist of exact redirect URIs. Required for code exchange. */
+  allowedRedirectUris: ReadonlySet<string>;
 }
 
 export function githubAppOAuthConfigFromEnv(env: Record<string, unknown>): GitHubAppOAuthConfig | undefined {
@@ -33,7 +33,7 @@ export function githubAppOAuthConfigFromEnv(env: Record<string, unknown>): GitHu
   return {
     clientId,
     clientSecret,
-    ...(allowedList.length > 0 ? { allowedRedirectUris: new Set(allowedList) } : {}),
+    allowedRedirectUris: new Set(allowedList),
   };
 }
 
@@ -49,7 +49,7 @@ function validateRedirectUri(raw: string, allowed?: ReadonlySet<string>): string
   if (parsed.username || parsed.password || parsed.hash) return null;
   const isLocalDev = parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
   if (parsed.protocol !== 'https:' && !isLocalDev) return null;
-  if (allowed && allowed.size > 0 && !allowed.has(trimmed)) {
+  if (!allowed || allowed.size === 0 || !allowed.has(trimmed)) {
     return null;
   }
   return trimmed;
