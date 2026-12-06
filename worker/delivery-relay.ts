@@ -6,6 +6,7 @@
 import { hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
 import {
   base64UrlDecodeBytes,
+  canonicalPublicP256Jwk,
   didJwkFromPublicJwk,
   keyHashFromDid,
   publicJwkFromDidJwk,
@@ -1102,6 +1103,20 @@ export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> |
   }
 }
 
+function accessAuditPublicKeyFromEnv(raw: unknown): P256PublicJwk | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    if (typeof raw !== 'string') throw new Error();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || 'd' in parsed) throw new Error();
+    const key = canonicalPublicP256Jwk(parsed);
+    if (![key.x, key.y].every((value) => /^[A-Za-z0-9_-]{43}$/.test(value))) throw new Error();
+    return key;
+  } catch {
+    throw new Error('DELIVERY_AUDIT_PUBLIC_KEY_JWK must contain only a P-256 public key');
+  }
+}
+
 function positiveIntegerEnv(value: unknown): number | undefined {
   if (typeof value !== 'string' || !/^[0-9]+$/.test(value.trim())) return undefined;
   const bytes = Number(value);
@@ -1154,6 +1169,7 @@ export function deliveryRelayOptionsFromEnv(
   const accessLogEncKeyRaw = typeof env.ACCESS_LOG_ENC_KEY === 'string' && env.ACCESS_LOG_ENC_KEY.trim()
     ? env.ACCESS_LOG_ENC_KEY.trim()
     : undefined;
+  const accessLogPublicJwk = accessAuditPublicKeyFromEnv(env.DELIVERY_AUDIT_PUBLIC_KEY_JWK);
   const accessLogTtlDays = positiveIntegerEnv(env.ACCESS_LOG_TTL_DAYS);
   const appealUrlRaw = typeof env.LEGAL_APPEAL_URL === 'string' && env.LEGAL_APPEAL_URL.trim()
     ? env.LEGAL_APPEAL_URL.trim()
@@ -1177,6 +1193,7 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.complianceStore ? { complianceStore: extra.complianceStore } : {}),
     ...(adminTokenRaw ? { adminAuthToken: adminTokenRaw } : {}),
     ...(accessLogEncKeyRaw ? { accessLogEncKey: accessLogEncKeyRaw } : {}),
+    ...(accessLogPublicJwk ? { accessLogPublicJwk } : {}),
     ...(accessLogTtlDays ? { accessLogTtlMs: accessLogTtlDays * 24 * 60 * 60 * 1000 } : {}),
     ...(env.TRUST_PROXY === 'true' ? { trustProxy: true } : {}),
     ...(appealUrlRaw ? { appealUrl: appealUrlRaw } : {}),
@@ -1348,16 +1365,21 @@ export async function dispatchDeliveryRelay(
         return jsonResponse({ error: 'invalid_takedown_request' }, 400);
       }
       let deleted = false;
-      // Under DMCA dispute_hold, temporarily hide via 451 without permanent deletion so counter-notice can restore it.
-      if (!disputeHold) {
+      const holds = await complianceStore.getActiveLegalHolds(targetKind, targetId, nowMs);
+      const recipient = typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)
+        ? body.recipient_bucket : undefined;
+      const recipientHolds = targetKind === 'envelope_id' && recipient
+        ? await complianceStore.getActiveLegalHolds('key_hash', recipient, nowMs) : [];
+      // A hold permits hiding access but keeps the evidence intact.
+      if (!disputeHold && holds.length === 0 && recipientHolds.length === 0) {
         if (targetKind === 'alias_key' && store.forceDeleteAlias) {
           deleted = await store.forceDeleteAlias(targetId);
         } else if (targetKind === 'key_hash' && store.deleteManifest) {
           deleted = await store.deleteManifest(targetId);
         } else if (targetKind === 'blob_id') {
           deleted = await blobStore.delete(targetId);
-        } else if (targetKind === 'envelope_id' && typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)) {
-          const removed = await store.ackEnvelopes(body.recipient_bucket, [targetId]);
+        } else if (targetKind === 'envelope_id' && recipient) {
+          const removed = await store.ackEnvelopes(recipient, [targetId]);
           deleted = removed.length > 0;
         }
       }
@@ -1615,6 +1637,18 @@ export async function dispatchDeliveryRelay(
       const preservedBlobs = targetId
         ? await complianceStore.listPreservedEvidence('blob_id', targetId)
         : [];
+      const recipient = typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)
+        ? body.recipient_bucket : undefined;
+      let heldInboxEnvelope: DeliveryStoredEnvelope | null = null;
+      if (recipient && targetId && HEX_SHA256_RE.test(targetId) && store.getEnvelope) {
+        const [envelopeHolds, bucketHolds] = await Promise.all([
+          complianceStore.getActiveLegalHolds('envelope_id', targetId, nowMs),
+          complianceStore.getActiveLegalHolds('key_hash', recipient, nowMs),
+        ]);
+        if (envelopeHolds.length + bucketHolds.length > 0) {
+          heldInboxEnvelope = await store.getEnvelope(recipient, targetId) ?? null;
+        }
+      }
       const audit = await complianceStore.appendAdminAudit({
         action: 'disclosure_export',
         actor: adminActor,
@@ -1624,6 +1658,7 @@ export async function dispatchDeliveryRelay(
           access_record_count: accessRecords.length,
           preserved_envelope_count: preservedEnvelopes.length,
           preserved_blob_count: preservedBlobs.length,
+          held_inbox_envelope: heldInboxEnvelope !== null,
         },
         occurred_at_ms: nowMs,
       });
@@ -1635,6 +1670,7 @@ export async function dispatchDeliveryRelay(
           access_audit_records: accessRecords,
           preserved_envelopes: preservedEnvelopes,
           preserved_blobs: preservedBlobs,
+          ...(heldInboxEnvelope ? { held_inbox_envelope: heldInboxEnvelope } : {}),
           audit_seq: audit.seq,
         },
         200,
@@ -1719,6 +1755,10 @@ export async function dispatchDeliveryRelay(
     if (!customStorage) return null;
     const current = await customStorage.upload(blobId);
     if (!current) return null;
+    if (current.owner !== actor && (!recipientAck || !current.recipients.includes(actor))) return 'forbidden' as const;
+    if (complianceStore && (await complianceStore.getActiveLegalHolds('blob_id', blobId, nowMs)).length > 0) {
+      return 'held' as const;
+    }
     const updated = await customStorage.changeUpload(blobId, (upload) => {
       if (upload.owner !== actor && (!recipientAck || !upload.recipients.includes(actor))) return null;
       if (upload.state === 'deleting' || upload.state === 'released') return upload;
@@ -2481,6 +2521,7 @@ export async function dispatchDeliveryRelay(
       const custom = await deleteCustomBlob(blobId, auth.bucket, false);
       if (custom === 'forbidden') return jsonResponse({ error: 'forbidden' }, 403);
       if (custom === 'retry') return jsonResponse({ error: 's3_blob_delete_failed' }, 502);
+      if (custom === 'held') return jsonResponse({ error: 'erasure_deferred_legal_hold' }, 423);
       if (custom) return jsonResponse({ ok: true, deleted: custom === 'deleted' }, 200);
       const owner = await blobStore.ownerOf(blobId);
       if (owner === null) return jsonResponse({ error: 'blob_not_found' }, 404);
@@ -2488,6 +2529,9 @@ export async function dispatchDeliveryRelay(
         ? await blobStore.canDelete(blobId, auth.bucket)
         : owner === auth.bucket;
       if (!allowed) return jsonResponse({ error: 'forbidden' }, 403);
+      if (complianceStore && (await complianceStore.getActiveLegalHolds('blob_id', blobId, nowMs)).length > 0) {
+        return jsonResponse({ error: 'erasure_deferred_legal_hold' }, 423);
+      }
       const deleted = await blobStore.delete(blobId);
       if (deleted) {
         await deleteS3BlobIfConfigured(blobId);
@@ -4150,12 +4194,19 @@ export async function dispatchDeliveryRelay(
     if (held) {
       return jsonResponse({ error: 'erasure_deferred_legal_hold' }, 423);
     }
+    const pending = await store.listInbox(auth.bucket, 0);
+    if (complianceStore) {
+      const heldEnvelopes = await Promise.all(pending.map((item) =>
+        complianceStore.getActiveLegalHolds('envelope_id', item.envelope_id, nowMs)));
+      if (heldEnvelopes.some((holds) => holds.length > 0)) {
+        return jsonResponse({ error: 'erasure_deferred_legal_hold' }, 423);
+      }
+    }
     const manifestDeleted = store.deleteManifest ? await store.deleteManifest(auth.bucket) : false;
     const subs = await notificationStore.listSubscriptions(auth.bucket);
     for (const sub of subs) {
       await notificationStore.deleteSubscription(auth.bucket, sub.subscription_id);
     }
-    const pending = await store.listInbox(auth.bucket, 0);
     const removedEnvelopes = pending.length > 0
       ? (await store.ackEnvelopes(auth.bucket, pending.map((e) => e.envelope_id))).length
       : 0;

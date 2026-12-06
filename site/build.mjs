@@ -634,7 +634,7 @@ const legalPrivacy = page('soraneSend — プライバシーポリシー（ド�
       <ul>
         <li><strong>公開鍵マニフェスト・エイリアス:</strong> 配送先解決のために利用者が自ら公開した公開鍵・表示名・エイリアス。</li>
         <li><strong>暗号化エンベロープ:</strong> 受信者による ACK 後または最長 30 日で自動削除されます（Legal Hold 対象を除く）。</li>
-        <li><strong>アクセス監査ログ（Write-Only 暗号化）:</strong> 法令に基づく発信者情報開示請求等への対応のため、送信・公開操作時の接続元 IP・TCP 送信元ポート・UTC タイムスタンプを <strong>P-256 ECIES 公開鍵で Write-Only 暗号化</strong> して保存します。リレー本体は秘密鍵を保持せず、通常運用中に平文の接続元情報を閲覧できません。ログは原則 90 日で自動消去されます。</li>
+        <li><strong>アクセス監査ログ（Write-Only 暗号化）:</strong> 法令に基づく発信者情報開示請求等への対応のため、送信・公開操作時の接続元 IP と UTC タイムスタンプを <strong>P-256 ECIES 公開鍵で Write-Only 暗号化</strong> して保存します。リレー本体は秘密鍵を保持せず、通常運用中に平文の接続元情報を閲覧できません。ログは原則 90 日で自動消去されます。</li>
       </ul>
       <h2>2. 利用者の権利（個人情報保護法・GDPR 自己開示 / 削除）</h2>
       <p>利用者は Web アプリ設定画面または認証済み API（<code>GET /api/delivery/v1/self/export</code> / <code>DELETE /api/delivery/v1/self</code>）により、リレー上に保持されている自身のマニフェスト・通知購読・未受領エンベロープをいつでもエクスポートまたは即時削除できます。ただし、法令に基づく有効な Legal Hold 期間中は削除が保留（HTTP <code>423 Locked</code>）されます。</p>
@@ -652,7 +652,7 @@ const legalPrivacyEn = page('soraneSend — Privacy Policy (Draft)', 'Service-wi
       <ul>
         <li><strong>Public Key Manifests &amp; Aliases:</strong> Public keys, display names, and aliases you choose to publish for discovery.</li>
         <li><strong>Encrypted Envelopes:</strong> Deleted upon recipient acknowledgment or automatically after 30 days (unless subject to an active Legal Hold).</li>
-        <li><strong>Write-Only Encrypted Access Audit Logs:</strong> To comply with statutory disclosure orders, connection metadata (source IP, TCP source port, UTC millisecond timestamp) is sealed at write time with an offline <strong>P-256 ECIES public key</strong>. The relay runtime holds no decryption key and cannot read plaintext network logs. Records expire automatically after 90 days by default.</li>
+        <li><strong>Write-Only Encrypted Access Audit Logs:</strong> To comply with statutory disclosure orders, connection metadata (source IP and UTC millisecond timestamp) is sealed at write time with an offline <strong>P-256 ECIES public key</strong>. The relay runtime holds no decryption key and cannot read plaintext network logs. Records expire automatically after 90 days by default.</li>
       </ul>
       <h2>2. Your Rights (APPI / GDPR Self-Service Export &amp; Erasure)</h2>
       <p>You may export or erase your published manifest, push subscriptions, and pending envelopes at any time via the Web app Settings or authenticated endpoints (<code>GET /api/delivery/v1/self/export</code> and <code>DELETE /api/delivery/v1/self</code>). Erasure is deferred (HTTP <code>423 Locked</code>) only while an active statutory Legal Hold applies.</p>

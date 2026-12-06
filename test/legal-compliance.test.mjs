@@ -13,6 +13,7 @@ import {
 } from '../worker/compliance.js';
 import {
   createMemoryDeliveryRelayStore,
+  deliveryRelayOptionsFromEnv,
   dispatchDeliveryRelay,
   generateRelaySigningKey,
 } from '../worker/delivery-relay.js';
@@ -237,6 +238,17 @@ test('P0: Legal Hold preserves envelope evidence across recipient ACK and blocks
     opts,
   );
   assert.equal(holdResp.status, 200);
+
+  const eraseBeforeAck = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/self', {
+      method: 'DELETE',
+      headers: await authHeadersFor(store, opts, bob),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(eraseBeforeAck.status, 423);
+  assert.equal(await store.hasEnvelope(bob.keyHash, sealed.envelopeId), true);
 
   // Bob acknowledges envelope (removes from his inbox, but evidence is preserved!)
   const ackHeaders = await authHeadersFor(store, opts, bob);
@@ -639,13 +651,16 @@ test('US/EU compliance: Write-Only P-256 ECIES access log, NCMEC CSAM auto-hold,
   );
   const auditPubJwk = await crypto.subtle.exportKey('jwk', auditKp.publicKey);
   const auditPrivJwk = await crypto.subtle.exportKey('jwk', auditKp.privateKey);
+  assert.throws(() => deliveryRelayOptionsFromEnv({
+    DELIVERY_AUDIT_PUBLIC_KEY_JWK: JSON.stringify(auditPrivJwk),
+  }), /must contain only a P-256 public key/);
 
   const trustedFlagger = await makeIdentity();
   const infringer = await makeIdentity();
   const opts = {
     complianceStore,
     adminAuthToken: 'admin-secret',
-    accessLogPublicJwk: auditPubJwk,
+    ...deliveryRelayOptionsFromEnv({ DELIVERY_AUDIT_PUBLIC_KEY_JWK: JSON.stringify(auditPubJwk) }),
     trustProxy: true,
     appealUrl: 'https://send.sorane.dev/android/privacy/',
     trustedFlaggerBuckets: new Set([trustedFlagger.keyHash]),
@@ -918,3 +933,86 @@ test('5-cloud KVS ComplianceStore: suspensions, strikes, legal holds, evidence, 
   assert.equal(reports[0].flagger_tier, 'trusted_flagger');
 });
 
+
+test('Relay administrators can suspend and restore a published identity without altering its manifest', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const complianceStore = createMemoryComplianceStore();
+  const alice = await makeIdentity();
+  let nowMs = Date.now();
+  const opts = { complianceStore, adminAuthToken: 'test-suspension-admin', nowMs: () => nowMs };
+  const request = (path, init) => dispatchDeliveryRelay(new Request(`https://relay.example${path}`, init), store, opts);
+  const admin = (method, body, authorized = true) => request('/internal/admin/suspend', {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      ...(authorized ? { authorization: 'Bearer test-suspension-admin' } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const target = { target_kind: 'key_hash', target_id: alice.keyHash };
+  const read = () => request(`/api/delivery/v1/manifests/${alice.keyHash}`);
+  await store.putManifest(alice.keyHash, alice.manifest);
+
+  assert.equal((await admin('POST', target, false)).status, 401);
+  for (const method of ['POST', 'DELETE']) {
+    const invalid = await admin(method, { target_kind: 'unknown', target_id: alice.keyHash });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error, 'invalid_suspend_request');
+  }
+  assert.equal((await read()).status, 200);
+
+  const timed = await admin('POST', { ...target, ttl_seconds: 2, reason_code: 'verification_review', case_ref: 'TEST-1' });
+  assert.equal(timed.status, 200);
+  const restricted = await read();
+  assert.equal(restricted.status, 403);
+  assert.equal((await restricted.json()).reason_code, 'verification_review');
+  nowMs += 2_000;
+  assert.deepEqual(await (await read()).json(), alice.manifest);
+
+  assert.equal((await admin('POST', target)).status, 200);
+  assert.equal((await read()).status, 403);
+  const restored = await admin('DELETE', target);
+  assert.equal(restored.status, 200);
+  assert.equal((await restored.json()).removed, true);
+  assert.deepEqual(await (await read()).json(), alice.manifest);
+
+  const entries = await complianceStore.listAdminAudit();
+  assert.deepEqual(entries.map((entry) => entry.action), ['suspend', 'suspend', 'unsuspend']);
+  assert.equal(await verifyAdminAuditChain(entries), true);
+});
+
+test('Expired access audit rows remain exportable until the hold on their actor is released', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const complianceStore = createMemoryComplianceStore();
+  const nowMs = Date.now();
+  const opts = { complianceStore, adminAuthToken: 'test-hold-admin', nowMs: () => nowMs };
+  const admin = (path, method, body) => dispatchDeliveryRelay(new Request(`https://relay.example/internal/admin/${path}`, {
+    method, headers: { authorization: 'Bearer test-hold-admin', 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }), store, opts);
+  const actorBucket = 'a'.repeat(64);
+  const targetId = 'b'.repeat(64);
+  const caseRef = 'TEST-AUDIT-HOLD';
+  for (const [eventId, actor] of [['held', actorBucket], ['ordinary', 'c'.repeat(64)]]) {
+    await complianceStore.appendAccessAudit({
+      event_id: eventId, event_type: 'submit', target_id: targetId,
+      actor_bucket: actor, occurred_at_ms: nowMs - 2_000, sealed_network_info: 'unsealed_hash:fixture',
+      expires_at: nowMs - 1_000,
+    });
+  }
+  const created = await admin('legal-hold', 'POST', { target_kind: 'key_hash', target_id: actorBucket, case_ref: caseRef });
+  assert.equal(created.status, 200);
+  const { hold_id: holdId } = await created.json();
+  assert.equal(await complianceStore.purgeExpiredAccessAudit(nowMs), 1);
+
+  const disclose = () => admin('disclosure-export', 'POST', { case_ref: caseRef, actor_bucket: actorBucket });
+  const before = await disclose();
+  assert.equal(before.status, 200);
+  assert.deepEqual((await before.json()).access_audit_records.map((row) => row.event_id), ['held']);
+  assert.equal((await admin('legal-hold', 'DELETE', {})).status, 400);
+  const released = await admin('legal-hold', 'DELETE', { hold_id: holdId });
+  assert.equal(released.status, 200);
+  assert.equal((await released.json()).removed, true);
+  assert.equal(await complianceStore.purgeExpiredAccessAudit(nowMs), 1);
+  assert.deepEqual((await (await disclose()).json()).access_audit_records, []);
+});

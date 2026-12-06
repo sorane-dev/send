@@ -26,19 +26,21 @@ node scripts/compliance-ops.mjs keygen \
 
 | Variable | Storage | Purpose & Notes |
 | --- | --- | --- |
-| `DELIVERY_ADMIN_TOKEN` | Secret | High-entropy token (32+ bytes) for Admin API `Authorization: Bearer ...` |
+| `ADMIN_AUTH_TOKEN` | Secret | High-entropy token (32+ bytes) for Admin API `Authorization: Bearer ...` |
 | `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | **Public JWK only** from Section 1.1 (must NOT contain the `d` parameter) |
 | `DELIVERY_TRUSTED_FLAGGER_DIDS` | Env | Comma-separated DIDs of EU DSA Art. 22 certified Trusted Flaggers (optional) |
-| `DELIVERY_ACCESS_AUDIT_TTL_MS` | Env | Auto-purge TTL for access audit logs (default: `7776000000` = 90 days) |
+| `ACCESS_LOG_TTL_DAYS` | Env | Auto-purge TTL for access audit logs (default: `90` days) |
 
 **Cloudflare Workers example:**
 ```bash
-npx wrangler secret put DELIVERY_ADMIN_TOKEN
+npx wrangler secret put ADMIN_AUTH_TOKEN
 npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 ```
 
 ### 1.3 Private Intake Channels
-- `legal@sorane.dev`: Lawful disclosure, takedown, DMCA, DSA, and APPI requests (kept separate from public GitHub Issues; access restricted to legal/compliance operators).
+
+The legal request forms at `/legal/abuse/` and `/ja/legal/abuse/` accept disclosure, preservation, rights, and personal-data requests. Configure the public `SEND_LEGAL_INTAKE` build variable with the signed invitation, recipient DID, and relay URL. Keep the recipient keys and case files in the operator’s custody. For the CLI setup and collection commands, see the [intake setup](compliance-runbook-ja.md#13-非公開窓口の開通).
+
 - `security@sorane.dev`: Vulnerability reports and EU CRA notices (published in `https://send.sorane.dev/.well-known/security.txt`).
 
 ---
@@ -47,18 +49,18 @@ npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 
 ### 2.1 Initial Response (Preservation Order / Evidence Preservation)
 
-Upon receiving a court preservation order or valid preservation request, immediately place a **Legal Hold** to suspend 90-day TTL expiry and recipient-ACK deletion:
+Upon receiving a court preservation order or valid preservation request, immediately apply a **Legal Hold** to protect evidence from expiry or recipient acknowledgment. Delivery envelopes expire after 30 days and access audit logs after 90 days by default.
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/legal-hold" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
     "target_id": "<64-char hex key_hash or envelope_id>",
     "case_ref": "JP-COURT-2026-XXXX",
     "operator_id": "legal-ops-01",
-    "ttl_days": 180
+    "hold_days": 180
   }'
 ```
 
@@ -70,8 +72,10 @@ Once a disclosure order is finalized (and after statutory sender consultation wh
 
 ```bash
 # 1. Fetch sealed access audit records from the relay
-curl -sS "${RELAY_URL}/internal/admin/access-audit?target_id=<target_id>&from_ms=<start_utc_ms>&to_ms=<end_utc_ms>" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+curl --fail-with-body -sS -X POST "${RELAY_URL}/internal/admin/disclosure-export" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"case_ref":"CASE-2026-001","target_id":"<target_id>","from_ms":1760000000000,"to_ms":1760000001000}' \
   -o /tmp/audit-sealed.json
 
 # 2. Transfer to the offline environment and decrypt with the offline private key (output mode 0600)
@@ -84,7 +88,9 @@ node scripts/compliance-ops.mjs decrypt-audit \
 rm -f /tmp/audit-sealed.json
 ```
 
-Decrypted records include `occurred_at_utc` (UTC millisecond precision), `network_info.ip` (source IP), `network_info.port` (TCP source port), `action`, and `target_id`.
+Decrypted records include `occurred_at_utc` (UTC millisecond precision), `network_info.ip` (source IP), `action`, and `target_id`. The Cloudflare Worker uses the IP provided by the edge and omits the TCP source port.
+
+To export held ciphertext that is still in the inbox, use its envelope ID as `target_id` and include the `recipient_bucket`.
 
 ---
 
@@ -94,7 +100,7 @@ Decrypted records include `occurred_at_utc` (UTC millisecond precision), `networ
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -120,7 +126,7 @@ For DMCA notices, set `status: "dispute_hold"` and `record_strike: true` (reachi
 ```bash
 # Provisional DMCA hold (dispute_hold + strike)
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -137,7 +143,7 @@ If a valid Counter-Notice (17 U.S.C. § 512(g)) is received and no lawsuit notic
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -166,7 +172,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
 ```bash
 node scripts/compliance-ops.mjs verify-chain \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}"
+  --token "${ADMIN_AUTH_TOKEN}"
 ```
 
 Confirm that `OK: Admin audit hash chain verified (...)` is printed. Escalate immediately as a security incident if verification fails.
@@ -176,7 +182,7 @@ Confirm that `OK: Admin audit hash chain verified (...)` is printed. Escalate im
 ```bash
 node scripts/compliance-ops.mjs transparency-report \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}" \
+  --token "${ADMIN_AUTH_TOKEN}" \
   --period 2026-Q4 \
   --out ./transparency-2026-Q4.md
 ```
@@ -195,7 +201,7 @@ node scripts/generate-bom.mjs --out-dir bom-out
 
 ## 6. External Registration & Pre-Launch Checklist
 
-- [ ] **Key Provisioning**: Configure `DELIVERY_ADMIN_TOKEN` and `DELIVERY_AUDIT_PUBLIC_KEY_JWK` (public key only) on the production relay; store the private key offline.
+- [ ] **Key Provisioning**: Configure `ADMIN_AUTH_TOKEN` and `DELIVERY_AUDIT_PUBLIC_KEY_JWK` (public key only) on the production relay; store the private key offline.
 - [ ] **Intake Mailboxes**: Verify delivery and restricted operator access for `legal@sorane.dev` and `security@sorane.dev`; publish PGP public key.
 - [ ] **Legal Review**: Obtain counsel sign-off on `/legal/terms/`, `/legal/privacy/`, `/legal/abuse/` drafts and lawful disclosure SOPs.
 - [ ] **DMCA Designated Agent**: Register with the US Copyright Office DMCA Directory (for US-facing operations; renew every 3 years).
