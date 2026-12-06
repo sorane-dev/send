@@ -157,5 +157,176 @@
         }
       }
     }
+  },
+  {
+    "date": "2026-12-06",
+    "commit": "ce31077",
+    "code": {
+      "implementationLines": 119247,
+      "testLines": 59315,
+      "implementationFiles": 227,
+      "testFiles": 75,
+      "byLanguage": {
+        "go": {
+          "implementationLines": 9833,
+          "testLines": 8165
+        },
+        "javascript": {
+          "implementationLines": 13912,
+          "testLines": 24217
+        },
+        "kotlin": {
+          "implementationLines": 9907,
+          "testLines": 1366
+        },
+        "lean": {
+          "implementationLines": 4230,
+          "testLines": 0
+        },
+        "rust": {
+          "implementationLines": 33337,
+          "testLines": 24020
+        },
+        "swift": {
+          "implementationLines": 9289,
+          "testLines": 1547
+        },
+        "typescript": {
+          "implementationLines": 38739,
+          "testLines": 0
+        }
+      }
+    },
+    "dependencies": {
+      "npm": {
+        "runtime": 9,
+        "dev": 3
+      },
+      "rust": {
+        "runtime": 37,
+        "build": 0,
+        "dev": 3
+      },
+      "go": {
+        "runtime": 0
+      },
+      "sourceLines": {
+        "npmRuntime": 148028,
+        "rustRuntime": 2706937,
+        "total": 2854965
+      },
+      "sourcePackages": {
+        "npmRuntime": 30,
+        "rustRuntime": 293
+      },
+      "names": {
+        "npmRuntime": [
+          "@digitalbazaar/bbs-2023-cryptosuite",
+          "@digitalbazaar/bls12-381-multikey",
+          "@digitalbazaar/credentials-context",
+          "@digitalbazaar/data-integrity",
+          "@digitalbazaar/data-integrity-context",
+          "@digitalbazaar/multikey-context",
+          "jsonld-signatures",
+          "jsqr",
+          "qrcode-generator"
+        ],
+        "npmDev": [
+          "@types/node",
+          "typescript",
+          "wrangler"
+        ],
+        "rustRuntime": [
+          "aes-gcm",
+          "async-trait",
+          "axum",
+          "base64ct",
+          "camellia",
+          "chacha20poly1305",
+          "ciborium",
+          "flate2",
+          "fn-dsa",
+          "futures-util",
+          "getrandom",
+          "hex",
+          "hkdf",
+          "hmac",
+          "log",
+          "ml-kem",
+          "p256",
+          "passauf",
+          "reqwest",
+          "ring",
+          "rusqlite",
+          "rustls",
+          "rustls-pki-types",
+          "serde",
+          "serde_json",
+          "sha2",
+          "sha3",
+          "slh-dsa",
+          "thiserror",
+          "tokio",
+          "tokio-rustls",
+          "unicode-normalization",
+          "uniffi",
+          "url",
+          "webpki-roots",
+          "x25519-dalek",
+          "zeroize"
+        ],
+        "rustBuild": [],
+        "rustDev": [
+          "axum",
+          "http-body-util",
+          "tower"
+        ],
+        "goRuntime": []
+      }
+    },
+    "coverage": {
+      "rust": {
+        "lines": {
+          "covered": 36226,
+          "count": 40481,
+          "percent": 89.4888960252958
+        },
+        "regions": {
+          "covered": 38358,
+          "count": 43746,
+          "percent": 87.68344534357428
+        },
+        "functions": {
+          "covered": 2343,
+          "count": 3265,
+          "percent": 71.76110260336907
+        }
+      },
+      "typescript": {
+        "files": 75,
+        "lines": {
+          "covered": 34293,
+          "count": 41006,
+          "percent": 83.62922499146467
+        },
+        "branches": {
+          "covered": 7942,
+          "count": 10881,
+          "percent": 72.9896149250988
+        },
+        "functions": {
+          "covered": 1925,
+          "count": 2395,
+          "percent": 80.3757828810021
+        }
+      },
+      "go": {
+        "statements": {
+          "covered": 3707,
+          "count": 4567,
+          "percent": 81.16925771841471
+        }
+      }
+    }
   }
 ]
