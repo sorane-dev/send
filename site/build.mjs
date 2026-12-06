@@ -654,43 +654,43 @@ const legalPrivacyEn = page('soraneSend — Privacy Policy (Draft)', 'Service-wi
     </div>
   </main>`, '/legal/privacy/', 'en');
 
-const legalAbuse = page('soraneSend — 法務・権利侵害・通報窓口', '情報流通プラットフォーム対処法・DMCA §512・EU DSA・CSAM・脆弱性報告の非公開窓口', `
+const legalAbuse = page('soraneSend — 法務・権利侵害・通報窓口', '情報流通プラットフォーム対処法・著作権侵害通知・CSAM・脆弱性報告の非公開窓口', `
   <main id="main" class="prose">
     <div class="shell">
       <h1>法務・権利侵害・不正利用通報窓口</h1>
-      <p>権利侵害・違法コンテンツ・マルウェア・発信者情報開示請求・DMCA 通知・EU DSA 通知は、公開の GitHub Issue ではなく以下の<strong>非公開専用窓口</strong>へご連絡ください。</p>
+      <p>権利侵害・違法コンテンツ・マルウェア・発信者情報開示請求その他の法的通知は、公開の GitHub Issue ではなく以下の<strong>非公開専用窓口</strong>へご連絡ください。本窓口は <code>send.sorane.dev</code> 上で提供される公開評価用リレーを対象としており、第三者が独自に運用するセルフホストリレーについては各運用者へお問い合わせください。</p>
       <ul>
-        <li><strong>法務・権利侵害・開示請求窓口（情プラ法 / DMCA / EU DSA / APPI）:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
-        <li><strong>セキュリティ脆弱性・EU CRA 報告窓口:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a>（<a href="/.well-known/security.txt">/.well-known/security.txt</a>）</li>
+        <li><strong>法務・権利侵害・開示請求窓口:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
+        <li><strong>セキュリティ脆弱性報告窓口:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a>（<a href="/.well-known/security.txt">/.well-known/security.txt</a>）</li>
       </ul>
       <h2>1. アプリ内からの暗号学的通報（Message Franking）</h2>
       <p>受信した不審メッセージ・マルウェアについては、Web アプリの受信メッセージ横にある「Report」ボタン、または <code>POST /api/delivery/v1/abuse/report</code> から署名付き通報を送信できます。送信者署名・リレー受領証明を検証することで、E2EE を維持したまま改ざん不能な証拠として審査します。</p>
       <h2>2. 発信者情報開示請求・消去禁止命令（情報流通プラットフォーム対処法）</h2>
       <p>裁判所命令または正当な開示・保全要請の際は、対象アカウントの <code>key_hash</code> または <code>envelope_id</code>、対象日時（UTC）、事件番号および法的根拠を添えて <a href="mailto:legal@sorane.dev">legal@sorane.dev</a> へお送りください。</p>
-      <h2>3. 米国 DMCA §512 通知 / 異議申立（Counter-Notice）</h2>
-      <p>17 U.S.C. § 512(c)(3) に基づく削除通知、および § 512(g) に基づく Counter-Notice は <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>（Designated Copyright Agent 宛）にて受け付けます。</p>
+      <h2>3. 著作権侵害通知 / 異議申立</h2>
+      <p>著作権侵害に関する削除申出（DMCA 等に準拠した通知を含む）および異議申立（Counter-Notice）は、著作権侵害通知窓口（<a href="mailto:legal@sorane.dev">legal@sorane.dev</a>）にて受け付けます。</p>
       <h2>4. CSAM（児童性的虐待記録物）ゼロトレランス</h2>
-      <p>CSAM に関する通報を受領した場合、対象アカウント・エンベロープに対し自動的に 90 日間の証拠保全（Legal Hold）を適用し、速やかに関係法令（18 U.S.C. § 2258A / NCMEC CyberTipline 等）に基づき通報・停止措置を実施します。</p>
+      <p>CSAM に関する通報を受領した場合、対象アカウント・エンベロープに対し自動的に 90 日間の証拠保全（Legal Hold）を適用し、直ちに停止措置を行うとともに、適用法令に基づき管轄当局等へ速やかに通報します。</p>
     </div>
   </main>`, '/legal/abuse/', 'ja');
 
-const legalAbuseEn = page('soraneSend — Legal, DMCA & Abuse Notice', 'Confidential legal, statutory disclosure, DMCA §512, EU DSA, CSAM, and security reporting desk', `
+const legalAbuseEn = page('soraneSend — Legal & Abuse Notice', 'Confidential legal, statutory disclosure, copyright notice, CSAM, and security reporting desk', `
   <main id="main" class="prose">
     <div class="shell">
-      <h1>Legal, DMCA &amp; Abuse Reporting Desk</h1>
-      <p>Do <strong>not</strong> submit legal notices, personal data, or abuse evidence to public GitHub Issues. Use our confidential channels below:</p>
+      <h1>Legal &amp; Abuse Reporting Desk</h1>
+      <p>Do <strong>not</strong> submit legal notices, personal data, or abuse evidence to public GitHub Issues. Use our confidential channels below. This desk covers the public evaluation relay hosted at <code>send.sorane.dev</code>; independent self-hosted relay operators are responsible for their own compliance and notices.</p>
       <ul>
-        <li><strong>Legal, Takedowns, Disclosure Orders, DMCA &amp; EU DSA:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
-        <li><strong>Security &amp; EU CRA Vulnerability Disclosure:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a> (<a href="/.well-known/security.txt">/.well-known/security.txt</a>)</li>
+        <li><strong>Legal, Takedowns, Disclosure Orders &amp; Copyright Notices:</strong> <a href="mailto:legal@sorane.dev">legal@sorane.dev</a></li>
+        <li><strong>Security Vulnerability Disclosure:</strong> <a href="mailto:security@sorane.dev">security@sorane.dev</a> (<a href="/.well-known/security.txt">/.well-known/security.txt</a>)</li>
       </ul>
       <h2>1. Cryptographically Verified Abuse Reports (Message Franking)</h2>
       <p>Recipients can report abusive or malicious messages directly via the Web app's per-message <em>Report</em> button or <code>POST /api/delivery/v1/abuse/report</code>. Reports carry cryptographic proofs without weakening general E2EE confidentiality.</p>
       <h2>2. Statutory Disclosure Orders &amp; Legal Holds</h2>
       <p>Law enforcement and statutory disclosure requests (including under Japan's Information Distribution Platform Act) should include the target <code>key_hash</code> or <code>envelope_id</code>, UTC timestamp range, case reference, and legal authority, sent to <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
-      <h2>3. US DMCA §512 Takedown &amp; Counter-Notice</h2>
-      <p>Copyright infringement notices under 17 U.S.C. § 512(c)(3) and Counter-Notices under § 512(g) may be sent to our Designated Copyright Agent at <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
-      <h2>4. CSAM Zero-Tolerance &amp; NCMEC Reporting</h2>
-      <p>Verified CSAM reports automatically trigger a 90-day Legal Hold, immediate account suspension, and mandatory reporting in accordance with applicable law (including 18 U.S.C. § 2258A / NCMEC CyberTipline).</p>
+      <h2>3. Copyright Infringement Notices &amp; Counter-Notices</h2>
+      <p>Copyright takedown notices and counter-notices may be submitted to our copyright notice desk at <a href="mailto:legal@sorane.dev">legal@sorane.dev</a>.</p>
+      <h2>4. CSAM Zero-Tolerance</h2>
+      <p>Verified CSAM reports automatically trigger a 90-day Legal Hold, immediate account suspension, and reporting to competent authorities in accordance with applicable law.</p>
     </div>
   </main>`, '/legal/abuse/', 'en');
 
