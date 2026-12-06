@@ -2122,3 +2122,89 @@ func TestReceiptCoverageAndErrorPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestSendPayloadDoesNotSignChallengeForUntrustedManifestRelay(t *testing.T) {
+	ctx := context.Background()
+
+	var mu sync.Mutex
+	challengeCalled := 0
+	receivedAuthHeader := false
+	untrustedRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/challenge":
+			mu.Lock()
+			challengeCalled++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"nonce": "proxied-home-nonce"})
+		case "/submit":
+			if r.Header.Get("x-delivery-sig") != "" || r.Header.Get("x-delivery-did") != "" || r.Header.Get("x-delivery-nonce") != "" {
+				mu.Lock()
+				receivedAuthHeader = true
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer untrustedRelay.Close()
+
+	alice, err := GenerateIdentity()
+	if err != nil {
+		t.Fatalf("GenerateIdentity(alice): %v", err)
+	}
+	bob, err := GenerateIdentity()
+	if err != nil {
+		t.Fatalf("GenerateIdentity(bob): %v", err)
+	}
+	bobKH, err := bob.KeyHash()
+	if err != nil {
+		t.Fatalf("KeyHash: %v", err)
+	}
+
+	encEntry, err := bob.Encryption.ManifestEntry()
+	if err != nil {
+		t.Fatalf("ManifestEntry: %v", err)
+	}
+	bobMan, err := SignManifest(EndpointManifest{
+		Schema:         ManifestSchemaV2,
+		SubjectDID:     bob.Signing.DID,
+		Seq:            1,
+		UpdatedAt:      time.Now().Unix(),
+		ExpiresAt:      time.Now().Unix() + 3600,
+		EncryptionKeys: []ManifestEncryptionKey{encEntry},
+		Relays: []RelayEndpoint{
+			{Priority: 1, URL: untrustedRelay.URL, Provider: "untrusted"},
+		},
+	}, bob.Signing)
+	if err != nil {
+		t.Fatalf("SignManifest: %v", err)
+	}
+
+	homeRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifests/"+bobKH {
+			_ = json.NewEncoder(w).Encode(bobMan)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer homeRelay.Close()
+
+	client := NewClient(homeRelay.URL)
+	if _, err := client.SendPayload(ctx, alice, bobKH, "", "text/plain", DeliveryPayload{Kind: "text", Text: "hi"}, true); err != nil {
+		t.Fatalf("SendPayload(binary): %v", err)
+	}
+	if _, err := client.SendPayload(ctx, alice, bobKH, "", "text/plain", DeliveryPayload{Kind: "text", Text: "hi json"}, false); err != nil {
+		t.Fatalf("SendPayload(json): %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if challengeCalled != 0 {
+		t.Fatalf("expected untrusted manifest relay /challenge not to be called, got %d", challengeCalled)
+	}
+	if receivedAuthHeader {
+		t.Fatal("expected no x-delivery-* challenge auth headers to be sent to untrusted manifest relay")
+	}
+}
+

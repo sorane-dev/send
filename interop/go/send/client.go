@@ -461,13 +461,19 @@ func (c *Client) SendPayload(
 		relays = []RelayEndpoint{{Priority: 1, URL: c.RelayBase}}
 	}
 
+	trustedBase := strings.TrimRight(c.RelayBase, "/")
 	var lastErr error
 	for _, r := range relays {
+		targetBase := strings.TrimRight(r.URL, "/")
+		var authSigner *ES256SigningKey
+		if targetBase == "" || targetBase == trustedBase {
+			authSigner = sender.Signing
+		}
 		var res *SendResult
 		if binary {
-			res, err = c.SubmitEnvelopeBinary(ctx, r.URL, recipientKeyHash, sealed.Bytes, sender.Signing)
+			res, err = c.SubmitEnvelopeBinary(ctx, r.URL, recipientKeyHash, sealed.Bytes, authSigner)
 		} else {
-			res, err = c.SubmitEnvelopeJSON(ctx, r.URL, recipientKeyHash, sealed, sender.Signing)
+			res, err = c.SubmitEnvelopeJSON(ctx, r.URL, recipientKeyHash, sealed, authSigner)
 		}
 		if err == nil {
 			return res, nil
