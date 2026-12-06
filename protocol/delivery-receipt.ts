@@ -189,7 +189,7 @@ function canonicalPayloadBytes(vcWithoutProof: Omit<DeliveryReceiptCredential<ob
 export async function issueDeliveryReceiptCredential<TSubject extends object>(params: {
   receiptType: DeliveryReceiptType;
   subject: TSubject;
-  issuerPrivateJwk: ReceiptSigningPrivateJwk | MlDsaPrivateJwk;
+  issuerPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
   issuerPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   issuedAtMs?: number;
   evidence?: DeliveryReceiptEvidence;
@@ -209,9 +209,13 @@ export async function issueDeliveryReceiptCredential<TSubject extends object>(pa
   };
 
   const payload = canonicalPayloadBytes(unsigned);
-  const coseBytes = params.issuerPrivateJwk.kty === 'AKP' && params.issuerPrivateJwk.alg === SIGNING_ALG_ML_DSA_65
-    ? await (await import('./delivery-envelope.js')).signCoseSign1(payload, params.issuerPrivateJwk as MlDsaPrivateJwk, { kid: verificationMethod })
-    : await signEs256CoseSign1(payload, params.issuerPrivateJwk, verificationMethod);
+  const coseBytes = params.issuerPrivateJwk.kty === 'AKP'
+    ? await (await import('./delivery-envelope.js')).signCoseSign1(
+      payload,
+      params.issuerPrivateJwk as Parameters<typeof import('./delivery-envelope.js').signCoseSign1>[1],
+      { kid: verificationMethod },
+    )
+    : await signEs256CoseSign1(payload, params.issuerPrivateJwk as ReceiptSigningPrivateJwk, verificationMethod);
 
   return {
     ...unsigned,
@@ -295,7 +299,7 @@ export async function issueRecipientReceiptCredential(params: {
   envelopeId: string;
   docSha256: string;
   senderDid: string;
-  recipientPrivateJwk: ReceiptSigningPrivateJwk | MlDsaPrivateJwk;
+  recipientPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
   recipientPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   verifiedAtMs?: number;
 }): Promise<DeliveryReceiptCredential<RecipientReceiptSubject>> {
@@ -325,7 +329,7 @@ export async function issueAgentRecipientReceiptCredential(params: {
   principalDid: string;
   delegationDigest: string;
   actorType?: 'ai_agent' | 'service_bot';
-  agentPrivateJwk: ReceiptSigningPrivateJwk;
+  agentPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
   agentPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   verifiedAtMs?: number;
 }): Promise<DeliveryReceiptCredential<RecipientReceiptSubject>> {
