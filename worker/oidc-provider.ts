@@ -97,7 +97,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-async function verifyJwtSignature(
+export async function verifyJwtSignature(
   signingInput: string,
   signatureB64: string,
   header: { alg?: string; kid?: string },

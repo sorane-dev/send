@@ -311,6 +311,23 @@
         }
       }
     },
+    "/ssf/push": {
+      "post": {
+        "summary": "Deliver a signed Shared Signals security event token",
+        "description": "Requires an enabled receiver and a SET signed by the configured issuer for the receiver audience.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/secevent+jwt": { "schema": { "type": "string", "maxLength": 16384 } } }
+        },
+        "responses": {
+          "202": { "description": "SET accepted" },
+          "400": { "description": "Invalid SET, issuer, audience or signing key" },
+          "404": { "description": "Receiver unavailable" },
+          "413": { "description": "SET too large" },
+          "415": { "description": "Expected application/secevent+jwt" }
+        }
+      }
+    },
     "/accounts/bind-oidc": {
       "post": {
         "deprecated": true,
