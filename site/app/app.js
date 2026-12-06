@@ -23,6 +23,10 @@ import {
   sanitizeAttachmentFilename,
 } from './protocol/file-safety.js';
 import {
+  VALID_ABUSE_REASON_CODES,
+  createVerifiedAbuseReport,
+} from './protocol/abuse-report.js';
+import {
   DEFAULT_PUBLIC_RELAY_URL,
   createPasskeyWithPrf,
   evaluatePasskeyPrf,
@@ -484,6 +488,25 @@ function renderActiveChat() {
         }
       });
       bubble.appendChild(save);
+    }
+
+    if (m.dir === 'in') {
+      const reportBtn = document.createElement('button');
+      reportBtn.type = 'button';
+      reportBtn.className = 'btn small-btn';
+      reportBtn.textContent = 'Report';
+      reportBtn.title = 'Submit a signed E2EE abuse report for this message';
+      reportBtn.addEventListener('click', async () => {
+        reportBtn.disabled = true;
+        try {
+          await reportMessage(m, peer);
+        } catch (error) {
+          toast(error.message, 'err');
+        } finally {
+          reportBtn.disabled = false;
+        }
+      });
+      bubble.appendChild(reportBtn);
     }
     box.appendChild(bubble);
   }
@@ -1781,6 +1804,48 @@ async function deleteRelayData() {
   }
   if (!res.ok) throw new Error(`Relay erasure failed (${res.status})`);
   toast('Relay data deleted');
+}
+
+async function reportMessage(msg, peer) {
+  if (!state.identity || !msg || !peer) return;
+  ensureUnlockedPrivateKeys();
+  const validCodes = Array.from(VALID_ABUSE_REASON_CODES);
+  const rawReason = typeof window.prompt === 'function'
+    ? window.prompt(`Reason code (${validCodes.join(', ')}):`, 'phishing')
+    : 'other';
+  if (rawReason === null) return;
+  const reasonCode = rawReason.trim().toLowerCase();
+  if (!VALID_ABUSE_REASON_CODES.has(reasonCode)) {
+    throw new Error(`Invalid reason code: ${reasonCode}`);
+  }
+  const description = typeof window.prompt === 'function'
+    ? (window.prompt('Optional description for reviewers (max 2000 chars):', '') || '').trim()
+    : '';
+  const senderDid = peer.did || `did:key:${peer.keyHash}`;
+  const report = await createVerifiedAbuseReport({
+    envelopeId: msg.id || crypto.randomUUID(),
+    reporterPrivateJwk: state.identity.signingPrivateJwk,
+    reporterPublicJwk: state.identity.signingPublicJwk,
+    senderDid,
+    reasonCode,
+    ...(description ? { description } : {}),
+    ...(msg.attachment?.sha256 ? { attachmentSha256: msg.attachment.sha256 } : {}),
+    ...(typeof msg.text === 'string' && msg.text ? { excerpt: msg.text.slice(0, 500) } : {}),
+  });
+  const base = (state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL).replace(/\/+$/, '');
+  const headers = await buildChallengeHeaders(
+    state.identity.signingPrivateJwk,
+    state.identity.signingPublicJwk,
+    base,
+  );
+  const res = await fetch(`${base}/abuse/report`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify(report),
+  });
+  if (!res.ok) throw new Error(`Abuse report failed (${res.status})`);
+  const out = await res.json().catch(() => ({}));
+  toast(`Abuse report submitted (${out.report_id || report.body.report_id})`);
 }
 
 async function importBackupFile(file) {

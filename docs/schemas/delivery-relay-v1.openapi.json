@@ -776,6 +776,79 @@
           "403": { "description": "insufficient_delegation_scope" }
         }
       }
+    },
+    "/abuse/report": {
+      "post": {
+        "summary": "Submit a cryptographically verifiable E2EE abuse report (Message Franking / sorane.delivery.abuse_report.v1)",
+        "description": "Allows an authenticated recipient to report a specific envelope with reporter signature, relay-signed SubmissionReceiptCredential, and optional sender-signed inner COSE_Sign1. Reports with reason_code=csam automatically trigger a 90-day Legal Hold (18 U.S.C. § 2258A).",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["body", "reporter_signature_b64u"],
+                "properties": {
+                  "body": {
+                    "type": "object",
+                    "required": ["schema", "report_id", "envelope_id", "reporter_did", "sender_did", "reason_code", "reported_at_ms"],
+                    "properties": {
+                      "schema": { "type": "string", "const": "sorane.delivery.abuse_report.v1" },
+                      "report_id": { "type": "string" },
+                      "envelope_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                      "reporter_did": { "type": "string" },
+                      "sender_did": { "type": "string" },
+                      "reason_code": {
+                        "type": "string",
+                        "enum": ["malware", "phishing", "impersonation", "defamation", "illegal_content", "csam", "harassment", "spam", "other"]
+                      },
+                      "description": { "type": "string" },
+                      "submission_receipt": { "type": "object" },
+                      "sender_cose_sign1_b64u": { "type": "string" },
+                      "sender_cose_aad_b64u": { "type": "string" },
+                      "attachment_sha256": { "type": "string" },
+                      "excerpt": { "type": "string" },
+                      "reported_at_ms": { "type": "integer" }
+                    }
+                  },
+                  "reporter_signature_b64u": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Verified abuse report accepted (includes flagger_tier, receipt_verified, sender_signature_verified, and optional auto_legal_hold_id)" },
+          "400": { "description": "invalid_json | invalid_abuse_report" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "reporter_did_mismatch" },
+          "503": { "description": "abuse_reporting_not_configured" }
+        }
+      }
+    },
+    "/self/export": {
+      "get": {
+        "summary": "Export authenticated root identity's relay-stored data (APPI Art. 33 / GDPR Art. 15 & 20)",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "responses": {
+          "200": { "description": "Exported manifest, pending envelope metadata, and redacted notification subscriptions" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" }
+        }
+      }
+    },
+    "/self": {
+      "delete": {
+        "summary": "Erase authenticated root identity's relay-stored data (APPI Art. 35 / GDPR Art. 17)",
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "responses": {
+          "200": { "description": "Manifest, subscriptions, and pending envelopes erased" },
+          "401": { "description": "unauthorized" },
+          "403": { "description": "delegation_forbidden_for_root_operation" },
+          "423": { "description": "erasure_deferred_legal_hold" }
+        }
+      }
     }
   }
 }

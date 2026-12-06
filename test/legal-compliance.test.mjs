@@ -807,3 +807,114 @@ test('US/EU compliance: Write-Only P-256 ECIES access log, NCMEC CSAM auto-hold,
   assert.equal(statsJson.abuse_reports_by_reason.csam, 1);
   assert.equal(statsJson.enforcement_by_reason.repeat_infringer_policy, 1);
 });
+
+test('5-cloud KVS ComplianceStore: suspensions, strikes, legal holds, evidence, access audit, CAS admin chain, abuse reports', async () => {
+  const { createMemoryKvBackend, createKvRelayBundle } = await import('../worker/kvs-store.js');
+  const kv = createMemoryKvBackend();
+  let now = 1_750_000_000_000;
+  const bundle = createKvRelayBundle(kv, { nowMs: () => now });
+  const cs = bundle.complianceStore;
+  assert.ok(cs, 'createKvRelayBundle must expose complianceStore');
+
+  const keyHash = 'a'.repeat(64);
+  const envId = 'b'.repeat(64);
+
+  // 1. Suspensions + strikes
+  await cs.putSuspension({
+    target_kind: 'key_hash',
+    target_id: keyHash,
+    status: 'dispute_hold',
+    reason: 'dmca_takedown',
+    case_ref: 'DMCA-KVS-1',
+    created_at: now,
+    strike_count: 1,
+  });
+  const susp = await cs.getSuspension('key_hash', keyHash, now);
+  assert.equal(susp?.status, 'dispute_hold');
+  assert.equal(susp?.strike_count, 1);
+  assert.equal(await cs.recordInfringementStrike(keyHash, 'DMCA-KVS-1', now), 1);
+  assert.equal(await cs.recordInfringementStrike(keyHash, 'DMCA-KVS-2', now + 100), 2);
+  assert.equal(await cs.getInfringementStrikes(keyHash), 2);
+  assert.equal((await cs.listSuspensions(now)).length, 1);
+
+  // 2. Legal hold + preserved evidence
+  await cs.putLegalHold({
+    hold_id: 'HOLD-KVS-1',
+    target_kind: 'key_hash',
+    target_id: keyHash,
+    case_ref: 'CASE-KVS-1',
+    created_at: now,
+    expires_at: now + 86_400_000,
+  });
+  assert.equal((await cs.getActiveLegalHolds('key_hash', keyHash, now)).length, 1);
+  await cs.preserveEvidence({
+    preserve_id: 'EV-KVS-1',
+    hold_id: 'HOLD-KVS-1',
+    target_kind: 'key_hash',
+    target_id: keyHash,
+    payload_kind: 'envelope',
+    payload_json: '{"sealed":true}',
+    preserved_at: now,
+    expires_at: now + 86_400_000,
+  });
+  const evList = await cs.listPreservedEvidence('key_hash', keyHash);
+  assert.equal(evList.length, 1);
+  assert.equal(evList[0].preserve_id, 'EV-KVS-1');
+  assert.equal(await cs.deleteLegalHold('HOLD-KVS-1'), true);
+  assert.equal((await cs.getActiveLegalHolds('key_hash', keyHash, now + 2000)).length, 0);
+
+  // 3. Access audit + TTL expiry
+  await cs.appendAccessAudit({
+    event_id: 'AUD-KVS-1',
+    occurred_at_ms: now,
+    action: 'submit',
+    actor_bucket: keyHash,
+    target_id: envId,
+    network_info_sealed: 'eciesp256v1:test',
+    expires_at: now + 10_000,
+  });
+  const queried = await cs.queryAccessAudit({ target_id: envId });
+  assert.equal(queried.length, 1);
+  assert.equal(queried[0].event_id, 'AUD-KVS-1');
+  now += 20_000;
+  assert.equal((await cs.queryAccessAudit({ target_id: envId })).length, 0);
+
+  // 4. CAS-serialized Admin Audit Chain
+  const a1 = await cs.appendAdminAudit({
+    occurred_at_ms: now,
+    operator_id: 'admin-1',
+    action: 'takedown',
+    target_id: keyHash,
+    case_ref: 'DMCA-KVS-1',
+  });
+  const a2 = await cs.appendAdminAudit({
+    occurred_at_ms: now + 100,
+    operator_id: 'admin-1',
+    action: 'dispute_restore',
+    target_id: keyHash,
+    case_ref: 'DMCA-KVS-1',
+  });
+  assert.equal(a1.seq, 1);
+  assert.equal(a2.seq, 2);
+  assert.equal(a2.prev_hash, a1.entry_hash);
+  const chain = await cs.listAdminAudit();
+  assert.equal(await verifyAdminAuditChain(chain), true);
+
+  // 5. Abuse reports
+  await cs.putAbuseReport({
+    report_id: 'REP-KVS-1',
+    envelope_id: envId,
+    reporter_did: 'did:jwk:reporter',
+    sender_did: 'did:jwk:sender',
+    reason_code: 'malware',
+    flagger_tier: 'trusted_flagger',
+    receipt_verified: true,
+    sender_signature_verified: true,
+    report_json: '{}',
+    submitted_at: now,
+  });
+  const reports = await cs.listAbuseReports();
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].flagger_tier, 'trusted_flagger');
+});
+

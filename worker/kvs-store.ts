@@ -38,6 +38,17 @@ import type {
 import type { NotificationSubscriptionRecord } from './notification-dispatcher.js';
 import { signS3Request, type S3PresignConfig } from './s3-presign.js';
 import type { TenantJwtReplayCache } from './vc-verifier.js';
+import {
+  computeAdminAuditHash,
+  GENESIS_ADMIN_AUDIT_HASH,
+  type AccessAuditRecord,
+  type AdminAuditEntry,
+  type DeliveryComplianceStore,
+  type LegalHoldRecord,
+  type PreservedEvidenceRecord,
+  type StoredAbuseReport,
+  type SuspensionRecord,
+} from './compliance.js';
 
 export const KVS_DEFAULT_INLINE_ENVELOPE_MAX_BYTES = 200 * 1024;
 export const KVS_DEFAULT_MAX_INBOX_ENVELOPES = 256;
@@ -396,6 +407,7 @@ export interface KvRelayBundle {
   threadStore: DeliveryThreadStore;
   notificationStore: DeliveryNotificationStore;
   receiptStore: DeliveryReceiptStore;
+  complianceStore: DeliveryComplianceStore;
   blobStore: DeliveryBlobStore;
   storageRecords: StorageRecordStore;
   maintenanceQueue: StorageMaintenanceQueue;
@@ -1443,11 +1455,14 @@ export function createKvRelayBundle(
     return cachedSigningKey;
   };
 
+  const complianceStore = createKvComplianceStore(kv, clock);
+
   return {
     store,
     threadStore,
     notificationStore,
     receiptStore,
+    complianceStore,
     blobStore,
     storageRecords,
     maintenanceQueue,
@@ -1455,5 +1470,187 @@ export function createKvRelayBundle(
     tenantJwtReplayCache,
     rateLimiter,
     getOrCreateSigningKey,
+  };
+}
+
+/**
+ * Portable 5-cloud KVS implementation of DeliveryComplianceStore (Firestore, DynamoDB,
+ * Valkey/Redis, OCI NoSQL, Azure Cosmos DB). Uses CAS-serialized head pointer for strict
+ * tamper-evident `seq` + `prev_hash` admin audit chaining.
+ */
+export function createKvComplianceStore(
+  kv: KvBackend,
+  clock: () => number = () => Date.now(),
+): DeliveryComplianceStore {
+  const padSeq = (n: number) => String(n).padStart(16, '0');
+  const padTs = (n: number) => String(Math.max(0, Math.floor(n))).padStart(16, '0');
+
+  const kvUpsert = async (
+    pk: string,
+    sk: string,
+    value: string,
+    nowMs: number,
+    expiresAtMs?: number,
+  ): Promise<void> => {
+    for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+      const existing = await kv.get(pk, sk, nowMs);
+      if (!existing) {
+        if (await kv.putIfAbsent(pk, sk, value, nowMs, expiresAtMs)) return;
+      } else {
+        if (await kv.compareAndSwap(pk, sk, existing.rev, value, nowMs, expiresAtMs)) return;
+      }
+    }
+    throw new Error(`KVS compliance upsert exceeded CAS retries for ${pk}/${sk}`);
+  };
+
+  return {
+    async putSuspension(record) {
+      const now = clock();
+      const sk = `${record.target_kind}#${record.target_id}`;
+      await kvUpsert('comp_susp#all', sk, JSON.stringify(record), now, record.expires_at);
+    },
+    async getSuspension(targetKind, targetId, nowMs) {
+      const sk = `${targetKind}#${targetId}`;
+      const row = await kv.get('comp_susp#all', sk, nowMs);
+      if (!row) return null;
+      const rec = JSON.parse(row.value) as SuspensionRecord;
+      if (rec.expires_at !== undefined && rec.expires_at <= nowMs) {
+        await kv.delete('comp_susp#all', sk);
+        return null;
+      }
+      return rec;
+    },
+    async deleteSuspension(targetKind, targetId) {
+      return kv.delete('comp_susp#all', `${targetKind}#${targetId}`);
+    },
+    async listSuspensions(nowMs, limit = 500) {
+      const rows = await kv.queryRange('comp_susp#all', { ascending: true, limit }, nowMs);
+      const out: SuspensionRecord[] = [];
+      for (const r of rows) {
+        const rec = JSON.parse(r.value) as SuspensionRecord;
+        if (rec.expires_at === undefined || rec.expires_at > nowMs) out.push(rec);
+      }
+      return out;
+    },
+
+    async recordInfringementStrike(keyHash, caseRef, nowMs) {
+      const pk = `comp_strike#${keyHash}`;
+      const sk = `${padTs(nowMs)}#${crypto.randomUUID()}`;
+      await kv.putIfAbsent(pk, sk, JSON.stringify({ case_ref: caseRef, recorded_at: nowMs }), nowMs);
+      const rows = await kv.queryRange(pk, { ascending: true, limit: 256 }, nowMs);
+      return rows.length;
+    },
+    async getInfringementStrikes(keyHash) {
+      const rows = await kv.queryRange(`comp_strike#${keyHash}`, { ascending: true, limit: 256 }, clock());
+      return rows.length;
+    },
+
+    async putLegalHold(record) {
+      await kvUpsert('comp_hold#all', record.hold_id, JSON.stringify(record), clock(), record.expires_at);
+    },
+    async getActiveLegalHolds(targetKind, targetId, nowMs) {
+      const rows = await kv.queryRange('comp_hold#all', { ascending: true, limit: 500 }, nowMs);
+      const out: LegalHoldRecord[] = [];
+      for (const r of rows) {
+        const rec = JSON.parse(r.value) as LegalHoldRecord;
+        if (rec.target_kind === targetKind && rec.target_id === targetId && rec.expires_at > nowMs) {
+          out.push(rec);
+        }
+      }
+      return out;
+    },
+    async deleteLegalHold(holdId) {
+      return kv.delete('comp_hold#all', holdId);
+    },
+    async preserveEvidence(record) {
+      const pk = `comp_pres#${record.target_kind}#${record.target_id}`;
+      const sk = `${padTs(record.preserved_at)}#${record.preserve_id}`;
+      await kv.putIfAbsent(pk, sk, JSON.stringify(record), clock(), record.expires_at);
+    },
+    async listPreservedEvidence(targetKind, targetId) {
+      const pk = `comp_pres#${targetKind}#${targetId}`;
+      const rows = await kv.queryRange(pk, { ascending: true, limit: 200 }, clock());
+      return rows.map((r) => JSON.parse(r.value) as PreservedEvidenceRecord);
+    },
+
+    async appendAccessAudit(record) {
+      const sk = `${padTs(record.occurred_at_ms)}#${record.event_id}`;
+      const val = JSON.stringify(record);
+      await kv.putIfAbsent(`comp_audit_t#${record.target_id}`, sk, val, clock(), record.expires_at);
+      if (record.actor_bucket) {
+        await kv.putIfAbsent(`comp_audit_a#${record.actor_bucket}`, sk, val, clock(), record.expires_at);
+      }
+    },
+    async queryAccessAudit(filter) {
+      const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
+      const pk = filter.target_id
+        ? `comp_audit_t#${filter.target_id}`
+        : filter.actor_bucket
+          ? `comp_audit_a#${filter.actor_bucket}`
+          : null;
+      if (!pk) return [];
+      const rows = await kv.queryRange(
+        pk,
+        {
+          ...(filter.from_ms !== undefined ? { gteSk: `${padTs(filter.from_ms)}#` } : {}),
+          ...(filter.to_ms !== undefined ? { lteSk: `${padTs(filter.to_ms)}#~` } : {}),
+          ascending: true,
+          limit,
+        },
+        clock(),
+      );
+      return rows
+        .map((r) => JSON.parse(r.value) as AccessAuditRecord)
+        .filter((r) => (!filter.actor_bucket || r.actor_bucket === filter.actor_bucket)
+          && (!filter.target_id || r.target_id === filter.target_id));
+    },
+    async purgeExpiredAccessAudit() {
+      // Native KVS TTL handles automatic expiry on comp_audit_t#* and comp_audit_a#* items.
+      return 0;
+    },
+
+    async appendAdminAudit(input) {
+      const now = clock();
+      for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt++) {
+        const head = await kv.get('comp_admin#head', '_', now);
+        const prev = head
+          ? (JSON.parse(head.value) as { seq: number; entry_hash: string })
+          : { seq: 0, entry_hash: GENESIS_ADMIN_AUDIT_HASH };
+        const seq = prev.seq + 1;
+        const base: Omit<AdminAuditEntry, 'entry_hash'> = {
+          ...input,
+          seq,
+          prev_hash: prev.entry_hash,
+        };
+        const entry_hash = await computeAdminAuditHash(base);
+        const entry: AdminAuditEntry = { ...base, entry_hash };
+        const headJson = JSON.stringify({ seq, entry_hash });
+        const ok = head
+          ? await kv.compareAndSwap('comp_admin#head', '_', head.rev, headJson, now)
+          : await kv.putIfAbsent('comp_admin#head', '_', headJson, now);
+        if (ok) {
+          await kv.putIfAbsent('comp_admin#chain', padSeq(seq), JSON.stringify(entry), now);
+          return entry;
+        }
+      }
+      throw new Error('Concurrent admin audit append exceeded CAS retries');
+    },
+    async listAdminAudit(limit = 200) {
+      const cap = Math.min(Math.max(limit, 1), 1000);
+      const rows = await kv.queryRange('comp_admin#chain', { ascending: false, limit: cap }, clock());
+      return rows
+        .reverse()
+        .map((r) => JSON.parse(r.value) as AdminAuditEntry);
+    },
+
+    async putAbuseReport(record) {
+      const sk = `${padTs(record.submitted_at)}#${record.report_id}`;
+      await kv.putIfAbsent('comp_abuse#all', sk, JSON.stringify(record), clock());
+    },
+    async listAbuseReports(limit = 200) {
+      const cap = Math.min(Math.max(limit, 1), 1000);
+      const rows = await kv.queryRange('comp_abuse#all', { ascending: false, limit: cap }, clock());
+      return rows.map((r) => JSON.parse(r.value) as StoredAbuseReport);
+    },
   };
 }

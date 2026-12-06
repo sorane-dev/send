@@ -1920,7 +1920,62 @@ export function generateBoms(rootDir = REPO_ROOT, options = {}) {
     unifiedDeps,
   );
 
-  return { sbom, cbom, bom };
+  // 4. EU CRA CycloneDX 1.6 VEX (Vulnerability Exploitability eXchange)
+  const vexAdvisoriesPath = join(rootDir, 'docs/security/vex-advisories.json');
+  let vexVulnerabilities = [];
+  if (existsSync(vexAdvisoriesPath)) {
+    const parsed = JSON.parse(readFileSync(vexAdvisoriesPath, 'utf8'));
+    if (Array.isArray(parsed?.vulnerabilities)) {
+      vexVulnerabilities = parsed.vulnerabilities;
+    }
+  }
+  const vexMeta = {
+    ...(timestamp ? { timestamp } : {}),
+    lifecycles: [{ phase: 'operations' }],
+    supplier: {
+      name: 'sorane.dev',
+      url: ['https://send.sorane.dev'],
+      contact: [
+        { name: 'Security Disclosure', email: 'security@sorane.dev' },
+        { name: 'Legal & Compliance', email: 'legal@sorane.dev' },
+      ],
+    },
+    tools: buildMetadata(npm.rootMeta, 'vex', timestamp).tools,
+    component: {
+      ...buildMetadata(npm.rootMeta, 'vex', timestamp).component,
+      externalReferences: [
+        { type: 'vcs', url: REPO_URL },
+        { type: 'website', url: 'https://send.sorane.dev' },
+        { type: 'security-contact', url: 'https://send.sorane.dev/.well-known/security.txt' },
+      ],
+      properties: [
+        { name: 'send:bom-kind', value: 'vex' },
+        { name: 'send:sbom-serial-number', value: sbom.serialNumber },
+        { name: 'send:eu-cra-security-contact', value: 'security@sorane.dev' },
+        { name: 'send:eu-cra-legal-contact', value: 'legal@sorane.dev' },
+      ],
+    },
+  };
+  const vexMetaForUuid = { ...vexMeta };
+  delete vexMetaForUuid.timestamp;
+  const vexCanonical = JSON.stringify({
+    bomFormat: 'CycloneDX',
+    specVersion: CYCLONEDX_SPEC_VERSION,
+    bomKind: 'vex',
+    metadata: vexMetaForUuid,
+    vulnerabilities: vexVulnerabilities,
+  });
+  const vex = {
+    $schema: CYCLONEDX_SCHEMA,
+    bomFormat: 'CycloneDX',
+    specVersion: CYCLONEDX_SPEC_VERSION,
+    serialNumber: `urn:uuid:${deterministicUuidV5(vexCanonical)}`,
+    version: 1,
+    metadata: vexMeta,
+    vulnerabilities: vexVulnerabilities,
+  };
+
+  return { sbom, cbom, bom, vex };
 }
 
 // --- Validation & SLSA / Crypto Hygiene Checks ---
@@ -2181,12 +2236,13 @@ function main() {
     if (Number.isFinite(secs)) timestamp = new Date(secs * 1000).toISOString();
   }
 
-  const { sbom, cbom, bom } = generateBoms(REPO_ROOT, { timestamp });
+  const { sbom, cbom, bom, vex } = generateBoms(REPO_ROOT, { timestamp });
 
   const errors = [
     ...validateCycloneDx16(sbom, REPO_ROOT).map((e) => `[sbom] ${e}`),
     ...validateCycloneDx16(cbom, REPO_ROOT).map((e) => `[cbom] ${e}`),
     ...validateCycloneDx16(bom, REPO_ROOT).map((e) => `[bom] ${e}`),
+    ...validateCycloneDx16(vex, REPO_ROOT).map((e) => `[vex] ${e}`),
     ...checkCryptoAndSlsaHygiene(REPO_ROOT).map((e) => `[hygiene] ${e}`),
   ];
 
@@ -2218,11 +2274,13 @@ function main() {
     writeFileSync(join(absOut, 'sbom.cdx.json'), JSON.stringify(sbom, null, 2) + '\n', 'utf8');
     writeFileSync(join(absOut, 'cbom.cdx.json'), JSON.stringify(cbom, null, 2) + '\n', 'utf8');
     writeFileSync(join(absOut, 'bom.cdx.json'), JSON.stringify(bom, null, 2) + '\n', 'utf8');
+    writeFileSync(join(absOut, 'vex.cdx.json'), JSON.stringify(vex, null, 2) + '\n', 'utf8');
     console.log(
       `Generated CycloneDX 1.6 BOMs in ${outDir}/: ` +
       `sbom (${sbom.components.length} components), ` +
       `cbom (${cbom.components.length} components), ` +
-      `bom (${bom.components.length} components)`,
+      `bom (${bom.components.length} components), ` +
+      `vex (${vex.vulnerabilities.length} vulnerabilities)`,
     );
   }
 

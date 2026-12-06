@@ -18,10 +18,19 @@ test('CycloneDX 1.6 SBOM, CBOM, and unified BOM generation is deterministic and 
   assert.equal(JSON.stringify(first.sbom), JSON.stringify(second.sbom));
   assert.equal(JSON.stringify(first.cbom), JSON.stringify(second.cbom));
   assert.equal(JSON.stringify(first.bom), JSON.stringify(second.bom));
+  assert.equal(JSON.stringify(first.vex), JSON.stringify(second.vex));
 
   assert.deepEqual(validateCycloneDx16(first.sbom, REPO_ROOT), []);
   assert.deepEqual(validateCycloneDx16(first.cbom, REPO_ROOT), []);
   assert.deepEqual(validateCycloneDx16(first.bom, REPO_ROOT), []);
+  assert.deepEqual(validateCycloneDx16(first.vex, REPO_ROOT), []);
+  assert.ok(Array.isArray(first.vex.vulnerabilities));
+  assert.ok(
+    first.vex.metadata?.component?.properties?.some(
+      (p) => p.name === 'send:sbom-serial-number' && p.value === first.sbom.serialNumber,
+    ),
+    'VEX must link to SBOM serialNumber',
+  );
 });
 
 test('SBOM covers npm, Cargo workspace & crates, vendored PQC bundles, and digest-pinned containers', () => {
