@@ -89,3 +89,30 @@ test('Spot QR uses canonical Base45 and rejects truncated and overflowing groups
     assert.throws(() => spotResponseFromQr(value), /Invalid Spot response QR/);
   }
 });
+
+test('Spot COSE_Encrypt0 envelope supports X-Wing PQC KEM with AAD context binding and wrong-key rejection', async () => {
+  const {
+    generateRecipientKeyPair,
+    generateXWingRecipientKeyPair,
+    openSpotEnvelope,
+    sealSpotEnvelope,
+  } = await import('../protocol/cose-envelope.js');
+
+  const xwingKp = await generateXWingRecipientKeyPair('#spot-xwing-1');
+  const otherXwing = await generateXWingRecipientKeyPair('#spot-xwing-2');
+  const p256Kp = await generateRecipientKeyPair('#spot-p256-1');
+  const ctx = { tenantId: 'city-a', formId: 'shelter-2026', version: '1' };
+  const payload = { name: '避難 太郎', household: 3 };
+
+  const sealed = await sealSpotEnvelope(xwingKp.publicJwk, ctx, payload);
+  assert.ok(sealed.envelope.startsWith('spot1:'));
+  const opened = await openSpotEnvelope(sealed.envelope, xwingKp.privateJwk, ctx);
+  assert.equal(opened.kid, '#spot-xwing-1');
+  assert.equal(opened.envelopeId, sealed.envelopeId);
+  assert.deepEqual(opened.payload, payload);
+
+  // Wrong X-Wing key, P-256 key, and tampered context AAD must all fail
+  await assert.rejects(() => openSpotEnvelope(sealed.envelope, otherXwing.privateJwk, ctx));
+  await assert.rejects(() => openSpotEnvelope(sealed.envelope, p256Kp.privateJwk, ctx), /not an X-Wing AKP key/);
+  await assert.rejects(() => openSpotEnvelope(sealed.envelope, xwingKp.privateJwk, { ...ctx, formId: 'tampered' }));
+});
