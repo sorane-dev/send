@@ -582,6 +582,12 @@ export async function verifyAgentDelegationCredential(
         return fail('redelegation_max_blob_bytes_escalation');
       }
     }
+    const parentMinSeq = subj.parent_delegation.credentialSubject.min_manifest_seq;
+    if (parentMinSeq !== undefined) {
+      if (subj.min_manifest_seq === undefined || subj.min_manifest_seq < parentMinSeq) {
+        return fail('redelegation_min_manifest_seq_downgrade');
+      }
+    }
     depth = parentRes.depth + 1;
   } else if (vc.issuer !== subj.principal_did) {
     return fail('root_delegation_issuer_must_equal_principal');
