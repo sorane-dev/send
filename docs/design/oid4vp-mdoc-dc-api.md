@@ -67,6 +67,8 @@ SessionTranscript = [
 
 ## 5. OID4VP 1.0 Final / HAIP 1.0 の HTTPS Verifier
 
+mdoc の発行受領については [Send の OID4VCI Wallet](../../deploy/oid4vci-wallet/README.md) を参照してください。
+
 [`deploy/oid4vp-verifier/server.mjs`](../../deploy/oid4vp-verifier/server.mjs) は mDL ひとつの `family_name` を要求する単体の Node.js HTTPS サービスです。CA 発行の Reader 証明書を使った `x509_hash` 署名付き Request Object を GET/POST で配信し、`direct_post.jwt` で受け取った mdoc を既存の暗号検証器で検証します。IACA と失効リスト取得先は起動時の設定で指定します。
 
 | 設定 | 内容 |
