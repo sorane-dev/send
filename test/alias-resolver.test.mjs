@@ -286,6 +286,17 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     manifest: aliceManifest,
   });
   assert.equal(wrongCorpRes.status, 403);
+  const unprivilegedOrgRes = await bindAuthed(alice, store, options, {
+    provider: 'gbizid',
+    ...await oidcBinding(),
+    alias_key: 'corp:jp:8000012010038',
+    manifest: aliceManifest,
+  });
+  assert.equal(unprivilegedOrgRes.status, 403);
+  assert.equal((await unprivilegedOrgRes.json()).error, 'organization_alias_authorization_required');
+  options.oidcOrganizationAliasOwners = new Map([
+    ['corp:jp:8000012010038', new Map([['https://gbizid.go.jp', new Set(['gbiz-8000012010038'])]])],
+  ]);
   const corpOidcRes = await bindAuthed(alice, store, options, {
     provider: 'gbizid',
     ...await oidcBinding(),

@@ -319,7 +319,10 @@ Set `DELIVERY_NOTIFICATION_HOSTS` as a Worker runtime variable when enabling
 notifications. Enable Rust Webhooks with the same variable on the Rust relay.
 S3 presign and issuer-backed OID4VP also require their deployment settings.
 
-For OIDC binding, configure `OIDC_AUDIENCE` (the TypeScript relay also accepts
+The PWA Wallet can publish a verified alias using an OIDC authorization code
+flow on the TypeScript relay. See [OIDC registration setup and tests](docs/conformance/oidc-registration.md).
+
+For direct ID Token binding, configure `OIDC_AUDIENCE` (the TypeScript relay also accepts
 `GOOGLE_OAUTH_CLIENT_ID`). Non-Google providers require
 `OIDC_TRUSTED_ISSUERS`, a JSON object mapping provider names to issuer URL
 lists, and the corresponding public keys in `VC_TRUSTED_ISSUER_JWKS`. The Rust

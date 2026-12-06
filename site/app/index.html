@@ -234,6 +234,17 @@
           </div>
         </article>
 
+        <article class="wallet-card" id="wallet-oidc-registration" hidden>
+          <h3>OpenID Connect verification</h3>
+          <p class="small muted">Publish a verified address for your Send identity.</p>
+          <div class="wallet-kv"><span>Status</span><strong id="wallet-oidc-status">Not bound (private)</strong></div>
+          <form id="wallet-oidc-form" class="mt-sm">
+            <label for="wallet-oidc-alias">Public alias (optional)</label>
+            <input id="wallet-oidc-alias" type="text" placeholder="Use my verified account" maxlength="245">
+            <button type="submit" class="btn small-btn">Verify and publish</button>
+          </form>
+        </article>
+
         <article class="wallet-card">
           <h3>Delegated AI Agents &amp; Credentials</h3>
           <div class="wallet-kv"><span>Active delegated agents</span><strong id="wallet-agent-count">0</strong></div>
@@ -612,7 +623,7 @@
         <h2 id="new-chat-title">New chat</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="Close">✕</button>
       </header>
-      <p id="new-chat-help" class="muted small">Paste the link your contact shared. You can also use an address or recipient ID.</p>
+      <p id="new-chat-help" class="muted small">Paste a Send link, verified alias, or account address.</p>
       <div class="field">
         <label for="new-peer-query">Recipient ID or link</label>
         <input id="new-peer-query" type="text" placeholder="https://send.sorane.dev/app/#contact=…" required>
