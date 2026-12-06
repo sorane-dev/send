@@ -177,6 +177,8 @@ test('organization alias publishing requires an AuthZEN permit for every delegat
   });
   evaluate = () => Response.json({ decision: 'true' });
   assert.equal(await bind(), 'organization_authorization_unavailable');
+  evaluate = () => new Response('{"decision":true}', { headers: { 'content-type': 'text/plain' } });
+  assert.equal(await bind(), 'organization_authorization_unavailable');
   evaluate = ({ signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
   assert.equal(await bind(), 'organization_authorization_unavailable');
   assert.equal(await f.store.getAliasBinding(alias), null);

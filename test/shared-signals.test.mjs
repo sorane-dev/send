@@ -47,7 +47,12 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
 
   const stopped = await token(disabled);
   assert.equal((await push(stopped, {})).status, 404);
-  assert.equal((await push(await token(disabled, { aud: 'another-receiver' }))).status, 400);
+  const wrongAudience = await push(await token(disabled, { aud: 'another-receiver' }));
+  assert.equal(wrongAudience.status, 400);
+  assert.equal(wrongAudience.headers.get('content-language'), 'en');
+  const error = await wrongAudience.json();
+  assert.equal(error.err, 'invalid_audience');
+  assert.ok(error.description);
   assert.equal((await push(await token(disabled, { iss: 'https://other-idp.example' }))).status, 400);
   assert.equal((await push(await token(disabled, {}, { typ: 'JWT' }))).status, 400);
   assert.equal((await push(await token(disabled, { sub_id: { format: 'iss_sub', iss: 'https://other-idp.example', sub: subject } }))).status, 400);

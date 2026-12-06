@@ -37,7 +37,7 @@ export async function evaluateOrganizationAlias(
       },
       body: JSON.stringify(request),
     });
-    if (!response.ok) {
+    if (response.status !== 200 || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
       await response.body?.cancel();
       return 'unavailable';
     }

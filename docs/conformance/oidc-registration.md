@@ -83,6 +83,15 @@ In the isolated monban test, the configured PDP allowed the owner, denied the
 second member with the same corporate claim, and denied the owner's next
 update when its policy was removed. Send's tests also check timeout behavior.
 
+The [OIDF AuthZEN Basic PDP plan](https://openid.net/certification/authzen_testing/)
+was run separately against monban `ad131ef7` with the Suite 5.3.5 fixture, static
+metadata and bearer API key. Local plan `JRBEhR9AawmVc` recorded **18 PASSED,
+2 WARNING, 21 FAILED**. The passing cases included allow and deny decisions.
+Of the failures, 19 concerned missing `X-Request-ID` on errors and two
+concerned accepting strings for `context` or `subject.properties`. The warnings
+concerned the status for unsupported HTTP methods. This plan tests the PDP.
+Send's PEP and enforcement were exercised in the isolated integration test above.
+
 ## Check a staging relay with a real provider
 
 Use an isolated relay store and a dedicated confidential client in the provider.
@@ -128,7 +137,8 @@ the local suite. Production IdP registration and formal certification are
 separate steps.
 
 Local plan `SquFqdgtviHPW` on OIDF Suite 5.3.5 at revision `246b2c1` recorded
-13 PASSED and one SKIPPED for the unsigned ID Token module. A local Chromium run
+13 PASSED and one SKIPPED for the unsigned ID Token module. The result was
+reproduced in local plan `BA3ZNh2flbj4K` after adding AuthZEN. A local Chromium run
 with Workerd and SQLite Durable Objects exercised Wallet registration, vault
 unlock, callback replay rejection, and encrypted message delivery to the
 published alias from a second browser account.

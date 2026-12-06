@@ -48,8 +48,17 @@ export function parseSsfReceiverConfig(raw: unknown): SsfReceiverConfig | undefi
   }
 }
 
-function setError(err: string, status = 400): Response {
-  return Response.json({ err }, { status, headers: { 'cache-control': 'no-store' } });
+const SET_ERRORS = {
+  invalid_request: 'The request is not a valid Security Event Token delivery.',
+  invalid_issuer: 'The token issuer is not trusted by this receiver.',
+  invalid_audience: 'The token does not name this receiver as an audience.',
+  invalid_key: 'The token signature could not be verified with a trusted key.',
+};
+
+function setError(err: keyof typeof SET_ERRORS, status = 400): Response {
+  return Response.json({ err, description: SET_ERRORS[err] }, {
+    status, headers: { 'cache-control': 'no-store', 'content-language': 'en' },
+  });
 }
 
 export async function receiveSsfPush(
