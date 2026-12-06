@@ -383,7 +383,13 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   }
   const ids = new Set<string>();
   const parsedFields = fields.map((f) => {
-    const validated = validateRosterFieldDefinition(object(f) as unknown as RosterField);
+    const rawField = object(f);
+    const normalizedInput: RosterField = {
+      ...(rawField as unknown as RosterField),
+      required: typeof rawField.required === 'boolean' ? rawField.required : false,
+      sensitivity: rawField.sensitivity === 'restricted' ? 'restricted' : 'general',
+    };
+    const validated = validateRosterFieldDefinition(normalizedInput);
     if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
     ids.add(validated.id);
     return validated;
@@ -403,8 +409,22 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   };
 }
 
+function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
+  return {
+    ...form,
+    fields: form.fields.map((f) => ({
+      id: f.id,
+      label: f.label,
+      type: f.type,
+      ...(f.options ? { options: f.options } : {}),
+      ...(f.required ? { required: true } : {}),
+      ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
+    })),
+  };
+}
+
 async function formV2Digest(form: SpotFormV2): Promise<string> {
-  const canonical = encoder.encode(JSON.stringify(parseFormV2(form)));
+  const canonical = encoder.encode(JSON.stringify(compactFormV2ForWire(parseFormV2(form))));
   const digest = await crypto.subtle.digest('SHA-256', toArrayBuffer(canonical));
   return base64UrlEncode(new Uint8Array(digest));
 }
@@ -420,12 +440,21 @@ export function spotFormV2FromRoster(
     expiresAt?: number;
   } = {},
 ): Omit<SpotFormV2, 'schema' | 'receiverDid'> {
+  const fields: RosterField[] = roster.fields.map((f) => ({
+    id: f.id,
+    label: f.label,
+    type: f.type,
+    required: f.required,
+    sensitivity: f.sensitivity,
+    ...(f.options ? { options: f.options } : {}),
+    ...(f.allowed_roles ? { allowed_roles: f.allowed_roles } : {}),
+  }));
   return {
     id: options.formId ?? `${roster.roster_id}-intake`,
     rosterId: roster.roster_id,
     title: roster.title,
     relay,
-    fields: roster.fields,
+    fields,
     allowReplyChannel: options.allowReplyChannel ?? true,
     allowProxy: options.allowProxy ?? true,
     allowOid4vp: options.allowOid4vp ?? true,
@@ -446,9 +475,11 @@ export async function createSpotInvitationV2(
   const receiverDid = didJwkFromPublicJwk(signing.publicJwk);
   const form = parseFormV2({ ...definition, schema: INVITE_V2_SCHEMA, receiverDid });
   const formSha256 = await formV2Digest(form);
-  const signedFormBytes = await signCoseSign1(encoder.encode(JSON.stringify(form)), signing.privateJwk, {
-    kid: `${receiverDid}#root`,
-  });
+  const signedFormBytes = await signCoseSign1(
+    encoder.encode(JSON.stringify(compactFormV2ForWire(form))),
+    signing.privateJwk,
+    { kid: `${receiverDid}#root` },
+  );
   const signedFormToken = `${INVITE_PREFIX}${base64UrlEncode(signedFormBytes)}`;
 
   if (!options.forceReference && signedFormToken.length <= SPOT_QR_MAX_BYTES) {
@@ -725,5 +756,47 @@ export async function spotRowV2ToRosterCreatedEvent(
       source_envelope_id: row.envelopeId,
     },
   });
+}
+
+/**
+ * Extracts unverified receiverDid and title from a Spot v1/v2 invitation token purely to pre-fill
+ * the recipient confirmation UI (with a short human-verifiable keyHash fingerprint).
+ * Callers MUST still verify the signature via `loadSpotForm` / `loadSpotFormV2` after user confirmation.
+ */
+export async function inspectSpotInvitationUnverified(invitation: string): Promise<{
+  receiverDid: string;
+  keyHashShort: string;
+  title?: string;
+  mode: 'inline' | 'reference';
+}> {
+  const isRef = invitation.startsWith(INVITE_REF_PREFIX);
+  const prefix = isRef ? INVITE_REF_PREFIX : INVITE_PREFIX;
+  if (!invitation.startsWith(prefix)) throw new Error('Invalid Spot invitation prefix');
+  const raw = base64UrlDecode(invitation.slice(prefix.length));
+  // Extract JSON object payload embedded inside COSE_Sign1 (unverified preview only)
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(raw);
+  const start = text.indexOf('{"schema":"sorane.spot.');
+  if (start < 0) throw new Error('Could not inspect Spot invitation payload');
+  let depth = 0;
+  let end = -1;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') {
+      depth--;
+      if (depth === 0) { end = i + 1; break; }
+    }
+  }
+  if (end < 0) throw new Error('Malformed Spot invitation JSON preview');
+  const preview = object(JSON.parse(text.slice(start, end)));
+  if (typeof preview.receiverDid !== 'string' || !preview.receiverDid.startsWith('did:jwk:')) {
+    throw new Error('Spot invitation missing receiverDid');
+  }
+  const kh = await keyHashFromDid(preview.receiverDid);
+  return {
+    receiverDid: preview.receiverDid,
+    keyHashShort: `${kh.slice(0, 8)}-${kh.slice(8, 16)}`.toUpperCase(),
+    ...(typeof preview.title === 'string' ? { title: preview.title } : {}),
+    mode: isRef ? 'reference' : 'inline',
+  };
 }
 

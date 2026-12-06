@@ -1143,3 +1143,76 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   background: rgba(59, 130, 246, 0.2);
   color: #bfdbfe;
 }
+
+.roster-cam-video {
+  width: min(100%, 24rem);
+  border-radius: 0.5rem;
+  border: 1px solid var(--border, #32363e);
+  background: #000;
+  margin-top: 0.5rem;
+}
+.roster-summary-head {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+.roster-manual-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+.roster-manual-grid textarea {
+  grid-column: 1 / -1;
+}
+.roster-check {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.86rem;
+}
+.roster-decrypted {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  border-radius: 0.65rem;
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.roster-dup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.4rem;
+}
+.roster-dup-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.roster-hq-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+}
+.roster-hq-col {
+  background: rgba(15, 23, 42, 0.35);
+  border-radius: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+.roster-pill.consent-protected {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fecaca;
+  margin-top: 0.2rem;
+}
+.roster-pill.consent-allow {
+  background: rgba(34, 197, 94, 0.16);
+  color: #bbf7d0;
+  margin-top: 0.2rem;
+}

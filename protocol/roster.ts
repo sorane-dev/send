@@ -1161,6 +1161,112 @@ export function createS3SnapshotRosterSyncAdapter(config: {
   };
 }
 
+// --- Shelter Operational Helpers (Safety Disclosure, Supply Rounds, HQ Periodic Report) ---
+
+export const SAFETY_DISCLOSURE_ALLOW = '公開可';
+export const SAFETY_DISCLOSURE_DENY = '非公開';
+export const SAFETY_DISCLOSURE_PROTECTED = '支援措置（厳格非公開）';
+
+export interface ShelterSituationReport {
+  roster_id: string;
+  title: string;
+  generated_at: number;
+  active_entries: number;
+  active_households: number;
+  estimated_headcount: number;
+  by_shelter_type: Record<string, number>;
+  by_assistance_category: Record<string, number>;
+  by_safety_disclosure: Record<string, number>;
+  by_supply_round: Record<string, number>;
+  needs_assistance_count: number;
+  restricted_medical_records_count: number;
+}
+
+/**
+ * Strictly filters entries eligible for third-party safety inquiry (安否照会).
+ * Excludes removed entries, entries that declined disclosure, DV/stalker protected entries,
+ * and entries with no explicit consent recorded (fail-closed).
+ */
+export function filterForSafetyInquiry(entries: readonly RosterEntry[]): RosterEntry[] {
+  return entries.filter((entry) => (
+    entry.status !== 'removed'
+    && entry.general_values.consent_safety_disclosure === SAFETY_DISCLOSURE_ALLOW
+  ));
+}
+
+/** Returns true if the entry has already received the specified supply distribution round (double-issue guard). */
+export function hasReceivedSupplyRound(entry: RosterEntry, roundId: string): boolean {
+  const normalized = roundId.trim();
+  if (!normalized) return false;
+  return entry.checkins.some((c) => c.kind === normalized);
+}
+
+/** Generates a strictly PII-free Disaster Response HQ periodic situation report (災害対策本部 定時報告). */
+export function generateShelterSituationReport(
+  roster: Roster,
+  entries: readonly RosterEntry[],
+): ShelterSituationReport {
+  const active = entries.filter((e) => e.status === 'active' || e.status === 'temporarily_away');
+  const households = new Set<string>();
+  const byShelterType: Record<string, number> = {};
+  const byAssistance: Record<string, number> = {};
+  const byDisclosure: Record<string, number> = {};
+  const bySupplyRound: Record<string, number> = {};
+
+  let estimatedHeadcount = 0;
+  let needsAssistanceCount = 0;
+  let restrictedMedicalCount = 0;
+
+  for (const entry of active) {
+    if (entry.household_id) households.add(entry.household_id);
+    const hhSize = typeof entry.general_values.household_size === 'number' && entry.general_values.household_size > 0
+      ? entry.general_values.household_size
+      : 1;
+    estimatedHeadcount += hhSize;
+
+    const sType = typeof entry.general_values.shelter_type === 'string' && entry.general_values.shelter_type
+      ? entry.general_values.shelter_type
+      : '未区分';
+    byShelterType[sType] = (byShelterType[sType] ?? 0) + 1;
+
+    const consent = typeof entry.general_values.consent_safety_disclosure === 'string' && entry.general_values.consent_safety_disclosure
+      ? entry.general_values.consent_safety_disclosure
+      : '未回答';
+    byDisclosure[consent] = (byDisclosure[consent] ?? 0) + 1;
+
+    if (entry.general_values.needs_assistance === true) needsAssistanceCount++;
+    if (Array.isArray(entry.general_values.assistance_categories)) {
+      for (const cat of entry.general_values.assistance_categories) {
+        byAssistance[cat] = (byAssistance[cat] ?? 0) + 1;
+      }
+    }
+    if (Object.keys(entry.restricted_envelopes).length > 0) restrictedMedicalCount++;
+
+    const seenRounds = new Set<string>();
+    for (const chk of entry.checkins) {
+      if (!seenRounds.has(chk.kind)) {
+        seenRounds.add(chk.kind);
+        bySupplyRound[chk.kind] = (bySupplyRound[chk.kind] ?? 0) + 1;
+      }
+    }
+  }
+
+  return {
+    roster_id: roster.roster_id,
+    title: roster.title,
+    generated_at: Date.now(),
+    active_entries: active.length,
+    active_households: households.size,
+    estimated_headcount: estimatedHeadcount,
+    by_shelter_type: byShelterType,
+    by_assistance_category: byAssistance,
+    by_safety_disclosure: byDisclosure,
+    by_supply_round: bySupplyRound,
+    needs_assistance_count: needsAssistanceCount,
+    restricted_medical_records_count: restrictedMedicalCount,
+  };
+}
+
 // --- Preset Roster Templates (Evacuee / Attendee / Employee) ---
 
 export function createEvacueeRosterTemplate(params: {
@@ -1189,14 +1295,31 @@ export function createEvacueeRosterTemplate(params: {
         sensitivity: 'general', dedup_key: true, export_mask: 'partial',
         oid4vp_claim_hint: { doctype: 'org.iso.18013.5.1.mDL', namespace: 'org.iso.18013.5.1', element: 'birth_date' },
       },
-      { id: 'household_size', label: '世帯人数', type: 'number', required: false, sensitivity: 'general', export_mask: 'none' },
-      { id: 'contact_phone', label: '連絡先電話番号', type: 'text', required: false, sensitivity: 'general', export_mask: 'partial' },
+      { id: 'pre_disaster_address', label: '被災前住所', type: 'text', required: false, sensitivity: 'general', dedup_key: true, export_mask: 'partial' },
       {
-        id: 'needs_assistance', label: '要配慮事項あり', type: 'boolean', required: false,
+        id: 'shelter_type', label: '避難区分', type: 'select',
+        options: ['避難所内', '車中泊', '在宅避難', '親戚宅', '福祉避難所'],
+        required: false, sensitivity: 'general', export_mask: 'none',
+      },
+      { id: 'zone_or_room', label: '区画・班', type: 'text', required: false, sensitivity: 'general', export_mask: 'none' },
+      { id: 'household_size', label: '世帯人数', type: 'number', required: false, sensitivity: 'general', export_mask: 'none' },
+      { id: 'contact_phone', label: '電話番号', type: 'text', required: false, sensitivity: 'general', export_mask: 'partial' },
+      {
+        id: 'consent_safety_disclosure', label: '安否公開同意', type: 'select',
+        options: [SAFETY_DISCLOSURE_ALLOW, SAFETY_DISCLOSURE_DENY, SAFETY_DISCLOSURE_PROTECTED],
+        required: false, sensitivity: 'general', export_mask: 'none',
+      },
+      {
+        id: 'needs_assistance', label: '要配慮あり', type: 'boolean', required: false,
         sensitivity: 'general', export_mask: 'none',
       },
       {
-        id: 'medical_notes', label: '持病・服薬・アレルギー等（救護班限定）', type: 'textarea', required: false,
+        id: 'assistance_categories', label: '要配慮内訳', type: 'multiselect',
+        options: ['乳幼児', '妊産婦', '要介護', '障がい', '食物アレルギー', '外国人', 'ペット同行'],
+        required: false, sensitivity: 'general', export_mask: 'none',
+      },
+      {
+        id: 'medical_notes', label: '持病・服薬等（救護班限定）', type: 'textarea', required: false,
         sensitivity: 'restricted', allowed_roles: ['medical_officer'], export_mask: 'omit',
       },
     ],

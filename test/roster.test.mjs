@@ -13,19 +13,26 @@ import {
   createS3SnapshotRosterSyncAdapter,
   createSignedRosterEvent,
   exportRosterEventsBundle,
+  filterForSafetyInquiry,
   findDuplicateCandidates,
   formatRosterCsv,
+  generateShelterSituationReport,
+  hasReceivedSupplyRound,
   importRosterEventsBundle,
   listCredentialsRequiringRevocation,
   materializeRosterEntries,
   mergeRosterEvents,
   openRestrictedRosterFields,
+  SAFETY_DISCLOSURE_ALLOW,
+  SAFETY_DISCLOSURE_DENY,
+  SAFETY_DISCLOSURE_PROTECTED,
   summarizeRoster,
   verifySignedRosterEvent,
 } from '../protocol/roster.js';
 import {
   collectSpotRosterV2,
   createSpotInvitationV2,
+  inspectSpotInvitationUnverified,
   loadSpotFormV2,
   prepareSpotResponseV2,
   spotFormV2FromRoster,
@@ -421,4 +428,119 @@ test('Option E Stage 2: Hybrid S3 Snapshot RosterSyncAdapter offloads large snap
   const entries = materializeRosterEntries(roster, pulled.events);
   assert.equal(entries.length, 5);
   assert.equal(entries[4].general_values.employee_no, 'E005');
+});
+
+test('Shelter field operations: safety inquiry consent filter (DV protected fail-closed), supply round guard, HQ periodic report, and one-scan invite preview', async () => {
+  const organizer = await generateSigningKeyPair();
+  const roster = createEvacueeRosterTemplate({
+    title: '第三小学校 避難所名簿',
+    ownerAnchorDid: organizer.did,
+  });
+
+  // One-scan invitation preview extracts receiverDid + short human fingerprint
+  const inv = await createSpotInvitationV2(
+    spotFormV2FromRoster(roster, 'https://spot.example/api/delivery/v1'),
+    organizer,
+  );
+  assert.equal(inv.mode, 'inline');
+  const preview = await inspectSpotInvitationUnverified(inv.invitation);
+  assert.equal(preview.receiverDid, organizer.did);
+  assert.equal(preview.title, '第三小学校 避難所名簿');
+  assert.match(preview.keyHashShort, /^[0-9A-F]{8}-[0-9A-F]{8}$/);
+
+  const evAllow = await createSignedRosterEvent({
+    rosterId: roster.roster_id,
+    entryId: 'evac-allow',
+    actorSigning: organizer,
+    hlc: 1000,
+    body: {
+      kind: 'entry.created',
+      trust_level: 'staff_verified',
+      status: 'active',
+      household_id: 'hh-A',
+      general_values: {
+        full_name: '公開 同意花子',
+        shelter_type: '避難所内',
+        household_size: 3,
+        consent_safety_disclosure: SAFETY_DISCLOSURE_ALLOW,
+        needs_assistance: true,
+        assistance_categories: ['乳幼児', '食物アレルギー'],
+      },
+    },
+  });
+  const evProtected = await createSignedRosterEvent({
+    rosterId: roster.roster_id,
+    entryId: 'evac-protected',
+    actorSigning: organizer,
+    hlc: 2000,
+    body: {
+      kind: 'entry.created',
+      trust_level: 'staff_verified',
+      status: 'active',
+      household_id: 'hh-B',
+      general_values: {
+        full_name: '支援措置 秘密太郎',
+        shelter_type: '車中泊',
+        household_size: 2,
+        consent_safety_disclosure: SAFETY_DISCLOSURE_PROTECTED,
+      },
+    },
+  });
+  const evDeny = await createSignedRosterEvent({
+    rosterId: roster.roster_id,
+    entryId: 'evac-deny',
+    actorSigning: organizer,
+    hlc: 3000,
+    body: {
+      kind: 'entry.created',
+      trust_level: 'self_asserted',
+      status: 'active',
+      general_values: {
+        full_name: '非公開 次郎',
+        shelter_type: '在宅避難',
+        consent_safety_disclosure: SAFETY_DISCLOSURE_DENY,
+      },
+    },
+  });
+  const evSupply = await createSignedRosterEvent({
+    rosterId: roster.roster_id,
+    entryId: 'evac-allow',
+    actorSigning: organizer,
+    hlc: 4000,
+    body: {
+      kind: 'entry.checkin',
+      checkin: {
+        checkin_id: 'chk-meal-1',
+        kind: 'supply:配給1回目',
+        recorded_at: 4000,
+        actor_did: organizer.did,
+      },
+    },
+  });
+
+  const entries = materializeRosterEntries(roster, [evAllow, evProtected, evDeny, evSupply]);
+
+  // Safety inquiry filter MUST fail-closed and return ONLY explicit consent
+  const publicSafe = filterForSafetyInquiry(entries);
+  assert.equal(publicSafe.length, 1);
+  assert.equal(publicSafe[0].entry_id, 'evac-allow');
+
+  // Supply round double-distribution guard
+  assert.equal(hasReceivedSupplyRound(entries[0], 'supply:配給1回目'), true);
+  assert.equal(hasReceivedSupplyRound(entries[0], 'supply:配給2回目'), false);
+
+  // PII-free Disaster HQ Periodic Situation Report
+  const hq = generateShelterSituationReport(roster, entries);
+  assert.equal(hq.active_entries, 3);
+  assert.equal(hq.active_households, 2);
+  assert.equal(hq.estimated_headcount, 6); // 3 + 2 + 1
+  assert.equal(hq.by_shelter_type['避難所内'], 1);
+  assert.equal(hq.by_shelter_type['車中泊'], 1);
+  assert.equal(hq.by_shelter_type['在宅避難'], 1);
+  assert.equal(hq.by_assistance_category['乳幼児'], 1);
+  assert.equal(hq.by_assistance_category['食物アレルギー'], 1);
+  assert.equal(hq.by_safety_disclosure[SAFETY_DISCLOSURE_PROTECTED], 1);
+  assert.equal(hq.by_supply_round['supply:配給1回目'], 1);
+  assert.equal(JSON.stringify(hq).includes('支援措置 秘密太郎'), false);
+  assert.equal(JSON.stringify(hq).includes('公開 同意花子'), false);
 });
