@@ -5,6 +5,7 @@
 
 import { base64UrlDecodeBytes, base64UrlEncodeBytes } from '../protocol/delivery-verify.js';
 import type { FetchLike } from './git-provider.js';
+import { readJsonObject } from './request-body.js';
 
 export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
 
@@ -160,6 +161,7 @@ export async function verifyOidcIdToken(
     jwks?: OidcJwks;
     jwksUri?: string;
     fetchImpl?: FetchLike;
+    codeFlow?: { signingAlgorithm: 'RS256' | 'ES256'; accessToken?: string };
     nowSec?: number;
   },
 ): Promise<VerifiedOidcIdentity> {
@@ -168,7 +170,7 @@ export async function verifyOidcIdToken(
     throw new Error('Malformed JWT');
   }
   const [headerPart, payloadPart, sigPart] = parts;
-  const header = decodeJwtPart<{ alg?: string; kid?: string }>(headerPart);
+  const header = decodeJwtPart<{ alg?: string; kid?: string; crit?: unknown }>(headerPart);
   const claims = decodeJwtPart<Record<string, unknown>>(payloadPart);
 
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
@@ -176,6 +178,10 @@ export async function verifyOidcIdToken(
     ?? (options.provider === 'google' ? GOOGLE_OIDC_PRESET.acceptedIssuers : []);
   if (acceptedIssuers.length === 0) {
     throw new Error(`Missing acceptedIssuers for OIDC provider: ${options.provider}`);
+  }
+  if (options.codeFlow && (header.alg !== options.codeFlow.signingAlgorithm || header.crit !== undefined
+    || (header.kid !== undefined && (typeof header.kid !== 'string' || !header.kid)))) {
+    throw new Error('OIDC ID Token has an invalid JWS header');
   }
   const iss = typeof claims.iss === 'string' ? claims.iss : '';
   if (!acceptedIssuers.includes(iss)) {
@@ -202,6 +208,19 @@ export async function verifyOidcIdToken(
     throw new Error('OIDC nonce mismatch');
   }
 
+  if (options.codeFlow) {
+    if (typeof claims.iat !== 'number' || !Number.isSafeInteger(claims.iat) || claims.iat > nowSec + 60) {
+      throw new Error('OIDC ID Token has an invalid iat');
+    }
+    if (claims.at_hash !== undefined) {
+      if (!options.codeFlow.accessToken) throw new Error('OIDC access token is missing');
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(options.codeFlow.accessToken));
+      if (claims.at_hash !== base64UrlEncodeBytes(new Uint8Array(digest).subarray(0, 16))) {
+        throw new Error('OIDC access token hash mismatch');
+      }
+    }
+  }
+
   let jwks = options.jwks;
   if (!jwks) {
     const jwksUri = options.jwksUri
@@ -217,13 +236,17 @@ export async function verifyOidcIdToken(
       const fetchImpl = options.fetchImpl ?? fetch;
       const res = await fetchImpl(jwksUri, {
         headers: { accept: 'application/json' },
-        redirect: 'error',
+        redirect: 'manual',
         signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) {
         throw new Error(`Failed to fetch JWKS: ${res.status}`);
       }
-      jwks = (await res.json()) as OidcJwks;
+      const result = await readJsonObject(res, 64 * 1024);
+      if (!result || !Array.isArray(result.keys) || result.keys.some((key) => !key || typeof key !== 'object')) {
+        throw new Error('Invalid OIDC JWKS');
+      }
+      jwks = { keys: result.keys };
       if (!options.fetchImpl) {
         if (oidcJwksCache.size > 32) oidcJwksCache.clear();
         oidcJwksCache.set(jwksUri, { jwks, expiresAtMs: nowMs + 10 * 60 * 1000 });
@@ -231,10 +254,17 @@ export async function verifyOidcIdToken(
     }
   }
 
+  if (options.codeFlow) {
+    const keys = jwks.keys.filter((key) => (key.use === undefined || key.use === 'sig')
+      && (key.alg === undefined || key.alg === header.alg)
+      && (header.alg === 'RS256' ? key.kty === 'RSA' : key.kty === 'EC' && key.crv === 'P-256'));
+    if (!header.kid && keys.length !== 1) throw new Error('OIDC ID Token kid is required');
+    jwks = { keys: header.kid ? keys.filter((key) => key.kid === header.kid) : keys };
+  }
   await verifyJwtSignature(`${headerPart}.${payloadPart}`, sigPart, header, jwks);
 
   const sub = typeof claims.sub === 'string' ? claims.sub : '';
-  if (!sub) {
+  if (!sub || (options.codeFlow && !/^[\x21-\x7e]{1,255}$/.test(sub))) {
     throw new Error('OIDC ID Token missing sub');
   }
 

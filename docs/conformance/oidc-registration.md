@@ -1,0 +1,82 @@
+# OIDC alias registration
+
+The Send PWA Wallet uses the TypeScript relay as a confidential OIDC relying
+party. Publish your Send identity before registering its public alias. Wallet
+offers **Verify and publish** when the same-origin relay has OIDC registration
+configured. Leave the alias blank to use the verified account's address.
+After returning from the provider, unlock the same Send vault to confirm the
+published alias. A sender on that relay can enter the full alias in **New chat**
+to resolve and verify the recipient manifest.
+
+## Configure a relay
+
+Register a confidential client with an OpenID Provider supporting authorization
+code flow with S256 PKCE and `client_secret_basic`. Register the exact callback
+at `https://<send-host>/api/delivery/v1/oauth/oidc/callback`.
+
+Set `DELIVERY_OIDC_REGISTRATION` to a JSON configuration like this.
+
+```json
+{
+  "provider": "google",
+  "issuer": "https://accounts.google.com",
+  "client_id": "CLIENT_ID",
+  "redirect_uri": "https://send.example/api/delivery/v1/oauth/oidc/callback"
+}
+```
+
+Store the provider's client secret as `DELIVERY_OIDC_CLIENT_SECRET`. Generate a
+separate relay-only `DELIVERY_OIDC_COOKIE_KEY` with
+`node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))'`
+and store it as a secret. Use the same cookie key on every instance of this relay.
+Rotating the key expires pending registrations. The relay discovers endpoint
+metadata from the configured issuer. Signed ID Tokens use RS256 by default.
+Set `"id_token_alg": "ES256"` if the provider and client registration agree on
+ES256. The relay supports one browser OIDC provider per deployment.
+
+Updates to OIDC-backed corporate and Workspace organization aliases require an
+explicit mapping from canonical alias to trusted issuer to issuer-local subject.
+Configure this JSON as `DELIVERY_OIDC_ORGANIZATION_ALIAS_OWNERS`.
+
+```json
+{
+  "google:hd:example.jp": {
+    "https://accounts.google.com": ["AUTHORIZED_SUBJECT"]
+  },
+  "corp:jp:8000012010038": {
+    "https://idp.example.jp": ["AUTHORIZED_SUBJECT"]
+  }
+}
+```
+
+The organization claim must also match the alias. This rule applies to the
+TypeScript relay's direct ID Token binding. An existing binding continues
+resolving with its current evidence until it is updated, removed, or suspended.
+The relay retains the verified issuer-local subject internally for potential
+account lifecycle integration. Public resolution omits this internal field.
+
+## Run the OIDF Basic RP plan
+
+Use an isolated local OIDF Conformance Suite. The driver uses synthetic keys
+and client credentials, follows the OP's redirect with a simulated browser
+cookie jar, and invokes Send's production dispatcher and binding logic. Use the
+local suite's CA certificate for verified TLS.
+
+```sh
+npm run build
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs
+```
+
+The driver defaults to the local Suite host `https://localhost.emobix.co.uk:8443`.
+Set `LOCAL_OIDF_SUITE` to use another local installation. Pass an optional module
+name to run one case. The run checks the suite verdict and whether Send created
+the intended binding. The suite can skip the unsigned ID Token module because
+Send requires signed ID Tokens. The run qualifies the tested RP path against
+the local suite. Production IdP registration and formal certification are
+separate steps.
+
+Local plan `SquFqdgtviHPW` on OIDF Suite 5.3.5 at revision `246b2c1` recorded
+13 PASSED and one SKIPPED for the unsigned ID Token module. A local Chromium run
+with Workerd and SQLite Durable Objects exercised Wallet registration, vault
+unlock, callback replay rejection, and encrypted message delivery to the
+published alias from a second browser account.

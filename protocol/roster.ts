@@ -845,7 +845,8 @@ export function formatRosterCsv(
   const applyMask = options.applyMask ?? true;
   const visibleFields = roster.fields.filter((f) => {
     if (f.sensitivity === 'restricted' && !options.decryptedRestrictedByEntry) return false;
-    if (applyMask && f.export_mask === 'omit') return false;
+    // Masked export omits unknown policies in records saved by older clients.
+    if (applyMask && f.export_mask !== undefined && f.export_mask !== 'none' && f.export_mask !== 'partial') return false;
     return true;
   });
 

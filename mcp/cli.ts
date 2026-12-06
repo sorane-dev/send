@@ -49,6 +49,17 @@ import {
   type PqcSigningAlg,
 } from '../protocol/pqc-migration.js';
 import {
+  createAliasVaultStore,
+  formatTrustBadgeLabel,
+  normalizeQueryToAliasKey,
+  resolveAliasWithVaultCache,
+} from '../protocol/alias-vault.js';
+import {
+  createChannelInvitation,
+  verifyChannelInvitation,
+  type ChannelInvitation,
+} from '../protocol/social-graph.js';
+import {
   defaultSendHomeDir,
   loadAgentProfile,
   loadDraft,
@@ -121,6 +132,9 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
           'audit verify --profile <a>',
           'pqc audit --principal <p>',
           'pqc migrate --principal <p> [--alg ML-DSA-65|FN-DSA-512|SLH-DSA-SHA2-128f|SLH-DSA-SHAKE-128f] [--keep-classical-fallback] [--publish] [--relay <url>]',
+          'social invite-create --principal <p> [--ttl-seconds 3600] [--max-uses 1]',
+          'social invite-verify --input <invitation.json>',
+          'alias resolve --query <alias_or_query> --relay <url> [--force-refresh]',
           'mcp serve --profile <a>',
         ],
       },
@@ -743,6 +757,78 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         readiness: assessManifestPqcReadiness(migrated.newManifest),
         succession_cert: migrated.successionCert,
         ...(publish ? { published } : {}),
+      },
+    };
+  }
+
+  if (cmd === 'social' && sub === 'invite-create') {
+    const principalName = getFlag(rest, '--principal') ?? 'default-principal';
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    const ttlSeconds = Number(getFlag(rest, '--ttl-seconds') ?? '3600');
+    const maxUses = Number(getFlag(rest, '--max-uses') ?? '1');
+    const withAnchor = hasFlag(rest, '--with-anchor');
+    const { invitation, identity } = await createChannelInvitation({
+      relays: principal.relays,
+      ttlSeconds: Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ttlSeconds : 3600,
+      maxUses: Number.isFinite(maxUses) && maxUses > 0 ? maxUses : 1,
+      ...(withAnchor ? {
+        anchorSigner: {
+          anchorDid: principal.did,
+          anchorPrivateJwk: principal.signingPrivateJwk,
+        },
+      } : {}),
+    });
+    return {
+      code: 0,
+      output: {
+        channel_bucket: identity.bucket,
+        channel_did: identity.did,
+        invitation,
+      },
+    };
+  }
+
+  if (cmd === 'social' && sub === 'invite-verify') {
+    const inputPath = getFlag(rest, '--input');
+    if (!inputPath) throw new Error('Missing --input <invitation.json>');
+    const raw = JSON.parse(readFileSync(inputPath, 'utf8')) as ChannelInvitation | { invitation: ChannelInvitation };
+    const invitation = 'invitation' in raw && raw.invitation ? raw.invitation : (raw as ChannelInvitation);
+    const anchorTrust = getFlag(rest, '--anchor-trust') as 'vc_attested' | 'idp_verified' | 'self_asserted' | undefined;
+    const verified = await verifyChannelInvitation(invitation, anchorTrust ? { anchorTrust } : {});
+    return {
+      code: verified.ok ? 0 : 4,
+      output: verified,
+    };
+  }
+
+  if (cmd === 'alias' && sub === 'resolve') {
+    const rawQuery = getFlag(rest, '--query');
+    const relayUrl = getFlag(rest, '--relay');
+    if (!rawQuery) throw new Error('Missing --query <alias_or_query>');
+    if (!relayUrl) throw new Error('Missing --relay <url>');
+    const normalized = normalizeQueryToAliasKey(rawQuery);
+    if (!normalized) {
+      return { code: 4, output: { error: 'invalid_alias_query', query: rawQuery } };
+    }
+    const vault = createAliasVaultStore();
+    const resolved = await resolveAliasWithVaultCache(rawQuery, {
+      vault,
+      relayUrls: [relayUrl],
+      forceRefresh: hasFlag(rest, '--force-refresh'),
+    });
+    if (!resolved) {
+      return { code: 4, output: { found: false, alias_key: normalized } };
+    }
+    return {
+      code: 0,
+      output: {
+        found: true,
+        alias_key: resolved.aliasKey,
+        did: resolved.did,
+        key_hash: await keyHashFromDid(resolved.did),
+        trust_level: resolved.trustLevel,
+        trust_badge: formatTrustBadgeLabel(resolved.trustLevel),
+        from_cache: resolved.fromCache,
       },
     };
   }

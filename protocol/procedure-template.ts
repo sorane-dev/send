@@ -19,6 +19,10 @@ import {
   type RosterFieldType,
 } from './roster.js';
 import type { SpotFormV2 } from './spot-intake.js';
+import {
+  isProcedureFieldHelp, PROCEDURE_FIELD_HELP_LIMIT, PROCEDURE_GUIDANCE_HEADINGS, validateProcedureGuidance,
+  type ProcedureGuidance,
+} from './procedure-guidance.js';
 
 export const PROCEDURE_TEMPLATE_SCHEMA = 'sorane.procedure.template.v1';
 
@@ -52,6 +56,7 @@ export interface ProcedureFieldSpec {
   dedup_key?: boolean;
   export_mask?: RosterExportMask;
   from_id_claim?: string;
+  input_help?: string;
 }
 
 export interface ProcedureWorkflowSpec {
@@ -89,7 +94,8 @@ export interface ParsedProcedureTemplate {
   intake_fields: ProcedureFieldSpec[];
   review_fields: ProcedureFieldSpec[];
   workflow: ProcedureWorkflowSpec;
-  credential: ProcedureCredentialSpec;
+  credential?: ProcedureCredentialSpec;
+  applicant_guide?: ProcedureGuidance;
   guide_markdown: string;
   guide_sections: Array<{ heading: string; content: string }>;
 }
@@ -172,13 +178,26 @@ function parseYamlScalar(raw: string): unknown {
   if (trimmed === 'false') return false;
   if (trimmed === 'null' || trimmed === '~') return null;
   if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1);
+  if (trimmed.startsWith('"')) {
+    const value: unknown = JSON.parse(trimmed);
+    if (typeof value !== 'string') throw new Error('Expected a quoted YAML string');
+    return value;
+  }
+  if (trimmed.startsWith("'")) {
+    if (!/^'(?:[^']|'')*'$/.test(trimmed)) throw new Error('Invalid single-quoted YAML string');
+    return trimmed.slice(1, -1).replaceAll("''", "'");
   }
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
     const inner = trimmed.slice(1, -1).trim();
     if (!inner) return [];
-    return inner.split(',').map((item) => parseYamlScalar(item));
+    const token = /\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,\s"'][^,"']*?)\s*(,|$)/y;
+    const items: unknown[] = [];
+    while (token.lastIndex < inner.length) {
+      const match = token.exec(inner);
+      if (!match || (match[2] === ',' && token.lastIndex === inner.length)) throw new Error('Invalid YAML list');
+      items.push(parseYamlScalar(match[1]));
+    }
+    return items;
   }
   return trimmed;
 }
@@ -186,15 +205,32 @@ function parseYamlScalar(raw: string): unknown {
 interface YamlLine {
   indent: number;
   text: string;
+  number: number;
 }
 
-function tokenizeYaml(src: string): YamlLine[] {
+const yamlLocations = new WeakMap<object, Map<string, number>>();
+
+function assignYamlValue(record: Record<string, unknown>, key: string, value: unknown, line: number): void {
+  if (!/^[a-zA-Z_][\w-]*$/.test(key) || Object.hasOwn(record, key)) {
+    throw new Error(`Line ${line}: Invalid or repeated YAML key: ${key}`);
+  }
+  if (!yamlLocations.has(record)) yamlLocations.set(record, new Map());
+  yamlLocations.get(record)?.set(key, line);
+  record[key] = value;
+}
+
+function invalidSetting(record: object, key: string, message: string): never {
+  const line = yamlLocations.get(record)?.get(key);
+  throw new Error(line ? `Line ${line}: ${message}` : message);
+}
+
+function tokenizeYaml(src: string, lineOffset: number): YamlLine[] {
   const out: YamlLine[] = [];
-  for (const rawLine of src.split(/\r?\n/)) {
+  for (const [index, rawLine] of src.split(/\r?\n/).entries()) {
     const noComment = rawLine.replace(/^\s*#.*$/, '');
     if (!noComment.trim()) continue;
     const indent = noComment.length - noComment.trimStart().length;
-    out.push({ indent, text: noComment.trim() });
+    out.push({ indent, text: noComment.trim(), number: lineOffset + index + 2 });
   }
   return out;
 }
@@ -217,17 +253,17 @@ function parseYamlBlock(lines: YamlLine[], startIdx: number, baseIndent: number)
         continue;
       }
       const colonIdx = rest.indexOf(':');
-      if (colonIdx > 0 && (rest[colonIdx + 1] === ' ' || colonIdx === rest.length - 1)) {
+      if (/^[a-zA-Z_][\w-]*:(?:\s|$)/.test(rest)) {
         // Inline start of mapping item inside list (`- id: foo`)
-        const obj: Record<string, unknown> = {};
+        const obj: Record<string, unknown> = Object.create(null);
         const key = rest.slice(0, colonIdx).trim();
         const valRaw = rest.slice(colonIdx + 1).trim();
         if (valRaw) {
-          obj[key] = parseYamlScalar(valRaw);
+          assignYamlValue(obj, key, parseYamlScalar(valRaw), lines[i].number);
           i++;
         } else {
           const nested = parseYamlBlock(lines, i + 1, baseIndent + 4);
-          obj[key] = nested.value;
+          assignYamlValue(obj, key, nested.value, lines[i].number);
           i = nested.nextIdx;
         }
         // Parse remaining keys belonging to this list-item object
@@ -240,11 +276,11 @@ function parseYamlBlock(lines: YamlLine[], startIdx: number, baseIndent: number)
           const k = line.slice(0, c).trim();
           const v = line.slice(c + 1).trim();
           if (v) {
-            obj[k] = parseYamlScalar(v);
+            assignYamlValue(obj, k, parseYamlScalar(v), lines[i].number);
             i++;
           } else {
             const nested = parseYamlBlock(lines, i + 1, itemIndent + 2);
-            obj[k] = nested.value;
+            assignYamlValue(obj, k, nested.value, lines[i].number);
             i = nested.nextIdx;
           }
         }
@@ -258,7 +294,7 @@ function parseYamlBlock(lines: YamlLine[], startIdx: number, baseIndent: number)
   }
 
   // Mapping block (`key: value`)
-  const obj: Record<string, unknown> = {};
+  const obj: Record<string, unknown> = Object.create(null);
   let i = startIdx;
   while (i < lines.length && lines[i].indent === baseIndent) {
     const line = lines[i].text;
@@ -267,16 +303,16 @@ function parseYamlBlock(lines: YamlLine[], startIdx: number, baseIndent: number)
     const key = line.slice(0, colonIdx).trim();
     const valRaw = line.slice(colonIdx + 1).trim();
     if (valRaw) {
-      obj[key] = parseYamlScalar(valRaw);
+      assignYamlValue(obj, key, parseYamlScalar(valRaw), lines[i].number);
       i++;
     } else {
       const nextLine = lines[i + 1];
       if (!nextLine || nextLine.indent <= baseIndent) {
-        obj[key] = null;
+        assignYamlValue(obj, key, null, lines[i].number);
         i++;
       } else {
         const nested = parseYamlBlock(lines, i + 1, nextLine.indent);
-        obj[key] = nested.value;
+        assignYamlValue(obj, key, nested.value, lines[i].number);
         i = nested.nextIdx;
       }
     }
@@ -307,36 +343,135 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
   return sections;
 }
 
-function normalizeFieldSpec(raw: Record<string, unknown>): ProcedureFieldSpec {
+function normalizeFieldSpec(input: unknown, path: string, applicant = false): ProcedureFieldSpec {
+  const raw = procedureMapping(input, path, [
+    'id', 'label', 'type', 'options', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
+    ...(applicant ? ['input_help'] : []),
+  ]);
+  if (typeof raw.id !== 'string' || typeof raw.label !== 'string') {
+    throw new Error('Each procedure field needs an id, a label, and valid field settings');
+  }
+  for (const key of ['required', 'dedup_key']) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') {
+      invalidSetting(raw, key, `${path}.${key} must be true or false (valid field settings)`);
+    }
+  }
+  if (raw.type !== undefined && typeof raw.type !== 'string') invalidSetting(raw, 'type', `${path}.type must be a string`);
+  if (raw.sensitivity !== undefined && raw.sensitivity !== 'general' && raw.sensitivity !== 'restricted') {
+    invalidSetting(raw, 'sensitivity', `${path}.sensitivity must be general or restricted`);
+  }
+  const mask = raw.export_mask;
+  if (mask !== undefined && mask !== 'none' && mask !== 'partial' && mask !== 'omit') {
+    invalidSetting(raw, 'export_mask', `${path}.export_mask must be none, partial or omit`);
+  }
+  const options = raw.options;
+  if (options !== undefined && (!Array.isArray(options) || options.some((item) => typeof item !== 'string')
+    || new Set(options).size !== options.length || !['select', 'multiselect'].includes(String(raw.type)))) {
+    invalidSetting(raw, 'options', `${path}.options requires unique strings and type select or multiselect`);
+  }
+  const roles = raw.allowed_roles;
+  if (roles !== undefined && (raw.sensitivity !== 'restricted' || !Array.isArray(roles)
+    || roles.some((role) => typeof role !== 'string' || !role.trim()))) {
+    throw new Error(`Field ${raw.id} requires a list of allowed_roles with restricted sensitivity`);
+  }
+  if (raw.from_id_claim !== undefined && (typeof raw.from_id_claim !== 'string' || !raw.from_id_claim.trim())) {
+    throw new Error(`Invalid from_id_claim in field ${raw.id}`);
+  }
+  const inputHelp = raw.input_help;
+  if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
+    invalidSetting(raw, 'input_help', `${path}.input_help must have 1 to ${PROCEDURE_FIELD_HELP_LIMIT} characters`);
+  }
   const spec: ProcedureFieldSpec = {
     id: String(raw.id ?? ''),
     label: String(raw.label ?? ''),
     type: String(raw.type ?? 'text') as RosterFieldType,
     required: Boolean(raw.required ?? false),
     sensitivity: raw.sensitivity === 'restricted' ? 'restricted' : 'general',
-    ...(Array.isArray(raw.options) ? { options: raw.options.map(String) } : {}),
-    ...(Array.isArray(raw.allowed_roles) ? { allowed_roles: raw.allowed_roles.map(String) } : {}),
+    ...(Array.isArray(options) ? { options } : {}),
+    ...(Array.isArray(roles) ? { allowed_roles: roles } : {}),
     ...(raw.dedup_key ? { dedup_key: true } : {}),
-    ...(typeof raw.export_mask === 'string' ? { export_mask: raw.export_mask as RosterExportMask } : {}),
+    ...(mask !== undefined ? { export_mask: mask } : {}),
     ...(typeof raw.from_id_claim === 'string' ? { from_id_claim: raw.from_id_claim } : {}),
+    ...(inputHelp !== undefined ? { input_help: inputHelp.trim() } : {}),
   };
   validateRosterFieldDefinition(spec);
   return spec;
 }
 
+function procedureMapping(raw: unknown, path: string, keys: readonly string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${path} must be a YAML mapping`);
+  for (const key of Object.keys(raw)) {
+    if (!keys.includes(key)) invalidSetting(raw, key, `Unknown procedure setting: ${path}.${key}`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function procedureBoolean(raw: unknown, path: string): boolean {
+  if (raw === undefined) return false;
+  if (typeof raw !== 'boolean') throw new Error(`${path} must be true or false`);
+  return raw;
+}
+
+function parseIdentityVerification(raw: unknown): ProcedureIdentityVerification | undefined {
+  if (raw === undefined) return undefined;
+  const path = 'identity_verification';
+  const spec = procedureMapping(raw, path, ['required', 'accepted_documents', 'require_identity_match', 'statutory_basis', 'claims']);
+  const documents = spec.accepted_documents === undefined ? [] : spec.accepted_documents;
+  if (!Array.isArray(documents) || documents.some((document) => typeof document !== 'string' || !document.trim())) {
+    throw new Error(`${path}.accepted_documents must be a list of names`);
+  }
+  const claimList = spec.claims === undefined ? [] : spec.claims;
+  if (!Array.isArray(claimList)) throw new Error(`${path}.claims must be a list of claims`);
+  const ids = new Set<string>();
+  const claims = claimList.map((item) => {
+    const claimPath = `${path}.claims`;
+    const { id, doctype, namespace, element, required } = procedureMapping(
+      item, claimPath, ['id', 'doctype', 'namespace', 'element', 'required'],
+    );
+    if (typeof id !== 'string' || !id.trim() || ids.has(id)
+      || typeof doctype !== 'string' || !doctype.trim()
+      || typeof namespace !== 'string' || !namespace.trim()
+      || typeof element !== 'string' || !element.trim()) {
+      throw new Error(`${claimPath} requires unique ids and nonempty doctype, namespace and element`);
+    }
+    ids.add(id);
+    return { id, doctype, namespace, element, required: procedureBoolean(required, `${claimPath}.${id}.required`) };
+  });
+  let statutoryBasis: ProcedureIdentityVerification['statutory_basis'];
+  if (spec.statutory_basis !== undefined) {
+    const { law, purpose } = procedureMapping(spec.statutory_basis, `${path}.statutory_basis`, ['law', 'purpose']);
+    if (typeof law !== 'string' || !law.trim() || typeof purpose !== 'string' || !purpose.trim()) {
+      throw new Error(`${path}.statutory_basis requires law and purpose`);
+    }
+    statutoryBasis = { law, purpose };
+  }
+  return {
+    required: procedureBoolean(spec.required, `${path}.required`),
+    accepted_documents: documents,
+    require_identity_match: procedureBoolean(spec.require_identity_match, `${path}.require_identity_match`),
+    ...(statutoryBasis ? { statutory_basis: statutoryBasis } : {}),
+    claims,
+  };
+}
+
 /** Parses and validates a `.procedure.md` (YAML frontmatter + Markdown guide) document. */
 export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProcedureTemplate {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(markdownText.trimStart());
+  const trimmed = markdownText.trimStart();
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(trimmed);
   if (!match) {
     throw new Error('Procedure template must start with YAML frontmatter delimited by ---');
   }
   const [, yamlText, guideBody] = match;
-  const lines = tokenizeYaml(yamlText);
-  const parsed = parseYamlBlock(lines, 0, lines[0]?.indent ?? 0).value;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  const lineOffset = markdownText.slice(0, markdownText.length - trimmed.length).match(/\n/g)?.length ?? 0;
+  const lines = tokenizeYaml(yamlText, lineOffset);
+  const { value: parsed, nextIdx } = parseYamlBlock(lines, 0, 0);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || nextIdx !== lines.length) {
     throw new Error('Procedure template frontmatter must be a YAML mapping');
   }
-  const fm = parsed as Record<string, unknown>;
+  const fm = procedureMapping(parsed, 'procedure', [
+    'schema', 'id', 'version', 'title', 'category', 'legal_basis', 'issuer_role',
+    'identity_verification', 'intake_fields', 'review_fields', 'workflow', 'credential', 'applicant_guide',
+  ]);
   if (fm.schema !== PROCEDURE_TEMPLATE_SCHEMA) {
     throw new Error(`Unsupported procedure template schema: ${String(fm.schema)}`);
   }
@@ -346,37 +481,70 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   if (typeof fm.title !== 'string' || !fm.title.trim()) {
     throw new Error('Procedure template requires a title');
   }
+  if (fm.version !== undefined && (typeof fm.version !== 'string' || !fm.version.trim() || fm.version.length > 64)) {
+    invalidSetting(fm, 'version', 'version must be a nonempty string of at most 64 characters');
+  }
 
-  const intakeRaw = Array.isArray(fm.intake_fields) ? (fm.intake_fields as Record<string, unknown>[]) : [];
-  const reviewRaw = Array.isArray(fm.review_fields) ? (fm.review_fields as Record<string, unknown>[]) : [];
-  if (intakeRaw.length === 0) throw new Error('Procedure template requires at least one intake_field');
+  const intakeRaw = fm.intake_fields;
+  const reviewRaw = fm.review_fields === undefined ? [] : fm.review_fields;
+  if (!Array.isArray(intakeRaw) || intakeRaw.length === 0) {
+    invalidSetting(fm, 'intake_fields', 'Procedure template requires at least one intake_field in a list');
+  }
+  if (!Array.isArray(reviewRaw)) invalidSetting(fm, 'review_fields', 'review_fields must be a list');
 
-  const intakeFields = intakeRaw.map(normalizeFieldSpec);
-  const reviewFields = reviewRaw.map(normalizeFieldSpec);
+  const intakeFields = intakeRaw.map((field, index) => normalizeFieldSpec(field, `intake_fields[${index}]`, true));
+  const reviewFields = reviewRaw.map((field, index) => normalizeFieldSpec(field, `review_fields[${index}]`));
   const allFieldIds = new Set<string>();
   for (const f of [...intakeFields, ...reviewFields]) {
     if (allFieldIds.has(f.id)) throw new Error(`Duplicate procedure field id: ${f.id}`);
     allFieldIds.add(f.id);
   }
 
-  const credRaw = (fm.credential ?? {}) as Record<string, unknown>;
+  const credRaw = fm.credential === undefined ? {} : procedureMapping(fm.credential, 'credential', [
+    'template_id', 'formats', 'validity_days', 'mdoc', 'sd_jwt', 'claims',
+  ]);
   const credClaimsRaw = Array.isArray(credRaw.claims) ? (credRaw.claims as Record<string, unknown>[]) : [];
-  if (typeof credRaw.template_id !== 'string' || credClaimsRaw.length === 0) {
+  if (fm.credential !== undefined && (typeof credRaw.template_id !== 'string' || !credRaw.template_id.trim()
+    || credClaimsRaw.length === 0)) {
     throw new Error('Procedure template requires credential.template_id and claims');
   }
-  const credClaims: ProcedureCredentialClaimSpec[] = credClaimsRaw.map((c) => {
-    const sourceField = String(c.source_field ?? '');
-    if (!allFieldIds.has(sourceField)) {
+  if (credRaw.validity_days !== undefined && (typeof credRaw.validity_days !== 'number'
+    || !Number.isSafeInteger(credRaw.validity_days) || credRaw.validity_days <= 0)) {
+    invalidSetting(credRaw, 'validity_days', 'credential.validity_days must be a positive integer');
+  }
+  const claimNames = new Set<string>();
+  const credClaims: ProcedureCredentialClaimSpec[] = credClaimsRaw.map((item, index) => {
+    const path = `credential.claims[${index}]`;
+    const c = procedureMapping(item, path, ['name', 'source_field', 'selective_disclosure']);
+    const sourceField = c.source_field;
+    if (typeof sourceField !== 'string' || !allFieldIds.has(sourceField)) {
       throw new Error(`Credential claim ${String(c.name)} references unknown field: ${sourceField}`);
     }
+    if (typeof c.name !== 'string' || !c.name.trim() || claimNames.has(c.name)) {
+      invalidSetting(c, 'name', `${path}.name must be nonempty and unique`);
+    }
+    claimNames.add(c.name);
     return {
-      name: String(c.name ?? ''),
+      name: c.name,
       source_field: sourceField,
-      selective_disclosure: c.selective_disclosure !== false,
+      selective_disclosure: c.selective_disclosure === undefined
+        || procedureBoolean(c.selective_disclosure, `${path}.selective_disclosure`),
     };
   });
 
-  const wfRaw = (fm.workflow ?? {}) as Record<string, unknown>;
+  const wfRaw = fm.workflow === undefined ? {} : procedureMapping(fm.workflow, 'workflow', [
+    'initial_status', 'issue_allowed_statuses', 'auto_revoke_on_statuses', 'require_hitl_for_issue', 'allow_reinspection_supersede',
+  ]);
+  const statuses = ['pending', 'active', 'temporarily_away', 'checked_out', 'removed'];
+  for (const key of ['issue_allowed_statuses', 'auto_revoke_on_statuses']) {
+    const list = wfRaw[key];
+    if (list !== undefined && (!Array.isArray(list) || list.some((status) => typeof status !== 'string' || !statuses.includes(status)))) {
+      invalidSetting(wfRaw, key, `workflow.${key} must be a list of supported statuses`);
+    }
+  }
+  if (wfRaw.initial_status !== undefined && wfRaw.initial_status !== 'pending' && wfRaw.initial_status !== 'active') {
+    invalidSetting(wfRaw, 'initial_status', 'workflow.initial_status must be pending or active');
+  }
   const workflow: ProcedureWorkflowSpec = {
     initial_status: wfRaw.initial_status === 'active' ? 'active' : 'pending',
     issue_allowed_statuses: Array.isArray(wfRaw.issue_allowed_statuses)
@@ -385,40 +553,39 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
     auto_revoke_on_statuses: Array.isArray(wfRaw.auto_revoke_on_statuses)
       ? (wfRaw.auto_revoke_on_statuses as RosterEntryStatus[])
       : ['checked_out', 'removed'],
-    require_hitl_for_issue: wfRaw.require_hitl_for_issue !== false,
-    allow_reinspection_supersede: wfRaw.allow_reinspection_supersede !== false,
+    require_hitl_for_issue: wfRaw.require_hitl_for_issue === undefined
+      || procedureBoolean(wfRaw.require_hitl_for_issue, 'workflow.require_hitl_for_issue'),
+    allow_reinspection_supersede: wfRaw.allow_reinspection_supersede === undefined
+      || procedureBoolean(wfRaw.allow_reinspection_supersede, 'workflow.allow_reinspection_supersede'),
   };
 
-  let idVer: ProcedureIdentityVerification | undefined;
-  if (fm.identity_verification && typeof fm.identity_verification === 'object') {
-    const iv = fm.identity_verification as Record<string, unknown>;
-    const idClaims = Array.isArray(iv.claims)
-      ? (iv.claims as Record<string, unknown>[]).map((c) => ({
-          id: String(c.id ?? ''),
-          doctype: String(c.doctype ?? ''),
-          namespace: String(c.namespace ?? ''),
-          element: String(c.element ?? ''),
-          required: Boolean(c.required ?? false),
-        }))
-      : [];
-    const sb = iv.statutory_basis && typeof iv.statutory_basis === 'object'
-      ? {
-          law: String((iv.statutory_basis as Record<string, unknown>).law ?? ''),
-          purpose: String((iv.statutory_basis as Record<string, unknown>).purpose ?? ''),
-        }
-      : undefined;
-    idVer = {
-      required: Boolean(iv.required ?? false),
-      accepted_documents: Array.isArray(iv.accepted_documents) ? iv.accepted_documents.map(String) : [],
-      require_identity_match: Boolean(iv.require_identity_match ?? false),
-      ...(sb ? { statutory_basis: sb } : {}),
-      claims: idClaims,
-    };
+  const idVer = parseIdentityVerification(fm.identity_verification);
+  const guidance = fm.applicant_guide === undefined ? undefined : validateProcedureGuidance(
+    procedureMapping(fm.applicant_guide, 'applicant_guide', Object.keys(PROCEDURE_GUIDANCE_HEADINGS)),
+  );
+  for (const field of [...intakeFields, ...reviewFields]) {
+    if (field.from_id_claim && !idVer?.claims.some((claim) => claim.id === field.from_id_claim)) {
+      throw new Error(`Field ${field.id} references an unknown identity claim: ${field.from_id_claim}`);
+    }
   }
 
+  if (credRaw.formats !== undefined && (!Array.isArray(credRaw.formats) || credRaw.formats.length === 0
+    || new Set(credRaw.formats).size !== credRaw.formats.length
+    || credRaw.formats.some((format) => format !== 'mso_mdoc' && format !== 'dc+sd-jwt'))) {
+    invalidSetting(credRaw, 'formats', 'credential.formats must be a list of unique supported formats');
+  }
   const formats: Array<'mso_mdoc' | 'dc+sd-jwt'> = Array.isArray(credRaw.formats)
     ? (credRaw.formats as Array<'mso_mdoc' | 'dc+sd-jwt'>)
     : ['mso_mdoc', 'dc+sd-jwt'];
+  const mdoc = credRaw.mdoc === undefined ? undefined
+    : procedureMapping(credRaw.mdoc, 'credential.mdoc', ['doctype', 'namespace']);
+  const sdJwt = credRaw.sd_jwt === undefined ? undefined
+    : procedureMapping(credRaw.sd_jwt, 'credential.sd_jwt', ['vct']);
+  if (mdoc && (typeof mdoc.doctype !== 'string' || !mdoc.doctype.trim()
+    || typeof mdoc.namespace !== 'string' || !mdoc.namespace.trim())) {
+    throw new Error('credential.mdoc requires doctype and namespace');
+  }
+  if (sdJwt && (typeof sdJwt.vct !== 'string' || !sdJwt.vct.trim())) throw new Error('credential.sd_jwt requires vct');
 
   return {
     schema: PROCEDURE_TEMPLATE_SCHEMA,
@@ -429,26 +596,18 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
     ...(typeof fm.legal_basis === 'string' ? { legal_basis: fm.legal_basis } : {}),
     ...(typeof fm.issuer_role === 'string' ? { issuer_role: fm.issuer_role } : {}),
     ...(idVer ? { identity_verification: idVer } : {}),
+    ...(guidance ? { applicant_guide: guidance } : {}),
     intake_fields: intakeFields,
     review_fields: reviewFields,
     workflow,
-    credential: {
+    ...(typeof credRaw.template_id === 'string' ? { credential: {
       template_id: credRaw.template_id,
       formats,
       validity_days: typeof credRaw.validity_days === 'number' ? credRaw.validity_days : 365,
-      ...(credRaw.mdoc && typeof credRaw.mdoc === 'object'
-        ? {
-            mdoc: {
-              doctype: String((credRaw.mdoc as Record<string, unknown>).doctype ?? ''),
-              namespace: String((credRaw.mdoc as Record<string, unknown>).namespace ?? ''),
-            },
-          }
-        : {}),
-      ...(credRaw.sd_jwt && typeof credRaw.sd_jwt === 'object'
-        ? { sd_jwt: { vct: String((credRaw.sd_jwt as Record<string, unknown>).vct ?? '') } }
-        : {}),
+      ...(mdoc ? { mdoc: { doctype: String(mdoc.doctype), namespace: String(mdoc.namespace) } } : {}),
+      ...(sdJwt ? { sd_jwt: { vct: String(sdJwt.vct) } } : {}),
       claims: credClaims,
-    },
+    } } : {}),
     guide_markdown: guideBody.trim(),
     guide_sections: parseMarkdownSections(guideBody.trim()),
   };
@@ -485,7 +644,7 @@ export function compileProcedureTemplate(
   },
 ): CompiledProcedureArtifacts {
   const now = Date.now();
-  const rosterId = options.rosterId ?? `rst_${template.id}`;
+  const rosterId = options.rosterId ?? (template.id.length <= 60 ? `rst_${template.id}` : template.id);
   const idClaimsById = new Map((template.identity_verification?.claims ?? []).map((c) => [c.id, c]));
 
   const toRosterField = (f: ProcedureFieldSpec): RosterField => {
@@ -519,29 +678,27 @@ export function compileProcedureTemplate(
   ];
   const fieldSpecById = new Map([...template.intake_fields, ...template.review_fields].map((f) => [f.id, f]));
 
-  const claimMap: Record<string, string> = {};
-  for (const c of template.credential.claims) {
-    claimMap[c.name] = c.source_field;
-  }
-
-  const credTemplate: CredentialTemplate = {
-    template_id: template.credential.template_id,
-    formats: [...template.credential.formats],
-    ...(template.credential.mdoc
+  const credential = template.credential;
+  const claims = credential?.claims ?? [];
+  const claimMap = Object.fromEntries(claims.map((claim) => [claim.name, claim.source_field]));
+  const credTemplate: CredentialTemplate | undefined = credential && {
+    template_id: credential.template_id,
+    formats: [...credential.formats],
+    ...(credential.mdoc
       ? {
           mdoc: {
-            doctype: template.credential.mdoc.doctype,
-            namespace: template.credential.mdoc.namespace,
-            validity_days: template.credential.validity_days,
+            doctype: credential.mdoc.doctype,
+            namespace: credential.mdoc.namespace,
+            validity_days: credential.validity_days,
             claim_map: { ...claimMap },
           },
         }
       : {}),
-    ...(template.credential.sd_jwt
+    ...(credential.sd_jwt
       ? {
           sd_jwt: {
-            vct: template.credential.sd_jwt.vct,
-            validity_days: template.credential.validity_days,
+            vct: credential.sd_jwt.vct,
+            validity_days: credential.validity_days,
             claim_map: { ...claimMap },
           },
         }
@@ -550,7 +707,7 @@ export function compileProcedureTemplate(
     auto_revoke_on_statuses: [...template.workflow.auto_revoke_on_statuses],
   };
 
-  const staffRoles: Record<string, string[]> = { general: [options.ownerAnchorDid] };
+  const staffRoles: Record<string, string[]> = Object.assign(Object.create(null), { general: [options.ownerAnchorDid] });
   for (const f of allRosterFields) {
     for (const role of f.allowed_roles ?? []) {
       staffRoles[role] ??= [];
@@ -568,7 +725,7 @@ export function compileProcedureTemplate(
     retention_policy: {
       crypto_shred_key_id: `dek_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`,
     },
-    credential_templates: [credTemplate],
+    credential_templates: credTemplate ? [credTemplate] : [],
     staff_roles: staffRoles,
     created_at: now,
     updated_at: now,
@@ -576,10 +733,15 @@ export function compileProcedureTemplate(
 
   // Applicant-only SpotFormV2 (strictly excludes internal review_fields!)
   const spotFormV2: Omit<SpotFormV2, 'schema' | 'receiverDid'> = {
-    id: `${template.id}-intake`,
+    id: template.id.length <= 57 ? `${template.id}-intake` : template.id,
     rosterId,
     title: template.title,
     relay: options.relayUrl,
+    procedure: {
+      id: template.id,
+      version: template.version,
+      ...(template.applicant_guide ? { guidance: template.applicant_guide } : {}),
+    },
     fields: template.intake_fields.map((f) => ({
       id: f.id,
       label: f.label,
@@ -588,6 +750,7 @@ export function compileProcedureTemplate(
       sensitivity: f.sensitivity,
       ...(f.options ? { options: [...f.options] } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
+      ...(f.input_help ? { input_help: f.input_help } : {}),
     })),
     allowReplyChannel: true,
     allowProxy: true,
@@ -595,14 +758,14 @@ export function compileProcedureTemplate(
   };
 
   // Mechanically generate ISO mdoc schema
-  const mdocSchema: GeneratedMdocSchema | undefined = template.credential.mdoc
+  const mdocSchema: GeneratedMdocSchema | undefined = credential?.mdoc
     ? {
         format: 'mso_mdoc',
-        doctype: template.credential.mdoc.doctype,
-        namespace: template.credential.mdoc.namespace,
-        validity_days: template.credential.validity_days,
+        doctype: credential.mdoc.doctype,
+        namespace: credential.mdoc.namespace,
+        validity_days: credential.validity_days,
         elements: Object.fromEntries(
-          template.credential.claims.map((c) => {
+          claims.map((c) => {
             const spec = fieldSpecById.get(c.source_field)!;
             return [
               c.name,
@@ -620,22 +783,22 @@ export function compileProcedureTemplate(
     : undefined;
 
   // Mechanically generate SD-JWT VC Type Metadata + JSON Schema
-  const sdJwtProperties: Record<string, Record<string, unknown>> = {};
+  const sdJwtProperties: Record<string, Record<string, unknown>> = Object.create(null);
   const sdJwtRequired: string[] = [];
-  for (const c of template.credential.claims) {
+  for (const c of claims) {
     const spec = fieldSpecById.get(c.source_field)!;
     sdJwtProperties[c.name] = fieldTypeToJsonSchema(spec);
     if (spec.required) sdJwtRequired.push(c.name);
   }
-  const sdJwtSchema: GeneratedSdJwtVcSchema | undefined = template.credential.sd_jwt
+  const sdJwtSchema: GeneratedSdJwtVcSchema | undefined = credential?.sd_jwt
     ? {
         $schema: 'https://json-schema.org/draft/2020-12/schema',
         format: 'dc+sd-jwt',
-        vct: template.credential.sd_jwt.vct,
+        vct: credential.sd_jwt.vct,
         name: template.title,
         description: template.legal_basis ? `${template.title} (${template.legal_basis})` : template.title,
-        validity_days: template.credential.validity_days,
-        claims: template.credential.claims.map((c) => ({
+        validity_days: credential.validity_days,
+        claims: claims.map((c) => ({
           path: [c.name],
           sd: c.selective_disclosure ? 'always' : 'never',
           label: fieldSpecById.get(c.source_field)!.label,

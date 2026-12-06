@@ -223,6 +223,13 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const webFingerResponses = new Map();
   let clipboardText = '';
   let clipboardAvailable = true;
+  const directoryBindings = new Map();
+  const session = new Map();
+  const openedProviderUrls = [];
+  const registrationRequests = [];
+  const pendingRegistration = 'sorane-send-oidc-registration';
+  let startStatus = 200;
+  let startBody = { authorization_url: 'https://idp.example/authorize' };
 
   const mockFetch = async (url, init) => {
     const s = String(url);
@@ -234,6 +241,15 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
       const handler = wellKnownResponses.get(s);
       if (handler) return handler();
       return new Response('not found', { status: 404 });
+    }
+    if (s === `${relayBase}/oauth/oidc/config`) return Response.json({ provider: 'google' });
+    if (s === `${relayBase}/oauth/oidc/start`) {
+      registrationRequests.push({ method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+      return Response.json(startBody, { status: startStatus });
+    }
+    if (s.startsWith(`${relayBase}/aliases/resolve?`)) {
+      const binding = directoryBindings.get(new URL(s).searchParams.get('alias'));
+      return binding ? Response.json(binding) : Response.json({ error: 'alias_not_found' }, { status: 404 });
     }
     if (s.includes('/challenge')) {
       return new Response(JSON.stringify({ nonce: 'challenge-1', expires_at: Math.floor(Date.now() / 1000) + 60 }), { status: 200 });
@@ -272,6 +288,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const origLoc = globalThis.location;
   const origHistory = globalThis.history;
   const windowEvents = new Map();
+  const origSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
   const origFetch = globalThis.fetch;
   const origPKC = globalThis.PublicKeyCredential;
   const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -289,8 +306,19 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   };
   globalThis.PublicKeyCredential = mockPublicKeyCredential;
   globalThis.localStorage = mockLocalStorage;
-  globalThis.location = { hostname: 'send.sorane.dev', origin: 'https://send.sorane.dev', pathname: '/app/', hash: '', search: '' };
+  globalThis.location = {
+    hostname: 'send.sorane.dev', origin: 'https://send.sorane.dev', pathname: '/app/', search: '', hash: '',
+    assign(url) { openedProviderUrls.push(String(url)); },
+  };
   globalThis.history = { replaceState() { globalThis.location.hash = ''; } };
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => session.get(key) ?? null,
+      setItem: (key, value) => session.set(key, String(value)),
+      removeItem: (key) => session.delete(key),
+    },
+  });
   globalThis.fetch = mockFetch;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
@@ -733,6 +761,84 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     getEl('modal-new-chat').close();
     await getEl('modal-new-chat').dispatch('close');
     assert.equal(globalThis.location.hash, '');
+
+    // OIDC alias publication requires a successful redirect and a matching relay binding.
+    const ownAlias = 'google:email:alice@identity.example';
+    const aliceDid = migrated.identity.did;
+    const aliceKeyHash = await keyHashFromDid(aliceDid);
+    const start = () => getEl('wallet-oidc-form').dispatch('submit');
+    const callback = async (status, alias) => {
+      globalThis.location.hash = `#${new URLSearchParams({ oidc_registration: status, alias })}`;
+      await getEl('btn-onboard-passkey').dispatch('click');
+      assert.equal(globalThis.location.hash, '');
+      assert.equal(session.has(pendingRegistration), false);
+    };
+    await getEl('btn-mode-wallet').dispatch('click');
+    await waitFor(() => getEl('wallet-oidc-registration').hidden === false, 'Configured relay exposes the OIDC form');
+    getEl('wallet-oidc-alias').value = ownAlias;
+    startStatus = 409;
+    startBody = { error: 'published_manifest_required' };
+    await start();
+    assert.match(getEl('toast').textContent, /Publish your Send identity/);
+    assert.equal(session.has(pendingRegistration), false);
+
+    startStatus = 200;
+    startBody = { authorization_url: 'http://idp.example/authorize' };
+    await start();
+    assert.match(getEl('toast').textContent, /Invalid OpenID Connect provider URL/);
+    assert.deepEqual(openedProviderUrls, []);
+
+    startBody = { authorization_url: 'https://idp.example/authorize' };
+    await start();
+    assert.deepEqual(registrationRequests.at(-1).body, { alias_key: ownAlias });
+    assert.equal(openedProviderUrls.at(-1), startBody.authorization_url);
+    assert.equal(session.get(pendingRegistration), aliceKeyHash);
+    await callback('canceled', ownAlias);
+    assert.match(getEl('toast').textContent, /was canceled/);
+
+    await start();
+    directoryBindings.set(ownAlias, {
+      alias_key: ownAlias, did: bobSign.did, key_hash: bobKh, trust_level: 'idp_verified',
+      attestation: { kind: 'oidc' },
+    });
+    await callback('bound', ownAlias);
+    assert.match(getEl('toast').textContent, /Could not confirm the verified alias/);
+    assert.equal(getEl('wallet-oidc-status').textContent, 'Not bound (private)');
+
+    await start();
+    directoryBindings.set(ownAlias, {
+      alias_key: ownAlias, did: aliceDid, key_hash: aliceKeyHash, trust_level: 'idp_verified',
+      attestation: { kind: 'oidc' },
+    });
+    await callback('bound', ownAlias);
+    assert.equal(getEl('wallet-oidc-status').textContent, ownAlias);
+    const afterBinding = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
+      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
+    assert.equal(afterBinding.identity.oidcAlias, ownAlias);
+
+    // Contact lookup uses the relay binding, and the existing pinned manifest prevents rollback.
+    await getEl('btn-mode-chat').dispatch('click');
+    const bobAlias = 'google:email:bob@identity.example';
+    const openAlias = async (alias) => {
+      await getEl('btn-open-new-chat').dispatch('click');
+      getEl('new-peer-query').value = alias;
+      await getEl('form-new-chat').dispatch('submit');
+    };
+    await openAlias('corp:jp:invalid');
+    assert.match(getEl('toast').textContent, /valid verified alias/);
+    await openAlias(bobAlias);
+    assert.match(getEl('toast').textContent, /could not be verified/);
+    const bobBinding = {
+      alias_key: bobAlias, did: bobSign.did, trust_level: 'idp_verified', verified_name: 'Bob',
+      manifest: bobWithAgent.manifest,
+    };
+    directoryBindings.set(bobAlias, bobBinding);
+    await openAlias(bobAlias);
+    assert.equal(getEl('peer-name').textContent, 'Bob');
+    assert.match(getEl('peer-trust').textContent, /Identity provider verified/);
+    directoryBindings.set(bobAlias, { ...bobBinding, manifest: bobManifestV1 });
+    await openAlias(bobAlias);
+    assert.match(getEl('toast').textContent, /rollback/i);
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;
@@ -741,6 +847,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     globalThis.localStorage = origLS;
     globalThis.location = origLoc;
     globalThis.history = origHistory;
+    if (origSession) Object.defineProperty(globalThis, 'sessionStorage', origSession);
+    else delete globalThis.sessionStorage;
     globalThis.fetch = origFetch;
     globalThis.PublicKeyCredential = origPKC;
     globalThis.Option = origOption;

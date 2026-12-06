@@ -258,5 +258,89 @@ test('PWA pqc-ui.js renders readiness states and executes one-click migration (o
   }
 });
 
+test('MCP send_audit_pqc_readiness and CLI social invite-create/invite-verify work end-to-end', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { runSendCli } = await import('../mcp/cli.js');
+  const { createSendMcpHandler } = await import('../mcp/server.js');
+
+  const tmpBase = mkdtempSync(join(tmpdir(), 'send-pqc-social-'));
+  try {
+    assert.equal((await runSendCli(['principal', 'init', '--name', 'alice', '--relay', 'https://relay.example/api/delivery/v1'], tmpBase)).code, 0);
+    assert.equal((await runSendCli(['agent', 'init', '--profile', 'bot', '--relay', 'https://relay.example/api/delivery/v1'], tmpBase)).code, 0);
+    assert.equal((await runSendCli([
+      'delegate', 'grant',
+      '--principal', 'alice',
+      '--agent-profile', 'bot',
+      '--label', 'Audit Bot',
+      '--scopes', 'inbox:read',
+    ], tmpBase)).code, 0);
+
+    // 1. CLI social invite-create & invite-verify
+    const created = await runSendCli(['social', 'invite-create', '--principal', 'alice', '--ttl-seconds', '600', '--max-uses', '3'], tmpBase);
+    assert.equal(created.code, 0);
+    assert.ok(created.output.channel_bucket);
+    assert.ok(created.output.invitation);
+
+    const invPath = join(tmpBase, 'invite.json');
+    writeFileSync(invPath, JSON.stringify(created.output.invitation), 'utf8');
+    const verified = await runSendCli(['social', 'invite-verify', '--input', invPath], tmpBase);
+    assert.equal(verified.code, 0);
+    assert.equal(verified.output.ok, true);
+
+    // 2. MCP send_audit_pqc_readiness (inline manifests + relay fetch)
+    const migrated = await runSendCli(['pqc', 'migrate', '--principal', 'alice', '--alg', 'ML-DSA-65'], tmpBase);
+    assert.equal(migrated.code, 0);
+    const { loadPrincipalProfile } = await import('../mcp/profile-store.js');
+    const alice = loadPrincipalProfile('alice', tmpBase);
+
+    const mcp = createSendMcpHandler({
+      profileName: 'bot',
+      baseDir: tmpBase,
+      fetchImpl: async () => new Response(JSON.stringify(alice.manifest), { status: 200 }),
+    });
+
+    const inlineRes = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'send_audit_pqc_readiness', arguments: { manifests: [alice.manifest] } },
+    });
+    const inlineBody = JSON.parse(inlineRes.result.content[0].text);
+    assert.equal(inlineBody.total_manifests, 1);
+    assert.equal(inlineBody.overall_grade, 'A');
+
+    const fetchedRes = await mcp.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'send_audit_pqc_readiness', arguments: {} },
+    });
+    const fetchedBody = JSON.parse(fetchedRes.result.content[0].text);
+    assert.equal(fetchedBody.grade, 'A');
+    assert.equal(fetchedBody.score, 100);
+
+    // 3. CLI alias resolve (protocol/alias-vault.ts wiring)
+    const origFetch = globalThis.fetch;
+    try {
+      const invalidAlias = await runSendCli(['alias', 'resolve', '--query', '   ', '--relay', 'https://relay.example/api/delivery/v1'], tmpBase);
+      assert.equal(invalidAlias.code, 4);
+      assert.equal(invalidAlias.output.error, 'invalid_alias_query');
+
+      globalThis.fetch = async () => new Response(JSON.stringify({ bindings: [] }), { status: 200 });
+      const missingAlias = await runSendCli(['alias', 'resolve', '--query', 'github:nobody', '--relay', 'https://relay.example/api/delivery/v1'], tmpBase);
+      assert.equal(missingAlias.code, 4);
+      assert.equal(missingAlias.output.found, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+
+
 
 

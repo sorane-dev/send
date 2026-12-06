@@ -19,9 +19,11 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run bom:check
-      - run: npm run build:site
+      - run: npm test
       - run: npm run test:coverage
       - run: npm run test:e2e
+      - run: npx playwright-core install --with-deps --only-shell chromium
+      - run: node --test test/browser/procedure-intake.mjs
       - run: npm run check:worker
       - run: npx wrangler deploy --dry-run --outdir /tmp/send-worker
       - run: node test/worker-legal-retention.integration.mjs /tmp/send-worker/index.js

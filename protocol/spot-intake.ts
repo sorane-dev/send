@@ -9,6 +9,7 @@ import {
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
   type EndpointManifest,
 } from './delivery-envelope.js';
+import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance } from './procedure-guidance.js';
 import {
   computeDedupDigests, createSignedRosterEvent, sealRestrictedRosterFields,
   validateRosterFieldDefinition, validateRosterValues,
@@ -302,8 +303,20 @@ const INVITE_REF_PREFIX = 'sorane-spot-ref:';
 const INVITE_V2_SCHEMA = 'sorane.spot.form.v2';
 const INVITE_REF_V2_SCHEMA = 'sorane.spot.ref.v2';
 const CONTENT_TYPE_V2 = 'application/vnd.sorane.spot-v2+json';
-const MAX_V2_FIELDS = 24;
+export const SPOT_V2_MAX_FIELDS = 24;
 const MAX_V2_ANSWER_BYTES = 8192;
+
+export class SpotV2QrCapacityError extends Error {
+  constructor(readonly tokenBytes: number) {
+    super('Spot v2 form exceeds single-QR capacity; provide formUrl for hybrid reference QR mode');
+  }
+}
+
+export class SpotV2AnswerSizeError extends Error {
+  constructor() {
+    super('Spot v2 general answers exceed size limit');
+  }
+}
 
 export interface SpotFormV2 {
   schema: typeof INVITE_V2_SCHEMA;
@@ -312,7 +325,8 @@ export interface SpotFormV2 {
   title: string;
   receiverDid: string;
   relay: string;
-  fields: RosterField[];
+  fields: Array<RosterField & { input_help?: string }>;
+  procedure?: { id: string; version: string; guidance?: ProcedureGuidance };
   allowReplyChannel?: boolean;
   allowProxy?: boolean;
   allowOid4vp?: boolean;
@@ -365,13 +379,13 @@ export interface SpotRosterRowV2 {
 
 function parseFormV2(raw: unknown): SpotFormV2 {
   const data = object(raw);
-  const { schema, id, rosterId, title, receiverDid, relay, fields, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
+  const { schema, id, rosterId, title, receiverDid, relay, fields, procedure, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
   if (schema !== INVITE_V2_SCHEMA
     || typeof id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(id)
     || typeof rosterId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(rosterId)
     || typeof title !== 'string' || !title.trim() || title.length > 120
     || typeof receiverDid !== 'string' || typeof relay !== 'string'
-    || !Array.isArray(fields) || fields.length === 0 || fields.length > MAX_V2_FIELDS) {
+    || !Array.isArray(fields) || fields.length === 0 || fields.length > SPOT_V2_MAX_FIELDS) {
     throw new Error('Invalid Spot v2 form definition');
   }
   const relayUrl = validateSafeHttpsUrl(relay);
@@ -384,16 +398,31 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   const ids = new Set<string>();
   const parsedFields = fields.map((f) => {
     const rawField = object(f);
+    const { input_help: inputHelp, ...rosterField } = rawField;
     const normalizedInput: RosterField = {
-      ...(rawField as unknown as RosterField),
+      ...(rosterField as unknown as RosterField),
       required: typeof rawField.required === 'boolean' ? rawField.required : false,
       sensitivity: rawField.sensitivity === 'restricted' ? 'restricted' : 'general',
     };
     const validated = validateRosterFieldDefinition(normalizedInput);
     if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
     ids.add(validated.id);
+    if (inputHelp !== undefined && procedure !== undefined) {
+      if (!isProcedureFieldHelp(inputHelp)) throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
+      return { ...validated, input_help: inputHelp.trim() };
+    }
     return validated;
   });
+  let procedureInfo: SpotFormV2['procedure'];
+  if (procedure !== undefined) {
+    const info = object(procedure);
+    if (typeof info.id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(info.id)
+      || typeof info.version !== 'string' || !info.version.trim() || info.version.length > 64) {
+      throw new Error('Invalid Spot procedure id or version');
+    }
+    const guidance = info.guidance === undefined ? undefined : validateProcedureGuidance(info.guidance);
+    procedureInfo = { id: info.id, version: info.version, ...(guidance ? { guidance } : {}) };
+  }
   return {
     schema,
     id,
@@ -402,6 +431,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     receiverDid,
     relay: relayUrl.href,
     fields: parsedFields,
+    ...(procedureInfo ? { procedure: procedureInfo } : {}),
     ...(allowReplyChannel !== undefined ? { allowReplyChannel: Boolean(allowReplyChannel) } : {}),
     ...(allowProxy !== undefined ? { allowProxy: Boolean(allowProxy) } : {}),
     ...(allowOid4vp !== undefined ? { allowOid4vp: Boolean(allowOid4vp) } : {}),
@@ -419,6 +449,7 @@ function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
       ...(f.options ? { options: f.options } : {}),
       ...(f.required ? { required: true } : {}),
       ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
+      ...(f.input_help ? { input_help: f.input_help } : {}),
     })),
   };
 }
@@ -487,7 +518,7 @@ export async function createSpotInvitationV2(
   }
 
   if (!options.formUrl) {
-    throw new Error('Spot v2 form exceeds single-QR capacity; provide formUrl for hybrid reference QR mode');
+    throw new SpotV2QrCapacityError(signedFormToken.length);
   }
   const safeFormUrl = validateSafeHttpsUrl(options.formUrl).href;
   const refPayload: SpotFormRefV2 = {
@@ -568,6 +599,14 @@ export async function loadSpotFormV2(
   return { form, formSha256, manifest };
 }
 
+export function validateSpotResponseV2Values(fields: readonly RosterField[], values: Record<string, unknown>) {
+  const normalized = validateRosterValues(fields, values);
+  if (encoder.encode(JSON.stringify(normalized.general)).length > MAX_V2_ANSWER_BYTES) {
+    throw new SpotV2AnswerSizeError();
+  }
+  return normalized;
+}
+
 export async function prepareSpotResponseV2(
   { form, formSha256, manifest }: OpenSpotFormV2,
   values: Record<string, unknown>,
@@ -576,10 +615,7 @@ export async function prepareSpotResponseV2(
   if (manifest.subject_did !== form.receiverDid) {
     throw new Error('Spot v2 manifest does not match the form');
   }
-  const { general, restrictedByRoleGroup } = validateRosterValues(form.fields, values);
-  if (encoder.encode(JSON.stringify(general)).length > MAX_V2_ANSWER_BYTES) {
-    throw new Error('Spot v2 general answers exceed size limit');
-  }
+  const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values);
   if (options.replyTarget && form.allowReplyChannel === false) {
     throw new Error('Reply channel is not enabled for this Spot v2 form');
   }
@@ -698,11 +734,6 @@ export async function collectSpotRosterV2(
         }
       }
 
-      const vcAttestedFields = Array.isArray(payload.vc_attested_fields)
-        ? payload.vc_attested_fields.filter((f): f is string => typeof f === 'string')
-        : [];
-      const trustLevel: RosterTrustLevel = vcAttestedFields.length > 0 ? 'vc_attested' : 'self_asserted';
-
       rows.set(opened.envelopeId, {
         envelopeId: opened.envelopeId,
         entryId: payload.entry_id,
@@ -711,8 +742,9 @@ export async function collectSpotRosterV2(
         replyTarget: payload.reply_target as ReplyTarget | undefined,
         householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
         proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
-        trustLevel,
-        vcAttestedFields,
+        // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
+        trustLevel: 'self_asserted',
+        vcAttestedFields: [],
         submittedAt,
       });
       if (relayId !== undefined) relayEnvelopeIds.add(relayId);
@@ -758,6 +790,11 @@ export async function spotRowV2ToRosterCreatedEvent(
   });
 }
 
+export async function spotOrganizerCode(receiverDid: string): Promise<string> {
+  const hash = await keyHashFromDid(receiverDid);
+  return `${hash.slice(0, 8)}-${hash.slice(8, 16)}`.toUpperCase();
+}
+
 /**
  * Extracts unverified receiverDid and title from a Spot v1/v2 invitation token purely to pre-fill
  * the recipient confirmation UI (with a short human-verifiable keyHash fingerprint).
@@ -791,10 +828,9 @@ export async function inspectSpotInvitationUnverified(invitation: string): Promi
   if (typeof preview.receiverDid !== 'string' || !preview.receiverDid.startsWith('did:jwk:')) {
     throw new Error('Spot invitation missing receiverDid');
   }
-  const kh = await keyHashFromDid(preview.receiverDid);
   return {
     receiverDid: preview.receiverDid,
-    keyHashShort: `${kh.slice(0, 8)}-${kh.slice(8, 16)}`.toUpperCase(),
+    keyHashShort: await spotOrganizerCode(preview.receiverDid),
     ...(typeof preview.title === 'string' ? { title: preview.title } : {}),
     mode: isRef ? 'reference' : 'inline',
   };

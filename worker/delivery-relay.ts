@@ -37,7 +37,19 @@ import {
   verifyOidcIdToken,
   type OidcJwks,
   type OidcProviderKind,
+  type VerifiedOidcIdentity,
 } from './oidc-provider.js';
+import {
+  beginOidcRegistration,
+  exchangeOidcRegistrationCode,
+  oidcRegistrationChallengeScope,
+  oidcRegistrationConfigFromEnv,
+  oidcRegistrationResult,
+  readOidcRegistration,
+  OIDC_REGISTRATION_PATH,
+  OIDC_REGISTRATION_TTL_MS,
+  type OidcRegistrationConfig,
+} from './oidc-registration.js';
 import {
   extractTenantDomainsAndIssuers,
   parseTrustedIssuerJwksEnv,
@@ -165,6 +177,8 @@ export interface AliasBindingRecord {
   org_domain?: string;
   tenant_id?: string;
   attestation: AliasAttestation;
+  /** Verified issuer-local subject for account lifecycle processing. Kept out of public resolution. */
+  oidc_subject?: string;
   updated_at: number;
 }
 
@@ -369,6 +383,69 @@ export function normalizeAliasKeyInput(raw: string): string | null {
     return trimmed;
   }
   return null;
+}
+
+function isOrganizationOidcAlias(alias: string): boolean {
+  return alias.startsWith('corp:jp:') || alias.startsWith('google:hd:');
+}
+
+function organizationOidcAliasAuthorized(
+  alias: string,
+  identity: VerifiedOidcIdentity,
+  owners: DeliveryRelayOptions['oidcOrganizationAliasOwners'],
+): boolean {
+  let organizationAlias = isOrganizationOidcAlias(alias) ? alias : null;
+  if (!organizationAlias && identity.provider === 'gbizid' && identity.corporateNumber) {
+    organizationAlias = normalizeAliasKeyInput(`corp:jp:${identity.corporateNumber}`);
+    if (!organizationAlias) return false;
+  }
+  if (!organizationAlias) return true;
+  const issuer = identity.provider === 'google' && identity.issuer === 'accounts.google.com'
+    ? 'https://accounts.google.com' : identity.issuer;
+  return owners?.get(organizationAlias)?.get(issuer)?.has(identity.sub) === true;
+}
+
+function oidcAliasForIdentity(identity: VerifiedOidcIdentity, requested: string | null): string | null {
+  if (requested?.startsWith('google:hd:')) {
+    return identity.provider === 'google' && requested === `google:hd:${identity.orgDomain}` ? requested : null;
+  }
+  if (requested?.startsWith('corp:jp:')) {
+    if (identity.provider === 'google' || !identity.corporateNumber) return null;
+    try {
+      return corporateAliasKey(identity.corporateNumber) === requested ? requested : null;
+    } catch {
+      return null;
+    }
+  }
+  const derived = normalizeAliasKeyInput(identity.provider === 'google' && identity.email
+    ? `google:email:${identity.email}` : identity.subject);
+  return requested && requested !== derived ? null : derived;
+}
+
+function parseOidcOrganizationAliasOwners(raw: unknown): DeliveryRelayOptions['oidcOrganizationAliasOwners'] {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    const entries = JSON.parse(raw) as Record<string, Record<string, string[]>>;
+    const owners = new Map<string, Map<string, Set<string>>>();
+    for (const [alias, byIssuer] of Object.entries(entries)) {
+      const canonical = normalizeAliasKeyInput(alias);
+      if (!canonical || canonical !== alias || !isOrganizationOidcAlias(alias)) {
+        return undefined;
+      }
+      const issuers = new Map<string, Set<string>>();
+      for (const [issuer, subjects] of Object.entries(byIssuer)) {
+        if (new URL(issuer).protocol !== 'https:' || !Array.isArray(subjects)
+          || subjects.some((subject) => typeof subject !== 'string' || !subject)) {
+          return undefined;
+        }
+        issuers.set(issuer, new Set(subjects));
+      }
+      owners.set(alias, issuers);
+    }
+    return owners;
+  } catch {
+    return undefined;
+  }
 }
 
 export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
@@ -1015,6 +1092,8 @@ export interface DeliveryRelayOptions {
   /** Optional stateless GitHub App OAuth PKCE exchange & refresh config. */
   githubAppOAuth?: GitHubAppOAuthConfig;
   oidcJwks?: OidcJwks;
+  oidcRegistration?: OidcRegistrationConfig;
+  oidcOrganizationAliasOwners?: ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>;
   oidcIssuers?: Partial<Record<Exclude<OidcProviderKind, 'google'>, string[]>>;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -1225,6 +1304,8 @@ export function deliveryRelayOptionsFromEnv(
     maxMultipartBlobBytes: positiveIntegerEnv(env.BLOB_MAX_MULTIPART_BYTES),
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
     oidcIssuers: parseOidcIssuers(env.OIDC_TRUSTED_ISSUERS),
+    oidcRegistration: oidcRegistrationConfigFromEnv(env),
+    oidcOrganizationAliasOwners: parseOidcOrganizationAliasOwners(env.DELIVERY_OIDC_ORGANIZATION_ALIAS_OWNERS),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
     tenantAuthTokens: extra.tenantAuthTokens ?? parseTenantAuthTokensEnv(tenantRaw),
@@ -1700,6 +1781,107 @@ export async function dispatchDeliveryRelay(
   );
   if (githubOAuthResponse) {
     return githubOAuthResponse;
+  }
+
+  if (url.pathname.startsWith(`${OIDC_REGISTRATION_PATH}/`)) {
+    const config = options.oidcRegistration;
+    if (!config || url.origin !== new URL(config.redirectUri).origin) {
+      return jsonResponse({ error: 'oidc_registration_not_available' }, 404);
+    }
+    if (url.pathname === `${OIDC_REGISTRATION_PATH}/config` && request.method === 'GET') {
+      return jsonResponse({ provider: config.provider }, 200);
+    }
+    if (url.pathname === `${OIDC_REGISTRATION_PATH}/start` && request.method === 'POST') {
+      if (request.headers.get('origin') !== url.origin) {
+        return jsonResponse({ error: 'oidc_registration_origin_mismatch' }, 403);
+      }
+      const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+      if (!auth.ok) return auth.response;
+      const rootErr = requireRootAuth(auth);
+      if (rootErr) return rootErr;
+      const body = await readJsonObject(request, 4096).catch(() => null);
+      if (!body || (body.alias_key !== undefined && typeof body.alias_key !== 'string')) {
+        return jsonResponse({ error: 'invalid_oidc_registration_request' }, 400);
+      }
+      const requested = typeof body.alias_key === 'string' ? body.alias_key.trim() : '';
+      const alias = requested ? normalizeAliasKeyInput(requested) : null;
+      if ((requested && !alias) || alias?.startsWith('person:blind:')) {
+        return jsonResponse({ error: 'invalid_alias_key' }, 400);
+      }
+      const suspended = await checkSuspended('key_hash', auth.bucket);
+      if (suspended) return suspended;
+      const manifest = await store.getManifest(auth.bucket);
+      if (!manifest || manifest.subject_did !== auth.did) {
+        return jsonResponse({ error: 'published_manifest_required' }, 409);
+      }
+      try {
+        await verifySignedManifest(manifest, nowSec);
+      } catch {
+        return jsonResponse({ error: 'invalid_manifest' }, 400);
+      }
+      const manifestDigest = await sha256HexBytes(new TextEncoder().encode(manifest.proof));
+      let started: Awaited<ReturnType<typeof beginOidcRegistration>>;
+      try {
+        started = await beginOidcRegistration(config, { alias, keyHash: auth.bucket, manifestDigest }, nowMs, options.fetchImpl);
+      } catch {
+        return jsonResponse({ error: 'oidc_discovery_failed' }, 502);
+      }
+      const scope = await oidcRegistrationChallengeScope(started.state);
+      await store.putChallenge(started.state, scope, nowMs + OIDC_REGISTRATION_TTL_MS);
+      return Response.json({ authorization_url: started.authorizationUrl }, {
+        headers: { 'set-cookie': started.cookie, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' },
+      });
+    }
+    if (url.pathname === `${OIDC_REGISTRATION_PATH}/callback` && request.method === 'GET') {
+      const state = url.searchParams.get('state') ?? '';
+      const transaction = url.searchParams.getAll('state').length === 1
+        ? await readOidcRegistration(config, request, state, nowMs) : null;
+      if (!transaction || !await store.consumeChallenge(state, await oidcRegistrationChallengeScope(state), nowMs)) {
+        return jsonResponse({ error: 'invalid_or_expired_oidc_registration' }, 401);
+      }
+      if (url.searchParams.has('error')) return oidcRegistrationResult(state, 'canceled');
+      let identity: VerifiedOidcIdentity;
+      try {
+        identity = await exchangeOidcRegistrationCode(config, transaction, url.searchParams, nowSec, options.fetchImpl);
+      } catch {
+        return oidcRegistrationResult(state, 'verification_failed');
+      }
+      const alias = oidcAliasForIdentity(identity, transaction.alias);
+      if (!alias) return oidcRegistrationResult(state, 'alias_mismatch');
+      if (!organizationOidcAliasAuthorized(alias, identity, options.oidcOrganizationAliasOwners)) {
+        return oidcRegistrationResult(state, 'organization_authorization_required');
+      }
+      if (await checkSuspended('alias_key', alias) || await checkSuspended('key_hash', transaction.keyHash)) {
+        return oidcRegistrationResult(state, 'suspended');
+      }
+      const manifest = await store.getManifest(transaction.keyHash);
+      if (!manifest || await sha256HexBytes(new TextEncoder().encode(manifest.proof)) !== transaction.manifestDigest) {
+        return oidcRegistrationResult(state, 'manifest_changed');
+      }
+      try {
+        await verifySignedManifest(manifest, Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
+      } catch {
+        return oidcRegistrationResult(state, 'manifest_changed');
+      }
+      const bound = await store.bindAlias({
+        alias_key: alias,
+        did: manifest.subject_did,
+        key_hash: transaction.keyHash,
+        trust_level: 'idp_verified',
+        display_name: identity.displayName,
+        org_domain: identity.orgDomain,
+        oidc_subject: identity.sub,
+        attestation: {
+          kind: 'oidc', verification_version: 2, provider: identity.provider,
+          issuer: identity.issuer, subject: identity.subject, verified_at: nowMs,
+        },
+        updated_at: nowMs,
+      });
+      if (!bound) return oidcRegistrationResult(state, 'alias_already_bound');
+      await recordAccessAudit('alias_bind', alias, transaction.keyHash);
+      return oidcRegistrationResult(state, 'bound', alias);
+    }
+    return jsonResponse({ error: 'not_found' }, 404);
   }
 
   const verifyOidcBinding = async (
@@ -2977,6 +3159,9 @@ export async function dispatchDeliveryRelay(
     const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
     if (verified instanceof Response) return verified;
     const identity = verified;
+    if (!organizationOidcAliasAuthorized(identity.subject, identity, options.oidcOrganizationAliasOwners)) {
+      return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
+    }
 
     const existingManifest = await store.getManifest(keyHash);
     if (
@@ -3011,6 +3196,7 @@ export async function dispatchDeliveryRelay(
         trust_level: 'idp_verified',
         display_name: identity.displayName,
         org_domain: identity.orgDomain,
+        oidc_subject: identity.sub,
         attestation: {
           kind: 'oidc',
           verification_version: 2,
@@ -3093,6 +3279,7 @@ export async function dispatchDeliveryRelay(
     let displayName = requestedDisplayName;
     let orgDomain = requestedOrgDomain;
     let attestation: AliasAttestation;
+    let oidcSubject: string | undefined;
 
     const provider = typeof body.provider === 'string' ? body.provider : '';
     if (provider === 'github' || provider === 'gitlab') {
@@ -3131,44 +3318,12 @@ export async function dispatchDeliveryRelay(
       if (verified instanceof Response) return verified;
       const identity = verified;
 
-      if (aliasKey?.startsWith('google:hd:')) {
-        if (provider !== 'google' || !identity.orgDomain || aliasKey !== `google:hd:${identity.orgDomain.toLowerCase()}`) {
-          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-        }
-      } else if (aliasKey?.startsWith('google:email:')) {
-        if (provider !== 'google' || !identity.email || aliasKey !== `google:email:${identity.email.toLowerCase()}`) {
-          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-        }
-      } else if (aliasKey?.startsWith('corp:jp:')) {
-        if (provider !== 'gbizid' && provider !== 'digital-auth' && provider !== 'oidc') {
-          return jsonResponse({ error: 'corp_requires_attestation' }, 403);
-        }
-        const expectedCorpNo = aliasKey.slice('corp:jp:'.length);
-        const claimedCorpNo = identity.corporateNumber
-          ? identity.corporateNumber.replace(/[^0-9]/g, '')
-          : '';
-        if (!claimedCorpNo || claimedCorpNo !== expectedCorpNo) {
-          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-        }
-      } else if (aliasKey) {
-        const derivedSubjectKey = normalizeAliasKeyInput(
-          identity.provider === 'google' && identity.email
-            ? `google:email:${identity.email}`
-            : identity.subject,
-        );
-        if (!derivedSubjectKey || aliasKey !== derivedSubjectKey) {
-          return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-        }
-      } else {
-        aliasKey = normalizeAliasKeyInput(
-          identity.provider === 'google' && identity.email
-            ? `google:email:${identity.email}`
-            : identity.subject,
-        );
+      aliasKey = oidcAliasForIdentity(identity, aliasKey);
+      if (!aliasKey) return jsonResponse({ error: 'alias_key_mismatch' }, 403);
+      if (!organizationOidcAliasAuthorized(aliasKey, identity, options.oidcOrganizationAliasOwners)) {
+        return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
       }
-      if (!aliasKey) {
-        return jsonResponse({ error: 'invalid_alias_key' }, 400);
-      }
+      oidcSubject = identity.sub;
       trustLevel = 'idp_verified';
       displayName = identity.displayName;
       orgDomain = identity.orgDomain;
@@ -3321,7 +3476,9 @@ export async function dispatchDeliveryRelay(
       attestation,
       updated_at: nowMs,
     };
-    if (!await store.bindAlias(record)) return jsonResponse({ error: 'alias_already_bound' }, 409);
+    if (!await store.bindAlias({ ...record, ...(oidcSubject ? { oidc_subject: oidcSubject } : {}) })) {
+      return jsonResponse({ error: 'alias_already_bound' }, 409);
+    }
     await recordAccessAudit('alias_bind', aliasKey, keyHash);
     return jsonResponse({ ok: true, binding: record }, 200);
   }

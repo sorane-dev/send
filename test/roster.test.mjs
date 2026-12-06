@@ -46,6 +46,13 @@ import {
   dispatchDeliveryRelay,
 } from '../worker/delivery-relay.js';
 
+test('masked CSV omits a field with an unrecognized policy from an older roster', () => {
+  const roster = { fields: [{ id: 'note', label: '試験欄', sensitivity: 'general', export_mask: 'omti' }] };
+  const entries = [{ entry_id: 'synthetic', status: 'pending', trust_level: 'self_asserted', general_values: { note: '試験用の合成文字列' } }];
+  const masked = formatRosterCsv(roster, entries);
+  assert.doesNotMatch(masked, /試験欄|試験用の合成文字列/);
+});
+
 test('Spot v2 + RosterCore: role_restricted column encryption, bidirectional reply, dedup, CRDT, and masked export', async () => {
   const relay = 'https://spot.example/api/delivery/v1';
   const store = createMemoryDeliveryRelayStore();
@@ -120,7 +127,8 @@ test('Spot v2 + RosterCore: role_restricted column encryption, bidirectional rep
   assert.equal(collected.rejected, 0);
   assert.equal(collected.rows.length, 1);
   const row = collected.rows[0];
-  assert.equal(row.trustLevel, 'vc_attested');
+  assert.equal(row.trustLevel, 'self_asserted');
+  assert.deepEqual(row.vcAttestedFields, []);
   assert.equal(row.householdId, 'hh-001');
   assert.equal(row.replyTarget?.did, evacueeReply.did);
   assert.equal(row.generalValues.full_name, '山田 太郎');
@@ -156,6 +164,7 @@ test('Spot v2 + RosterCore: role_restricted column encryption, bidirectional rep
     hlc: 1000,
   });
   assert.equal(await verifySignedRosterEvent(evCreated, { expectedRosterId: roster.roster_id }), true);
+  assert.equal(evCreated.body.trust_level, 'self_asserted');
 
   // Duplicate detection with normalized full-width/space variation
   const dupDigests = await computeDedupDigests(roster.dedup_salt, roster.fields, {

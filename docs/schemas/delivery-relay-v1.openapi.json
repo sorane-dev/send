@@ -251,6 +251,66 @@
         }
       }
     },
+    "/oauth/oidc/config": {
+      "get": {
+        "summary": "Check availability of browser OIDC alias registration on this relay",
+        "responses": {
+          "200": { "description": "Configured OIDC provider kind" },
+          "404": { "description": "oidc_registration_not_available" }
+        }
+      }
+    },
+    "/oauth/oidc/start": {
+      "post": {
+        "summary": "Start Browser OIDC registration for a root-authenticated, published DID",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object", "properties": { "alias_key": { "type": "string" } } }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Authorization URL and an HttpOnly registration cookie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["authorization_url"],
+                  "properties": { "authorization_url": { "type": "string", "format": "uri" } }
+                }
+              }
+            }
+          },
+          "400": { "description": "Invalid registration request, alias, or manifest" },
+          "401": { "description": "Root key authentication failed" },
+          "403": { "description": "Origin mismatch, delegation, or suspension" },
+          "404": { "description": "oidc_registration_not_available" },
+          "409": { "description": "published_manifest_required" },
+          "429": { "description": "rate_limit_exceeded" },
+          "502": { "description": "oidc_discovery_failed" }
+        }
+      }
+    },
+    "/oauth/oidc/callback": {
+      "get": {
+        "summary": "Consume the browser registration and verify the authorization code",
+        "parameters": [
+          { "name": "state", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "code", "in": "query", "schema": { "type": "string" } },
+          { "name": "iss", "in": "query", "schema": { "type": "string", "format": "uri" } },
+          { "name": "error", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "303": { "description": "Redirect to the same-origin PWA with the registration result in the URI fragment" },
+          "401": { "description": "invalid_or_expired_oidc_registration" },
+          "404": { "description": "oidc_registration_not_available" },
+          "429": { "description": "rate_limit_exceeded" }
+        }
+      }
+    },
     "/accounts/bind-oidc": {
       "post": {
         "deprecated": true,
@@ -260,7 +320,7 @@
           "200": { "description": "OIDC account bound" },
           "400": { "description": "invalid_json | invalid_oidc_bind_request | invalid_manifest | oidc_provider_not_configured" },
           "401": { "description": "oidc_auth_failed | invalid_or_expired_oidc_nonce" },
-          "403": { "description": "oidc_audience_mismatch" },
+          "403": { "description": "oidc_audience_mismatch | organization_alias_authorization_required" },
           "409": { "description": "stale_manifest_seq | alias_already_bound" },
           "413": { "description": "payload_too_large" }
         }
@@ -287,7 +347,7 @@
           "200": { "description": "Alias bound" },
           "400": { "description": "invalid_json | invalid_alias_bind_request | invalid_manifest | invalid_alias_key | invalid_vc_attestation | blind_alias_requires_tenant_id" },
           "401": { "description": "provider_auth_failed | oidc_auth_failed | vc_verification_failed" },
-          "403": { "description": "alias_key_mismatch | corp_requires_attestation | idp_alias_requires_verification" },
+          "403": { "description": "alias_key_mismatch | corp_requires_attestation | idp_alias_requires_verification | organization_alias_authorization_required" },
           "409": { "description": "alias_already_bound | stale_manifest_seq" },
           "413": { "description": "payload_too_large" }
         }

@@ -252,9 +252,21 @@ test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW
     assert.match(afterPqc, /Grade A \(100\/100\)/);
     assert.match(afterPqc, /ML-DSA-65/);
 
-    // Close settings and switch to Roster mode
+    // Close settings, switch to Roster mode, and create an evacuee roster
     await cdp.evaluate(`document.getElementById('modal-settings').close(); document.getElementById('btn-mode-roster').click();`);
     await cdp.waitFor(`!document.getElementById('roster-pane').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('roster-create-title').value = 'E2E 避難所名簿';
+      document.getElementById('roster-template-kind').value = 'evacuee';
+      document.getElementById('roster-create-form').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('roster-select')?.options?.length >= 1`);
+
+    // Exercise AI and Wallet workspace mode switches
+    await cdp.evaluate(`document.getElementById('btn-mode-ai').click();`);
+    await cdp.waitFor(`!document.getElementById('ai-pane').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-mode-wallet').click();`);
+    await cdp.waitFor(`!document.getElementById('wallet-pane').classList.contains('hidden')`);
 
     // 3. True offline reload test on /app/ via CDP Network emulation
     await cdp.send('Network.emulateNetworkConditions', {

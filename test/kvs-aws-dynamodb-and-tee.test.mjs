@@ -651,3 +651,109 @@ test('Node <-> Rust interoperability over shared DynamoDB + S3, plus Rust Confid
     await ddb.close();
   }
 });
+
+test('createAwsMetadataCredentialsProvider supports ECS container credentials, EC2 IMDSv2, caching, and error paths', async () => {
+  const { createAwsMetadataCredentialsProvider } = await import('../worker/dynamodb-kv.js');
+
+  // 1. ECS Container Credentials (relative URI + auth token + caching)
+  let ecsCalls = 0;
+  const ecsProvider = createAwsMetadataCredentialsProvider(
+    {
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: '/v2/credentials/test-guid',
+      AWS_CONTAINER_AUTHORIZATION_TOKEN: 'ecs-secret-token',
+    },
+    async (url, init) => {
+      ecsCalls += 1;
+      assert.equal(String(url), 'http://169.254.170.2/v2/credentials/test-guid');
+      assert.equal(init?.headers?.authorization, 'ecs-secret-token');
+      return new Response(JSON.stringify({
+        AccessKeyId: 'ASIAECS1',
+        SecretAccessKey: 'SECRET_ECS_1',
+        Token: 'TOK_ECS_1',
+        Expiration: new Date(Date.now() + 3600_000).toISOString(),
+      }), { status: 200 });
+    },
+  );
+  const c1 = await ecsProvider();
+  const c2 = await ecsProvider();
+  assert.equal(ecsCalls, 1, 'second call should use cached ECS credentials');
+  assert.equal(c1.accessKeyId, 'ASIAECS1');
+  assert.equal(c2.sessionToken, 'TOK_ECS_1');
+
+  // 2. ECS error paths (HTTP 500 & missing fields)
+  const ecsFailHttp = createAwsMetadataCredentialsProvider(
+    { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:9999/creds' },
+    async () => new Response('err', { status: 500 }),
+  );
+  await assert.rejects(() => ecsFailHttp(), /fetch failed \(500\)/);
+
+  const ecsFailMissing = createAwsMetadataCredentialsProvider(
+    { AWS_CONTAINER_CREDENTIALS_FULL_URI: 'http://127.0.0.1:9999/creds' },
+    async () => new Response(JSON.stringify({ AccessKeyId: 'ONLY_ID' }), { status: 200 }),
+  );
+  await assert.rejects(() => ecsFailMissing(), /missing AccessKeyId\/SecretAccessKey/);
+
+  // 3. EC2 IMDSv2 full flow + caching
+  const imdsCalls = [];
+  const imdsProvider = createAwsMetadataCredentialsProvider({}, async (url, init) => {
+    const u = String(url);
+    imdsCalls.push(u);
+    if (u.endsWith('/latest/api/token')) {
+      assert.equal(init?.method, 'PUT');
+      return new Response('imds-token-1', { status: 200 });
+    }
+    if (u.endsWith('/iam/security-credentials/')) {
+      assert.equal(init?.headers?.['x-aws-ec2-metadata-token'], 'imds-token-1');
+      return new Response('sorane-relay-role\n', { status: 200 });
+    }
+    if (u.endsWith('/iam/security-credentials/sorane-relay-role')) {
+      return new Response(JSON.stringify({
+        AccessKeyId: 'ASIAIMDS1',
+        SecretAccessKey: 'SECRET_IMDS_1',
+        Token: 'TOK_IMDS_1',
+        Expiration: new Date(Date.now() + 3600_000).toISOString(),
+      }), { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  });
+  const ic1 = await imdsProvider();
+  const ic2 = await imdsProvider();
+  assert.equal(imdsCalls.length, 3);
+  assert.equal(ic1.accessKeyId, 'ASIAIMDS1');
+  assert.equal(ic2.sessionToken, 'TOK_IMDS_1');
+
+  // 4. IMDSv2 error paths (token 403, role listing 404, empty role, creds 500, missing keys)
+  await assert.rejects(
+    () => createAwsMetadataCredentialsProvider({}, async () => new Response('', { status: 403 }))(),
+    /IMDSv2 token fetch failed/,
+  );
+  await assert.rejects(
+    () => createAwsMetadataCredentialsProvider({}, async (u) => (
+      String(u).endsWith('/token') ? new Response('tok', { status: 200 }) : new Response('', { status: 404 })
+    ))(),
+    /IMDSv2 role listing failed/,
+  );
+  await assert.rejects(
+    () => createAwsMetadataCredentialsProvider({}, async (u) => (
+      String(u).endsWith('/token') ? new Response('tok', { status: 200 }) : new Response('   ', { status: 200 })
+    ))(),
+    /returned no IAM role/,
+  );
+  await assert.rejects(
+    () => createAwsMetadataCredentialsProvider({}, async (u) => {
+      if (String(u).endsWith('/token')) return new Response('tok', { status: 200 });
+      if (String(u).endsWith('/security-credentials/')) return new Response('r1', { status: 200 });
+      return new Response('', { status: 500 });
+    })(),
+    /IMDSv2 credentials fetch failed/,
+  );
+  await assert.rejects(
+    () => createAwsMetadataCredentialsProvider({}, async (u) => {
+      if (String(u).endsWith('/token')) return new Response('tok', { status: 200 });
+      if (String(u).endsWith('/security-credentials/')) return new Response('r1', { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    })(),
+    /IMDSv2 credentials missing/,
+  );
+});
+

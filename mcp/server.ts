@@ -50,6 +50,10 @@ import {
   type P256PublicJwk,
 } from '../protocol/delivery-verify.js';
 import {
+  assessManifestPqcReadiness,
+  assessPqcReadiness,
+} from '../protocol/pqc-migration.js';
+import {
   buildStrictDcqlQuery,
   createOid4vpVerifierSession,
   extractDeviceResponseCbor,
@@ -197,6 +201,21 @@ const ALL_TOOLS: McpToolDef[] = [
     name: 'send_whoami',
     description: 'Inspect current AI agent DID, bound principal DID, active delegation scopes, constraints, and TTL.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'send_audit_pqc_readiness',
+    description: 'Audit one or more EndpointManifests (or the bound principal manifest fetched from the relay) for Post-Quantum Cryptography (PQC) readiness (X-Wing KEM, require_pqc_encryption policy, PQC root DID, and delegated agent keys).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        manifests: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Optional array of EndpointManifest objects to audit offline. If omitted, audits the bound principal manifest from the configured relay.',
+        },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'send_resolve_recipient',
@@ -1060,6 +1079,28 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 relays: ctx.profile.relays,
               }),
             };
+          }
+
+          if (toolName === 'send_audit_pqc_readiness') {
+            if (Array.isArray(args.manifests) && args.manifests.length > 0) {
+              const report = assessPqcReadiness(args.manifests as EndpointManifest[]);
+              return { jsonrpc: '2.0', id, result: jsonToolResult(report as unknown as Record<string, unknown>) };
+            }
+            if (!ctx.profile.principalDid) {
+              return { jsonrpc: '2.0', id, result: jsonToolResult({ error: 'no_principal_did' }, true) };
+            }
+            const principalKh = await keyHashFromDid(ctx.profile.principalDid);
+            const relay = ctx.profile.relays[0];
+            if (!relay) {
+              return { jsonrpc: '2.0', id, result: jsonToolResult({ error: 'no_relay_configured' }, true) };
+            }
+            const res = await fetchImpl(`${relay.url.replace(/\/+$/, '')}/manifests/${principalKh}`);
+            if (!res.ok) {
+              return { jsonrpc: '2.0', id, result: jsonToolResult({ error: `manifest_fetch_failed_${res.status}` }, true) };
+            }
+            const manifest = (await res.json()) as EndpointManifest;
+            const assessment = assessManifestPqcReadiness(manifest);
+            return { jsonrpc: '2.0', id, result: jsonToolResult(assessment as unknown as Record<string, unknown>) };
           }
 
           if (toolName === 'send_resolve_recipient') {
