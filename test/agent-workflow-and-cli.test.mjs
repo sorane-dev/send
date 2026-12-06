@@ -27,6 +27,8 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   sealDeliveryEnvelope,
+  SIGNING_ALG_SLH_DSA_SHA2_128F,
+  verifySignedManifest,
 } from '../protocol/delivery-envelope.js';
 import { base64UrlEncodeBytes } from '../protocol/delivery-verify.js';
 import {
@@ -169,22 +171,19 @@ test('grantAgentDelegationInManifest covers validation errors, key-ID collisions
       /1〜8760/,
     );
   }
-  // Unsupported did:jwk signing algorithm must still be rejected
-  const unsupportedDid = `did:jwk:${base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({
-    kty: 'AKP',
-    alg: 'UNSUPPORTED-SIG-ALG',
-    pub: base64UrlEncodeBytes(new Uint8Array(32).fill(1)),
-  })))}`;
-  await assert.rejects(
-    () => grantAgentDelegationInManifest({
-      identity: principal,
-      agentDid: unsupportedDid,
-      agentLabel: 'bot',
-      scopes: ['inbox:read'],
-      ttlHours: 1,
-    }),
-    /ES256|ML-DSA|FN-DSA|SLH-DSA|Unsupported|対応/i,
-  );
+  const pqcAgent = await generateSigningKeyPair(SIGNING_ALG_SLH_DSA_SHA2_128F);
+  const pqcGrant = await grantAgentDelegationInManifest({
+    identity: principal,
+    agentDid: pqcAgent.did,
+    agentLabel: 'PQC agent',
+    scopes: ['inbox:read'],
+    ttlHours: 1,
+  });
+  const verifiedManifest = await verifySignedManifest(pqcGrant.manifest);
+  const pqcKey = verifiedManifest.signing_keys.find((key) => key.id === pqcGrant.signingKeyId);
+  assert.equal(pqcKey.alg, SIGNING_ALG_SLH_DSA_SHA2_128F);
+  assert.equal(pqcKey.actor_did, pqcAgent.did);
+  assert.deepEqual(pqcKey.publicKeyJwk, pqcAgent.publicJwk);
 
   // 2. Fallback when prevManifest lacks encryption_keys/relays/signing_keys, plus non-ASCII label slug fallback & all constraints
   const sparsePrincipal = {

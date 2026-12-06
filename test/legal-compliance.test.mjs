@@ -13,6 +13,7 @@ import {
 } from '../worker/compliance.js';
 import {
   createMemoryDeliveryRelayStore,
+  deliveryRelayOptionsFromEnv,
   dispatchDeliveryRelay,
   generateRelaySigningKey,
 } from '../worker/delivery-relay.js';
@@ -237,6 +238,17 @@ test('P0: Legal Hold preserves envelope evidence across recipient ACK and blocks
     opts,
   );
   assert.equal(holdResp.status, 200);
+
+  const eraseBeforeAck = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/self', {
+      method: 'DELETE',
+      headers: await authHeadersFor(store, opts, bob),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(eraseBeforeAck.status, 423);
+  assert.equal(await store.hasEnvelope(bob.keyHash, sealed.envelopeId), true);
 
   // Bob acknowledges envelope (removes from his inbox, but evidence is preserved!)
   const ackHeaders = await authHeadersFor(store, opts, bob);
@@ -639,13 +651,16 @@ test('US/EU compliance: Write-Only P-256 ECIES access log, NCMEC CSAM auto-hold,
   );
   const auditPubJwk = await crypto.subtle.exportKey('jwk', auditKp.publicKey);
   const auditPrivJwk = await crypto.subtle.exportKey('jwk', auditKp.privateKey);
+  assert.throws(() => deliveryRelayOptionsFromEnv({
+    DELIVERY_AUDIT_PUBLIC_KEY_JWK: JSON.stringify(auditPrivJwk),
+  }), /must contain only a P-256 public key/);
 
   const trustedFlagger = await makeIdentity();
   const infringer = await makeIdentity();
   const opts = {
     complianceStore,
     adminAuthToken: 'admin-secret',
-    accessLogPublicJwk: auditPubJwk,
+    ...deliveryRelayOptionsFromEnv({ DELIVERY_AUDIT_PUBLIC_KEY_JWK: JSON.stringify(auditPubJwk) }),
     trustProxy: true,
     appealUrl: 'https://send.sorane.dev/android/privacy/',
     trustedFlaggerBuckets: new Set([trustedFlagger.keyHash]),

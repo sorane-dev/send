@@ -1,5 +1,7 @@
 # soraneSend 法令対応・運用ランブック（Operations Runbook）
 
+[English](compliance-runbook.md) · **日本語**
+
 本ドキュメントは、`soraneSend` リレー運用者向けの標準運用手順書（SOP）です。
 情報流通プラットフォーム対処法（日本）、DMCA §512 / 18 U.S.C. § 2258A（米国）、EU DSA / GDPR / CRA、個人情報保護法（APPI）に基づく実務フローと、本番シークレット管理・監査手順を定義します。
 
@@ -24,19 +26,38 @@ node scripts/compliance-ops.mjs keygen \
 
 | 環境変数 | 設定先 | 内容・注意点 |
 | --- | --- | --- |
-| `DELIVERY_ADMIN_TOKEN` | Secret | 32バイト以上の高エントロピー文字列（管理 API `Authorization: Bearer ...` 用） |
+| `ADMIN_AUTH_TOKEN` | Secret | 32バイト以上の高エントロピー文字列（管理 API `Authorization: Bearer ...` 用） |
 | `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | 1.1 で生成した **公開鍵 JWK のみ**（`d` パラメータを含まないこと） |
 | `DELIVERY_TRUSTED_FLAGGER_DIDS` | Env | EU DSA Art. 22 認定 Trusted Flagger の DID をカンマ区切りで指定（任意） |
-| `DELIVERY_ACCESS_AUDIT_TTL_MS` | Env | アクセス監査ログの自動消去期間（デフォルト: `7776000000` = 90日） |
+| `ACCESS_LOG_TTL_DAYS` | Env | アクセス監査ログの自動消去期間（デフォルト: `90` 日） |
 
 **Cloudflare Workers の例:**
 ```bash
-npx wrangler secret put DELIVERY_ADMIN_TOKEN
+npx wrangler secret put ADMIN_AUTH_TOKEN
 npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 ```
 
 ### 1.3 非公開窓口の開通
-- `legal@sorane.dev`: 開示請求・削除申出・DMCA・DSA・APPI 窓口（公開 GitHub Issue とは分離し、法務・運用担当者のみアクセス許可）
+- `/ja/legal/abuse/` と `/legal/abuse/` の法務フォームで、開示・保全要請、権利侵害、個人データに関する請求を受け付けます。TLS のリレー URL と法務専用の受信者を用意し、受信用鍵と案件ファイルは担当者の管理下に置きます。
+
+```sh
+npm run build
+node mcp/cli.js principal init --name legal --relay "$LEGAL_RELAY_URL"
+node mcp/cli.js manifest publish --principal legal
+node mcp/cli.js legal configure --principal legal > legal-intake.json
+SEND_LEGAL_INTAKE="$(cat legal-intake.json)" npm run build:site
+```
+
+リレー URL は `https://…/api/delivery/v1` を指定し、公開したマニフェストが取得できることを確認します。別オリジンのリレーを使う場合は、公開サイトからのマニフェスト取得と暗号文送信の CORS を確認してください。`SEND_LEGAL_INTAKE` はサイトのビルド変数です。値は署名済みの招待、宛先 DID、リレー URL だけを含みます。未設定のビルドではフォームは受付を開始しません。
+
+担当者はファイル保存後に ACK します。出力先は担当者だけがアクセスできる暗号化ストレージ上の新規ファイルを指定します。CLI は復号した本文を標準出力に表示せず、ファイルへの同期が済んでから ACK します。`--ack` を省くとリレー上のデータが残ります。ACK 未確認の案件は次回の取得に含まれることがあるため、`envelopeId` を案件側の重複判定に使います。
+
+```sh
+node mcp/cli.js legal collect --principal legal --config legal-intake.json \
+  --output "$LEGAL_CASE_EXPORT" --ack
+```
+
+フォームの送信控えはリレーが受け付けた暗号文の ID です。担当者は要請者の身元・権限を別途確認し、返信先 DID が提示されていれば soraneSend で連絡します。書類の添付が必要な場合は、返信で暗号化配送を案内します。
 - `security@sorane.dev`: 脆弱性報告・EU CRA 窓口（`https://send.sorane.dev/.well-known/security.txt` に記載済み）
 
 ---
@@ -45,18 +66,18 @@ npx wrangler secret put DELIVERY_AUDIT_PUBLIC_KEY_JWK < ./audit-public.jwk.json
 
 ### 2.1 受領時の初動（消去禁止命令 / 証拠保全）
 
-裁判所の消去禁止命令または正当な保全要請を受領した場合、90日 TTL や受信者 ACK による自動削除を止めるため、直ちに **Legal Hold** を設定します。
+裁判所の消去禁止命令または正当な保全要請を受領した場合、配送データの保存期限は30日、監査ログは既定で90日です。対象が期限切れや受領確認で失われないよう、直ちに **Legal Hold** を設定します。
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/legal-hold" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
     "target_id": "<対象アカウントの64文字hex key_hash または envelope_id>",
     "case_ref": "JP-COURT-2026-XXXX",
     "operator_id": "legal-ops-01",
-    "ttl_days": 180
+    "hold_days": 180
   }'
 ```
 
@@ -68,8 +89,10 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/legal-hold" \
 
 ```bash
 # 1. リレーから暗号化済みアクセス監査ログを取得
-curl -sS "${RELAY_URL}/internal/admin/access-audit?target_id=<target_id>&from_ms=<開始UTC_ms>&to_ms=<終了UTC_ms>" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+curl --fail-with-body -sS -X POST "${RELAY_URL}/internal/admin/disclosure-export" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  --data '{"case_ref":"CASE-2026-001","target_id":"<target_id>","from_ms":1760000000000,"to_ms":1760000001000}' \
   -o /tmp/audit-sealed.json
 
 # 2. オフライン環境へ移送し、保管中の秘密鍵で復号（出力は mode 0600）
@@ -82,7 +105,9 @@ node scripts/compliance-ops.mjs decrypt-audit \
 rm -f /tmp/audit-sealed.json
 ```
 
-出力には `occurred_at_utc`（UTC ミリ秒精度）、`network_info.ip`（送信元 IP）、`network_info.port`（TCP 送信元ポート）、`action`、`target_id` が含まれます。
+出力には `occurred_at_utc`（UTC ミリ秒精度）、`network_info.ip`（送信元 IP）、`action`、`target_id` が含まれます。Cloudflare Worker はエッジから渡された IP を使い、TCP 送信元ポートは記録しません。
+
+保全中で受信箱に残っている配送データは、対象の `envelope_id` を `target_id` に指定し、`recipient_bucket` を添えると暗号文を取得できます。
 
 ---
 
@@ -92,7 +117,7 @@ rm -f /tmp/audit-sealed.json
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -104,7 +129,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
       "decision_type": "account_suspension",
       "facts_and_circumstances": "Verified COSE_Sign1 abuse report confirming malicious payload distribution.",
       "legal_or_tos_ground": "ToS Section 4 (Prohibited Conduct: Malware)",
-      "redress_options": "Appeal within 30 days via legal@sorane.dev citing CASE-2026-001."
+      "redress_options": "Appeal within 30 days using the legal request form and cite CASE-2026-001."
     }
   }'
 ```
@@ -118,7 +143,7 @@ DMCA 通知に基づく措置では `status: "dispute_hold"` と `record_strike:
 ```bash
 # DMCA 暫定停止（dispute_hold + ストライク加算）
 curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -135,7 +160,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/takedown" \
 
 ```bash
 curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
-  -H "Authorization: Bearer ${DELIVERY_ADMIN_TOKEN}" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
     "target_kind": "key_hash",
@@ -164,7 +189,7 @@ curl -sS -X POST "${RELAY_URL}/internal/admin/dispute-restore" \
 ```bash
 node scripts/compliance-ops.mjs verify-chain \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}"
+  --token "${ADMIN_AUTH_TOKEN}"
 ```
 
 `OK: Admin audit hash chain verified (...)` が出力されることを確認します。失敗した場合は直ちにセキュリティインシデントとしてエスカレーションしてください。
@@ -174,7 +199,7 @@ node scripts/compliance-ops.mjs verify-chain \
 ```bash
 node scripts/compliance-ops.mjs transparency-report \
   --relay "${RELAY_URL}" \
-  --token "${DELIVERY_ADMIN_TOKEN}" \
+  --token "${ADMIN_AUTH_TOKEN}" \
   --period 2026-Q4 \
   --out ./transparency-2026-Q4.md
 ```
@@ -193,8 +218,8 @@ node scripts/generate-bom.mjs --out-dir bom-out
 
 ## 6. 外部手続き・ローンチ前チェックリスト
 
-- [ ] **鍵投入**: 本番リレーへ `DELIVERY_ADMIN_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
-- [ ] **メール窓口開通**: `legal@sorane.dev` / `security@sorane.dev` の受信確認・担当者権限設定・PGP 公開鍵設置
+- [ ] **鍵投入**: 本番リレーへ `ADMIN_AUTH_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
+- [ ] **窓口開通**: 日英の法務フォームから合成データを送信し、担当者による復号・保存・ACK を確認。セキュリティ窓口は別途確認
 - [ ] **法務レビュー**: 弁護士による `/legal/terms/`・`/legal/privacy/`・`/legal/abuse/` ドラフトおよび開示請求フローの最終承認
 - [ ] **DMCA Designated Agent 登録**: 米国著作権局（US Copyright Office DMCA Directory）への登録（米国向け運用時、3年更新）
 - [ ] **NCMEC CyberTipline ESP 登録**: 米国向け運用時の報告アカウント登録

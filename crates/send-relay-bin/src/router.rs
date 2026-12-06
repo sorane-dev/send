@@ -5894,5 +5894,5 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
 }
 
 #[cfg(test)]
-#[path = "router_tests.rs"]
+#[path = "router/tests.rs"]
 mod tests;

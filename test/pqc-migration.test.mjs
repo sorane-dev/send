@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createSignedManifest,
+  didJwkFromPublicJwk,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
+  keyHashFromDid,
   openDeliveryEnvelope,
   sealDeliveryEnvelope,
   verifyKeySuccessionCert,
@@ -116,8 +118,145 @@ test('CLI pqc audit and pqc migrate rotate a principal profile to ML-DSA-65 + X-
     assert.equal(afterAudit.output.grade, 'A');
     assert.equal(afterAudit.output.root_signing_pqc, true);
     assert.equal(afterAudit.output.require_pqc_encryption, true);
+
+    // Also cover --publish, --keep-classical-fallback, and --relay override
+    const origFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), method: init?.method });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    try {
+      const pub = await runSendCli([
+        'pqc', 'migrate',
+        '--principal', 'alice',
+        '--alg', 'SLH-DSA-SHA2-128f',
+        '--keep-classical-fallback',
+        '--publish',
+        '--relay', 'https://relay.example/api/delivery/v1/',
+      ], tmpBase);
+      assert.equal(pub.code, 0);
+      assert.equal(pub.output.published.length, 1);
+      assert.equal(pub.output.published[0].ok, true);
+      assert.match(calls[0].url, /\/manifests\/[a-f0-9]{64}\/succeed$/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     rmSync(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('PWA pqc-ui.js renders readiness states and executes one-click migration (online and offline)', async () => {
+  const { initPqcUi } = await import('../dist/app/pqc-ui.js');
+  const elements = new Map();
+  const makeEl = (id) => {
+    const listeners = new Map();
+    const el = {
+      id,
+      value: id === 'pqc-target-alg' ? 'ML-DSA-65' : '',
+      checked: false,
+      disabled: false,
+      textContent: '',
+      children: [],
+      appendChild(child) { this.children.push(child); },
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      async trigger(type) { return listeners.get(type)?.(); },
+    };
+    return el;
+  };
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const origDoc = globalThis.document;
+  globalThis.document = { createElement: () => ({ textContent: '' }) };
+
+  const signing = await generateSigningKeyPair('ES256');
+  const enc = await generateEncryptionKeyPair('#enc-p256', 'ECDH-ES+HKDF-256');
+  const did = didJwkFromPublicJwk(signing.publicJwk);
+  const keyHash = await keyHashFromDid(did);
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: signing.privateJwk,
+    rootPublicJwk: signing.publicJwk,
+    encryptionKeys: [{ id: enc.id, alg: enc.alg, publicKeyJwk: enc.publicJwk }],
+    relays: [{ priority: 1, url: 'https://relay.example/api/delivery/v1' }],
+    seq: 1,
+  });
+
+  const toasts = [];
+  let savedCount = 0;
+  let renderedCount = 0;
+  const state = { identity: null };
+  const ui = initPqcUi({
+    $,
+    state,
+    toast: (msg, kind) => toasts.push({ msg, kind }),
+    saveState: async () => { savedCount += 1; },
+    renderShell: () => { renderedCount += 1; },
+    getRelayApiBase: (u) => u,
+    defaultRelayUrl: 'https://relay.example/api/delivery/v1',
+    verifyPrincipalPresenceIfPasskeyProtected: async () => {},
+    ensureUnlockedPrivateKeys: () => {},
+  });
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. No identity yet
+    ui.refresh();
+    assert.match($('pqc-readiness-summary').textContent, /No signed manifest/);
+    assert.equal($('btn-pqc-migrate').disabled, true);
+    await $('btn-pqc-migrate').trigger('click');
+    assert.equal(toasts.at(-1).kind, 'err');
+
+    // 2. Classical identity -> audit & online migration
+    state.identity = { did, keyHash, signing, encryption: enc, manifest, relayUrl: 'https://relay.example/api/delivery/v1' };
+    await $('btn-pqc-audit').trigger('click');
+    assert.match($('pqc-readiness-summary').textContent, /Grade F \(15\/100\)/);
+    assert.equal($('btn-pqc-migrate').disabled, false);
+
+    globalThis.fetch = async () => new Response('{}', { status: 200 });
+    await $('btn-pqc-migrate').trigger('click');
+    assert.equal(savedCount, 1);
+    assert.equal(renderedCount, 1);
+    assert.match($('pqc-readiness-summary').textContent, /Grade A \(100\/100\)/);
+    assert.match(toasts.at(-1).msg, /published succession cert/);
+
+    // 3. Offline migration fallback
+    $('pqc-keep-classical-fallback').checked = true;
+    globalThis.fetch = async () => { throw new Error('offline'); };
+    await $('btn-pqc-migrate').trigger('click');
+    assert.equal(savedCount, 2);
+    assert.match(toasts.at(-1).msg, /offline/);
+
+    // 4. Error handling branch in runMigration (unsupported target algorithm)
+    $('pqc-target-alg').value = 'INVALID-ALG';
+    await $('btn-pqc-migrate').trigger('click');
+    assert.equal(toasts.at(-1).kind, 'err');
+    assert.match(toasts.at(-1).msg, /Unsupported PQC target signing algorithm/);
+
+    // 5. Delegated classical agent + classical fallback recommendation + unknown DID edge cases
+    const mixedReport = assessManifestPqcReadiness({
+      ...manifest,
+      subject_did: 'did:example:unknown',
+      encryption_keys: [
+        { id: '#xwing', alg: 'X-Wing', publicKeyJwk: { kty: 'AKP', alg: 'X-Wing', pub: 'AA' }, status: 'active' },
+        { id: '#p256', alg: 'ECDH-ES+HKDF-256', publicKeyJwk: enc.publicJwk, status: 'active' },
+      ],
+      signing_keys: [
+        { id: '#agent-1', alg: 'ES256', publicKeyJwk: signing.publicJwk },
+      ],
+    });
+    assert.equal(mixedReport.root_signing_alg, 'unknown');
+    assert.equal(mixedReport.delegated_agents_total, 1);
+    assert.equal(mixedReport.delegated_agents_pqc, 0);
+    assert.ok(mixedReport.risks.some((r) => r.startsWith('CLASSICAL_DELEGATED_AGENTS')));
+    assert.ok(mixedReport.recommendations.some((r) => r.includes('Retire classical P-256')));
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.document = origDoc;
+  }
+});
+
+
 

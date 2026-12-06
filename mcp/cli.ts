@@ -9,6 +9,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import {
+  ackInboxEnvelopes,
   collectInboxFromRelays,
   downloadBlobToWritable,
   requestStorageBuckets,
@@ -38,6 +39,8 @@ import {
   type ManifestEncryptionKey,
   type ManifestSigningKey,
 } from '../protocol/delivery-envelope.js';
+import { createLegalIntakeConfig, loadLegalIntake, parseLegalIntakeConfig } from '../protocol/legal-intake.js';
+import { collectSpotRosterV2 } from '../protocol/spot-intake.js';
 import type { StatutoryBasis } from '../protocol/oid4vp-mdoc.js';
 import { validateAgentOid4vpDcqlPolicy } from '../protocol/agent-oid4vp.js';
 import {
@@ -103,6 +106,8 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         usage: [
           'principal init --name <name> --relay <url>',
           'manifest publish --principal <name> [--relay <url>]',
+          'legal configure --principal <name>',
+          'legal collect --principal <name> --config <json> --output <new file> [--ack]',
           'file send --principal <name> --recipient <key_hash> --file <path> [--storage <id>]',
           'file save --principal <name> --envelope <id> --output <path>',
           'storage list|register|default|disable --principal <name> [--input <registration.json>] [--storage <id>]',
@@ -119,6 +124,51 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
           'mcp serve --profile <a>',
         ],
       },
+    };
+  }
+
+  if (cmd === 'legal' && (sub === 'configure' || sub === 'collect')) {
+    const name = getFlag(rest, '--principal');
+    if (!name) throw new Error('Missing --principal');
+    const principal = loadPrincipalProfile(name, baseDir);
+    const signing = { privateJwk: principal.signingPrivateJwk, publicJwk: principal.signingPublicJwk };
+    if (sub === 'configure') {
+      if (principal.relays.length !== 1) throw new Error('Legal intake requires a dedicated single-relay principal');
+      return { code: 0, output: await createLegalIntakeConfig(principal.relays[0].url, signing) };
+    }
+
+    const configPath = getFlag(rest, '--config');
+    const output = getFlag(rest, '--output');
+    if (!configPath || !output) throw new Error('Missing --config or --output');
+    const config = parseLegalIntakeConfig(JSON.parse(readFileSync(configPath, 'utf8')));
+    if (config.receiverDid !== principal.did) throw new Error('Legal intake config does not belong to this principal');
+    const form = await loadLegalIntake(config);
+    const collected = await collectSpotRosterV2(form, {
+      signing, encryption: principal.encryptionKeys.map((key) => key.privateJwk),
+    }, []);
+    if (collected.relayErrors.length > 0) throw new Error('Could not read the legal intake inbox');
+    const count = collected.rows.length;
+    if (count === 0) return { code: 0, output: { collected: count, rejected: collected.rejected } };
+
+    const temporary = `${output}.${randomUUID()}.tmp`;
+    const file = await open(temporary, 'wx', 0o600);
+    try {
+      await file.writeFile(JSON.stringify(collected.rows, null, 2) + '\n');
+      await file.sync();
+      await file.close();
+      await link(temporary, output);
+    } finally {
+      await file.close().catch(() => {});
+      await rm(temporary, { force: true });
+    }
+    if (!hasFlag(rest, '--ack')) {
+      return { code: 0, output: { collected: count, rejected: collected.rejected, saved: output } };
+    }
+    const ack = await ackInboxEnvelopes(form.manifest.relays, signing.privateJwk, signing.publicJwk, collected.relayEnvelopeIds);
+    const acknowledged = ack.removed;
+    return {
+      code: acknowledged === count ? 0 : 1,
+      output: { collected: count, rejected: collected.rejected, saved: output, acknowledged },
     };
   }
 

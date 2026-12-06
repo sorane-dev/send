@@ -69,8 +69,22 @@ Review the signed app's entitlements before distribution.
 
 For a build-only check on a machine without signing credentials, append
 `CODE_SIGNING_ALLOWED=NO` to each command. These archives can verify the
-bundle, icons and privacy manifest locally. Store distribution is performed
-separately through Xcode Organizer.
+bundle, icons and privacy manifest locally. The same checks are available in
+the **Apple App Store build and upload** GitHub workflow on `main`.
+
+- Dispatch with `platform`, the App Store marketing version, and an unused build
+  number. The workflow records those values and the source commit as an artifact.
+- Dispatch with `upload=true` to sign and upload. The `app-store-connect` GitHub
+  environment needs `ASC_API_KEY_ID`, `ASC_API_ISSUER_ID`, and
+  `ASC_API_KEY_P8_BASE64` for the Apple team API key with signing and upload
+  access. Xcode manages signing for the selected team and App ID.
+- Check the app record for Apple processing and TestFlight group availability
+  after upload. App Review submission and public distribution use the App
+  Store Connect release settings.
+
+With the SendKit XCFramework already built and the team account signed in to
+local Xcode, `scripts/archive-apple-store.sh ios 1.0 2 --upload` runs the
+equivalent upload locally. Use `macos` to select the Mac target.
 
 ## Run Swift Tests (macOS)
 

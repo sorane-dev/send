@@ -1,5 +1,7 @@
 # soraneSend 法令対応・安全性設計（情報流通プラットフォーム対処法・電気通信事業法・APPI・E2EE マルウェア対策）
 
+[English](legal-compliance-and-safety.md) · **日本語**
+
 ## 1. 目的と適用法令の整理
 
 soraneSend はエンドツーエンド暗号化（E2EE）と自己認証 `did:jwk` を採用しているため、リレー運営者は本文・添付ファイルを復号できない。一方で、公開ディレクトリや通信媒介には日本の関連法令が適用されるため、**E2EE の非復号原則および電気通信事業法第4条（通信の秘密）と両立する法令対応アーキテクチャ**をコードレベルで実装している。
@@ -28,17 +30,34 @@ soraneSend はエンドツーエンド暗号化（E2EE）と自己認証 `did:jw
 | `GET /internal/admin/audit-log` | 管理者操作監査ログの取得・改ざん検証 | ハッシュチェーンの全件検証結果（`chain_valid`）を返却 |
 | `GET /internal/admin/abuse-reports` | 検証済み E2EE 通報一覧の取得 | 受信者から提出された `sorane.delivery.abuse_report.v1` を参照 |
 
-### 2.2 暗号化アクセス証跡（CGNAT / MAP-E / DS-Lite 対応）
+### 2.2 暗号化アクセス証跡（CGNAT / MAP-E / DS-Lite 対応・Write-Only ECIES）
 
 - **記録対象**: `manifest_put`, `alias_bind`, `account_bind`, `auth_session`, `submit`, `blob_upload`, `abuse_report`
 - **取得項目**: クライアント IP アドレスに加え、**TCP 送信元ポート番号**（`ConnectInfo<SocketAddr>` の `port()`、`X-Forwarded-Port`、`CF-Connecting-Port`、RFC 7239 `Forwarded` ヘッダ）および UTC ミリ秒時刻を取得。
-- **保護方式**: `ACCESS_LOG_ENC_KEY` により AES-256-GCM (`aesgcm1:<iv>.<ct>`) で暗号化して保存。未設定時は非可逆ハッシュ（`unsealed_hash:<sha256>`）のみ保存し、平文 IP を残さない。
+- **保護方式**:
+  - **Write-Only ECIES（推奨・PR #88）**: リレー側には法務・監査用の **公開鍵** のみを配置し、ECIES（P-256 ECDH + HKDF-SHA256 + AES-256-GCM）で追記専用に暗号化保存する。リレー本番環境には復号秘密鍵を持たず、開示請求時のみオフライン環境で [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) により復号する。
+  - **対称鍵暗号化 / ハッシュフォールバック**: `ACCESS_LOG_ENC_KEY` 設定時は AES-256-GCM (`aesgcm1:<iv>.<ct>`) で保存。暗号化鍵未設定時は非可逆ハッシュ（`unsealed_hash:<sha256>`）のみ保存し、平文 IP を残さない。
 
 ### 2.3 E2EE 暗号学的証拠付き通報（`POST /api/delivery/v1/abuse/report`）
 
 - 仕様モジュール: [`protocol/abuse-report.ts`](../../protocol/abuse-report.ts)（`sorane.delivery.abuse_report.v1`）
 - 受信者が任意で **① 自身の署名（`reporter_signature_b64u`）**、**② リレー署名の `SubmissionReceiptCredential`**、**③ 送信者署名の内部 `COSE_Sign1`** を束ねて提出する。
 - リレーは通常通信を復号せず、通報された個別封筒について「このリレーがいつ受け付けたか」「本当にその送信者鍵が署名した内容か（受信者による捏造でないこと）」を暗号学的に検証できる。
+- Web PWA（[`site/app/app.js`](../../site/app/app.js)）から直接 E2EE 通報および APPI/GDPR 本人データ出力・削除（`/self/export`, `DELETE /self`）を実行可能（PR #88, #92）。
+
+### 2.4 国際法対応（US / EU）・5 クラウド KVS 永続化・OpenAPI
+
+- **米国・EU 法令対応（PR #88, #92）**:
+  - **DMCA（米国著作権法）/ EU DSA（デジタルサービス法）**: 理由コード・異議申立 URL 付き `451 Unavailable For Legal Reasons`、透明性レポート集計用メトリクス、CSAM / NCMEC 通報フロー向けの保全・記録区分を TypeScript / Rust 両リレーでパリティ実装。
+  - **EU CRA（Cyber Resilience Act）VEX**: [`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) が CycloneDX 1.6 VEX（`vex.cdx.json`）を生成・検証（[`docs/security/slsa-sbom-cbom-ja.md`](../security/slsa-sbom-cbom-ja.md)）。
+- **5 クラウド KVS `ComplianceStore`（PR #92）**: [`worker/kvs-store.ts`](../../worker/kvs-store.ts)（および Rust [`crates/send-relay-core/src/compliance.rs`](../../crates/send-relay-core/src/compliance.rs)）により、SQLite / Durable Objects に加え 5 クラウドステートレス KVS（Firestore・DynamoDB・Valkey・OCI NoSQL・Cosmos DB）でもテイクダウン・凍結・Legal Hold・監査チェーン・アクセス証跡・通報を永続化。
+- **OpenAPI 仕様**: コンプライアンスおよび管理エンドポイントを [`docs/schemas/delivery-relay-v1.openapi.json`](../schemas/delivery-relay-v1.openapi.json) に定義済み。
+
+### 2.5 運用ランブック・オフライン CLI・法務ドラフトページ（PR #101, #105）
+
+- **運用手順**: [`docs/operations/compliance-runbook-ja.md`](../operations/compliance-runbook-ja.md) に、通報受付・送信防止措置・Legal Hold・発信者情報開示の標準手順を整備。
+- **オフライン運用 CLI**: [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) により、Write-Only ECIES 鍵ペア生成・アクセス証跡のオフライン復号・監査チェーン検証・管理 API 操作を実行可能。
+- **公開法務ドラフトページ**: [`site/build.mjs`](../../site/build.mjs) が日英の利用規約・プライバシー（外部送信規律含む）・不正利用通報案内（`/legal/*`, `/ja/legal/*`）を静的生成。
 
 ---
 

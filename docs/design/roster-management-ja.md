@@ -1,5 +1,7 @@
 # 名簿管理・QR 調製・VC 発行・AI 補助 設計書
 
+[English](roster-management.md) · **日本語**
+
 > **ステータス**: M1〜M4・案 E Stage 2（S3 Snapshot 同期）・Lean 4 形式仕様（[`DeliverySpec/Roster.lean`](../formal/delivery/DeliverySpec/Roster.lean) 15 定理）実装済み（`protocol/roster.ts`・`protocol/spot-intake.ts` v2・`site/spot/` v2・`site/app/roster-ui.js`・`protocol/mdoc-issuer.ts`・`mcp/roster-tools.ts`・Profile E スコープ拡張）
 > **優先方針**: QR 起点の名簿調製（避難者名簿・参加者名簿等）を先行して厚く作り込みつつ、社員名簿・社員証 VC 発行等とも共有できる共通基盤（`RosterCore`）を整備する。VC 形式は **ISO mdoc 優先（SD-JWT VC 両対応）**、運用形態は **AI エージェント補助（MCP + Profile E 委任）** を並行整備する。
 > **関連ドキュメント**: [DID 管理モデル・Social Graph 設計書](did-management-and-social-graph-ja.md) / [KVS バックエンド・Immutable コンテナ設計書](kvs-stateless-containers-ja.md) / [利用者別 S3 と大容量転送](custom-s3-storage-ja.md) / [OID4VP / ISO 18013-5 mdoc](oid4vp-mdoc-dc-api.md) / [エージェント委任・CLI・MCP 設計書](agent-delegation-and-mcp-ja.md) / [アプリ内ガイドと AI アシスタントの設計](ai-assistant-and-byoai-ja.md)
@@ -295,37 +297,40 @@ CredentialTemplate {
 - **間接プロンプトインジェクション対策**: QR フォームから外部申請者が入力した自由記述値は、既存の `send_open_envelope` と同様にすべて `untrusted_external_input` として明示的に境界マークする。さらに `roster:draft` で作られた下書きは必ず人間が確認・署名（`ApprovalAttestation`）してから `roster:commit` で実行されるため、悪意ある入力文言で勝手に VC 発行や一斉送信が起きない。
 - **機微列の LLM 非露出**: `restricted` 列（持病・マイナンバー等）は MCP サーバー側で復号せず、AI には「要配慮フラグあり（件数）」のような非機微メタデータのみを渡す。
 
-### 6.2 提供予定の MCP ツール群
+### 6.2 実装済み MCP ツール群（[`mcp/roster-tools.ts`](../../mcp/roster-tools.ts)）
 1. `roster_draft_form`: 自然言語の要件（例：「小学校避難所向け・要配慮者対応・世帯登録あり」）から `Roster` / `SpotForm v2` / `CredentialTemplate` の JSON 下書きを生成。
 2. `roster_summarize`: 避難者数・世帯数・要配慮フラグ件数・チェックイン進捗・引き継ぎレポートを生成（`roster:read_summary` のみで動作）。
 3. `roster_triage_entries`: 新着申請の記入漏れ・表記揺れ・重複候補（ブラインド HMAC `dedup_digests` 一致に加え、`crates/send-identity-match` 経由で GJS 異体字・和暦/西暦・かな長音・住所の表記揺らぎを検出し `VariantCharacter` 等のレビュー理由を付与）を抽出し、修正・名寄せ提案リストを作成。
 4. `roster_reconcile_subject`: OID4VP（mDL / マイナンバーカード等）で提示された属性レコードを `send-identity-match`（`send-client match-identity` ブリッジ）で名簿と突合し、PII を含まない `exact` / `hitl_review_required` 判定を返却（異体字や旧姓一致時は自動発行せず HITL レビューへ回す）。
-5. `roster_draft_vc_batch`: 承認済み・未発行の名簿行を抽出し、mdoc 発行対象とクレーム一覧のバッチ下書き（`draft_id`）を作成。
-6. `roster_draft_broadcast`: フィルタ条件（例：「未チェックイン」「A 班」）に一致する Pairwise チャネル保有者への連絡文面・対象件数の下書きを作成。
-7. `roster_commit_draft`: Passkey HITL 承認済みの `draft_id` のみを実行（フォーム公開・名簿更新・mdoc 発行・失効・一斉送信）。
+5. `roster_draft_vc_batch`: 承認済み・未発行の名簿行を抽出し、mdoc / SD-JWT VC 発行対象とクレーム一覧のバッチ下書き（`draft_id`）を作成。
+6. `roster_commit_draft`: Passkey HITL 承認済みの `draft_id` のみを実行（フォーム公開・名簿更新・VC 発行・失効等）。
+
+> 注: 設計初期に検討していた `roster_draft_broadcast` は MCP ツールとしては未実装であり、一斉通知機能は Web PWA 名簿 UI（[`site/app/roster-ui.js`](../../site/app/roster-ui.js)）側で実装している。
 
 ---
 
-## 7. 形式検証（Lean 4）で担保すべき不変条件候補
+## 7. 形式検証（Lean 4）で検証済みの不変条件
 
-既存の [`docs/formal/delivery/`](../formal/delivery/README-ja.md) スイートへ `Roster.lean` を追加する場合の主要定理候補：
+[`docs/formal/delivery/DeliverySpec/Roster.lean`](../formal/delivery/DeliverySpec/Roster.lean) に 16 定理（zero-`sorry` / zero-`axiom`）を実装済みである（[Lean 4 仕様一覧](../formal/delivery/README-ja.md)）：
 
-1. **列レベル非干渉 (`restricted_field_excludes_unauthorized_roles`)**: `sensitivity = restricted` な列の暗号化鍵選択は `allowed_roles` 外のスタッフ鍵を含まない。
-2. **CRDT 収束と抹消優先 (`roster_event_merge_comm_assoc_idem` / `removed_entry_never_revives`)**: 複数端末のイベントマージは順序に依存せず、`removed` に遷移した行は古い `active` イベントで復活しない。
-3. **VC 失効整合 (`revoked_status_invalidates_credential`)**: `auto_revoke_on_statuses` へ遷移した名簿行に紐づく `status_list_index` は必ず失効対象に含まれる。
-4. **AI 委任境界 (`roster_draft_cannot_commit_without_hitl`)**: `roster:draft` のみを持つエージェントは `roster:commit` 操作を実行できず、必ず有効な `ApprovalAttestation` を要する。
+1. **列レベル非干渉・マスク CSV 非漏えい**: `restricted_field_excludes_unauthorized_roles` / `restricted_field_empty_roles_fail_closed` / `masked_csv_excludes_restricted_without_decrypt`
+2. **CRDT 収束と抹消優先**: `removed_entry_never_revives` / `rosterLifecycleJoin_idempotent` / `rosterLifecycleJoin_comm` / `rosterLifecycleJoin_assoc` / `rosterLifecycleJoin_removal_wins_left` / `rosterLifecycleJoin_removal_wins_right`
+3. **VC 発行・自動失効整合**: `removed_entry_cannot_issue_credential` / `auto_revoke_status_blocks_issuance` / `auto_revoke_status_marks_status_list_revoked`
+4. **ハイブリッド参照 QR ダイジェスト検証**: `hybrid_ref_qr_rejects_digest_mismatch`
+5. **AI 委任境界・HITL コミット必須**: `roster_commit_requires_hitl_approval` / `roster_commit_requires_commit_scope` / `summary_only_agent_cannot_read_general_or_commit`
 
 ---
 
-## 8. 実装ロードマップと未決事項
+## 8. 実装状況・追加拡張・確定設計判断
 
-### ロードマップ
-- **M1（共通基盤＋Spot v2 プロトコル）**: `protocol/roster.ts`（モデル・CRDT・列分離暗号・名寄せ）、`protocol/spot-intake.ts` v2 拡張、単体テスト。
-- **M2（QR 調製 UI＋ローカル＆リレー封筒同期）**: `site/spot/` v2 対応（型付き項目・返信先 DID・OID4VP 自動入力）、`site/app/` 主催者側「名簿タブ」（招待 QR 発行・オフライン連続スキャン・状態管理・マスキング CSV・案 E の Local + Relay Envelope 同期）。
-- **M3（mdoc 発行・失効・チェックイン＋S3 スナップショット同期）**: `protocol/mdoc-issuer.ts`（OID4VCI Pre-Authorized Offer + Status List 自動失効）、現場チェックイン検証、案 E の Custom S3 Snapshot Adapter。
-- **M4（AI エージェント補助統合）**: `mcp/server.ts` への `roster_*` ツール & Profile E 新規スコープ追加、Web アプリ内 AI ガイド連携。
+### 実装状況（M1〜M4 完了＋現場運用・手続きテンプレート拡張）
+- **M1（完了 — PR #84, #102）**: [`protocol/roster.ts`](../../protocol/roster.ts)（モデル・CRDT・列分離暗号・名寄せ）、[`protocol/spot-intake.ts`](../../protocol/spot-intake.ts) v2 拡張、および Spot `COSE_Encrypt0` 封筒の **X-Wing PQC KEM 対応**（[`protocol/cose-envelope.ts`](../../protocol/cose-envelope.ts)）。
+- **M2（完了 — PR #84, #93）**: [`site/spot/`](../../site/spot/index.html) v2 対応および [`site/app/roster-ui.js`](../../site/app/roster-ui.js) 主催者側「名簿タブ」に、**避難所現場運用機能**（カメラ QR 連続スキャン、代理受付、DV 等支援措置対象者の閲覧制限同意、物資配給ラウンド記録、本部向け集計レポート出力）を統合。
+- **M3（完了 — PR #84, #99）**: [`protocol/mdoc-issuer.ts`](../../protocol/mdoc-issuer.ts)（ISO 18013-5 mdoc 発行・Status List 自動失効）および [`protocol/sdjwt-issuer.ts`](../../protocol/sdjwt-issuer.ts)（SD-JWT VC 発行アダプタ）を実装し、PWA 名簿 UI から VC 発行・自動失効・一斉通知・S3 スナップショット同期を結線。
+- **M4（完了 — PR #84, #87）**: [`mcp/roster-tools.ts`](../../mcp/roster-tools.ts) に `roster_*` 6 ツールと [`crates/send-identity-match`](../../crates/send-identity-match/README.md) 連携（[`mcp/identity-match-bridge.ts`](../../mcp/identity-match-bridge.ts)）を統合。
+- **宣言的手続きテンプレートモデル＆コンパイラ（完了 — PR #106）**: [`protocol/procedure-template.ts`](../../protocol/procedure-template.ts) により、単一の Markdown + YAML Frontmatter 定義（参照テンプレート: [`docs/templates/risai-shomei.procedure.md`](../templates/risai-shomei.procedure.md)）から、① AI ガイド文書、② 法定根拠付き OID4VP DCQL 仕様、③ `RosterCore` 名簿定義（申請項目＋審査項目＋mdoc/SD-JWT 両対応 `CredentialTemplate`）、④ 申請者専用 `SpotFormV2`（内部審査項目を自動除外）、⑤ ISO mdoc / SD-JWT VC 型メタデータ・JSON Schema を機械生成できる。
 
 ### 確定した設計判断（Decided）
 1. **同期保存先 → 案 E（ハイブリッド）を採用**: Local-First（IndexedDB / SQLite）を唯一の正とし、初期（M1〜M2）は案 B（リレー COSE 封筒）でゼロ設定同期、大規模・長期・データ主権要件（M3 以降）は案 C（利用者別 S3 スナップショット）へオフロードする。
 2. **QR フォームの容量超過時 → ハイブリッド方式を採用**: 単一 QR（2,953 bytes）に収まる小規模フォームは自己完結 QR（`sorane-spot:`）、超過する大規模フォームは署名＋SHA-256 ハッシュ固定の参照 QR（`sorane-spot-ref:`）で取得・検証する。
-3. **mdoc の DS（Document Signer）鍵 → ローカル先行＋`MdocSigner` インターフェース分離を採用**: 初期は主催者ローカル鍵（WebCrypto / CLI）で発行可能とし、本番向けの外部 KMS / Issuer サーバーは `MdocSigner` 抽象で後から差し込む。
+3. **mdoc / SD-JWT VC の発行鍵 → ローカル先行＋Signer インターフェース分離を採用**: 初期は主催者ローカル鍵（WebCrypto / CLI）で発行可能とし、本番向けの外部 KMS / Issuer サーバーは Signer 抽象で後から差し込む。

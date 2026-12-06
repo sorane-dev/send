@@ -51,7 +51,7 @@ export interface OpenSpotForm {
 
 interface SpotReceiverKeys {
   signing: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
-  encryption: DeliveryPrivateJwk;
+  encryption: DeliveryPrivateJwk | DeliveryPrivateJwk[];
 }
 
 export interface SpotRosterRow {
