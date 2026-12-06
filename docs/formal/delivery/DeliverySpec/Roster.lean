@@ -167,14 +167,16 @@ theorem auto_revoke_status_blocks_issuance
     (hauto : autoRevoke.contains s = true) :
     canIssueCredential s autoRevoke = false := by
   unfold canIssueCredential
-  simp [hauto]
+  rw [hauto]
+  simp
 
 theorem auto_revoke_status_marks_status_list_revoked
     (s : RosterStatus) (c : CredStatus) (autoRevoke : List RosterStatus)
     (hauto : autoRevoke.contains s = true) :
     isCredentialRevokedInStatusList s c autoRevoke = true := by
   unfold isCredentialRevokedInStatusList
-  simp [hauto]
+  rw [hauto]
+  simp
 
 /-! ## Layer 4: Hybrid Reference QR (`sorane-spot-ref:`) Digest Pinning -/
 
@@ -224,7 +226,8 @@ theorem roster_commit_requires_commit_scope
     (hno : scopes.contains .commit = false) :
     canExecuteRosterCommit scopes hitlApprovalValid = false := by
   unfold canExecuteRosterCommit
-  simp [hno]
+  rw [hno]
+  rfl
 
 theorem summary_only_agent_cannot_read_general_or_commit (hitlApprovalValid : Bool) :
     canReadGeneralEntries [.readSummary] = false ∧
