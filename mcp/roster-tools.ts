@@ -12,6 +12,7 @@ import {
   type DelegationScope,
 } from '../protocol/agent-delegation.js';
 import { extractMdocClaimsFromRosterEntry } from '../protocol/mdoc-issuer.js';
+import { SD_JWT_VC_CONTENT_TYPE } from '../protocol/sdjwt-issuer.js';
 import {
   createAttendeeRosterTemplate,
   createEmployeeRosterTemplate,
@@ -183,7 +184,7 @@ export const ROSTER_MCP_TOOLS: RosterMcpToolDef[] = [
   },
   {
     name: 'roster_draft_vc_batch',
-    description: 'Create a pending HITL draft batch of ISO mdoc credentials to issue for eligible active roster entries.',
+    description: 'Create a pending HITL draft batch of ISO mdoc or SD-JWT VC credentials to issue for eligible active roster entries.',
     requiredScope: 'roster:draft',
     inputSchema: {
       type: 'object',
@@ -191,6 +192,7 @@ export const ROSTER_MCP_TOOLS: RosterMcpToolDef[] = [
       properties: {
         roster_id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
         template_id: { type: 'string', minLength: 1, maxLength: 64 },
+        format: { type: 'string', enum: ['mso_mdoc', 'dc+sd-jwt'] },
       },
       additionalProperties: false,
     },
@@ -372,6 +374,7 @@ export async function handleRosterToolCall(
   if (toolName === 'roster_draft_vc_batch') {
     const rosterId = assertSafeId(String(args.roster_id ?? ''), 'roster_id');
     const templateId = String(args.template_id ?? '').trim();
+    const format = args.format === 'dc+sd-jwt' ? 'dc+sd-jwt' : 'mso_mdoc';
     const stored = loadProfileRoster(ctx.baseDir, ctx.profileName, rosterId);
     const entries = materializeRosterEntries(stored.roster, stored.events);
 
@@ -391,7 +394,8 @@ export async function handleRosterToolCall(
       });
     }
 
-    const payload = { roster_id: rosterId, template_id: templateId, format: 'mso_mdoc', candidates };
+    const contentType = format === 'dc+sd-jwt' ? SD_JWT_VC_CONTENT_TYPE : 'application/vnd.sorane.mdoc-vc-v1+json';
+    const payload = { roster_id: rosterId, template_id: templateId, format, content_type: contentType, candidates };
     const draftId = `vdft_${randomBytes(9).toString('base64url')}`;
     const draftSha256 = sha256HexString(JSON.stringify(payload));
     const draft: RosterDraftRecord = {
@@ -404,13 +408,14 @@ export async function handleRosterToolCall(
       payload,
     };
     saveRosterDraft(ctx.baseDir, ctx.profileName, draft);
-    await ctx.appendAudit('roster_draft_vc_batch', 'ok', `Drafted mdoc batch ${draftId} (${candidates.length} entries)`);
+    await ctx.appendAudit('roster_draft_vc_batch', 'ok', `Drafted ${format} batch ${draftId} (${candidates.length} entries)`);
     return jsonToolResponse({
       draft_id: draftId,
       draft_sha256: draftSha256,
       roster_id: rosterId,
       template_id: templateId,
-      format: 'mso_mdoc',
+      format,
+      content_type: contentType,
       candidate_count: candidates.length,
       requires_hitl_approval: true,
       candidates,

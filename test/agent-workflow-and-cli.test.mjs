@@ -169,21 +169,21 @@ test('grantAgentDelegationInManifest covers validation errors, key-ID collisions
       /1〜8760/,
     );
   }
-  // Non-P-256 did:jwk (valid SLH-DSA-SHA2-128f AKP key passes publicJwkFromDidJwk, then rejected by P-256 check)
-  const nonP256Did = `did:jwk:${base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({
+  // Unsupported did:jwk signing algorithm must still be rejected
+  const unsupportedDid = `did:jwk:${base64UrlEncodeBytes(new TextEncoder().encode(JSON.stringify({
     kty: 'AKP',
-    alg: 'SLH-DSA-SHA2-128f',
+    alg: 'UNSUPPORTED-SIG-ALG',
     pub: base64UrlEncodeBytes(new Uint8Array(32).fill(1)),
   })))}`;
   await assert.rejects(
     () => grantAgentDelegationInManifest({
       identity: principal,
-      agentDid: nonP256Did,
+      agentDid: unsupportedDid,
       agentLabel: 'bot',
       scopes: ['inbox:read'],
       ttlHours: 1,
     }),
-    /ES256 \(P-256\)/,
+    /ES256|ML-DSA|FN-DSA|SLH-DSA|Unsupported|対応/i,
   );
 
   // 2. Fallback when prevManifest lacks encryption_keys/relays/signing_keys, plus non-ASCII label slug fallback & all constraints
@@ -665,7 +665,7 @@ test('runSendCli covers storage (list/register/default/disable) and file (send/s
     const blobStore = createMemoryBlobStore();
     const threadStore = createMemoryDeliveryThreadStore();
     const s3Presign = {
-      endpoint: 'https://s3.cli-mock.local',
+      endpoint: 'https://s3.cli-mock.example',
       region: 'auto',
       bucket: 'send-blobs',
       accessKeyId: 'cli-key',
@@ -701,7 +701,7 @@ test('runSendCli covers storage (list/register/default/disable) and file (send/s
     const relayFetch = async (input, init) => {
       const req = input instanceof Request ? input : new Request(String(input), init);
       const url = new URL(req.url);
-      if (url.origin === 'https://s3.cli-mock.local') {
+      if (url.origin === 'https://s3.cli-mock.example') {
         const key = url.pathname.replace(/^\/send-blobs\//, '');
         if (req.method === 'POST' && url.searchParams.has('uploads')) {
           const uploadId = `up-${++uploadSeq}`;

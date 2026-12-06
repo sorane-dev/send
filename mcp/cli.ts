@@ -41,6 +41,11 @@ import {
 import type { StatutoryBasis } from '../protocol/oid4vp-mdoc.js';
 import { validateAgentOid4vpDcqlPolicy } from '../protocol/agent-oid4vp.js';
 import {
+  assessManifestPqcReadiness,
+  migrateIdentityToPqc,
+  type PqcSigningAlg,
+} from '../protocol/pqc-migration.js';
+import {
   defaultSendHomeDir,
   loadAgentProfile,
   loadDraft,
@@ -109,6 +114,8 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
           'oid4vp check-dcql <dcql_or_request.json> [--signed] [--statutory-basis <basis.json>]',
           'whoami --profile <a>',
           'audit verify --profile <a>',
+          'pqc audit --principal <p>',
+          'pqc migrate --principal <p> [--alg ML-DSA-65|FN-DSA-512|SLH-DSA-SHA2-128f|SLH-DSA-SHAKE-128f] [--keep-classical-fallback] [--publish] [--relay <url>]',
           'mcp serve --profile <a>',
         ],
       },
@@ -608,6 +615,86 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
         },
       };
     }
+  }
+
+  if (cmd === 'pqc' && sub === 'audit') {
+    const principalName = getFlag(rest, '--principal') ?? 'default-principal';
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    if (!principal.manifest) throw new Error('Principal has no manifest to audit');
+    return {
+      code: 0,
+      output: assessManifestPqcReadiness(principal.manifest),
+    };
+  }
+
+  if (cmd === 'pqc' && sub === 'migrate') {
+    const principalName = getFlag(rest, '--principal') ?? 'default-principal';
+    const principal = loadPrincipalProfile(principalName, baseDir);
+    if (!principal.manifest) throw new Error('Principal has no manifest to migrate');
+    const targetSigningAlg = (getFlag(rest, '--alg') ?? 'ML-DSA-65') as PqcSigningAlg;
+    const keepClassicalFallbackEncKey = hasFlag(rest, '--keep-classical-fallback');
+    const publish = hasFlag(rest, '--publish');
+    const overrideRelay = getFlag(rest, '--relay');
+
+    const migrated = await migrateIdentityToPqc({
+      oldPrivateJwk: principal.signingPrivateJwk,
+      oldPublicJwk: principal.signingPublicJwk,
+      currentManifest: principal.manifest,
+      targetSigningAlg,
+      keepClassicalFallbackEncKey,
+      requirePqcEncryption: true,
+    });
+
+    const published: Array<{ url: string; status: number; ok: boolean }> = [];
+    if (publish) {
+      const targets = overrideRelay
+        ? [overrideRelay.replace(/\/+$/, '')]
+        : principal.relays.map((r) => r.url.replace(/\/+$/, ''));
+      for (const base of targets) {
+        const res = await fetch(`${base}/manifests/${migrated.oldKeyHash}/succeed`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cert: migrated.successionCert,
+            new_manifest: migrated.newManifest,
+          }),
+        });
+        published.push({ url: base, status: res.status, ok: res.ok });
+      }
+    }
+
+    principal.did = migrated.newDid;
+    principal.keyHash = migrated.newKeyHash;
+    principal.signingPrivateJwk = migrated.newSigning.privateJwk;
+    principal.signingPublicJwk = migrated.newSigning.publicJwk;
+    principal.encryptionKeys = [
+      {
+        id: migrated.newEncryption.id,
+        alg: migrated.newEncryption.alg,
+        privateJwk: migrated.newEncryption.privateJwk,
+        publicJwk: migrated.newEncryption.publicJwk,
+      },
+      ...(keepClassicalFallbackEncKey
+        ? principal.encryptionKeys.filter((k) => k.alg !== migrated.newEncryption.alg)
+        : []),
+    ];
+    principal.manifest = migrated.newManifest;
+    savePrincipalProfile(principal, baseDir);
+
+    return {
+      code: 0,
+      output: {
+        principal: principal.name,
+        old_did: migrated.oldDid,
+        new_did: migrated.newDid,
+        old_key_hash: migrated.oldKeyHash,
+        new_key_hash: migrated.newKeyHash,
+        target_signing_alg: targetSigningAlg,
+        readiness: assessManifestPqcReadiness(migrated.newManifest),
+        succession_cert: migrated.successionCert,
+        ...(publish ? { published } : {}),
+      },
+    };
   }
 
   if (cmd === 'mcp' && sub === 'serve') {

@@ -87,3 +87,37 @@ test('migrateIdentityToPqc rotates classical ES256/P-256 identity to ML-DSA-65 +
   assert.equal(report.hndl_vulnerable_count, 1);
   assert.ok(report.recommendations.length > 0);
 });
+
+test('CLI pqc audit and pqc migrate rotate a principal profile to ML-DSA-65 + X-Wing', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { runSendCli } = await import('../mcp/cli.js');
+
+  const tmpBase = mkdtempSync(join(tmpdir(), 'send-pqc-cli-'));
+  try {
+    const init = await runSendCli(['principal', 'init', '--name', 'alice', '--relay', 'https://relay.example/api/delivery/v1'], tmpBase);
+    assert.equal(init.code, 0);
+
+    const beforeAudit = await runSendCli(['pqc', 'audit', '--principal', 'alice'], tmpBase);
+    assert.equal(beforeAudit.code, 0);
+    assert.equal(beforeAudit.output.root_signing_pqc, false);
+    assert.equal(beforeAudit.output.has_pqc_encryption, true);
+
+    const migrated = await runSendCli(['pqc', 'migrate', '--principal', 'alice', '--alg', 'ML-DSA-65'], tmpBase);
+    assert.equal(migrated.code, 0);
+    assert.equal(migrated.output.target_signing_alg, 'ML-DSA-65');
+    assert.equal(migrated.output.readiness.grade, 'A');
+    assert.equal(migrated.output.readiness.score, 100);
+    assert.notEqual(migrated.output.old_did, migrated.output.new_did);
+
+    const afterAudit = await runSendCli(['pqc', 'audit', '--principal', 'alice'], tmpBase);
+    assert.equal(afterAudit.code, 0);
+    assert.equal(afterAudit.output.grade, 'A');
+    assert.equal(afterAudit.output.root_signing_pqc, true);
+    assert.equal(afterAudit.output.require_pqc_encryption, true);
+  } finally {
+    rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+

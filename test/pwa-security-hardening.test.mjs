@@ -131,6 +131,43 @@ test('PWA static security invariants: strict CSP, zero inline styles, and servic
   assert.match(swJs, /\.\/protocol\/vendor\/xwing\.mjs/);
   assert.match(swJs, /\.\/protocol\/vendor\/slh-dsa\.mjs/);
   assert.match(swJs, /\.\/protocol\/vendor\/fn-dsa\.mjs/);
+  assert.match(swJs, /\.\/protocol\/vendor\/ml-dsa\.mjs/);
+  assert.match(swJs, /\.\/roster-ui\.js/);
+  assert.match(swJs, /\.\/pqc-ui\.js/);
+  assert.match(swJs, /\.\/protocol\/pqc-migration\.js/);
+
+  // Verify every statically or dynamically imported local module from site/app/app.js
+  // (transitively across app/, spot/, and protocol/) is precached by site/app/sw.js.
+  const cachedAssets = new Set(
+    [...swJs.matchAll(/'(\.[^']+)'/g)].map((m) => m[1]),
+  );
+  const visited = new Set();
+  const queue = ['/app/app.js'];
+  const importRe = /(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+\.(?:js|mjs))['"]/g;
+  while (queue.length > 0) {
+    const pathname = queue.shift();
+    if (visited.has(pathname)) continue;
+    visited.add(pathname);
+    const swRel = pathname.startsWith('/app/') ? `.${pathname.slice('/app'.length)}` : `..${pathname}`;
+    assert.ok(cachedAssets.has(swRel), `site/app/sw.js ASSETS is missing transitive runtime module ${swRel}`);
+    let diskRel;
+    if (pathname.startsWith('/app/protocol/')) {
+      diskRel = `../${pathname.slice('/app/'.length).replace(/\.js$/, '.ts')}`;
+    } else if (pathname.startsWith('/app/')) {
+      diskRel = `../site${pathname}`;
+    } else if (pathname.startsWith('/spot/') && !pathname.startsWith('/spot/vendor/')) {
+      diskRel = `../site${pathname}`;
+    } else {
+      continue;
+    }
+    const fileUrl = new URL(diskRel, import.meta.url);
+    if (!existsSync(fileUrl)) continue;
+    const src = await readFile(fileUrl, 'utf8');
+    for (const match of src.matchAll(importRe)) {
+      const resolved = new URL(match[1], `https://app.local${pathname}`).pathname;
+      if (!visited.has(resolved)) queue.push(resolved);
+    }
+  }
 
   // Key security mechanisms present in app.js
   assert.match(appJs, /passkeyProtected/);

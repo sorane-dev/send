@@ -180,6 +180,15 @@ test('M4 Roster MCP: Profile E scope isolation, PII-free summary, untrusted tria
     assert.equal(vcBatchResp.format, 'mso_mdoc');
     assert.equal(vcBatchResp.candidate_count, 1);
     assert.equal(vcBatchResp.candidates[0].entry_id, 'ent-1');
+
+    // 7b. Draft SD-JWT VC batch parity
+    const sdJwtBatchResp = parseToolText(await rosterMcp.handleMessage({
+      jsonrpc: '2.0', id: 17, method: 'tools/call',
+      params: { name: 'roster_draft_vc_batch', arguments: { roster_id: commitResp.roster_id, template_id: 'evacuee-pass-v1', format: 'dc+sd-jwt' } },
+    }));
+    assert.equal(sdJwtBatchResp.format, 'dc+sd-jwt');
+    assert.equal(sdJwtBatchResp.content_type, 'application/vnd.sorane.sd-jwt-vc-v1+json');
+    assert.equal(sdJwtBatchResp.candidate_count, 1);
     assert.equal(vcBatchResp.requires_hitl_approval, true);
   } finally {
     rmSync(workDir, { recursive: true, force: true });

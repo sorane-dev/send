@@ -265,10 +265,10 @@ Cloudflare Workers 無料枠のメモリ（128 MB）・CPU 時間制限（10 ms�
 3. **Forward Compatibility（前方互換性）と運用サブ鍵検証**:
    - Manifest 署名検証は未知の `alg` エントリを改変せず保持し、送信側は対応済みアルゴリズムのうち最優先のもの（X-Wing が P-256 より上）を選び、そのアルゴリズムの鍵（端末ごと）にだけラップする。受信側も `COSE_Encrypt.recipients[]` 内の未知 `alg` エントリをスキップする。
    - 送信側が `COSE_Sign1` の `kid` にルート鍵（`<sender_did>#root`）以外の運用サブ鍵（`signing_keys[]`）を指定した場合、[`openDeliveryEnvelope`](../../protocol/delivery-envelope.ts) は `senderManifest` を検証した上で `signing_keys[]` 内の有効期限内（`expires_at > now`）・未失効の公開鍵で署名を検証する。
-4. **PQC 署名（SLH-DSA / FN-DSA / 将来の ML-DSA）の暗号アジリティー対応**:
-   - オンライン認証（Manifest / リレーチャレンジ）の既定は、署名サイズの小さい `ES256`（`did:jwk`）とする。
-   - 暗号アジリティーの実証として、TypeScript の `COSE_Sign1`・`did:jwk` レジストリに **`SLH-DSA-SHA2-128f`（`-65538`、`slh-dsa.mjs` 約 22 KB）** および **`FN-DSA-512`（`-65539`、`fn-dsa.mjs` 約 80 KB）** を実装済み。いずれも動的 `import()` により必要時のみ遅延ロードし、通常利用の初期バンドル肥大化を防ぐ。
-   - これらの実験用署名では、この実装のアルゴリズム識別子と鍵形式を扱える組み合わせで相互運用を評価する。将来のアルゴリズム追加や鍵移行も同じレジストリで検討する。
+4. **PQC 署名（ML-DSA-65 / SLH-DSA / FN-DSA）の暗号アジリティー対応とワンクリック移行**:
+   - オンライン認証（Manifest / リレーチャレンジ）の初期既定は署名サイズの小さい `ES256`（`did:jwk`）としつつ、**`ML-DSA-65`（FIPS 204、`ml-dsa.ts`）・`SLH-DSA-SHA2-128f` / `SLH-DSA-SHAKE-128f`（`-65538`）・`FN-DSA-512`（`-65539`）** を `COSE_Sign1`・`did:jwk` レジストリに実装済み。いずれも動的 `import()` により必要時のみ遅延ロードし、初期バンドル肥大化を防ぐ。
+   - `ML-DSA-65` は配信エンベロープ・Manifest・Agent 委任（`agent-workflow` / `agent-delegation`）・配信レシート（`delivery-receipt`）に加え、**OID4VP JAR 署名／検証および SD-JWT ホルダー鍵バインディング（`kb+jwt`）**、さらに soraneSpot の `COSE_Encrypt0` における **X-Wing PQC KEM** まで一貫対応済み。
+   - 既存古典鍵（`ES256` + `P-256`）から PQC ルート鍵（`ML-DSA-65` + `X-Wing`、`require_pqc_encryption: true`）への移行は、[`protocol/pqc-migration.ts`](../../protocol/pqc-migration.ts)（`assessManifestPqcReadiness` / `migrateIdentityToPqc`）を通じて Web PWA の設定画面・CLI（`pqc audit` / `pqc migrate`）から `KeySuccessionCert` 付きでワンクリック実行できる。
 
 ---
 

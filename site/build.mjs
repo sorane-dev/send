@@ -80,6 +80,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
     <small>soraneSend</small>
     <nav aria-label="${ja ? '関連資料' : 'Related documentation'}">
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
+      <a href="${repository}/blob/main/docs/manual/user-manual-ja.md">${ja ? '取扱説明書' : 'User manual (JA)'}</a>
       <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
       <a href="${repository}/blob/main/docs/formal/delivery/README${ja ? '-ja' : ''}.md">${ja ? 'Lean 4 形式検証' : 'Lean 4 models'}</a>
       <a href="${route('/legal/terms/')}">${ja ? '利用規約' : 'Terms of Service'}</a>
