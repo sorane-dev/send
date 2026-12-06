@@ -298,10 +298,11 @@ CredentialTemplate {
 ### 6.2 提供予定の MCP ツール群
 1. `roster_draft_form`: 自然言語の要件（例：「小学校避難所向け・要配慮者対応・世帯登録あり」）から `Roster` / `SpotForm v2` / `CredentialTemplate` の JSON 下書きを生成。
 2. `roster_summarize`: 避難者数・世帯数・要配慮フラグ件数・チェックイン進捗・引き継ぎレポートを生成（`roster:read_summary` のみで動作）。
-3. `roster_triage_entries`: 新着申請の記入漏れ・表記揺れ・重複候補（`dedup_digests` 一致＋氏名類似）を抽出し、修正・名寄せ提案リストを作成。
-4. `roster_draft_vc_batch`: 承認済み・未発行の名簿行を抽出し、mdoc 発行対象とクレーム一覧のバッチ下書き（`draft_id`）を作成。
-5. `roster_draft_broadcast`: フィルタ条件（例：「未チェックイン」「A 班」）に一致する Pairwise チャネル保有者への連絡文面・対象件数の下書きを作成。
-6. `roster_commit_draft`: Passkey HITL 承認済みの `draft_id` のみを実行（フォーム公開・名簿更新・mdoc 発行・失効・一斉送信）。
+3. `roster_triage_entries`: 新着申請の記入漏れ・表記揺れ・重複候補（ブラインド HMAC `dedup_digests` 一致に加え、`crates/send-identity-match` 経由で GJS 異体字・和暦/西暦・かな長音・住所の表記揺らぎを検出し `VariantCharacter` 等のレビュー理由を付与）を抽出し、修正・名寄せ提案リストを作成。
+4. `roster_reconcile_subject`: OID4VP（mDL / マイナンバーカード等）で提示された属性レコードを `send-identity-match`（`send-client match-identity` ブリッジ）で名簿と突合し、PII を含まない `exact` / `hitl_review_required` 判定を返却（異体字や旧姓一致時は自動発行せず HITL レビューへ回す）。
+5. `roster_draft_vc_batch`: 承認済み・未発行の名簿行を抽出し、mdoc 発行対象とクレーム一覧のバッチ下書き（`draft_id`）を作成。
+6. `roster_draft_broadcast`: フィルタ条件（例：「未チェックイン」「A 班」）に一致する Pairwise チャネル保有者への連絡文面・対象件数の下書きを作成。
+7. `roster_commit_draft`: Passkey HITL 承認済みの `draft_id` のみを実行（フォーム公開・名簿更新・mdoc 発行・失効・一斉送信）。
 
 ---
 

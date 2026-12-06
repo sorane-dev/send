@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 send-types = { version = "0.1.0", path = "../send-types" }
 send-crypto = { version = "0.1.0", path = "../send-crypto" }
+send-identity-match = { version = "0.1.0", path = "../send-identity-match" }
 send-relay-core = { version = "0.1.0", path = "../send-relay-core" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "query"] }
 tokio = { workspace = true }
