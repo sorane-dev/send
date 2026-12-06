@@ -146,8 +146,20 @@ export async function grantAgentDelegationInManifest(params: {
   }
 
   const agentPubJwk = publicJwkFromDidJwk(agentDid);
-  if (agentPubJwk.kty !== 'EC' || agentPubJwk.crv !== 'P-256') {
-    throw new Error('現在の Web クライアントは ES256 (P-256) のエージェント DID のみ対応しています');
+  let agentAlg: ManifestSigningKey['alg'];
+  const rawAlg = (agentPubJwk as { alg?: string }).alg;
+  if (agentPubJwk.kty === 'EC' && agentPubJwk.crv === 'P-256') {
+    agentAlg = SIGNING_ALG_ES256;
+  } else if (
+    agentPubJwk.kty === 'AKP'
+    && (rawAlg === 'ML-DSA-65'
+      || rawAlg === 'FN-DSA-512'
+      || rawAlg === 'SLH-DSA-SHA2-128f'
+      || rawAlg === 'SLH-DSA-SHAKE-128f')
+  ) {
+    agentAlg = rawAlg;
+  } else {
+    throw new Error('未対応の署名鍵アルゴリズムのエージェント DID です (ES256 / ML-DSA-65 / FN-DSA-512 / SLH-DSA に対応)');
   }
 
   const nowMs = params.nowMs ?? Date.now();
@@ -165,7 +177,7 @@ export async function grantAgentDelegationInManifest(params: {
 
   const newSigningKey: ManifestSigningKey = {
     id: signingKeyId,
-    alg: SIGNING_ALG_ES256,
+    alg: agentAlg,
     publicKeyJwk: agentPubJwk,
     expires_at: expiresAtSec,
     actor_type: 'ai_agent',

@@ -739,3 +739,52 @@ test('OrgOpenAuditEntry v2 forms a tamper-evident signed hash chain and matches 
   assert.equal(linkFail.failedIndex, 1);
   assert.equal(linkFail.reason, 'prev_entry_hash_mismatch');
 });
+
+test('PQC agent DIDs (ML-DSA-65 and SLH-DSA-SHA2-128f) work across agent-workflow, delegation VCs, and agent receipts', async () => {
+  const { grantAgentDelegationInManifest } = await import('../protocol/agent-workflow.js');
+
+  const principal = await generateSigningKeyPair('ML-DSA-65');
+  const principalEnc = await generateEncryptionKeyPair('#enc-1');
+  const baseManifest = await createSignedManifest({
+    rootPrivateJwk: principal.privateJwk,
+    rootPublicJwk: principal.publicJwk,
+    seq: 1,
+    encryptionKeys: [{ id: principalEnc.id, alg: principalEnc.alg, publicKeyJwk: principalEnc.publicJwk }],
+    relays: [{ priority: 1, url: 'https://relay.example/api/delivery/v1', provider: 'cloudflare' }],
+  });
+
+  for (const alg of ['ML-DSA-65', 'SLH-DSA-SHA2-128f']) {
+    const agent = await generateSigningKeyPair(alg);
+    const { manifest, delegationVc, signingKeyId } = await grantAgentDelegationInManifest({
+      identity: {
+        did: principal.did,
+        signing: { did: principal.did, privateJwk: principal.privateJwk, publicJwk: principal.publicJwk },
+        encryption: principalEnc,
+        manifest: baseManifest,
+        relays: [{ priority: 1, url: 'https://relay.example/api/delivery/v1', provider: 'cloudflare' }],
+      },
+      agentDid: agent.did,
+      agentLabel: `PQC Bot ${alg}`,
+      scopes: ['inbox:read', 'envelope:send'],
+      ttlHours: 24,
+    });
+    const addedKey = manifest.signing_keys?.find((sk) => sk.id === signingKeyId);
+    assert.ok(addedKey, `signing key for ${alg} should be added to manifest`);
+    assert.equal(addedKey.alg, alg);
+
+    const vcVerify = await verifyAgentDelegationCredential(delegationVc, { principalManifest: manifest });
+    assert.equal(vcVerify.valid, true, `delegation VC for ${alg} should verify: ${vcVerify.reason}`);
+
+    const receipt = await issueAgentRecipientReceiptCredential({
+      envelopeId: 'c'.repeat(64),
+      docSha256: 'd'.repeat(64),
+      senderDid: principal.did,
+      principalDid: principal.did,
+      delegationDigest: await computeDelegationDigest(delegationVc),
+      agentPrivateJwk: agent.privateJwk,
+      agentPublicJwk: agent.publicJwk,
+    });
+    const recVerify = await verifyDeliveryReceiptCredential(receipt, agent.did);
+    assert.equal(recVerify.valid, true, `agent receipt signed with ${alg} should verify: ${recVerify.reason}`);
+  }
+});
