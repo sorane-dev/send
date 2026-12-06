@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Zero-dependency Model Context Protocol (MCP) Server for soraneSend.
 // Enforces Profile E AgentDelegationCredential scopes dynamically at tools/list
@@ -9,6 +10,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import {
   computeDelegationDigest,
   matchesAllowedRecipient,
@@ -43,6 +45,7 @@ import {
   toArrayBuffer,
 } from '../protocol/cose-envelope.js';
 import {
+  canonicalManifestPayloadBytes,
   canonicalPublicP256Jwk,
   type P256PublicJwk,
 } from '../protocol/delivery-verify.js';
@@ -182,7 +185,10 @@ interface McpToolDef {
   inputSchema: Record<string, unknown>;
 }
 
-const MCP_PROTOCOL_VERSION = '2025-03-26';
+const MCP_PROTOCOL_VERSION = '2026-07-28';
+const LEGACY_MCP_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const MCP_VERSIONS = [MCP_PROTOCOL_VERSION, ...LEGACY_MCP_VERSIONS];
+const MCP_VERSION_META = 'io.modelcontextprotocol/protocolVersion';
 const SERVER_INFO = { name: 'sorane-send-mcp', version: '0.1.0' };
 
 const ALL_TOOLS: McpToolDef[] = [
@@ -726,6 +732,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
   const jsonToolResult = (data: unknown, isError = false) => ({
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
+    ...(data && typeof data === 'object' && !Array.isArray(data) ? { structuredContent: data } : {}),
     ...(isError ? { isError: true } : {}),
   });
 
@@ -789,12 +796,27 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           return { jsonrpc: '2.0', id, result: {} };
         }
 
-        if (req.method === 'initialize') {
+        if (req.method === 'server/discover') {
           return {
             jsonrpc: '2.0',
             id,
             result: {
-              protocolVersion: MCP_PROTOCOL_VERSION,
+              supportedVersions: MCP_VERSIONS,
+              capabilities: { tools: {}, resources: {}, prompts: {} },
+              _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
+            },
+          };
+        }
+
+        if (req.method === 'initialize') {
+          const requested = req.params?.protocolVersion;
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: typeof requested === 'string' && LEGACY_MCP_VERSIONS.includes(requested)
+                ? requested
+                : LEGACY_MCP_VERSIONS[0],
               capabilities: {
                 tools: { listChanged: false },
                 resources: { subscribe: false, listChanged: false },
@@ -1657,6 +1679,8 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               ...(approval ? { human_approval: approval } : {}),
             };
 
+            const { proof: _proof, ...manifestBody } = recipientManifest;
+            const manifestDigest = await sha256HexBytes(canonicalManifestPayloadBytes(manifestBody));
             let sealed = loadPreparedDraftEnvelope(ctx.profile.name, draftId, baseDir);
             if (!sealed) {
               const candidate = await sealDeliveryEnvelope({
@@ -1677,13 +1701,14 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                 envelopeBytes: candidate.bytes.byteLength,
                 selectedSuite: candidate.selectedSuite,
                 manifestSeq: recipientManifest.seq,
+                manifestDigest,
                 delegationDigest: ctx.delegationDigest!,
                 draftDigest: computedDocSha256,
                 relayUrl,
                 taskId: taskId ?? null,
               }, baseDir);
             }
-            if (sealed.manifestSeq !== recipientManifest.seq || sealed.relayUrl !== relayUrl
+            if (sealed.manifestSeq !== recipientManifest.seq || sealed.manifestDigest !== manifestDigest || sealed.relayUrl !== relayUrl
               || sealed.delegationDigest !== ctx.delegationDigest || sealed.draftDigest !== computedDocSha256
               || sealed.taskId !== (taskId ?? null) || sealed.selectedSuite?.kem !== preflight.selected_kem) {
               return {
@@ -2829,11 +2854,32 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
   return {
     handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-      const next = executionQueue.then(() => handleMessageInner(req));
-      executionQueue = next.then(
-        () => undefined,
-        () => undefined,
-      );
+      if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+        return Promise.resolve({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } });
+      }
+      const meta = req.params?._meta as Record<string, unknown> | undefined;
+      const version = meta?.[MCP_VERSION_META];
+      if (version !== undefined && version !== MCP_PROTOCOL_VERSION) {
+        return Promise.resolve({
+          jsonrpc: '2.0', id: req.id ?? null,
+          error: {
+            code: -32022, message: 'Unsupported protocol version',
+            data: { supported: MCP_VERSIONS, requested: version },
+          },
+        });
+      }
+      const next = executionQueue.then(async () => {
+        const response = await handleMessageInner(req);
+        if (response?.result && (version === MCP_PROTOCOL_VERSION || req.method === 'server/discover')) {
+          return { ...response, result: { ...response.result, resultType: 'complete' } };
+        }
+        if (response?.result && typeof response.result === 'object' && 'structuredContent' in response.result) {
+          const { structuredContent: _structuredContent, ...result } = response.result;
+          return { ...response, result };
+        }
+        return response;
+      });
+      executionQueue = next.then(() => undefined, () => undefined);
       return next;
     },
   };
@@ -2877,7 +2923,7 @@ export function runStdioMcpServer(options: SendMcpOptions): void {
 }
 
 // Allow direct execution: node mcp/server.js --profile <name>
-if (process.argv[1] && process.argv[1].endsWith('/server.js')) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const idx = process.argv.indexOf('--profile');
   const profileName = idx >= 0 ? process.argv[idx + 1] : process.env.SORANE_SEND_AGENT_PROFILE;
   if (!profileName) {

@@ -431,6 +431,26 @@ and [did-management-and-social-graph.md](docs/design/did-management-and-social-g
   ```
 - **Agent Skills (`skills/`)**: [`sorane-send-operator`](skills/sorane-send-operator/SKILL.md), [`sorane-send-intake-triage`](skills/sorane-send-intake-triage/SKILL.md), [`sorane-send-oid4vp-verifier`](skills/sorane-send-oid4vp-verifier/SKILL.md), [`sorane-send-evidence-auditor`](skills/sorane-send-evidence-auditor/SKILL.md), [`sorane-send-delegation-admin`](skills/sorane-send-delegation-admin/SKILL.md), [`sorane-send-a2a-bridge`](skills/sorane-send-a2a-bridge/SKILL.md), and [`sorane-send-bcp-ops`](skills/sorane-send-bcp-ops/SKILL.md).
 
+## Evaluate agent-to-agent messaging
+
+- Discover the relay and developer guides through the [API catalog](https://send.sorane.dev/.well-known/api-catalog).
+- Use `send_resolve_recipient` with `payload_kind` and `require_pqc: true` to check
+  the selected KEM, delegation limits, and approval requirements. Carry the
+  PQC requirement to `send_create_draft`. Reusing the draft ID retries the same
+  ciphertext. Recipient operators can publish a signed PQC-required policy
+  with `principal init --require-pqc`.
+- Run the synthetic employment exchange over an actual loopback A2A endpoint
+  with `npm run build && node --test test/employment-a2a.test.mjs`.
+  The [A2A extension and operator setup](docs/design/send-cose-a2a-v1.md)
+  cover the standalone listener, task lifecycle, and encrypted receipts.
+- Build the installable stdio MCP package with `npm run pack:mcp`. Install its
+  tarball from `artifacts/` and configure the client to invoke
+  `send-mcp --profile <name>`. For the OAuth-protected HTTP transport, see
+  the [HTTP setup](docs/design/mcp-http.md).
+- TypeScript supports `--signing-alg ML-DSA-65` for test principal/agent
+  profiles, including RFC 9964 COSE signing and verification. Use compatible
+  clients and relays for these profiles.
+
 ## Supply Chain Security (SBOM / CBOM / SLSA L3)
 
 - **SBOM & CBOM (CycloneDX 1.6)**: Generate deterministic SBOM (`sbom.cdx.json`), CBOM (`cbom.cdx.json`), and unified BOM (`bom.cdx.json`) across npm, Cargo, vendored PQC bundles, and digest-pinned container images with `npm run bom:generate`; validate schema, drift against [docs/security/cbom.cdx.json](docs/security/cbom.cdx.json), weak-crypto absence, and workflow/Dockerfile pinning with `npm run bom:check`.

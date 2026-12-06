@@ -119,6 +119,7 @@ export interface PreparedDraftEnvelope {
   envelopeBytes: number;
   selectedSuite: SealedDeliveryEnvelope['selectedSuite'];
   manifestSeq: number;
+  manifestDigest: string;
   delegationDigest: string;
   draftDigest: string;
   relayUrl: string;

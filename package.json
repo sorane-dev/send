@@ -21,6 +21,7 @@
     "bom:generate": "node scripts/generate-bom.mjs --out-dir bom-out",
     "bom:update-cbom": "node scripts/generate-bom.mjs --out-dir bom-out --write-cbom",
     "bom:check": "node scripts/generate-bom.mjs --check",
+    "pack:mcp": "npm run build && node scripts/pack-mcp.mjs",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"
   },
