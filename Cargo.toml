@@ -8,6 +8,7 @@ members = [
   "crates/send-relay-bin",
   "crates/send-client",
   "crates/send-crypto-ffi",
+  "crates/send-identity-match",
 ]
 
 [workspace.package]

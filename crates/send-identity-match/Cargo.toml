@@ -1,0 +1,11 @@
+[package]
+name = "send-identity-match"
+description = "Offline comparison of identity attributes and roster candidate selection"
+edition.workspace = true
+# Rust source: MIT OR Apache-2.0. The bundled GJS data has its own license.
+license = "(MIT OR Apache-2.0) AND CC-BY-SA-2.1-JP"
+version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+unicode-normalization = "0.1"
