@@ -535,7 +535,9 @@ async function startNewAccount() {
     return;
   }
   const displayName = $('onboard-name').value.trim() || 'Sorane User';
-  const relayUrl = DEFAULT_PUBLIC_RELAY_URL;
+  const relayUrl = $('onboard-relay-url')?.value.trim() || DEFAULT_PUBLIC_RELAY_URL;
+  const relay = validateSafeHttpsUrl(relayUrl);
+  if (relay.search || relay.hash) throw new Error('Relay URL must not contain a query or fragment');
   const signing = await generateSigningKeyPair();
   const encryption = await generateEncryptionKeyPair();
   const did = didJwkFromPublicJwk(signing.publicJwk);

@@ -55,7 +55,31 @@ resolving with its current evidence until it is updated, removed, or suspended.
 The relay retains the verified issuer-local subject internally for potential
 account lifecycle integration. Public resolution omits this internal field.
 
+## Check a staging relay with a real provider
+
+Use an isolated relay store and a dedicated confidential client in the provider.
+Register the staging callback exactly and configure the relay with the issuer,
+client credentials and registration cookie key. In a new Send browser profile,
+open **Use a different relay** during onboarding and enter the staging HTTPS
+origin before creating the Send identity.
+
+For a corporate alias, issue the same `corporate_number` claim to two test
+accounts and configure only the first account's Send-client subject as an alias
+owner. Confirm the other account is denied, then publish the alias with the
+authorized account and deliver an encrypted message from a separate Send
+profile. With monban, use the pairwise `sub` issued to this client as the owner.
+
+This flow was exercised with Chromium, a local monban `ad131ef7` Node issuer,
+and a local HTTPS Send Worker with isolated SQLite Durable Objects. Both test
+accounts received the same synthetic company claim from monban's token-issue
+hook. The unlisted member was denied, the owner published the alias, and the
+owner decrypted the message delivered by the third profile.
+
 ## Run the OIDF Basic RP plan
+
+The **OIDC Basic RP conformance** GitHub Actions workflow also runs this plan
+on relevant pull requests and supports manual runs. It starts the pinned suite
+from [`compose.oidf.yml`](../../deploy/oidc-registration/compose.oidf.yml).
 
 Use an isolated local OIDF Conformance Suite. The driver uses synthetic keys
 and client credentials, follows the OP's redirect with a simulated browser
