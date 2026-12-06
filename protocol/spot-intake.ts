@@ -319,6 +319,7 @@ export interface SpotFormV2 {
   receiverDid: string;
   relay: string;
   fields: RosterField[];
+  procedure?: { id: string; version: string };
   allowReplyChannel?: boolean;
   allowProxy?: boolean;
   allowOid4vp?: boolean;
@@ -371,7 +372,7 @@ export interface SpotRosterRowV2 {
 
 function parseFormV2(raw: unknown): SpotFormV2 {
   const data = object(raw);
-  const { schema, id, rosterId, title, receiverDid, relay, fields, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
+  const { schema, id, rosterId, title, receiverDid, relay, fields, procedure, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
   if (schema !== INVITE_V2_SCHEMA
     || typeof id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(id)
     || typeof rosterId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(rosterId)
@@ -400,6 +401,15 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     ids.add(validated.id);
     return validated;
   });
+  let procedureInfo: SpotFormV2['procedure'];
+  if (procedure !== undefined) {
+    const info = object(procedure);
+    if (typeof info.id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(info.id)
+      || typeof info.version !== 'string' || !info.version.trim() || info.version.length > 64) {
+      throw new Error('Invalid Spot procedure id or version');
+    }
+    procedureInfo = { id: info.id, version: info.version };
+  }
   return {
     schema,
     id,
@@ -408,6 +418,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     receiverDid,
     relay: relayUrl.href,
     fields: parsedFields,
+    ...(procedureInfo ? { procedure: procedureInfo } : {}),
     ...(allowReplyChannel !== undefined ? { allowReplyChannel: Boolean(allowReplyChannel) } : {}),
     ...(allowProxy !== undefined ? { allowProxy: Boolean(allowProxy) } : {}),
     ...(allowOid4vp !== undefined ? { allowOid4vp: Boolean(allowOid4vp) } : {}),

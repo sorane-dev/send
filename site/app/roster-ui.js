@@ -14,6 +14,7 @@ import {
 } from './protocol/delivery-envelope.js';
 import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
 import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from './protocol/procedure-template.js';
+import { renderApplicantPreview } from '../spot/form-view.js';
 import {
   computeDedupDigests,
   createAttendeeRosterTemplate,
@@ -703,6 +704,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       if (identity.manifest !== manifest) throw new Error('受付設定が変更されました。申請テンプレートを読み込み直してください。');
       procedureDraft = { identity, manifest, record };
       renderProcedure($('procedure-preview-content'), template);
+      $('procedure-preview-content').append(renderApplicantPreview(spotFormV2));
       status.textContent = blocked;
       preview.classList.remove('hidden');
     } catch (error) {

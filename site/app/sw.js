@@ -1,11 +1,12 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v11`;
+const CACHE_NAME = `${CACHE_PREFIX}v12`;
 const ASSETS = [
   './',
   './index.html',
   './app.css',
   './app.js',
   './roster-ui.js',
+  '../spot/form-view.js',
   './wallet-codec.js',
   './manifest.webmanifest',
   '../assets/sorane-send.svg',

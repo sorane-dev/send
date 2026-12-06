@@ -5,6 +5,7 @@ import {
 } from '../app/protocol/spot-intake.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
 import { openSpotStorage, spotState } from './storage.js';
+import { checkedFieldAnswer, readFieldControl, renderAnswerSummary, renderFieldControl, renderV2Options } from './form-view.js';
 
 const element = (id) => document.getElementById(id);
 const status = element('status');
@@ -18,6 +19,8 @@ let db;
 let state;
 let actionInProgress = false;
 let downloadUrl;
+let draft = { values: {}, options: {} };
+let reviewed = null;
 
 function isV2Form(openForm) {
   return openForm?.form?.schema === 'sorane.spot.form.v2';
@@ -30,151 +33,11 @@ function relayFetch(input, options) {
   return fetch(target, { ...options, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
 }
 
-function renderFieldControl(field, isV2) {
-  const type = isV2 ? field.type : 'textarea';
-  const row = document.createElement('div');
-  const id = 'answer-' + field.id;
-
-  const badge = isV2 && field.sensitivity === 'restricted'
-    ? Object.assign(document.createElement('span'), {
-        className: 'role-badge',
-        textContent: `🔒 限定閲覧 (${(field.allowed_roles || []).join(', ')})`,
-      })
-    : null;
-
-  if (type === 'boolean') {
-    const label = document.createElement('label');
-    label.className = 'check-row';
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.id = id;
-    input.name = field.id;
-    label.append(input, document.createTextNode(field.label));
-    if (badge) label.append(badge);
-    row.append(label);
-    return row;
-  }
-
-  if (type === 'multiselect') {
-    const fieldset = document.createElement('fieldset');
-    fieldset.className = 'multi-group';
-    const legend = document.createElement('legend');
-    legend.textContent = field.label + (field.required ? '（必須）' : '');
-    if (badge) legend.append(badge);
-    fieldset.append(legend);
-    for (const opt of field.options || []) {
-      const optLabel = document.createElement('label');
-      optLabel.className = 'check-row';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.name = field.id;
-      cb.value = opt;
-      optLabel.append(cb, document.createTextNode(opt));
-      fieldset.append(optLabel);
-    }
-    row.append(fieldset);
-    return row;
-  }
-
-  const label = document.createElement('label');
-  label.htmlFor = id;
-  label.textContent = field.label + (field.required ? '（必須）' : '');
-  if (badge) label.append(badge);
-
-  let input;
-  if (type === 'select') {
-    input = document.createElement('select');
-    const blank = document.createElement('option');
-    blank.value = '';
-    blank.textContent = '選択してください';
-    input.append(blank);
-    for (const opt of field.options || []) {
-      const option = document.createElement('option');
-      option.value = opt;
-      option.textContent = opt;
-      input.append(option);
-    }
-  } else if (type === 'textarea') {
-    input = document.createElement('textarea');
-    input.rows = 2;
-    input.maxLength = 2048;
-  } else {
-    input = document.createElement('input');
-    input.type = type === 'number' ? 'number' : type === 'date' ? 'date' : 'text';
-    if (type === 'text') input.maxLength = 2048;
-  }
-  input.id = id;
-  input.name = field.id;
-  input.required = !!field.required;
-  input.spellcheck = false;
-  row.append(label, input);
-  return row;
-}
-
-function renderV2Options(form) {
-  if (!form.allowProxy && !form.allowReplyChannel) return null;
-  const details = document.createElement('details');
-  details.className = 'spot-options';
-  const summary = document.createElement('summary');
-  summary.textContent = '任意設定（世帯・代理登録 / 返信先 DID）';
-  details.append(summary);
-
-  if (form.allowProxy !== false) {
-    const hhLabel = document.createElement('label');
-    hhLabel.htmlFor = 'opt-household-id';
-    hhLabel.textContent = '世帯・グループ ID（家族まとめ登録用・任意）';
-    const hhInput = document.createElement('input');
-    hhInput.type = 'text';
-    hhInput.id = 'opt-household-id';
-    hhInput.placeholder = '例: hh-yamada-01';
-    hhInput.spellcheck = false;
-
-    const proxyLabel = document.createElement('label');
-    proxyLabel.htmlFor = 'opt-proxy-relation';
-    proxyLabel.textContent = '代理登録の続柄・担当（本人以外が入力する場合・任意）';
-    const proxyInput = document.createElement('input');
-    proxyInput.type = 'text';
-    proxyInput.id = 'opt-proxy-relation';
-    proxyInput.placeholder = '例: 家族代表 / 受付スタッフ';
-    proxyInput.spellcheck = false;
-
-    details.append(hhLabel, hhInput, proxyLabel, proxyInput);
-  }
-
-  if (form.allowReplyChannel !== false) {
-    const replyLabel = document.createElement('label');
-    replyLabel.htmlFor = 'opt-reply-did';
-    replyLabel.textContent = '返信・証明証（VC）受取用の宛先 DID（任意）';
-    const replyInput = document.createElement('input');
-    replyInput.type = 'text';
-    replyInput.id = 'opt-reply-did';
-    replyInput.placeholder = 'did:jwk:...';
-    replyInput.spellcheck = false;
-    details.append(replyLabel, replyInput);
-  }
-  return details;
-}
-
 function collectV2FormValues(form) {
   const values = {};
   for (const field of form.fields) {
-    if (field.type === 'boolean') {
-      const el = element('answer-' + field.id);
-      values[field.id] = !!el?.checked;
-    } else if (field.type === 'multiselect') {
-      const checked = [...responseForm.querySelectorAll(`input[name="${field.id}"]:checked`)].map((i) => i.value);
-      if (checked.length > 0 || field.required) values[field.id] = checked;
-    } else if (field.type === 'number') {
-      const raw = element('answer-' + field.id)?.value?.trim() ?? '';
-      if (raw !== '') {
-        const num = Number(raw);
-        if (!Number.isFinite(num)) throw new Error(`数値が不正です: ${field.label}`);
-        values[field.id] = num;
-      }
-    } else {
-      const raw = element('answer-' + field.id)?.value ?? '';
-      if (raw !== '' || field.required) values[field.id] = raw;
-    }
+    const value = checkedFieldAnswer(field, readFieldControl(fields, field));
+    if (value !== undefined) values[field.id] = value;
   }
   const householdId = element('opt-household-id')?.value?.trim() || undefined;
   const proxyRelation = element('opt-proxy-relation')?.value?.trim() || undefined;
@@ -187,14 +50,36 @@ function collectV2FormValues(form) {
   return { values, options };
 }
 
+function openReview(answers) {
+  const form = state.openForm.form;
+  draft = answers;
+  reviewed = { invitation: state.invitation, ...structuredClone(draft) };
+  element('review-procedure').textContent = `${form.title} · 版 ${form.procedure.version}`;
+  element('review-recipient').textContent = form.receiverDid;
+  element('review-answers').replaceChildren(renderAnswerSummary(form.fields, reviewed.values, reviewed.options));
+  status.textContent = '送信先と回答内容を確認し、承認してください。';
+  render();
+  element('review-title').focus();
+}
+
+function resetDraft() {
+  draft = { values: {}, options: {} };
+  reviewed = null;
+  element('review-answers').replaceChildren();
+}
+
 function render() {
   invitationPanel.hidden = !!state;
   responsePanel.hidden = !state;
   if (!state) return;
 
   const v2 = isV2Form(state.openForm);
-  element('form-title').textContent = state.openForm.form.title;
-  responseForm.hidden = !!state.pending || state.sent;
+  const form = state.openForm.form;
+  const editing = !state.pending && !state.sent;
+  element('form-title').textContent = form.title;
+  responseForm.hidden = !editing || Boolean(reviewed);
+  element('response-next').textContent = form.procedure ? '入力内容を確認' : '回答を暗号化して送信';
+  element('review-panel').hidden = !editing || !reviewed;
   element('queued-panel').hidden = !state.pending && !state.sent;
   element('switch').hidden = !!state.pending;
   element('queue-title').textContent = state.sent ? '送信済み' : '送信待ち';
@@ -216,10 +101,12 @@ function render() {
     downloadUrl = undefined;
     element('download').removeAttribute('href');
     qrPanel.hidden = true;
-    if (!state.sent) {
-      const nodes = state.openForm.form.fields.map((field) => renderFieldControl(field, v2));
+    if (editing && !reviewed) {
+      const nodes = form.fields.map((field) => renderFieldControl(field, v2, {
+        value: draft.values[field.id], explicitBoolean: Boolean(form.procedure),
+      }));
       if (v2) {
-        const optPanel = renderV2Options(state.openForm.form);
+        const optPanel = renderV2Options(form, draft.options);
         if (optPanel) nodes.push(optPanel);
       }
       fields.replaceChildren(...nodes);
@@ -288,6 +175,7 @@ element('invitation-form').addEventListener('submit', (event) => {
       if (current?.pending) throw new Error('Pending response');
       return { invitation, openForm, pending: null, sent: false };
     });
+    resetDraft();
     status.textContent = isV2Form(openForm)
       ? '主催者の署名を確認しました（Spot v2 帳票）。'
       : '主催者の署名を確認しました。';
@@ -369,34 +257,48 @@ if (location.hash.startsWith('#invite=')) {
   }
 }
 
+async function encryptAndSend(answers, invitation = state.invitation) {
+  const pending = isV2Form(state.openForm)
+    ? (await prepareSpotResponseV2(state.openForm, answers.values, answers.options)).envelope
+    : await prepareSpotResponse(state.openForm, answers);
+  state = await spotState(db, (current) => {
+    if (current?.invitation !== invitation || current.pending || current.sent) {
+      throw new Error('Intake state changed');
+    }
+    return { ...current, pending };
+  });
+  resetDraft();
+  fields.replaceChildren();
+  render();
+  await sendPending();
+}
+
 responseForm.addEventListener('submit', (event) => {
   event.preventDefault();
-  void act(async () => {
-    const invitation = state.invitation;
-    let pending;
-    try {
-      if (isV2Form(state.openForm)) {
-        const { values, options } = collectV2FormValues(state.openForm.form);
-        const prepared = await prepareSpotResponseV2(state.openForm, values, options);
-        pending = prepared.envelope;
-      } else {
-        const answers = Object.fromEntries(new FormData(responseForm));
-        pending = await prepareSpotResponse(state.openForm, answers);
-      }
-    } catch {
-      status.textContent = '回答を暗号化できませんでした。必須項目や入力形式を確認してください。';
-      return;
-    }
-    state = await spotState(db, (current) => {
-      if (current?.invitation !== invitation || current.pending || current.sent) {
-        throw new Error('Intake state changed');
-      }
-      return { ...current, pending };
-    });
-    fields.replaceChildren();
-    render();
-    await sendPending();
-  }, '処理を完了できませんでした。回答の状態を確認するにはページを開き直してください。');
+  if (!state || reviewed || state.sent || state.pending || actionInProgress) return;
+  let answers;
+  try {
+    answers = isV2Form(state.openForm)
+      ? collectV2FormValues(state.openForm.form) : Object.fromEntries(new FormData(responseForm));
+  } catch (error) {
+    status.textContent = error.message;
+    return;
+  }
+  if (state.openForm.form.procedure) openReview(answers);
+  else void act(() => encryptAndSend(answers), '回答を暗号化できませんでした。入力内容を確認してください。');
+});
+
+element('review-edit').addEventListener('click', () => {
+  reviewed = null;
+  status.textContent = '回答を修正できます。';
+  render();
+  fields.querySelector('input, textarea, select')?.focus();
+});
+
+element('review-approve').addEventListener('click', () => {
+  const approval = reviewed;
+  if (!approval || state?.invitation !== approval.invitation || state.pending || state.sent) return;
+  void act(() => encryptAndSend(approval, approval.invitation), '暗号化送信を開始できませんでした。回答内容を確認してください。');
 });
 
 element('show-qr').addEventListener('click', () => {
@@ -413,6 +315,7 @@ element('switch').addEventListener('click', () => {
       if (current?.pending) throw new Error('Pending response');
       return null;
     });
+    resetDraft();
     element('invitation-form').reset();
     status.textContent = '新しい帳票の招待コードを入力してください。';
     render();

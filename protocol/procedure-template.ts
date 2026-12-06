@@ -467,6 +467,9 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   if (typeof fm.title !== 'string' || !fm.title.trim()) {
     throw new Error('Procedure template requires a title');
   }
+  if (fm.version !== undefined && (typeof fm.version !== 'string' || !fm.version.trim() || fm.version.length > 64)) {
+    invalidSetting(fm, 'version', 'version must be a nonempty string of at most 64 characters');
+  }
 
   const intakeRaw = fm.intake_fields;
   const reviewRaw = fm.review_fields === undefined ? [] : fm.review_fields;
@@ -716,6 +719,7 @@ export function compileProcedureTemplate(
     rosterId,
     title: template.title,
     relay: options.relayUrl,
+    procedure: { id: template.id, version: template.version },
     fields: template.intake_fields.map((f) => ({
       id: f.id,
       label: f.label,

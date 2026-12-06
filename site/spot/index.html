@@ -41,8 +41,21 @@
       <h1 id="form-title"></h1>
       <form id="response-form" autocomplete="off">
         <div id="fields"></div>
-        <button class="button" type="submit">回答を暗号化して送信</button>
+        <button class="button" id="response-next" type="submit">回答を暗号化して送信</button>
       </form>
+      <section id="review-panel" aria-labelledby="review-title" hidden>
+        <h2 id="review-title" tabindex="-1">回答内容を確認</h2>
+        <p id="review-procedure"></p>
+        <details>
+          <summary>送信先 DID</summary>
+          <p id="review-recipient"></p>
+        </details>
+        <div id="review-answers"></div>
+        <div class="response-actions">
+          <button class="button secondary" id="review-edit" type="button">入力に戻る</button>
+          <button class="button" id="review-approve" type="button">内容を承認して暗号化送信</button>
+        </div>
+      </section>
       <section id="queued-panel" hidden>
         <h2 id="queue-title">送信待ち</h2>
         <p id="queue-details"></p>
