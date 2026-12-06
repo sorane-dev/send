@@ -3,7 +3,7 @@ main.shell { max-width: 42rem; padding-block: 2rem 4rem; }
 section, form { margin-block: 1rem; }
 h1 { margin-bottom: 1rem; overflow-wrap: anywhere; }
 label { display: block; margin-block: 1rem .35rem; font-weight: 650; overflow-wrap: anywhere; }
-input[type=text], textarea {
+input[type=text], input[type=number], input[type=date], select, textarea {
   display: block;
   width: 100%;
   padding: .65rem;
@@ -14,6 +14,22 @@ input[type=text], textarea {
   border-radius: .35rem;
 }
 textarea { resize: vertical; }
+.check-row { display: flex; align-items: center; gap: .5rem; margin-block: .65rem; font-weight: 600; }
+.check-row input[type=checkbox] { width: 1.15rem; height: 1.15rem; margin: 0; }
+.multi-group { border: 1px solid #cbd5e1; border-radius: .35rem; padding: .5rem .75rem; margin-block: .4rem; }
+.multi-group legend { font-weight: 650; padding-inline: .25rem; }
+.role-badge {
+  display: inline-block;
+  margin-left: .4rem;
+  padding: .1rem .45rem;
+  font-size: .78rem;
+  font-weight: 600;
+  color: #7c2d12;
+  background: #ffedd5;
+  border-radius: .3rem;
+}
+.spot-options { margin-block: 1.25rem; padding: .75rem; border: 1px solid #cbd5e1; border-radius: .4rem; background: #f8fafc; }
+.spot-options summary { cursor: pointer; font-weight: 650; }
 button, a.button { margin: .4rem .4rem .35rem 0; font-family: inherit; font-size: inherit; }
 button:disabled { opacity: .55; cursor: wait; }
 #status { padding: .6rem .8rem; background: #edf3f8; border-radius: .4rem; }

@@ -1,3 +1,4 @@
+import { initRosterUi } from './roster-ui.js';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
@@ -82,10 +83,11 @@ const state = {
   inboxSyncInFlight: false,
   identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected? }
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
+  rosters: {},    // roster_id -> { roster, events, invitation? }
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
-  activeMode: 'chat', // 'chat' | 'ai' | 'wallet'
+  activeMode: 'chat', // 'chat' | 'roster' | 'ai' | 'wallet'
   walletIndex: [],     // non-PII summaries for locked silhouettes
   walletCards: null,   // decrypted in memory only while unlocked: { MY_NUMBER_CARD?, DRIVING_LICENCE?, PASSPORT? }
   myNumberFlipped: false,
@@ -114,6 +116,7 @@ function snapshot() {
   return {
     identity: state.identity,
     contacts: state.contacts,
+    rosters: state.rosters,
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
   };
@@ -148,6 +151,7 @@ function readLegacyState() {
 function applySnapshot(parsed) {
   state.identity = parsed.identity;
   state.contacts = parsed.contacts || {};
+  state.rosters = parsed.rosters && typeof parsed.rosters === 'object' ? parsed.rosters : {};
   state.messages = parsed.messages || {};
   state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   state.activePeer = null;
@@ -2821,22 +2825,26 @@ function getSafeSessionStorage() {
   }
 }
 
+let rosterUi = null;
+
 function setWorkspaceMode(mode) {
-  const next = mode === 'ai' || mode === 'wallet' ? mode : 'chat';
+  const next = mode === 'ai' || mode === 'wallet' || mode === 'roster' ? mode : 'chat';
   state.activeMode = next;
 
   const shell = $('app-shell');
   if (shell) {
-    shell.classList.remove('mode-chat', 'mode-ai', 'mode-wallet');
+    shell.classList.remove('mode-chat', 'mode-roster', 'mode-ai', 'mode-wallet');
     shell.classList.add(`mode-${next}`);
   }
 
   $('chat-pane')?.classList.toggle('hidden', next !== 'chat');
+  $('roster-pane')?.classList.toggle('hidden', next !== 'roster');
   $('ai-pane')?.classList.toggle('hidden', next !== 'ai');
   $('wallet-pane')?.classList.toggle('hidden', next !== 'wallet');
 
   const modeButtons = [
     ['chat', $('btn-mode-chat')],
+    ['roster', $('btn-mode-roster')],
     ['ai', $('btn-mode-ai')],
     ['wallet', $('btn-mode-wallet')],
   ];
@@ -2849,10 +2857,12 @@ function setWorkspaceMode(mode) {
 
   const titleEl = $('sidebar-title');
   if (titleEl) {
-    titleEl.textContent = next === 'ai' ? 'AI Hub' : next === 'wallet' ? 'Wallet' : 'Chats';
+    titleEl.textContent = next === 'roster' ? '名簿管理' : next === 'ai' ? 'AI Hub' : next === 'wallet' ? 'Wallet' : 'Chats';
   }
 
-  if (next === 'wallet') {
+  if (next === 'roster') {
+    rosterUi?.renderRosterView();
+  } else if (next === 'wallet') {
     renderWalletView();
   } else if (next === 'ai') {
     renderAiMessages();
@@ -3148,7 +3158,9 @@ async function handleGitHubOAuthCallbackIfPresent() {
 }
 
 function initAiAndWalletModes() {
+  rosterUi = initRosterUi({ state, saveState, toast, $ });
   $('btn-mode-chat')?.addEventListener('click', () => setWorkspaceMode('chat'));
+  $('btn-mode-roster')?.addEventListener('click', () => setWorkspaceMode('roster'));
   $('btn-mode-ai')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
 

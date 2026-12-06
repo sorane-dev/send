@@ -9,6 +9,12 @@ import {
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
   type EndpointManifest,
 } from './delivery-envelope.js';
+import {
+  computeDedupDigests, createSignedRosterEvent, sealRestrictedRosterFields,
+  validateRosterFieldDefinition, validateRosterValues,
+  type ProxyRegistrationMeta, type ReplyTarget, type Roster, type RosterField,
+  type RosterFieldValue, type RosterTrustLevel, type SignedRosterEvent,
+} from './roster.js';
 
 const INVITE_PREFIX = 'sorane-spot:';
 const ENVELOPE_PREFIX = 'sdd1:';
@@ -285,3 +291,438 @@ export function formatSpotRosterCsv(form: SpotForm, rows: readonly SpotRosterRow
   ].map(cell).join(','));
   return [headers.join(','), ...records, ''].join('\r\n');
 }
+
+// ============================================================================
+// soraneSpot v2: Typed fields, Hybrid Inline/Reference QR, Bidirectional Reply,
+// Column-level role_restricted Encryption, Household/Proxy, RosterCore bridge
+// ============================================================================
+
+const INVITE_REF_PREFIX = 'sorane-spot-ref:';
+const INVITE_V2_SCHEMA = 'sorane.spot.form.v2';
+const INVITE_REF_V2_SCHEMA = 'sorane.spot.ref.v2';
+const CONTENT_TYPE_V2 = 'application/vnd.sorane.spot-v2+json';
+const MAX_V2_FIELDS = 24;
+const MAX_V2_ANSWER_BYTES = 8192;
+
+export interface SpotFormV2 {
+  schema: typeof INVITE_V2_SCHEMA;
+  id: string;
+  rosterId: string;
+  title: string;
+  receiverDid: string;
+  relay: string;
+  fields: RosterField[];
+  allowReplyChannel?: boolean;
+  allowProxy?: boolean;
+  allowOid4vp?: boolean;
+  expiresAt?: number; // unix seconds
+}
+
+export interface SpotFormRefV2 {
+  schema: typeof INVITE_REF_V2_SCHEMA;
+  id: string;
+  rosterId: string;
+  receiverDid: string;
+  formUrl: string;
+  formSha256: string;
+}
+
+export interface SpotInvitationV2Result {
+  mode: 'inline' | 'reference';
+  form: SpotFormV2;
+  formSha256: string;
+  invitation: string;
+  signedFormToken: string;
+}
+
+export interface OpenSpotFormV2 {
+  form: SpotFormV2;
+  formSha256: string;
+  manifest: EndpointManifest;
+}
+
+export interface SpotResponseV2Options {
+  replyTarget?: ReplyTarget;
+  householdId?: string;
+  proxyBy?: ProxyRegistrationMeta;
+  vcAttestedFields?: string[];
+  singleQrOnly?: boolean;
+}
+
+export interface SpotRosterRowV2 {
+  envelopeId: string;
+  entryId: string;
+  generalValues: Record<string, RosterFieldValue>;
+  restrictedEnvelopes: Record<string, string>;
+  replyTarget?: ReplyTarget;
+  householdId?: string;
+  proxyBy?: ProxyRegistrationMeta;
+  trustLevel: RosterTrustLevel;
+  vcAttestedFields: string[];
+  submittedAt: number;
+}
+
+function parseFormV2(raw: unknown): SpotFormV2 {
+  const data = object(raw);
+  const { schema, id, rosterId, title, receiverDid, relay, fields, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
+  if (schema !== INVITE_V2_SCHEMA
+    || typeof id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(id)
+    || typeof rosterId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(rosterId)
+    || typeof title !== 'string' || !title.trim() || title.length > 120
+    || typeof receiverDid !== 'string' || typeof relay !== 'string'
+    || !Array.isArray(fields) || fields.length === 0 || fields.length > MAX_V2_FIELDS) {
+    throw new Error('Invalid Spot v2 form definition');
+  }
+  const relayUrl = validateSafeHttpsUrl(relay);
+  if (relayUrl.pathname !== '/api/delivery/v1' || relayUrl.search || relayUrl.hash) {
+    throw new Error('Spot v2 requires a Send relay API base URL');
+  }
+  if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0)) {
+    throw new Error('Invalid Spot v2 expiresAt');
+  }
+  const ids = new Set<string>();
+  const parsedFields = fields.map((f) => {
+    const validated = validateRosterFieldDefinition(object(f) as unknown as RosterField);
+    if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
+    ids.add(validated.id);
+    return validated;
+  });
+  return {
+    schema,
+    id,
+    rosterId,
+    title,
+    receiverDid,
+    relay: relayUrl.href,
+    fields: parsedFields,
+    ...(allowReplyChannel !== undefined ? { allowReplyChannel: Boolean(allowReplyChannel) } : {}),
+    ...(allowProxy !== undefined ? { allowProxy: Boolean(allowProxy) } : {}),
+    ...(allowOid4vp !== undefined ? { allowOid4vp: Boolean(allowOid4vp) } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
+}
+
+async function formV2Digest(form: SpotFormV2): Promise<string> {
+  const canonical = encoder.encode(JSON.stringify(parseFormV2(form)));
+  const digest = await crypto.subtle.digest('SHA-256', toArrayBuffer(canonical));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+export function spotFormV2FromRoster(
+  roster: Roster,
+  relay: string,
+  options: {
+    formId?: string;
+    allowReplyChannel?: boolean;
+    allowProxy?: boolean;
+    allowOid4vp?: boolean;
+    expiresAt?: number;
+  } = {},
+): Omit<SpotFormV2, 'schema' | 'receiverDid'> {
+  return {
+    id: options.formId ?? `${roster.roster_id}-intake`,
+    rosterId: roster.roster_id,
+    title: roster.title,
+    relay,
+    fields: roster.fields,
+    allowReplyChannel: options.allowReplyChannel ?? true,
+    allowProxy: options.allowProxy ?? true,
+    allowOid4vp: options.allowOid4vp ?? true,
+    expiresAt: options.expiresAt ?? roster.retention_policy.expires_at,
+  };
+}
+
+/**
+ * Creates a signed Spot v2 invitation using the hybrid QR strategy:
+ * - Self-contained `sorane-spot:` token when within `SPOT_QR_MAX_BYTES`
+ * - Signed hash-pinned `sorane-spot-ref:` token when `forceReference` is set or inline exceeds QR capacity
+ */
+export async function createSpotInvitationV2(
+  definition: Omit<SpotFormV2, 'schema' | 'receiverDid'>,
+  signing: SpotReceiverKeys['signing'],
+  options: { formUrl?: string; forceReference?: boolean } = {},
+): Promise<SpotInvitationV2Result> {
+  const receiverDid = didJwkFromPublicJwk(signing.publicJwk);
+  const form = parseFormV2({ ...definition, schema: INVITE_V2_SCHEMA, receiverDid });
+  const formSha256 = await formV2Digest(form);
+  const signedFormBytes = await signCoseSign1(encoder.encode(JSON.stringify(form)), signing.privateJwk, {
+    kid: `${receiverDid}#root`,
+  });
+  const signedFormToken = `${INVITE_PREFIX}${base64UrlEncode(signedFormBytes)}`;
+
+  if (!options.forceReference && signedFormToken.length <= SPOT_QR_MAX_BYTES) {
+    return { mode: 'inline', form, formSha256, invitation: signedFormToken, signedFormToken };
+  }
+
+  if (!options.formUrl) {
+    throw new Error('Spot v2 form exceeds single-QR capacity; provide formUrl for hybrid reference QR mode');
+  }
+  const safeFormUrl = validateSafeHttpsUrl(options.formUrl).href;
+  const refPayload: SpotFormRefV2 = {
+    schema: INVITE_REF_V2_SCHEMA,
+    id: form.id,
+    rosterId: form.rosterId,
+    receiverDid,
+    formUrl: safeFormUrl,
+    formSha256,
+  };
+  const signedRefBytes = await signCoseSign1(encoder.encode(JSON.stringify(refPayload)), signing.privateJwk, {
+    kid: `${receiverDid}#root`,
+  });
+  const invitation = qrValue(`${INVITE_REF_PREFIX}${base64UrlEncode(signedRefBytes)}`, INVITE_REF_PREFIX);
+  return { mode: 'reference', form, formSha256, invitation, signedFormToken };
+}
+
+export async function loadSpotFormV2(
+  invitation: string,
+  trustedReceiverDid: string,
+  fetchImpl: FetchLike = fetch,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<OpenSpotFormV2> {
+  let signedFormToken: string;
+  let pinnedHash: string | undefined;
+
+  if (invitation.startsWith(INVITE_REF_PREFIX)) {
+    qrValue(invitation, INVITE_REF_PREFIX);
+    const verifiedRef = await verifyCoseSign1(
+      base64UrlDecode(invitation.slice(INVITE_REF_PREFIX.length)),
+      publicJwkFromDidJwk(trustedReceiverDid),
+    );
+    if (verifiedRef.kid !== `${trustedReceiverDid}#root`) {
+      throw new Error('Spot v2 reference does not match the trusted receiver');
+    }
+    const refObj = object(JSON.parse(decoder.decode(verifiedRef.payload)));
+    if (refObj.schema !== INVITE_REF_V2_SCHEMA || refObj.receiverDid !== trustedReceiverDid
+      || typeof refObj.formUrl !== 'string' || typeof refObj.formSha256 !== 'string') {
+      throw new Error('Invalid Spot v2 reference payload');
+    }
+    const safeUrl = validateSafeHttpsUrl(refObj.formUrl).href;
+    const fetched = await fetchImpl(safeUrl, { redirect: 'error' });
+    if (!fetched.ok) throw new Error(`Could not load referenced Spot v2 form (HTTP ${fetched.status})`);
+    signedFormToken = (await fetched.text()).trim();
+    pinnedHash = refObj.formSha256;
+  } else {
+    signedFormToken = qrValue(invitation, INVITE_PREFIX);
+  }
+
+  if (!signedFormToken.startsWith(INVITE_PREFIX) || !/^[A-Za-z0-9_-]+$/.test(signedFormToken.slice(INVITE_PREFIX.length))) {
+    throw new Error('Invalid Spot v2 signed form token');
+  }
+  const verified = await verifyCoseSign1(
+    base64UrlDecode(signedFormToken.slice(INVITE_PREFIX.length)),
+    publicJwkFromDidJwk(trustedReceiverDid),
+  );
+  const form = parseFormV2(JSON.parse(decoder.decode(verified.payload)));
+  if (form.receiverDid !== trustedReceiverDid || verified.kid !== `${trustedReceiverDid}#root`) {
+    throw new Error('Spot v2 form does not match the trusted receiver');
+  }
+  if (form.expiresAt !== undefined && nowSec > form.expiresAt) {
+    throw new Error('Spot v2 form has expired');
+  }
+  const formSha256 = await formV2Digest(form);
+  if (pinnedHash !== undefined && formSha256 !== pinnedHash) {
+    throw new Error('Referenced Spot v2 form digest mismatch');
+  }
+
+  const bucket = await keyHashFromDid(trustedReceiverDid);
+  const response = await fetchImpl(`${form.relay}/manifests/${bucket}`, { redirect: 'error' });
+  if (!response.ok) throw new Error(`Could not load the Spot receiver manifest (HTTP ${response.status})`);
+  const manifest = await verifySignedManifest(await response.json() as EndpointManifest);
+  if (manifest.subject_did !== trustedReceiverDid
+      || manifest.relays.length !== 1 || manifest.relays[0].url !== form.relay
+      || !['cloudflare', 'custom'].includes(manifest.relays[0].provider)) {
+    throw new Error('Spot manifest does not match the signed intake route');
+  }
+  return { form, formSha256, manifest };
+}
+
+export async function prepareSpotResponseV2(
+  { form, formSha256, manifest }: OpenSpotFormV2,
+  values: Record<string, unknown>,
+  options: SpotResponseV2Options = {},
+): Promise<{ envelope: string; entryId: string; fitsSingleQr: boolean }> {
+  if (manifest.subject_did !== form.receiverDid) {
+    throw new Error('Spot v2 manifest does not match the form');
+  }
+  const { general, restrictedByRoleGroup } = validateRosterValues(form.fields, values);
+  if (encoder.encode(JSON.stringify(general)).length > MAX_V2_ANSWER_BYTES) {
+    throw new Error('Spot v2 general answers exceed size limit');
+  }
+  if (options.replyTarget && form.allowReplyChannel === false) {
+    throw new Error('Reply channel is not enabled for this Spot v2 form');
+  }
+  if (options.proxyBy && form.allowProxy === false) {
+    throw new Error('Proxy registration is not enabled for this Spot v2 form');
+  }
+  if (options.vcAttestedFields?.length && form.allowOid4vp === false) {
+    throw new Error('OID4VP attestation is not enabled for this Spot v2 form');
+  }
+
+  const sender = await generateSigningKeyPair();
+  const entryId = `ent_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+
+  const restrictedEnvelopes: Record<string, string> = {};
+  for (const [roleKey, restrictedValues] of Object.entries(restrictedByRoleGroup)) {
+    restrictedEnvelopes[roleKey] = await sealRestrictedRosterFields({
+      senderPrivateJwk: sender.privateJwk,
+      senderPublicJwk: sender.publicJwk,
+      recipientManifest: manifest,
+      rosterId: form.rosterId,
+      entryId,
+      allowedRoles: roleKey.split(','),
+      values: restrictedValues,
+    });
+  }
+
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: sender.privateJwk,
+    senderPublicJwk: sender.publicJwk,
+    recipientManifest: manifest,
+    docId: entryId,
+    contentType: CONTENT_TYPE_V2,
+    payload: {
+      form_sha256: formSha256,
+      roster_id: form.rosterId,
+      entry_id: entryId,
+      submitted_at: Math.floor(Date.now() / 1000),
+      general_values: general,
+      restricted_envelopes: restrictedEnvelopes,
+      ...(options.replyTarget ? { reply_target: options.replyTarget } : {}),
+      ...(options.householdId ? { household_id: options.householdId } : {}),
+      ...(options.proxyBy ? { proxy_by: options.proxyBy } : {}),
+      ...(options.vcAttestedFields?.length ? { vc_attested_fields: [...new Set(options.vcAttestedFields)] } : {}),
+    },
+  });
+
+  const fitsSingleQr = sealed.envelope.length <= SPOT_QR_MAX_BYTES;
+  if (options.singleQrOnly && !fitsSingleQr) {
+    throw new Error('Spot v2 response exceeds single-QR capacity');
+  }
+  return { envelope: sealed.envelope, entryId, fitsSingleQr };
+}
+
+/** Online delivery for Spot v2 envelopes (supports PQC multi-key and role_restricted inner envelopes beyond single-QR size). */
+export async function submitSpotResponseV2(
+  { manifest }: OpenSpotFormV2,
+  envelope: string,
+  fetchImpl: FetchLike = fetch,
+) {
+  if (!envelope.startsWith(ENVELOPE_PREFIX)
+    || !/^[A-Za-z0-9_-]+$/.test(envelope.slice(ENVELOPE_PREFIX.length))
+    || envelope.length > 512 * 1024) {
+    throw new Error('Invalid Spot v2 envelope');
+  }
+  const bytes = base64UrlDecode(envelope.slice(ENVELOPE_PREFIX.length));
+  const envelopeId = await sha256Hex(bytes);
+  return deliverEnvelopeToRelays(manifest, { envelope, envelopeId, bytes }, { binary: true, fetchImpl });
+}
+
+export async function collectSpotRosterV2(
+  { form, formSha256, manifest }: OpenSpotFormV2,
+  keys: SpotReceiverKeys,
+  offlineEnvelopes: readonly string[],
+  options: { offlineOnly?: boolean; fetchImpl?: FetchLike } = {},
+): Promise<{
+  rows: SpotRosterRowV2[];
+  relayEnvelopeIds: string[];
+  relayErrors: Array<{ url: string; error: string }>;
+  rejected: number;
+}> {
+  if (didJwkFromPublicJwk(keys.signing.publicJwk) !== form.receiverDid || manifest.subject_did !== form.receiverDid) {
+    throw new Error('Spot v2 receiver key does not match the form');
+  }
+  const rows = new Map<string, SpotRosterRowV2>();
+  const relayEnvelopeIds = new Set<string>();
+  let rejected = 0;
+
+  async function read(envelope: string, relayId?: string) {
+    try {
+      const token = envelope.startsWith(RESPONSE_QR_PREFIX) ? spotResponseFromQr(envelope) : envelope;
+      if (!token.startsWith(ENVELOPE_PREFIX)) throw new Error('Invalid Spot v2 envelope prefix');
+      const opened = await openDeliveryEnvelope(token, {
+        recipientPrivateJwk: keys.encryption,
+        recipientDid: form.receiverDid,
+      });
+      const payload = object(opened.payload);
+      const submittedAt = payload.submitted_at;
+      if (opened.contentType !== CONTENT_TYPE_V2
+        || payload.form_sha256 !== formSha256
+        || payload.roster_id !== form.rosterId
+        || typeof payload.entry_id !== 'string' || !payload.entry_id
+        || typeof submittedAt !== 'number' || !Number.isSafeInteger(submittedAt) || submittedAt <= 0
+        || (relayId !== undefined && opened.envelopeId !== relayId)) {
+        throw new Error('Spot v2 response does not match this form');
+      }
+      const generalRaw = object(payload.general_values);
+      const generalFields = form.fields.filter((f) => f.sensitivity === 'general');
+      const { general } = validateRosterValues(generalFields, generalRaw);
+
+      const restrictedEnvelopes: Record<string, string> = {};
+      if (payload.restricted_envelopes && typeof payload.restricted_envelopes === 'object' && !Array.isArray(payload.restricted_envelopes)) {
+        for (const [k, v] of Object.entries(payload.restricted_envelopes as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.startsWith(ENVELOPE_PREFIX)) {
+            restrictedEnvelopes[k] = v;
+          }
+        }
+      }
+
+      const vcAttestedFields = Array.isArray(payload.vc_attested_fields)
+        ? payload.vc_attested_fields.filter((f): f is string => typeof f === 'string')
+        : [];
+      const trustLevel: RosterTrustLevel = vcAttestedFields.length > 0 ? 'vc_attested' : 'self_asserted';
+
+      rows.set(opened.envelopeId, {
+        envelopeId: opened.envelopeId,
+        entryId: payload.entry_id,
+        generalValues: general,
+        restrictedEnvelopes,
+        replyTarget: payload.reply_target as ReplyTarget | undefined,
+        householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
+        proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
+        trustLevel,
+        vcAttestedFields,
+        submittedAt,
+      });
+      if (relayId !== undefined) relayEnvelopeIds.add(relayId);
+    } catch {
+      rejected++;
+    }
+  }
+
+  for (const envelope of offlineEnvelopes) await read(envelope);
+  const relay = options.offlineOnly ? { items: [], errors: [] } : await collectInboxFromRelays(
+    manifest.relays, keys.signing.privateJwk, keys.signing.publicJwk, { fetchImpl: options.fetchImpl },
+  );
+  for (const item of relay.items) await read(item.envelope, item.envelope_id);
+  return { rows: [...rows.values()], relayEnvelopeIds: [...relayEnvelopeIds], relayErrors: relay.errors, rejected };
+}
+
+/** Converts a collected Spot v2 submission into a signed RosterCore `entry.created` event. */
+export async function spotRowV2ToRosterCreatedEvent(
+  roster: Roster,
+  row: SpotRosterRowV2,
+  actorSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk },
+  options: { initialStatus?: 'pending' | 'active'; hlc?: number } = {},
+): Promise<SignedRosterEvent> {
+  const dedupDigests = await computeDedupDigests(roster.dedup_salt, roster.fields, row.generalValues);
+  return createSignedRosterEvent({
+    rosterId: roster.roster_id,
+    entryId: row.entryId,
+    actorSigning,
+    hlc: options.hlc ?? row.submittedAt * 1000,
+    body: {
+      kind: 'entry.created',
+      trust_level: row.trustLevel,
+      status: options.initialStatus ?? 'pending',
+      reply_target: row.replyTarget,
+      household_id: row.householdId,
+      proxy_by: row.proxyBy,
+      general_values: row.generalValues,
+      restricted_envelopes: row.restrictedEnvelopes,
+      dedup_digests: dedupDigests,
+      vc_attested_fields: row.vcAttestedFields,
+      source_envelope_id: row.envelopeId,
+    },
+  });
+}
+

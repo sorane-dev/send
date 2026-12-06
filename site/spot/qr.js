@@ -2,9 +2,9 @@
 import createQr from './vendor/qrcode.mjs';
 import './vendor/jsQR.js';
 
-export function drawResponseQr(canvas, value) {
+export function drawQrCode(canvas, value, mode = 'Byte') {
   const qr = createQr(0, 'L');
-  qr.addData(value, 'Alphanumeric');
+  qr.addData(value, mode);
   qr.make();
   const modules = qr.getModuleCount();
   const scale = 6;
@@ -21,7 +21,11 @@ export function drawResponseQr(canvas, value) {
   }
 }
 
-export async function readInvitationImage(file) {
+export function drawResponseQr(canvas, value) {
+  drawQrCode(canvas, value, 'Alphanumeric');
+}
+
+async function decodeQrImage(file) {
   if (file.size > 10 * 1024 * 1024) throw new Error('10 MB 以下の画像を選んでください。');
   const bitmap = await createImageBitmap(file);
   try {
@@ -35,9 +39,24 @@ export async function readInvitationImage(file) {
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const result = globalThis.jsQR(pixels.data, pixels.width, pixels.height, { inversionAttempts: 'dontInvert' });
-    if (!result?.data.startsWith('sorane-spot:')) throw new Error('招待 QR を読み取れませんでした。');
-    return result.data;
+    return result?.data ?? '';
   } finally {
     bitmap.close();
   }
+}
+
+export async function readInvitationImage(file) {
+  const data = await decodeQrImage(file);
+  if (!data.startsWith('sorane-spot:') && !data.startsWith('sorane-spot-ref:')) {
+    throw new Error('招待 QR を読み取れませんでした。');
+  }
+  return data;
+}
+
+export async function readResponseQrImage(file) {
+  const data = await decodeQrImage(file);
+  if (!data.startsWith('SPOT1:') && !data.startsWith('sdd1:')) {
+    throw new Error('回答 QR を読み取れませんでした。');
+  }
+  return data;
 }
