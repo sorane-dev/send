@@ -86,7 +86,7 @@ optional profiles independently:
 | **Profile A: Directory** | Public & tenant-scoped blind alias resolution, OIDC/VC binding, TOFU vault | `/aliases/bind`, `/aliases/resolve` |
 | **Profile B: Realtime & Signaling** | Binary COSE WebSocket (DO Hibernation), SSE fallback, Web Push / CloudEvents webhooks, ephemeral WebRTC signaling | `/inbox/stream`, `/inbox/ephemeral`, `/notifications/subscriptions`, `webrtc.*` |
 | **Profile C: eDelivery & Workflow** | 3-layer delivery receipt VCs (submission, relay delivery, recipient verification) & formal review threads | `/receipts/:envelope_id`, `/threads*` |
-| **Profile D: Identity Authz** | OID4VCI issuance & OID4VP (`SD-JWT VC` / `ISO 18013-5 mdoc`) authorization for Pull datasets & Push intake | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp`, `x-delivery-oid4vp` |
+| **Profile D: Identity Authz** | OID4VCI Wallet credential receipt (mdoc) and OID4VP (`SD-JWT VC` / `ISO 18013-5 mdoc`) authorization for Pull datasets & Push intake | `oid4vci.*`, `oid4vp.*`, `submission_policy.require_oid4vp`, `x-delivery-oid4vp` |
 | **Profile E: Agent Delegation & Audit** | Scoped `AgentDelegationCredential` (including `channel:establish`), `seq++` instant revocation, Passkey HITL `ApprovalAttestation`, `OrgOpenAuditEntry` v2 hash chain | `/auth/session` (delegated), `agent.approval.*`, CLI / MCP / Skills |
 
 ### 4. Cross-stack implementations
@@ -121,8 +121,10 @@ optional profiles independently:
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
-- The local OIDF OpenID4VP 1.0 Final / HAIP 1.0 mdoc Verifier plan completed
-  all 7 modules with `3 PASSED` and `4 REVIEW` (screenshots submitted).
+- In the local OIDF HAIP 1.0 suite, Send's OpenID4VCI 1.0 Final mdoc Wallet
+  passed all 23 modules of the wallet-initiated authorization-code plan.
+  The OpenID4VP 1.0 Final mdoc Verifier finished 7 modules with `3 PASSED`
+  and `4 REVIEW` (screenshots submitted).
   [Conformance results and scope](docs/conformance/openid4vc.md).
 - Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android
