@@ -4,7 +4,7 @@
 use crate::storage_credentials::StorageCredentialCipher;
 use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -45,6 +45,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -212,31 +213,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
-    if trust_proxy {
-        if let Some(cf) = headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
+fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool, peer_ip: Option<IpAddr>) -> String {
+    if trust_proxy
+        && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(ip) = xff
+            .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return cf.to_owned();
-        }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(rightmost) = xff.split(',').map(str::trim).rfind(|s| !s.is_empty())
-        {
-            return rightmost.to_owned();
-        }
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return real_ip.to_owned();
-        }
+            .rfind(|s| !s.is_empty())
+            .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+    {
+        return ip.to_string();
     }
-    "direct".to_owned()
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "direct".to_owned())
 }
 
 async fn check_rate_limit(
@@ -299,7 +289,11 @@ async fn api_rate_limit(
     let Some(scope) = api_rate_limit_scope(req.method(), req.uri().path()) else {
         return next.run(req).await;
     };
-    let ip = extract_client_ip(req.headers(), opts.trust_proxy);
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let ip = extract_client_ip(req.headers(), opts.trust_proxy, peer_ip);
     if let Err(mut response) = check_rate_limit(
         &state,
         &limiter,
@@ -7953,13 +7947,17 @@ mod tests {
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert("x-forwarded-for", "203.0.113.5, 10.0.0.1".parse().unwrap());
-        assert_eq!(extract_client_ip(&hdrs, true), "10.0.0.1");
-        assert_eq!(extract_client_ip(&hdrs, false), "direct");
+        let peer: IpAddr = "192.0.2.9".parse().unwrap();
+        assert_eq!(extract_client_ip(&hdrs, true, Some(peer)), "10.0.0.1");
+        assert_eq!(extract_client_ip(&hdrs, false, Some(peer)), "192.0.2.9");
         hdrs.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
-        assert_eq!(extract_client_ip(&hdrs, true), "198.51.100.7");
+        assert_eq!(extract_client_ip(&hdrs, true, Some(peer)), "10.0.0.1");
         let mut real_ip_hdrs = HeaderMap::new();
         real_ip_hdrs.insert("x-real-ip", "198.51.100.8".parse().unwrap());
-        assert_eq!(extract_client_ip(&real_ip_hdrs, true), "198.51.100.8");
+        assert_eq!(
+            extract_client_ip(&real_ip_hdrs, true, Some(peer)),
+            "192.0.2.9"
+        );
 
         assert_eq!(
             next_thread_status(
@@ -8322,14 +8320,20 @@ mod tests {
             "198.51.100.1, 203.0.113.20".parse().unwrap(),
         );
         h.insert("x-real-ip", "203.0.113.30".parse().unwrap());
-        assert_eq!(extract_client_ip(&h, false), "direct");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.10");
+        let peer: IpAddr = "192.0.2.40".parse().unwrap();
+        assert_eq!(extract_client_ip(&h, false, Some(peer)), "192.0.2.40");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "203.0.113.20");
         h.remove("cf-connecting-ip");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.20");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "203.0.113.20");
+        h.insert(
+            "x-forwarded-for",
+            "198.51.100.1, attacker-controlled".parse().unwrap(),
+        );
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "192.0.2.40");
         h.remove("x-forwarded-for");
-        assert_eq!(extract_client_ip(&h, true), "203.0.113.30");
+        assert_eq!(extract_client_ip(&h, true, Some(peer)), "192.0.2.40");
         h.remove("x-real-ip");
-        assert_eq!(extract_client_ip(&h, true), "direct");
+        assert_eq!(extract_client_ip(&h, true, None), "direct");
 
         // 2. Maintenance not configured (503) & attestation disabled (404) & receipt-issuer (200)
         let store_plain = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
@@ -8453,7 +8457,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=short")
-                .header("cf-connecting-ip", "198.51.100.9")
+                .header("x-forwarded-for", "198.51.100.9")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8467,7 +8471,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=valid_nonce_abc1")
-                .header("cf-connecting-ip", "203.0.113.50")
+                .header("x-forwarded-for", "203.0.113.50")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8478,7 +8482,7 @@ mod tests {
             Request::builder()
                 .method("GET")
                 .uri("/api/delivery/v1/attestation?nonce=valid_nonce_abc2")
-                .header("cf-connecting-ip", "203.0.113.50")
+                .header("x-forwarded-for", "203.0.113.50")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8523,7 +8527,7 @@ mod tests {
                 .uri(format!(
                     "/api/delivery/v1/challenge?recipient_bucket={rec_b}"
                 ))
-                .header("x-real-ip", "203.0.113.61")
+                .header("x-forwarded-for", "203.0.113.61")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -8538,7 +8542,7 @@ mod tests {
                 .uri("/api/delivery/v1/submit")
                 .header("content-type", "application/cose")
                 .header("x-delivery-recipient-bucket", rec_b.to_string())
-                .header("cf-connecting-ip", "203.0.113.70")
+                .header("x-forwarded-for", "203.0.113.70")
                 .body(Body::from(b"cose-bytes-1".to_vec()))
                 .unwrap(),
         )
@@ -8551,7 +8555,7 @@ mod tests {
                 .uri("/api/delivery/v1/submit")
                 .header("content-type", "application/cose")
                 .header("x-delivery-recipient-bucket", rec_b.to_string())
-                .header("cf-connecting-ip", "203.0.113.70")
+                .header("x-forwarded-for", "203.0.113.70")
                 .body(Body::from(b"cose-bytes-2".to_vec()))
                 .unwrap(),
         )
@@ -8566,7 +8570,7 @@ mod tests {
                 .method("PUT")
                 .uri(&manifest_path)
                 .header("content-type", "application/json")
-                .header("cf-connecting-ip", "203.0.113.80")
+                .header("x-forwarded-for", "203.0.113.80")
                 .body(Body::from("{"))
                 .unwrap()
         };

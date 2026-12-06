@@ -513,10 +513,14 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("bind TCP port");
-    axum::serve(listener, build_router_with_options(state, router_opts))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("serve axum");
+    axum::serve(
+        listener,
+        build_router_with_options(state, router_opts)
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("serve axum");
 }
 
 #[cfg(test)]
