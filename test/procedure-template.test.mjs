@@ -30,13 +30,16 @@ import {
   loadSpotFormV2,
   prepareSpotResponseV2,
   SPOT_QR_MAX_BYTES,
+  SpotV2AnswerSizeError,
   SpotV2QrCapacityError,
   spotRowV2ToRosterCreatedEvent,
   submitSpotResponseV2,
+  validateSpotResponseV2Values,
 } from '../protocol/spot-intake.js';
 import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
 import { verifySdJwtCredential } from '../worker/vc-verifier.js';
 import { buildGuardedMessages, CloudContextConsentRequiredError } from '../protocol/ai-assistant.js';
+import { answerProcedureQuestion } from '../protocol/procedure-guidance.js';
 
 test('an intake-only Docs draft can drive a signed Spot form and an explicitly attached AI guide', async () => {
   const markdown = String.raw`---
@@ -111,6 +114,11 @@ test('published example rejects mistyped field policies and malformed sections',
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'required: true\n    export_mask: omti')), /Line \d+: intake_fields\[0\].export_mask must be none, partial or omit/);
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('review_fields:\n  - id:', 'review_fields:\n    id:')), /Line \d+: review_fields must be a list/);
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'required: true\n    dedup_key: "false"')), /dedup_key must be true or false/);
+  const badHelp = markdown.replace('    input_help:', '    typo:');
+  const helpLine = badHelp.split('\n').findIndex((line) => line.startsWith('    typo:')) + 3;
+  assert.throws(() => parseProcedureTemplateMarkdown(`\n\n${badHelp}`), new RegExp(`^Error: Line ${helpLine}: Unknown procedure setting: intake_fields\\[0\\].typo$`));
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace(/input_help: .*/, 'input_help: false')), /input_help must have 1 to 160 characters/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('label: 審査メモ', 'label: 審査メモ\n    input_help: 内部向け')), /Unknown procedure setting: review_fields\[0\].input_help/);
 });
 
 test('a valid field count can still exceed the capacity of a signed procedure invitation', async () => {
@@ -130,6 +138,42 @@ test('a valid field count can still exceed the capacity of a signed procedure in
   const shorter = { ...spotFormV2, fields: spotFormV2.fields.slice(0, 10) };
   const signed = await createSpotInvitationV2(shorter, owner);
   assert.ok(signed.invitation.length <= SPOT_QR_MAX_BYTES);
+});
+
+test('signed applicant guidance selects the matching section and gives field-specific help', async () => {
+  const example = readFileSync(new URL('../docs/templates/site-entry.procedure.md', import.meta.url), 'utf8');
+  const template = parseProcedureTemplateMarkdown(example);
+  const owner = await generateSigningKeyPair();
+  const encryption = await generateEncryptionKeyPair();
+  const relay = 'https://send.sorane.dev/api/delivery/v1';
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: owner.privateJwk, rootPublicJwk: owner.publicJwk, seq: 1,
+    encryptionKeys: [{ id: encryption.id, alg: encryption.alg, publicKeyJwk: encryption.publicJwk }],
+    relays: [{ priority: 1, url: relay, provider: 'cloudflare' }],
+  });
+  const { spotFormV2 } = compileProcedureTemplate(template, { ownerAnchorDid: owner.did, relayUrl: relay });
+  const signed = await createSpotInvitationV2(spotFormV2, owner);
+  const loaded = await loadSpotFormV2(signed.invitation, owner.did, async () => Response.json(manifest));
+  const { guidance } = loaded.form.procedure;
+  assert.equal(loaded.formSha256, signed.formSha256);
+  assert.deepEqual(guidance, template.applicant_guide);
+  assert.match(answerProcedureQuestion('締切は？', guidance), /入構予定日の前日/);
+  assert.match(answerProcedureQuestion('必要書類は？', guidance), /修了記録/);
+  assert.match(answerProcedureQuestion('問い合わせ先は？', guidance), /記載されていません/);
+  assert.match(answerProcedureQuestion('この項目の書き方', guidance, loaded.form.fields[2]), /YYYY-MM-DD/);
+  assert.equal(loaded.form.fields[0].input_help, template.intake_fields[0].input_help);
+  assert.match(answerProcedureQuestion('何を書けばいいですか', guidance, loaded.form.fields[0]), /修了記録に記載されている氏名/);
+  assert.ok(loaded.form.fields.every((field) => field.id !== 'staff_note'));
+  assert.throws(() => parseProcedureTemplateMarkdown(example.replace('  deadline:', '  typo:')), /Unknown procedure setting/);
+});
+
+test('answer review and encryption share the UTF-8 size check for general answers', async () => {
+  const fields = ['one', 'two'].map((id) => ({ id, label: id, type: 'textarea', required: true, sensitivity: 'general' }));
+  const values = { one: '入'.repeat(1400), two: '力'.repeat(1400) };
+  assert.throws(() => validateSpotResponseV2Values(fields, values), SpotV2AnswerSizeError);
+  await assert.rejects(prepareSpotResponseV2({ form: { fields, receiverDid: 'did:jwk:test' }, manifest: { subject_did: 'did:jwk:test' } }, values), SpotV2AnswerSizeError);
+  assert.deepEqual(validateSpotResponseV2Values(fields, { ...values, two: '短く修正' }).general,
+    { ...values, two: '短く修正' });
 });
 
 test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec -> Spot intake -> review -> SD-JWT VC selective disclosure -> reinspection revoke', async () => {

@@ -19,6 +19,10 @@ import {
   type RosterFieldType,
 } from './roster.js';
 import type { SpotFormV2 } from './spot-intake.js';
+import {
+  isProcedureFieldHelp, PROCEDURE_FIELD_HELP_LIMIT, PROCEDURE_GUIDANCE_HEADINGS, validateProcedureGuidance,
+  type ProcedureGuidance,
+} from './procedure-guidance.js';
 
 export const PROCEDURE_TEMPLATE_SCHEMA = 'sorane.procedure.template.v1';
 
@@ -52,6 +56,7 @@ export interface ProcedureFieldSpec {
   dedup_key?: boolean;
   export_mask?: RosterExportMask;
   from_id_claim?: string;
+  input_help?: string;
 }
 
 export interface ProcedureWorkflowSpec {
@@ -90,6 +95,7 @@ export interface ParsedProcedureTemplate {
   review_fields: ProcedureFieldSpec[];
   workflow: ProcedureWorkflowSpec;
   credential?: ProcedureCredentialSpec;
+  applicant_guide?: ProcedureGuidance;
   guide_markdown: string;
   guide_sections: Array<{ heading: string; content: string }>;
 }
@@ -218,13 +224,13 @@ function invalidSetting(record: object, key: string, message: string): never {
   throw new Error(line ? `Line ${line}: ${message}` : message);
 }
 
-function tokenizeYaml(src: string): YamlLine[] {
+function tokenizeYaml(src: string, lineOffset: number): YamlLine[] {
   const out: YamlLine[] = [];
   for (const [index, rawLine] of src.split(/\r?\n/).entries()) {
     const noComment = rawLine.replace(/^\s*#.*$/, '');
     if (!noComment.trim()) continue;
     const indent = noComment.length - noComment.trimStart().length;
-    out.push({ indent, text: noComment.trim(), number: index + 2 });
+    out.push({ indent, text: noComment.trim(), number: lineOffset + index + 2 });
   }
   return out;
 }
@@ -337,9 +343,10 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
   return sections;
 }
 
-function normalizeFieldSpec(input: unknown, path: string): ProcedureFieldSpec {
+function normalizeFieldSpec(input: unknown, path: string, applicant = false): ProcedureFieldSpec {
   const raw = procedureMapping(input, path, [
     'id', 'label', 'type', 'options', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
+    ...(applicant ? ['input_help'] : []),
   ]);
   if (typeof raw.id !== 'string' || typeof raw.label !== 'string') {
     throw new Error('Each procedure field needs an id, a label, and valid field settings');
@@ -370,6 +377,10 @@ function normalizeFieldSpec(input: unknown, path: string): ProcedureFieldSpec {
   if (raw.from_id_claim !== undefined && (typeof raw.from_id_claim !== 'string' || !raw.from_id_claim.trim())) {
     throw new Error(`Invalid from_id_claim in field ${raw.id}`);
   }
+  const inputHelp = raw.input_help;
+  if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
+    invalidSetting(raw, 'input_help', `${path}.input_help must have 1 to ${PROCEDURE_FIELD_HELP_LIMIT} characters`);
+  }
   const spec: ProcedureFieldSpec = {
     id: String(raw.id ?? ''),
     label: String(raw.label ?? ''),
@@ -381,6 +392,7 @@ function normalizeFieldSpec(input: unknown, path: string): ProcedureFieldSpec {
     ...(raw.dedup_key ? { dedup_key: true } : {}),
     ...(mask !== undefined ? { export_mask: mask } : {}),
     ...(typeof raw.from_id_claim === 'string' ? { from_id_claim: raw.from_id_claim } : {}),
+    ...(inputHelp !== undefined ? { input_help: inputHelp.trim() } : {}),
   };
   validateRosterFieldDefinition(spec);
   return spec;
@@ -444,19 +456,21 @@ function parseIdentityVerification(raw: unknown): ProcedureIdentityVerification 
 
 /** Parses and validates a `.procedure.md` (YAML frontmatter + Markdown guide) document. */
 export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProcedureTemplate {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(markdownText.trimStart());
+  const trimmed = markdownText.trimStart();
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(trimmed);
   if (!match) {
     throw new Error('Procedure template must start with YAML frontmatter delimited by ---');
   }
   const [, yamlText, guideBody] = match;
-  const lines = tokenizeYaml(yamlText);
+  const lineOffset = markdownText.slice(0, markdownText.length - trimmed.length).match(/\n/g)?.length ?? 0;
+  const lines = tokenizeYaml(yamlText, lineOffset);
   const { value: parsed, nextIdx } = parseYamlBlock(lines, 0, 0);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || nextIdx !== lines.length) {
     throw new Error('Procedure template frontmatter must be a YAML mapping');
   }
   const fm = procedureMapping(parsed, 'procedure', [
     'schema', 'id', 'version', 'title', 'category', 'legal_basis', 'issuer_role',
-    'identity_verification', 'intake_fields', 'review_fields', 'workflow', 'credential',
+    'identity_verification', 'intake_fields', 'review_fields', 'workflow', 'credential', 'applicant_guide',
   ]);
   if (fm.schema !== PROCEDURE_TEMPLATE_SCHEMA) {
     throw new Error(`Unsupported procedure template schema: ${String(fm.schema)}`);
@@ -478,7 +492,7 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   }
   if (!Array.isArray(reviewRaw)) invalidSetting(fm, 'review_fields', 'review_fields must be a list');
 
-  const intakeFields = intakeRaw.map((field, index) => normalizeFieldSpec(field, `intake_fields[${index}]`));
+  const intakeFields = intakeRaw.map((field, index) => normalizeFieldSpec(field, `intake_fields[${index}]`, true));
   const reviewFields = reviewRaw.map((field, index) => normalizeFieldSpec(field, `review_fields[${index}]`));
   const allFieldIds = new Set<string>();
   for (const f of [...intakeFields, ...reviewFields]) {
@@ -546,6 +560,9 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   };
 
   const idVer = parseIdentityVerification(fm.identity_verification);
+  const guidance = fm.applicant_guide === undefined ? undefined : validateProcedureGuidance(
+    procedureMapping(fm.applicant_guide, 'applicant_guide', Object.keys(PROCEDURE_GUIDANCE_HEADINGS)),
+  );
   for (const field of [...intakeFields, ...reviewFields]) {
     if (field.from_id_claim && !idVer?.claims.some((claim) => claim.id === field.from_id_claim)) {
       throw new Error(`Field ${field.id} references an unknown identity claim: ${field.from_id_claim}`);
@@ -579,6 +596,7 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
     ...(typeof fm.legal_basis === 'string' ? { legal_basis: fm.legal_basis } : {}),
     ...(typeof fm.issuer_role === 'string' ? { issuer_role: fm.issuer_role } : {}),
     ...(idVer ? { identity_verification: idVer } : {}),
+    ...(guidance ? { applicant_guide: guidance } : {}),
     intake_fields: intakeFields,
     review_fields: reviewFields,
     workflow,
@@ -719,7 +737,11 @@ export function compileProcedureTemplate(
     rosterId,
     title: template.title,
     relay: options.relayUrl,
-    procedure: { id: template.id, version: template.version },
+    procedure: {
+      id: template.id,
+      version: template.version,
+      ...(template.applicant_guide ? { guidance: template.applicant_guide } : {}),
+    },
     fields: template.intake_fields.map((f) => ({
       id: f.id,
       label: f.label,
@@ -728,6 +750,7 @@ export function compileProcedureTemplate(
       sensitivity: f.sensitivity,
       ...(f.options ? { options: [...f.options] } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
+      ...(f.input_help ? { input_help: f.input_help } : {}),
     })),
     allowReplyChannel: true,
     allowProxy: true,

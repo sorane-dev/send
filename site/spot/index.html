@@ -39,6 +39,35 @@
     </section>
     <section id="response-panel" hidden>
       <h1 id="form-title"></h1>
+      <div id="applicant-guidance"></div>
+      <div id="input-modes" class="response-actions" aria-label="申請の入力方法" hidden>
+        <button class="button secondary" id="mode-chat" type="button" aria-pressed="true">チャットで入力</button>
+        <button class="button secondary" id="mode-form" type="button" aria-pressed="false">フォームで入力</button>
+      </div>
+      <p id="procedure-draft-note" class="hint" hidden>送信を承認する前にページを閉じると、入力中の内容は消えます。</p>
+      <section id="intake-chat" aria-label="申請入力チャット" hidden>
+        <ol id="chat-log" class="intake-chat-log" aria-label="チャット履歴" aria-live="polite" aria-relevant="additions"></ol>
+        <form id="chat-answer" autocomplete="off" novalidate>
+          <p id="chat-progress" class="hint"></p>
+          <p id="chat-prompt" class="chat-message"></p>
+          <div id="chat-field"></div>
+          <div class="response-actions">
+            <button class="button secondary" id="chat-back" type="button">前の項目</button>
+            <button class="button secondary" id="chat-skip" type="button">スキップ</button>
+            <button class="button" id="chat-next" type="submit">次の項目</button>
+          </div>
+        </form>
+        <form id="chat-help" autocomplete="off">
+          <label for="chat-question">申請案内について質問する</label>
+          <div class="response-actions">
+            <button class="button secondary" type="button" data-procedure-question="必要書類は？">必要書類</button>
+            <button class="button secondary" type="button" data-procedure-question="締切は？">締切</button>
+            <button class="button secondary" type="button" data-procedure-question="この項目の書き方は？">この項目の書き方</button>
+          </div>
+          <input id="chat-question" type="text" maxlength="500" required placeholder="例　問い合わせ先はどこですか？">
+          <button class="button secondary" type="submit">案内を調べる</button>
+        </form>
+      </section>
       <form id="response-form" autocomplete="off">
         <div id="fields"></div>
         <button class="button" id="response-next" type="submit">回答を暗号化して送信</button>

@@ -9,6 +9,7 @@ import {
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
   type EndpointManifest,
 } from './delivery-envelope.js';
+import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance } from './procedure-guidance.js';
 import {
   computeDedupDigests, createSignedRosterEvent, sealRestrictedRosterFields,
   validateRosterFieldDefinition, validateRosterValues,
@@ -311,6 +312,12 @@ export class SpotV2QrCapacityError extends Error {
   }
 }
 
+export class SpotV2AnswerSizeError extends Error {
+  constructor() {
+    super('Spot v2 general answers exceed size limit');
+  }
+}
+
 export interface SpotFormV2 {
   schema: typeof INVITE_V2_SCHEMA;
   id: string;
@@ -318,8 +325,8 @@ export interface SpotFormV2 {
   title: string;
   receiverDid: string;
   relay: string;
-  fields: RosterField[];
-  procedure?: { id: string; version: string };
+  fields: Array<RosterField & { input_help?: string }>;
+  procedure?: { id: string; version: string; guidance?: ProcedureGuidance };
   allowReplyChannel?: boolean;
   allowProxy?: boolean;
   allowOid4vp?: boolean;
@@ -391,14 +398,19 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   const ids = new Set<string>();
   const parsedFields = fields.map((f) => {
     const rawField = object(f);
+    const { input_help: inputHelp, ...rosterField } = rawField;
     const normalizedInput: RosterField = {
-      ...(rawField as unknown as RosterField),
+      ...(rosterField as unknown as RosterField),
       required: typeof rawField.required === 'boolean' ? rawField.required : false,
       sensitivity: rawField.sensitivity === 'restricted' ? 'restricted' : 'general',
     };
     const validated = validateRosterFieldDefinition(normalizedInput);
     if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
     ids.add(validated.id);
+    if (inputHelp !== undefined && procedure !== undefined) {
+      if (!isProcedureFieldHelp(inputHelp)) throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
+      return { ...validated, input_help: inputHelp.trim() };
+    }
     return validated;
   });
   let procedureInfo: SpotFormV2['procedure'];
@@ -408,7 +420,8 @@ function parseFormV2(raw: unknown): SpotFormV2 {
       || typeof info.version !== 'string' || !info.version.trim() || info.version.length > 64) {
       throw new Error('Invalid Spot procedure id or version');
     }
-    procedureInfo = { id: info.id, version: info.version };
+    const guidance = info.guidance === undefined ? undefined : validateProcedureGuidance(info.guidance);
+    procedureInfo = { id: info.id, version: info.version, ...(guidance ? { guidance } : {}) };
   }
   return {
     schema,
@@ -436,6 +449,7 @@ function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
       ...(f.options ? { options: f.options } : {}),
       ...(f.required ? { required: true } : {}),
       ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
+      ...(f.input_help ? { input_help: f.input_help } : {}),
     })),
   };
 }
@@ -585,6 +599,14 @@ export async function loadSpotFormV2(
   return { form, formSha256, manifest };
 }
 
+export function validateSpotResponseV2Values(fields: readonly RosterField[], values: Record<string, unknown>) {
+  const normalized = validateRosterValues(fields, values);
+  if (encoder.encode(JSON.stringify(normalized.general)).length > MAX_V2_ANSWER_BYTES) {
+    throw new SpotV2AnswerSizeError();
+  }
+  return normalized;
+}
+
 export async function prepareSpotResponseV2(
   { form, formSha256, manifest }: OpenSpotFormV2,
   values: Record<string, unknown>,
@@ -593,10 +615,7 @@ export async function prepareSpotResponseV2(
   if (manifest.subject_did !== form.receiverDid) {
     throw new Error('Spot v2 manifest does not match the form');
   }
-  const { general, restrictedByRoleGroup } = validateRosterValues(form.fields, values);
-  if (encoder.encode(JSON.stringify(general)).length > MAX_V2_ANSWER_BYTES) {
-    throw new Error('Spot v2 general answers exceed size limit');
-  }
+  const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values);
   if (options.replyTarget && form.allowReplyChannel === false) {
     throw new Error('Reply channel is not enabled for this Spot v2 form');
   }

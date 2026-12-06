@@ -4,8 +4,12 @@ import {
   prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
+import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
-import { checkedFieldAnswer, readFieldControl, renderAnswerSummary, renderFieldControl, renderV2Options } from './form-view.js';
+import {
+  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, renderAnswerSummary,
+  renderApplicantGuidance, renderFieldControl, renderV2Options,
+} from './form-view.js';
 
 const element = (id) => document.getElementById(id);
 const status = element('status');
@@ -19,8 +23,12 @@ let db;
 let state;
 let actionInProgress = false;
 let downloadUrl;
-let draft = { values: {}, options: {} };
+let draft = { values: Object.create(null), options: {} };
 let reviewed = null;
+let inputMode = 'chat';
+let questionIndex = 0;
+let editingFromReview = false;
+const chatFieldPrefix = 'chat-answer-';
 
 function isV2Form(openForm) {
   return openForm?.form?.schema === 'sorane.spot.form.v2';
@@ -33,10 +41,11 @@ function relayFetch(input, options) {
   return fetch(target, { ...options, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
 }
 
-function collectV2FormValues(form) {
-  const values = {};
+function collectV2FormValues(form, validate = true) {
+  const values = Object.create(null);
   for (const field of form.fields) {
-    const value = checkedFieldAnswer(field, readFieldControl(fields, field));
+    const raw = readFieldControl(fields, field);
+    const value = validate ? checkedFieldAnswer(field, raw) : raw;
     if (value !== undefined) values[field.id] = value;
   }
   const householdId = element('opt-household-id')?.value?.trim() || undefined;
@@ -52,20 +61,107 @@ function collectV2FormValues(form) {
 
 function openReview(answers) {
   const form = state.openForm.form;
+  checkApplicantAnswers(form.fields, answers.values);
   draft = answers;
   reviewed = { invitation: state.invitation, ...structuredClone(draft) };
   element('review-procedure').textContent = `${form.title} · 版 ${form.procedure.version}`;
   element('review-recipient').textContent = form.receiverDid;
-  element('review-answers').replaceChildren(renderAnswerSummary(form.fields, reviewed.values, reviewed.options));
+  element('review-answers').replaceChildren(renderAnswerSummary(form.fields, reviewed.values, reviewed.options, (fieldId) => {
+    questionIndex = form.fields.findIndex((field) => field.id === fieldId);
+    reviewed = null;
+    inputMode = 'chat';
+    editingFromReview = true;
+    status.textContent = '回答を修正できます。';
+    render();
+    focusChatField();
+  }));
   status.textContent = '送信先と回答内容を確認し、承認してください。';
   render();
   element('review-title').focus();
 }
 
 function resetDraft() {
-  draft = { values: {}, options: {} };
+  draft = { values: Object.create(null), options: {} };
   reviewed = null;
+  inputMode = 'chat';
+  questionIndex = 0;
+  editingFromReview = false;
   element('review-answers').replaceChildren();
+  element('chat-log').replaceChildren();
+  element('chat-field').replaceChildren();
+  element('chat-help').reset();
+  element('applicant-guidance').replaceChildren();
+  const guidance = renderApplicantGuidance(state?.openForm.form.procedure?.guidance);
+  if (guidance) element('applicant-guidance').append(guidance);
+}
+
+function focusChatField() {
+  element('chat-field').querySelector('input, select, textarea')?.focus();
+}
+
+function renderChatQuestion(form) {
+  const field = form.fields[questionIndex];
+  element('chat-progress').textContent = `${questionIndex + 1} / ${form.fields.length} 項目`;
+  const requirement = field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
+  element('chat-prompt').textContent = `「${field.label}」を教えてください。${requirement}`;
+  element('chat-field').replaceChildren(renderFieldControl(field, true, {
+    prefix: chatFieldPrefix, value: draft.values[field.id], explicitBoolean: true,
+  }));
+  element('chat-back').hidden = questionIndex === 0 || editingFromReview;
+  element('chat-skip').hidden = field.required;
+  element('chat-next').textContent = editingFromReview ? '修正して確認に戻る'
+    : questionIndex === form.fields.length - 1 ? '入力内容を確認' : '次の項目';
+}
+
+function appendChat(text, speaker) {
+  const log = element('chat-log');
+  const item = document.createElement('li');
+  item.className = `chat-message chat-${speaker}`;
+  item.textContent = text;
+  log.append(item);
+  if (log.childElementCount > 10) log.firstElementChild.remove();
+  log.scrollTop = log.scrollHeight;
+}
+
+function storeChatField(field, value) {
+  if (value === undefined) delete draft.values[field.id];
+  else draft.values[field.id] = value;
+}
+
+function activeProcedureForm() {
+  const form = state?.openForm.form;
+  return form?.procedure && !reviewed && !state.pending && !state.sent && !actionInProgress ? form : null;
+}
+
+function proceedFromChat(skip = false) {
+  const form = activeProcedureForm();
+  if (!form) return;
+  const field = form.fields[questionIndex];
+  try {
+    const value = checkedFieldAnswer(field, skip ? undefined : readFieldControl(element('chat-field'), field, chatFieldPrefix));
+    storeChatField(field, value);
+    if (editingFromReview || questionIndex === form.fields.length - 1) {
+      for (const [index, item] of form.fields.entries()) {
+        try {
+          checkedFieldAnswer(item, draft.values[item.id]);
+        } catch (error) {
+          questionIndex = index;
+          throw error;
+        }
+      }
+      openReview(draft);
+    } else {
+      appendChat(`${field.label}　${formatApplicantAnswer(value)}`, 'applicant');
+      questionIndex++;
+      status.textContent = '次の項目を入力してください。';
+      renderChatQuestion(form);
+      focusChatField();
+    }
+  } catch (error) {
+    status.textContent = error.message;
+    if (form.fields[questionIndex] !== field) renderChatQuestion(form);
+    focusChatField();
+  }
 }
 
 function render() {
@@ -76,8 +172,16 @@ function render() {
   const v2 = isV2Form(state.openForm);
   const form = state.openForm.form;
   const editing = !state.pending && !state.sent;
+  const guided = editing && !reviewed && Boolean(form.procedure);
+  const chat = guided && inputMode === 'chat';
   element('form-title').textContent = form.title;
-  responseForm.hidden = !editing || Boolean(reviewed);
+  element('applicant-guidance').hidden = !guided;
+  element('input-modes').hidden = !guided;
+  element('procedure-draft-note').hidden = !guided;
+  element('mode-chat').setAttribute('aria-pressed', String(chat));
+  element('mode-form').setAttribute('aria-pressed', String(guided && !chat));
+  element('intake-chat').hidden = !chat;
+  responseForm.hidden = !editing || Boolean(reviewed) || chat;
   element('response-next').textContent = form.procedure ? '入力内容を確認' : '回答を暗号化して送信';
   element('review-panel').hidden = !editing || !reviewed;
   element('queued-panel').hidden = !state.pending && !state.sent;
@@ -101,7 +205,9 @@ function render() {
     downloadUrl = undefined;
     element('download').removeAttribute('href');
     qrPanel.hidden = true;
-    if (editing && !reviewed) {
+    if (chat) {
+      renderChatQuestion(form);
+    } else if (!responseForm.hidden) {
       const nodes = form.fields.map((field) => renderFieldControl(field, v2, {
         value: draft.values[field.id], explicitBoolean: Boolean(form.procedure),
       }));
@@ -124,11 +230,10 @@ async function sendPending() {
   if (!pending) { render(); return; }
   status.textContent = '送信しています…';
   try {
-    if (isV2Form(state.openForm)) {
-      await submitSpotResponseV2(state.openForm, pending, relayFetch);
-    } else {
-      await submitSpotResponse(state.openForm, pending, relayFetch);
-    }
+    const result = isV2Form(state.openForm)
+      ? await submitSpotResponseV2(state.openForm, pending, relayFetch)
+      : await submitSpotResponse(state.openForm, pending, relayFetch);
+    if (!result.succeeded.length) throw new Error('The relay did not accept the response');
   } catch {
     status.textContent = '送信できませんでした。回答は保存されています。接続を確認して再試行できます。';
     return;
@@ -280,25 +385,83 @@ responseForm.addEventListener('submit', (event) => {
   try {
     answers = isV2Form(state.openForm)
       ? collectV2FormValues(state.openForm.form) : Object.fromEntries(new FormData(responseForm));
+    if (state.openForm.form.procedure) {
+      openReview(answers);
+      return;
+    }
   } catch (error) {
     status.textContent = error.message;
     return;
   }
-  if (state.openForm.form.procedure) openReview(answers);
-  else void act(() => encryptAndSend(answers), '回答を暗号化できませんでした。入力内容を確認してください。');
+  void act(() => encryptAndSend(answers), '回答を暗号化できませんでした。入力内容を確認してください。');
 });
 
 element('review-edit').addEventListener('click', () => {
   reviewed = null;
+  editingFromReview = false;
   status.textContent = '回答を修正できます。';
   render();
-  fields.querySelector('input, textarea, select')?.focus();
+  if (inputMode === 'chat') focusChatField();
+  else fields.querySelector('input, textarea, select')?.focus();
 });
 
 element('review-approve').addEventListener('click', () => {
   const approval = reviewed;
   if (!approval || state?.invitation !== approval.invitation || state.pending || state.sent) return;
   void act(() => encryptAndSend(approval, approval.invitation), '暗号化送信を開始できませんでした。回答内容を確認してください。');
+});
+
+element('mode-form').addEventListener('click', () => {
+  const form = activeProcedureForm();
+  if (!form || inputMode === 'form') return;
+  const field = form.fields[questionIndex];
+  storeChatField(field, readFieldControl(element('chat-field'), field, chatFieldPrefix));
+  inputMode = 'form';
+  editingFromReview = false;
+  render();
+  fields.querySelector('input, textarea, select')?.focus();
+});
+
+element('mode-chat').addEventListener('click', () => {
+  const form = activeProcedureForm();
+  if (!form || inputMode === 'chat') return;
+  draft = collectV2FormValues(form, false);
+  inputMode = 'chat';
+  render();
+  focusChatField();
+});
+
+element('chat-answer').addEventListener('submit', (event) => {
+  event.preventDefault();
+  proceedFromChat();
+});
+element('chat-skip').addEventListener('click', () => proceedFromChat(true));
+element('chat-back').addEventListener('click', () => {
+  const form = activeProcedureForm();
+  if (!form || questionIndex === 0) return;
+  const field = form.fields[questionIndex];
+  storeChatField(field, readFieldControl(element('chat-field'), field, chatFieldPrefix));
+  questionIndex--;
+  renderChatQuestion(form);
+  focusChatField();
+});
+
+function askAboutProcedure(question) {
+  const form = activeProcedureForm();
+  if (!form || !question) return;
+  appendChat(question, 'applicant');
+  appendChat(answerProcedureQuestion(question, form.procedure.guidance, form.fields[questionIndex]), 'guide');
+}
+
+element('chat-help').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const question = element('chat-question');
+  askAboutProcedure(question.value.trim());
+  question.value = '';
+});
+element('chat-help').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-procedure-question]');
+  if (button) askAboutProcedure(button.dataset.procedureQuestion);
 });
 
 element('show-qr').addEventListener('click', () => {
@@ -329,6 +492,7 @@ window.addEventListener('online', retry);
 try {
   db = await openSpotStorage();
   state = await spotState(db);
+  resetDraft();
   render();
   status.textContent = state ? '保存済みの帳票を開きました。' : '主催者から受け取った招待を入力してください。';
   if ('serviceWorker' in navigator) {

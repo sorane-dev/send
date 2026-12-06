@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { validateRosterFieldValue } from '../app/protocol/roster.js';
+import { PROCEDURE_GUIDANCE_HEADINGS } from '../app/protocol/procedure-guidance.js';
+import { SpotV2AnswerSizeError, validateSpotResponseV2Values } from '../app/protocol/spot-intake.js';
 
 export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false } = {}) {
   const type = isV2 ? field.type : 'textarea';
   const row = document.createElement('div');
   const id = prefix + field.id;
+  const help = isV2 && field.input_help ? document.createElement('p') : null;
+  if (help) {
+    help.id = `${id}-help`;
+    help.className = 'hint';
+    help.textContent = field.input_help;
+  }
 
   const badge = isV2 && field.sensitivity === 'restricted'
     ? Object.assign(document.createElement('span'), {
@@ -35,6 +43,10 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
     legend.textContent = field.label + (field.required ? '（必須）' : '');
     if (badge) legend.append(badge);
     fieldset.append(legend);
+    if (help) {
+      fieldset.setAttribute('aria-describedby', help.id);
+      fieldset.append(help);
+    }
     for (const opt of field.options || []) {
       const optLabel = document.createElement('label');
       optLabel.className = 'check-row';
@@ -85,7 +97,12 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
   input.required = !!field.required;
   input.spellcheck = false;
   if (value !== undefined) input.value = String(value);
-  row.append(label, input);
+  row.append(label);
+  if (help) {
+    input.setAttribute('aria-describedby', help.id);
+    row.append(help);
+  }
+  row.append(input);
   return row;
 }
 
@@ -113,6 +130,17 @@ export function checkedFieldAnswer(field, value) {
       throw new Error(`「${field.label}」を入力してください。`);
     }
     throw new Error(`「${field.label}」の入力形式を確認してください。`);
+  }
+}
+
+export function checkApplicantAnswers(fields, values) {
+  try {
+    validateSpotResponseV2Values(fields, values);
+  } catch (error) {
+    if (error instanceof SpotV2AnswerSizeError) {
+      throw new Error('回答の合計が長すぎます。前の項目に戻るかフォーム入力に切り替え、文章を短くしてください。');
+    }
+    throw error;
   }
 }
 
@@ -190,11 +218,30 @@ export function renderAnswerSummary(fields, values, options = {}, editField) {
     }
     list.append(row);
   };
-  for (const field of fields) add(field.label, values[field.id], field.id);
+  for (const field of fields) add(field.label, Object.hasOwn(values, field.id) ? values[field.id] : undefined, field.id);
   if (options.householdId) add('世帯・グループ ID', options.householdId);
   if (options.proxyBy) add('代理登録の続柄・担当', options.proxyBy.relation);
   if (options.replyTarget) add('返信先 DID', options.replyTarget.did);
   return list;
+}
+
+export function renderApplicantGuidance(guidance) {
+  if (!guidance || !Object.keys(guidance).length) return null;
+  const details = document.createElement('details');
+  details.className = 'applicant-guide';
+  const heading = document.createElement('summary');
+  heading.textContent = '主催者からの申請案内';
+  const list = document.createElement('dl');
+  for (const [key, title] of Object.entries(PROCEDURE_GUIDANCE_HEADINGS)) {
+    if (!guidance[key]) continue;
+    const term = document.createElement('dt');
+    term.textContent = title;
+    const item = document.createElement('dd');
+    item.textContent = guidance[key];
+    list.append(term, item);
+  }
+  details.append(heading, list);
+  return details;
 }
 
 export function renderApplicantPreview(form) {
@@ -216,11 +263,15 @@ export function renderApplicantPreview(form) {
     try {
       const values = Object.fromEntries(form.fields.map((field) =>
         [field.id, checkedFieldAnswer(field, readFieldControl(fields, field, prefix))]));
+      checkApplicantAnswers(form.fields, values);
       result.replaceChildren(renderAnswerSummary(form.fields, values));
     } catch (error) {
       result.textContent = error.message;
     }
   });
-  preview.append(heading, fields, button, result);
+  preview.append(heading);
+  const guidance = renderApplicantGuidance(form.procedure?.guidance);
+  if (guidance) preview.append(guidance);
+  preview.append(fields, button, result);
   return preview;
 }

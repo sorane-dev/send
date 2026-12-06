@@ -5,8 +5,9 @@
 ## 原本から受付を作る
 
 1. soraneDocs で対象シートを開き、「フォーム入力支援」の「申請テンプレートの下書きを作成」を選びます。
-2. 原本と照合して、申請者の欄を `intake_fields`、審査担当の欄を `review_fields` に置きます。欄の抜け、記入例、必須条件、選択肢を確認します。
-3. 編集した `.procedure.md` を soraneSend の名簿画面で選び、プレビューを確認して台帳に登録します。受付できるテンプレートでは Spot 招待を発行し、回答を台帳に回収できます。
+2. 原本と照合して、申請者の欄を `intake_fields`、審査担当の欄を `review_fields` に置きます。欄の抜け、必須条件、選択肢を確認し、記入例や入力時の注意を `input_help` に書きます。
+3. 編集した `.procedure.md` を soraneSend の名簿画面で選び、「申請者として試す」で入力欄と確認画面を確認して台帳に登録します。受付できるテンプレートでは Spot 招待を発行し、回答を台帳に回収できます。
+4. 申請者はチャットで一項目ずつ回答し、書き方や主催者からの案内について質問できます。一覧形式のフォームにも切り替えられます。確認画面で送信先と回答を見直し、自分で「内容を承認して暗号化送信」を押します。確認中に修正すると、改めて承認画面に戻ります。送信を承認する前の回答は、開いているページ内に保持します。
 
 ## ファイルの書式
 
@@ -17,13 +18,16 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 | `schema` | `sorane.procedure.template.v1`。必須。 |
 | `id` | 手続き ID。必須。半角英数字と `_`、`-` の1〜64文字。 |
 | `title` | 申請名。必須。Web の上限は120文字。 |
-| `version` | 版。既定値は `"1.0.0"`。改版時は既存の `id` を保ち、版を更新します。Send は新しい版を別台帳として登録します。旧招待は旧版の台帳に紐づきます。 |
+| `version` | 64文字までの文字列。既定値は `"1.0.0"`。改版時は既存の `id` を保ち、版を更新します。Send は新しい版を別台帳として登録します。旧招待は旧版の台帳に紐づきます。 |
 | `intake_fields` | 申請者が記入する項目のリスト。1件以上。Web は最大24件かつ署名済み招待が QR コード1枚に収まる範囲。 |
 | `review_fields` | 審査担当の項目のリスト。省略時は空。申請者の Spot 帳票から除外します。 |
 | `category`、`legal_basis`、`issuer_role` | 任意の分類、根拠、発行担当のメタデータ。 |
+| `applicant_guide` | Spot の招待に含める公開案内。`overview`、`documents`、`deadline`、`contact` を任意で指定。各項目240文字まで。 |
 | `identity_verification`、`workflow`、`credential` | 本人確認、手順、証明書を定義する拡張設定。下記参照。 |
 
 設定を読み込めることと、その設定で Web 招待を発行できることは別の判定です。本人確認や限定閲覧の受付条件を含む手続きは、現在の Web では定義の登録と確認まで利用できます。Web から届いた回答の初期状態は自己申告・審査待ちです。
+
+`applicant_guide` は署名付き招待の公開情報です。申請者全員に示す案内を記入してください。Spot のチャットはこの案内から該当する節を選び、記載がない事項は主催者への確認を案内します。チャットの回答・質問はページ内で扱います。Markdown 本文は登録者側の申請案内と AI Hub で使います。
 
 ### 項目の設定
 
@@ -33,12 +37,17 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 | `type` | `text`（既定）、`textarea`、`select`、`multiselect`、`boolean`、`number`、`date`。日付は `YYYY-MM-DD`。 |
 | `options` | `select` と `multiselect` の選択肢。空欄や重複を含まない文字列の一覧。 |
 | `required` | `true` または `false`。省略時は `false`。 |
+| `input_help` | 受付項目だけに指定できる公開の補足。160文字まで。チャットとフォームの入力欄に表示し、チャットで書き方を尋ねたときにも使います。 |
 | `sensitivity`、`allowed_roles` | `general`（既定）または `restricted`。限定閲覧の項目にはロール名の一覧が必要です。 |
 | `export_mask` | マスク付き CSV で `none` はそのまま出力、`partial` は部分マスク、`omit` は列を省略。 |
 | `dedup_key`、`from_id_claim` | 重複照合の対象かを示す真偽値と、本人確認の `claims` に定義した ID への参照。 |
 
 ## 本人確認・審査・証明書の設計例
 
-`identity_verification` には `required`、`require_identity_match`、`accepted_documents`、`statutory_basis` と `claims` を記述できます。`workflow` には初期状態、証明書を発行できる状態、自動失効対象の状態、発行時の人による確認、再審査時の扱いを記述できます。`credential` には `template_id`、発行形式、`validity_days`、形式別のメタデータと `claims` を記述します。claim の `source_field` は定義済みの申請項目か審査項目を指します。
+| 節 | 設定と既定値 |
+| --- | --- |
+| `identity_verification` | `required` と `require_identity_match` は真偽値で、既定値は `false`。`accepted_documents` は文書名の一覧です。`statutory_basis` を指定する場合は `law` と `purpose` を記載します。`claims` は `id`、`doctype`、`namespace`、`element` と任意の真偽値 `required` を持つ項目の一覧です。 |
+| `workflow` | `initial_status` は `pending`（既定）または `active`。Web の申請受付は常に `pending` で作成します。`issue_allowed_statuses` は既定で `[active]`、`auto_revoke_on_statuses` は既定で `[checked_out, removed]`。状態一覧では `pending`、`active`、`temporarily_away`、`checked_out`、`removed` を使います。`require_hitl_for_issue` と `allow_reinspection_supersede` の既定値は `true`。 |
+| `credential` | `template_id` と `claims` は必須。`formats` は `mso_mdoc` または `dc+sd-jwt` の一覧で、既定値は両形式。`validity_days` は正の整数で、既定値は365日。`mdoc` に `doctype` と `namespace`、`sd_jwt` に `vct` を記載します。各 claim には一意の `name`、定義済み項目を指す `source_field`、任意の真偽値 `selective_disclosure`（既定値 `true`）を指定します。 |
 
 [罹災証明書の参照例](templates/risai-shomei.procedure.md) は、本人確認・内部審査・証明書発行を含む定義とコンパイラ出力を確認するための例です。写真添付や実際の本人確認を試す場合は、それらに対応する受付環境が別途必要です。Web 受付の試用には入構申請の例を使ってください。
