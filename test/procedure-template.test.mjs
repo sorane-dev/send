@@ -104,6 +104,15 @@ test('procedure import rejects unsupported or misspelled identity and role setti
   assert.equal(parseProcedureTemplateMarkdown(markdown).identity_verification.required, true);
 });
 
+test('published example rejects mistyped field policies and malformed sections', () => {
+  const markdown = readFileSync(new URL('../docs/templates/site-entry.procedure.md', import.meta.url), 'utf8');
+  assert.equal(parseProcedureTemplateMarkdown(markdown).intake_fields.length, 4);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'requred: true')), /Line \d+: Unknown procedure setting: intake_fields\[0\].requred/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'required: true\n    export_mask: omti')), /Line \d+: intake_fields\[0\].export_mask must be none, partial or omit/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('review_fields:\n  - id:', 'review_fields:\n    id:')), /Line \d+: review_fields must be a list/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'required: true\n    dedup_key: "false"')), /dedup_key must be true or false/);
+});
+
 test('a valid field count can still exceed the capacity of a signed procedure invitation', async () => {
   const frontmatter = [
     '---', 'schema: sorane.procedure.template.v1', 'id: household-form', 'title: 世帯員調査票', 'intake_fields:',
