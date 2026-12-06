@@ -120,7 +120,9 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   }
 
   function intakeBlock(template) {
-    if (template.identity_verification?.required || template.identity_verification?.require_identity_match) {
+    const identity = template.identity_verification;
+    if (identity?.required || identity?.require_identity_match || identity?.claims?.some((claim) => claim.required)
+      || template.intake_fields.some((field) => field.from_id_claim)) {
       return 'この手続きでは本人確認が必須です。Web 受付の本人確認が利用可能になるまで招待は発行できません。';
     }
     if (template.intake_fields.some((field) => field.sensitivity === 'restricted')) {
@@ -604,9 +606,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       toast('先にアカウントを作成・復号してください', 'err');
       return;
     }
+    const definition = intakeDefinition(rec, state.identity);
     if (!rec.invitation) {
       const inv = await createSpotInvitationV2(
-        intakeDefinition(rec, state.identity),
+        definition,
         state.identity.signing,
       );
       rec.invitation = inv;
@@ -629,9 +632,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
     for (const row of collected.rows) {
       if (existingEnvelopeIds.has(row.envelopeId)) continue;
-      const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, state.identity.signing, {
-        initialStatus: rec.procedure?.template.workflow.initial_status ?? 'pending',
-      });
+      const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, state.identity.signing);
       const dups = findDuplicateCandidates(existingEntries, ev.body.dedup_digests || []);
       if (dups.length > 0) {
         pendingDuplicates.push({

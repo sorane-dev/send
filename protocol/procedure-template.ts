@@ -334,6 +334,14 @@ function normalizeFieldSpec(raw: Record<string, unknown>): ProcedureFieldSpec {
     || (raw.sensitivity !== undefined && raw.sensitivity !== 'general' && raw.sensitivity !== 'restricted')) {
     throw new Error('Each procedure field needs an id, a label, and valid field settings');
   }
+  const roles = raw.allowed_roles;
+  if (roles !== undefined && (raw.sensitivity !== 'restricted' || !Array.isArray(roles)
+    || roles.some((role) => typeof role !== 'string' || !role.trim()))) {
+    throw new Error(`Field ${raw.id} requires a list of allowed_roles with restricted sensitivity`);
+  }
+  if (raw.from_id_claim !== undefined && (typeof raw.from_id_claim !== 'string' || !raw.from_id_claim.trim())) {
+    throw new Error(`Invalid from_id_claim in field ${raw.id}`);
+  }
   const spec: ProcedureFieldSpec = {
     id: String(raw.id ?? ''),
     label: String(raw.label ?? ''),
@@ -341,13 +349,69 @@ function normalizeFieldSpec(raw: Record<string, unknown>): ProcedureFieldSpec {
     required: Boolean(raw.required ?? false),
     sensitivity: raw.sensitivity === 'restricted' ? 'restricted' : 'general',
     ...(Array.isArray(raw.options) ? { options: raw.options.map(String) } : {}),
-    ...(Array.isArray(raw.allowed_roles) ? { allowed_roles: raw.allowed_roles.map(String) } : {}),
+    ...(Array.isArray(roles) ? { allowed_roles: roles } : {}),
     ...(raw.dedup_key ? { dedup_key: true } : {}),
     ...(typeof raw.export_mask === 'string' ? { export_mask: raw.export_mask as RosterExportMask } : {}),
     ...(typeof raw.from_id_claim === 'string' ? { from_id_claim: raw.from_id_claim } : {}),
   };
   validateRosterFieldDefinition(spec);
   return spec;
+}
+
+function procedureMapping(raw: unknown, path: string, keys: readonly string[]): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`${path} must be a YAML mapping`);
+  for (const key of Object.keys(raw)) {
+    if (!keys.includes(key)) throw new Error(`Unknown procedure setting: ${path}.${key}`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function procedureBoolean(raw: unknown, path: string): boolean {
+  if (raw === undefined) return false;
+  if (typeof raw !== 'boolean') throw new Error(`${path} must be true or false`);
+  return raw;
+}
+
+function parseIdentityVerification(raw: unknown): ProcedureIdentityVerification | undefined {
+  if (raw === undefined) return undefined;
+  const path = 'identity_verification';
+  const spec = procedureMapping(raw, path, ['required', 'accepted_documents', 'require_identity_match', 'statutory_basis', 'claims']);
+  const documents = spec.accepted_documents === undefined ? [] : spec.accepted_documents;
+  if (!Array.isArray(documents) || documents.some((document) => typeof document !== 'string' || !document.trim())) {
+    throw new Error(`${path}.accepted_documents must be a list of names`);
+  }
+  const claimList = spec.claims === undefined ? [] : spec.claims;
+  if (!Array.isArray(claimList)) throw new Error(`${path}.claims must be a list of claims`);
+  const ids = new Set<string>();
+  const claims = claimList.map((item) => {
+    const claimPath = `${path}.claims`;
+    const { id, doctype, namespace, element, required } = procedureMapping(
+      item, claimPath, ['id', 'doctype', 'namespace', 'element', 'required'],
+    );
+    if (typeof id !== 'string' || !id.trim() || ids.has(id)
+      || typeof doctype !== 'string' || !doctype.trim()
+      || typeof namespace !== 'string' || !namespace.trim()
+      || typeof element !== 'string' || !element.trim()) {
+      throw new Error(`${claimPath} requires unique ids and nonempty doctype, namespace and element`);
+    }
+    ids.add(id);
+    return { id, doctype, namespace, element, required: procedureBoolean(required, `${claimPath}.${id}.required`) };
+  });
+  let statutoryBasis: ProcedureIdentityVerification['statutory_basis'];
+  if (spec.statutory_basis !== undefined) {
+    const { law, purpose } = procedureMapping(spec.statutory_basis, `${path}.statutory_basis`, ['law', 'purpose']);
+    if (typeof law !== 'string' || !law.trim() || typeof purpose !== 'string' || !purpose.trim()) {
+      throw new Error(`${path}.statutory_basis requires law and purpose`);
+    }
+    statutoryBasis = { law, purpose };
+  }
+  return {
+    required: procedureBoolean(spec.required, `${path}.required`),
+    accepted_documents: documents,
+    require_identity_match: procedureBoolean(spec.require_identity_match, `${path}.require_identity_match`),
+    ...(statutoryBasis ? { statutory_basis: statutoryBasis } : {}),
+    claims,
+  };
 }
 
 /** Parses and validates a `.procedure.md` (YAML frontmatter + Markdown guide) document. */
@@ -362,7 +426,10 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || nextIdx !== lines.length) {
     throw new Error('Procedure template frontmatter must be a YAML mapping');
   }
-  const fm = parsed as Record<string, unknown>;
+  const fm = procedureMapping(parsed, 'procedure', [
+    'schema', 'id', 'version', 'title', 'category', 'legal_basis', 'issuer_role',
+    'identity_verification', 'intake_fields', 'review_fields', 'workflow', 'credential',
+  ]);
   if (fm.schema !== PROCEDURE_TEMPLATE_SCHEMA) {
     throw new Error(`Unsupported procedure template schema: ${String(fm.schema)}`);
   }
@@ -415,31 +482,11 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
     allow_reinspection_supersede: wfRaw.allow_reinspection_supersede !== false,
   };
 
-  let idVer: ProcedureIdentityVerification | undefined;
-  if (fm.identity_verification && typeof fm.identity_verification === 'object') {
-    const iv = fm.identity_verification as Record<string, unknown>;
-    const idClaims = Array.isArray(iv.claims)
-      ? (iv.claims as Record<string, unknown>[]).map((c) => ({
-          id: String(c.id ?? ''),
-          doctype: String(c.doctype ?? ''),
-          namespace: String(c.namespace ?? ''),
-          element: String(c.element ?? ''),
-          required: Boolean(c.required ?? false),
-        }))
-      : [];
-    const sb = iv.statutory_basis && typeof iv.statutory_basis === 'object'
-      ? {
-          law: String((iv.statutory_basis as Record<string, unknown>).law ?? ''),
-          purpose: String((iv.statutory_basis as Record<string, unknown>).purpose ?? ''),
-        }
-      : undefined;
-    idVer = {
-      required: Boolean(iv.required ?? false),
-      accepted_documents: Array.isArray(iv.accepted_documents) ? iv.accepted_documents.map(String) : [],
-      require_identity_match: Boolean(iv.require_identity_match ?? false),
-      ...(sb ? { statutory_basis: sb } : {}),
-      claims: idClaims,
-    };
+  const idVer = parseIdentityVerification(fm.identity_verification);
+  for (const field of [...intakeFields, ...reviewFields]) {
+    if (field.from_id_claim && !idVer?.claims.some((claim) => claim.id === field.from_id_claim)) {
+      throw new Error(`Field ${field.id} references an unknown identity claim: ${field.from_id_claim}`);
+    }
   }
 
   const formats: Array<'mso_mdoc' | 'dc+sd-jwt'> = Array.isArray(credRaw.formats)

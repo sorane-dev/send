@@ -698,11 +698,6 @@ export async function collectSpotRosterV2(
         }
       }
 
-      const vcAttestedFields = Array.isArray(payload.vc_attested_fields)
-        ? payload.vc_attested_fields.filter((f): f is string => typeof f === 'string')
-        : [];
-      const trustLevel: RosterTrustLevel = vcAttestedFields.length > 0 ? 'vc_attested' : 'self_asserted';
-
       rows.set(opened.envelopeId, {
         envelopeId: opened.envelopeId,
         entryId: payload.entry_id,
@@ -711,8 +706,9 @@ export async function collectSpotRosterV2(
         replyTarget: payload.reply_target as ReplyTarget | undefined,
         householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
         proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
-        trustLevel,
-        vcAttestedFields,
+        // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
+        trustLevel: 'self_asserted',
+        vcAttestedFields: [],
         submittedAt,
       });
       if (relayId !== undefined) relayEnvelopeIds.add(relayId);

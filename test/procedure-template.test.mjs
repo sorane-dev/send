@@ -90,7 +90,19 @@ workflow:
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('required: true', 'required: "true"')), /valid field settings/);
 });
 
-test('Declarative Procedure Template (risai-shomei.procedure.md): AI guide -> OID4VP -> Spot intake -> review -> SD-JWT VC selective disclosure -> reinspection revoke', async () => {
+test('procedure import rejects unsupported or misspelled identity and role settings', () => {
+  const markdown = readFileSync(new URL('../docs/templates/risai-shomei.procedure.md', import.meta.url), 'utf8');
+  const withIdentity = (replacement) => markdown.replace(/identity_verification:\n[\s\S]*?(?=\nintake_fields:)/, replacement);
+  assert.throws(() => parseProcedureTemplateMarkdown(withIdentity('identity_verification: { required: true }')), /identity_verification must be a YAML mapping/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('identity_verification:', 'identity-verification:')), /Unknown procedure setting/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('  required: true', '  requred: true')), /Unknown procedure setting/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('  required: true', '  required: "true"')), /identity_verification.required must be true or false/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('from_id_claim: full_name', 'from_id_claim: unknown')), /unknown identity claim/);
+  assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('    sensitivity: restricted\n', '')), /allowed_roles with restricted sensitivity/);
+  assert.equal(parseProcedureTemplateMarkdown(markdown).identity_verification.required, true);
+});
+
+test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec -> Spot intake -> review -> SD-JWT VC selective disclosure -> reinspection revoke', async () => {
   const relay = 'https://municipality.example/api/delivery/v1';
   const store = createMemoryDeliveryRelayStore();
   const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), store);
@@ -145,7 +157,7 @@ test('Declarative Procedure Template (risai-shomei.procedure.md): AI guide -> OI
   assert.equal(compiled.vcSchemas.sd_jwt?.vct, 'https://send.sorane.dev/vct/disaster-certificate/v1');
   assert.equal(compiled.vcSchemas.sd_jwt?.json_schema.properties.damage_level.enum.length, 6);
 
-  // 2. Citizen submits Spot v2 intake with ID-attested claims + inspector-restricted notes
+  // 2. Citizen submits a self-declared Spot response with inspector-restricted notes
   const inv = await createSpotInvitationV2(compiled.spotFormV2, municipality);
   assert.equal(inv.mode, 'inline');
   const openForm = await loadSpotFormV2(inv.invitation, municipality.did, relayFetch);
@@ -178,7 +190,8 @@ test('Declarative Procedure Template (risai-shomei.procedure.md): AI guide -> OI
   );
   assert.equal(collected.rows.length, 1);
   const row = collected.rows[0];
-  assert.equal(row.trustLevel, 'vc_attested');
+  assert.equal(row.trustLevel, 'self_asserted');
+  assert.deepEqual(row.vcAttestedFields, []);
 
   // Inspector decrypts damage_inspector restricted notes (general staff cannot)
   await assert.rejects(
