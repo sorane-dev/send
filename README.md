@@ -217,7 +217,9 @@ data require a separate cutover.
 
 Build the product and developer pages with `npm run build:site`. The build
 renders the API reference from the checked-in OpenAPI and publishes both
-schema files alongside it. The published OpenAPI points to the local relay.
+schema files alongside it. The [API catalog](https://send.sorane.dev/.well-known/api-catalog)
+links to the OpenAPI (public evaluation and local endpoints), protocol schema,
+and developer guides.
 To deploy the site to the configured Cloudflare account,
 build the site and use `npx wrangler deploy` with the `send-relay-blobs` bucket
 available.

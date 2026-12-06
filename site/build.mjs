@@ -11,7 +11,34 @@ const evaluationNotice = `<p class="evaluation">公開評価サービスです�
 const noticeEn = `<p class="evaluation">This public evaluation service is for synthetic data and test keys. <a href="${validationStatus}">Validation status</a></p>`;
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
+const siteOrigin = 'https://send.sorane.dev';
+const evaluationBase = siteOrigin + base;
 const localBase = 'http://localhost:8080' + base;
+const apiCatalogPath = '/.well-known/api-catalog';
+const apiCatalogProfile = 'https://www.rfc-editor.org/info/rfc9727';
+const openapiPath = '/developers/spec/delivery-relay-v1.openapi.json';
+const protocolSchemaPath = '/developers/spec/delivery-protocol-v2.schema.json';
+const quickstartSource = `${repository}/blob/main/examples/quickstart.mjs`;
+const apiCatalog = {
+  linkset: [{
+    anchor: evaluationBase,
+    'service-desc': [{ href: siteOrigin + openapiPath, type: 'application/json' }],
+    'service-doc': [{ href: siteOrigin + '/developers/', hreflang: ['en'] },
+      { href: siteOrigin + '/ja/developers/', hreflang: ['ja'] }],
+    'service-meta': [{ href: siteOrigin + protocolSchemaPath, type: 'application/schema+json' }],
+  }],
+};
+const llms = `# soraneSend
+
+> An evaluation service for encrypted document and message delivery. Use synthetic data and test keys.
+
+- [API catalog](${siteOrigin}${apiCatalogPath}): discover the relay API, developer guides, and protocol schema.
+- [OpenAPI](${siteOrigin}${openapiPath}): request and response contracts for the public evaluation and local relays.
+- [Developer quickstart](${siteOrigin}/developers/): run a local relay, deliver a document, and acknowledge receipt.
+- [開発者ガイド](${siteOrigin}/ja/developers/): 合成文書で送受信と受領確認を試す。
+- [Runnable JavaScript example](${quickstartSource})
+- [Agent delegation and MCP](${repository}/blob/main/docs/design/agent-delegation-and-mcp.md): set up a scoped agent.
+`;
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
@@ -30,6 +57,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="${escape(description)}">
   <title>${escape(title)}</title>
+  <link rel="api-catalog" href="${apiCatalogPath}">
   <link rel="icon" href="/assets/sorane-send.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/site.css">
 </head>
@@ -156,13 +184,13 @@ npm start</code></pre>
           <li>文書を暗号化し、リレー経由で受信者の Inbox に届けます。</li>
           <li>受信者の鍵で Inbox を取得し、文書を復号して受領を通知します。</li>
         </ol>
-        <p><a href="${repository}/blob/main/examples/quickstart.mjs">サンプルコードを読む</a></p>
+        <p><a href="${quickstartSource}">サンプルコードを読む</a></p>
       </section>
       <section>
         <h2>アプリから接続する</h2>
-        <p>公開評価用リレーのベース URL は <code>https://send.sorane.dev${base}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
+        <p>公開評価用リレーのベース URL は <code>${evaluationBase}</code>、ローカルリレーは <code>${localBase}</code> です。接続先はアプリの設定か、宛先の署名付き Manifest で指定します。</p>
         <p>Inbox・Blob 取得や受領確認では鍵の所有証明（<code>GET /challenge</code> → <code>COSE_Sign1</code> 署名、大容量 PQC 署名や Profile E 委任セッションは <code>POST /auth/session</code> で短命 Bearer トークン交換）が必要です。</p>
-        <p><a href="/developers/phase4/">統合ガイド（外部プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a></p>
+        <p><a href="/developers/phase4/">統合ガイド（外部プロジェクト向け実装仕様）へ</a> · <a href="/developers/reference/">API リファレンスへ</a> · <a href="${apiCatalogPath}">API カタログ</a></p>
       </section>
       <section>
         <h2>リレーを運用する</h2>
@@ -373,7 +401,7 @@ const reference = page('API リファレンス | soraneSend', 'soraneSend の AP
     <header class="doc-head">
       <h1>API リファレンス</h1>
       ${evaluationNotice}
-      <p>公開評価用リレーのベース URL <code>https://send.sorane.dev${base}</code> · ローカルリレー <code>${localBase}</code></p>
+      <p>公開評価用リレーのベース URL <code>${evaluationBase}</code> · ローカルリレー <code>${localBase}</code></p>
       <p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI JSON</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">プロトコル JSON Schema</a> · <a href="/developers/phase4/">統合ガイド</a></p>
       <p>エラー応答の <code>error</code> に機械可読なエラーコードが入ります。COSE ワンショット上限は生バイナリ <code>512 KiB</code>（JSON <code>sdd1:</code> 文字列 <code>700 KiB</code>）、S3 Presigned PUT は最大 <code>5 GiB</code>（<code>10 MiB</code> 以上は Multipart + チャンク AEAD 推奨）、フォールバック <code>PUT /blobs/:id</code> は <code>25 MiB</code> までです。超過時は <code>413</code>、保存枠超過時は <code>507</code>、通知購読数上限（8 件）超過時は <code>429</code> が返ります。</p>
     </header>
@@ -450,9 +478,9 @@ cd send
 npm ci
 npm run build
 npm start</code></pre><p>The relay listens on <code>${localBase}</code>. Run <code>npm run dev:worker</code> to evaluate the Cloudflare adapter locally.</p></section>
-      <section><h2>Deliver a test document</h2><pre><code>node examples/quickstart.mjs</code></pre><p>The example registers and verifies a manifest, seals a document, opens it as the recipient, and acknowledges delivery.</p></section>
-      <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>https://send.sorane.dev${base}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures and delegated agent sessions use <code>POST /auth/session</code>.</p>
-      <p>See the <a href="/developers/phase4/">integration guide</a> for the 3-tier DID Social Graph, storage, authorization, notifications, receipts, and Profile E delegation.</p></section>
+      <section><h2>Deliver a test document</h2><pre><code>node examples/quickstart.mjs</code></pre><p>The example registers and verifies a manifest, seals a document, opens it as the recipient, and acknowledges delivery.</p><p><a href="${quickstartSource}">Read the runnable example</a></p></section>
+      <section><h2>Connect a client</h2><p>The public evaluation endpoint is <code>${evaluationBase}</code>. Select the endpoint in the app or use the one in a verified recipient manifest. The relay uses key challenges for inbox and blob operations. Large signatures and delegated agent sessions use <code>POST /auth/session</code>.</p>
+      <p>See the <a href="/developers/phase4/">integration guide</a> for the 3-tier DID Social Graph, storage, authorization, notifications, receipts, and Profile E delegation. <a href="${apiCatalogPath}">API catalog</a></p></section>
       <section><h2>Choose an adapter</h2><p>Evaluate the Cloudflare Worker, Node container, or Rust relay. The Google Cloud deployment runs a relay on Cloud Run with Firestore. Optional features depend on the adapter and deployment configuration.</p><p><a href="${repository}#local-development">Configuration and SDKs</a></p></section>
     </div>
   </main>`, '/developers/');
@@ -515,7 +543,7 @@ const entriesEn = entries.replaceAll('(非推奨・互換用)', '(deprecated)')
 const referenceEn = english('API Reference | soraneSend', 'soraneSend relay endpoints and OpenAPI definitions.', `
   <main id="main" class="shell">
     <header class="doc-head"><h1>API Reference</h1>${noticeEn}
-      <p>Public evaluation relay <code>https://send.sorane.dev${base}</code> · Local relay <code>${localBase}</code></p>${schemasEn}
+      <p>Public evaluation relay <code>${evaluationBase}</code> · Local relay <code>${localBase}</code></p>${schemasEn}
       <p>Error responses include a machine-readable <code>error</code>. Adapter configuration and provider limits apply to blob operations. See <a href="${storageDesign}">storage limits</a> for per-account settings.</p>
     </header>
     <div class="doc ref-grid"><nav class="ref-nav" aria-label="Relay endpoints"><ul>${listing}</ul></nav><div>${entriesEn}</div></div>
@@ -572,6 +600,13 @@ await Promise.all([
     'developers/phase4/index.html': phase4En,
     'developers/reference/index.html': referenceEn,
     '404.html': notFoundEn,
+    [apiCatalogPath.slice(1)]: JSON.stringify(apiCatalog, null, 2) + '\n',
+    'llms.txt': llms,
+    'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
+      + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+      + ['/', '/developers/', '/developers/phase4/', '/developers/reference/'].flatMap(
+        (route) => [route, '/ja' + route].map((pagePath) => `  <url><loc>${siteOrigin}${pagePath}</loc></url>\n`),
+      ).join('') + '</urlset>\n',
     'android/privacy/index.html': androidPrivacyEn,
     'ja/index.html': home,
     'ja/developers/index.html': guide,
@@ -580,6 +615,9 @@ await Promise.all([
     'ja/android/privacy/index.html': androidPrivacy,
     '_headers': '/*\n' +
       '  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n' +
+      `  Link: <${apiCatalogPath}>; rel="api-catalog"\n` +
+      `${apiCatalogPath}\n  Content-Type: application/linkset+json; profile="${apiCatalogProfile}"\n` +
+      `${protocolSchemaPath}\n  Content-Type: application/schema+json\n` +
       '/\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/index.html\n' +
@@ -606,10 +644,13 @@ await Promise.all([
   output('assets/sorane-send.svg', (target) => copyFile(new URL('sdk/android/branding/sorane-send.svg', root), target)),
   output('assets/sorane-send-512.png', (target) => copyFile(new URL('sdk/android/branding/sorane-send-512.png', root), target)),
   output('assets/site.css', (target) => copyFile(new URL('site/site.css', root), target)),
-  output('developers/spec/delivery-relay-v1.openapi.json', (target) => writeFile(target, JSON.stringify({
-    ...openapi, servers: [{ url: localBase, description: 'Local SQLite relay' }],
+  output(openapiPath.slice(1), (target) => writeFile(target, JSON.stringify({
+    ...openapi, servers: [
+      { url: evaluationBase, description: 'Public evaluation relay for synthetic data and test keys' },
+      { url: localBase, description: 'Local SQLite relay' },
+    ],
   }, null, 2) + '\n')),
-  output('developers/spec/delivery-protocol-v2.schema.json', (target) =>
+  output(protocolSchemaPath.slice(1), (target) =>
     copyFile(new URL(schemas + 'delivery-protocol-v2.schema.json', root), target)),
 ]);
 
