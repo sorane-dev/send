@@ -113,6 +113,7 @@
 | **Phase 1（完了）** | 設計書・Lean 4 | 本設計書（日英）と [`DeliverySpec/CryptoAgility.lean`](../formal/delivery/DeliverySpec/CryptoAgility.lean) による 9 定理の形式検証 |
 | **Phase 2（完了）** | `protocol/`, `docs/schemas/`, `scripts/generate-bom.mjs` | [`protocol/crypto-agility.ts`](../../protocol/crypto-agility.ts) に `AEAD_PROVIDERS`（AES-256-GCM / ChaCha20-Poly1305 / Camellia-256-GCM / Cascade）、`HASH_PROVIDERS`（SHA-256 / SHA3-256）、`KDF_PROVIDERS`（HKDF-SHA256 / HKDF-SHA3-256 / KMAC256）、`AgilityPolicy`、3 つの Fire Drill E2E テスト（[`test/crypto-agility-fire-drill.test.mjs`](../../test/crypto-agility-fire-drill.test.mjs)）、CBOM の `agility-scope` タグ追加 |
 | **Phase 3（完了・一部ドラフト差異記録）** | `crates/send-crypto`, `interop/go/send` | Rust [`crates/send-crypto/src/agility.rs`](../../crates/send-crypto/src/agility.rs) + [`cose.rs`](../../crates/send-crypto/src/cose.rs)（Camellia-256-GCM / ChaCha20-Poly1305 / Cascade / KMAC256 / SLH-DSA / FN-DSA-512）、Go [`interop/go/send/agility.go`](../../interop/go/send/agility.go)（Camellia-256-GCM / ChaCha20-Poly1305 / Cascade / KMAC256）の実装とクロス言語回帰試験 |
+| **Phase 4（完了・PQC 全面展開とワンクリック移行）** | `protocol/`, `worker/` | 未知アルゴリズムの fail-closed 拒否＆Manifest 検証での `agilityPolicy` 強制（PR #70）、`agent-workflow` / `agent-delegation` / `delivery-receipt` での `ML-DSA-65` / `FN-DSA-512` / `SLH-DSA` エージェント DID 対応（PR #100）、soraneSpot `COSE_Encrypt0` の `X-Wing` KEM 対応（PR #102）、OID4VP JAR 署名・検証および SD-JWT ホルダー鍵束縛の `ML-DSA-65` 対応（PR #103）、ワンクリック PQC 移行（`KeySuccessionCert`＋`ML-DSA-65`/`X-Wing` Manifest 生成）と組織 PQC 準備監査（[`protocol/pqc-migration.ts`](../../protocol/pqc-migration.ts), PR #104） |
 
 ---
 
@@ -127,6 +128,7 @@
 | **ChaCha20-Poly1305** (`24`) | RFC 8439（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **AES×Camellia Cascade** (`-65541`) | 実験ハイブリッド | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **SHA3-256 / KMAC256** | FIPS 202 / SP 800-185（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
+| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964（確定） | ○ | — | — | TS 単体検証済み（COSE・エージェント DID・OID4VP JAR・SD-JWT KB・PQC 移行） | `pqc-migration.test.mjs`, `agent-delegation.test.mjs`, `alias-resolver.test.mjs` |
 | **SLH-DSA-SHA2-128f** (`-65538`) | FIPS 205（確定） | ○ | ○ | — *(未組込)* | **完全一致（TS ↔ Rust）** | `agility.rs` (`slh_dsa_sha2_and_shake_sign_verify_and_match_ts_keygen`) |
 | **SLH-DSA-SHAKE-128f** | FIPS 205（確定） | — | ○ | — | Rust 単体検証済み | `agility.rs` |
 | **FN-DSA-512** (`-65539`) | **FIPS 206（ドラフト）** | ○ *(Round 3)* | ○ *(FIPS 206 draft)* | — | **非互換（下記 3 点を実測記録）** | `agility.rs` (`fn_dsa_512_rust_roundtrip_and_draft_interop_gap_diagnostic`) |

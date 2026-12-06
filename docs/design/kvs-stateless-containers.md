@@ -137,7 +137,7 @@ To ensure byte-level interoperability between Node and Rust relays sharing a KVS
 | **Replay Nonce / `jti`** | `nonce#<scope>#<sha256_hex>` | `_` | `{ "used": true }` | Issued + 5 min (`exp + skew`) |
 | **Inbox Dedup** | `envid#<bucket>#<envelope_id>` | `_` | `{ "received_at": number, "sk": "<ts16>#<envelope_id>" }` | `received_at + 30d` |
 | **Inbox Timeline** | `inbox#<bucket>` | `<ts16>#<envelope_id>` | `{ "envelope_id", "recipient_bucket", "received_at", "format": "sdd1"\|"cose_b64u", "inline"?: string, "storage_key"?: string, "byte_length": number }` | `received_at + 30d` |
-| **Inbox Count** | `inbox_cnt#<bucket>` | `_` | `{ "count": number }` (cap 256 / 1000) | Last update + 30d |
+| **Inbox Count** | `inbox_cnt#<bucket>` | `_` | `{ "count": number }` (cap 256 / 1000; 64/256 unverified-sender stuffing cap enforced across Memory, KVS, SQLite, and DO, PR #97) | Last update + 30d |
 | **Receipt** | `rcpt#<envelope_id>` | `_` | `DeliveryReceiptRecord` | Optional (retention policy) |
 | **Notification Sub** | `notif#<bucket>` | `<subscription_id>` | `NotificationSubscriptionRecord` (max 8) | None |
 | **Blob Metadata** | `blob#<blob_id>` | `_` | `{ "owner", "recipients": string[], "size_bytes", "storage_id"?, "multipart_part_bytes"?, "expires_at"?, "object_key" }` | `expires_at` (paired with object cleanup) |
@@ -149,6 +149,7 @@ To ensure byte-level interoperability between Node and Rust relays sharing a KVS
 | **Thread Msg Dedup** | `tmsgid#<thread_id>#<message_id>` | `_` | `{ "created_at": number }` | None |
 | **Participant Threads** | `pthr#<bucket>` | `<thread_id>` | `DeliveryThreadRecord` (sorted by `updated_at DESC` on read) | None |
 | **Rate Limit** | `rl#<client_hash>#<window_min>` | `_` | `{ "count": number }` | Window end + 60 s |
+| **Compliance Store (PR #92)** | `comp_susp#all`, `comp_strike#<key_hash>`, `comp_hold#all`, `comp_pres#<kind>#<id>`, `comp_audit_t#<target>`, `comp_audit_a#<actor>`, `comp_admin#head`/`chain`, `comp_abuse#all` | `<kind>#<id>` / `<ts16>#...` / `<seq>` | Suspensions, takedowns, legal holds, preserved evidence, encrypted access audit, CAS-chained admin audit log, verified E2EE abuse reports | Per-record retention / TTL (default 90d for access audit) |
 | **Relay Signing Key (opt)** | `sys#receipt_signing_key` | `_` | `RelaySigningKeyPair` (prefer Secret Manager / KMS) | None |
 
 > **Per-bucket envelope dedup**: Scoping dedup to `envid#<bucket>#<envelope_id>` allows the same CC `COSE_Encrypt` envelope to be delivered to multiple recipient buckets on the same relay without colliding.

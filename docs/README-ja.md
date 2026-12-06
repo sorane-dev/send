@@ -15,7 +15,7 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 ### 1. 暗号アジリティーと 3 段階データプレーン（Core）
 
 - **COSE Sign-then-Encrypt 封筒**: すべてのペイロードを `COSE_Sign1` で署名し、`COSE_Encrypt` で暗号化します。宛先 DID・文書 ID・メタデータを External AAD にバインドし、取り違えを防ぎます。
-- **耐量子優先の鍵選択**: 宛先 Manifest に利用可能な `X-Wing`（ML-KEM-768 + X25519）鍵がある場合は `X-Wing` 鍵のみに CEK をラップして HNDL 耐性を維持し、古典鍵のみの宛先には `P-256`（`ECDH-ES+HKDF-256`）へフォールバックします。既定の署名は `ES256` で、TypeScript 実装では実験的に `SLH-DSA` と `FN-DSA` も検証します（対応アルゴリズムは SDK により異なります）。
+- **耐量子優先の鍵選択**: 宛先 Manifest に利用可能な `X-Wing`（ML-KEM-768 + X25519）鍵がある場合は `X-Wing` 鍵のみに CEK をラップして HNDL 耐性を維持し（soraneSpot の `COSE_Encrypt0` 封筒を含む）、古典鍵のみの宛先には `P-256`（`ECDH-ES+HKDF-256`）へフォールバックします。既定の署名は `ES256` で、TypeScript 実装では `ML-DSA-65`（FIPS 204 / RFC 9964、OID4VP JAR・SD-JWT キーバインディング・エージェント DID 対応）、`SLH-DSA`、`FN-DSA` およびワンクリック PQC 移行・準備監査（[`protocol/pqc-migration.ts`](../protocol/pqc-migration.ts)）も備えます（対応アルゴリズムは SDK により異なります）。
 - **3 段階ペイロード配信（Push / Pull 両対応）**: 512 KiB 以下の COSE ワンショット、10 MiB 未満の単発 S3 Presigned PUT、10 MiB 以上（または利用者別 S3 指定時）のストリーミング Multipart + チャンク AEAD を自動切替します。受信者ホスト型（Push）と送信者ホスト型（Pull / `blob_url` + 検疫・二重ハッシュ照合）の両方を扱います。
 
 ### 2. 3 層 `did:jwk` モデルと一般化 Social Graph（2 プリミティブ × 3 軸）
@@ -54,20 +54,20 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 
 | 実装 | パス | 範囲 |
 | :--- | :--- | :--- |
-| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/container/`](../deploy/container) | リファレンス COSE / X-Wing / 実験署名、Social Graph、Profiles A〜E、Node/SQLite・5 クラウドステートレス KVS（Firestore・DynamoDB・Valkey・OCI NoSQL・Cosmos DB）・Cloudflare Worker/DO/R2 |
-| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite & 5 クラウドステートレス KVS リレー（TS/OpenAPI フルパリティ：サーバー側 S3 Multipart・`/storage/buckets` CRUD・SD-JWT OID4VP 検証・`/accounts/*`・CORS・フォールバック Blob SHA-256 検証・TEE 基盤）、`send-client` CLI、`send-crypto`（`social_graph` / `delegation` / `mdoc` / `x509`）、UniFFI バインディング |
+| **TypeScript / リレー群** | [`protocol/`](../protocol), [`worker/`](../worker), [`deploy/container/`](../deploy/container) | リファレンス COSE / X-Wing / ML-DSA-65 / SLH-DSA / FN-DSA、PQC 移行監査、Social Graph、名簿・避難所運用・mdoc/SD-JWT VC 発行・宣言的手続きテンプレートコンパイラ（`procedure-template.ts`）、Profiles A〜E、法令対応・5 クラウド `ComplianceStore`、Node/SQLite・5 クラウド KVS・Cloudflare Worker/DO/R2 |
+| **Rust ランタイム・CLI・FFI** | [`crates/`](../crates) | 単一バイナリ Axum/SQLite & 5 クラウドステートレス KVS リレー（TS/OpenAPI フルパリティ：サーバー側 S3 Multipart・`/storage/buckets` CRUD・SD-JWT OID4VP 検証・`/accounts/*`・法令対応/Write-Only ECIES 監査・CORS・フォールバック Blob SHA-256 検証・TEE 基盤）、`send-client` CLI（危険ファイル防御含む）、`send-crypto`（`social_graph` / `delegation` / `mdoc` / `x509`）、オフライン属性照合 [`send-identity-match`](../crates/send-identity-match/README.md)、UniFFI バインディング |
 | **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph、Profile E 代理委任 |
 | **Android / Kotlin SDK・アプリ** | [`sdk/android/`](../sdk/android) | Kotlin/Coroutines SDK、Compose アプリ、NFC IC 書類/旅券読取、Passkey PRF Vault、OID4VP/DC API、Social Graph、Profile E HITL |
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
-| **Web PWA** | [`site/app/`](../site/app/index.html) | `dist/app/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル） |
-| **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー、委任管理 CLI、7 種の運用 Skill |
-| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 14 モジュール（`SocialGraph.lean` の 25 定理および `KvsStateless.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
+| **Web PWA** | [`site/app/`](../site/app/index.html), [`site/spot/`](../site/spot/index.html) | `dist/app/`・`dist/spot/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル、名簿/避難所運用 UI：カメラ QR スキャン・代理受付・DV 保護同意・物資配給・本部報告・VC 発行/自動失効・S3 同期、APPI/GDPR・E2EE 通報 UI） |
+| **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー（`send_*` 13 種＋`roster_*` 6 種、OAuth 保護 HTTP 転送対応）、委任管理 CLI、7 種の運用 Skill |
+| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 15 モジュール（`SocialGraph.lean` の 25 定理、`KvsStateless.lean`、`CryptoAgility.lean`、`Roster.lean` の 16 定理を含む zero-`sorry` / zero-`axiom` 証明） |
 
 ---
 
 ## 検証済みの範囲
 
-- Lean 4 により **14 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` のアルゴリズムライフサイクルと Fire Drill）をモデル上で機械検証しています。
+- Lean 4 により **15 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` のアルゴリズムライフサイクルと Fire Drill・`Roster.lean` の列隔離/CRDT 抹消優先/VC 自動失効/HITL コミット境界）をモデル上で機械検証しています。
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - ローカル OIDF の HAIP 1.0 試験で、OpenID4VCI の mdoc Wallet は Wallet 起点と発行者起点の各オファー形式で全23件が `PASSED`。OpenID4VP は同じ mdoc の提示と、mdoc・SD-JWT VC の Verifier を検証しました。画面確認を要する項目はスクリーンショット添付済みの `REVIEW` です。[試験結果と範囲](conformance/openid4vc.md)。
 - 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。
@@ -91,7 +91,9 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 - [OID4VP / ISO 18013-5 mdoc & Digital Credentials API](design/oid4vp-mdoc-dc-api.md)
 - [アプリ内ガイドと AI アシスタントの設計](design/ai-assistant-and-byoai-ja.md)
 - [エージェント委任・CLI・MCP・Skills 設計書](design/agent-delegation-and-mcp-ja.md)
-- [名簿管理・QR 調製・VC 発行・AI 補助 設計書（Draft）](design/roster-management-ja.md)
+- [A2A 拡張（send-cose-a2a-v1）設計・運用](design/send-cose-a2a-v1.md) · [MCP HTTP 転送（OAuth 保護）](design/mcp-http.md)
+- [名簿管理・QR 調製・VC 発行・AI 補助 設計書](design/roster-management-ja.md) · [宣言的手続きテンプレート例（罹災証明）](templates/risai-shomei.procedure.md)
+- [法令対応・安全性設計（情報流通PF法・電気通信事業法・APPI・E2EE 危険ファイル対策）](design/legal-compliance-and-safety-ja.md) · [コンプライアンス運用ランブック](operations/compliance-runbook-ja.md)
 - [Relay OpenAPI 3.1](schemas/delivery-relay-v1.openapi.json) · [Protocol JSON Schema](schemas/delivery-protocol-v2.schema.json)
 - [Lean 4 形式検証スイート](formal/delivery/README-ja.md)
-- [SBOM・CBOM・SLSA 来歴証明](security/slsa-sbom-cbom-ja.md)
+- [SBOM・CBOM・VEX・SLSA 来歴証明](security/slsa-sbom-cbom-ja.md)

@@ -119,19 +119,19 @@ flowchart LR
 `vc_attested` の SD-JWT は、次をすべて満たすときだけ受け付ける（`worker/vc-verifier.ts`）。
 
 - 発行者 JWT に `exp` があり、期限内であること（`exp` のない VC は拒否）。
-- 所持者の鍵結合 JWT（`typ: kb+jwt`、ES256、`cnf.jwk` の鍵で署名）が付いていること。`aud` はリレーのオリジン、`iat` は 5 分以内、`sd_hash` は提示した SD-JWT のハッシュ、`nonce` はリレーが `GET /api/delivery/v1/challenge?recipient_bucket=<所持者の key_hash>` で発行した未使用のチャレンジ（使い捨て）。クライアントは `presentSdJwtWithKeyBinding`（`protocol/alias-vault.ts`）で付ける。
-- `person:blind:*` は、VC の `alias_key` がその別名と一致すること。リレーは Pepper を持たず別名を再計算できないため、Pepper を持つテナント側の発行者が VC に別名を書く。
-- 別の DID がすでに持つ別名は上書きしない（`409 alias_already_bound`）。同じ DID による更新は可。
+- 所持者の鍵結合 JWT（`typ: kb+jwt`、`ES256` または `ML-DSA-65`（PR #103）、`cnf.jwk` の鍵で署名）が付いていること。`aud` はリレーのオリジン、`iat` は 5 分以内、`sd_hash` は提示した SD-JWT のハッシュ、`nonce` はリレーが `GET /api/delivery/v1/challenge?recipient_bucket=<所持者の key_hash>` で発行した未使用のチャレンジ（使い捨て）。クライアントは `presentSdJwtWithKeyBinding`（`protocol/alias-vault.ts`）で付ける。
+- `person:blind:*` は、VC の `alias_key` がその別名と一致すること。リレーは Pepper を持たず別名を再計算できないため、Pepper を持つテナント側の発行者が VC に別名を書く。未検証の `tenant_id` やクロスドメイン `jwks_uri` による SSRF は拒否される（PR #63）。
+- 別の DID がすでに持つ別名は上書きしない（`409 alias_already_bound`）。同じ DID による更新は可。TOFU キャッシュ側でも `data.alias_key` 不一致を拒否しキャッシュ汚染を防ぐ（PR #65）。
 
 ---
 
 ## 6. Relay API 拡張仕様（`/api/delivery/v1/aliases`）
 
-[`worker/delivery-relay.ts`](../../worker/delivery-relay.ts) に `/api/delivery/v1/aliases/*` を追加し、既存の `/api/delivery/v1/accounts/bind`・`/api/delivery/v1/accounts/bind-oidc` からも `aliases` ストアへ自動ミラーリングすることで完全な後方互換性を維持している。
+[`worker/delivery-relay.ts`](../../worker/delivery-relay.ts) および Rust [`crates/send-relay-bin/src/router.rs`](../../crates/send-relay-bin/src/router.rs) に `/api/delivery/v1/aliases/*` を実装し、既存の `/api/delivery/v1/accounts/bind`・`/api/delivery/v1/accounts/bind-oidc` からも `aliases` ストアへ自動ミラーリングしている。
 
 | エンドポイント | 認証・検証 | 動作 |
 | :--- | :--- | :--- |
-| `POST /api/delivery/v1/aliases/bind` | Manifest `COSE_Sign1` 検証 ＋ Git OAuth / OIDC ID Token / VC アテステーション（または予約外キーの `self_asserted`） | `AliasKey` を正規化し、`trust_level`・`display_name`・`org_domain`・`tenant_id`・`attestation` 付きで `did:jwk` と `EndpointManifest` を登録。`person:blind:*` は `tenant_id` 必須 |
+| `POST /api/delivery/v1/aliases/bind`<br>（および `/accounts/bind*`） | **ルート鍵チャレンジ / セッション PoP 必須（PR #85, #86）** ＋ Manifest `COSE_Sign1` 検証 ＋ Git OAuth / OIDC ID Token / VC アテステーション（または予約外キーの `self_asserted`；`web:`・`matrix:` 予約名前空間での `self_asserted` スクワッティングは拒否、PR #96） | `AliasKey` を正規化し、`trust_level`・`display_name`・`org_domain`・`tenant_id`・`attestation` 付きで `did:jwk` と `EndpointManifest` を登録。`person:blind:*` は `tenant_id` 必須 |
 | `GET /api/delivery/v1/aliases/resolve?alias=...` | `person:blind:*` はテナント Bearer トークンまたはルート DID チャレンジ署名必須（未認証時は存在確認前に `401`）。その他は公開 | `alias_key`, `did`, `key_hash`, `trust_level`, `verified_name`, `org_domain`, `tenant_id`, `attestation`, `updated_at`, `manifest` を返却 |
 | `DELETE /api/delivery/v1/aliases/bind` | ルート鍵 `did:jwk` チャレンジ署名 ＋ `existing.did === auth.did` 所有者一致検証 | 鍵ローテーションや退職・異動時にエイリアス紐づけを解除（他者からの解除は `403 alias_owner_mismatch`） |
 
