@@ -64,7 +64,7 @@ KVS・Immutable 化とあわせて解消すべき現行実装の課題を整理�
 すべてのクラウドコンテナ配備（Node / Rust）は以下の契約を満たす。ローカル開発・単体テスト用の SQLite / メモリストアは明示的オプトイン（例: `STORAGE_BACKEND=sqlite|memory`）として残すが、クラウド配備の既定は `kvs` とする。
 
 1. **Read-Only Root Filesystem**: コンテナ内に永続データを一切書かない（`--read-only`、永続ボリューム不要）。
-2. **プロキシ・オリジン整合**: `RELAY_PUBLIC_URL` を優先し、未設定時は `TRUST_PROXY=true` の場合に限り `X-Forwarded-Proto` / `X-Forwarded-Host` から外部オリジンを決定する。rate limit の識別子は、このモードでのみ `X-Forwarded-For` の検証済み最右IPを使い、それ以外ではTCP接続元を使う。他のクライアント指定IPヘッダーは無視する。`TRUST_PROXY` は、`X-Forwarded-For` を追記または置換するproxy経由でしかrelayへ到達できない構成に限って有効化する。
+2. **プロキシ・オリジン整合**: 本番配備ではHTTPSの `RELAY_PUBLIC_URL` を必須とする。署名付きreceipt、OID4VP audience、storage grant、通知payloadのoriginを `Host`、`X-Forwarded-Host`、`X-Forwarded-Proto` から導出せず、未設定のローカルprocessではloopback listenerだけを使う。rate limit の識別子は、`TRUST_PROXY=true` の場合に限り `X-Forwarded-For` の検証済み最右IPを使い、それ以外ではTCP接続元を使う。他のクライアント指定IPヘッダーは無視する。`TRUST_PROXY` は、`X-Forwarded-For` を追記または置換するproxy経由でしかrelayへ到達できない構成に限って有効化する。
 3. **Graceful Shutdown**: `SIGTERM` / `SIGINT` 受信時に新規接続受付を止め、進行中リクエスト（最大シャットダウン猶予内）を完了させてから外部クライアントを閉じる。
 4. **常駐タイマーの廃止と保護付きメンテナンスエンドポイント**:
    - `challenges`・`sessions`・`nonces`・`envelopes`・`rate_limits` の失効は **KVS ネイティブ TTL** に完全委譲し、プロセス内 `setInterval` / `tokio::spawn` GC ループを廃止する。

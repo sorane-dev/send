@@ -284,6 +284,10 @@ test('KvBackend conformance passes on MemoryKvBackend and FirestoreRestKvBackend
 });
 
 test('Node immutable KVS container (Firestore + S3) supports cross-instance sessions, Claim Check offload, CC envelopes, rate limit, and maintenance endpoint', async () => {
+  assert.throws(
+    () => startContainerServer({ port: 0, env: { RELAY_PUBLIC_URL: 'https://user@example.com/api/delivery/v1' } }),
+    /RELAY_PUBLIC_URL must be HTTPS/,
+  );
   const fs = await startMockFirestoreServer();
   const s3 = await startMockS3Server();
   const fixedRelayKey = await generateRelaySigningKey();
@@ -378,7 +382,25 @@ test('Node immutable KVS container (Firestore + S3) supports cross-instance sess
       contentType: 'text/plain',
       payload: { text: 'Immutable KVS Claim Check payload '.repeat(12) },
     });
-    await deliverEnvelopeToRelays(manifest, sealed);
+    const submitRes = await fetch(`${urlA}/api/delivery/v1/submit`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({
+        recipient_bucket: recipBucket,
+        items: [{ envelope_id: sealed.envelopeId, envelope: sealed.envelope }],
+      }),
+    });
+    assert.equal(submitRes.status, 200);
+    const submitJson = await submitRes.json();
+    assert.equal(
+      submitJson.submission_receipt.credentialSubject.relay_url,
+      `${urlA}/api/delivery/v1`,
+      'Forwarded host headers must not poison signed relay URLs',
+    );
 
     // Verify Claim Check object exists in mock S3
     const expectedS3Key = `test-bucket/envelopes/${recipBucket}/${sealed.envelopeId}`;
