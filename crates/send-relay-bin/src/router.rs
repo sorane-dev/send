@@ -647,6 +647,9 @@ async fn post_auth_session(
         let Ok(Some(manifest)) = state.store.get_manifest(&principal_bucket).await else {
             return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
         };
+        if manifest.expires_at <= now_sec {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        }
         let Some(subkey) = manifest
             .signing_keys
             .iter()
@@ -1669,6 +1672,16 @@ struct PresignUploadReq {
     storage_id: Option<String>,
 }
 
+const MAX_BLOB_RECIPIENTS: usize = 16;
+
+fn is_valid_sha256_base64(value: &str) -> bool {
+    value.len() == 44
+        && value.ends_with('=')
+        && value[..43]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
 async fn post_presign_upload(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
@@ -1682,6 +1695,14 @@ async fn post_presign_upload(
     };
     if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
         return r;
+    }
+    if req.recipients.len() > MAX_BLOB_RECIPIENTS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+    }
+    if let Some(ref csum) = req.sha256_base64
+        && !is_valid_sha256_base64(csum)
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_sha256_base64");
     }
     let caller = auth.bucket;
     for rec in &req.recipients {
@@ -1875,6 +1896,9 @@ async fn post_multipart_init(
     if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
         return r;
     }
+    if req.recipients.len() > MAX_BLOB_RECIPIENTS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+    }
     let caller = auth.bucket;
     for rec in &req.recipients {
         if let Err(resp) = enforce_intake_policy(
@@ -2058,6 +2082,9 @@ async fn post_multipart_part_url(
             signed_headers.insert("content-length".into(), sz.to_string());
         }
         if let Some(csum) = spec.sha256_base64.filter(|s| !s.trim().is_empty()) {
+            if !is_valid_sha256_base64(&csum) {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_sha256_base64");
+            }
             signed_headers.insert("x-amz-checksum-sha256".into(), csum);
         }
         let Ok(signed) = presign_s3_url(&s3, "PUT", &key, 900, &query, &signed_headers, ms) else {
@@ -2582,6 +2609,9 @@ async fn put_fallback_blob(
         .and_then(|v| v.to_str().ok())
     {
         for part in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if recipients.len() >= MAX_BLOB_RECIPIENTS {
+                return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+            }
             let Ok(kh) = part.parse::<KeyHash>() else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
@@ -3678,9 +3708,25 @@ async fn post_subscription(
     if notification_endpoint(&req.endpoint, &state.notification_hosts).is_none() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_notification_endpoint");
     }
-    let sub_id = req
-        .subscription_id
-        .unwrap_or_else(|| format!("sub_{}", random_hex(12)));
+    let sub_id = match req.subscription_id {
+        Some(id) => {
+            if !(4..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_subscription_id");
+            }
+            id
+        }
+        None => format!("sub_{}", random_hex(12)),
+    };
+    if req.p256dh.as_deref().is_some_and(|s| s.len() > 512)
+        || req.auth.as_deref().is_some_and(|s| s.len() > 512)
+        || req.webhook_secret.as_deref().is_some_and(|s| s.len() > 512)
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_subscription_field");
+    }
     let sub = NotificationSubscription {
         subscription_id: sub_id.clone(),
         recipient_bucket: bucket,
@@ -10157,7 +10203,7 @@ mod tests {
                     serde_json::json!({
                         "blob_id": blob_id,
                         "size_bytes": 128,
-                        "sha256_base64": "testchecksum=="
+                        "sha256_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                     })
                     .to_string(),
                 ))
@@ -10567,7 +10613,7 @@ mod tests {
                         "blob_id": bid,
                         "upload_id": "up_err_test",
                         "parts": [
-                            { "part_number": 1, "part_size_bytes": 256, "sha256_base64": "aaa=" },
+                            { "part_number": 1, "part_size_bytes": 256, "sha256_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
                             { "part_number": 2, "part_size_bytes": 256 }
                         ]
                     })
