@@ -1527,4 +1527,15 @@ test('OID4VP JAR cryptographic verification (verifyOid4vpRequestJwt & triageInco
       }),
     /client_id mismatch/i,
   );
+
+  // Self-signed header.jwk without did:jwk client_id or expectedSignerPublicJwk MUST be rejected
+  await assert.rejects(
+    () =>
+      verifyOid4vpRequestJwt(jwt, {
+        expectedClientId: 'web-origin:https://verifier.example.jp',
+        expectedNonce: 'bound-nonce-strict-1',
+        nowSec,
+      }),
+    /missing trusted verification public key/i,
+  );
 });
