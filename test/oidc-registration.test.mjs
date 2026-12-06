@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import test from 'node:test';
+import { buildChallengeHeaders } from '../protocol/delivery-client.js';
+import { createSignedManifest, generateEncryptionKeyPair, generateSigningKeyPair, keyHashFromDid } from '../protocol/delivery-envelope.js';
+import { createMemoryDeliveryRelayStore, deliveryRelayOptionsFromEnv, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
+
+const origin = 'https://relay.example';
+const base = `${origin}/api/delivery/v1`;
+const oidc = `${base}/oauth/oidc`;
+const issuer = 'https://accounts.google.com';
+const subject = 'idp-opaque-id';
+const clientId = 'send-registration';
+const clientSecret = 'test-only-client-secret';
+const time = 1_800_000_000_000;
+
+async function fixture() {
+  const signing = await generateSigningKeyPair();
+  const encryption = await generateEncryptionKeyPair();
+  const signingKey = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const jwk = await crypto.subtle.exportKey('jwk', signingKey.publicKey);
+  const store = createMemoryDeliveryRelayStore();
+  const options = deliveryRelayOptionsFromEnv({
+    DELIVERY_OIDC_REGISTRATION: JSON.stringify({ issuer, provider: 'google', client_id: clientId,
+      redirect_uri: `${oidc}/callback`, id_token_alg: 'ES256' }),
+    DELIVERY_OIDC_CLIENT_SECRET: clientSecret,
+    DELIVERY_OIDC_COOKIE_KEY: randomBytes(32).toString('base64url'),
+  });
+  let now = time;
+  let exchanges = 0;
+  let authorize;
+  let alterClaims = (claims) => claims;
+  let userinfoSub = subject;
+  const metadata = {
+    issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`,
+    jwks_uri: `${issuer}/jwks`, userinfo_endpoint: `${issuer}/userinfo`,
+    code_challenge_methods_supported: ['S256'], authorization_response_iss_parameter_supported: true,
+  };
+  options.nowMs = () => now;
+  options.fetchImpl = async (url, init) => {
+    assert.equal(init.redirect, 'manual');
+    if (url === `${issuer}/.well-known/openid-configuration`) return Response.json(metadata);
+    if (url === metadata.jwks_uri) return Response.json({ keys: [{ ...jwk, kid: 'test-key' }] });
+    if (url === metadata.userinfo_endpoint) {
+      assert.equal(init.headers.authorization, 'Bearer fixture-token');
+      return Response.json({ sub: userinfoSub });
+    }
+    assert.equal(url, metadata.token_endpoint);
+    exchanges++;
+    assert.equal(init.headers.authorization, `Basic ${btoa(`${clientId}:${clientSecret}`)}`);
+    assert.equal(init.body.get('redirect_uri'), `${oidc}/callback`);
+    assert.equal(init.body.get('grant_type'), 'authorization_code');
+    const challenge = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(init.body.get('code_verifier')));
+    assert.equal(Buffer.from(challenge).toString('base64url'), authorize.searchParams.get('code_challenge'));
+    const claimed = alterClaims({
+      sub: subject, aud: clientId, iss: issuer, exp: now / 1000 + 180, iat: now / 1000,
+      email: 'person@example.jp', email_verified: true, hd: 'example.jp', nonce: authorize.searchParams.get('nonce'),
+    });
+    const part = (object) => Buffer.from(JSON.stringify(object)).toString('base64url');
+    const input = `${part({ alg: 'ES256', kid: 'test-key' })}.${part(claimed)}`;
+    const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signingKey.privateKey, new TextEncoder().encode(input));
+    return Response.json({
+      id_token: `${input}.${Buffer.from(signature).toString('base64url')}`,
+      access_token: 'fixture-token', token_type: 'Bearer',
+    });
+  };
+  const send = (url, init) => dispatchDeliveryRelay(new Request(url, init), store, options);
+  const auth = () => buildChallengeHeaders(signing.privateJwk, signing.publicJwk, base, send);
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: signing.privateJwk, rootPublicJwk: signing.publicJwk, seq: 1,
+    encryptionKeys: [{ id: encryption.id, alg: encryption.alg, publicKeyJwk: encryption.publicJwk }],
+    relays: [{ priority: 1, url: base, provider: 'cloudflare' }],
+  });
+  const keyHash = await keyHashFromDid(manifest.subject_did);
+  assert.ok((await send(`${base}/manifests/${keyHash}`, {
+    method: 'PUT', headers: { ...await auth(), 'content-type': 'application/json' }, body: JSON.stringify(manifest),
+  })).ok);
+  return {
+    send, store, options, keyHash, manifest,
+    tokenClaims: (fn) => { alterClaims = fn; },
+    setUserinfoSub: (value) => { userinfoSub = value; },
+    advance: (ms) => { now += ms; },
+    exchanges: () => exchanges,
+    async start(alias) {
+      const started = await send(`${oidc}/start`, {
+        method: 'POST', headers: { ...await auth(), 'content-type': 'application/json', origin },
+        body: JSON.stringify(alias ? { alias_key: alias } : {}),
+      });
+      assert.equal(started.status, 200);
+      const cookie = started.headers.get('set-cookie');
+      assert.match(cookie, /^__Host-.*; Path=\/; Secure; HttpOnly; SameSite=Lax; Max-Age=300$/);
+      authorize = new URL((await started.json()).authorization_url);
+      assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+      assert.equal(authorize.searchParams.get('client_id'), clientId);
+      const callback = new URL(`${oidc}/callback`);
+      callback.search = new URLSearchParams({ state: authorize.searchParams.get('state'), iss: issuer, code: 'fixture-code' });
+      return { callback, cookie: cookie.split(';', 1)[0] };
+    },
+  };
+}
+
+function result(response) {
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.match(response.headers.get('set-cookie'), /Max-Age=0$/);
+  return new URLSearchParams(new URL(response.headers.get('location'), origin).hash.slice(1)).get('oidc_registration');
+}
+
+test('OIDC callback binds the intended DID and alias once, and keeps the IdP subject private', async () => {
+  const f = await fixture();
+  const alias = 'google:email:person@example.jp';
+  const { callback, cookie } = await f.start(alias);
+  assert.equal((await f.send(callback)).status, 401);
+  const finish = () => f.send(callback, { headers: { cookie } });
+  const responses = await Promise.all([finish(), finish()]);
+  assert.deepEqual(responses.map((res) => res.status).sort(), [303, 401]);
+  assert.equal(result(responses.find((res) => res.status === 303)), 'bound');
+  assert.equal(f.exchanges(), 1);
+  const bound = await f.store.getAliasBinding(alias);
+  assert.equal(bound.did, f.manifest.subject_did);
+  assert.equal(bound.oidc_subject, subject);
+  const resolved = await f.send(`${base}/aliases/resolve?alias=${alias}`).then((res) => res.json());
+  assert.equal(resolved.trust_level, 'idp_verified');
+  assert.equal(resolved.oidc_subject, undefined);
+});
+
+test('OIDC registration requires organization authority as well as an exact verified alias', async () => {
+  const f = await fixture();
+  async function bind(alias) {
+    const { callback, cookie } = await f.start(alias);
+    return result(await f.send(callback, { headers: { cookie } }));
+  }
+  assert.equal(await bind('google:email:other@example.jp'), 'alias_mismatch');
+  assert.equal(await bind('google:hd:example.jp'), 'organization_authorization_required');
+  f.options.oidcOrganizationAliasOwners = new Map([
+    ['google:hd:example.jp', new Map([[issuer, new Set([subject])]])],
+  ]);
+  assert.equal(await bind('google:hd:other.jp'), 'alias_mismatch');
+  assert.equal(await bind('google:hd:example.jp'), 'bound');
+});
+
+test('OIDC registration rejects expired transactions, invalid ID Tokens and mismatched UserInfo', async () => {
+  const f = await fixture();
+  const expired = await f.start();
+  f.advance(5 * 60_000);
+  assert.equal((await f.send(expired.callback, { headers: { cookie: expired.cookie } })).status, 401);
+  assert.equal(f.exchanges(), 0);
+
+  f.tokenClaims((claims) => ({ ...claims, nonce: 'incorrect' }));
+  const invalid = await f.start();
+  assert.equal(result(await f.send(invalid.callback, { headers: { cookie: invalid.cookie } })), 'verification_failed');
+
+  f.tokenClaims((claims) => claims);
+  f.setUserinfoSub('somebody-else');
+  const mismatched = await f.start();
+  assert.equal(result(await f.send(mismatched.callback, { headers: { cookie: mismatched.cookie } })), 'verification_failed');
+  assert.equal(await f.store.getAliasBinding('google:email:person@example.jp'), null);
+});

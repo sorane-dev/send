@@ -1,4 +1,5 @@
 import { initRosterUi } from './roster-ui.js';
+import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
   createSignedManifest,
   didJwkFromPublicJwk,
@@ -329,6 +330,10 @@ function renderChatList() {
 
 function formatPeerTrustBadge(peer) {
   const seqSuffix = typeof peer.manifestSeq === 'number' ? ` · seq ${peer.manifestSeq}` : '';
+  if (peer.manifest && (peer.trustLevel === 'idp_verified' || peer.trustLevel === 'vc_attested')) {
+    const evidence = peer.trustLevel === 'idp_verified' ? 'Identity provider verified' : 'Credential verified';
+    return { text: `🔒 ${evidence}${seqSuffix}`, className: 'trust-pill' };
+  }
   if (peer.manifest) {
     return {
       text: peer.tofuPinned ? `🔒 Trust on first use (pinned${seqSuffix})` : `🔒 Trust on first use${seqSuffix}`,
@@ -687,7 +692,7 @@ function openNewChat(pending = null) {
   $('new-chat-title').textContent = pending ? `Chat with ${pending.name}` : 'New chat';
   $('new-chat-help').textContent = pending
     ? 'Continue if you received this link from the person you intend to contact.'
-    : 'Paste the link your contact shared. You can also use an address or recipient ID.';
+    : 'Paste a Send link, verified alias, or account address.';
   $('new-peer-query').value = pending?.uri || '';
   $('new-peer-label').value = '';
   $('new-peer-query').readOnly = Boolean(pending);
@@ -793,6 +798,36 @@ async function addContactForChat(query, label, requireManifest = false, stillCon
       manifest,
       trustLevel: 'self_asserted',
     };
+  } else if (/^(google:(email|hd):|corp:jp:|oidc:sub:|digital-auth:sub:|gbizid:)/.test(query)) {
+    const alias = normalizeQueryToAliasKey(query);
+    if (!alias) throw new Error('Enter a valid verified alias.');
+    const vault = createAliasVaultStore(null);
+    const pinned = Object.values(state.contacts).find((entry) => entry.alias === alias && entry.manifest);
+    if (pinned) {
+      vault.pin({
+        aliasKey: alias, did: pinned.did, manifest: pinned.manifest, trustLevel: pinned.trustLevel,
+        verifiedName: pinned.label, cachedAt: Date.now(), pinned: true, source: 'relay',
+      });
+    }
+    const resolved = await resolveAliasWithVaultCache(alias, {
+      vault,
+      forceRefresh: true,
+      relayUrls: [getRelayApiBase(identity.relayUrl)],
+      fetchImpl: (url, options) => fetch(url, { ...options, redirect: 'error' }),
+    });
+    if (!resolved || (resolved.trustLevel !== 'idp_verified' && resolved.trustLevel !== 'vc_attested')) {
+      throw new Error('This alias could not be verified at your Send relay.');
+    }
+    for (const relay of resolved.manifest.relays) validateSafeHttpsUrl(relay.url);
+    contact = {
+      keyHash: await keyHashFromDid(resolved.did),
+      did: resolved.did,
+      alias,
+      label: label || resolved.verifiedName,
+      relays: resolved.manifest.relays,
+      manifest: resolved.manifest,
+      trustLevel: resolved.trustLevel,
+    };
   } else if (query.startsWith('acct:') || query.includes('@')) {
     const acct = query.startsWith('acct:') ? query : `acct:${query}`;
     const res = await resolveWebFingerAcct(acct);
@@ -830,7 +865,7 @@ async function addContactForChat(query, label, requireManifest = false, stillCon
       trustLevel: verified.trustLevel,
     };
   } else {
-    throw new Error('Enter a send:// link, acct:user@domain, web:domain, or self');
+    throw new Error('Enter a Send link, verified alias, acct:user@domain, web:domain, or self');
   }
 
   if (!stillConfirming() || state.identity?.did !== identity?.did) return;
@@ -1737,6 +1772,7 @@ async function restoreWithPasskey() {
   toast('Local account unlocked');
   showPendingContact();
   await handleGitHubOAuthCallbackIfPresent();
+  await handleOidcRegistrationResult().catch((error) => toast(error.message, 'err'));
 }
 
 async function exportBackup() {
@@ -3043,6 +3079,8 @@ function renderWalletView() {
   const verifiedAliases = Array.isArray(id?.verifiedAliases) ? id.verifiedAliases : [];
   const ghAlias = verifiedAliases.find((a) => String(a).startsWith('github:'));
   setText('wallet-github-status', ghAlias ? `${ghAlias} (idp_verified)` : 'Not bound (private)');
+  setText('wallet-oidc-status', id?.oidcAlias || 'Not bound (private)');
+  showOidcRegistrationIfAvailable().catch(() => {});
   renderWallet();
 }
 
@@ -3219,6 +3257,93 @@ async function handleAiQuestion(rawQuestion) {
   }
 }
 
+const OIDC_REGISTRATION_PENDING = 'sorane-send-oidc-registration';
+const OIDC_REGISTRATION_MESSAGES = {
+  canceled: 'OpenID Connect verification was canceled.',
+  verification_failed: 'The provider response could not be verified. Try again.',
+  alias_mismatch: 'The verified account does not match the requested alias.',
+  organization_authorization_required: 'This account is not authorized to publish that organization alias.',
+  suspended: 'This Send identity or alias is suspended.',
+  manifest_changed: 'Your published Send identity changed. Start verification again.',
+  alias_already_bound: 'That alias is already bound to another Send identity.',
+};
+
+function oidcRegistrationBase(identity) {
+  const base = new URL(getRelayApiBase(identity.relayUrl), location.origin);
+  return base.origin === location.origin ? base.href : null;
+}
+
+async function showOidcRegistrationIfAvailable() {
+  const card = $('wallet-oidc-registration');
+  if (!card) return;
+  const identity = state.identity;
+  const base = identity && oidcRegistrationBase(identity);
+  if (!base) {
+    card.hidden = true;
+    return;
+  }
+  const response = await fetch(`${base}/oauth/oidc/config`, { redirect: 'error' });
+  if (state.identity === identity) card.hidden = !response.ok;
+}
+
+async function startOidcAliasRegistration() {
+  ensureUnlockedPrivateKeys();
+  const identity = state.identity;
+  const base = oidcRegistrationBase(identity);
+  const session = getSafeSessionStorage();
+  if (!base || !session) throw new Error('OpenID Connect verification requires this Send relay and browser session.');
+  const alias = $('wallet-oidc-alias').value.trim();
+  const auth = await buildChallengeHeaders(identity.signing.privateJwk, identity.signing.publicJwk, base);
+  const response = await fetch(`${base}/oauth/oidc/start`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...auth }, redirect: 'error',
+    body: JSON.stringify(alias ? { alias_key: alias } : {}),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    throw new Error(result.error === 'published_manifest_required'
+      ? 'Publish your Send identity in Settings before verifying an alias.'
+      : `OpenID Connect verification could not start (${response.status}).`);
+  }
+  const next = new URL(result.authorization_url);
+  if (next.protocol !== 'https:') throw new Error('Invalid OpenID Connect provider URL.');
+  session.setItem(OIDC_REGISTRATION_PENDING, identity.keyHash);
+  location.assign(next);
+}
+
+async function handleOidcRegistrationResult() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const status = params.get('oidc_registration');
+  if (!status) return;
+  const identity = state.identity;
+  const session = getSafeSessionStorage();
+  const expected = session?.getItem(OIDC_REGISTRATION_PENDING);
+  if (status === 'bound' && expected && !identity) {
+    toast('Verification complete. Unlock your Send identity to see the published alias.');
+    return;
+  }
+  history.replaceState(history.state, '', location.pathname + location.search);
+  session?.removeItem(OIDC_REGISTRATION_PENDING);
+  if (!expected) return;
+  if (status !== 'bound') {
+    throw new Error(OIDC_REGISTRATION_MESSAGES[status] || 'OpenID Connect verification failed.');
+  }
+  const base = identity && oidcRegistrationBase(identity);
+  const alias = params.get('alias');
+  if (!base || !alias || expected !== identity.keyHash) {
+    throw new Error('Unlock the Send identity used for OpenID Connect verification.');
+  }
+  const response = await fetch(`${base}/aliases/resolve?alias=${encodeURIComponent(alias)}`, { redirect: 'error' });
+  const binding = response.ok ? await response.json() : null;
+  if (binding?.alias_key !== alias || binding.key_hash !== identity.keyHash
+    || binding.trust_level !== 'idp_verified' || binding.attestation?.kind !== 'oidc') {
+    throw new Error('Could not confirm the verified alias at the Send relay.');
+  }
+  identity.oidcAlias = alias;
+  await saveState();
+  setWorkspaceMode('wallet');
+  toast(`Verified and published ${alias}`);
+}
+
 async function startGitHubAppConnect(purpose = 'ai_inference') {
   const clientId = $('ai-github-client-id')?.value?.trim() || '';
   const exchangeUrl = $('ai-github-exchange-url')?.value?.trim()
@@ -3331,6 +3456,19 @@ function initAiAndWalletModes() {
   });
   $('btn-wallet-passkey')?.addEventListener('click', () => protectWithPasskey().then(() => renderWalletView()).catch((e) => toast(e.message, 'err')));
   $('btn-wallet-settings')?.addEventListener('click', () => $('modal-settings')?.showModal());
+  $('wallet-oidc-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector('button[type=submit]');
+    button.disabled = true;
+    try {
+      await startOidcAliasRegistration();
+    } catch (error) {
+      toast(error.message, 'err');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  handleOidcRegistrationResult().catch((error) => toast(error.message, 'err'));
   $('btn-wallet-verify-github')?.addEventListener('click', () => {
     startGitHubAppConnect('wallet_github_alias').catch((err) => toast(err.message, 'err'));
   });

@@ -17,6 +17,10 @@ export function deliveryApiRateLimitScope(method: string, pathname: string): str
   if (normalizedMethod === 'POST' && pathname === '/api/delivery/v1/submit') {
     return 'submit';
   }
+  if ((normalizedMethod === 'GET' && pathname === '/api/delivery/v1/oauth/oidc/callback')
+    || (normalizedMethod === 'POST' && pathname === '/api/delivery/v1/oauth/oidc/start')) {
+    return 'oauth';
+  }
   if (normalizedMethod === 'POST'
     && (pathname === '/api/delivery/v1/oauth/github/exchange'
       || pathname === '/api/delivery/v1/oauth/github/refresh')) {
