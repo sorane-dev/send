@@ -485,7 +485,10 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 now_ms() / 1000,
                 Some(&now_iso),
             )?;
-            std::fs::write(session_path, serde_json::to_string_pretty(&session)?)?;
+            send_client::write_private_file(
+                session_path,
+                serde_json::to_string_pretty(&session)?.as_bytes(),
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({

@@ -36,18 +36,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), std::io::Error> {
     let path = path.as_ref();
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
