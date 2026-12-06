@@ -1483,7 +1483,12 @@ fn s3_config_from_bucket(
             "storage_endpoint_not_allowed",
         ));
     }
-    if !is_valid_custom_bucket_name(&rec.bucket) {
+    if !is_valid_custom_bucket_name(&rec.bucket)
+        || rec
+            .prefix
+            .as_deref()
+            .is_some_and(|p| !is_valid_storage_prefix(p))
+    {
         return Err(err_json(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_profile_invalid",
@@ -1496,6 +1501,24 @@ fn s3_config_from_bucket(
         access_key_id: credentials.access_key_id,
         secret_access_key: credentials.secret_access_key,
         force_path_style: rec.path_style,
+    })
+}
+
+fn is_valid_storage_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 256 {
+        return false;
+    }
+    trimmed.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     })
 }
 
@@ -2310,6 +2333,10 @@ async fn post_storage_bucket(
             .label
             .as_ref()
             .is_some_and(|label| label.is_empty() || label.len() > 120)
+        || req
+            .prefix
+            .as_deref()
+            .is_some_and(|prefix| !is_valid_storage_prefix(prefix))
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
     }
