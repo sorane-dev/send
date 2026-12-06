@@ -66,6 +66,56 @@ test('Layer 1 & 2: Invite single-use, multi-use Pairwise upgrade (shelter QR), e
   assert.equal(expired.ok, false);
   assert.equal(expired.reason, 'expired');
 
+  // Forged anchor_attestation or endorsement cannot bypass verification via requires_*: false
+  const forgedAnchorRes = await verifyChannelInvitation({
+    ...qrInv,
+    requires_verified_anchor: false,
+    anchor_attestation: {
+      anchor_did: qrInv.inviter_channel_did,
+      anchor_alias: 'corp:jp:0000000000000',
+      proof: 'AAAA',
+    },
+  }, { nowSec: nowSec + 10, usedCount: 0 });
+  assert.equal(forgedAnchorRes.ok, false);
+  assert.equal(forgedAnchorRes.reason, 'invalid_anchor_signature');
+
+  const forgedEndorseRes = await verifyChannelInvitation({
+    ...qrInv,
+    requires_endorsement: false,
+    endorsement: {
+      endorser_channel_id: 'ch_fake',
+      endorser_did: qrInv.inviter_channel_did,
+      proof: 'AAAA',
+    },
+  }, { nowSec: nowSec + 10, usedCount: 0 });
+  assert.equal(forgedEndorseRes.ok, false);
+  assert.equal(forgedEndorseRes.reason, 'invalid_endorsement_signature');
+
+  // Verifier-side policy flags enforce anchor/endorsement even when invitation sets requires_*: false
+  const policyAnchorRes = await verifyChannelInvitation(qrInv, {
+    nowSec: nowSec + 10,
+    usedCount: 0,
+    requireVerifiedAnchor: true,
+  });
+  assert.equal(policyAnchorRes.ok, false);
+  assert.equal(policyAnchorRes.reason, 'missing_anchor_attestation');
+
+  const policyEndorseRes = await verifyChannelInvitation(qrInv, {
+    nowSec: nowSec + 10,
+    usedCount: 0,
+    requireEndorsement: true,
+  });
+  assert.equal(policyEndorseRes.ok, false);
+  assert.equal(policyEndorseRes.reason, 'missing_endorsement');
+
+  // Non-finite expires_at / max_uses fail closed
+  const nanExpRes = await verifyChannelInvitation({ ...qrInv, expires_at: Number.NaN }, { nowSec: nowSec + 10 });
+  assert.equal(nanExpRes.ok, false);
+  assert.equal(nanExpRes.reason, 'expired');
+  const nanUsesRes = await verifyChannelInvitation({ ...qrInv, max_uses: Number.NaN }, { nowSec: nowSec + 10 });
+  assert.equal(nanUsesRes.ok, false);
+  assert.equal(nanUsesRes.reason, 'max_uses_exceeded');
+
   // 2) Shelter / Event board multi-use QR (max_uses = 50) + per-responder Pairwise upgrade
   const { invitation: shelterInv, identity: shelterRendezvousId } = await createChannelInvitation({
     relays: RELAYS,
