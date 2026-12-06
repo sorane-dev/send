@@ -1599,12 +1599,14 @@ export async function verifyEmbeddedSdJwtHolderBinding(
   sdJwtCompact: string,
   expectedSenderDid: string,
   issuerPublicJwk?: P256Jwk,
+  options?: { nowSec?: number; requireIssuerVerification?: boolean },
 ): Promise<{
   claims: Record<string, unknown>;
-  holderDid: string | null;
+  holderDid: string;
   issuerVerified: boolean;
 }> {
-  const issuerJwt = sdJwtCompact.split('~')[0];
+  const segments = sdJwtCompact.split('~');
+  const issuerJwt = segments[0];
   const parts = issuerJwt.split('.');
   if (parts.length !== 3) {
     throw new Error('Malformed SD-JWT compact string');
@@ -1613,11 +1615,24 @@ export async function verifyEmbeddedSdJwtHolderBinding(
   const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(headerPart))) as { alg?: string };
   const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadPart))) as Record<string, unknown>;
 
+  if (header.alg !== 'ES256') {
+    throw new Error(`Unsupported SD-JWT alg: ${String(header.alg)}`);
+  }
+
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
+  if (claims.exp !== undefined) {
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= nowSec) {
+      throw new Error('SD-JWT credential has expired');
+    }
+  }
+  if (claims.nbf !== undefined) {
+    if (typeof claims.nbf !== 'number' || !Number.isFinite(claims.nbf) || claims.nbf > nowSec + 60) {
+      throw new Error('SD-JWT credential is not yet valid');
+    }
+  }
+
   let issuerVerified = false;
   if (issuerPublicJwk) {
-    if (header.alg !== 'ES256') {
-      throw new Error(`Unsupported SD-JWT alg: ${String(header.alg)}`);
-    }
     const key = await crypto.subtle.importKey(
       'jwk',
       canonicalPublicP256Jwk(issuerPublicJwk),
@@ -1635,14 +1650,59 @@ export async function verifyEmbeddedSdJwtHolderBinding(
       throw new Error('SD-JWT issuer signature verification failed');
     }
     issuerVerified = true;
+  } else if (options?.requireIssuerVerification) {
+    throw new Error('SD-JWT issuer public key is required for verification');
   }
 
-  let holderDid: string | null = null;
   const cnf = claims.cnf as { jwk?: P256Jwk } | undefined;
-  if (cnf?.jwk) {
-    holderDid = didJwkFromPublicJwk(cnf.jwk);
-    if (holderDid !== expectedSenderDid) {
-      throw new Error(`VC holder-binding mismatch: credential bound to ${holderDid}, COSE sender is ${expectedSenderDid}`);
+  if (!cnf?.jwk) {
+    throw new Error('SD-JWT missing cnf.jwk holder binding');
+  }
+  const holderDid = didJwkFromPublicJwk(cnf.jwk);
+  if (holderDid !== expectedSenderDid) {
+    throw new Error(`VC holder-binding mismatch: credential bound to ${holderDid}, COSE sender is ${expectedSenderDid}`);
+  }
+
+  // If a Key Binding JWT is present after the final '~', verify its signature and sd_hash.
+  if (segments.length > 1) {
+    const kbJwt = segments[segments.length - 1];
+    if (kbJwt.length > 0) {
+      const kbParts = kbJwt.split('.');
+      if (kbParts.length !== 3) {
+        throw new Error('Malformed SD-JWT Key Binding JWT');
+      }
+      const [kbHeaderPart, kbPayloadPart, kbSigPart] = kbParts;
+      const kbHeader = JSON.parse(new TextDecoder().decode(base64UrlDecode(kbHeaderPart))) as {
+        alg?: string;
+        typ?: string;
+      };
+      const kbClaims = JSON.parse(new TextDecoder().decode(base64UrlDecode(kbPayloadPart))) as Record<string, unknown>;
+      if (kbHeader.alg !== 'ES256' || kbHeader.typ !== 'kb+jwt') {
+        throw new Error('Invalid SD-JWT Key Binding JWT header');
+      }
+      const holderKey = await crypto.subtle.importKey(
+        'jwk',
+        canonicalPublicP256Jwk(cnf.jwk),
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['verify'],
+      );
+      const kbOk = await crypto.subtle.verify(
+        { name: 'ECDSA', hash: 'SHA-256' },
+        holderKey,
+        toArrayBuffer(base64UrlDecode(kbSigPart)),
+        toArrayBuffer(new TextEncoder().encode(`${kbHeaderPart}.${kbPayloadPart}`)),
+      );
+      if (!kbOk) {
+        throw new Error('SD-JWT Key Binding JWT signature verification failed');
+      }
+      const sdPrefix = `${segments.slice(0, -1).join('~')}~`;
+      const expectedSdHash = base64UrlEncode(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sdPrefix))),
+      );
+      if (kbClaims.sd_hash !== expectedSdHash) {
+        throw new Error('SD-JWT Key Binding JWT sd_hash mismatch');
+      }
     }
   }
 
