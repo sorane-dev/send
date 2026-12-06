@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
-  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
+  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
@@ -91,8 +91,14 @@ function resetDraft() {
   element('chat-field').replaceChildren();
   element('chat-help').reset();
   element('applicant-guidance').replaceChildren();
-  const guidance = renderApplicantGuidance(state?.openForm.form.procedure?.guidance);
+  const form = state?.openForm.form;
+  const guidance = renderApplicantGuidance(form?.procedure?.guidance);
   if (guidance) element('applicant-guidance').append(guidance);
+}
+
+async function showReviewOrganizerCode(openForm) {
+  const form = openForm?.form;
+  element('review-organizer-code').textContent = form?.procedure ? await spotOrganizerCode(form.receiverDid) : '';
 }
 
 function focusChatField() {
@@ -281,6 +287,7 @@ element('invitation-form').addEventListener('submit', (event) => {
       return { invitation, openForm, pending: null, sent: false };
     });
     resetDraft();
+    await showReviewOrganizerCode(openForm);
     status.textContent = isV2Form(openForm)
       ? '主催者の署名を確認しました（Spot v2 帳票）。'
       : '主催者の署名を確認しました。';
@@ -493,6 +500,7 @@ try {
   db = await openSpotStorage();
   state = await spotState(db);
   resetDraft();
+  await showReviewOrganizerCode(state?.openForm);
   render();
   status.textContent = state ? '保存済みの帳票を開きました。' : '主催者から受け取った招待を入力してください。';
   if ('serviceWorker' in navigator) {

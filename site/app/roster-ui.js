@@ -49,6 +49,7 @@ import {
   SPOT_V2_MAX_FIELDS,
   SpotV2QrCapacityError,
   spotFormV2FromRoster,
+  spotOrganizerCode,
   spotRowV2ToRosterCreatedEvent,
 } from './protocol/spot-intake.js';
 
@@ -532,6 +533,17 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
     box.classList.remove('hidden');
     tokenEl.value = rec.invitation.invitation;
+    const organizerCode = $('roster-organizer-code');
+    const organizerNote = organizerCode.parentElement;
+    organizerNote.hidden = true;
+    if (rec.procedure) {
+      const invitation = rec.invitation;
+      void spotOrganizerCode(invitation.form.receiverDid).then((code) => {
+        if (currentRecord()?.invitation !== invitation) return;
+        organizerCode.textContent = code;
+        organizerNote.hidden = false;
+      }).catch(() => {});
+    }
     const spotLink = $('link-roster-spot-open');
     if (spotLink) {
       spotLink.href = `../spot/#invite=${encodeURIComponent(rec.invitation.invitation)}`;

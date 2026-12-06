@@ -270,6 +270,7 @@
           <p id="procedure-import-status" class="small" role="status"></p>
           <div id="procedure-preview" class="hidden">
             <div id="procedure-preview-content"></div>
+            <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。</p>
             <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
           </div>
         </article>
@@ -326,6 +327,7 @@
                 <canvas id="roster-invite-qr" aria-label="招待 QR コード"></canvas>
               </div>
               <div class="roster-invite-meta">
+                <p class="small" hidden>主催者確認コード <strong id="roster-organizer-code"></strong>。招待とあわせて申請者に案内してください。</p>
                 <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で開く）</label>
                 <textarea id="roster-invite-token" rows="3" readonly></textarea>
                 <div class="btn-row">

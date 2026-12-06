@@ -790,6 +790,11 @@ export async function spotRowV2ToRosterCreatedEvent(
   });
 }
 
+export async function spotOrganizerCode(receiverDid: string): Promise<string> {
+  const hash = await keyHashFromDid(receiverDid);
+  return `${hash.slice(0, 8)}-${hash.slice(8, 16)}`.toUpperCase();
+}
+
 /**
  * Extracts unverified receiverDid and title from a Spot v1/v2 invitation token purely to pre-fill
  * the recipient confirmation UI (with a short human-verifiable keyHash fingerprint).
@@ -823,10 +828,9 @@ export async function inspectSpotInvitationUnverified(invitation: string): Promi
   if (typeof preview.receiverDid !== 'string' || !preview.receiverDid.startsWith('did:jwk:')) {
     throw new Error('Spot invitation missing receiverDid');
   }
-  const kh = await keyHashFromDid(preview.receiverDid);
   return {
     receiverDid: preview.receiverDid,
-    keyHashShort: `${kh.slice(0, 8)}-${kh.slice(8, 16)}`.toUpperCase(),
+    keyHashShort: await spotOrganizerCode(preview.receiverDid),
     ...(typeof preview.title === 'string' ? { title: preview.title } : {}),
     mode: isRef ? 'reference' : 'inline',
   };
