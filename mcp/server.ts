@@ -1220,20 +1220,25 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
             // Attempt opening with sender manifest fetched on demand if subkey-signed
             const principalDid = ctx.profile.principalDid!;
-            const local = await fetchManifestByKeyHash(relayUrl, await keyHashFromDid(principalDid));
+            const contacts = loadTofuContacts(ctx.profile.name, baseDir);
+            const selfHash = await keyHashFromDid(principalDid);
+            const pinned = Object.values(contacts).flatMap((contact) =>
+              contact.did === principalDid && contact.key_hash === selfHash && contact.manifest ? [contact.manifest] : [],
+            ).sort((a, b) => b.seq - a.seq)[0];
+            const fetched = await fetchManifestByKeyHash(relayUrl, selfHash).catch(() => undefined);
+            const local = fetched && (!pinned || fetched.seq >= pinned.seq) ? fetched : pinned;
             let opened;
             try {
               opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                 recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                 recipientDid: principalDid,
-                recipientSubmissionPolicy: local.submission_policy,
+                recipientSubmissionPolicy: local?.submission_policy,
                 nowMs: getNowMs(),
               });
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (msg.includes('Sender manifest required')) {
-                const contacts = loadTofuContacts(ctx.profile.name, baseDir);
-                const candidateManifests: EndpointManifest[] = [local];
+                const candidateManifests: EndpointManifest[] = local ? [local] : [];
                 for (const c of Object.values(contacts)) {
                   if (c.manifest) candidateManifests.push(c.manifest);
                   else {
@@ -1250,7 +1255,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
                     opened = await openDeliveryEnvelope<Record<string, unknown>>(stored.envelope, {
                       recipientPrivateJwk: ctx.profile.encryptionKey.privateJwk,
                       recipientDid: principalDid,
-                      recipientSubmissionPolicy: local.submission_policy,
+                      recipientSubmissionPolicy: local?.submission_policy,
                       senderManifest: sm,
                       nowMs: getNowMs(),
                     });
