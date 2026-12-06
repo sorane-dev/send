@@ -302,8 +302,14 @@ const INVITE_REF_PREFIX = 'sorane-spot-ref:';
 const INVITE_V2_SCHEMA = 'sorane.spot.form.v2';
 const INVITE_REF_V2_SCHEMA = 'sorane.spot.ref.v2';
 const CONTENT_TYPE_V2 = 'application/vnd.sorane.spot-v2+json';
-const MAX_V2_FIELDS = 24;
+export const SPOT_V2_MAX_FIELDS = 24;
 const MAX_V2_ANSWER_BYTES = 8192;
+
+export class SpotV2QrCapacityError extends Error {
+  constructor(readonly tokenBytes: number) {
+    super('Spot v2 form exceeds single-QR capacity; provide formUrl for hybrid reference QR mode');
+  }
+}
 
 export interface SpotFormV2 {
   schema: typeof INVITE_V2_SCHEMA;
@@ -371,7 +377,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     || typeof rosterId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(rosterId)
     || typeof title !== 'string' || !title.trim() || title.length > 120
     || typeof receiverDid !== 'string' || typeof relay !== 'string'
-    || !Array.isArray(fields) || fields.length === 0 || fields.length > MAX_V2_FIELDS) {
+    || !Array.isArray(fields) || fields.length === 0 || fields.length > SPOT_V2_MAX_FIELDS) {
     throw new Error('Invalid Spot v2 form definition');
   }
   const relayUrl = validateSafeHttpsUrl(relay);
@@ -487,7 +493,7 @@ export async function createSpotInvitationV2(
   }
 
   if (!options.formUrl) {
-    throw new Error('Spot v2 form exceeds single-QR capacity; provide formUrl for hybrid reference QR mode');
+    throw new SpotV2QrCapacityError(signedFormToken.length);
   }
   const safeFormUrl = validateSafeHttpsUrl(options.formUrl).href;
   const refPayload: SpotFormRefV2 = {

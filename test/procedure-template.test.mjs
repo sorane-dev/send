@@ -29,6 +29,8 @@ import {
   createSpotInvitationV2,
   loadSpotFormV2,
   prepareSpotResponseV2,
+  SPOT_QR_MAX_BYTES,
+  SpotV2QrCapacityError,
   spotRowV2ToRosterCreatedEvent,
   submitSpotResponseV2,
 } from '../protocol/spot-intake.js';
@@ -100,6 +102,25 @@ test('procedure import rejects unsupported or misspelled identity and role setti
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('from_id_claim: full_name', 'from_id_claim: unknown')), /unknown identity claim/);
   assert.throws(() => parseProcedureTemplateMarkdown(markdown.replace('    sensitivity: restricted\n', '')), /allowed_roles with restricted sensitivity/);
   assert.equal(parseProcedureTemplateMarkdown(markdown).identity_verification.required, true);
+});
+
+test('a valid field count can still exceed the capacity of a signed procedure invitation', async () => {
+  const frontmatter = [
+    '---', 'schema: sorane.procedure.template.v1', 'id: household-form', 'title: 世帯員調査票', 'intake_fields:',
+    ...Array.from({ length: 18 }, (_, index) =>
+      `  - id: field_${index}\n    label: 申請者または世帯員についての記入項目${index + 1}`),
+    '---', '申請者の案内',
+  ].join('\n');
+  const template = parseProcedureTemplateMarkdown(frontmatter);
+  const owner = await generateSigningKeyPair();
+  const { spotFormV2 } = compileProcedureTemplate(template, {
+    ownerAnchorDid: owner.did, relayUrl: 'https://send.sorane.dev/api/delivery/v1',
+  });
+  await assert.rejects(createSpotInvitationV2(spotFormV2, owner),
+    (error) => error instanceof SpotV2QrCapacityError && error.tokenBytes > SPOT_QR_MAX_BYTES);
+  const shorter = { ...spotFormV2, fields: spotFormV2.fields.slice(0, 10) };
+  const signed = await createSpotInvitationV2(shorter, owner);
+  assert.ok(signed.invitation.length <= SPOT_QR_MAX_BYTES);
 });
 
 test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec -> Spot intake -> review -> SD-JWT VC selective disclosure -> reinspection revoke', async () => {

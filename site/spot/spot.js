@@ -3,6 +3,7 @@ import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
   prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
+import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
 import { openSpotStorage, spotState } from './storage.js';
 
 const element = (id) => document.getElementById(id);
@@ -12,7 +13,6 @@ const responsePanel = element('response-panel');
 const fields = element('fields');
 const responseForm = element('response-form');
 const qrPanel = element('qr-panel');
-const publicRelay = 'https://send.sorane.dev';
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 let db;
 let state;
@@ -25,7 +25,7 @@ function isV2Form(openForm) {
 
 function relayFetch(input, options) {
   const url = new URL(input);
-  if (url.origin !== publicRelay) throw new Error('この帳票のリレーには接続できません。');
+  if (url.origin !== DEFAULT_PUBLIC_RELAY_URL) throw new Error('この帳票のリレーには接続できません。');
   const target = local ? new URL(url.pathname + url.search, location.origin) : url;
   return fetch(target, { ...options, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
 }

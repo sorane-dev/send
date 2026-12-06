@@ -3315,9 +3315,6 @@ function initAiAndWalletModes() {
   rosterUi = initRosterUi({
     state, saveState, toast, $, getRelayApiBase,
     async ensureManifest(identity, relay) {
-      if (identity.manifest?.relays.length !== 1 || identity.manifest.relays[0].url !== relay) {
-        throw new Error('受付に使うリレーで送信者情報を再公開してください。');
-      }
       const published = await fetchManifest(relay, identity.keyHash);
       if (!published || published.seq < identity.manifest.seq) await publishManifest(identity);
     },
