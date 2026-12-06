@@ -7,9 +7,12 @@ import { pathToFileURL } from 'node:url';
 import { createIssuanceWallet, httpsTransport, randomToken } from './wallet.mjs';
 import { openIssuanceVault } from './vault.mjs';
 
-const configFile = process.argv[2];
-if (!configFile) throw new Error('Usage: node wallet-cli.mjs /path/to/wallet-config.json');
+const [configFile, offerFlag, offerFile, ...extra] = process.argv.slice(2);
+if (!configFile || extra.length || (offerFlag !== undefined && (offerFlag !== '--offer-file' || !offerFile))) {
+  throw new Error('Usage: node wallet-cli.mjs /path/to/wallet-config.json [--offer-file /path/to/offer-link.txt]');
+}
 const config = JSON.parse(await readFile(configFile, 'utf8'));
+const credentialOffer = offerFile === undefined ? undefined : (await readFile(offerFile, 'utf8')).trim();
 const path = (name) => resolve(dirname(configFile), config[name]);
 const callback = new URL(config.redirectUri);
 if (callback.protocol !== 'https:' || callback.hostname !== 'localhost' || callback.pathname === '/' ||
@@ -28,7 +31,10 @@ const vaultKeyStat = await lstat(vaultKeyPath);
 if (!vaultKeyStat.isFile() || (vaultKeyStat.mode & 0o077)) throw new Error('Wallet vault key file must be private');
 const vault = await openIssuanceVault(path('vaultDir'), await readFile(vaultKeyPath));
 const wallet = createIssuanceWallet({
-  ...config, trustedIacas, attestClient, attestKeys, save: vault.save, transport: httpsTransport({ ca }),
+  ...config, trustedIacas, attestClient, attestKeys, transport: httpsTransport({ ca }),
+  async save(record) {
+    console.log(`Credential receipt ID: ${await vault.save(record)}`);
+  },
 });
 const launchCode = randomToken();
 const browserKey = randomToken();
@@ -54,7 +60,7 @@ const server = createServer({ ...tls, requestTimeout: 20_000, headersTimeout: 80
   try {
     if (state === 'waiting' && req.url === `/start/${launchCode}`) {
       state = 'starting';
-      flow = await wallet.begin();
+      flow = await wallet.begin({ credentialOffer });
       state = 'pending';
       res.writeHead(303, {
         location: flow.url, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',

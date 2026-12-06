@@ -6,12 +6,13 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey, randomBytes, X509Certificate } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   computeDelegationDigest,
@@ -32,6 +33,7 @@ import {
 } from '../protocol/delivery-envelope.js';
 import {
   CborTag,
+  buildOid4vpDcApiTranscript,
   buildOid4vpRedirectTranscript,
   buildOid4vpSessionTranscript,
   decodeMdocCborExact,
@@ -55,6 +57,8 @@ import {
 } from '../mcp/profile-store.js';
 import { createSendMcpHandler, verifyX5ChainWithIacaPems } from '../mcp/server.js';
 import { createVerifier } from '../deploy/oid4vp-verifier/server.mjs';
+import { prepareMdocPresentation } from '../deploy/oid4vci-wallet/presentation.mjs';
+import { openIssuanceVault } from '../deploy/oid4vci-wallet/vault.mjs';
 
 function createTempDir() {
   return mkdtempSync(join(tmpdir(), 'sorane-send-oid4vp-test-'));
@@ -175,7 +179,7 @@ async function buildSignedMdocDeviceResponse({
     const itemInner = encodeMdocCbor(
       new Map([
         ['digestID', digestId],
-        ['random', new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, digestId])],
+        ['random', randomBytes(16)],
         ['elementIdentifier', k],
         ['elementValue', v],
       ]),
@@ -264,7 +268,18 @@ test('OpenID4VP 1.0 redirect transcript matches Appendix B.2.6.1', async () => {
     '83f6f682714f70656e494434565048616e646f7665725820048bc053c00442af9b8eed494cefdd9d95240d254b046b11b68013722aad38ac');
 });
 
-test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the original browser', async (t) => {
+test('OpenID4VP 1.0 DC API transcript matches Appendix B.2.6.2', async () => {
+  const transcript = await buildOid4vpDcApiTranscript(
+    'https://example.com',
+    'exc7gBkxjx1rdc9udRrveKvSsJIq80avlXeLHhGwqtA',
+    { kty: 'EC', crv: 'P-256', x: 'DxiH5Q4Yx3UrukE2lWCErq8N8bqC9CHLLrAwLz5BmE0', y: 'XtLM4-3h5o3HUH0MHVJV0kyq0iBlrBwlh8qEDMZ4-Pc' },
+  );
+  // Appendix B.2.6.2's Handover, wrapped in the SessionTranscript array.
+  assert.equal(Buffer.from(transcript).toString('hex'),
+    '83f6f682764f70656e4944345650444341504948616e646f7665725820fbece366f4212f9762c74cfdbf83b8c69e371d5d68cea09cb4c48ca6daab761a');
+});
+
+async function testHttpsVerifier(t, profile = {}) {
   const dir = createTempDir();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pki = generateTestIacaAndDsCerts(dir);
@@ -283,6 +298,7 @@ test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the
     signingKey: createPrivateKey({ key: pki.dsPrivateJwk, format: 'jwk' }).export({ type: 'pkcs8', format: 'pem' }),
     signingChainPem: new X509Certificate(pki.dsCertDer).toString(),
     iacaPem: pki.rootCertPem,
+    ...profile,
   });
   await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -300,6 +316,11 @@ test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the
     req.on('error', reject);
     req.end(body);
   });
+  return { admin, http, pki, dir };
+}
+
+test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the original browser', async (t) => {
+  const { admin, http, pki } = await testHttpsVerifier(t);
   assert.equal((await http('/sessions', 'POST')).code, 401);
   const started = await http('/sessions', 'POST', { authorization: `Bearer ${admin}` });
   assert.equal(started.code, 201);
@@ -351,6 +372,209 @@ test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the
   assert.equal((await http(callback.pathname + callback.search, 'GET', { cookie })).code, 303);
   assert.equal((await http(callback.pathname + callback.search, 'GET', { cookie })).code, 400);
   assert.match((await http(result, 'GET', { cookie })).body, /Presentation verified/);
+});
+
+test('Send requests only the EU PID age flag over DC API and verifies the browser-bound mdoc', async (t) => {
+  const { admin, http, pki } = await testHttpsVerifier(t, {
+    purpose: 'eudi_age_over_18', responseMode: 'dc_api.jwt',
+    registrationCertificate: 'eyJhbGciOiJFUzI1NiJ9.e30.c3ludGhldGlj',
+  });
+  const origin = 'https://localhost';
+  const docType = 'eu.europa.ec.eudi.pid.1';
+  const device = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const devicePrivateJwk = await crypto.subtle.exportKey('jwk', device.privateKey);
+  const devicePublicJwk = await crypto.subtle.exportKey('jwk', device.publicKey);
+  for (const [disclosedClaims, status] of [
+    [{ age_over_18: false }, 400],
+    [{ age_over_18: true, birth_date: '2000-01-01' }, 400],
+    [{ age_over_18: true }, 200],
+  ]) {
+    const session = await http('/sessions', 'POST', { authorization: `Bearer ${admin}` });
+    assert.equal(session.code, 201);
+    const id = new URL(JSON.parse(session.body).presentation_uri).pathname.split('/').at(-1);
+    const cookie = session.headers['set-cookie'][0].split(';')[0];
+    assert.equal((await http(`/present/${id}`, 'GET')).code, 403);
+    assert.match((await http(`/present/${id}`, 'GET', { cookie })).body, /Continue with a wallet/);
+    const request = await http(`/request/${id}`, 'GET', { cookie });
+    const [digital] = JSON.parse(request.body).requests;
+    assert.equal(digital.protocol, 'openid4vp-v1-signed');
+    const jar = JSON.parse(Buffer.from(digital.data.request.split('.')[1], 'base64url'));
+    assert.equal(jar.response_mode, 'dc_api.jwt');
+    assert.equal(jar.response_uri, undefined);
+    assert.equal(jar.state, undefined);
+    assert.deepEqual(jar.expected_origins, [origin]);
+    assert.equal(jar.verifier_info[0].format, 'registration_cert');
+    assert.deepEqual(jar.dcql_query.credentials[0].claims, [{ path: [docType, 'age_over_18'], values: [true] }]);
+
+    const enc = jar.client_metadata.jwks.keys[0];
+    const transcript = await buildOid4vpDcApiTranscript(origin, jar.nonce, enc);
+    const cbor = await buildSignedMdocDeviceResponse({
+      docType, namespace: docType, disclosedClaims, sessionTranscriptCbor: transcript,
+      issuerPrivateJwk: pki.dsPrivateJwk, x5chainDer: [pki.dsCertDer], devicePrivateJwk, devicePublicJwk,
+    });
+    const form = new URLSearchParams({
+      response: await encryptJweCompactEcdhEs(enc, Buffer.from(JSON.stringify({
+        vp_token: { age: [base64UrlEncode(cbor)] },
+      }))),
+    }).toString();
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', cookie, origin };
+    assert.equal((await http(`/response/${id}`, 'POST', { ...headers, origin: 'https://other.example' }, form)).code, 403);
+    const posted = await http(`/response/${id}`, 'POST', headers, form);
+    assert.equal(posted.code, status);
+    if (status === 200) {
+      const returnUrl = new URL(JSON.parse(posted.body).redirect_uri);
+      assert.equal((await http(returnUrl.pathname + returnUrl.search, 'GET', { cookie })).code, 303);
+      assert.match((await http(returnUrl.pathname, 'GET', { cookie })).body, /Presentation verified/);
+      assert.equal((await http(`/response/${id}`, 'POST', headers, form)).code, 400);
+    }
+  }
+});
+
+test('Send Wallet applies issuer reuse policy at the actual mdoc presentation entrypoint', async (t) => {
+  const { admin, http, pki, dir } = await testHttpsVerifier(t, { purpose: 'eudi_age_over_18' });
+  const verifierOrigin = 'https://localhost';
+  const docType = 'eu.europa.ec.eudi.pid.1';
+  const vaultKey = randomBytes(32);
+  const vault = await openIssuanceVault(dir, vaultKey);
+  const credentials = [];
+  for (let index = 0; index < 2; index++) {
+    const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const holderKey = await crypto.subtle.exportKey('jwk', pair.privateKey);
+    const issued = decodeMdocCborExact(await buildSignedMdocDeviceResponse({
+      docType, namespace: docType, disclosedClaims: { age_over_18: true },
+      issuerPrivateJwk: pki.dsPrivateJwk, x5chainDer: [pki.dsCertDer], devicePrivateJwk: holderKey,
+      devicePublicJwk: await crypto.subtle.exportKey('jwk', pair.publicKey),
+      sessionTranscriptCbor: encodeMdocCbor([null, null, null]),
+      validFrom: new Date(Date.now() - 120_000).toISOString(),
+      validUntil: new Date(Date.now() + 60_000).toISOString(),
+    })).get('documents')[0].get('issuerSigned');
+    credentials.push({
+      credential: base64UrlEncode(encodeMdocCbor(issued)),
+      holderKey: createPrivateKey({ key: holderKey, format: 'jwk' }).export({ type: 'pkcs8', format: 'pem' }),
+    });
+  }
+  const once = await vault.save({ docType, credentials, reusePolicy: { method: 'once_only', batchSize: 2, renewBelow: 1 } });
+  const limited = await vault.save({ docType, credentials: credentials.slice(0, 1),
+    reusePolicy: { method: 'limited_time', batchSize: 1, renewBefore: 120 },
+  });
+  async function prepare(receipt, offlineFallback = false) {
+    const session = await http('/sessions', 'POST', { authorization: `Bearer ${admin}` });
+    const { authorization_request: link } = JSON.parse(session.body);
+    const wallet = await openIssuanceVault(dir, vaultKey);
+    return prepareMdocPresentation({
+      link, verifierOrigin, vault: wallet, record: await wallet.load(receipt), offlineFallback,
+      issuerRoots: [pki.rootCertDer], readerRoots: [pki.rootCertDer],
+      transport: async (url, { method, headers, body } = {}) => {
+        assert.equal(url.origin, verifierOrigin);
+        const response = await http(url.pathname + url.search, method, headers, body);
+        return { status: response.code, headers: response.headers, body: response.body };
+      },
+    });
+  }
+  const [first, racing] = await Promise.all([prepare(once), prepare(once)]);
+  assert.equal(first.renewalSuggested, true);
+  const results = await Promise.allSettled([first.submit(true), racing.submit(true)]);
+  assert.deepEqual(results.map((result) => result.status).sort(), ['fulfilled', 'rejected']);
+  const second = await prepare(once);
+  await second.submit(true);
+  const exhausted = await prepare(once);
+  assert.equal(exhausted.disclosure, undefined);
+  assert.equal(exhausted.renewalSuggested, true);
+  const fallback = await prepare(once, true);
+  assert.equal(fallback.reusing, true);
+  await fallback.submit(true);
+  for (let index = 0; index < 2; index++) {
+    const reusable = await prepare(limited);
+    assert.equal(reusable.renewalSuggested, true);
+    await reusable.submit(true);
+  }
+});
+
+const longfellowFixture = {
+  server: process.env.SEND_TEST_LONGFELLOW_SERVER,
+  prover: process.env.SEND_TEST_LONGFELLOW_PROVER,
+  circuit: process.env.SEND_TEST_LONGFELLOW_CIRCUIT,
+};
+test('Longfellow v7 proves age twice from one mdoc and rejects reuse in a different Send session', {
+  skip: !Object.values(longfellowFixture).every(Boolean), timeout: 60_000,
+}, async (t) => {
+  const endpoint = 'http://127.0.0.1:8877';
+  const { admin, http, pki, dir } = await testHttpsVerifier(t, {
+    purpose: 'eudi_proof_of_age', responseMode: 'dc_api.jwt', longfellowUrl: `${endpoint}/zkverify`,
+  });
+  const roots = join(dir, 'longfellow-roots.pem');
+  writeFileSync(roots, pki.rootCertPem);
+  const sidecar = spawn(longfellowFixture.server, [
+    '-port', new URL(endpoint).host, '-vical_url', '', '-cacerts', roots,
+    '-circuit_dir', join(longfellowFixture.circuit, '..'),
+  ], { stdio: 'ignore' });
+  t.after(() => sidecar.kill());
+  let ready = false;
+  for (let attempt = 0; attempt < 60 && !ready && sidecar.exitCode === null; attempt++) {
+    ready = (await fetch(`${endpoint}/healthz`).catch(() => null))?.ok === true;
+    if (!ready) await delay(250);
+  }
+  assert.equal(ready, true, 'Longfellow reference verifier did not start');
+
+  const origin = 'https://localhost';
+  const docType = 'eu.europa.ec.av.1';
+  const device = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const devicePrivateJwk = await crypto.subtle.exportKey('jwk', device.privateKey);
+  const devicePublicJwk = await crypto.subtle.exportKey('jwk', device.publicKey);
+  const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const timestamp = iso(Date.now());
+  const signedOptions = {
+    docType, namespace: docType, disclosedClaims: { age_over_18: true, birth_date: '2000-01-01' },
+    issuerPrivateJwk: pki.dsPrivateJwk, x5chainDer: [pki.dsCertDer], devicePrivateJwk, devicePublicJwk,
+    validFrom: iso(Date.now() - 120_000), validUntil: iso(Date.now() + 60 * 60_000),
+  };
+  const cbor = join(dir, 'mdoc.cbor');
+  const session = join(dir, 'transcript.cbor');
+  const proofFile = join(dir, 'proof.bin');
+  const point = ['x', 'y'].map((coordinate) => '0x' + Buffer.from(pki.dsPrivateJwk[coordinate], 'base64url').toString('hex'));
+  let issued;
+  const proofs = [];
+  for (const index of [0, 1, 2]) {
+    const started = await http('/sessions', 'POST', { authorization: `Bearer ${admin}` });
+    const id = new URL(JSON.parse(started.body).presentation_uri).pathname.split('/').at(-1);
+    const cookie = started.headers['set-cookie'][0].split(';')[0];
+    const digital = JSON.parse((await http(`/request/${id}`, 'GET', { cookie })).body).requests[0];
+    const jar = JSON.parse(Buffer.from(digital.data.request.split('.')[1], 'base64url'));
+    const [query] = jar.dcql_query.credentials;
+    assert.equal(query.format, 'mso_mdoc_zk');
+    const key = jar.client_metadata.jwks.keys[0];
+    const transcript = await buildOid4vpDcApiTranscript(origin, jar.nonce, key);
+    if (index < 2) {
+      const raw = decodeMdocCborExact(await buildSignedMdocDeviceResponse({ ...signedOptions, sessionTranscriptCbor: transcript }));
+      const document = raw.get('documents')[0];
+      issued ??= document.get('issuerSigned');
+      if (issued.get('issuerAuth') instanceof CborTag) issued.set('issuerAuth', issued.get('issuerAuth').value);
+      document.set('issuerSigned', issued);
+      const auth = document.get('deviceSigned').get('deviceAuth');
+      if (auth.get('deviceSignature') instanceof CborTag) auth.set('deviceSignature', auth.get('deviceSignature').value);
+      writeFileSync(cbor, encodeMdocCbor(raw));
+      writeFileSync(session, transcript);
+      execFileSync(longfellowFixture.prover, [
+        longfellowFixture.circuit, cbor, session, ...point, timestamp, docType, proofFile,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const data = new Map([
+        ['docType', docType], ['zkSystemId', query.meta.zk_system_type[0].id],
+        ['timestamp', new CborTag(0, timestamp)], ['msoX5chain', pki.dsCertDer],
+        ['issuerSigned', new Map([[docType, [new Map([['elementIdentifier', 'age_over_18'], ['elementValue', true]])]]])],
+      ]);
+      proofs.push(encodeMdocCbor(new Map([
+        ['version', '1.0'], ['status', 0], ['zkDocuments', [new Map([
+          ['documentData', new CborTag(24, encodeMdocCbor(data))], ['proof', readFileSync(proofFile)],
+        ])]],
+      ])));
+    }
+    const payload = Buffer.from(JSON.stringify({ vp_token: { age: [base64UrlEncode(proofs[index % 2])] } }));
+    const result = await http(`/response/${id}`, 'POST',
+      { 'content-type': 'application/x-www-form-urlencoded', origin, cookie },
+      new URLSearchParams({ response: await encryptJweCompactEcdhEs(key, payload) }).toString());
+    assert.equal(result.code, index === 2 ? 400 : 200);
+  }
+  assert.notDeepEqual(proofs[0], proofs[1]);
 });
 
 test('DCQL statutory guard, monotonic re-delegation attenuation, and Holder triage', async () => {
@@ -1302,5 +1526,16 @@ test('OID4VP JAR cryptographic verification (verifyOid4vpRequestJwt & triageInco
         nowSec,
       }),
     /client_id mismatch/i,
+  );
+
+  // Self-signed header.jwk without did:jwk client_id or expectedSignerPublicJwk MUST be rejected
+  await assert.rejects(
+    () =>
+      verifyOid4vpRequestJwt(jwt, {
+        expectedClientId: 'web-origin:https://verifier.example.jp',
+        expectedNonce: 'bound-nonce-strict-1',
+        nowSec,
+      }),
+    /missing trusted verification public key/i,
   );
 });

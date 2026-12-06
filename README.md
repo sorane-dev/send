@@ -121,10 +121,11 @@ optional profiles independently:
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
-- In the local OIDF HAIP 1.0 suite, Send's OpenID4VCI 1.0 Final mdoc Wallet
-  passed all 23 modules of the wallet-initiated authorization-code plan.
-  The OpenID4VP 1.0 Final mdoc Verifier finished 7 modules with `3 PASSED`
-  and `4 REVIEW` (screenshots submitted).
+- In the local OIDF HAIP 1.0 suite, Send's OpenID4VCI mdoc Wallet passed
+  all 23 modules in each wallet-initiated and issuer-initiated offer variant.
+  OpenID4VP testing covered presentation of the same issued mdoc by Send
+  Wallet and verification of mdoc and SD-JWT VC. Modules requiring visual
+  evidence finished in `REVIEW` with screenshots attached.
   [Conformance results and scope](docs/conformance/openid4vc.md).
 - Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android
@@ -394,6 +395,7 @@ Strict, single-binary Rust implementations live in the Cargo workspace:
 - `crates/send-relay-bin`: Axum + bundled SQLite & 5-cloud stateless KVS relay server (`PORT=8080`, `DB_PATH`, `STORAGE_BACKEND`, `S3_*`, `DELIVERY_BLIND_READ_TOKEN`), full TS/OpenAPI parity (server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, CORS, SHA-256 fallback blob verification), container build at `deploy/rust/Dockerfile`
 - `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `send-file`, `save-file`, `storage-*`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)
 - `crates/send-crypto-ffi`: UniFFI bindings for Android (Kotlin) and iOS (Swift) exposing COSE/X-Wing, chunked AES-GCM, OID4VP/mdoc verification, and Profile E delegation & HITL approval (`AgentDelegationBridge`)
+- [`send-identity-match`](crates/send-identity-match/README.md) compares identity attributes offline and finds roster candidates for review.
 
 ```bash
 cargo fmt --all -- --check

@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Legal compliance, takedown, suspension, legal hold, encrypted access audit,
+// tamper-evident admin audit chain, and verified abuse report primitives.
+
+export type ComplianceTargetKind =
+  | 'key_hash'
+  | 'alias_key'
+  | 'envelope_id'
+  | 'blob_id'
+  | 'account_subject';
+
+export type AccessAuditEventType =
+  | 'manifest_put'
+  | 'alias_bind'
+  | 'account_bind'
+  | 'auth_session'
+  | 'submit'
+  | 'blob_upload'
+  | 'abuse_report';
+
+export interface ClientNetworkInfo {
+  ip: string;
+  port?: number;
+  user_agent?: string;
+}
+
+export interface SuspensionRecord {
+  target_kind: ComplianceTargetKind;
+  target_id: string;
+  reason_code: string;
+  legal_basis?: string;
+  case_ref?: string;
+  appeal_url?: string;
+  takedown: boolean;
+  created_at: number;
+  expires_at?: number;
+}
+
+export interface LegalHoldRecord {
+  hold_id: string;
+  target_kind: ComplianceTargetKind;
+  target_id: string;
+  case_ref: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface PreservedEvidenceRecord {
+  preserve_id: string;
+  target_kind: 'envelope_id' | 'blob_id';
+  target_id: string;
+  recipient_bucket?: string;
+  payload_json: string;
+  preserved_at: number;
+  expires_at: number;
+}
+
+export interface AccessAuditRecord {
+  event_id: string;
+  event_type: AccessAuditEventType;
+  target_id: string;
+  actor_bucket?: string;
+  occurred_at_ms: number;
+  /** AES-256-GCM sealed JSON of ClientNetworkInfo, or plaintext-redacted marker when encryption key is unset. */
+  sealed_network_info: string;
+  expires_at: number;
+}
+
+export interface AdminAuditEntry {
+  seq: number;
+  action: string;
+  actor: string;
+  target_kind?: ComplianceTargetKind;
+  target_id?: string;
+  case_ref?: string;
+  detail?: Record<string, unknown>;
+  occurred_at_ms: number;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface StoredAbuseReport {
+  report_id: string;
+  envelope_id: string;
+  reporter_bucket: string;
+  sender_did?: string;
+  reason_code: string;
+  verified: boolean;
+  report_json: string;
+  submitted_at: number;
+}
+
+export interface DeliveryComplianceStore {
+  putSuspension(record: SuspensionRecord): Promise<void>;
+  getSuspension(targetKind: ComplianceTargetKind, targetId: string, nowMs: number): Promise<SuspensionRecord | null>;
+  deleteSuspension(targetKind: ComplianceTargetKind, targetId: string): Promise<boolean>;
+
+  putLegalHold(record: LegalHoldRecord): Promise<void>;
+  getActiveLegalHolds(targetKind: ComplianceTargetKind, targetId: string, nowMs: number): Promise<LegalHoldRecord[]>;
+  deleteLegalHold(holdId: string): Promise<boolean>;
+  preserveEvidence(record: PreservedEvidenceRecord): Promise<void>;
+  listPreservedEvidence(targetKind: 'envelope_id' | 'blob_id', targetId: string): Promise<PreservedEvidenceRecord[]>;
+
+  appendAccessAudit(record: AccessAuditRecord): Promise<void>;
+  queryAccessAudit(filter: {
+    target_id?: string;
+    actor_bucket?: string;
+    from_ms?: number;
+    to_ms?: number;
+    limit?: number;
+  }): Promise<AccessAuditRecord[]>;
+  purgeExpiredAccessAudit(nowMs: number): Promise<number>;
+
+  appendAdminAudit(input: Omit<AdminAuditEntry, 'seq' | 'prev_hash' | 'entry_hash'>): Promise<AdminAuditEntry>;
+  listAdminAudit(limit?: number): Promise<AdminAuditEntry[]>;
+
+  putAbuseReport(record: StoredAbuseReport): Promise<void>;
+  listAbuseReports(limit?: number): Promise<StoredAbuseReport[]>;
+}
+
+export const DEFAULT_ACCESS_LOG_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const GENESIS_ADMIN_AUDIT_HASH = '0'.repeat(64);
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64Url(input: string): Uint8Array<ArrayBuffer> {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return toHex(new Uint8Array(digest));
+}
+
+function parsePort(raw: string | null | undefined): number | undefined {
+  if (!raw) return undefined;
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return undefined;
+  return n;
+}
+
+/**
+ * Parses IP address and TCP source port from request headers (when trustProxy is true)
+ * or peer connection info. Preserving TCP source port is required in Japan for CGNAT /
+ * MAP-E / DS-Lite subscriber identification under the Information Distribution Platform Act.
+ */
+export function extractClientNetworkInfo(
+  request: Request,
+  options: { trustProxy?: boolean; peerIp?: string; peerPort?: number } = {},
+): ClientNetworkInfo {
+  const headers = request.headers;
+  const trustProxy = Boolean(options.trustProxy);
+  let ip = options.peerIp ?? '';
+  let port = options.peerPort;
+
+  if (trustProxy) {
+    const cfIp = headers.get('cf-connecting-ip')?.trim();
+    const xff = headers.get('x-forwarded-for');
+    const forwarded = headers.get('forwarded');
+    const xfp = headers.get('x-forwarded-port') ?? headers.get('x-client-port') ?? headers.get('cf-connecting-port');
+
+    if (cfIp) {
+      ip = cfIp;
+    } else if (xff) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) ip = parts[parts.length - 1];
+    }
+    const parsedXfp = parsePort(xfp);
+    if (parsedXfp !== undefined) {
+      port = parsedXfp;
+    }
+    if (forwarded) {
+      // RFC 7239: Forwarded: for="[2001:db8::1]:4711" or for=192.0.2.60:4711
+      const forMatch = /for=(?:"\[([^\]]+)\]:(\d+)"|"?(\d+\.\d+\.\d+\.\d+):(\d+)"?)/i.exec(forwarded);
+      if (forMatch) {
+        if (!ip) ip = forMatch[1] ?? forMatch[3] ?? '';
+        if (port === undefined) port = parsePort(forMatch[2] ?? forMatch[4]);
+      }
+    }
+  }
+
+  const ua = headers.get('user-agent')?.trim();
+  return {
+    ip: ip || 'unknown',
+    ...(port !== undefined ? { port } : {}),
+    ...(ua ? { user_agent: ua.slice(0, 256) } : {}),
+  };
+}
+
+async function deriveAccessLogKey(secret: string): Promise<CryptoKey> {
+  const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`sorane.access-log.v1:${secret}`));
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+/**
+ * Encrypts ClientNetworkInfo with AES-256-GCM so IP/port are never stored in plaintext.
+ * If no encryption key is configured, returns a non-reversible hashed marker instead of plaintext.
+ */
+export async function sealAccessNetworkInfo(
+  info: ClientNetworkInfo,
+  encryptionSecret?: string,
+): Promise<string> {
+  if (!encryptionSecret) {
+    const hash = await sha256Hex(`${info.ip}:${info.port ?? ''}`);
+    return `unsealed_hash:${hash}`;
+  }
+  const key = await deriveAccessLogKey(encryptionSecret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(JSON.stringify(info));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext));
+  return `aesgcm1:${encodeBase64Url(iv)}.${encodeBase64Url(ciphertext)}`;
+}
+
+export async function openAccessNetworkInfo(
+  sealed: string,
+  encryptionSecret: string,
+): Promise<ClientNetworkInfo> {
+  if (!sealed.startsWith('aesgcm1:')) {
+    throw new Error('Access audit entry is not AES-GCM sealed');
+  }
+  const body = sealed.slice('aesgcm1:'.length);
+  const dot = body.indexOf('.');
+  if (dot <= 0) throw new Error('Malformed sealed access audit entry');
+  const iv = decodeBase64Url(body.slice(0, dot));
+  const ciphertext = decodeBase64Url(body.slice(dot + 1));
+  const key = await deriveAccessLogKey(encryptionSecret);
+  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+  return JSON.parse(new TextDecoder().decode(plainBuf)) as ClientNetworkInfo;
+}
+
+export async function computeAdminAuditHash(entry: Omit<AdminAuditEntry, 'entry_hash'>): Promise<string> {
+  const canonical = JSON.stringify({
+    seq: entry.seq,
+    action: entry.action,
+    actor: entry.actor,
+    target_kind: entry.target_kind ?? null,
+    target_id: entry.target_id ?? null,
+    case_ref: entry.case_ref ?? null,
+    detail: entry.detail ?? null,
+    occurred_at_ms: entry.occurred_at_ms,
+    prev_hash: entry.prev_hash,
+  });
+  return sha256Hex(canonical);
+}
+
+export async function verifyAdminAuditChain(entries: readonly AdminAuditEntry[]): Promise<boolean> {
+  let expectedPrev = GENESIS_ADMIN_AUDIT_HASH;
+  let expectedSeq = 1;
+  for (const entry of entries) {
+    if (entry.seq !== expectedSeq || entry.prev_hash !== expectedPrev) return false;
+    const expectedHash = await computeAdminAuditHash({
+      seq: entry.seq,
+      action: entry.action,
+      actor: entry.actor,
+      target_kind: entry.target_kind,
+      target_id: entry.target_id,
+      case_ref: entry.case_ref,
+      detail: entry.detail,
+      occurred_at_ms: entry.occurred_at_ms,
+      prev_hash: entry.prev_hash,
+    });
+    if (entry.entry_hash !== expectedHash) return false;
+    expectedPrev = entry.entry_hash;
+    expectedSeq += 1;
+  }
+  return true;
+}
+
+export function createMemoryComplianceStore(): DeliveryComplianceStore {
+  const suspensions = new Map<string, SuspensionRecord>();
+  const holds = new Map<string, LegalHoldRecord>();
+  const preserved: PreservedEvidenceRecord[] = [];
+  const accessLogs: AccessAuditRecord[] = [];
+  const adminLogs: AdminAuditEntry[] = [];
+  const abuseReports: StoredAbuseReport[] = [];
+
+  const suspKey = (kind: ComplianceTargetKind, id: string) => `${kind}:${id}`;
+
+  return {
+    async putSuspension(record) {
+      suspensions.set(suspKey(record.target_kind, record.target_id), { ...record });
+    },
+    async getSuspension(targetKind, targetId, nowMs) {
+      const rec = suspensions.get(suspKey(targetKind, targetId));
+      if (!rec) return null;
+      if (rec.expires_at !== undefined && rec.expires_at <= nowMs) {
+        suspensions.delete(suspKey(targetKind, targetId));
+        return null;
+      }
+      return { ...rec };
+    },
+    async deleteSuspension(targetKind, targetId) {
+      return suspensions.delete(suspKey(targetKind, targetId));
+    },
+
+    async putLegalHold(record) {
+      holds.set(record.hold_id, { ...record });
+    },
+    async getActiveLegalHolds(targetKind, targetId, nowMs) {
+      const out: LegalHoldRecord[] = [];
+      for (const rec of holds.values()) {
+        if (rec.target_kind === targetKind && rec.target_id === targetId && rec.expires_at > nowMs) {
+          out.push({ ...rec });
+        }
+      }
+      return out;
+    },
+    async deleteLegalHold(holdId) {
+      return holds.delete(holdId);
+    },
+    async preserveEvidence(record) {
+      preserved.push({ ...record });
+    },
+    async listPreservedEvidence(targetKind, targetId) {
+      return preserved
+        .filter((p) => p.target_kind === targetKind && p.target_id === targetId)
+        .map((p) => ({ ...p }));
+    },
+
+    async appendAccessAudit(record) {
+      accessLogs.push({ ...record });
+    },
+    async queryAccessAudit(filter) {
+      const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
+      const out: AccessAuditRecord[] = [];
+      for (const rec of accessLogs) {
+        if (filter.target_id && rec.target_id !== filter.target_id) continue;
+        if (filter.actor_bucket && rec.actor_bucket !== filter.actor_bucket) continue;
+        if (filter.from_ms !== undefined && rec.occurred_at_ms < filter.from_ms) continue;
+        if (filter.to_ms !== undefined && rec.occurred_at_ms > filter.to_ms) continue;
+        out.push({ ...rec });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    async purgeExpiredAccessAudit(nowMs) {
+      let removed = 0;
+      for (let i = accessLogs.length - 1; i >= 0; i--) {
+        const rec = accessLogs[i];
+        if (rec.expires_at <= nowMs) {
+          // Do not purge access logs whose target or actor is under an active legal hold.
+          let held = false;
+          for (const h of holds.values()) {
+            if (h.expires_at > nowMs && (h.target_id === rec.target_id || (rec.actor_bucket && h.target_id === rec.actor_bucket))) {
+              held = true;
+              break;
+            }
+          }
+          if (!held) {
+            accessLogs.splice(i, 1);
+            removed += 1;
+          }
+        }
+      }
+      return removed;
+    },
+
+    async appendAdminAudit(input) {
+      const prev = adminLogs.length > 0 ? adminLogs[adminLogs.length - 1] : undefined;
+      const base: Omit<AdminAuditEntry, 'entry_hash'> = {
+        ...input,
+        seq: prev ? prev.seq + 1 : 1,
+        prev_hash: prev ? prev.entry_hash : GENESIS_ADMIN_AUDIT_HASH,
+      };
+      const entry_hash = await computeAdminAuditHash(base);
+      const entry: AdminAuditEntry = { ...base, entry_hash };
+      adminLogs.push(entry);
+      return { ...entry };
+    },
+    async listAdminAudit(limit = 200) {
+      const n = Math.min(Math.max(limit, 1), 1000);
+      return adminLogs.slice(-n).map((e) => ({ ...e }));
+    },
+
+    async putAbuseReport(record) {
+      abuseReports.push({ ...record });
+    },
+    async listAbuseReports(limit = 200) {
+      const n = Math.min(Math.max(limit, 1), 1000);
+      return abuseReports.slice(-n).map((r) => ({ ...r }));
+    },
+  };
+}

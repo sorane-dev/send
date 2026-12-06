@@ -335,7 +335,22 @@ async function fetchIssuerKeysDynamic(iss: string, fetchImpl: typeof fetch): Pro
       if (typeof oidcDoc.issuer !== 'string' || normalizeIssuerIdentifier(oidcDoc.issuer) !== base) {
         throw new Error(`OpenID configuration issuer does not match ${iss}`);
       }
-      const jwksDoc = await fetchJsonSafe(oidcDoc.jwks_uri.trim(), fetchImpl);
+      const jwksUri = oidcDoc.jwks_uri.trim();
+      let jwksUrl: URL;
+      let baseUrl: URL;
+      try {
+        jwksUrl = new URL(jwksUri);
+        baseUrl = new URL(base);
+      } catch {
+        throw new Error(`Invalid jwks_uri for ${iss}`);
+      }
+      const jwksHost = jwksUrl.hostname.toLowerCase();
+      const baseHost = baseUrl.hostname.toLowerCase();
+      const sameOrSubdomain = jwksHost === baseHost || jwksHost.endsWith(`.${baseHost}`);
+      if (jwksUrl.protocol !== 'https:' || !sameOrSubdomain || (jwksUrl.port && jwksUrl.port !== '443')) {
+        throw new Error(`Unsafe issuer discovery URL: OpenID configuration jwks_uri origin mismatch for ${iss}`);
+      }
+      const jwksDoc = await fetchJsonSafe(jwksUri, fetchImpl);
       const keys = jwksDoc ? extractJwksKeys(jwksDoc) : [];
       if (keys.length > 0) return keys;
     }
@@ -422,6 +437,27 @@ export async function verifySdJwtCredential(
   nowSec = Math.floor(Date.now() / 1000),
   discovery?: IssuerDiscoveryOptions,
 ): Promise<VerifiedSdJwt> {
+  return verifyBoundSdJwt(sdJwtCompact, trustedIssuerJwks, keyBinding, nowSec, { expectedHolderDid, discovery });
+}
+
+/** For an OID4VP presentation without a pre-registered holder DID. The key in the
+ * trusted issuer's credential is still required to sign the fresh key-binding JWT. */
+export async function verifySdJwtPresentation(
+  sdJwtCompact: string,
+  trustedIssuerJwks: TrustedIssuerJwksMap,
+  keyBinding: KeyBindingPolicy,
+  nowSec: number,
+): Promise<VerifiedSdJwt> {
+  return verifyBoundSdJwt(sdJwtCompact, trustedIssuerJwks, keyBinding, nowSec);
+}
+
+async function verifyBoundSdJwt(
+  sdJwtCompact: string,
+  trustedIssuerJwks: TrustedIssuerJwksMap,
+  keyBinding: KeyBindingPolicy,
+  nowSec: number,
+  holder?: { expectedHolderDid: string; discovery?: IssuerDiscoveryOptions },
+): Promise<VerifiedSdJwt> {
   const segments = sdJwtCompact.split('~');
   const issuerJwt = segments[0] ?? '';
   const jwtParts = issuerJwt.split('.');
@@ -432,7 +468,7 @@ export async function verifySdJwtCredential(
   const header = decodeJsonBase64Url<{ alg?: string; kid?: string }>(headerPart);
   const claims = decodeJsonBase64Url<Record<string, unknown>>(payloadPart);
 
-  const issuerKeys = await resolveTrustedKeysForIssuer(claims.iss, trustedIssuerJwks, discovery, nowSec * 1000);
+  const issuerKeys = await resolveTrustedKeysForIssuer(claims.iss, trustedIssuerJwks, holder?.discovery, nowSec * 1000);
   const sigOk = await verifyJwtWithKeys(
     `${headerPart}.${payloadPart}`,
     sigPart,
@@ -450,9 +486,11 @@ export async function verifySdJwtCredential(
     throw new Error('SD-JWT missing holder-binding cnf.jwk');
   }
   const holderJwk = canonicalPublicP256Jwk(cnf.jwk);
-  const holderDid = didJwkFromPublicJwk(holderJwk);
-  if (holderDid !== expectedHolderDid) {
-    throw new Error(`VC holder-binding mismatch: expected ${expectedHolderDid}, got ${holderDid}`);
+  if (holder) {
+    const holderDid = didJwkFromPublicJwk(holderJwk);
+    if (holderDid !== holder.expectedHolderDid) {
+      throw new Error(`VC holder-binding mismatch: expected ${holder.expectedHolderDid}, got ${holderDid}`);
+    }
   }
 
   const trailing = segments.slice(1);
@@ -836,6 +874,7 @@ export async function verifyTenantBearerJwt(input: {
   audience: string | readonly string[];
   trustedIssuerJwks?: TrustedIssuerJwksMap;
   fetchImpl?: typeof fetch;
+  allowDynamicDiscovery?: boolean;
   nowSec?: number;
   replayCache?: TenantJwtReplayCache;
 }): Promise<{ issuer: string; sub?: string } | null> {
@@ -867,10 +906,13 @@ export async function verifyTenantBearerJwt(input: {
   try {
     validateTimeClaims(claims, nowSec);
     const exp = validateTenantJwtFreshness(claims, nowSec);
+    const discovery = input.allowDynamicDiscovery === false
+      ? undefined
+      : { trustedIssuers: issuers, fetchImpl: input.fetchImpl };
     const keys = await resolveTrustedKeysForIssuer(
       normalizedIss,
       input.trustedIssuerJwks,
-      { trustedIssuers: issuers, fetchImpl: input.fetchImpl },
+      discovery,
       nowSec * 1000,
     );
     const sigOk = await verifyJwtWithKeys(

@@ -154,6 +154,44 @@ test('AgentDelegationCredential enforces TTL, signature, and monotonic re-delega
   const droppedHitlRes = await verifyAgentDelegationCredential(droppedHitlVc, { nowMs });
   assert.equal(droppedHitlRes.valid, false);
   assert.equal(droppedHitlRes.reason, 'redelegation_dropped_hitl_requirement');
+
+  // Re-delegation dropping or lowering parent min_manifest_seq must fail
+  const parentWithFloor = await issueAgentDelegationCredential({
+    issuerPrivateJwk: principal.privateJwk,
+    issuerPublicJwk: principal.publicJwk,
+    validFromMs: nowMs - 1_000,
+    validUntilMs: nowMs + 3_600_000,
+    subject: {
+      id: agentA.did,
+      principal_did: principal.did,
+      signing_key_id: '#agent-a',
+      actor_type: 'ai_agent',
+      agent_label: 'parent-floor-agent',
+      scopes: ['envelope:send'],
+      min_manifest_seq: 10,
+      constraints: { max_delegation_depth: 1 },
+    },
+  });
+  const loweredFloorVc = await issueAgentDelegationCredential({
+    issuerPrivateJwk: agentA.privateJwk,
+    issuerPublicJwk: agentA.publicJwk,
+    validFromMs: nowMs - 500,
+    validUntilMs: nowMs + 1_800_000,
+    subject: {
+      id: agentB.did,
+      principal_did: principal.did,
+      signing_key_id: '#agent-b',
+      actor_type: 'ai_agent',
+      agent_label: 'lowered-floor-agent',
+      scopes: ['envelope:send'],
+      min_manifest_seq: 5,
+      constraints: { max_delegation_depth: 0 },
+      parent_delegation: parentWithFloor,
+    },
+  });
+  const loweredRes = await verifyAgentDelegationCredential(loweredFloorVc, { nowMs });
+  assert.equal(loweredRes.valid, false);
+  assert.equal(loweredRes.reason, 'redelegation_min_manifest_seq_downgrade');
 });
 
 test('E2EE envelope verifies delegated AI agent act claim, prevents principal impersonation, and enforces HITL countersign', async () => {

@@ -1253,11 +1253,10 @@ pub fn verify_oid4vp_request_jwt(
             return Err(CoseError::InvalidSignature);
         }
         exp_jwk.clone()
-    } else if let Some(hj) = header_jwk {
-        hj
     } else {
         return Err(CoseError::Malformed(
-            "OID4VP JAR missing verifying key (did:jwk, expected_signer_jwk, or header jwk)".into(),
+            "OID4VP JAR missing verifying key (did:jwk client_id or expected_signer_jwk required)"
+                .into(),
         ));
     };
 
@@ -2603,9 +2602,10 @@ mod tests {
             )
             .is_ok()
         );
+        // Unanchored header.jwk without did:jwk client_id or expected_signer_jwk must be rejected
         assert!(
             verify_oid4vp_request_jwt(&non_did_jar, None, None, None, None, Some(1_800_000_010))
-                .is_ok()
+                .is_err()
         );
         assert!(matches!(
             verify_oid4vp_request_jwt(

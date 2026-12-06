@@ -19,6 +19,10 @@ import {
   validateSafeHttpsUrl,
 } from './protocol/delivery-client.js';
 import {
+  assessAttachmentSafety,
+  sanitizeAttachmentFilename,
+} from './protocol/file-safety.js';
+import {
   DEFAULT_PUBLIC_RELAY_URL,
   createPasskeyWithPrf,
   evaluatePasskeyPrf,
@@ -897,24 +901,57 @@ async function sendAttachment(file) {
 }
 
 function attachmentFileName(name) {
-  const part = name.split(/[\\/]/).at(-1);
-  return part && part !== '.' && part !== '..' ? part : 'attachment.bin';
+  return sanitizeAttachmentFilename(name).sanitized;
+}
+
+function confirmRiskyAttachment(assessment) {
+  if (assessment.risk !== 'high') return true;
+  if (typeof window.confirm !== 'function') return false;
+  const detail = assessment.reasons.join(', ');
+  return window.confirm(
+    `Security warning: "${assessment.sanitizedFilename}" was flagged as high-risk (${detail}). `
+    + 'Because soraneSend uses end-to-end encryption, the relay cannot scan attachments for malware. '
+    + 'Save this file anyway?',
+  );
 }
 
 async function saveAttachment(attachment) {
   const identity = state.identity;
   if (!identity) return;
   const { relay, auth } = storageContext(identity);
-  const filename = attachmentFileName(attachment.name);
+  const preAssessment = assessAttachmentSafety({
+    filename: attachment.name || 'attachment.bin',
+    declaredMimeType: attachment.ref?.mime_type,
+  });
+  if (!confirmRiskyAttachment(preAssessment)) return;
+  const filename = preAssessment.sanitizedFilename;
+  let highRiskConfirmed = preAssessment.risk === 'high';
   const write = async (output) => {
     if (attachment.ref) {
       return downloadBlobToWritable([relay], attachment.ref, attachment.docId, output, {
         auth,
+        onBeforeSaveScan: ({ assessment }) => {
+          if (assessment.risk === 'high' && !highRiskConfirmed) {
+            highRiskConfirmed = confirmRiskyAttachment(assessment);
+            if (!highRiskConfirmed) {
+              return { allowed: false, reason: 'User declined saving high-risk attachment after magic-byte inspection' };
+            }
+          }
+          return { allowed: true };
+        },
       });
     }
     const writer = output.getWriter();
     try {
       const data = Uint8Array.from(atob(attachment.inline.replace(/-/g, '+').replace(/_/g, '/')), (char) => char.charCodeAt(0));
+      const postAssessment = assessAttachmentSafety({
+        filename,
+        headBytes: data.subarray(0, Math.min(data.length, 512)),
+      });
+      if (postAssessment.risk === 'high' && !highRiskConfirmed && !confirmRiskyAttachment(postAssessment)) {
+        await writer.abort(new Error('Cancelled by user')).catch(() => {});
+        return;
+      }
       await writer.write(data);
       await writer.close();
     } catch (error) {
@@ -932,7 +969,7 @@ async function saveAttachment(attachment) {
   if (!attachment.ref) {
     const chunks = [];
     await write(new WritableStream({ write(chunk) { chunks.push(chunk); } }));
-    downloadFile(new Blob(chunks), filename);
+    downloadFile(new Blob(chunks, { type: 'application/octet-stream' }), filename);
     return;
   }
   const root = await navigator.storage?.getDirectory?.();

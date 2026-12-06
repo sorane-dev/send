@@ -2698,12 +2698,11 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
               };
             }
 
-            // Look up sender trust level strictly from the local TOFU/alias vault (never trust caller escalation)
+            // Look up sender trust level strictly from a verified opened envelope in inboxCache
+            // + local TOFU/alias vault (never trust caller-supplied sender_did or sender_trust_level).
             let resolvedSenderDid: string | undefined;
             if (typeof args.envelope_id === 'string' && args.envelope_id.trim()) {
               resolvedSenderDid = inboxCache.get(args.envelope_id.trim().toLowerCase())?.opened_sender_did;
-            } else if (typeof args.sender_did === 'string' && args.sender_did.trim()) {
-              resolvedSenderDid = args.sender_did.trim();
             }
             let senderTrustLevel: VerifiedTrustLevel = 'unknown';
             if (resolvedSenderDid) {

@@ -1182,4 +1182,45 @@ test('verifyTenantBearerJwt verifies valid tokens, enforces replay/freshness/aud
     }),
     null,
   );
+
+  // Dynamic discovery disabled prevents outbound fetch for unverified tenant_id
+  let fetchCalled = 0;
+  const noDiscovery = await verifyTenantBearerJwt({
+    token: badSigToken,
+    tenantId: 'https://tenant.example',
+    audience: 'https://relay.example',
+    allowDynamicDiscovery: false,
+    fetchImpl: async () => {
+      fetchCalled += 1;
+      return new Response('{}', { status: 200 });
+    },
+    nowSec,
+    replayCache,
+  });
+  assert.equal(noDiscovery, null);
+  assert.equal(fetchCalled, 0);
+
+  // Cross-origin jwks_uri in openid-configuration is rejected and never fetched
+  const fetchedUrls = [];
+  const crossOriginRes = await verifyTenantBearerJwt({
+    token: badSigToken,
+    tenantId: 'https://tenant.example',
+    audience: 'https://relay.example',
+    allowDynamicDiscovery: true,
+    fetchImpl: async (u) => {
+      const s = String(u);
+      fetchedUrls.push(s);
+      if (s.endsWith('/.well-known/openid-configuration')) {
+        return new Response(JSON.stringify({
+          issuer: 'https://tenant.example',
+          jwks_uri: 'https://internal.other.example:8443/jwks.json',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    },
+    nowSec,
+    replayCache,
+  });
+  assert.equal(crossOriginRes, null);
+  assert.ok(!fetchedUrls.some((u) => u.includes('internal.other.example')));
 });

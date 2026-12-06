@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Strict, compact Rust client library for soraneSend eDelivery.
 
+pub mod file_safety;
 mod storage;
 pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageBuckets};
 
@@ -36,18 +37,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub fn write_private_file(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), std::io::Error> {
     let path = path.as_ref();
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .mode(0o600)
             .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -765,8 +767,16 @@ impl SendClient {
         let mut last_err: Option<ClientError> = None;
         for (_, base) in relay_urls {
             let url = format!("{base}/submit");
-            match self
-                .http
+            let client = if base == self.relay_base {
+                &self.http
+            } else {
+                if let Err(e) = validate_notification_url(&url) {
+                    last_err = Some(ClientError::UnsafeUrl(e.to_string()));
+                    continue;
+                }
+                &self.ssrf_http
+            };
+            match client
                 .post(&url)
                 .header(CONTENT_TYPE, "application/cose")
                 .header("x-delivery-recipient-bucket", recipient.to_string())
@@ -951,8 +961,8 @@ impl SendClient {
         alias: &str,
         bearer_token: Option<&str>,
     ) -> Result<AliasBindingRecord, ClientError> {
-        let url = format!("{}/aliases/resolve?alias={alias}", self.relay_base);
-        let mut req = self.http.get(&url);
+        let url = format!("{}/aliases/resolve", self.relay_base);
+        let mut req = self.http.get(&url).query(&[("alias", alias)]);
         if let Some(tok) = bearer_token {
             req = req.bearer_auth(tok);
         }
@@ -1110,8 +1120,23 @@ impl SendClient {
         domain: &str,
     ) -> Result<WellKnownSendDescriptor, ClientError> {
         let trimmed = domain.trim().trim_start_matches("web:");
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':'))
+        {
+            return Err(ClientError::UnsafeUrl(
+                "invalid domain for .well-known resolution".into(),
+            ));
+        }
         let url = format!("https://{trimmed}/.well-known/sorane-send.json");
-        validate_notification_url(&url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        let parsed =
+            validate_notification_url(&url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        if parsed.path() != "/.well-known/sorane-send.json" || parsed.query().is_some() {
+            return Err(ClientError::UnsafeUrl(
+                "unexpected .well-known URL path or query".into(),
+            ));
+        }
         self.fetch_and_verify_well_known_with_client(&self.ssrf_http, &url)
             .await
     }
@@ -3553,5 +3578,25 @@ mod tests {
         assert_eq!(default_entry.relays[0].url, "https://send.sorane.dev");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn client_blocks_well_known_injection_and_untrusted_relay_ssrf() {
+        let client = SendClient::new("https://relay.example.com/api/delivery/v1");
+        for bad in [
+            "attacker.example/other?",
+            "attacker.example#frag",
+            "user@attacker.example",
+            "attacker.example:8443",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    client.resolve_well_known(bad).await,
+                    Err(ClientError::UnsafeUrl(_))
+                ),
+                "expected UnsafeUrl for {bad:?}"
+            );
+        }
     }
 }

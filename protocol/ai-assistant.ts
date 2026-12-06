@@ -271,10 +271,16 @@ export function sanitizeContextForAi(input?: AiContextInput | null): {
 
   if (input.selectedMessage && typeof input.selectedMessage.text === 'string' && input.selectedMessage.text.trim()) {
     level = level === 'L2_wallet_metadata' ? 'L2_wallet_metadata' : 'L1_selected_message';
-    const sender = (input.selectedMessage.senderLabel || 'Peer').replace(/[<>]/g, '').slice(0, 48);
-    // Truncate and redact accidental key-like blobs before passing to any model
+    const sender = (input.selectedMessage.senderLabel || 'Peer').replace(/[<>"'\r\n]/g, '').slice(0, 48);
+    // Truncate, redact accidental key/PII blobs (including PQC AKP `priv`), and neutralize XML delimiter breakout
     const rawText = input.selectedMessage.text.trim().slice(0, 1200);
-    const cleaned = rawText.replace(/"(?:privateJwk|d|secret_access_key|accessToken|refreshToken)"\s*:\s*"[^"]+"/gi, '"[REDACTED]":"[REDACTED]"');
+    const cleaned = rawText
+      .replace(
+        /"(?:privateJwk|d|priv|prfSecret|secret_access_key|secretAccessKey|accessToken|refreshToken|rawCredential|myNumber|individual_number|portrait)"\s*:\s*"[^"]+"/gi,
+        '"[REDACTED]":"[REDACTED]"',
+      )
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
     untrustedMessageBlock = `<untrusted_peer_message sender="${sender}">\n${cleaned}\n</untrusted_peer_message>`;
   }
 

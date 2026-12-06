@@ -742,6 +742,25 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:bbs-bls12-381-sha256',
+      name: 'BBS-BLS12-381-SHA-256',
+      description: 'W3C bbs-2023 signatures and randomized selective disclosure proofs for the synthetic age CLI.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'signature',
+          parameterSetIdentifier: 'BBS-BLS12381-SHA-256',
+          curve: 'BLS12-381',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keygen', 'sign', 'verify'],
+        },
+      },
+      evidence: { occurrences: [{ location: 'deploy/bbs-age/age.mjs', symbol: 'issueSyntheticBbsAge' }] },
+      properties: [{ name: 'send:standard', value: 'W3C-CRD-vc-di-bbs' }],
+    },
+    {
+      type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:ecdsa-p256-sha256',
       name: 'ECDSA-P256-SHA256 (ES256)',
       description: 'NIST P-256 ECDSA with SHA-256 (COSE alg -7 / JWS ES256). Default signing algorithm for COSE_Sign1 envelopes, manifests, KeySuccessionCert, W3C VC receipts, VAPID JWT, and SD-JWT key binding.',
@@ -1595,6 +1614,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'crypto:proto:chunked-streaming-aead-v1',
         'crypto:proto:w3c-vc-cose-receipt-v2',
         'crypto:proto:oid4vp-sd-jwt-oidc',
+        'crypto:alg:bbs-bls12-381-sha256',
         'crypto:proto:webauthn-prf-vault-v1',
         'crypto:proto:icao-9303-passport-access',
         'crypto:proto:aws-sigv4',

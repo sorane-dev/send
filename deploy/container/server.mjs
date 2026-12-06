@@ -24,6 +24,10 @@ import {
   generateRelaySigningKey,
   s3PresignConfigFromEnv,
 } from '../../worker/delivery-relay.js';
+import {
+  computeAdminAuditHash,
+  GENESIS_ADMIN_AUDIT_HASH,
+} from '../../worker/compliance.js';
 import { azureBlobOptionsFromEnv, createAzureBlobObjectStore } from '../../worker/azure-blob-store.js';
 import { cosmosOptionsFromEnv, createCosmosKvBackend } from '../../worker/cosmos-kv.js';
 import { createDynamoDbKvBackend, dynamoDbOptionsFromEnv } from '../../worker/dynamodb-kv.js';
@@ -478,7 +482,7 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       } catch (error) {
         if (error?.code !== 'EEXIST') throw error;
         const meta = await readOwner(blobId);
-        if (meta?.owner !== owner) return 'conflict';
+        if (meta?.owner !== owner || meta?.size !== bytes.byteLength) return 'conflict';
         // Our own claim without its blob (an earlier upload stopped midway): finish it.
         const present = await readFile(safePath(blobId)).then(() => true, () => false);
         if (present) return 'duplicate';
@@ -509,7 +513,7 @@ export function createFileBlobStore(rootDir, maxTotalBytes = Number(process.env.
       } catch (error) {
         if (error?.code !== 'EEXIST') throw error;
         const meta = await readOwner(blobId);
-        if (meta?.owner !== owner) return 'conflict';
+        if (meta?.owner !== owner || meta?.size !== sizeBytes) return 'conflict';
         return 'duplicate';
       }
       const { mine, total } = await sums(owner);
@@ -758,6 +762,282 @@ function resolveClientKey(req, trustProxy) {
   return req.socket?.remoteAddress ?? 'unknown';
 }
 
+export function createSqliteComplianceStore(dbPathOrConn) {
+  const ownsDb = typeof dbPathOrConn === 'string';
+  const db = ownsDb ? new DatabaseSync(dbPathOrConn) : dbPathOrConn;
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS compliance_suspensions (
+      target_kind TEXT NOT NULL,
+      target_id   TEXT NOT NULL,
+      record_json TEXT NOT NULL,
+      expires_at  INTEGER,
+      PRIMARY KEY (target_kind, target_id)
+    );
+    CREATE TABLE IF NOT EXISTS compliance_legal_holds (
+      hold_id     TEXT PRIMARY KEY,
+      target_kind TEXT NOT NULL,
+      target_id   TEXT NOT NULL,
+      case_ref    TEXT NOT NULL,
+      created_at  INTEGER NOT NULL,
+      expires_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_compliance_holds_target
+      ON compliance_legal_holds(target_kind, target_id, expires_at);
+    CREATE TABLE IF NOT EXISTS compliance_preserved_evidence (
+      preserve_id      TEXT PRIMARY KEY,
+      target_kind      TEXT NOT NULL,
+      target_id        TEXT NOT NULL,
+      recipient_bucket TEXT,
+      payload_json     TEXT NOT NULL,
+      preserved_at     INTEGER NOT NULL,
+      expires_at       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_compliance_preserved_target
+      ON compliance_preserved_evidence(target_kind, target_id);
+    CREATE TABLE IF NOT EXISTS compliance_access_audit (
+      event_id            TEXT PRIMARY KEY,
+      event_type          TEXT NOT NULL,
+      target_id           TEXT NOT NULL,
+      actor_bucket        TEXT,
+      occurred_at_ms      INTEGER NOT NULL,
+      sealed_network_info TEXT NOT NULL,
+      expires_at          INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_compliance_access_target
+      ON compliance_access_audit(target_id, occurred_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_compliance_access_actor
+      ON compliance_access_audit(actor_bucket, occurred_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_compliance_access_expires
+      ON compliance_access_audit(expires_at);
+    CREATE TABLE IF NOT EXISTS compliance_admin_audit (
+      seq        INTEGER PRIMARY KEY,
+      entry_json TEXT NOT NULL,
+      entry_hash TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS trg_compliance_admin_audit_no_update
+    BEFORE UPDATE ON compliance_admin_audit BEGIN
+      SELECT RAISE(ABORT, 'compliance_admin_audit is append-only');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_compliance_admin_audit_no_delete
+    BEFORE DELETE ON compliance_admin_audit BEGIN
+      SELECT RAISE(ABORT, 'compliance_admin_audit is append-only');
+    END;
+    CREATE TABLE IF NOT EXISTS compliance_abuse_reports (
+      report_id       TEXT PRIMARY KEY,
+      envelope_id     TEXT NOT NULL,
+      reporter_bucket TEXT NOT NULL,
+      sender_did      TEXT,
+      reason_code     TEXT NOT NULL,
+      verified        INTEGER NOT NULL,
+      report_json     TEXT NOT NULL,
+      submitted_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_compliance_abuse_submitted
+      ON compliance_abuse_reports(submitted_at DESC);
+  `);
+
+  const stmtPutSusp = db.prepare(`
+    INSERT INTO compliance_suspensions (target_kind, target_id, record_json, expires_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(target_kind, target_id) DO UPDATE SET
+      record_json = excluded.record_json,
+      expires_at = excluded.expires_at
+  `);
+  const stmtGetSusp = db.prepare(
+    'SELECT record_json, expires_at FROM compliance_suspensions WHERE target_kind = ? AND target_id = ?',
+  );
+  const stmtDelSusp = db.prepare(
+    'DELETE FROM compliance_suspensions WHERE target_kind = ? AND target_id = ?',
+  );
+  const stmtPutHold = db.prepare(`
+    INSERT INTO compliance_legal_holds (hold_id, target_kind, target_id, case_ref, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(hold_id) DO UPDATE SET case_ref = excluded.case_ref, expires_at = excluded.expires_at
+  `);
+  const stmtGetHolds = db.prepare(
+    'SELECT hold_id, target_kind, target_id, case_ref, created_at, expires_at FROM compliance_legal_holds WHERE target_kind = ? AND target_id = ? AND expires_at > ?',
+  );
+  const stmtDelHold = db.prepare('DELETE FROM compliance_legal_holds WHERE hold_id = ?');
+  const stmtPutPreserved = db.prepare(`
+    INSERT INTO compliance_preserved_evidence
+      (preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtListPreserved = db.prepare(
+    'SELECT preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at FROM compliance_preserved_evidence WHERE target_kind = ? AND target_id = ? ORDER BY preserved_at ASC',
+  );
+  const stmtPutAccess = db.prepare(`
+    INSERT INTO compliance_access_audit
+      (event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtQueryAccess = db.prepare(`
+    SELECT event_id, event_type, target_id, actor_bucket, occurred_at_ms, sealed_network_info, expires_at
+    FROM compliance_access_audit
+    WHERE (? IS NULL OR target_id = ?)
+      AND (? IS NULL OR actor_bucket = ?)
+      AND (? IS NULL OR occurred_at_ms >= ?)
+      AND (? IS NULL OR occurred_at_ms <= ?)
+    ORDER BY occurred_at_ms ASC
+    LIMIT ?
+  `);
+  const stmtPurgeAccess = db.prepare(`
+    DELETE FROM compliance_access_audit
+    WHERE expires_at <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM compliance_legal_holds h
+        WHERE h.expires_at > ?
+          AND (h.target_id = compliance_access_audit.target_id
+               OR h.target_id = compliance_access_audit.actor_bucket)
+      )
+  `);
+  const stmtLastAdmin = db.prepare('SELECT seq, entry_hash FROM compliance_admin_audit ORDER BY seq DESC LIMIT 1');
+  const stmtPutAdmin = db.prepare(
+    'INSERT INTO compliance_admin_audit (seq, entry_json, entry_hash) VALUES (?, ?, ?)',
+  );
+  const stmtListAdmin = db.prepare(
+    'SELECT entry_json FROM (SELECT seq, entry_json FROM compliance_admin_audit ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC',
+  );
+  const stmtPutAbuse = db.prepare(`
+    INSERT INTO compliance_abuse_reports
+      (report_id, envelope_id, reporter_bucket, sender_did, reason_code, verified, report_json, submitted_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtListAbuse = db.prepare(
+    'SELECT report_id, envelope_id, reporter_bucket, sender_did, reason_code, verified, report_json, submitted_at FROM compliance_abuse_reports ORDER BY submitted_at DESC LIMIT ?',
+  );
+
+  return {
+    async putSuspension(record) {
+      stmtPutSusp.run(record.target_kind, record.target_id, JSON.stringify(record), record.expires_at ?? null);
+    },
+    async getSuspension(targetKind, targetId, nowMs) {
+      const row = stmtGetSusp.get(targetKind, targetId);
+      if (!row) return null;
+      if (row.expires_at !== null && Number(row.expires_at) <= nowMs) {
+        stmtDelSusp.run(targetKind, targetId);
+        return null;
+      }
+      return JSON.parse(String(row.record_json));
+    },
+    async deleteSuspension(targetKind, targetId) {
+      return Number(stmtDelSusp.run(targetKind, targetId).changes) > 0;
+    },
+    async putLegalHold(record) {
+      stmtPutHold.run(record.hold_id, record.target_kind, record.target_id, record.case_ref, record.created_at, record.expires_at);
+    },
+    async getActiveLegalHolds(targetKind, targetId, nowMs) {
+      return stmtGetHolds.all(targetKind, targetId, nowMs).map((r) => ({
+        hold_id: String(r.hold_id),
+        target_kind: String(r.target_kind),
+        target_id: String(r.target_id),
+        case_ref: String(r.case_ref),
+        created_at: Number(r.created_at),
+        expires_at: Number(r.expires_at),
+      }));
+    },
+    async deleteLegalHold(holdId) {
+      return Number(stmtDelHold.run(holdId).changes) > 0;
+    },
+    async preserveEvidence(record) {
+      stmtPutPreserved.run(
+        record.preserve_id,
+        record.target_kind,
+        record.target_id,
+        record.recipient_bucket ?? null,
+        record.payload_json,
+        record.preserved_at,
+        record.expires_at,
+      );
+    },
+    async listPreservedEvidence(targetKind, targetId) {
+      return stmtListPreserved.all(targetKind, targetId).map((r) => ({
+        preserve_id: String(r.preserve_id),
+        target_kind: String(r.target_kind),
+        target_id: String(r.target_id),
+        ...(r.recipient_bucket !== null ? { recipient_bucket: String(r.recipient_bucket) } : {}),
+        payload_json: String(r.payload_json),
+        preserved_at: Number(r.preserved_at),
+        expires_at: Number(r.expires_at),
+      }));
+    },
+    async appendAccessAudit(record) {
+      stmtPutAccess.run(
+        record.event_id,
+        record.event_type,
+        record.target_id,
+        record.actor_bucket ?? null,
+        record.occurred_at_ms,
+        record.sealed_network_info,
+        record.expires_at,
+      );
+    },
+    async queryAccessAudit(filter) {
+      const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000);
+      const t = filter.target_id ?? null;
+      const a = filter.actor_bucket ?? null;
+      const f = filter.from_ms ?? null;
+      const to = filter.to_ms ?? null;
+      return stmtQueryAccess.all(t, t, a, a, f, f, to, to, limit).map((r) => ({
+        event_id: String(r.event_id),
+        event_type: String(r.event_type),
+        target_id: String(r.target_id),
+        ...(r.actor_bucket !== null ? { actor_bucket: String(r.actor_bucket) } : {}),
+        occurred_at_ms: Number(r.occurred_at_ms),
+        sealed_network_info: String(r.sealed_network_info),
+        expires_at: Number(r.expires_at),
+      }));
+    },
+    async purgeExpiredAccessAudit(nowMs) {
+      return Number(stmtPurgeAccess.run(nowMs, nowMs).changes);
+    },
+    async appendAdminAudit(input) {
+      const last = stmtLastAdmin.get();
+      const seq = last ? Number(last.seq) + 1 : 1;
+      const prev_hash = last ? String(last.entry_hash) : GENESIS_ADMIN_AUDIT_HASH;
+      const base = { ...input, seq, prev_hash };
+      const entry_hash = await computeAdminAuditHash(base);
+      const entry = { ...base, entry_hash };
+      stmtPutAdmin.run(seq, JSON.stringify(entry), entry_hash);
+      return entry;
+    },
+    async listAdminAudit(limit = 200) {
+      const cap = Math.min(Math.max(limit, 1), 1000);
+      return stmtListAdmin.all(cap).map((r) => JSON.parse(String(r.entry_json)));
+    },
+    async putAbuseReport(record) {
+      stmtPutAbuse.run(
+        record.report_id,
+        record.envelope_id,
+        record.reporter_bucket,
+        record.sender_did ?? null,
+        record.reason_code,
+        record.verified ? 1 : 0,
+        record.report_json,
+        record.submitted_at,
+      );
+    },
+    async listAbuseReports(limit = 200) {
+      const cap = Math.min(Math.max(limit, 1), 1000);
+      return stmtListAbuse.all(cap).map((r) => ({
+        report_id: String(r.report_id),
+        envelope_id: String(r.envelope_id),
+        reporter_bucket: String(r.reporter_bucket),
+        ...(r.sender_did !== null ? { sender_did: String(r.sender_did) } : {}),
+        reason_code: String(r.reason_code),
+        verified: Number(r.verified) !== 0,
+        report_json: String(r.report_json),
+        submitted_at: Number(r.submitted_at),
+      }));
+    },
+    close() {
+      if (ownsDb) db.close();
+    },
+  };
+}
+
 export function startContainerServer(options = {}) {
   const env = options.env ?? process.env;
   const port = options.port ?? Number(env.PORT ?? 8080);
@@ -806,6 +1086,7 @@ export function startContainerServer(options = {}) {
   let threadStore;
   let notificationStore;
   let receiptStore;
+  let complianceStore;
   let blobStore;
   let storageRecords;
   let sessionStore;
@@ -936,6 +1217,7 @@ export function startContainerServer(options = {}) {
     threadStore = createSqliteDeliveryThreadStore(sharedDb);
     notificationStore = createSqliteNotificationStore(sharedDb);
     receiptStore = createSqliteReceiptStore(sharedDb);
+    complianceStore = createSqliteComplianceStore(sharedDb);
     blobStore = createFileBlobStore(blobDir);
 
     const readStorage = sharedDb.prepare('SELECT revision, json FROM delivery_storage_records WHERE scope = ?');
@@ -1037,6 +1319,7 @@ export function startContainerServer(options = {}) {
       receiptStore,
       sessionStore,
       tenantJwtReplayCache,
+      complianceStore,
       getRelaySigningKey,
       s3Presign: options.s3Presign,
       trustedIssuerJwks: options.trustedIssuerJwks,
@@ -1068,6 +1351,7 @@ export function startContainerServer(options = {}) {
       try {
         store.pruneExpiredChallenges(now);
         store.pruneAllExpiredEnvelopes(now - DEFAULT_DELIVERY_TTL_MS);
+        void complianceStore?.purgeExpiredAccessAudit(now).catch(() => {});
         void blobStore.pruneExpired?.(now).catch(() => {});
       } catch {
         // Ignore transient GC errors on shutdown
@@ -1155,7 +1439,11 @@ export function startContainerServer(options = {}) {
         headers,
         ...(input ? { body: toByteStream(input), duplex: 'half' } : {}),
       });
-      const webRes = await dispatchDeliveryRelay(webReq, store, relayOptions);
+      const webRes = await dispatchDeliveryRelay(webReq, store, {
+        ...relayOptions,
+        peerIp: req.socket?.remoteAddress,
+        peerPort: req.socket?.remotePort,
+      });
       if (!webRes) {
         res.writeHead(404, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: 'not_found' }));

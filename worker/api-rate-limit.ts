@@ -11,6 +11,9 @@ export function deliveryApiRateLimitScope(method: string, pathname: string): str
   if (normalizedMethod === 'GET' && pathname === '/api/delivery/v1/attestation') {
     return 'attestation';
   }
+  if (normalizedMethod === 'GET' && pathname === '/api/delivery/v1/aliases/resolve') {
+    return 'resolve';
+  }
   if (normalizedMethod === 'POST' && pathname === '/api/delivery/v1/submit') {
     return 'submit';
   }

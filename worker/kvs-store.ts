@@ -1099,7 +1099,7 @@ export function createKvRelayBundle(
     const existingItem = await kv.get(pk, '_', now);
     if (existingItem) {
       const existing = JSON.parse(existingItem.value) as StoredBlobRecord;
-      if (existing.owner !== owner) return 'conflict';
+      if (existing.owner !== owner || existing.size_bytes !== sizeBytes) return 'conflict';
       if (limits.recipients && limits.recipients.length > 0) {
         const mergedRecipients = [...new Set([...existing.recipients, ...limits.recipients])];
         if (mergedRecipients.length !== existing.recipients.length) {

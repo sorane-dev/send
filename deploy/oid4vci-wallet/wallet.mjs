@@ -2,6 +2,7 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { request } from 'node:https';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { parseCredentialReusePolicy } from './reuse-policy.mjs';
 import {
   decryptJweCompactEcdhEs,
   encryptJweCompactEcdhEs,
@@ -127,7 +128,38 @@ export function createIssuanceWallet({
   requireString(docType, 'mdoc doctype', 256);
   if (typeof attestClient !== 'function' || typeof save !== 'function') throw new Error('Configure a Wallet attester and vault');
 
-  async function begin() {
+  async function readOffer(value) {
+    const link = new URL(requireString(value, 'credential offer link', 64 * 1024));
+    if (link.protocol !== 'openid-credential-offer:' || link.host || link.username || link.password ||
+        (link.pathname !== '' && link.pathname !== '/') || link.hash) {
+      throw new Error('Invalid credential offer link');
+    }
+    const embedded = link.searchParams.getAll('credential_offer');
+    const references = link.searchParams.getAll('credential_offer_uri');
+    if (embedded.length + references.length !== 1) throw new Error('Expected exactly one credential offer');
+    const offer = embedded.length
+      ? JSON.parse(embedded[0])
+      : json(checkStatus(await transport(trustedEndpoint(references[0], issuerUrl), {
+        headers: { accept: 'application/json' },
+      }), [200], 'Credential offer'));
+    if (offer?.credential_issuer !== issuer || !Array.isArray(offer.credential_configuration_ids) ||
+        !offer.credential_configuration_ids.includes(configurationId) ||
+        !offer.credential_configuration_ids.every((id) => typeof id === 'string')) {
+      throw new Error('Credential offer does not match the configured issuer and credential');
+    }
+    if (offer.grants === undefined) return {};
+    const grant = offer.grants?.authorization_code;
+    if (!grant || typeof grant !== 'object' || Array.isArray(grant) ||
+        (grant.authorization_server !== undefined && grant.authorization_server !== authorizationServer)) {
+      throw new Error('Credential offer does not authorize the configured authorization code flow');
+    }
+    return grant.issuer_state === undefined ? {} : {
+      issuer_state: requireString(grant.issuer_state, 'issuer state', 8192),
+    };
+  }
+
+  async function begin({ credentialOffer } = {}) {
+    const offerParameters = credentialOffer === undefined ? {} : await readOffer(credentialOffer);
     const ci = json(checkStatus(await transport(discovery(issuerUrl, 'openid-credential-issuer')), [200], 'Issuer metadata'));
     if (ci.credential_issuer !== issuer || !(ci.authorization_servers ?? [issuer]).includes(authorizationServer)) {
       throw new Error('Credential issuer metadata mismatch');
@@ -139,6 +171,7 @@ export function createIssuanceWallet({
     if (config?.format !== 'mso_mdoc' || config.doctype !== docType ||
         !as.code_challenge_methods_supported?.includes('S256') ||
         !as.dpop_signing_alg_values_supported?.includes('ES256')) throw new Error('Unsupported issuance profile');
+    const reusePolicy = parseCredentialReusePolicy(config.credential_metadata?.credential_reuse_policy);
     const scope = requireString(config.scope, 'credential scope', 256);
     const authorization = trustedEndpoint(as.authorization_endpoint, asUrl);
     const par = trustedEndpoint(as.pushed_authorization_request_endpoint, asUrl);
@@ -197,7 +230,7 @@ export function createIssuanceWallet({
     const pushed = json(checkStatus(await dpopRequest(par, form({
       response_type: 'code', client_id: clientId, scope, redirect_uri: redirectUri,
       state, code_challenge_method: 'S256', code_challenge: sha(verifier),
-      dpop_jkt: await jwkThumbprintSha256(dpop.jwk),
+      dpop_jkt: await jwkThumbprintSha256(dpop.jwk), ...offerParameters,
     }), 'as', { clientAuth: true }), [201], 'PAR'));
     authorization.searchParams.set('client_id', clientId);
     authorization.searchParams.set('request_uri', requireString(pushed.request_uri, 'PAR reference', 2048));
@@ -231,7 +264,9 @@ export function createIssuanceWallet({
       const rsNonce = responseNonce(nonceResponse, 'dpop-nonce');
       if (rsNonce) nonces.rs = rsNonce;
       const n = ci.batch_credential_issuance?.batch_size;
-      const holderKeys = Array.from({ length: Number.isSafeInteger(n) && n > 1 ? 2 : 1 }, signingKey);
+      const holderKeys = Array.from({
+        length: reusePolicy?.batchSize ?? (Number.isSafeInteger(n) && n > 1 ? 2 : 1),
+      }, signingKey);
       const types = config.proof_types_supported;
       const jwt = types?.jwt?.proof_signing_alg_values_supported?.includes('ES256');
       const standalone = types?.attestation?.proof_signing_alg_values_supported?.includes('ES256');
@@ -312,7 +347,10 @@ export function createIssuanceWallet({
         boundKeys.delete(thumbprint);
         verified.push({ credential: record.credential, holderKey: holder.export({ type: 'pkcs8', format: 'pem' }) });
       }
-      await save({ issuer, configurationId, docType, receivedAt: now(), credentials: verified });
+      await save({
+        issuer, configurationId, docType, receivedAt: now(), credentials: verified,
+        ...(reusePolicy && { reusePolicy }),
+      });
       if (notificationId !== undefined && notification) {
         const id = requireString(notificationId, 'notification ID', 1024);
         const result = await dpopRequest(notification, posted(JSON.stringify({
