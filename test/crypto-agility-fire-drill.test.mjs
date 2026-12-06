@@ -511,3 +511,41 @@ test('Fire Drill 3: AES kill switch fails over to Camellia-256-GCM, rejects AES 
   assert.equal(cascadeOpened.aeadAlg, AEAD_ALG_AES_CAMELLIA_CASCADE);
   assert.deepEqual(cascadeOpened.payload, { msg: 'SPN x Feistel hybrid cascade' });
 });
+
+test('Agility policy fails closed on unknown algorithms and is enforced in verifySignedManifest', async () => {
+  const {
+    DEFAULT_AGILITY_POLICY,
+    createSha2KillSwitchFireDrillPolicy,
+    effectiveLifecycleState,
+    kemAlgFamilies,
+    signingAlgFamilies,
+  } = await import('../protocol/crypto-agility.js');
+  const { verifySignedManifest } = await import('../protocol/delivery-verify.js');
+
+  assert.equal(effectiveLifecycleState(DEFAULT_AGILITY_POLICY, []), 'denied');
+  assert.equal(effectiveLifecycleState(DEFAULT_AGILITY_POLICY, signingAlgFamilies('UNKNOWN-ALG')), 'denied');
+  assert.equal(effectiveLifecycleState(DEFAULT_AGILITY_POLICY, kemAlgFamilies('UNKNOWN-KEM')), 'denied');
+
+  const es256Root = await generateSigningKeyPair('ES256');
+  const enc = await generateEncryptionKeyPair('#enc-xwing-1', ENCRYPTION_ALG_XWING);
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: es256Root.privateJwk,
+    rootPublicJwk: es256Root.publicJwk,
+    seq: 1,
+    encryptionKeys: [{ id: '#enc-xwing-1', alg: ENCRYPTION_ALG_XWING, publicKeyJwk: enc.publicJwk }],
+    relays: [{ priority: 1, url: 'https://relay.example.test', provider: 'cloudflare' }],
+  });
+
+  // Under SHA-2 kill switch ('denied'), ES256-signed manifest must be rejected
+  const deniedPolicy = createSha2KillSwitchFireDrillPolicy('denied');
+  await assert.rejects(
+    () => verifySignedManifest(manifest, Math.floor(Date.now() / 1000), deniedPolicy),
+    /denied|not permitted/i,
+  );
+
+  // Non-finite expires_at must fail closed
+  await assert.rejects(
+    () => verifySignedManifest({ ...manifest, expires_at: Number.NaN }),
+    /expired/i,
+  );
+});

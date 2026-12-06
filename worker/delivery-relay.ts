@@ -738,7 +738,7 @@ export function createMemoryBlobStore(maxTotalBytes = 256 * 1024 * 1024): Delive
   ): BlobPutOutcome => {
     const existing = blobs.get(blobId);
     if (existing) {
-      if (existing.owner !== owner) return 'conflict';
+      if (existing.owner !== owner || existing.sizeBytes !== sizeBytes) return 'conflict';
       if (limits.recipients) {
         for (const r of limits.recipients) existing.recipients.add(r);
       }
@@ -3170,6 +3170,7 @@ export async function dispatchDeliveryRelay(
             audience: options.vcAudience ?? url.origin,
             trustedIssuerJwks: options.trustedIssuerJwks,
             fetchImpl: options.issuerFetch,
+            allowDynamicDiscovery: verified,
             nowSec,
             replayCache: options.tenantJwtReplayCache,
           });

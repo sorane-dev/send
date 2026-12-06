@@ -67,9 +67,11 @@ SessionTranscript = [
 
 ## 5. OID4VP 1.0 Final / HAIP 1.0 の HTTPS Verifier
 
-mdoc の発行受領については [Send の OID4VCI Wallet](../../deploy/oid4vci-wallet/README.md) を参照してください。
+mdoc の発行受領と、保管庫の同じ mdoc を提示する手順は [Send Wallet](../../deploy/oid4vci-wallet/README.md) を参照してください。
 
 [`deploy/oid4vp-verifier/server.mjs`](../../deploy/oid4vp-verifier/server.mjs) は mDL ひとつの `family_name` を要求する単体の Node.js HTTPS サービスです。CA 発行の Reader 証明書を使った `x509_hash` 署名付き Request Object を GET/POST で配信し、`direct_post.jwt` で受け取った mdoc を既存の暗号検証器で検証します。IACA と失効リスト取得先は起動時の設定で指定します。
+
+`OID4VP_CREDENTIAL_FORMAT=sd_jwt_vc` を指定すると、EU PID の SD-JWT VC で `family_name` を要求します。`OID4VP_SD_JWT_ISSUER_ROOTS` に発行者 CA の PEM ファイル、`OID4VP_SD_JWT_ISSUER_ORIGINS` に発行者の HTTPS オリジンを指定します。発行者署名の証明書チェーン、Holder の KB-JWT、DCQL の型と開示属性を検証します。`status_list` がある場合は、許可された取得先から JWT を受け取り、発行者署名と失効状態を確認します。
 
 | 設定 | 内容 |
 | --- | --- |
@@ -103,6 +105,7 @@ node deploy/oid4vp-verifier/server.mjs
 - Suite 付属の `scripts/generate-vp-test-cert.py --hostname host.docker.internal --output <dir>/reader.json --ca-output <dir>/ca.pem` で合成 Reader 鍵と CA を生成します。
 - 同じディレクトリに Verifier の一時 HTTPS 証明書と鍵を `https.pem`、`https.key` として置きます。RSA の TLS 証明書を使い、SAN に `host.docker.internal` と `localhost` を含めます。Suite コンテナから `host.docker.internal:8793` へ到達できるようにします。
 - Playwright のモジュールを指定して次のコマンドを実行します。Chrome が結果画面を撮影し、画像をローカル suite に添付します。
+- SD-JWT VC では証明書チェーン付きの発行者鍵を同じ CA から生成し、`issuer.json` として置きます。Suite の証明書生成スクリプトでは、Reader 鍵と同時に `--mdoc-output <dir>/issuer.json` を指定できます。実行時に `OIDF_VERIFIER_FORMAT=sd_jwt_vc` を指定します。
 
 ```sh
 PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs \

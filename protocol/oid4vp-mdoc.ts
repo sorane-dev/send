@@ -811,10 +811,21 @@ export async function buildOid4vpRedirectTranscript(
   return hashOid4vpHandover([clientId, nonce, thumbprint, responseUri]);
 }
 
-async function hashOid4vpHandover(info: unknown[]): Promise<Uint8Array> {
+/** OpenID4VP 1.0 Appendix B.2.6.2, invocation via the Digital Credentials API. */
+export async function buildOid4vpDcApiTranscript(
+  origin: string,
+  nonce: string,
+  encryptionKey: JsonWebKey | null,
+): Promise<Uint8Array> {
+  const thumbprint = encryptionKey === null ? null :
+    base64UrlDecode(await jwkThumbprintSha256(encryptionKey));
+  return hashOid4vpHandover([origin, nonce, thumbprint], 'OpenID4VPDCAPIHandover');
+}
+
+async function hashOid4vpHandover(info: unknown[], type = 'OpenID4VPHandover'): Promise<Uint8Array> {
   const handoverInfo = encodeMdocCbor(info);
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(handoverInfo)));
-  return encodeMdocCbor([null, null, ['OpenID4VPHandover', hash]]);
+  return encodeMdocCbor([null, null, [type, hash]]);
 }
 
 export async function deriveBoundNonce(

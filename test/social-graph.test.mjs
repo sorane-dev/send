@@ -66,6 +66,56 @@ test('Layer 1 & 2: Invite single-use, multi-use Pairwise upgrade (shelter QR), e
   assert.equal(expired.ok, false);
   assert.equal(expired.reason, 'expired');
 
+  // Forged anchor_attestation or endorsement cannot bypass verification via requires_*: false
+  const forgedAnchorRes = await verifyChannelInvitation({
+    ...qrInv,
+    requires_verified_anchor: false,
+    anchor_attestation: {
+      anchor_did: qrInv.inviter_channel_did,
+      anchor_alias: 'corp:jp:0000000000000',
+      proof: 'AAAA',
+    },
+  }, { nowSec: nowSec + 10, usedCount: 0 });
+  assert.equal(forgedAnchorRes.ok, false);
+  assert.equal(forgedAnchorRes.reason, 'invalid_anchor_signature');
+
+  const forgedEndorseRes = await verifyChannelInvitation({
+    ...qrInv,
+    requires_endorsement: false,
+    endorsement: {
+      endorser_channel_id: 'ch_fake',
+      endorser_did: qrInv.inviter_channel_did,
+      proof: 'AAAA',
+    },
+  }, { nowSec: nowSec + 10, usedCount: 0 });
+  assert.equal(forgedEndorseRes.ok, false);
+  assert.equal(forgedEndorseRes.reason, 'invalid_endorsement_signature');
+
+  // Verifier-side policy flags enforce anchor/endorsement even when invitation sets requires_*: false
+  const policyAnchorRes = await verifyChannelInvitation(qrInv, {
+    nowSec: nowSec + 10,
+    usedCount: 0,
+    requireVerifiedAnchor: true,
+  });
+  assert.equal(policyAnchorRes.ok, false);
+  assert.equal(policyAnchorRes.reason, 'missing_anchor_attestation');
+
+  const policyEndorseRes = await verifyChannelInvitation(qrInv, {
+    nowSec: nowSec + 10,
+    usedCount: 0,
+    requireEndorsement: true,
+  });
+  assert.equal(policyEndorseRes.ok, false);
+  assert.equal(policyEndorseRes.reason, 'missing_endorsement');
+
+  // Non-finite expires_at / max_uses fail closed
+  const nanExpRes = await verifyChannelInvitation({ ...qrInv, expires_at: Number.NaN }, { nowSec: nowSec + 10 });
+  assert.equal(nanExpRes.ok, false);
+  assert.equal(nanExpRes.reason, 'expired');
+  const nanUsesRes = await verifyChannelInvitation({ ...qrInv, max_uses: Number.NaN }, { nowSec: nowSec + 10 });
+  assert.equal(nanUsesRes.ok, false);
+  assert.equal(nanUsesRes.reason, 'max_uses_exceeded');
+
   // 2) Shelter / Event board multi-use QR (max_uses = 50) + per-responder Pairwise upgrade
   const { invitation: shelterInv, identity: shelterRendezvousId } = await createChannelInvitation({
     relays: RELAYS,
@@ -280,7 +330,32 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     validUntilMs: (nowSec + 3600) * 1000,
   });
 
-  // Valid unified Profile E delegation passes
+  const principalEncKey = advisorChanWithPrincipal.manifest.encryption_keys.find(
+    (k) => k.role === 'principal',
+  );
+  const principalManifest = await createSignedManifest({
+    rootPrivateJwk: principalKp.privateJwk,
+    rootPublicJwk: principalKp.publicJwk,
+    seq: 1,
+    nowMs: nowSec * 1000,
+    relays: RELAYS,
+    encryptionKeys: [
+      { id: '#principal', alg: principalEncKey.alg, role: 'principal', publicKeyJwk: principalEncKey.publicKeyJwk },
+    ],
+  });
+
+  // Omitting principalManifest must fail closed so rogue agents cannot spoof role="principal"
+  const missingPrincipalMan = await verifyProxyChannelDelegation(
+    delegationVc,
+    taxAdvisorDid,
+    ntaAnchorDid,
+    advisorChanWithPrincipal.manifest,
+    nowSec,
+  );
+  assert.equal(missingPrincipalMan.ok, false);
+  assert.equal(missingPrincipalMan.reason, 'missing_principal_manifest');
+
+  // Valid unified Profile E delegation passes when bound to principalManifest
   assert.equal(
     (
       await verifyProxyChannelDelegation(
@@ -289,6 +364,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
         ntaAnchorDid,
         advisorChanWithPrincipal.manifest,
         nowSec,
+        principalManifest,
       )
     ).ok,
     true,
@@ -300,6 +376,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     ntaAnchorDid,
     advisorChanNoPrincipal.manifest,
     nowSec,
+    principalManifest,
   );
   assert.equal(noPrincipalKey.ok, false);
   assert.equal(noPrincipalKey.reason, 'principal_encryption_key_missing');
@@ -311,6 +388,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     otherAgencyDid,
     advisorChanWithPrincipal.manifest,
     nowSec,
+    principalManifest,
   );
   assert.equal(wrongTarget.ok, false);
   assert.equal(wrongTarget.reason, 'target_anchor_mismatch');
@@ -322,6 +400,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     ntaAnchorDid,
     advisorChanWithPrincipal.manifest,
     nowSec + 3600,
+    principalManifest,
   );
   assert.equal(expiredDelegation.ok, false);
 
@@ -388,11 +467,21 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
   assert.equal(hijackCheck.ok, false);
   assert.equal(hijackCheck.reason, 'knock_id_mismatch');
 
+  // Proxy knock upgrade without principalManifest is rejected
+  const missingPrincipalUpgrade = await verifyKnockUpgrade(knockReq, upgradeResp, {
+    targetTrust: 'vc_attested',
+    policyPassed: true,
+    nowSec,
+  });
+  assert.equal(missingPrincipalUpgrade.ok, false);
+  assert.equal(missingPrincipalUpgrade.reason, 'delegation_missing_principal_manifest');
+
   // Valid verified proxy knock + upgrade succeeds
   const validUpgrade = await verifyKnockUpgrade(knockReq, upgradeResp, {
     targetTrust: 'vc_attested',
     policyPassed: true,
     nowSec,
+    principalManifest,
   });
   assert.equal(validUpgrade.ok, true);
 });

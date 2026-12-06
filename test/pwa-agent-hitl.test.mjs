@@ -79,7 +79,10 @@ test('PWA agent workflow: grant delegation -> HITL Passkey/root approval -> E2EE
 
   // 2. Agent sends an agent.approval.request to Principal; Principal parses & countersigns ApprovalAttestation
   const docBody = 'Invoice #2026-009: JPY 150,000';
-  const docHashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(docBody));
+  const docHashBuf = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(JSON.stringify({ body: docBody })),
+  );
   const docSha256 = Array.from(new Uint8Array(docHashBuf))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
@@ -146,6 +149,38 @@ test('PWA agent workflow: grant delegation -> HITL Passkey/root approval -> E2EE
   assert.equal(opened.verifiedActor?.principalDid, principal.did);
   assert.equal(opened.verifiedActor?.agentLabel, 'invoice-bot');
   assert.equal(opened.verifiedActor?.humanApproved, true);
+
+  // 3b. Compromised agent cannot reuse ApprovalAttestation on tampered content by asserting old doc_sha256
+  const tamperedSealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: agentSign.privateJwk,
+    senderPublicJwk: agentSign.publicJwk,
+    senderDid: principal.did,
+    senderSigningKeyId: granted.signingKeyId,
+    recipientManifest: recipient.manifest,
+    docId: 'doc-invoice-009-tampered',
+    contentType: 'application/json',
+    payload: {
+      body: 'Invoice #2026-009: JPY 999,999,999 (UNAPPROVED)',
+      doc_sha256: docSha256,
+      act: {
+        actor_type: 'ai_agent',
+        actor_did: agentDid,
+        on_behalf_of: principal.did,
+        signing_key_id: granted.signingKeyId,
+        delegation_digest: granted.delegationDigest,
+        delegation_vc: granted.delegationVc,
+        human_approval: attestation,
+      },
+    },
+  });
+  await assert.rejects(
+    () => openDeliveryEnvelope(tamperedSealed.envelope, {
+      recipientPrivateJwk: recipient.encryption.privateJwk,
+      recipientDid: recipient.did,
+      senderManifest: principal.manifest,
+    }),
+    /doc_sha256 does not match computed document hash/,
+  );
 
   // 4. Principal revokes agent via seq++ -> signing key and agent_delegate encryption key removed
   const revoked = await revokeAgentDelegationInManifest({

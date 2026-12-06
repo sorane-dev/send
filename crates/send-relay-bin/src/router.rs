@@ -1080,6 +1080,9 @@ async fn post_auth_session(
         let Ok(Some(manifest)) = state.store.get_manifest(&principal_bucket).await else {
             return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
         };
+        if manifest.expires_at <= now_sec {
+            return err_json(StatusCode::UNAUTHORIZED, "delegation_revoked");
+        }
         let Some(subkey) = manifest
             .signing_keys
             .iter()
@@ -1236,38 +1239,55 @@ async fn put_manifest(
     if actual_hash != key_hash {
         return err_json(StatusCode::BAD_REQUEST, "key_hash_mismatch");
     }
-    if let Ok(Some(existing)) = state.store.get_manifest(&key_hash).await {
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &manifest).await {
+        return resp;
+    }
+    record_access_audit_rust(
+        &opts,
+        &headers,
+        peer.map(|Extension(ConnectInfo(a))| a),
+        AccessAuditEventType::ManifestPut,
+        key_hash_str.clone(),
+        Some(key_hash_str),
+    );
+    Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
+        .into_response()
+}
+
+fn same_succession_cert(a: &KeySuccessionCert, b: &KeySuccessionCert) -> bool {
+    a.old_did == b.old_did
+        && a.new_did == b.new_did
+        && a.issued_at == b.issued_at
+        && a.old_sig == b.old_sig
+        && a.new_sig == b.new_sig
+}
+
+async fn store_manifest_checked(
+    state: &AppState,
+    key_hash: &KeyHash,
+    manifest: &EndpointManifest,
+) -> Result<(), Response> {
+    if let Ok(Some(existing)) = state.store.get_manifest(key_hash).await {
         if existing.subject_did != manifest.subject_did {
-            return err_json(StatusCode::FORBIDDEN, "existing_subject_did_mismatch");
+            return Err(err_json(
+                StatusCode::FORBIDDEN,
+                "existing_subject_did_mismatch",
+            ));
         }
         if let Some(ref existing_succ) = existing.successor {
-            let same_succ = manifest.successor.as_ref().is_some_and(|s| {
-                s.old_did == existing_succ.old_did
-                    && s.new_did == existing_succ.new_did
-                    && s.issued_at == existing_succ.issued_at
-                    && s.old_sig == existing_succ.old_sig
-                    && s.new_sig == existing_succ.new_sig
-            });
+            let same_succ = manifest
+                .successor
+                .as_ref()
+                .is_some_and(|s| same_succession_cert(s, existing_succ));
             if !same_succ {
-                return err_json(StatusCode::CONFLICT, "manifest_already_succeeded");
+                return Err(err_json(StatusCode::CONFLICT, "manifest_already_succeeded"));
             }
         }
     }
-    match state.store.put_manifest(&key_hash, &manifest).await {
-        Ok(true) => {
-            record_access_audit_rust(
-                &opts,
-                &headers,
-                peer.map(|Extension(ConnectInfo(a))| a),
-                AccessAuditEventType::ManifestPut,
-                key_hash_str.clone(),
-                Some(key_hash_str),
-            );
-            Json(serde_json::json!({ "ok": true, "key_hash": key_hash, "seq": manifest.seq }))
-                .into_response()
-        }
-        Ok(false) => err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    match state.store.put_manifest(key_hash, manifest).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(err_json(StatusCode::CONFLICT, "stale_manifest_seq")),
+        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
     }
 }
 
@@ -1327,6 +1347,12 @@ async fn post_manifest_succeed(
     if req.alias_keys.len() > MAX_SUCCESSION_ALIASES {
         return err_json(StatusCode::BAD_REQUEST, "too_many_alias_keys");
     }
+    if let Ok(Some(existing_old)) = state.store.get_manifest(&key_hash).await
+        && let Some(ref existing_succ) = existing_old.successor
+        && !same_succession_cert(existing_succ, &req.cert)
+    {
+        return err_json(StatusCode::CONFLICT, "manifest_already_succeeded");
+    }
     if let Some(ref old_manifest) = req.old_manifest {
         if verify_signed_manifest(old_manifest, sec).is_err() {
             return err_json(StatusCode::BAD_REQUEST, "invalid_old_manifest_signature");
@@ -1334,29 +1360,19 @@ async fn post_manifest_succeed(
         if old_manifest.subject_did != req.cert.old_did {
             return err_json(StatusCode::BAD_REQUEST, "old_manifest_did_mismatch");
         }
-        if let Some(ref succ) = old_manifest.successor
-            && (succ.old_did != req.cert.old_did
-                || succ.new_did != req.cert.new_did
-                || succ.issued_at != req.cert.issued_at
-                || succ.old_sig != req.cert.old_sig
-                || succ.new_sig != req.cert.new_sig)
+        if !old_manifest
+            .successor
+            .as_ref()
+            .is_some_and(|succ| same_succession_cert(succ, &req.cert))
         {
             return err_json(StatusCode::BAD_REQUEST, "old_manifest_successor_mismatch");
         }
-        match state.store.put_manifest(&key_hash, old_manifest).await {
-            Ok(true) => {}
-            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        if let Err(resp) = store_manifest_checked(&state, &key_hash, old_manifest).await {
+            return resp;
         }
     }
-    match state
-        .store
-        .put_manifest(&new_key_hash, &req.new_manifest)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &new_key_hash, &req.new_manifest).await {
+        return resp;
     }
 
     let mut migrated_aliases = Vec::new();
@@ -1635,6 +1651,7 @@ fn restricted_intake(manifest: &EndpointManifest) -> bool {
         policy.require_oid4vp
             || policy.min_trust_level.is_some()
             || policy.pow_difficulty.unwrap_or(0) != 0
+            || policy.require_pqc_encryption == Some(true)
     })
 }
 
@@ -1929,7 +1946,12 @@ fn s3_config_from_bucket(
             "storage_endpoint_not_allowed",
         ));
     }
-    if !is_valid_custom_bucket_name(&rec.bucket) {
+    if !is_valid_custom_bucket_name(&rec.bucket)
+        || rec
+            .prefix
+            .as_deref()
+            .is_some_and(|p| !is_valid_storage_prefix(p))
+    {
         return Err(err_json(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_profile_invalid",
@@ -1942,6 +1964,24 @@ fn s3_config_from_bucket(
         access_key_id: credentials.access_key_id,
         secret_access_key: credentials.secret_access_key,
         force_path_style: rec.path_style,
+    })
+}
+
+fn is_valid_storage_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.len() > 256 {
+        return false;
+    }
+    trimmed.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     })
 }
 
@@ -2005,14 +2045,7 @@ fn is_custom_storage_endpoint(opts: &RouterOptions, s3: &S3PresignConfig) -> boo
         .is_ok_and(|origin| opts.custom_storage_origins.contains(&origin))
 }
 
-async fn s3_request_client(
-    opts: &RouterOptions,
-    s3: &S3PresignConfig,
-    request_url: &str,
-) -> Result<reqwest::Client, ()> {
-    if !is_custom_storage_endpoint(opts, s3) {
-        return Ok(opts.http_client.clone());
-    }
+async fn pinned_https_client(request_url: &str) -> Result<reqwest::Client, ()> {
     let (url, addrs) = resolve_and_validate_https_url(request_url)
         .await
         .map_err(|_| ())?;
@@ -2024,6 +2057,17 @@ async fn s3_request_client(
         .resolve_to_addrs(host, &addrs)
         .build()
         .map_err(|_| ())
+}
+
+async fn s3_request_client(
+    opts: &RouterOptions,
+    s3: &S3PresignConfig,
+    request_url: &str,
+) -> Result<reqwest::Client, ()> {
+    if !is_custom_storage_endpoint(opts, s3) {
+        return Ok(opts.http_client.clone());
+    }
+    pinned_https_client(request_url).await
 }
 
 async fn s3_delete_blob_best_effort(
@@ -2088,6 +2132,16 @@ struct PresignUploadReq {
     storage_id: Option<String>,
 }
 
+const MAX_BLOB_RECIPIENTS: usize = 16;
+
+fn is_valid_sha256_base64(value: &str) -> bool {
+    value.len() == 44
+        && value.ends_with('=')
+        && value[..43]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
 async fn post_presign_upload(
     State(state): State<AppState>,
     Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
@@ -2101,6 +2155,14 @@ async fn post_presign_upload(
     };
     if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
         return r;
+    }
+    if req.recipients.len() > MAX_BLOB_RECIPIENTS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+    }
+    if let Some(ref csum) = req.sha256_base64
+        && !is_valid_sha256_base64(csum)
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_sha256_base64");
     }
     let caller = auth.bucket;
     for rec in &req.recipients {
@@ -2294,6 +2356,9 @@ async fn post_multipart_init(
     if let Err(r) = auth.require_scope(&[DelegationScope::BlobUpload]) {
         return r;
     }
+    if req.recipients.len() > MAX_BLOB_RECIPIENTS {
+        return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+    }
     let caller = auth.bucket;
     for rec in &req.recipients {
         if let Err(resp) = enforce_intake_policy(
@@ -2477,6 +2542,9 @@ async fn post_multipart_part_url(
             signed_headers.insert("content-length".into(), sz.to_string());
         }
         if let Some(csum) = spec.sha256_base64.filter(|s| !s.trim().is_empty()) {
+            if !is_valid_sha256_base64(&csum) {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_sha256_base64");
+            }
             signed_headers.insert("x-amz-checksum-sha256".into(), csum);
         }
         let Ok(signed) = presign_s3_url(&s3, "PUT", &key, 900, &query, &signed_headers, ms) else {
@@ -2756,6 +2824,10 @@ async fn post_storage_bucket(
             .label
             .as_ref()
             .is_some_and(|label| label.is_empty() || label.len() > 120)
+        || req
+            .prefix
+            .as_deref()
+            .is_some_and(|prefix| !is_valid_storage_prefix(prefix))
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
     }
@@ -2997,6 +3069,9 @@ async fn put_fallback_blob(
         .and_then(|v| v.to_str().ok())
     {
         for part in hdr.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if recipients.len() >= MAX_BLOB_RECIPIENTS {
+                return err_json(StatusCode::BAD_REQUEST, "too_many_recipients");
+            }
             let Ok(kh) = part.parse::<KeyHash>() else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_bucket");
             };
@@ -3163,7 +3238,7 @@ static WEBHOOK_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 
 async fn dispatch_webhook_notifications(
     state: &AppState,
-    opts: &RouterOptions,
+    _opts: &RouterOptions,
     recipient_bucket: &KeyHash,
     event_type: &str,
     envelope_ids: &[EnvelopeId],
@@ -3203,15 +3278,11 @@ async fn dispatch_webhook_notifications(
             break;
         };
         let body = payload_bytes.clone();
-        let client = opts.http_client.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if resolve_and_validate_https_url(endpoint.as_str())
-                .await
-                .is_err()
-            {
+            let Ok(client) = pinned_https_client(endpoint.as_str()).await else {
                 return;
-            }
+            };
             let mut req = client
                 .post(endpoint)
                 .header("content-type", "application/cloudevents+json");
@@ -4040,6 +4111,13 @@ async fn post_ephemeral(
     if body.len() > MAX_COSE_BINARY_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     }
+    let ephemeral_bytes = body.to_vec();
+    let ephemeral_env = [(
+        EnvelopeId(Digest32::from_bytes(
+            Sha256::digest(&ephemeral_bytes).into(),
+        )),
+        ephemeral_bytes.clone(),
+    )];
     if let Err(response) = enforce_intake_policy(
         &state,
         &opts,
@@ -4047,7 +4125,7 @@ async fn post_ephemeral(
         &headers,
         Some(&auth),
         "POST:/api/delivery/v1/inbox/ephemeral",
-        None,
+        Some(&ephemeral_env),
     )
     .await
     {
@@ -4055,7 +4133,7 @@ async fn post_ephemeral(
     }
     let delivered = state
         .stream_hub
-        .publish(&target_bucket, StreamEvent::EphemeralCose(body.to_vec()));
+        .publish(&target_bucket, StreamEvent::EphemeralCose(ephemeral_bytes));
     Json(serde_json::json!({ "ok": true, "recipient_bucket": target_bucket, "delivered": delivered })).into_response()
 }
 
@@ -4090,9 +4168,25 @@ async fn post_subscription(
     if notification_endpoint(&req.endpoint, &state.notification_hosts).is_none() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_notification_endpoint");
     }
-    let sub_id = req
-        .subscription_id
-        .unwrap_or_else(|| format!("sub_{}", random_hex(12)));
+    let sub_id = match req.subscription_id {
+        Some(id) => {
+            if !(4..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return err_json(StatusCode::BAD_REQUEST, "invalid_subscription_id");
+            }
+            id
+        }
+        None => format!("sub_{}", random_hex(12)),
+    };
+    if req.p256dh.as_deref().is_some_and(|s| s.len() > 512)
+        || req.auth.as_deref().is_some_and(|s| s.len() > 512)
+        || req.webhook_secret.as_deref().is_some_and(|s| s.len() > 512)
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_subscription_field");
+    }
     let sub = NotificationSubscription {
         subscription_id: sub_id.clone(),
         recipient_bucket: bucket,
@@ -4293,7 +4387,7 @@ struct GitProfile {
 }
 
 async fn fetch_git_profile(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     provider: &str,
     access_token: &str,
     raw_host: Option<&str>,
@@ -4320,10 +4414,10 @@ async fn fetch_git_profile(
     } else {
         format!("https://{host}/api/v4/user")
     };
-    if resolve_and_validate_https_url(&api_url).await.is_err() {
+    let Ok(pinned_client) = pinned_https_client(&api_url).await else {
         return Err("disallowed_git_host");
-    }
-    let mut req = client
+    };
+    let mut req = pinned_client
         .get(&api_url)
         .header("user-agent", "sorane-send-relay")
         .header("accept", "application/json");
@@ -4380,9 +4474,18 @@ struct BindAccountReq {
 
 async fn post_bind_account(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Json(req): Json<BindAccountReq>,
 ) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
     if req.provider != "github" && req.provider != "gitlab" {
         return err_json(StatusCode::BAD_REQUEST, "invalid_bind_request");
     }
@@ -4393,6 +4496,9 @@ async fn post_bind_account(
     let sec = ms / 1000;
     if verify_signed_manifest(&req.manifest, sec).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    if auth.did != req.manifest.subject_did {
+        return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
     }
     let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
@@ -4408,10 +4514,8 @@ async fn post_bind_account(
     else {
         return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
     };
-    match state.store.put_manifest(&key_hash, &req.manifest).await {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+        return resp;
     }
     let record = AccountBindingRecord {
         subject: profile.subject.clone(),
@@ -4475,9 +4579,18 @@ struct BindOidcAccountReq {
 
 async fn post_bind_account_oidc(
     State(state): State<AppState>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
     Json(req): Json<BindOidcAccountReq>,
 ) -> Response {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
     if !matches!(
         req.provider.as_str(),
         "google" | "gbizid" | "digital-auth" | "oidc"
@@ -4498,6 +4611,9 @@ async fn post_bind_account_oidc(
     let sec = ms / 1000;
     if verify_signed_manifest(&req.manifest, sec).is_err() {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
+    }
+    if auth.did != req.manifest.subject_did {
+        return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
     }
     let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
@@ -4590,10 +4706,8 @@ async fn post_bind_account_oidc(
             Base64UrlUnpadded::encode_string(sub.as_bytes())
         )
     };
-    match state.store.put_manifest(&key_hash, &req.manifest).await {
-        Ok(true) => {}
-        Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+        return resp;
     }
     let record = AccountBindingRecord {
         subject: subject.clone(),
@@ -4731,37 +4845,22 @@ async fn post_bind_alias(
 ) -> Response {
     let ms = now_ms();
     let sec = ms / 1000;
-    let (auth_did, auth_bucket) = if let Some(ref manifest) = req.manifest {
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(r) = auth.require_root() {
+        return r;
+    }
+    if let Some(ref manifest) = req.manifest {
         if verify_signed_manifest(manifest, sec).is_err() {
             return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
         }
-        let Ok(kh) = key_hash_from_did(&manifest.subject_did) else {
-            return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
-        };
-        if headers.contains_key("x-delivery-did") || headers.contains_key(header::AUTHORIZATION) {
-            let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await
-            {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(r) = auth.require_root() {
-                return r;
-            }
-            if auth.did != manifest.subject_did {
-                return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
-            }
+        if auth.did != manifest.subject_did {
+            return err_json(StatusCode::FORBIDDEN, "manifest_owner_mismatch");
         }
-        (manifest.subject_did.clone(), kh)
-    } else {
-        let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        if let Err(r) = auth.require_root() {
-            return r;
-        }
-        (auth.did, auth.bucket)
-    };
+    }
+    let (auth_did, auth_bucket) = (auth.did, auth.bucket);
 
     let requested_alias = match req.alias_key.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match normalize_alias_key(raw) {
@@ -4973,12 +5072,10 @@ async fn post_bind_alias(
         return err_json(StatusCode::BAD_REQUEST, "blind_alias_requires_tenant_id");
     }
 
-    if let Some(ref manifest) = req.manifest {
-        match state.store.put_manifest(&auth_bucket, manifest).await {
-            Ok(true) => {}
-            Ok(false) => return err_json(StatusCode::CONFLICT, "stale_manifest_seq"),
-            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-        }
+    if let Some(ref manifest) = req.manifest
+        && let Err(resp) = store_manifest_checked(&state, &auth_bucket, manifest).await
+    {
+        return resp;
     }
 
     let record = AliasBindingRecord {
@@ -8239,12 +8336,16 @@ mod tests {
                 "exp": now_sec + 600,
             }),
         );
+        let mut req_bad_aud = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/accounts/bind-oidc")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_bad_aud = req_bad_aud.header(k, v);
+        }
         let (st_bad_aud, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
+            req_bad_aud
                 .body(Body::from(
                     serde_json::json!({
                         "provider": "google",
@@ -8259,12 +8360,16 @@ mod tests {
         .await;
         assert_eq!(st_bad_aud, StatusCode::FORBIDDEN);
 
+        let mut req_oidc_ok = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/accounts/bind-oidc")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_oidc_ok = req_oidc_ok.header(k, v);
+        }
         let (st_oidc_ok, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
+            req_oidc_ok
                 .body(Body::from(
                     serde_json::json!({
                         "provider": "google",
@@ -9421,6 +9526,53 @@ mod tests {
         assert_eq!(st_blk, StatusCode::CONFLICT);
         assert_eq!(blk_j["error"], "manifest_already_succeeded");
 
+        // POST /aliases/bind with a manifest clearing successor is also blocked (409 manifest_already_succeeded)
+        let mut req_alias_blk = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &old_kp).await {
+            req_alias_blk = req_alias_blk.header(k, v);
+        }
+        let (st_alias_blk, alias_blk_j) = call_json(
+            &app,
+            req_alias_blk
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "alias": "local:hijack-attempt",
+                        "manifest": m_old_3_no_succ,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_alias_blk, StatusCode::CONFLICT);
+        assert_eq!(alias_blk_j["error"], "manifest_already_succeeded");
+
+        // POST /manifests/{old}/succeed with a different successor cert is blocked (409 manifest_already_succeeded)
+        let hijack_cert = sign_key_succession(&old_kp, &other_kp, now_ms() / 1000).unwrap();
+        let m_hijacker = make_signed_manifest(&other_kp, 1, vec![], None, None);
+        let (st_succ_blk, succ_blk_j) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/delivery/v1/manifests/{old_kh}/succeed"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "cert": hijack_cert,
+                        "new_manifest": m_hijacker,
+                        "alias_keys": ["local:migrate-me"],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_succ_blk, StatusCode::CONFLICT);
+        assert_eq!(succ_blk_j["error"], "manifest_already_succeeded");
+
         // PUT /manifests/{old} with identical successor cert IS allowed
         let m_old_3_same = make_signed_manifest(&old_kp, 3, vec![], Some(valid_cert), None);
         let (st_same, _) = call_json(
@@ -9875,41 +10027,45 @@ mod tests {
 
         // 5. POST /accounts/bind (invalid paths) & POST /accounts/bind-oidc + GET /accounts
         let holder_m1 = make_signed_manifest(&holder, 1, vec![], None, None);
+        let post_holder =
+            |uri: &'static str, body: serde_json::Value, hdrs: Vec<(&'static str, String)>| {
+                let mut req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json");
+                for (k, v) in hdrs {
+                    req = req.header(k, v);
+                }
+                req.body(Body::from(body.to_string())).unwrap()
+            };
+
         let (st_gp, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "bitbucket",
-                        "access_token": "tok",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind",
+                serde_json::json!({
+                    "provider": "bitbucket",
+                    "access_token": "tok",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_gp, StatusCode::BAD_REQUEST);
 
         let (st_gh_badhost, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "github",
-                        "access_token": "tok",
-                        "host": "evil.example.com",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind",
+                serde_json::json!({
+                    "provider": "github",
+                    "access_token": "tok",
+                    "host": "evil.example.com",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_gh_badhost, StatusCode::UNAUTHORIZED);
@@ -9917,39 +10073,31 @@ mod tests {
         // OIDC bind error branches: bad provider, pinned audience mismatch, wrong nonce, missing sub
         let (st_op, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "unknown",
-                        "id_token": "x.y.z",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "unknown",
+                    "id_token": "x.y.z",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_op, StatusCode::BAD_REQUEST);
 
         let (st_aud_mm, aud_mm_j) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": "x.y.z",
-                        "expected_audience": "wrong-aud",
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": "x.y.z",
+                    "expected_audience": "wrong-aud",
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_aud_mm, StatusCode::FORBIDDEN);
@@ -9984,20 +10132,16 @@ mod tests {
         // Wrong expected_nonce -> 401
         let (st_wn, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": oidc_jwt,
-                        "expected_nonce": "0".repeat(32),
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": oidc_jwt,
+                    "expected_nonce": "0".repeat(32),
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_wn, StatusCode::UNAUTHORIZED);
@@ -10005,20 +10149,16 @@ mod tests {
         // Valid Google OIDC bind -> 200 OK
         let (st_ok_oidc, ok_oidc) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "id_token": oidc_jwt,
-                        "expected_nonce": oidc_nonce,
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "id_token": oidc_jwt,
+                    "expected_nonce": oidc_nonce,
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_ok_oidc, StatusCode::OK);
@@ -10067,20 +10207,16 @@ mod tests {
         // Replaying a used ID token with its original nonce -> 401
         let (st_stale, _) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/accounts/bind-oidc")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "provider": "google",
-                        "expected_nonce": oidc_nonce,
-                        "id_token": oidc_jwt,
-                        "manifest": holder_m1
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            post_holder(
+                "/api/delivery/v1/accounts/bind-oidc",
+                serde_json::json!({
+                    "provider": "google",
+                    "expected_nonce": oidc_nonce,
+                    "id_token": oidc_jwt,
+                    "manifest": holder_m1
+                }),
+                auth_headers(&app, &holder).await,
+            ),
         )
         .await;
         assert_eq!(st_stale, StatusCode::UNAUTHORIZED);
@@ -10116,13 +10252,37 @@ mod tests {
         let alice_m = make_signed_manifest(&alice, 1, vec![], None, None);
         let blind_alias = format!("person:blind:{}", "c".repeat(64));
 
-        // 1. Blind alias without tenant_id -> 400
-        let (st_not, not_j) = call_json(
+        // 0. Replaying a valid public manifest without challenge/session auth must fail (401)
+        let (st_unauth, _) = call_json(
             &app,
             Request::builder()
                 .method("POST")
                 .uri("/api/delivery/v1/aliases/bind")
                 .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "alias": blind_alias,
+                        "tenant_id": "tenant-alpha",
+                        "manifest": alice_m
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+        // 1. Blind alias without tenant_id -> 400
+        let mut req_not = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &alice).await {
+            req_not = req_not.header(k, v);
+        }
+        let (st_not, not_j) = call_json(
+            &app,
+            req_not
                 .body(Body::from(
                     serde_json::json!({
                         "alias": blind_alias,
@@ -10163,12 +10323,16 @@ mod tests {
         assert_eq!(mm_j["error"], "manifest_owner_mismatch");
 
         // Valid blind alias bind with inline manifest & tenant_id
+        let mut req_bind = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/aliases/bind")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &alice).await {
+            req_bind = req_bind.header(k, v);
+        }
         let (st_bind, bind_j) = call_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/delivery/v1/aliases/bind")
-                .header("content-type", "application/json")
+            req_bind
                 .body(Body::from(
                     serde_json::json!({
                         "alias": blind_alias,
@@ -10543,7 +10707,7 @@ mod tests {
                     serde_json::json!({
                         "blob_id": blob_id,
                         "size_bytes": 128,
-                        "sha256_base64": "testchecksum=="
+                        "sha256_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
                     })
                     .to_string(),
                 ))
@@ -10953,7 +11117,7 @@ mod tests {
                         "blob_id": bid,
                         "upload_id": "up_err_test",
                         "parts": [
-                            { "part_number": 1, "part_size_bytes": 256, "sha256_base64": "aaa=" },
+                            { "part_number": 1, "part_size_bytes": 256, "sha256_base64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" },
                             { "part_number": 2, "part_size_bytes": 256 }
                         ]
                     })
