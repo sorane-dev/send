@@ -3202,6 +3202,8 @@ export async function dispatchDeliveryRelay(
         aliasKey.startsWith('github:')
         || aliasKey.startsWith('gitlab:')
         || aliasKey.startsWith('google:')
+        || aliasKey.startsWith('web:')
+        || aliasKey.startsWith('matrix:')
       ) {
         return jsonResponse({ error: 'idp_alias_requires_verification' }, 403);
       }
