@@ -33,5 +33,9 @@
     "miniflare": {
       "ws": "8.23.1"
     }
+  },
+  "dependencies": {
+    "jsqr": "1.4.0",
+    "qrcode-generator": "2.0.4"
   }
 }

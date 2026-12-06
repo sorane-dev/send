@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
@@ -545,6 +546,7 @@ async function output(path, write) {
 }
 
 const appFiles = await readdir(new URL('site/app/', root));
+const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => file !== 'sw.js');
 const protocolFiles = (await readdir(new URL('protocol/', root))).filter((f) => f.endsWith('.js'));
 if (protocolFiles.length === 0) {
   throw new Error('Compiled protocol/*.js files not found. Run `npm run build` before `site/build.mjs`.');
@@ -593,9 +595,12 @@ await Promise.all([
       '/assets/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
-      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n",
+      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/spot/*\n' +
+      "  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://send.sorane.dev; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n",
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
+  ...spotFiles.map((f) => output('spot/' + f, (target) => copyFile(new URL('site/spot/' + f, root), target))),
   ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),
   ...vendorFiles.map((f) => output('app/protocol/vendor/' + f, (target) => copyFile(new URL('protocol/vendor/' + f, root), target))),
   output('assets/sorane-send.svg', (target) => copyFile(new URL('sdk/android/branding/sorane-send.svg', root), target)),
@@ -607,3 +612,28 @@ await Promise.all([
   output('developers/spec/delivery-protocol-v2.schema.json', (target) =>
     copyFile(new URL(schemas + 'delivery-protocol-v2.schema.json', root), target)),
 ]);
+
+const spotVendors = {
+  'qrcode.mjs': 'qrcode-generator/dist/qrcode.mjs',
+  'jsQR.js': 'jsqr/dist/jsQR.js',
+  'jsQR-LICENSE.txt': 'jsqr/LICENSE',
+};
+await Promise.all(Object.entries(spotVendors).map(([name, source]) =>
+  output('spot/vendor/' + name, (target) => copyFile(new URL('node_modules/' + source, root), target))));
+
+const spotPrecache = [
+  ...spotFiles.map((file) => 'spot/' + file),
+  ...Object.keys(spotVendors).map((file) => 'spot/vendor/' + file),
+  ...protocolFiles.map((file) => 'app/protocol/' + file),
+  ...vendorFiles.map((file) => 'app/protocol/vendor/' + file),
+  'assets/site.css', 'assets/sorane-send.svg',
+].sort();
+const spotDigest = createHash('sha256');
+for (const file of spotPrecache) {
+  spotDigest.update(file).update(await readFile(new URL('dist/' + file, root)));
+}
+const spotWorker = await readFile(new URL('site/spot/sw.js', root), 'utf8');
+const spotRevision = spotDigest.update(spotWorker).digest('hex').slice(0, 16);
+const spotPaths = spotPrecache.map((file) => file === 'spot/index.html' ? '/spot/' : '/' + file);
+await output('spot/sw.js', (target) => writeFile(target,
+  `const REVISION = '${spotRevision}';\nconst ASSETS = ${JSON.stringify(spotPaths)};\n` + spotWorker));

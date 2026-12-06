@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>帳票に回答する | soraneSpot</title>
+  <link rel="icon" href="/assets/sorane-send.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+  <link rel="stylesheet" href="./spot.css">
+  <script type="module" src="./spot.js"></script>
+</head>
+<body>
+  <header class="site-head"><div class="shell header-inner">
+    <a class="brand" href="./"><img src="/assets/sorane-send.svg" alt="" width="36" height="36"> soraneSpot</a>
+  </div></header>
+  <main class="shell">
+    <p class="evaluation">評価版です。テスト用のデータを入力してください。</p>
+    <p id="status" role="status">読み込んでいます…</p>
+    <p id="offline-ready" class="hint" role="status" hidden></p>
+    <section id="invitation-panel" hidden>
+      <h1>帳票を開く</h1>
+      <form id="invitation-form">
+        <label for="invitation">招待コード</label>
+        <textarea id="invitation" rows="3" required spellcheck="false" autocapitalize="off"></textarea>
+        <label class="file-label" for="invite-image">招待 QR の画像を読み込む</label>
+        <input id="invite-image" type="file" accept="image/*">
+        <label for="recipient">主催者の宛先 DID</label>
+        <input id="recipient" type="text" required spellcheck="false" autocapitalize="off" autocomplete="off">
+        <p class="hint">主催者から信頼できる経路で受け取った宛先を入力してください。帳票を開くときは接続が必要です。</p>
+        <button class="button" type="submit">帳票を開く</button>
+      </form>
+    </section>
+    <section id="response-panel" hidden>
+      <h1 id="form-title"></h1>
+      <form id="response-form" autocomplete="off">
+        <div id="fields"></div>
+        <button class="button" type="submit">回答を暗号化して送信</button>
+      </form>
+      <section id="queued-panel" hidden>
+        <h2 id="queue-title">送信待ち</h2>
+        <p id="queue-details"></p>
+        <button class="button" id="retry" type="button">送信を再試行</button>
+        <button class="button secondary" id="show-qr" type="button">回答 QR を表示</button>
+        <a class="button secondary" id="download" download="spot-response.txt">暗号化済み回答を保存</a>
+        <figure id="qr-panel" hidden>
+          <canvas id="qr" role="img" aria-label="暗号化された回答の QR コード"></canvas>
+        </figure>
+      </section>
+      <button id="switch" class="button secondary" type="button">別の帳票を開く</button>
+    </section>
+  </main>
+</body>
+</html>
