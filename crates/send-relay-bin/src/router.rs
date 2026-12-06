@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
@@ -55,6 +56,7 @@ const MAX_PRESIGN_PARTS_PER_REQUEST: usize = 64;
 const MAX_MULTIPART_PARTS: u32 = 10_000;
 const MAX_ACK_ITEMS: usize = 50;
 const MAX_SUCCESSION_ALIASES: usize = 64;
+const MAX_LOCAL_RATE_LIMIT_BUCKETS: usize = 50_000;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -527,6 +529,7 @@ pub struct RateLimiter {
     max_requests: u32,
     window_ms: u64,
     buckets: Arc<Mutex<HashMap<String, (u32, u64)>>>,
+    next_cleanup_ms: Arc<AtomicU64>,
 }
 
 impl RateLimiter {
@@ -535,13 +538,22 @@ impl RateLimiter {
             max_requests,
             window_ms,
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            next_cleanup_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn allow(&self, key: &str, now_ms: u64) -> bool {
         let mut guard = self.buckets.lock().unwrap();
-        if guard.len() > 10_000 {
+        if guard.len() > 10_000 && now_ms >= self.next_cleanup_ms.load(Ordering::Relaxed) {
             guard.retain(|_, (_, reset_at)| *reset_at > now_ms);
+            self.next_cleanup_ms
+                .store(now_ms.saturating_add(self.window_ms), Ordering::Relaxed);
+        }
+        if guard.len() >= MAX_LOCAL_RATE_LIMIT_BUCKETS && !guard.contains_key(key) {
+            let victim = guard.keys().next().cloned();
+            if let Some(victim) = victim {
+                guard.remove(&victim);
+            }
         }
         let entry = guard
             .entry(key.to_string())
@@ -8334,6 +8346,15 @@ mod tests {
         assert_eq!(extract_client_ip(&h, true, Some(peer)), "192.0.2.40");
         h.remove("x-real-ip");
         assert_eq!(extract_client_ip(&h, true, None), "direct");
+
+        let bounded_limiter = RateLimiter::new(1, 60_000);
+        for i in 0..(MAX_LOCAL_RATE_LIMIT_BUCKETS + 100) {
+            assert!(bounded_limiter.allow(&format!("client-{i}"), 1_000));
+        }
+        assert!(
+            bounded_limiter.buckets.lock().unwrap().len() <= MAX_LOCAL_RATE_LIMIT_BUCKETS,
+            "local rate-limit buckets must remain bounded within a live window"
+        );
 
         // 2. Maintenance not configured (503) & attestation disabled (404) & receipt-issuer (200)
         let store_plain = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
