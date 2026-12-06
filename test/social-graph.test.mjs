@@ -330,7 +330,32 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     validUntilMs: (nowSec + 3600) * 1000,
   });
 
-  // Valid unified Profile E delegation passes
+  const principalEncKey = advisorChanWithPrincipal.manifest.encryption_keys.find(
+    (k) => k.role === 'principal',
+  );
+  const principalManifest = await createSignedManifest({
+    rootPrivateJwk: principalKp.privateJwk,
+    rootPublicJwk: principalKp.publicJwk,
+    seq: 1,
+    nowMs: nowSec * 1000,
+    relays: RELAYS,
+    encryptionKeys: [
+      { id: '#principal', alg: principalEncKey.alg, role: 'principal', publicKeyJwk: principalEncKey.publicKeyJwk },
+    ],
+  });
+
+  // Omitting principalManifest must fail closed so rogue agents cannot spoof role="principal"
+  const missingPrincipalMan = await verifyProxyChannelDelegation(
+    delegationVc,
+    taxAdvisorDid,
+    ntaAnchorDid,
+    advisorChanWithPrincipal.manifest,
+    nowSec,
+  );
+  assert.equal(missingPrincipalMan.ok, false);
+  assert.equal(missingPrincipalMan.reason, 'missing_principal_manifest');
+
+  // Valid unified Profile E delegation passes when bound to principalManifest
   assert.equal(
     (
       await verifyProxyChannelDelegation(
@@ -339,6 +364,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
         ntaAnchorDid,
         advisorChanWithPrincipal.manifest,
         nowSec,
+        principalManifest,
       )
     ).ok,
     true,
@@ -350,6 +376,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     ntaAnchorDid,
     advisorChanNoPrincipal.manifest,
     nowSec,
+    principalManifest,
   );
   assert.equal(noPrincipalKey.ok, false);
   assert.equal(noPrincipalKey.reason, 'principal_encryption_key_missing');
@@ -361,6 +388,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     otherAgencyDid,
     advisorChanWithPrincipal.manifest,
     nowSec,
+    principalManifest,
   );
   assert.equal(wrongTarget.ok, false);
   assert.equal(wrongTarget.reason, 'target_anchor_mismatch');
@@ -372,6 +400,7 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
     ntaAnchorDid,
     advisorChanWithPrincipal.manifest,
     nowSec + 3600,
+    principalManifest,
   );
   assert.equal(expiredDelegation.ok, false);
 
@@ -438,11 +467,21 @@ test('Layer 1 & 4: Knock-to-Pairwise upgrade, MITM responder_did binding, and un
   assert.equal(hijackCheck.ok, false);
   assert.equal(hijackCheck.reason, 'knock_id_mismatch');
 
+  // Proxy knock upgrade without principalManifest is rejected
+  const missingPrincipalUpgrade = await verifyKnockUpgrade(knockReq, upgradeResp, {
+    targetTrust: 'vc_attested',
+    policyPassed: true,
+    nowSec,
+  });
+  assert.equal(missingPrincipalUpgrade.ok, false);
+  assert.equal(missingPrincipalUpgrade.reason, 'delegation_missing_principal_manifest');
+
   // Valid verified proxy knock + upgrade succeeds
   const validUpgrade = await verifyKnockUpgrade(knockReq, upgradeResp, {
     targetTrust: 'vc_attested',
     policyPassed: true,
     nowSec,
+    principalManifest,
   });
   assert.equal(validUpgrade.ok, true);
 });

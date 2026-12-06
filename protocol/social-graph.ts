@@ -712,6 +712,7 @@ export async function verifyKnockUpgrade(
     targetTrust: TrustLevel;
     policyPassed: boolean;
     nowSec?: number;
+    principalManifest?: EndpointManifest;
   },
 ): Promise<{ ok: boolean; reason?: string }> {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
@@ -793,6 +794,7 @@ export async function verifyKnockUpgrade(
       req.target_anchor_did,
       req.initiator_manifest,
       nowSec,
+      options.principalManifest,
     );
     if (!delCheck.ok) {
       return { ok: false, reason: `delegation_${delCheck.reason}` };
@@ -879,26 +881,27 @@ export async function verifyProxyChannelDelegation(
   if (activePrincipalKeys.length === 0) {
     return { ok: false, reason: 'principal_encryption_key_missing' };
   }
-  if (principalManifest) {
-    if (principalManifest.subject_did !== verified.principalDid) {
-      return { ok: false, reason: 'principal_manifest_did_mismatch' };
-    }
-    try {
-      await verifySignedManifest(principalManifest, nowSec);
-    } catch {
-      return { ok: false, reason: 'invalid_principal_manifest' };
-    }
-    const principalKeyFingerprints = new Set(
-      principalManifest.encryption_keys
-        .filter((k) => k.status !== 'retiring')
-        .map((k) => JSON.stringify(sortJsonValue(k.publicKeyJwk))),
-    );
-    const boundToPrincipal = activePrincipalKeys.some((k) =>
-      principalKeyFingerprints.has(JSON.stringify(sortJsonValue(k.publicKeyJwk))),
-    );
-    if (!boundToPrincipal) {
-      return { ok: false, reason: 'principal_encryption_key_unbound' };
-    }
+  if (!principalManifest) {
+    return { ok: false, reason: 'missing_principal_manifest' };
+  }
+  if (principalManifest.subject_did !== verified.principalDid) {
+    return { ok: false, reason: 'principal_manifest_did_mismatch' };
+  }
+  try {
+    await verifySignedManifest(principalManifest, nowSec);
+  } catch {
+    return { ok: false, reason: 'invalid_principal_manifest' };
+  }
+  const principalKeyFingerprints = new Set(
+    principalManifest.encryption_keys
+      .filter((k) => k.status !== 'retiring')
+      .map((k) => JSON.stringify(sortJsonValue(k.publicKeyJwk))),
+  );
+  const boundToPrincipal = activePrincipalKeys.some((k) =>
+    principalKeyFingerprints.has(JSON.stringify(sortJsonValue(k.publicKeyJwk))),
+  );
+  if (!boundToPrincipal) {
+    return { ok: false, reason: 'principal_encryption_key_unbound' };
   }
   return { ok: true, principalDid: verified.principalDid };
 }
