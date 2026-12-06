@@ -1330,13 +1330,22 @@ export function createEvacueeRosterTemplate(params: {
     credential_templates: [
       {
         template_id: 'evacuee-pass-v1',
-        formats: ['mso_mdoc'],
+        formats: ['mso_mdoc', 'dc+sd-jwt'],
         mdoc: {
           doctype: 'dev.sorane.evacuee.1',
           namespace: 'dev.sorane.evacuee.1',
           validity_days: 30,
           claim_map: {
             full_name: 'full_name',
+            household_size: 'household_size',
+          },
+        },
+        sd_jwt: {
+          vct: 'https://send.sorane.dev/vct/evacuee-pass/v1',
+          validity_days: 30,
+          claim_map: {
+            name: 'full_name',
+            shelter_type: 'shelter_type',
             household_size: 'household_size',
           },
         },
@@ -1383,13 +1392,22 @@ export function createAttendeeRosterTemplate(params: {
     credential_templates: [
       {
         template_id: 'attendee-pass-v1',
-        formats: ['mso_mdoc'],
+        formats: ['mso_mdoc', 'dc+sd-jwt'],
         mdoc: {
           doctype: 'dev.sorane.attendee.1',
           namespace: 'dev.sorane.attendee.1',
           validity_days: 7,
           claim_map: {
             full_name: 'full_name',
+            organization: 'organization',
+            ticket_tier: 'ticket_tier',
+          },
+        },
+        sd_jwt: {
+          vct: 'https://send.sorane.dev/vct/attendee-pass/v1',
+          validity_days: 7,
+          claim_map: {
+            name: 'full_name',
             organization: 'organization',
             ticket_tier: 'ticket_tier',
           },
