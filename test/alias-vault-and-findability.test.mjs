@@ -477,6 +477,47 @@ test('resolveAliasWithVaultCache handles legacy /accounts fallback and enforces 
   assert.equal(accountsCalled, false);
 });
 
+test('resolveAliasWithVaultCache rejects mismatched data.alias_key to prevent TOFU cache poisoning', async () => {
+  const nowSec = 1_750_000_000;
+  const victim = await makeSignedIdentity(1, nowSec);
+  const attacker = await makeSignedIdentity(1, nowSec);
+  const vault = createAliasVaultStore(null);
+
+  // Pin legitimate victim alias first
+  const pinned = await resolveAliasWithVaultCache('github:victim', {
+    vault,
+    relayUrls: ['https://relay.example'],
+    nowMs: () => nowSec * 1000,
+    fetchImpl: async () => jsonRes({
+      alias_key: 'github:victim',
+      did: victim.did,
+      manifest: victim.manifest,
+      trust_level: 'idp_verified',
+    }),
+  });
+  assert.equal(pinned?.did, victim.did);
+
+  // Malicious relay responds to an unpinned alias query with data.alias_key = 'github:victim'
+  await assert.rejects(
+    () => resolveAliasWithVaultCache('github:unrelated', {
+      vault,
+      relayUrls: ['https://evil-relay.example'],
+      nowMs: () => nowSec * 1000,
+      fetchImpl: async () => jsonRes({
+        alias_key: 'github:victim',
+        did: attacker.did,
+        manifest: attacker.manifest,
+        trust_level: 'idp_verified',
+      }),
+    }),
+    /Alias response key mismatch/,
+  );
+
+  // Victim's pinned TOFU entry must remain untouched
+  assert.equal(vault.get('github:victim')?.did, victim.did);
+  assert.equal(vault.get('github:unrelated'), null);
+});
+
 test('resolveReconcileCandidateToAlias, formatTrustBadgeLabel, deriveBlindAliasFromCitizenVcClaims, stripSdJwtDisclosures, and presentSdJwtWithKeyBinding', async () => {
   const nowSec = 1_750_000_000;
   const alice = await makeSignedIdentity(1, nowSec);
