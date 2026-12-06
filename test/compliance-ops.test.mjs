@@ -145,7 +145,18 @@ test('compliance-ops CLI: keygen (0600), decrypt-audit, verify-chain, and transp
 
     const directMd = renderTransparencyReportMarkdown(sampleStats, { period: '2026-Q4' });
     assert.equal(md, directMd);
+
+    // 5. --help and --format json stdout paths
+    const helpOut = execFileSync(process.execPath, ['scripts/compliance-ops.mjs', '--help'], { encoding: 'utf8' });
+    assert.match(helpOut, /Usage: node scripts\/compliance-ops\.mjs/);
+    const jsonOut = execFileSync(
+      process.execPath,
+      ['scripts/compliance-ops.mjs', 'transparency-report', '--input', statsPath, '--format', 'json'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(JSON.parse(jsonOut).abuse_report_count, 3);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+

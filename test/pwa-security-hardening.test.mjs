@@ -220,9 +220,16 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const submittedEnvelopes = [];
   let lastPublishedManifest = null;
   const wellKnownResponses = new Map();
+  const webFingerResponses = new Map();
+  let clipboardText = '';
+  let clipboardAvailable = true;
 
   const mockFetch = async (url, init) => {
     const s = String(url);
+    if (s.includes('/.well-known/webfinger?')) {
+      const response = webFingerResponses.get(s);
+      return response ? Response.json(response) : Response.json({}, { status: 404 });
+    }
     if (s.includes('/.well-known/sorane-send.json')) {
       const handler = wellKnownResponses.get(s);
       if (handler) return handler();
@@ -263,6 +270,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   const origWin = globalThis.window;
   const origLS = globalThis.localStorage;
   const origLoc = globalThis.location;
+  const origHistory = globalThis.history;
+  const windowEvents = new Map();
   const origFetch = globalThis.fetch;
   const origPKC = globalThis.PublicKeyCredential;
   const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -274,10 +283,14 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     createElement: () => createMockElement(),
     querySelectorAll: () => [],
   };
-  globalThis.window = { PublicKeyCredential: mockPublicKeyCredential, DigitalCredential: class {} };
+  globalThis.window = {
+    PublicKeyCredential: mockPublicKeyCredential, DigitalCredential: class {},
+    addEventListener(type, fn) { windowEvents.set(type, fn); },
+  };
   globalThis.PublicKeyCredential = mockPublicKeyCredential;
   globalThis.localStorage = mockLocalStorage;
-  globalThis.location = { hostname: 'send.sorane.dev', origin: 'https://send.sorane.dev', pathname: '/app/' };
+  globalThis.location = { hostname: 'send.sorane.dev', origin: 'https://send.sorane.dev', pathname: '/app/', hash: '', search: '' };
+  globalThis.history = { replaceState() { globalThis.location.hash = ''; } };
   globalThis.fetch = mockFetch;
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
@@ -297,7 +310,12 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
           };
         },
       },
-      clipboard: { async writeText() {} },
+      clipboard: {
+        async writeText(value) {
+          if (!clipboardAvailable) throw new Error('Clipboard permission denied');
+          clipboardText = value;
+        },
+      },
     },
   });
 
@@ -649,6 +667,72 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const migrated = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(migratedRaw)));
     assert.ok(migrated.identity.signing.privateJwk);
     assert.equal(migrated.messages[bobKh].at(-1).text, 'legacy confidential history');
+
+    // Sharing republishes a missing manifest before emitting a link for this identity.
+    const currentIdentity = migrated.identity;
+    manifests.delete(currentIdentity.keyHash);
+    getEl('settings-relay-url').value = 'https://send.sorane.dev';
+    const priorSeq = lastPublishedManifest.seq;
+    await getEl('btn-invite-from-settings').dispatch('click');
+    assert.equal(lastPublishedManifest.seq, priorSeq + 1);
+    assert.equal(manifests.get(currentIdentity.keyHash).subject_did, currentIdentity.did);
+    assert.equal(getEl('modal-invite-contact').open, true);
+    const inviteInput = getEl('invite-contact-url');
+    const contactUrl = new URL(inviteInput.value);
+    assert.equal(contactUrl.origin, globalThis.location.origin);
+    assert.equal(contactUrl.pathname, '/app/');
+    assert.equal(new URLSearchParams(contactUrl.hash.slice(1)).get('contact'), getEl('settings-send-uri').value);
+    await getEl('btn-copy-invite-link').dispatch('click');
+    assert.equal(clipboardText, contactUrl.href);
+    clipboardAvailable = false;
+    let selected = false;
+    inviteInput.select = () => { selected = true; };
+    await getEl('btn-copy-invite-link').dispatch('click');
+    assert.equal(selected, true);
+    clipboardAvailable = true;
+    await getEl('btn-copy-uri').dispatch('click');
+    assert.equal(clipboardText, getEl('settings-send-uri').value);
+
+    // WebFinger may locate a signed descriptor, but a descriptor cannot switch its DID.
+    const account = 'acct:bob@bob.example.org';
+    const discovery = `https://bob.example.org/.well-known/webfinger?resource=${encodeURIComponent(account)}`;
+    const descriptorUrl = 'https://bob.example.org/.well-known/sorane-send.json';
+    webFingerResponses.set(discovery, {
+      subject: account, links: [{ rel: 'https://sorane.dev/ns/send-endpoint', href: descriptorUrl }],
+    });
+    const descriptor = { did: bobSign.did, key_hash: bobKh, manifest: bobWithAgent.manifest };
+    wellKnownResponses.set(descriptorUrl, () => Response.json(descriptor));
+    await getEl('btn-open-new-chat').dispatch('click');
+    getEl('new-peer-query').value = account;
+    getEl('new-peer-label').value = 'Bob over WebFinger';
+    await getEl('form-new-chat').dispatch('submit');
+    assert.equal(getEl('peer-name').textContent, 'Bob over WebFinger');
+    assert.match(getEl('peer-trust').textContent, new RegExp(`seq ${bobWithAgent.manifest.seq}`));
+
+    wellKnownResponses.set(descriptorUrl, () => Response.json({ ...descriptor, manifest: currentIdentity.manifest }));
+    await getEl('btn-open-new-chat').dispatch('click');
+    getEl('new-peer-query').value = account;
+    await getEl('form-new-chat').dispatch('submit');
+    assert.match(getEl('toast').textContent, /manifest subject_did mismatch/);
+    assert.equal(getEl('peer-name').textContent, 'Bob over WebFinger');
+
+    // A link from another site cannot open an invitation. A valid local
+    // invitation must go through the confirmation dialog, and dismissal clears it.
+    const inboundLink = new URL(browserContactLink('https://send.sorane.dev'));
+    await getEl('btn-add-contact-link').dispatch('click');
+    getEl('new-peer-query').value = `https://elsewhere.example/app/${inboundLink.hash}`;
+    await getEl('form-new-chat').dispatch('submit');
+    assert.match(getEl('toast').textContent, /contact link from this soraneSend site/);
+    globalThis.location.hash = '#contact=';
+    windowEvents.get('hashchange')();
+    assert.match(getEl('toast').textContent, /incomplete/);
+    globalThis.location.hash = inboundLink.hash;
+    windowEvents.get('hashchange')();
+    assert.equal(getEl('new-peer-query').readOnly, true);
+    assert.match(getEl('new-chat-title').textContent, /^Chat with /);
+    getEl('modal-new-chat').close();
+    await getEl('modal-new-chat').dispatch('close');
+    assert.equal(globalThis.location.hash, '');
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;
@@ -656,6 +740,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     globalThis.window = origWin;
     globalThis.localStorage = origLS;
     globalThis.location = origLoc;
+    globalThis.history = origHistory;
     globalThis.fetch = origFetch;
     globalThis.PublicKeyCredential = origPKC;
     globalThis.Option = origOption;
