@@ -1028,6 +1028,17 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   margin-bottom: 0.65rem;
 }
 .roster-card-head h3 { margin: 0; }
+
+.procedure-guide {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 18rem;
+  overflow: auto;
+}
+
+.applicant-preview-fields { display: grid; gap: .6rem; margin-block: .65rem; }
+.applicant-preview-fields label { display: block; }
+.applicant-preview-fields input:not([type=checkbox]), .applicant-preview-fields select, .applicant-preview-fields textarea { width: 100%; }
 .roster-create-row, .roster-filter-row {
   display: flex;
   gap: 0.5rem;

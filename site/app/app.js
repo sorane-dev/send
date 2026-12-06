@@ -268,6 +268,7 @@ function renderShell() {
   renderActiveChat();
   renderWallet();
   renderAgentManagement();
+  if (location.hash === '#procedure-template') setWorkspaceMode('roster');
 }
 
 function renderChatList() {
@@ -2978,6 +2979,7 @@ function init() {
   window.addEventListener?.('hashchange', () => {
     try {
       readPendingContact();
+      if (location.hash === '#procedure-template') setWorkspaceMode('roster');
       if (state.identity) showPendingContact();
       else renderShell();
     } catch (error) {
@@ -3011,6 +3013,7 @@ function getSafeSessionStorage() {
 }
 
 let rosterUi = null;
+let procedureGuide = null;
 
 function setWorkspaceMode(mode) {
   const next = mode === 'ai' || mode === 'wallet' || mode === 'roster' ? mode : 'chat';
@@ -3114,7 +3117,8 @@ async function updateAiTrustUi() {
 
   const attachChat = Boolean($('ai-attach-chat')?.checked);
   const attachWallet = Boolean($('ai-attach-wallet')?.checked);
-  const needsConsent = isCloud && (attachChat || attachWallet);
+  const attachProcedure = Boolean($('ai-attach-procedure')?.checked && procedureGuide);
+  const needsConsent = isCloud && (attachChat || attachWallet || attachProcedure);
   $('ai-cloud-consent-row')?.classList.toggle('hidden', !needsConsent);
   if (!needsConsent && $('ai-cloud-consent')) {
     $('ai-cloud-consent').checked = false;
@@ -3189,6 +3193,7 @@ function collectSelectedAiContext() {
       pendingApprovalCount: state.pendingApprovals.length,
     };
   }
+  if ($('ai-attach-procedure')?.checked && procedureGuide) context.procedureGuide = procedureGuide;
 
   return context;
 }
@@ -3432,7 +3437,25 @@ async function handleGitHubOAuthCallbackIfPresent() {
 }
 
 function initAiAndWalletModes() {
-  rosterUi = initRosterUi({ state, saveState, toast, $ });
+  rosterUi = initRosterUi({
+    state, saveState, toast, $, getRelayApiBase,
+    async ensureManifest(identity, relay) {
+      const published = await fetchManifest(relay, identity.keyHash);
+      if (!published || published.seq < identity.manifest.seq) await publishManifest(identity);
+    },
+    attachProcedureGuide(guide) {
+      procedureGuide = guide;
+      $('ai-attach-procedure').checked = true;
+      $('ai-attach-chat').checked = false;
+      $('ai-attach-wallet').checked = false;
+      $('ai-cloud-consent').checked = false;
+      $('ai-procedure-title').textContent = `申請案内（${guide.title}）`;
+      $('ai-procedure-context').classList.remove('hidden');
+      setWorkspaceMode('ai');
+      $('ai-input').focus();
+    },
+  });
+  if (state.identity && location.hash === '#procedure-template') setWorkspaceMode('roster');
   $('btn-mode-chat')?.addEventListener('click', () => setWorkspaceMode('chat'));
   $('btn-mode-roster')?.addEventListener('click', () => setWorkspaceMode('roster'));
   $('btn-mode-ai')?.addEventListener('click', () => setWorkspaceMode('ai'));
@@ -3482,7 +3505,7 @@ function initAiAndWalletModes() {
     resetAiConsent();
     updateAiTrustUi().catch(() => {});
   });
-  for (const id of ['ai-attach-chat', 'ai-attach-wallet']) {
+  for (const id of ['ai-attach-chat', 'ai-attach-wallet', 'ai-attach-procedure']) {
     $(id)?.addEventListener('change', () => {
       resetAiConsent();
       updateAiTrustUi().catch(() => {});

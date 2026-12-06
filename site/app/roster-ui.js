@@ -3,6 +3,7 @@
 
 import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
 import { deliverEnvelopeToRelays } from './protocol/delivery-client.js';
+import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
 import {
   createSignedManifest,
   generateEncryptionKeyPair,
@@ -12,6 +13,8 @@ import {
   verifySignedManifest,
 } from './protocol/delivery-envelope.js';
 import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
+import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from './protocol/procedure-template.js';
+import { renderApplicantPreview } from '../spot/form-view.js';
 import {
   computeDedupDigests,
   createAttendeeRosterTemplate,
@@ -43,7 +46,10 @@ import {
 import {
   collectSpotRosterV2,
   createSpotInvitationV2,
+  SPOT_V2_MAX_FIELDS,
+  SpotV2QrCapacityError,
   spotFormV2FromRoster,
+  spotOrganizerCode,
   spotRowV2ToRosterCreatedEvent,
 } from './protocol/spot-intake.js';
 
@@ -53,6 +59,14 @@ const STATUS_OPTIONS = [
   ['temporarily_away', '一時外出'],
   ['checked_out', '退所・退職'],
   ['removed', '抹消済み'],
+];
+
+const PROCEDURE_STATUS_OPTIONS = [
+  ['pending', '審査待ち'],
+  ['active', '審査済み'],
+  ['temporarily_away', '保留'],
+  ['checked_out', '手続き完了'],
+  ['removed', '取り消し済み'],
 ];
 
 const TRUST_LABEL = {
@@ -71,10 +85,72 @@ function downloadText(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function initRosterUi({ state, saveState, toast, $ }) {
+export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide, getRelayApiBase, ensureManifest }) {
   let activeRosterId = null;
   let cameraScanner = null;
   let pendingDuplicates = []; // [{ sourceEntryId, targetEntryId, label }]
+  let procedureDraft = null;
+  let procedureReading = 0;
+
+  function renderProcedure(container, template) {
+    const heading = document.createElement('h3');
+    heading.textContent = template.title;
+    const version = document.createElement('p');
+    version.className = 'small muted';
+    version.textContent = `${template.id} · ${template.version}`;
+    const elements = [heading, version];
+    for (const [label, fields] of [['申請者の入力項目', template.intake_fields], ['審査担当の項目', template.review_fields]]) {
+      if (fields.length === 0) continue;
+      const details = document.createElement('details');
+      details.open = true;
+      const summary = document.createElement('summary');
+      summary.textContent = `${label}（${fields.length} 件）`;
+      const list = document.createElement('ul');
+      for (const field of fields) {
+        const item = document.createElement('li');
+        item.textContent = [field.label, field.required ? '必須' : '任意', ...(field.options ?? [])].join(' · ');
+        list.append(item);
+      }
+      details.append(summary, list);
+      elements.push(details);
+    }
+    const guideText = template.guide_markdown.replace(/<!--[\s\S]*?-->/g, '').trim();
+    if (guideText) {
+      const guide = document.createElement('p');
+      guide.className = 'procedure-guide small';
+      guide.textContent = guideText;
+      elements.push(guide);
+    }
+    container.replaceChildren(...elements);
+  }
+
+  function intakeBlock(template) {
+    const identity = template.identity_verification;
+    if (identity?.required || identity?.require_identity_match || identity?.claims?.some((claim) => claim.required)
+      || template.intake_fields.some((field) => field.from_id_claim)) {
+      return 'この手続きでは本人確認が必須です。Web 受付の本人確認が利用可能になるまで招待は発行できません。';
+    }
+    if (template.intake_fields.some((field) => field.sensitivity === 'restricted')) {
+      return '限定閲覧の入力項目があります。担当者の鍵を設定できる受付環境で招待を発行してください。';
+    }
+    return '';
+  }
+
+  function intakeDefinition(rec, identity) {
+    const relay = getRelayApiBase(identity.relayUrl);
+    if (!rec.procedure) return spotFormV2FromRoster(rec.roster, relay);
+    const blocked = intakeBlock(parseProcedureTemplateMarkdown(rec.procedure.source));
+    if (blocked) throw new Error(blocked);
+    if (rec.roster.owner_anchor_did !== identity.did) throw new Error('申請台帳の作成者として開いてください。');
+    if (relay !== `${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`) {
+      throw new Error('Web の申請受付には send.sorane.dev のリレーを指定してください。');
+    }
+    const relays = identity.manifest?.relays;
+    if (relays?.length !== 1 || relays[0].url !== relay || !['cloudflare', 'custom'].includes(relays[0].provider)) {
+      throw new Error('受付に使うリレーで送信者情報を再公開してください。');
+    }
+    return { ...rec.procedure.form, relay };
+  }
 
   function ensureStore() {
     if (!state.rosters || typeof state.rosters !== 'object') {
@@ -113,7 +189,7 @@ export function initRosterUi({ state, saveState, toast, $ }) {
       const rec = rosters[id];
       const opt = document.createElement('option');
       opt.value = id;
-      opt.textContent = `${rec.roster.title} (${rec.roster.template_kind})`;
+      opt.textContent = `${rec.roster.title} (${rec.procedure ? '申請' : rec.roster.template_kind})`;
       opts.push(opt);
     }
     select.replaceChildren(...opts);
@@ -255,9 +331,11 @@ export function initRosterUi({ state, saveState, toast, $ }) {
     if (visible.length === 0) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 6;
+      td.colSpan = rec.procedure ? 4 : 6;
       td.className = 'muted small';
-      td.textContent = '表示する名簿データがありません。招待 QR・カメラ連続スキャン・スタッフ代理登録から登載してください。';
+      td.textContent = rec.procedure
+        ? '申請が届いたら「オンライン回収」で台帳に取り込みます。'
+        : '表示する名簿データがありません。招待 QR・カメラ連続スキャン・スタッフ代理登録から登載してください。';
       tr.append(td);
       tbody.replaceChildren(tr);
       return;
@@ -271,7 +349,10 @@ export function initRosterUi({ state, saveState, toast, $ }) {
       const primaryName = entry.general_values.full_name || entry.general_values.name || entry.entry_id;
       const title = document.createElement('strong');
       title.textContent = String(primaryName);
-      const subParts = [
+      const subParts = rec.procedure ? rec.roster.fields.flatMap((field) => {
+        const value = entry.general_values[field.id];
+        return value === undefined ? [] : [`${field.label} ${Array.isArray(value) ? value.join('、') : value}`];
+      }) : [
         entry.general_values.shelter_type,
         entry.general_values.zone_or_room,
         entry.general_values.household_size ? `${entry.general_values.household_size}人` : '',
@@ -288,7 +369,7 @@ export function initRosterUi({ state, saveState, toast, $ }) {
       const statusSel = document.createElement('select');
       statusSel.className = 'ai-select roster-status-select';
       statusSel.disabled = entry.status === 'removed';
-      for (const [val, lbl] of STATUS_OPTIONS) {
+      for (const [val, lbl] of rec.procedure ? PROCEDURE_STATUS_OPTIONS : STATUS_OPTIONS) {
         const o = document.createElement('option');
         o.value = val;
         o.textContent = lbl;
@@ -432,6 +513,10 @@ export function initRosterUi({ state, saveState, toast, $ }) {
 
       tdAct.append(actWrap);
       tr.append(tdMain, tdStatus, tdTrust, tdMeta, tdCheckin, tdAct);
+      if (rec.procedure) {
+        tdCheckin.hidden = true;
+        tdAct.hidden = true;
+      }
       return tr;
     });
 
@@ -448,6 +533,17 @@ export function initRosterUi({ state, saveState, toast, $ }) {
     }
     box.classList.remove('hidden');
     tokenEl.value = rec.invitation.invitation;
+    const organizerCode = $('roster-organizer-code');
+    const organizerNote = organizerCode.parentElement;
+    organizerNote.hidden = true;
+    if (rec.procedure) {
+      const invitation = rec.invitation;
+      void spotOrganizerCode(invitation.form.receiverDid).then((code) => {
+        if (currentRecord()?.invitation !== invitation) return;
+        organizerCode.textContent = code;
+        organizerNote.hidden = false;
+      }).catch(() => {});
+    }
     const spotLink = $('link-roster-spot-open');
     if (spotLink) {
       spotLink.href = `../spot/#invite=${encodeURIComponent(rec.invitation.invitation)}`;
@@ -467,11 +563,31 @@ export function initRosterUi({ state, saveState, toast, $ }) {
 
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
     const summary = summarizeRoster(rec.roster, entries);
-    renderSummary(rec.roster, entries);
+    const procedure = rec.procedure;
+    for (const id of ['roster-summary-grid', 'roster-manual-card', 'roster-hq-card', 'roster-vc-card', 'btn-roster-enable-medical']) {
+      $(id)?.classList.toggle('hidden', Boolean(procedure));
+    }
+    $('procedure-active')?.classList.toggle('hidden', !procedure);
+    $('roster-checkin-heading').hidden = Boolean(procedure);
+    $('roster-actions-heading').hidden = Boolean(procedure);
+    const filters = $('roster-filter-status').options;
+    filters[0].textContent = procedure ? 'すべて（取り消し除く）' : 'すべて（抹消除く）';
+    for (const [value, label] of procedure ? PROCEDURE_STATUS_OPTIONS : STATUS_OPTIONS) {
+      const option = [...filters].find((filter) => filter.value === value);
+      if (option) option.textContent = procedure ? label : `${label} (${value})`;
+    }
+    const blocked = procedure && intakeBlock(procedure.template);
+    if (procedure) {
+      renderProcedure($('procedure-active-content'), procedure.template);
+      $('procedure-intake-status').textContent = blocked || '';
+    }
+    $('btn-roster-gen-qr').disabled = Boolean(blocked);
+    $('btn-roster-collect-online').disabled = Boolean(blocked);
+    if (!procedure) renderSummary(rec.roster, entries);
     renderDuplicateBanner(rec);
     renderInviteBox(rec);
     renderEntries(rec, entries);
-    renderHqReport(rec.roster, entries);
+    if (!procedure) renderHqReport(rec.roster, entries);
 
     const vcStatusEl = $('roster-vc-status');
     if (vcStatusEl) {
@@ -513,9 +629,10 @@ export function initRosterUi({ state, saveState, toast, $ }) {
       toast('先にアカウントを作成・復号してください', 'err');
       return;
     }
+    const definition = intakeDefinition(rec, state.identity);
     if (!rec.invitation) {
       const inv = await createSpotInvitationV2(
-        spotFormV2FromRoster(rec.roster, state.identity.relayUrl),
+        definition,
         state.identity.signing,
       );
       rec.invitation = inv;
@@ -538,9 +655,7 @@ export function initRosterUi({ state, saveState, toast, $ }) {
 
     for (const row of collected.rows) {
       if (existingEnvelopeIds.has(row.envelopeId)) continue;
-      const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, state.identity.signing, {
-        initialStatus: 'pending',
-      });
+      const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, state.identity.signing);
       const dups = findDuplicateCandidates(existingEntries, ev.body.dedup_digests || []);
       if (dups.length > 0) {
         pendingDuplicates.push({
@@ -568,6 +683,111 @@ export function initRosterUi({ state, saveState, toast, $ }) {
   }
 
   // Event bindings
+  $('procedure-file').addEventListener('change', async (event) => {
+    const revision = ++procedureReading;
+    const [file] = event.target.files;
+    const identity = state.identity;
+    const preview = $('procedure-preview');
+    const status = $('procedure-import-status');
+    procedureDraft = null;
+    preview.classList.add('hidden');
+    status.textContent = '';
+    if (!file || !identity?.signing) return;
+    const manifest = identity.manifest;
+    try {
+      if (file.size > 128 * 1024) throw new Error('申請テンプレートは 128 KB までです。');
+      const source = await file.text();
+      if (revision !== procedureReading) return;
+      const template = parseProcedureTemplateMarkdown(source);
+      if (template.intake_fields.length > SPOT_V2_MAX_FIELDS || template.title.length > 120) {
+        throw new Error(`Web 受付は申請項目 ${SPOT_V2_MAX_FIELDS} 件、タイトル 120 文字までです。`);
+      }
+      const rosterId = `rst_${crypto.randomUUID()}`;
+      const { roster, spotFormV2, aiGuide } = compileProcedureTemplate(template, {
+        ownerAnchorDid: identity.did, relayUrl: getRelayApiBase(identity.relayUrl), rosterId,
+      });
+      const record = { roster, events: [], procedure: { source, template, form: spotFormV2, guide: aiGuide } };
+      const blocked = intakeBlock(template);
+      if (!blocked) {
+        // Measure the signed token using the real form and sender key. Nothing is published during preview.
+        await createSpotInvitationV2(intakeDefinition(record, identity), identity.signing);
+      }
+      if (revision !== procedureReading || state.identity !== identity) return;
+      if (identity.manifest !== manifest) throw new Error('受付設定が変更されました。申請テンプレートを読み込み直してください。');
+      procedureDraft = { identity, manifest, record };
+      renderProcedure($('procedure-preview-content'), template);
+      $('procedure-preview-content').append(renderApplicantPreview(spotFormV2));
+      status.textContent = blocked;
+      preview.classList.remove('hidden');
+    } catch (error) {
+      if (revision === procedureReading) {
+        status.textContent = error instanceof SpotV2QrCapacityError
+          ? `この申請テンプレートの招待は QR コード 1 枚に収まりません（${error.tokenBytes} バイト）。項目名や選択肢を短くして、読み込み直してください。`
+          : error.message;
+      }
+    }
+  });
+
+  $('btn-procedure-install').addEventListener('click', async (event) => {
+    const draft = procedureDraft;
+    const identity = state.identity;
+    if (!draft || !identity?.signing) return;
+    const button = event.currentTarget;
+    const status = $('procedure-import-status');
+    if (draft.identity !== identity || draft.manifest !== identity.manifest
+      || draft.record.procedure.form.relay !== getRelayApiBase(identity.relayUrl)) {
+      procedureDraft = null;
+      $('procedure-file').value = '';
+      $('procedure-preview').classList.add('hidden');
+      status.textContent = '受付設定が変更されました。申請テンプレートを読み込み直してください。';
+      return;
+    }
+    const { record } = draft;
+    const { source, template } = record.procedure;
+    const rosters = ensureStore();
+    const previous = Object.values(rosters).find((rec) => rec.roster.owner_anchor_did === identity.did
+      && rec.procedure?.template.id === template.id && rec.procedure.template.version === template.version);
+    if (previous) {
+      status.textContent = previous.procedure.source === source
+        ? 'このテンプレートは登録済みです。'
+        : '同じ ID と版のテンプレートが登録済みです。内容を変更した場合は version を更新してください。';
+      activeRosterId = previous.roster.roster_id;
+      renderRosterView();
+      return;
+    }
+    button.disabled = true;
+    const rosterId = record.roster.roster_id;
+    try {
+      rosters[rosterId] = record;
+      await saveState();
+      stopCameraScanner();
+      pendingDuplicates = [];
+      activeRosterId = rosterId;
+      if (procedureDraft === draft) {
+        procedureDraft = null;
+        $('procedure-file').value = '';
+        $('procedure-preview').classList.add('hidden');
+      }
+      status.textContent = `「${record.roster.title}」を申請台帳に登録しました。`;
+      renderRosterView();
+    } catch (error) {
+      delete rosters[rosterId];
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  $('btn-procedure-export').addEventListener('click', () => {
+    const procedure = currentRecord()?.procedure;
+    if (procedure) downloadText(`${procedure.template.id}.procedure.md`, procedure.source, 'text/markdown;charset=utf-8');
+  });
+
+  $('btn-procedure-ask-ai').addEventListener('click', () => {
+    const procedure = currentRecord()?.procedure;
+    if (procedure) attachProcedureGuide(procedure.guide);
+  });
+
   $('roster-select')?.addEventListener('change', (e) => {
     stopCameraScanner();
     activeRosterId = e.target.value || null;
@@ -619,12 +839,22 @@ export function initRosterUi({ state, saveState, toast, $ }) {
 
   $('btn-roster-gen-qr')?.addEventListener('click', async () => {
     const rec = currentRecord();
-    if (!rec || !state.identity?.signing) return;
+    const identity = state.identity;
+    if (!rec || !identity?.signing) return;
     try {
-      const formDef = spotFormV2FromRoster(rec.roster, state.identity.relayUrl);
-      rec.invitation = await createSpotInvitationV2(formDef, state.identity.signing);
-      saveState();
-      renderInviteBox(rec);
+      const formDef = intakeDefinition(rec, identity);
+      const invitation = await createSpotInvitationV2(formDef, identity.signing);
+      if (rec.procedure) await ensureManifest(identity, formDef.relay);
+      if (state.identity !== identity) return;
+      const previous = rec.invitation;
+      rec.invitation = invitation;
+      try {
+        await saveState();
+      } catch (error) {
+        rec.invitation = previous;
+        throw error;
+      }
+      if (currentRecord() === rec) renderInviteBox(rec);
       toast('Spot v2 招待 QR を生成しました');
     } catch (err) {
       toast(err.message || '招待 QR の生成に失敗しました', 'err');

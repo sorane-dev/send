@@ -38,3 +38,27 @@ button:disabled { opacity: .55; cursor: wait; }
 #qr { display: block; width: min(100%, 34rem); height: auto; image-rendering: pixelated; }
 .camera-actions { margin-block: .5rem; }
 .camera-preview { display: block; width: min(100%, 24rem); border-radius: .4rem; border: 1px solid #687487; margin-block: .5rem; background: #000; }
+.answer-summary { margin-block: 1rem; border-top: 1px solid #cbd5e1; }
+.answer-summary > div { padding: .6rem 0; border-bottom: 1px solid #cbd5e1; }
+.answer-summary dt { font-weight: 650; }
+.answer-summary dd { margin: .25rem 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+#review-recipient { overflow-wrap: anywhere; }
+.response-actions { display: flex; flex-wrap: wrap; }
+.chat-message {
+  padding: .65rem .8rem;
+  margin-block: .5rem;
+  border-radius: .55rem;
+  background: #edf3f8;
+  color: #162b41;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.intake-chat-log { padding: 0; list-style: none; max-height: 14rem; overflow-y: auto; }
+.intake-chat-log:empty { display: none; }
+.chat-applicant { margin-inline-start: 2rem; background: #dfeff5; }
+.chat-guide { margin-inline-end: 2rem; }
+.chat-guide::before { display: block; content: '申請案内'; font-weight: 650; }
+#input-modes button[aria-pressed="true"] { outline: 2px solid #32627d; outline-offset: 2px; }
+.applicant-guide { margin-block: .75rem; }
+.applicant-guide dt { font-weight: 650; }
+.applicant-guide dd { margin-inline-start: 0; margin-block-end: .55rem; overflow-wrap: anywhere; }
