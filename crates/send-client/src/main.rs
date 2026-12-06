@@ -607,7 +607,10 @@ fn run_match_identity_json(raw: &str) -> Result<serde_json::Value, Box<dyn std::
             }))
         }
         MatchIdentityRequest::FindCandidates { subject, roster } => {
-            let borrowed: Vec<_> = roster.iter().map(IdentityRecordInput::as_borrowed).collect();
+            let borrowed: Vec<_> = roster
+                .iter()
+                .map(IdentityRecordInput::as_borrowed)
+                .collect();
             match send_identity_match::find_candidates(subject.as_borrowed(), &borrowed) {
                 Ok(candidates) => {
                     let list: Vec<_> = candidates
