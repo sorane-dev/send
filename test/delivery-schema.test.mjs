@@ -189,9 +189,15 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
   assertDeclaredStatus(openapi, '/manifests/{key_hash}', 'get', getM.status);
 
   // Contract: POST /aliases/bind rejects stale manifest seq (409) and accepts seq 2 (200)
+  const bindStaleAuth = await buildChallengeHeaders(
+    signKp.privateJwk,
+    signKp.publicJwk,
+    'https://relay.example.jp/api/delivery/v1',
+    callRelay,
+  );
   const bindStale = await callRelay('https://relay.example.jp/api/delivery/v1/aliases/bind', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...bindStaleAuth },
     body: JSON.stringify({
       alias_key: 'local:schema-check',
       display_name: 'Schema Check',
@@ -201,9 +207,15 @@ test('machine-readable protocol schema and OpenAPI contract match live relay beh
   assert.equal(bindStale.status, 409);
   assertDeclaredStatus(openapi, '/aliases/bind', 'post', bindStale.status);
 
+  const bindOkAuth = await buildChallengeHeaders(
+    signKp.privateJwk,
+    signKp.publicJwk,
+    'https://relay.example.jp/api/delivery/v1',
+    callRelay,
+  );
   const bindOk = await callRelay('https://relay.example.jp/api/delivery/v1/aliases/bind', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...bindOkAuth },
     body: JSON.stringify({
       alias_key: 'local:schema-check',
       display_name: 'Schema Check',

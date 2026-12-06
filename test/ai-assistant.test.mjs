@@ -532,6 +532,13 @@ test('Wallet github:<login> idp_verified alias bind rejects private ai_inference
   };
 
   const relayFetch = (url, init) => dispatchDeliveryRelay(new Request(url, init), store, relayOptions);
+  const { buildChallengeHeaders } = await import('../protocol/delivery-client.js');
+  const authHeaders = await buildChallengeHeaders(
+    signing.privateJwk,
+    signing.publicJwk,
+    'https://send.sorane.dev/api/delivery/v1',
+    relayFetch,
+  );
 
   const bound = await bindGitHubAliasWithOAuthSession({
     relayApiBase: 'https://send.sorane.dev/api/delivery/v1',
@@ -543,6 +550,7 @@ test('Wallet github:<login> idp_verified alias bind rejects private ai_inference
     },
     manifest,
     displayName: 'Octocat',
+    authHeaders,
     fetchImpl: relayFetch,
   });
   assert.equal(bound.aliasKey, 'github:octocat');

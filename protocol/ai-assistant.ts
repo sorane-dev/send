@@ -740,6 +740,7 @@ export async function bindGitHubAliasWithOAuthSession(params: {
   session: GitHubAppSession;
   manifest: Record<string, unknown>;
   displayName?: string;
+  authHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
 }): Promise<{ aliasKey: string; trustLevel: string }> {
   if (params.session.purpose !== 'wallet_github_alias') {
@@ -752,7 +753,11 @@ export async function bindGitHubAliasWithOAuthSession(params: {
   const fetchFn = params.fetchImpl || ((...args) => globalThis.fetch(...args));
   const res = await fetchFn(`${base}/aliases/bind`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      ...(params.authHeaders ?? {}),
+    },
     body: JSON.stringify({
       provider: 'github',
       access_token: params.session.accessToken,

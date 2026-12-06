@@ -123,17 +123,31 @@ async function presentWithKb(sdJwt, holder, store, options, nowSec) {
   });
 }
 
-/** POSTs an `aliases/bind` with a vc_attested SD-JWT; returns the response. */
-async function bindVc(store, options, body) {
+async function authHeadersFor(signer, store, options) {
+  return buildChallengeHeaders(
+    signer.privateJwk,
+    signer.publicJwk,
+    RELAY_BASE,
+    (url, init) => dispatchDeliveryRelay(new Request(url, init), store, options),
+  );
+}
+
+async function bindAuthed(signer, store, options, body) {
+  const auth = signer ? await authHeadersFor(signer, store, options) : {};
   return dispatchDeliveryRelay(
     new Request(`${RELAY_BASE}/aliases/bind`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ trust_level: 'vc_attested', ...body }),
+      headers: { 'content-type': 'application/json', ...auth },
+      body: JSON.stringify(body),
     }),
     store,
     options,
   );
+}
+
+/** POSTs an `aliases/bind` with a vc_attested SD-JWT; returns the response. */
+async function bindVc(store, options, body, signer) {
+  return bindAuthed(signer, store, options, { trust_level: 'vc_attested', ...body });
 }
 
 test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias auth, and owner delete', async () => {
@@ -176,53 +190,36 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     },
   };
 
+  // 0. Reject unauthenticated replay of public manifest without root challenge/session auth
+  const unauthReplayRes = await bindAuthed(null, store, options, {
+    alias_key: 'local:unauth-replay',
+    manifest: aliceManifest,
+  });
+  assert.equal(unauthReplayRes.status, 401);
+
   // 1. Reject self_asserted for corp:jp:* and github:*
-  const selfCorpRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:8000012010038',
-        trust_level: 'self_asserted',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const selfCorpRes = await bindAuthed(alice, store, options, {
+    alias_key: 'corp:jp:8000012010038',
+    trust_level: 'self_asserted',
+    manifest: aliceManifest,
+  });
   assert.equal(selfCorpRes.status, 403);
   assert.equal((await selfCorpRes.json()).error, 'corp_requires_attestation');
 
-  const selfGitRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'github:masanork',
-        trust_level: 'self_asserted',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const selfGitRes = await bindAuthed(alice, store, options, {
+    alias_key: 'github:masanork',
+    trust_level: 'self_asserted',
+    manifest: aliceManifest,
+  });
   assert.equal(selfGitRes.status, 403);
   assert.equal((await selfGitRes.json()).error, 'idp_alias_requires_verification');
 
   // 2. GitHub OAuth bind & public resolve (case-insensitive normalization)
-  const gitBindRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        provider: 'github',
-        access_token: 'gho_test_token',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const gitBindRes = await bindAuthed(alice, store, options, {
+    provider: 'github',
+    access_token: 'gho_test_token',
+    manifest: aliceManifest,
+  });
   assert.equal(gitBindRes.status, 200);
   const gitBindJson = await gitBindRes.json();
   assert.equal(gitBindJson.binding.alias_key, 'github:masanork');
@@ -261,56 +258,32 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     return { id_token: token, expected_nonce: nonce };
   };
   // Reject arbitrary alias takeover using an OIDC token (e.g. claiming github:* or another corp:jp:*)
-  const takeoverRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        provider: 'gbizid',
-        ...await oidcBinding(),
-        expected_audience: 'sorane-delivery',
-        accepted_issuers: ['https://gbizid.go.jp'],
-        alias_key: 'github:victim',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const takeoverRes = await bindAuthed(alice, store, options, {
+    provider: 'gbizid',
+    ...await oidcBinding(),
+    expected_audience: 'sorane-delivery',
+    accepted_issuers: ['https://gbizid.go.jp'],
+    alias_key: 'github:victim',
+    manifest: aliceManifest,
+  });
   assert.equal(takeoverRes.status, 403);
-  const wrongCorpRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        provider: 'gbizid',
-        ...await oidcBinding(),
-        expected_audience: 'sorane-delivery',
-        accepted_issuers: ['https://gbizid.go.jp'],
-        alias_key: 'corp:jp:7000012050002',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const wrongCorpRes = await bindAuthed(alice, store, options, {
+    provider: 'gbizid',
+    ...await oidcBinding(),
+    expected_audience: 'sorane-delivery',
+    accepted_issuers: ['https://gbizid.go.jp'],
+    alias_key: 'corp:jp:7000012050002',
+    manifest: aliceManifest,
+  });
   assert.equal(wrongCorpRes.status, 403);
-  const corpOidcRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        provider: 'gbizid',
-        ...await oidcBinding(),
-        expected_audience: 'sorane-delivery',
-        accepted_issuers: ['https://gbizid.go.jp'],
-        alias_key: 'corp:jp:８００００-１２０１-００３８',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const corpOidcRes = await bindAuthed(alice, store, options, {
+    provider: 'gbizid',
+    ...await oidcBinding(),
+    expected_audience: 'sorane-delivery',
+    accepted_issuers: ['https://gbizid.go.jp'],
+    alias_key: 'corp:jp:８００００-１２０１-００３８',
+    manifest: aliceManifest,
+  });
   assert.equal(corpOidcRes.status, 200);
   const corpResolveRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/aliases/resolve?alias=corp:jp:8000012010038'),
@@ -321,20 +294,12 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
   assert.equal((await corpResolveRes.json()).verified_name, 'デジタル庁');
 
   // 4. VC-attested corporate number
-  const vcBindRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:7000012050002',
-        trust_level: 'vc_attested',
-        attestation: { format: 'corp-registry', credential: 'valid-corp-vc' },
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const vcBindRes = await bindAuthed(alice, store, options, {
+    alias_key: 'corp:jp:7000012050002',
+    trust_level: 'vc_attested',
+    attestation: { format: 'corp-registry', credential: 'valid-corp-vc' },
+    manifest: aliceManifest,
+  });
   assert.equal(vcBindRes.status, 200);
   const vcResolveRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/aliases/resolve?alias=corp:jp:7000012050002'),
@@ -356,20 +321,12 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
     },
     'tenant-city-a-secret-pepper-256bit',
   );
-  const blindBindRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: blind.aliasKey,
-        tenant_id: 'city-a',
-        display_name: '住民窓口A',
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const blindBindRes = await bindAuthed(alice, store, options, {
+    alias_key: blind.aliasKey,
+    tenant_id: 'city-a',
+    display_name: '住民窓口A',
+    manifest: aliceManifest,
+  });
   assert.equal(blindBindRes.status, 200);
 
   const blindUnauthRes = await dispatchDeliveryRelay(
@@ -551,74 +508,42 @@ test('Production VC verifier validates SD-JWT signatures, _sd disclosures, kb-jw
 
 
   // 1. Valid SD-JWT + kb-jwt binds corp:jp:8000012010038 as vc_attested
-  const okRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:8000012010038',
-        trust_level: 'vc_attested',
-        attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const okRes = await bindAuthed(alice, store, options, {
+    alias_key: 'corp:jp:8000012010038',
+    trust_level: 'vc_attested',
+    attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
+    manifest: aliceManifest,
+  });
   assert.equal(okRes.status, 200);
   const okJson = await okRes.json();
   assert.equal(okJson.binding.trust_level, 'vc_attested');
   assert.equal(okJson.binding.display_name, 'デジタル庁');
 
   // 2. Rejects when no trustedIssuerJwks is configured
-  const unconfiguredRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:8000012010038',
-        trust_level: 'vc_attested',
-        attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    { nowMs: () => nowSec * 1000 },
-  );
+  const unconfiguredRes = await bindAuthed(alice, store, { nowMs: () => nowSec * 1000 }, {
+    alias_key: 'corp:jp:8000012010038',
+    trust_level: 'vc_attested',
+    attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
+    manifest: aliceManifest,
+  });
   assert.equal(unconfiguredRes.status, 401);
 
   // 3. Rejects stolen VC (holder-binding mismatch against thief's manifest)
-  const stolenRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:8000012010038',
-        trust_level: 'vc_attested',
-        attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
-        manifest: thiefManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const stolenRes = await bindAuthed(thief, store, options, {
+    alias_key: 'corp:jp:8000012010038',
+    trust_level: 'vc_attested',
+    attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
+    manifest: thiefManifest,
+  });
   assert.equal(stolenRes.status, 401);
 
   // 4. Rejects corporate number mismatch
-  const mismatchRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:7000012050002',
-        trust_level: 'vc_attested',
-        attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const mismatchRes = await bindAuthed(alice, store, options, {
+    alias_key: 'corp:jp:7000012050002',
+    trust_level: 'vc_attested',
+    attestation: { format: 'sd-jwt', credential: validSdJwtWithKb },
+    manifest: aliceManifest,
+  });
   assert.equal(mismatchRes.status, 401);
 
   // 5. Rejects untrusted issuer signature
@@ -633,20 +558,12 @@ test('Production VC verifier validates SD-JWT signatures, _sd disclosures, kb-jw
     untrustedIssuer.privateJwk,
     'gov-k1',
   );
-  const forgedRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'corp:jp:8000012010038',
-        trust_level: 'vc_attested',
-        attestation: { format: 'sd-jwt', credential: `${forgedJwt}~${dCorp.raw}~` },
-        manifest: aliceManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const forgedRes = await bindAuthed(alice, store, options, {
+    alias_key: 'corp:jp:8000012010038',
+    trust_level: 'vc_attested',
+    attestation: { format: 'sd-jwt', credential: `${forgedJwt}~${dCorp.raw}~` },
+    manifest: aliceManifest,
+  });
   assert.equal(forgedRes.status, 401);
 });
 
@@ -730,7 +647,7 @@ test('My Number Card and ePassport SD-JWT VCs bind blind person and passport ali
       credential: await presentWithKb(stripSdJwtDisclosures(`${unboundMynaJwt}~${dProof.raw}~`), holder, store, options, nowSec),
     },
     manifest: holderManifest,
-  });
+  }, holder);
   assert.equal(unboundRes.status, 401);
   assert.match((await unboundRes.json()).detail, /alias_key/);
 
@@ -740,7 +657,7 @@ test('My Number Card and ePassport SD-JWT VCs bind blind person and passport ali
     display_name: '避難所登録者',
     attestation: { format: 'sd-jwt', credential: await presentWithKb(strippedMynaSdJwt, holder, store, options, nowSec) },
     manifest: holderManifest,
-  });
+  }, holder);
   assert.equal(bindBlindRes.status, 200);
   const bindBlindJson = await bindBlindRes.json();
   assert.equal(bindBlindJson.binding.trust_level, 'vc_attested');
@@ -762,23 +679,15 @@ test('My Number Card and ePassport SD-JWT VCs bind blind person and passport ali
     jpkiIssuer.privateJwk,
     'jpki-1',
   );
-  const passportRes = await dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        alias_key: 'local:passport-holder',
-        trust_level: 'vc_attested',
-        attestation: {
-          format: 'sd-jwt',
-          credential: await presentWithKb(`${passportJwt}~${pSurname.raw}~${pGiven.raw}~`, holder, store, options, nowSec),
-        },
-        manifest: holderManifest,
-      }),
-    }),
-    store,
-    options,
-  );
+  const passportRes = await bindAuthed(holder, store, options, {
+    alias_key: 'local:passport-holder',
+    trust_level: 'vc_attested',
+    attestation: {
+      format: 'sd-jwt',
+      credential: await presentWithKb(`${passportJwt}~${pSurname.raw}~${pGiven.raw}~`, holder, store, options, nowSec),
+    },
+    manifest: holderManifest,
+  });
   assert.equal(passportRes.status, 200);
   assert.equal((await passportRes.json()).binding.display_name, 'KUSUNOKI MASANORI');
 });
@@ -826,7 +735,7 @@ test('vc_attested binding requires a fresh, single-use SD-JWT key binding, an ex
     alias_key: aliasKey,
     attestation: { format: 'sd-jwt', credential },
     manifest: holder.manifest,
-  });
+  }, holder);
   const detail = async (res) => (await res.json()).detail ?? '';
 
   // No key-binding JWT: a copied credential alone does not bind.
@@ -893,19 +802,22 @@ test('vc_attested binding requires a fresh, single-use SD-JWT key binding, an ex
 test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for itself or take another DID\'s alias', async () => {
   const store = createMemoryDeliveryRelayStore();
   const nowSec = Math.floor(Date.now() / 1000);
-  const makeManifest = async () => {
+  const makeParty = async () => {
     const root = await generateSigningKeyPair();
     const enc = await generateEncryptionKeyPair('#enc-1');
-    return createSignedManifest({
+    const manifest = await createSignedManifest({
       rootPrivateJwk: root.privateJwk,
       rootPublicJwk: root.publicJwk,
       seq: 1,
       encryptionKeys: [{ id: enc.id, alg: enc.alg, publicKeyJwk: enc.publicJwk }],
       relays: [{ priority: 1, url: 'https://relay.example/api/delivery/v1', provider: 'cloudflare' }],
     });
+    return { ...root, manifest };
   };
-  const victimManifest = await makeManifest();
-  const attackerManifest = await makeManifest();
+  const victim = await makeParty();
+  const attacker = await makeParty();
+  const victimManifest = victim.manifest;
+  const attackerManifest = attacker.manifest;
   const attackerIdp = await generateSigningKeyPair();
   const fetched = [];
   const options = {
@@ -921,19 +833,11 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
       return new Response('not found', { status: 404 });
     },
   };
-  const bind = (body) => dispatchDeliveryRelay(
-    new Request('https://relay.example/api/delivery/v1/aliases/bind', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
-    store,
-    options,
-  );
+  const bind = (signer, body) => bindAuthed(signer, store, options, body);
 
   // 1. Without a trusted issuer configured, an unchecked credential is not 'vc_attested'
   //    (the built-in verifier finds no key for it).
-  const vcRes = await bind({
+  const vcRes = await bind(attacker, {
     alias_key: 'github:masanork',
     trust_level: 'vc_attested',
     attestation: { format: 'sd-jwt', credential: 'anything' },
@@ -957,7 +861,7 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
     attackerIdp.privateJwk,
   );
   for (const provider of ['oidc', 'gbizid']) {
-    const res = await bind({
+    const res = await bind(attacker, {
       provider,
       id_token: forged,
       expected_audience: 'attacker-client',
@@ -969,7 +873,7 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
     assert.equal(res.status, 400);
     assert.equal((await res.json()).error, 'oidc_provider_not_configured');
   }
-  const googleRes = await bind({
+  const googleRes = await bind(attacker, {
     provider: 'google',
     id_token: forged,
     expected_audience: 'attacker-client',
@@ -981,7 +885,10 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
   const accountRes = await dispatchDeliveryRelay(
     new Request('https://relay.example/api/delivery/v1/accounts/bind-oidc', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        ...await authHeadersFor(attacker, store, options),
+      },
       body: JSON.stringify({
         provider: 'oidc',
         id_token: forged,
@@ -1000,12 +907,12 @@ test('Relay API /api/delivery/v1/aliases/bind does not let a caller vouch for it
   assert.equal(await store.getAliasBinding('corp:jp:8000012010038'), null);
 
   // 3. A self-asserted bind cannot take an alias that another DID holds; the holder can re-bind.
-  const victimBind = await bind({ alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: victimManifest });
+  const victimBind = await bind(victim, { alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: victimManifest });
   assert.equal(victimBind.status, 200);
-  const takeover = await bind({ alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: attackerManifest });
+  const takeover = await bind(attacker, { alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: attackerManifest });
   assert.equal(takeover.status, 409);
   assert.equal((await takeover.json()).error, 'alias_already_bound');
   assert.equal((await store.getAliasBinding('note:shared-name')).did, victimManifest.subject_did);
-  const rebind = await bind({ alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: victimManifest });
+  const rebind = await bind(victim, { alias_key: 'note:shared-name', trust_level: 'self_asserted', manifest: victimManifest });
   assert.equal(rebind.status, 200);
 });
