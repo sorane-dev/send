@@ -7,7 +7,6 @@ import { extname } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
-import { mergeBrowserLineCoverage } from './coverage.mjs';
 
 const publicOrigin = 'https://send.sorane.dev';
 const dist = new URL('../../dist/', import.meta.url);
@@ -56,7 +55,6 @@ test('a mobile applicant can revise and approve a response before it reaches the
   const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.SEND_TEST_CHROMIUM });
   const pageErrors = [];
-  const lcovPath = process.env.SEND_BROWSER_LCOV;
   try {
     async function openPage(options) {
       const context = await browser.newContext(options);
@@ -68,7 +66,6 @@ test('a mobile applicant can revise and approve a response before it reaches the
       const page = await context.newPage();
       page.on('pageerror', (error) => pageErrors.push(error.message));
       page.setDefaultTimeout(12_000);
-      if (lcovPath) await page.coverage.startJSCoverage({ resetOnNavigation: false });
       return page;
     }
 
@@ -172,10 +169,6 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('#btn-procedure-install').click();
     await importStatus.getByText('内容を変更した場合は version を更新してください', { exact: false }).waitFor();
     assert.deepEqual(pageErrors, []);
-    if (lcovPath) {
-      const profiles = await Promise.all([owner, applicant].map((page) => page.coverage.stopJSCoverage()));
-      await mergeBrowserLineCoverage(lcovPath, origin, profiles.flat());
-    }
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
     throw error;

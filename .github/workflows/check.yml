@@ -23,8 +23,6 @@ jobs:
       - run: npm run test:coverage
       - run: npx playwright-core install --with-deps --only-shell chromium
       - run: node --test test/browser/procedure-intake.mjs
-        env:
-          SEND_BROWSER_LCOV: artifacts/ts-coverage.lcov
       - run: npm run check:worker
       - run: npx wrangler deploy --dry-run --outdir /tmp/send-worker
       - run: node test/worker-legal-retention.integration.mjs /tmp/send-worker/index.js

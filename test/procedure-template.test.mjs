@@ -693,5 +693,3 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
     globalThis.URL = origUrl;
   }
 });
-
-
