@@ -1582,14 +1582,7 @@ fn is_custom_storage_endpoint(opts: &RouterOptions, s3: &S3PresignConfig) -> boo
         .is_ok_and(|origin| opts.custom_storage_origins.contains(&origin))
 }
 
-async fn s3_request_client(
-    opts: &RouterOptions,
-    s3: &S3PresignConfig,
-    request_url: &str,
-) -> Result<reqwest::Client, ()> {
-    if !is_custom_storage_endpoint(opts, s3) {
-        return Ok(opts.http_client.clone());
-    }
+async fn pinned_https_client(request_url: &str) -> Result<reqwest::Client, ()> {
     let (url, addrs) = resolve_and_validate_https_url(request_url)
         .await
         .map_err(|_| ())?;
@@ -1601,6 +1594,17 @@ async fn s3_request_client(
         .resolve_to_addrs(host, &addrs)
         .build()
         .map_err(|_| ())
+}
+
+async fn s3_request_client(
+    opts: &RouterOptions,
+    s3: &S3PresignConfig,
+    request_url: &str,
+) -> Result<reqwest::Client, ()> {
+    if !is_custom_storage_endpoint(opts, s3) {
+        return Ok(opts.http_client.clone());
+    }
+    pinned_https_client(request_url).await
 }
 
 async fn s3_delete_blob_best_effort(
@@ -2744,7 +2748,7 @@ static WEBHOOK_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 
 async fn dispatch_webhook_notifications(
     state: &AppState,
-    opts: &RouterOptions,
+    _opts: &RouterOptions,
     recipient_bucket: &KeyHash,
     event_type: &str,
     envelope_ids: &[EnvelopeId],
@@ -2784,15 +2788,11 @@ async fn dispatch_webhook_notifications(
             break;
         };
         let body = payload_bytes.clone();
-        let client = opts.http_client.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if resolve_and_validate_https_url(endpoint.as_str())
-                .await
-                .is_err()
-            {
+            let Ok(client) = pinned_https_client(endpoint.as_str()).await else {
                 return;
-            }
+            };
             let mut req = client
                 .post(endpoint)
                 .header("content-type", "application/cloudevents+json");
@@ -3881,7 +3881,7 @@ struct GitProfile {
 }
 
 async fn fetch_git_profile(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     provider: &str,
     access_token: &str,
     raw_host: Option<&str>,
@@ -3908,10 +3908,10 @@ async fn fetch_git_profile(
     } else {
         format!("https://{host}/api/v4/user")
     };
-    if resolve_and_validate_https_url(&api_url).await.is_err() {
+    let Ok(pinned_client) = pinned_https_client(&api_url).await else {
         return Err("disallowed_git_host");
-    }
-    let mut req = client
+    };
+    let mut req = pinned_client
         .get(&api_url)
         .header("user-agent", "sorane-send-relay")
         .header("accept", "application/json");
