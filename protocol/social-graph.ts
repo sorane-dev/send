@@ -466,6 +466,8 @@ export async function verifyChannelInvitation(
     nowSec?: number;
     usedCount?: number;
     anchorTrust?: TrustLevel;
+    requireVerifiedAnchor?: boolean;
+    requireEndorsement?: boolean;
     contactGraph?: Pick<ContactGraphStore, 'getChannel' | 'hasActiveChannel'>;
   } = {},
 ): Promise<InviteVerificationResult> {
@@ -473,11 +475,11 @@ export async function verifyChannelInvitation(
   const usedCount = options.usedCount ?? 0;
 
   // Theorem: invite_expired_rejected
-  if (nowSec > invitation.expires_at) {
+  if (!Number.isSafeInteger(invitation.expires_at) || nowSec > invitation.expires_at) {
     return { ok: false, reason: 'expired' };
   }
   // Theorem: invite_bounded_uses / invite_single_use_no_replay
-  if (usedCount >= invitation.max_uses) {
+  if (!Number.isSafeInteger(invitation.max_uses) || invitation.max_uses < 1 || usedCount >= invitation.max_uses) {
     return { ok: false, reason: 'max_uses_exceeded' };
   }
 
@@ -508,13 +510,17 @@ export async function verifyChannelInvitation(
   }
 
   // Theorem: anchor_bound_invite_requires_verified_anchor
-  if (invitation.requires_verified_anchor) {
+  // Always verify anchor_attestation if present so forged attestations cannot ride on requires_verified_anchor: false.
+  const anchorRequired = Boolean(invitation.requires_verified_anchor || options.requireVerifiedAnchor);
+  if (anchorRequired || anchor_attestation !== undefined) {
     if (!anchor_attestation) {
       return { ok: false, reason: 'missing_anchor_attestation' };
     }
-    const trust = options.anchorTrust ?? 'self_asserted';
-    if (trust === 'self_asserted') {
-      return { ok: false, reason: 'unverified_anchor_trust' };
+    if (anchorRequired) {
+      const trust = options.anchorTrust ?? 'self_asserted';
+      if (trust === 'self_asserted') {
+        return { ok: false, reason: 'unverified_anchor_trust' };
+      }
     }
     try {
       const anchorPub = publicJwkFromDidJwk(anchor_attestation.anchor_did);
@@ -535,16 +541,20 @@ export async function verifyChannelInvitation(
   }
 
   // Theorems: endorsement_requires_active_introducer & endorsement_requires_valid_signature
-  if (invitation.requires_endorsement) {
+  // Always verify endorsement if present so forged endorsements cannot ride on requires_endorsement: false.
+  const endorsementRequired = Boolean(invitation.requires_endorsement || options.requireEndorsement);
+  if (endorsementRequired || endorsement !== undefined) {
     if (!endorsement) {
       return { ok: false, reason: 'missing_endorsement' };
     }
-    const ch = options.contactGraph?.getChannel(endorsement.endorser_channel_id);
-    if (!ch || ch.status !== 'active') {
-      return { ok: false, reason: 'inactive_endorser_channel' };
-    }
-    if (!ch.peer_identity || ch.peer_identity.did !== endorsement.endorser_did) {
-      return { ok: false, reason: 'endorser_did_mismatch' };
+    if (endorsementRequired || options.contactGraph) {
+      const ch = options.contactGraph?.getChannel(endorsement.endorser_channel_id);
+      if (!ch || ch.status !== 'active') {
+        return { ok: false, reason: 'inactive_endorser_channel' };
+      }
+      if (!ch.peer_identity || ch.peer_identity.did !== endorsement.endorser_did) {
+        return { ok: false, reason: 'endorser_did_mismatch' };
+      }
     }
     try {
       const endorserPub = publicJwkFromDidJwk(endorsement.endorser_did);
