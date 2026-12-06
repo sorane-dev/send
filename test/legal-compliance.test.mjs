@@ -6,7 +6,9 @@ import {
   createMemoryComplianceStore,
   extractClientNetworkInfo,
   openAccessNetworkInfo,
+  openAccessNetworkInfoWithPrivateJwk,
   sealAccessNetworkInfo,
+  sealAccessNetworkInfoWithPublicJwk,
   verifyAdminAuditChain,
 } from '../worker/compliance.js';
 import {
@@ -622,4 +624,186 @@ test('SQLite persistence: createSqliteComplianceStore persists across reopen, bl
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('US/EU compliance: Write-Only P-256 ECIES access log, NCMEC CSAM auto-hold, DMCA dispute-hold/restore & repeat infringer, DSA Art. 17/22 & transparency stats', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const complianceStore = createMemoryComplianceStore();
+  const relayKey = await generateRelaySigningKey();
+
+  // Offline P-256 key pair: relay ONLY receives the public JWK (write-only)
+  const auditKp = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  );
+  const auditPubJwk = await crypto.subtle.exportKey('jwk', auditKp.publicKey);
+  const auditPrivJwk = await crypto.subtle.exportKey('jwk', auditKp.privateKey);
+
+  const trustedFlagger = await makeIdentity();
+  const infringer = await makeIdentity();
+  const opts = {
+    complianceStore,
+    adminAuthToken: 'admin-secret',
+    accessLogPublicJwk: auditPubJwk,
+    trustProxy: true,
+    appealUrl: 'https://send.sorane.dev/android/privacy/',
+    trustedFlaggerBuckets: new Set([trustedFlagger.keyHash]),
+    repeatInfringerThreshold: 2,
+    relaySigningKey: relayKey,
+  };
+
+  // 1. Write-only ECIES access audit on manifest PUT
+  const putResp = await dispatchDeliveryRelay(
+    new Request(`https://relay.example/api/delivery/v1/manifests/${infringer.keyHash}`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'x-forwarded-for': '203.0.113.99',
+        'x-forwarded-port': '52001',
+      },
+      body: JSON.stringify(infringer.manifest),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(putResp.status, 200);
+  const logs = await complianceStore.queryAccessAudit({ target_id: infringer.keyHash });
+  assert.equal(logs.length, 1);
+  assert.ok(logs[0].sealed_network_info.startsWith('eciesp256v1:'));
+  assert.ok(!logs[0].sealed_network_info.includes('203.0.113.99'));
+  const openedNet = await openAccessNetworkInfoWithPrivateJwk(logs[0].sealed_network_info, auditPrivJwk);
+  assert.equal(openedNet.ip, '203.0.113.99');
+  assert.equal(openedNet.port, 52001);
+  // Direct helper roundtrip check
+  const directSealed = await sealAccessNetworkInfoWithPublicJwk({ ip: '198.51.100.1', port: 443 }, auditPubJwk);
+  assert.equal((await openAccessNetworkInfoWithPrivateJwk(directSealed, auditPrivJwk)).port, 443);
+
+  // 2. DMCA dispute_hold hides manifest with 451 + DSA Art. 17 statement_of_reasons WITHOUT deleting it
+  const dhResp = await dispatchDeliveryRelay(
+    new Request('https://relay.example/internal/admin/takedown', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-secret' },
+      body: JSON.stringify({
+        target_kind: 'key_hash',
+        target_id: infringer.keyHash,
+        reason_code: 'dmca_copyright',
+        legal_basis: '17 U.S.C. § 512(c)',
+        case_ref: 'DMCA-2026-1',
+        dispute_hold: true,
+        record_strike: true,
+      }),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(dhResp.status, 200);
+  const dhJson = await dhResp.json();
+  assert.equal(dhJson.deleted, false);
+  assert.equal(dhJson.dispute_hold, true);
+  assert.equal(dhJson.strike_count, 1);
+  assert.equal(dhJson.auto_suspended_infringer, false);
+
+  const blockedGet = await dispatchDeliveryRelay(
+    new Request(`https://relay.example/api/delivery/v1/manifests/${infringer.keyHash}`),
+    store,
+    opts,
+  );
+  assert.equal(blockedGet.status, 451);
+  const blockedJson = await blockedGet.json();
+  assert.equal(blockedJson.statement_of_reasons.action_taken, 'dispute_hold');
+  assert.equal(blockedJson.statement_of_reasons.legal_basis, '17 U.S.C. § 512(c)');
+  assert.ok(blockedJson.statement_of_reasons.redress_options.includes('counter_notice'));
+
+  // Counter-notice restores access without needing to re-upload manifest
+  const restoreResp = await dispatchDeliveryRelay(
+    new Request('https://relay.example/internal/admin/dispute-restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-secret' },
+      body: JSON.stringify({
+        target_kind: 'key_hash',
+        target_id: infringer.keyHash,
+        case_ref: 'DMCA-COUNTER-2026-1',
+      }),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(restoreResp.status, 200);
+  const restoredGet = await dispatchDeliveryRelay(
+    new Request(`https://relay.example/api/delivery/v1/manifests/${infringer.keyHash}`),
+    store,
+    opts,
+  );
+  assert.equal(restoredGet.status, 200);
+
+  // 3. Second strike hits repeatInfringerThreshold=2 -> auto-suspends infringer key_hash
+  const strike2Resp = await dispatchDeliveryRelay(
+    new Request('https://relay.example/internal/admin/takedown', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-secret' },
+      body: JSON.stringify({
+        target_kind: 'alias_key',
+        target_id: 'web:pirate.example',
+        reason_code: 'dmca_copyright',
+        case_ref: 'DMCA-2026-2',
+        record_strike: true,
+        infringer_key_hash: infringer.keyHash,
+      }),
+    }),
+    store,
+    opts,
+  );
+  const strike2Json = await strike2Resp.json();
+  assert.equal(strike2Json.strike_count, 2);
+  assert.equal(strike2Json.auto_suspended_infringer, true);
+  const suspendedGet = await dispatchDeliveryRelay(
+    new Request(`https://relay.example/api/delivery/v1/manifests/${infringer.keyHash}`),
+    store,
+    opts,
+  );
+  assert.equal(suspendedGet.status, 403);
+  assert.equal((await suspendedGet.json()).reason_code, 'repeat_infringer_policy');
+
+  // 4. US 18 U.S.C. § 2258A NCMEC CSAM report from EU DSA Art. 22 Trusted Flagger auto-creates 90-day Legal Hold
+  const csamEnvelopeId = 'c'.repeat(64);
+  const csamReport = await createVerifiedAbuseReport({
+    envelopeId: csamEnvelopeId,
+    reporterPrivateJwk: trustedFlagger.sig.privateJwk,
+    reporterPublicJwk: trustedFlagger.sig.publicJwk,
+    senderDid: infringer.did,
+    reasonCode: 'csam',
+    description: 'Statutory CSAM report',
+  });
+  const tfHeaders = await authHeadersFor(store, opts, trustedFlagger);
+  const csamResp = await dispatchDeliveryRelay(
+    new Request('https://relay.example/api/delivery/v1/abuse/report', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...tfHeaders },
+      body: JSON.stringify(csamReport),
+    }),
+    store,
+    opts,
+  );
+  assert.equal(csamResp.status, 200);
+  const csamJson = await csamResp.json();
+  assert.equal(csamJson.flagger_tier, 'trusted_flagger');
+  assert.ok(csamJson.auto_legal_hold_id);
+  const holds = await complianceStore.getActiveLegalHolds('envelope_id', csamEnvelopeId, Date.now());
+  assert.equal(holds.length, 1);
+
+  // 5. EU DSA / 情プラ法 Transparency Stats
+  const statsResp = await dispatchDeliveryRelay(
+    new Request('https://relay.example/internal/admin/transparency-stats', {
+      headers: { authorization: 'Bearer admin-secret' },
+    }),
+    store,
+    opts,
+  );
+  assert.equal(statsResp.status, 200);
+  const statsJson = await statsResp.json();
+  assert.equal(statsJson.abuse_report_count, 1);
+  assert.equal(statsJson.trusted_flagger_report_count, 1);
+  assert.equal(statsJson.abuse_reports_by_reason.csam, 1);
+  assert.equal(statsJson.enforcement_by_reason.repeat_infringer_policy, 1);
 });

@@ -62,9 +62,11 @@ import {
   type DeliveryThreadStore,
 } from './delivery-threads.js';
 import {
+  buildStatementOfReasons,
   DEFAULT_ACCESS_LOG_TTL_MS,
   extractClientNetworkInfo,
   sealAccessNetworkInfo,
+  sealAccessNetworkInfoWithPublicJwk,
   verifyAdminAuditChain,
   type AccessAuditEventType,
   type ComplianceTargetKind,
@@ -1018,8 +1020,14 @@ export interface DeliveryRelayOptions {
   adminAuthToken?: string;
   /** Symmetric secret used to AES-256-GCM seal client IP + TCP port in access audit logs. */
   accessLogEncKey?: string;
+  /** Write-only P-256 public JWK for ECIES sealing of access audit logs (decryption key stays offline/KMS). */
+  accessLogPublicJwk?: JsonWebKey;
   /** Retention window for encrypted access audit logs (defaults to 90 days). */
   accessLogTtlMs?: number;
+  /** EU DSA Art. 22 trusted flagger key_hash allowlist for priority abuse report handling. */
+  trustedFlaggerBuckets?: ReadonlySet<string>;
+  /** US DMCA §512(i) repeat-infringer auto-suspension strike threshold (defaults to 3). */
+  repeatInfringerThreshold?: number;
   /** Whether reverse-proxy headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Forwarded-Port`, `Forwarded`) are trusted. */
   trustProxy?: boolean;
   /** Direct socket peer IP/port supplied by container adapters. */
@@ -1245,12 +1253,14 @@ export async function dispatchDeliveryRelay(
     if (!complianceStore) return null;
     const susp: SuspensionRecord | null = await complianceStore.getSuspension(targetKind, targetId, nowMs);
     if (!susp) return null;
-    if (susp.takedown) {
+    const statement = buildStatementOfReasons(susp, options.appealUrl);
+    if (susp.takedown || susp.dispute_hold) {
       return jsonResponse(
         {
           error: 'unavailable_for_legal_reasons',
           reason_code: susp.reason_code,
-          ...(susp.appeal_url ?? options.appealUrl ? { appeal_url: susp.appeal_url ?? options.appealUrl } : {}),
+          ...(statement.appeal_url ? { appeal_url: statement.appeal_url } : {}),
+          statement_of_reasons: statement,
         },
         451,
       );
@@ -1259,7 +1269,8 @@ export async function dispatchDeliveryRelay(
       {
         error: 'target_suspended',
         reason_code: susp.reason_code,
-        ...(susp.appeal_url ?? options.appealUrl ? { appeal_url: susp.appeal_url ?? options.appealUrl } : {}),
+        ...(statement.appeal_url ? { appeal_url: statement.appeal_url } : {}),
+        statement_of_reasons: statement,
       },
       403,
     );
@@ -1276,7 +1287,9 @@ export async function dispatchDeliveryRelay(
       peerIp: options.peerIp,
       peerPort: options.peerPort,
     });
-    const sealed = await sealAccessNetworkInfo(netInfo, options.accessLogEncKey);
+    const sealed = options.accessLogPublicJwk
+      ? await sealAccessNetworkInfoWithPublicJwk(netInfo, options.accessLogPublicJwk)
+      : await sealAccessNetworkInfo(netInfo, options.accessLogEncKey);
     const ttlMs = options.accessLogTtlMs ?? DEFAULT_ACCESS_LOG_TTL_MS;
     await complianceStore.appendAccessAudit({
       event_id: crypto.randomUUID(),
@@ -1307,20 +1320,27 @@ export async function dispatchDeliveryRelay(
       const reasonCode = typeof body?.reason_code === 'string' && body.reason_code.trim()
         ? body.reason_code.trim()
         : 'legal_takedown';
+      const disputeHold = Boolean(body?.dispute_hold);
       if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId) {
         return jsonResponse({ error: 'invalid_takedown_request' }, 400);
       }
       let deleted = false;
-      if (targetKind === 'alias_key' && store.forceDeleteAlias) {
-        deleted = await store.forceDeleteAlias(targetId);
-      } else if (targetKind === 'key_hash' && store.deleteManifest) {
-        deleted = await store.deleteManifest(targetId);
-      } else if (targetKind === 'blob_id') {
-        deleted = await blobStore.delete(targetId);
-      } else if (targetKind === 'envelope_id' && typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)) {
-        const removed = await store.ackEnvelopes(body.recipient_bucket, [targetId]);
-        deleted = removed.length > 0;
+      // Under DMCA dispute_hold, temporarily hide via 451 without permanent deletion so counter-notice can restore it.
+      if (!disputeHold) {
+        if (targetKind === 'alias_key' && store.forceDeleteAlias) {
+          deleted = await store.forceDeleteAlias(targetId);
+        } else if (targetKind === 'key_hash' && store.deleteManifest) {
+          deleted = await store.deleteManifest(targetId);
+        } else if (targetKind === 'blob_id') {
+          deleted = await blobStore.delete(targetId);
+        } else if (targetKind === 'envelope_id' && typeof body?.recipient_bucket === 'string' && HEX_SHA256_RE.test(body.recipient_bucket)) {
+          const removed = await store.ackEnvelopes(body.recipient_bucket, [targetId]);
+          deleted = removed.length > 0;
+        }
       }
+      const redressOptions = Array.isArray(body?.redress_options)
+        ? body.redress_options.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+        : undefined;
       await complianceStore.putSuspension({
         target_kind: targetKind,
         target_id: targetId,
@@ -1329,18 +1349,127 @@ export async function dispatchDeliveryRelay(
         case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
         appeal_url: typeof body?.appeal_url === 'string' ? body.appeal_url : options.appealUrl,
         takedown: true,
+        dispute_hold: disputeHold,
+        automated_decision: Boolean(body?.automated_decision),
+        ...(redressOptions ? { redress_options: redressOptions } : {}),
         created_at: nowMs,
       });
+
+      // US DMCA §512(i) Repeat Infringer tracking & auto-suspension
+      let strikeCount: number | undefined;
+      let autoSuspendedInfringer = false;
+      const infringerKeyHash = typeof body?.infringer_key_hash === 'string' && HEX_SHA256_RE.test(body.infringer_key_hash)
+        ? body.infringer_key_hash
+        : (body?.record_strike && targetKind === 'key_hash' ? targetId : undefined);
+      if (body?.record_strike && infringerKeyHash && complianceStore.recordInfringementStrike) {
+        const threshold = options.repeatInfringerThreshold ?? 3;
+        strikeCount = await complianceStore.recordInfringementStrike(
+          infringerKeyHash,
+          typeof body?.case_ref === 'string' ? body.case_ref : reasonCode,
+          nowMs,
+        );
+        if (strikeCount >= threshold) {
+          await complianceStore.putSuspension({
+            target_kind: 'key_hash',
+            target_id: infringerKeyHash,
+            reason_code: 'repeat_infringer_policy',
+            legal_basis: '17 U.S.C. § 512(i)',
+            case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
+            appeal_url: options.appealUrl,
+            takedown: false,
+            automated_decision: true,
+            created_at: nowMs,
+          });
+          autoSuspendedInfringer = true;
+        }
+      }
+
       const audit = await complianceStore.appendAdminAudit({
-        action: 'takedown',
+        action: disputeHold ? 'dispute_hold' : 'takedown',
         actor: adminActor,
         target_kind: targetKind,
         target_id: targetId,
         case_ref: typeof body?.case_ref === 'string' ? body.case_ref : undefined,
-        detail: { reason_code: reasonCode, deleted },
+        detail: {
+          reason_code: reasonCode,
+          deleted,
+          dispute_hold: disputeHold,
+          ...(strikeCount !== undefined ? { strike_count: strikeCount, auto_suspended_infringer: autoSuspendedInfringer } : {}),
+        },
         occurred_at_ms: nowMs,
       });
-      return jsonResponse({ ok: true, deleted, audit_seq: audit.seq, entry_hash: audit.entry_hash }, 200);
+      return jsonResponse(
+        {
+          ok: true,
+          deleted,
+          dispute_hold: disputeHold,
+          ...(strikeCount !== undefined ? { strike_count: strikeCount, auto_suspended_infringer: autoSuspendedInfringer } : {}),
+          audit_seq: audit.seq,
+          entry_hash: audit.entry_hash,
+        },
+        200,
+      );
+    }
+
+    if (url.pathname === '/internal/admin/dispute-restore' && request.method === 'POST') {
+      const body = await readJsonObject(request, 32 * 1024).catch(() => null);
+      const targetKind = body?.target_kind as ComplianceTargetKind;
+      const targetId = typeof body?.target_id === 'string' ? body.target_id.trim() : '';
+      const caseRef = typeof body?.case_ref === 'string' && body.case_ref.trim() ? body.case_ref.trim() : '';
+      if (!VALID_COMPLIANCE_KINDS.has(targetKind) || !targetId || !caseRef) {
+        return jsonResponse({ error: 'invalid_dispute_restore_request' }, 400);
+      }
+      const existing = await complianceStore.getSuspension(targetKind, targetId, nowMs);
+      if (!existing || !existing.dispute_hold) {
+        return jsonResponse({ error: 'not_under_dispute_hold' }, 409);
+      }
+      const restored = await complianceStore.deleteSuspension(targetKind, targetId);
+      const audit = await complianceStore.appendAdminAudit({
+        action: 'dispute_restore',
+        actor: adminActor,
+        target_kind: targetKind,
+        target_id: targetId,
+        case_ref: caseRef,
+        detail: { restored, previous_reason_code: existing.reason_code },
+        occurred_at_ms: nowMs,
+      });
+      return jsonResponse({ ok: true, restored, audit_seq: audit.seq }, 200);
+    }
+
+    if (url.pathname === '/internal/admin/transparency-stats' && request.method === 'GET') {
+      const suspensions = complianceStore.listSuspensions
+        ? await complianceStore.listSuspensions(nowMs, 1000)
+        : [];
+      const reports = await complianceStore.listAbuseReports(1000);
+      const byReason: Record<string, number> = {};
+      const byAction: Record<string, number> = { takedown: 0, dispute_hold: 0, suspension: 0 };
+      const byTargetKind: Record<string, number> = {};
+      for (const s of suspensions) {
+        byReason[s.reason_code] = (byReason[s.reason_code] ?? 0) + 1;
+        byTargetKind[s.target_kind] = (byTargetKind[s.target_kind] ?? 0) + 1;
+        const act = s.dispute_hold ? 'dispute_hold' : s.takedown ? 'takedown' : 'suspension';
+        byAction[act] = (byAction[act] ?? 0) + 1;
+      }
+      const reportsByReason: Record<string, number> = {};
+      let trustedFlaggerReports = 0;
+      for (const r of reports) {
+        reportsByReason[r.reason_code] = (reportsByReason[r.reason_code] ?? 0) + 1;
+        if (r.flagger_tier === 'trusted_flagger') trustedFlaggerReports += 1;
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          generated_at_ms: nowMs,
+          active_enforcement_count: suspensions.length,
+          enforcement_by_action: byAction,
+          enforcement_by_reason: byReason,
+          enforcement_by_target_kind: byTargetKind,
+          abuse_report_count: reports.length,
+          abuse_reports_by_reason: reportsByReason,
+          trusted_flagger_report_count: trustedFlaggerReports,
+        },
+        200,
+      );
     }
 
     if (url.pathname === '/internal/admin/suspend' && request.method === 'POST') {
@@ -3903,6 +4032,9 @@ export async function dispatchDeliveryRelay(
     if (!verified.valid) {
       return jsonResponse({ error: 'invalid_abuse_report', detail: verified.reason }, 400);
     }
+    const flaggerTier = options.trustedFlaggerBuckets?.has(auth.bucket)
+      ? 'trusted_flagger' as const
+      : 'standard' as const;
     await complianceStore.putAbuseReport({
       report_id: report.body.report_id,
       envelope_id: report.body.envelope_id,
@@ -3910,16 +4042,50 @@ export async function dispatchDeliveryRelay(
       sender_did: report.body.sender_did,
       reason_code: report.body.reason_code,
       verified: verified.receiptVerified || verified.senderSignatureVerified,
+      flagger_tier: flaggerTier,
       report_json: JSON.stringify(report),
       submitted_at: nowMs,
     });
+
+    // US 18 U.S.C. § 2258A (NCMEC): automatically place a 90-day Legal Hold on CSAM reports
+    // upon actual knowledge so evidence cannot be deleted before statutory reporting.
+    let autoLegalHoldId: string | undefined;
+    if (report.body.reason_code === 'csam') {
+      autoLegalHoldId = crypto.randomUUID();
+      const csamHoldExpiry = nowMs + 90 * 24 * 60 * 60 * 1000;
+      await complianceStore.putLegalHold({
+        hold_id: autoLegalHoldId,
+        target_kind: 'envelope_id',
+        target_id: report.body.envelope_id,
+        case_ref: `AUTO-CSAM-${report.body.report_id}`,
+        created_at: nowMs,
+        expires_at: csamHoldExpiry,
+      });
+      await complianceStore.appendAdminAudit({
+        action: 'auto_csam_legal_hold',
+        actor: 'system:csam-guard',
+        target_kind: 'envelope_id',
+        target_id: report.body.envelope_id,
+        case_ref: `AUTO-CSAM-${report.body.report_id}`,
+        detail: {
+          hold_id: autoLegalHoldId,
+          report_id: report.body.report_id,
+          flagger_tier: flaggerTier,
+          expires_at: csamHoldExpiry,
+        },
+        occurred_at_ms: nowMs,
+      });
+    }
+
     await recordAccessAudit('abuse_report', report.body.envelope_id, auth.bucket);
     return jsonResponse(
       {
         ok: true,
         report_id: report.body.report_id,
+        flagger_tier: flaggerTier,
         receipt_verified: verified.receiptVerified,
         sender_signature_verified: verified.senderSignatureVerified,
+        ...(autoLegalHoldId ? { auto_legal_hold_id: autoLegalHoldId } : {}),
       },
       200,
     );
