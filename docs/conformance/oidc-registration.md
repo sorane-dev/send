@@ -113,9 +113,9 @@ accounts received the same synthetic company claim from monban's token-issue
 hook. The unlisted member was denied, the owner published the alias, and the
 owner decrypted the message delivered by the third profile.
 
-## Run the OIDF Basic RP plan
+## Run the OIDF Basic and Configuration RP plans
 
-The **OIDC Basic RP conformance** GitHub Actions workflow also runs this plan
+The **OIDC RP conformance** GitHub Actions workflow runs both plans
 on relevant pull requests and supports manual runs. It starts the pinned suite
 from [`compose.oidf.yml`](../../deploy/oidc-registration/compose.oidf.yml).
 
@@ -127,6 +127,7 @@ local suite's CA certificate for verified TLS.
 ```sh
 npm run build
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile config
 ```
 
 The driver defaults to the local Suite host `https://localhost.emobix.co.uk:8443`.
@@ -143,3 +144,11 @@ reproduced in local plan `BA3ZNh2flbj4K` after adding AuthZEN. A local Chromium 
 with Workerd and SQLite Durable Objects exercised Wallet registration, vault
 unlock, callback replay rejection, and encrypted message delivery to the
 published alias from a second browser account.
+
+Configuration RP plan `rY78tBUNvKWf3` on the same suite recorded **5 PASSED,
+1 SKIPPED** for the optional unsigned ID Token. It covered discovery, rejection
+of mismatched discovery issuer metadata before authorization, the discovered
+JWKS URI, and both signing-key rotation cases. In the two-registration rotation
+case, both callbacks bound the alias. The JWKS discovery case ends at the key
+fetch in the suite. The driver verifies Send reached the UserInfo boundary after
+ID Token verification and stops there, so that case performs no alias binding.

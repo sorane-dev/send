@@ -1,4 +1,4 @@
-name: OIDC Basic RP conformance
+name: OIDC RP conformance
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
 permissions: {}
 
 jobs:
-  basic-rp:
+  relying-party:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -38,6 +38,8 @@ jobs:
             --cacert "$RUNNER_TEMP/oidf-ca.pem" https://localhost.emobix.co.uk:8443/api/server
       - name: Run the Basic RP plan
         run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs
+      - name: Run the Configuration RP plan
+        run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs --profile config
       - name: Stop the suite
         if: always()
         run: docker compose down --volumes
