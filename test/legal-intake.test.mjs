@@ -63,3 +63,19 @@ test('legal intake pins the recipient and saves decrypted cases before acknowled
   assert.equal(row.replyTarget.did, sender.did);
   assert.equal((await collect(join(directory, 'empty.json'))).output.collected, 0);
 });
+
+test('legalIntakeSection renders configured Japanese and English intake forms and closed fallback', async () => {
+  const { legalIntakeSection } = await import('../site/legal-intake.mjs');
+  const escape = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const cfg = { recipient: 'did:jwk:test', relay: 'https://relay.example/api/delivery/v1' };
+  const jaHtml = legalIntakeSection('ja', cfg, escape);
+  const enHtml = legalIntakeSection('en', cfg, escape);
+  const closedHtml = legalIntakeSection('en', null, escape);
+
+  assert.match(jaHtml, /id="legal-intake-form"/);
+  assert.match(jaHtml, /法務フォーム/);
+  assert.match(enHtml, /Legal request form/);
+  assert.match(enHtml, /\/assets\/legal-intake\.js/);
+  assert.doesNotMatch(closedHtml, /id="legal-intake-form"/);
+});
+
