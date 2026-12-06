@@ -40,7 +40,7 @@ end-to-end encryption have separate verification paths.
 
 ## Local operator setup
 
-1. Run `npm ci` and `npm run build` using Node.js 22.
+1. Run `npm ci` and `npm run build` using the repository’s Node.js 26.
 2. Generate synthetic identities with the Send CLI. For example, use
    `npm run send:cli -- principal init --name intake --require-pqc --signing-alg ML-DSA-65`
    for the intake and the same command with a different name for the peer.
