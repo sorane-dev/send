@@ -24,7 +24,7 @@ use send_crypto::sigv4::{S3PresignConfig, presign_s3_url, sign_s3_request_with_q
 use send_relay_core::directory::{
     is_blind_alias, normalize_alias_key, verify_oid4vp_kb_jwt_strict,
 };
-use send_relay_core::ssrf::{resolve_and_validate_https_url, validate_notification_url};
+use send_relay_core::ssrf::{SsrfError, resolve_and_validate_https_url, validate_notification_url};
 use send_relay_core::store::{
     AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobOutcome,
     CHALLENGE_TTL_MS, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryThreadMessage,
@@ -91,6 +91,7 @@ pub struct RouterOptions {
     pub trust_proxy: bool,
     pub http_client: reqwest::Client,
     pub custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
+    pub custom_storage_origins: HashSet<String>,
 }
 
 impl Default for RouterOptions {
@@ -112,6 +113,7 @@ impl Default for RouterOptions {
             trust_proxy: false,
             http_client: default_http_client(),
             custom_storage_cipher: None,
+            custom_storage_origins: HashSet::new(),
         }
     }
 }
@@ -1327,9 +1329,34 @@ fn storage_bucket_summary(rec: &StorageBucketRecord) -> serde_json::Value {
     })
 }
 
+pub fn normalize_custom_storage_origin(raw: &str) -> Result<String, SsrfError> {
+    let url = validate_notification_url(raw)?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(SsrfError::InvalidUrl(
+            "custom storage endpoint must be an origin without a path, query, or fragment".into(),
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn is_valid_custom_bucket_name(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 fn s3_config_from_bucket(
     rec: &StorageBucketRecord,
     cipher: Option<&StorageCredentialCipher>,
+    allowed_origins: &HashSet<String>,
 ) -> Result<S3PresignConfig, Response> {
     let Some(cipher) = cipher else {
         return Err(err_json(
@@ -1351,8 +1378,26 @@ fn s3_config_from_bucket(
                 "storage_credentials_unavailable",
             )
         })?;
+    let origin = normalize_custom_storage_origin(&rec.endpoint).map_err(|_| {
+        err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_endpoint_not_allowed",
+        )
+    })?;
+    if !allowed_origins.contains(&origin) {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_endpoint_not_allowed",
+        ));
+    }
+    if !is_valid_custom_bucket_name(&rec.bucket) {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_profile_invalid",
+        ));
+    }
     Ok(S3PresignConfig {
-        endpoint: rec.endpoint.clone(),
+        endpoint: origin,
         region: rec.region.clone(),
         bucket: rec.bucket.clone(),
         access_key_id: credentials.access_key_id,
@@ -1386,7 +1431,11 @@ async fn resolve_s3_config(
         }
         match state.store.get_storage_bucket(owner, raw_id).await {
             Ok(Some(rec)) => {
-                let config = s3_config_from_bucket(&rec, opts.custom_storage_cipher.as_deref())?;
+                let config = s3_config_from_bucket(
+                    &rec,
+                    opts.custom_storage_cipher.as_deref(),
+                    &opts.custom_storage_origins,
+                )?;
                 return Ok((config, rec.prefix));
             }
             Ok(None) => return Err(err_json(StatusCode::NOT_FOUND, "storage_not_found")),
@@ -1396,7 +1445,11 @@ async fn resolve_s3_config(
     if let Ok(buckets) = state.store.list_storage_buckets(owner).await
         && let Some(def) = buckets.into_iter().find(|b| b.is_default)
     {
-        let config = s3_config_from_bucket(&def, opts.custom_storage_cipher.as_deref())?;
+        let config = s3_config_from_bucket(
+            &def,
+            opts.custom_storage_cipher.as_deref(),
+            &opts.custom_storage_origins,
+        )?;
         return Ok((config, def.prefix));
     }
     match &state.s3_presign {
@@ -1408,8 +1461,34 @@ async fn resolve_s3_config(
     }
 }
 
+fn is_custom_storage_endpoint(opts: &RouterOptions, s3: &S3PresignConfig) -> bool {
+    normalize_custom_storage_origin(&s3.endpoint)
+        .is_ok_and(|origin| opts.custom_storage_origins.contains(&origin))
+}
+
+async fn s3_request_client(
+    opts: &RouterOptions,
+    s3: &S3PresignConfig,
+    request_url: &str,
+) -> Result<reqwest::Client, ()> {
+    if !is_custom_storage_endpoint(opts, s3) {
+        return Ok(opts.http_client.clone());
+    }
+    let (url, addrs) = resolve_and_validate_https_url(request_url)
+        .await
+        .map_err(|_| ())?;
+    let host = url.host_str().ok_or(())?;
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, &addrs)
+        .build()
+        .map_err(|_| ())
+}
+
 async fn s3_delete_blob_best_effort(
-    client: &reqwest::Client,
+    opts: &RouterOptions,
     s3: &S3PresignConfig,
     key: &str,
     ms: u64,
@@ -1423,6 +1502,9 @@ async fn s3_delete_blob_best_effort(
         &[],
         ms,
     ) else {
+        return;
+    };
+    let Ok(client) = s3_request_client(opts, s3, &signed.url).await else {
         return;
     };
     let mut req = client.delete(signed.url);
@@ -1738,7 +1820,11 @@ async fn post_multipart_init(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
 
-    let mut s3_req = opts.http_client.post(&signed.url);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        let _ = state.store.delete_blob(&req.blob_id).await;
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.post(&signed.url);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -1934,7 +2020,10 @@ async fn post_multipart_complete(
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
 
-    let mut s3_req = opts.http_client.post(&signed.url).body(xml);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.post(&signed.url).body(xml);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -1995,7 +2084,10 @@ async fn post_multipart_abort(
     else {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "presign_failed");
     };
-    let mut s3_req = opts.http_client.delete(&signed.url);
+    let Ok(s3_client) = s3_request_client(&opts, &s3, &signed.url).await else {
+        return err_json(StatusCode::BAD_GATEWAY, "s3_endpoint_rejected");
+    };
+    let mut s3_req = s3_client.delete(&signed.url);
     for (k, v) in &signed.headers {
         s3_req = s3_req.header(k, v);
     }
@@ -2104,12 +2196,33 @@ async fn post_storage_bucket(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("bkt_{}", random_hex(8)));
     if !is_valid_storage_id(&storage_id)
-        || req.bucket.trim().is_empty()
+        || !is_valid_custom_bucket_name(req.bucket.trim())
+        || req.region.is_empty()
+        || req.region.len() > 64
+        || !req
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || req.access_key_id.trim().is_empty()
+        || req.access_key_id.len() > 256
+        || !req
+            .access_key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'=' | b'-'))
         || req.secret_access_key.trim().is_empty()
-        || validate_notification_url(&req.endpoint).is_err()
+        || req.secret_access_key.len() > 512
+        || req
+            .label
+            .as_ref()
+            .is_some_and(|label| label.is_empty() || label.len() > 120)
     {
         return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
+    }
+    let Ok(endpoint) = normalize_custom_storage_origin(&req.endpoint) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_storage_profile");
+    };
+    if !opts.custom_storage_origins.contains(&endpoint) {
+        return err_json(StatusCode::BAD_REQUEST, "storage_endpoint_not_allowed");
     }
     let Some(cipher) = opts.custom_storage_cipher.as_deref() else {
         return err_json(
@@ -2154,7 +2267,7 @@ async fn post_storage_bucket(
     let record = StorageBucketRecord {
         storage_id,
         owner: auth.bucket,
-        endpoint: req.endpoint.trim().trim_end_matches('/').to_owned(),
+        endpoint,
         region: req.region.trim().to_owned(),
         bucket: req.bucket.trim().to_owned(),
         prefix: req.prefix.take().map(|p| p.trim_matches('/').to_owned()),
@@ -2466,7 +2579,7 @@ async fn delete_fallback_blob(
                 && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
             {
                 let key = s3_key_for_blob(&blob_id, prefix.as_deref());
-                s3_delete_blob_best_effort(&opts.http_client, &s3, &key, now_ms()).await;
+                s3_delete_blob_best_effort(&opts, &s3, &key, now_ms()).await;
             }
             Json(serde_json::json!({
                 "ok": true,
@@ -3062,7 +3175,7 @@ async fn post_inbox_ack(
                     && let Ok((s3, prefix)) = resolve_s3_config(&state, &opts, &owner, None).await
                 {
                     let key = s3_key_for_blob(bid, prefix.as_deref());
-                    s3_delete_blob_best_effort(&opts.http_client, &s3, &key, ms).await;
+                    s3_delete_blob_best_effort(&opts, &s3, &key, ms).await;
                 }
             }
         }
@@ -4914,6 +5027,7 @@ mod tests {
     fn storage_router_options() -> RouterOptions {
         RouterOptions {
             custom_storage_cipher: Some(Arc::new(StorageCredentialCipher::for_tests())),
+            custom_storage_origins: ["https://s3.example.jp".into()].into_iter().collect(),
             ..RouterOptions::default()
         }
     }
@@ -4936,17 +5050,65 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
+        let allowed_origins = ["https://s3.example.jp".into()].into_iter().collect();
         assert_eq!(
-            s3_config_from_bucket(&record, None).err().unwrap().status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let cipher = StorageCredentialCipher::for_tests();
-        assert_eq!(
-            s3_config_from_bucket(&record, Some(&cipher))
+            s3_config_from_bucket(&record, None, &allowed_origins)
                 .err()
                 .unwrap()
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        let cipher = StorageCredentialCipher::for_tests();
+        assert_eq!(
+            s3_config_from_bucket(&record, Some(&cipher), &allowed_origins)
+                .err()
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn custom_storage_origins_are_exact_https_origins() {
+        assert_eq!(
+            normalize_custom_storage_origin("https://S3.Example.JP/").unwrap(),
+            "https://s3.example.jp"
+        );
+        for rejected in [
+            "http://s3.example.jp",
+            "https://s3.example.jp/path",
+            "https://s3.example.jp/?query=1",
+            "https://user@s3.example.jp/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(normalize_custom_storage_origin(rejected).is_err());
+        }
+        assert!(is_valid_custom_bucket_name("documents-2026"));
+        for rejected in ["b", "evil.example#", "../private", "Uppercase"] {
+            assert!(!is_valid_custom_bucket_name(rejected));
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_storage_server_requests_reject_private_destinations() {
+        let opts = storage_router_options();
+        let s3 = S3PresignConfig {
+            endpoint: "https://s3.example.jp".into(),
+            region: "auto".into(),
+            bucket: "documents".into(),
+            access_key_id: "AK".into(),
+            secret_access_key: "SK".into(),
+            force_path_style: true,
+        };
+        assert!(
+            s3_request_client(&opts, &s3, "https://127.0.0.1/private")
+                .await
+                .is_err()
+        );
+        assert!(
+            s3_request_client(&opts, &s3, "https://93.184.216.34/object")
+                .await
+                .is_ok()
         );
     }
 
@@ -9634,7 +9796,7 @@ mod tests {
                     serde_json::json!({
                         "storage_id": "bkt-bad",
                         "endpoint": "http://127.0.0.1:9000",
-                        "bucket": "b",
+                        "bucket": "valid-bucket",
                         "access_key_id": "ak",
                         "secret_access_key": "sk"
                     })
@@ -9644,6 +9806,29 @@ mod tests {
         )
         .await;
         assert_eq!(st_bad_prof, StatusCode::BAD_REQUEST);
+
+        let (st_unlisted, unlisted) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/delivery/v1/storage/buckets")
+                .header("authorization", format!("Bearer {tok_a}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "storage_id": "bkt-unlisted",
+                        "endpoint": "https://unlisted.example.jp",
+                        "bucket": "valid-bucket",
+                        "access_key_id": "ak",
+                        "secret_access_key": "sk"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unlisted, StatusCode::BAD_REQUEST);
+        assert_eq!(unlisted["error"], "storage_endpoint_not_allowed");
 
         // 3. Create bkt-1 (default) then bkt-2 (default switches)
         for (sid, prefix) in [("bkt-1", "/pfx1/"), ("bkt-2", "/pfx2/")] {
