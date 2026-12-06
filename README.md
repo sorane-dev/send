@@ -121,6 +121,9 @@ optional profiles independently:
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.
+- The local OIDF OpenID4VP 1.0 Final / HAIP 1.0 mdoc Verifier plan completed
+  all 7 modules with `3 PASSED` and `4 REVIEW` (screenshots submitted).
+  [Conformance results and scope](docs/conformance/openid4vc.md).
 - Local multipart tests verified 6 MiB transfers between TypeScript, Go, and
   Rust with a simulated S3 service. Android and Swift SDK tests, the Android
   debug build, the iOS Simulator build, and the Web bucket selection screen

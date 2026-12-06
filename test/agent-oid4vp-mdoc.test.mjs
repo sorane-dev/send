@@ -7,8 +7,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createPrivateKey, X509Certificate } from 'node:crypto';
+import { createPrivateKey, randomBytes, X509Certificate } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -31,6 +32,7 @@ import {
 } from '../protocol/delivery-envelope.js';
 import {
   CborTag,
+  buildOid4vpRedirectTranscript,
   buildOid4vpSessionTranscript,
   decodeMdocCborExact,
   encodeMdocCbor,
@@ -52,6 +54,7 @@ import {
   verifyProfileAuditChain,
 } from '../mcp/profile-store.js';
 import { createSendMcpHandler, verifyX5ChainWithIacaPems } from '../mcp/server.js';
+import { createVerifier } from '../deploy/oid4vp-verifier/server.mjs';
 
 function createTempDir() {
   return mkdtempSync(join(tmpdir(), 'sorane-send-oid4vp-test-'));
@@ -249,6 +252,106 @@ async function buildSignedMdocDeviceResponse({
 function decodeMdocTranscriptForFixture(bytes) {
   return decodeMdocCborExact(bytes);
 }
+
+test('OpenID4VP 1.0 redirect transcript matches Appendix B.2.6.1', async () => {
+  const cbor = await buildOid4vpRedirectTranscript(
+    'x509_san_dns:example.com',
+    'exc7gBkxjx1rdc9udRrveKvSsJIq80avlXeLHhGwqtA',
+    { kty: 'EC', crv: 'P-256', x: 'DxiH5Q4Yx3UrukE2lWCErq8N8bqC9CHLLrAwLz5BmE0', y: 'XtLM4-3h5o3HUH0MHVJV0kyq0iBlrBwlh8qEDMZ4-Pc' },
+    'https://example.com/response',
+  );
+  assert.equal(Buffer.from(cbor).toString('hex'),
+    '83f6f682714f70656e494434565048616e646f7665725820048bc053c00442af9b8eed494cefdd9d95240d254b046b11b68013722aad38ac');
+});
+
+test('HTTPS OID4VP verifier binds the mdoc presentation and wallet return to the original browser', async (t) => {
+  const dir = createTempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pki = generateTestIacaAndDsCerts(dir);
+  const tlsKey = join(dir, 'tls.key');
+  const tlsCert = join(dir, 'tls.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+    '-addext', 'subjectAltName=DNS:localhost', '-keyout', tlsKey, '-out', tlsCert,
+  ], { stdio: 'ignore' });
+  const tls = { key: readFileSync(tlsKey), cert: readFileSync(tlsCert) };
+  const admin = randomBytes(32).toString('base64url');
+  const server = createVerifier({
+    origin: 'https://localhost',
+    adminToken: admin,
+    tls,
+    signingKey: createPrivateKey({ key: pki.dsPrivateJwk, format: 'jwk' }).export({ type: 'pkcs8', format: 'pem' }),
+    signingChainPem: new X509Certificate(pki.dsCertDer).toString(),
+    iacaPem: pki.rootCertPem,
+  });
+  await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const http = (path, method, headers, body) => new Promise((resolve, reject) => {
+    const req = httpsRequest({
+      hostname: '127.0.0.1', servername: 'localhost', port: server.address().port,
+      path, method, headers, ca: tls.cert,
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ code: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() });
+      } catch (err) { reject(err); }
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+  assert.equal((await http('/sessions', 'POST')).code, 401);
+  const started = await http('/sessions', 'POST', { authorization: `Bearer ${admin}` });
+  assert.equal(started.code, 201);
+  const cookie = started.headers['set-cookie'][0].split(';')[0];
+  const session = JSON.parse(started.body);
+  const requestUri = new URL(new URL(session.authorization_request).searchParams.get('request_uri'));
+  const formType = { 'content-type': 'application/x-www-form-urlencoded' };
+  const requested = await http(requestUri.pathname, 'POST', formType, 'wallet_nonce=first');
+  const repeated = await http(requestUri.pathname, 'POST', formType, 'wallet_nonce=second');
+  assert.equal(requested.code, 200);
+  assert.equal(repeated.code, 200);
+  const jarBody = (jwt) => JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
+  const jar = jarBody(requested.body);
+  assert.equal(jar.wallet_nonce, 'first');
+  assert.equal(jarBody(repeated.body).wallet_nonce, 'second');
+  assert.equal(jarBody(repeated.body).nonce, jar.nonce);
+
+  const recipientKey = jar.client_metadata.jwks.keys[0];
+  const responsePath = new URL(jar.response_uri).pathname;
+  const device = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const devicePublicJwk = await crypto.subtle.exportKey('jwk', device.publicKey);
+  const devicePrivateJwk = await crypto.subtle.exportKey('jwk', device.privateKey);
+  const cbor = await buildSignedMdocDeviceResponse({
+    docType: 'org.iso.18013.5.1.mDL',
+    namespace: 'org.iso.18013.5.1',
+    disclosedClaims: { family_name: 'Synthetic' },
+    issuerPrivateJwk: pki.dsPrivateJwk,
+    x5chainDer: [pki.dsCertDer],
+    devicePrivateJwk, devicePublicJwk,
+    sessionTranscriptCbor: await buildOid4vpRedirectTranscript(jar.client_id, jar.nonce, recipientKey, jar.response_uri),
+    validFrom: new Date(Date.now() - 60_000).toISOString(),
+    validUntil: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const form = async (state) => new URLSearchParams({
+    response: await encryptJweCompactEcdhEs(recipientKey, Buffer.from(JSON.stringify({
+      state, vp_token: { mdl: [base64UrlEncode(cbor)] },
+    }))),
+  }).toString();
+  assert.equal((await http(responsePath, 'POST', formType, await form('wrong state'))).code, 400);
+  const correctForm = await form(jar.state);
+  const responses = await Promise.all([
+    http(responsePath, 'POST', formType, correctForm), http(responsePath, 'POST', formType, correctForm),
+  ]);
+  assert.deepEqual(responses.map((res) => res.code).sort(), [200, 400]);
+  const callback = new URL(JSON.parse(responses.find((res) => res.code === 200).body).redirect_uri);
+  const result = new URL(session.result_uri).pathname;
+  assert.match((await http(result, 'GET', { cookie })).body, /Waiting for wallet return/);
+  assert.equal((await http(callback.pathname + callback.search)).code, 403);
+  assert.equal((await http(callback.pathname + callback.search, 'GET', { cookie })).code, 303);
+  assert.equal((await http(callback.pathname + callback.search, 'GET', { cookie })).code, 400);
+  assert.match((await http(result, 'GET', { cookie })).body, /Presentation verified/);
+});
 
 test('DCQL statutory guard, monotonic re-delegation attenuation, and Holder triage', async () => {
   const dcqlMyNum = JSON.stringify({

@@ -64,3 +64,47 @@ SessionTranscript = [
    3. **Send** タブの **OID4VP Credential Request** から `Self`（または相手端末）宛てに `Send OID4VP Request` を送信する。
    4. **Inbox** タブで `oid4vp.request` の **Present Credential** を押し、Multipaz Wallet で提示を承認する。
    5. 返却された `oid4vp.response` に対して **Verify mdoc** を実行し、PKIX・`SessionTranscript`・`DeviceAuth` 検証結果と抽出クレームを確認する。
+
+## 5. OID4VP 1.0 Final / HAIP 1.0 の HTTPS Verifier
+
+[`deploy/oid4vp-verifier/server.mjs`](../../deploy/oid4vp-verifier/server.mjs) は mDL ひとつの `family_name` を要求する単体の Node.js HTTPS サービスです。CA 発行の Reader 証明書を使った `x509_hash` 署名付き Request Object を GET/POST で配信し、`direct_post.jwt` で受け取った mdoc を既存の暗号検証器で検証します。IACA と失効リスト取得先は起動時の設定で指定します。
+
+| 設定 | 内容 |
+| --- | --- |
+| `OID4VP_ORIGIN` | Wallet から到達できる公開 HTTPS オリジン |
+| `OID4VP_TLS_KEY`, `OID4VP_TLS_CERT` | HTTPS サーバーの鍵と証明書チェーンの PEM ファイル |
+| `OID4VP_SIGNING_KEY`, `OID4VP_SIGNING_CHAIN` | ES256 の Reader 鍵と、リーフを先頭にした信頼アンカーを含まない PEM チェーン |
+| `OID4VP_IACA_ROOTS` | mdoc を発行する IACA の信頼アンカー PEM ファイル |
+| `OID4VP_STATUS_ORIGINS` | 検証時に取得してよいステータス配信先の HTTPS オリジンをカンマ区切りで指定 |
+| `OID4VP_STATUS_TLS_CA` | ローカル試験用のステータス配信 TLS CA PEM ファイル。通常はシステム既定の信頼設定を使用 |
+| `OID4VP_ADMIN_TOKEN` | セッションを作成する呼び出し元の管理トークン |
+| `BIND_HOST`, `PORT` | listen アドレス。既定値は `127.0.0.1:8793` |
+
+```sh
+npm ci
+npm run build
+node deploy/oid4vp-verifier/server.mjs
+```
+
+アプリ側で利用者を認証した後、管理トークンで `POST /sessions` を呼び、レスポンスの Secure Cookie を開始ブラウザーに渡します。応答の `authorization_request` で Wallet を起動し、認証済みの提示から返された `redirect_uri` に同じブラウザーで戻ります。戻り先で Cookie と一度限りの `response_code` を照合してから結果が確定します。結果画面は検証の成否のみを表示します。セッションはプロセスメモリに5分間保持するため、複数インスタンスから利用する場合は同一インスタンスへのルーティングまたは共有セッション実装が必要です。
+
+### OIDF suite での再現
+
+1. ローカルの OIDF suite で `oid4vp-1final-verifier-haip-test-plan` を作成し、`credential_format=iso_mdl`、`response_mode=direct_post.jwt` を選びます。Verifier の Reader CA を test plan の Request Object trust anchor に設定します。
+2. Suite の `/mdoc-iaca-root.pem` を Verifier 側の `OID4VP_IACA_ROOTS` に設定し、suite の HTTPS オリジンを `OID4VP_STATUS_ORIGINS` に追加します。ローカル suite の TLS 証明書にはそのホスト名を含めます。
+3. モジュールごとに新しい Verifier セッションを開始します。Suite が `WAITING` になったら、エクスポートされた `authorization_endpoint` に `authorization_request` を渡します。
+4. 正常系では Wallet の戻り先を開始ブラウザーで開いて検証結果を表示し、スクリーンショットをアップロードします。拒否系では `response_uri` の HTTP 400 と suite のログを確認します。
+
+まとめて再実行するには、ローカル suite 5.3.5 を `https://localhost.emobix.co.uk:8443` で起動し、以下を揃えます。
+
+- 一時ディレクトリに suite 開発用 HTTPS 証明書を `suite.pem` として置きます。証明書の SAN には `localhost.emobix.co.uk` を含めます。
+- Suite 付属の `scripts/generate-vp-test-cert.py --hostname host.docker.internal --output <dir>/reader.json --ca-output <dir>/ca.pem` で合成 Reader 鍵と CA を生成します。
+- 同じディレクトリに Verifier の一時 HTTPS 証明書と鍵を `https.pem`、`https.key` として置きます。RSA の TLS 証明書を使い、SAN に `host.docker.internal` と `localhost` を含めます。Suite コンテナから `host.docker.internal:8793` へ到達できるようにします。
+- Playwright のモジュールを指定して次のコマンドを実行します。Chrome が結果画面を撮影し、画像をローカル suite に添付します。
+
+```sh
+PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs \
+  node deploy/oid4vp-verifier/test-oidf-local.mjs /path/to/fixture-dir
+```
+
+2026-12-06 のローカル suite 5.3.5 (`246b2c1`、plan `rJO8gh0wi2P8v`) では該当7モジュールすべてが `FINISHED`。不正 transcript、失効ステータス、失効識別子の3件が `PASSED`、正常系4件はスクリーンショットを添付して `REVIEW`。FAILURE/WARNING は0件でした。使用した資格情報は suite の合成 mDL です。

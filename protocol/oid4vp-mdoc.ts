@@ -49,6 +49,7 @@ export interface VerifiedMdocDocument {
   device_key_jwk: JsonWebKey | null;
   valid_from: string | null;
   valid_until: string | null;
+  status?: unknown;
 }
 
 export interface Oid4vpVerifierSession {
@@ -489,6 +490,7 @@ const OID_EC_PUBLIC_KEY = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x
 const OID_SECP256R1 = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
 const OID_BASIC_CONSTRAINTS = new Uint8Array([0x55, 0x1d, 0x13]);
 const OID_KEY_USAGE = new Uint8Array([0x55, 0x1d, 0x0f]);
+const OID_SUBJECT_KEY_IDENTIFIER = new Uint8Array([0x55, 0x1d, 0x0e]);
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -594,6 +596,7 @@ interface ParsedX509Cert {
   p256Jwk: JsonWebKey | null;
   isCa: boolean;
   keyCertSign: boolean | null;
+  subjectKeyIdentifier?: Uint8Array;
 }
 
 function parseX509Der(der: Uint8Array): ParsedX509Cert {
@@ -646,6 +649,7 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
 
   let isCa = false;
   let keyCertSign: boolean | null = null;
+  let subjectKeyIdentifier: Uint8Array | undefined;
   while (pos < tbs.value.length) {
     const field = readDerTlv(tbs.value, pos);
     pos = field.next;
@@ -672,6 +676,8 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
           if (kuBits.value.length >= 2) {
             keyCertSign = (kuBits.value[1] & 0x04) !== 0;
           }
+        } else if (bytesEqual(oid.value, OID_SUBJECT_KEY_IDENTIFIER)) {
+          subjectKeyIdentifier = expectDerTlv(octets.value, 0, 0x04).value;
         }
       }
     }
@@ -689,7 +695,13 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
     p256Jwk,
     isCa,
     keyCertSign,
+    subjectKeyIdentifier,
   };
+}
+
+export function mdocAuthorityKeyIdentifier(certDer: Uint8Array): string | undefined {
+  const ski = parseX509Der(certDer).subjectKeyIdentifier;
+  return ski && base64UrlEncode(ski);
 }
 
 async function verifyX509Signature(child: ParsedX509Cert, parent: ParsedX509Cert): Promise<boolean> {
@@ -784,7 +796,22 @@ export async function buildOid4vpSessionTranscript(
   jwkThumbprint: string | null,
   origin: string,
 ): Promise<Uint8Array> {
-  const handoverInfo = encodeMdocCbor([clientId, nonce, jwkThumbprint ?? null, origin]);
+  return hashOid4vpHandover([clientId, nonce, jwkThumbprint, origin]);
+}
+
+/** OpenID4VP 1.0 Appendix B.2.6.1, invocation via redirects. */
+export async function buildOid4vpRedirectTranscript(
+  clientId: string,
+  nonce: string,
+  encryptionKey: JsonWebKey,
+  responseUri: string,
+): Promise<Uint8Array> {
+  const thumbprint = base64UrlDecode(await jwkThumbprintSha256(encryptionKey));
+  return hashOid4vpHandover([clientId, nonce, thumbprint, responseUri]);
+}
+
+async function hashOid4vpHandover(info: unknown[]): Promise<Uint8Array> {
+  const handoverInfo = encodeMdocCbor(info);
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(handoverInfo)));
   return encodeMdocCbor([null, null, ['OpenID4VPHandover', hash]]);
 }
@@ -866,6 +893,29 @@ async function verifyCoseSign1Array(
   return { payload: payloadBytes, unprotected: asMap(unprot, 'COSE_Sign1 unprotected') };
 }
 
+/** Authenticate a status CWT against the mdoc's IACA before reading its claims. */
+export async function verifyMdocStatusCwt(
+  cwt: Uint8Array,
+  contentType: string,
+  iaca: Uint8Array,
+  nowSec: number,
+): Promise<Map<unknown, unknown>> {
+  const cose = decodeMdocCborExact(cwt);
+  const arr = unwrapTag(cose, 18);
+  if (!Array.isArray(arr) || !(arr[0] instanceof Uint8Array)) throw new Error('Invalid status CWT');
+  const headers = asMap(decodeMdocCborExact(arr[0]), 'status CWT protected');
+  const type = headers.get(16);
+  if (type !== contentType && !(contentType === 'application/statuslist+cwt' && type === 279)) {
+    throw new Error('Wrong status CWT content type');
+  }
+  const x5 = headers.get(33);
+  const certs = Array.isArray(x5) ? x5 : [x5];
+  if (!certs.every((cert) => cert instanceof Uint8Array)) throw new Error('Invalid status CWT chain');
+  const jwk = await verifyX5chainAndExtractLeafP256Jwk(certs, [iaca], nowSec);
+  const { payload } = await verifyCoseSign1Array(cose, null, jwk);
+  return asMap(decodeMdocCborExact(payload), 'status CWT claims');
+}
+
 export function extractX5chainFromDeviceResponse(deviceResponseCbor: Uint8Array): Uint8Array[][] {
   const root = asMap(decodeMdocCborExact(deviceResponseCbor), 'DeviceResponse');
   const docs = root.get('documents');
@@ -934,13 +984,13 @@ export async function verifyMdocDeviceResponse(
     }
 
     const valueDigests = asMap(msoMap.get('valueDigests'), 'MSO valueDigests');
-    const claims: Record<string, Record<string, unknown>> = {};
+    const claims = new Map<string, Record<string, unknown>>();
     const nameSpaces = issuerSigned.get('nameSpaces');
     if (nameSpaces instanceof Map) {
       for (const [ns, items] of nameSpaces.entries()) {
         if (typeof ns !== 'string' || !Array.isArray(items)) continue;
         const nsDigests = asMap(valueDigests.get(ns), `MSO digests for ${ns}`);
-        const nsClaims: Record<string, unknown> = {};
+        const nsClaims = new Map<string, unknown>();
         for (const taggedItem of items) {
           const itemBytes = unwrapTag(taggedItem, 24);
           if (!(itemBytes instanceof Uint8Array)) throw new Error('IssuerSignedItem must be Tag 24 bstr');
@@ -959,12 +1009,12 @@ export async function verifyMdocDeviceResponse(
           ) {
             throw new Error(`IssuerSignedItem digest mismatch for ${ns}:${String(elemId)}`);
           }
-          if (Object.prototype.hasOwnProperty.call(nsClaims, elemId)) {
+          if (nsClaims.has(elemId)) {
             throw new Error(`Duplicate IssuerSignedItem elementIdentifier: ${ns}:${elemId}`);
           }
-          nsClaims[elemId] = itemMap.get('elementValue');
+          nsClaims.set(elemId, itemMap.get('elementValue'));
         }
-        claims[ns] = nsClaims;
+        claims.set(ns, Object.fromEntries(nsClaims));
       }
     }
 
@@ -995,11 +1045,12 @@ export async function verifyMdocDeviceResponse(
 
     verifiedDocs.push({
       doc_type: docType,
-      claims,
+      claims: Object.fromEntries(claims),
       issuer_cert_chain_der: certChain,
       device_key_jwk: deviceKeyJwk,
       valid_from: validityMap ? readDate(validityMap.get('validFrom')) : null,
       valid_until: validityMap ? readDate(validityMap.get('validUntil')) : null,
+      ...(msoMap.has('status') ? { status: msoMap.get('status') } : {}),
     });
   }
 
