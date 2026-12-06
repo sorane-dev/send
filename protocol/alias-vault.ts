@@ -184,12 +184,13 @@ export async function resolveAliasWithVaultCache(
     return { ...existingPinned, fromCache: true };
   }
 
+  const nowMs = options.nowMs ? options.nowMs() : Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
   const fetchImpl = options.fetchImpl ?? fetch;
   const relayUrls = (options.relayUrls && options.relayUrls.length > 0)
     ? options.relayUrls
     : ['/api/delivery/v1'];
-  const nowMs = options.nowMs ? options.nowMs() : Date.now();
-  const nowSec = Math.floor(nowMs / 1000);
 
   let securityError: Error | null = null;
 
@@ -214,6 +215,9 @@ export async function resolveAliasWithVaultCache(
           successor?: KeySuccessionCert;
         };
         if (data.manifest && data.did) {
+          if (data.alias_key !== undefined && data.alias_key !== aliasKey) {
+            throw new Error(`Alias response key mismatch: expected ${aliasKey}, got ${data.alias_key}`);
+          }
           await verifySignedManifest(data.manifest, nowSec);
           if (data.manifest.subject_did !== data.did) {
             throw new Error('Alias DID does not match manifest subject_did');
@@ -241,7 +245,7 @@ export async function resolveAliasWithVaultCache(
             }
           }
           const entry: AliasVaultEntry = {
-            aliasKey: data.alias_key ?? aliasKey,
+            aliasKey,
             did: data.did,
             manifest: data.manifest,
             trustLevel: data.trust_level ?? 'self_asserted',
@@ -311,7 +315,11 @@ export async function resolveAliasWithVaultCache(
     } catch (err) {
       if (
         err instanceof Error
-        && (err.message.startsWith('TOFU ') || err.message.startsWith('Manifest '))
+        && (
+          err.message.startsWith('TOFU ')
+          || err.message.startsWith('Manifest ')
+          || err.message.startsWith('Alias response key mismatch')
+        )
       ) {
         securityError = err;
       }
