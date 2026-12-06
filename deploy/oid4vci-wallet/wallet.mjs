@@ -2,6 +2,7 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { request } from 'node:https';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { parseCredentialReusePolicy } from './reuse-policy.mjs';
 import {
   decryptJweCompactEcdhEs,
   encryptJweCompactEcdhEs,
@@ -170,6 +171,7 @@ export function createIssuanceWallet({
     if (config?.format !== 'mso_mdoc' || config.doctype !== docType ||
         !as.code_challenge_methods_supported?.includes('S256') ||
         !as.dpop_signing_alg_values_supported?.includes('ES256')) throw new Error('Unsupported issuance profile');
+    const reusePolicy = parseCredentialReusePolicy(config.credential_metadata?.credential_reuse_policy);
     const scope = requireString(config.scope, 'credential scope', 256);
     const authorization = trustedEndpoint(as.authorization_endpoint, asUrl);
     const par = trustedEndpoint(as.pushed_authorization_request_endpoint, asUrl);
@@ -262,7 +264,9 @@ export function createIssuanceWallet({
       const rsNonce = responseNonce(nonceResponse, 'dpop-nonce');
       if (rsNonce) nonces.rs = rsNonce;
       const n = ci.batch_credential_issuance?.batch_size;
-      const holderKeys = Array.from({ length: Number.isSafeInteger(n) && n > 1 ? 2 : 1 }, signingKey);
+      const holderKeys = Array.from({
+        length: reusePolicy?.batchSize ?? (Number.isSafeInteger(n) && n > 1 ? 2 : 1),
+      }, signingKey);
       const types = config.proof_types_supported;
       const jwt = types?.jwt?.proof_signing_alg_values_supported?.includes('ES256');
       const standalone = types?.attestation?.proof_signing_alg_values_supported?.includes('ES256');
@@ -343,7 +347,10 @@ export function createIssuanceWallet({
         boundKeys.delete(thumbprint);
         verified.push({ credential: record.credential, holderKey: holder.export({ type: 'pkcs8', format: 'pem' }) });
       }
-      await save({ issuer, configurationId, docType, receivedAt: now(), credentials: verified });
+      await save({
+        issuer, configurationId, docType, receivedAt: now(), credentials: verified,
+        ...(reusePolicy && { reusePolicy }),
+      });
       if (notificationId !== undefined && notification) {
         const id = requireString(notificationId, 'notification ID', 1024);
         const result = await dpopRequest(notification, posted(JSON.stringify({

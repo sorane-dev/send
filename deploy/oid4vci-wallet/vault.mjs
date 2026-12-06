@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import { lstat, open, link, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -9,7 +9,27 @@ export async function openIssuanceVault(directory, key) {
   const stat = await lstat(directory);
   if (!stat.isDirectory() || (stat.mode & 0o077)) throw new Error('Wallet vault directory must be private');
   if (!(key instanceof Uint8Array) || key.length !== 32) throw new Error('Expected a 32-byte vault key');
+  const useMarker = (credential) => join(directory, '.used-' + createHmac('sha256', key)
+    .update('send-wallet-once-only-v1\0').update(credential).digest('base64url'));
   return {
+    async isUsed(credential) {
+      try {
+        await lstat(useMarker(credential));
+        return true;
+      } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      }
+    },
+    async reserveOnce(credential) {
+      const handle = await open(useMarker(credential), 'wx', 0o600).catch((error) => {
+        if (error.code === 'EEXIST') throw new Error('Credential was already reserved for presentation');
+        throw error;
+      });
+      try { await handle.sync(); } finally { await handle.close(); }
+      const parent = await open(directory, 'r');
+      try { await parent.sync(); } finally { await parent.close(); }
+    },
     async save(record) {
       const id = randomBytes(24).toString('base64url');
       const iv = randomBytes(12);

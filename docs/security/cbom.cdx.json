@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:493548bf-bf20-509c-9e50-02f6d4592420",
+  "serialNumber": "urn:uuid:1b7e2d95-c1d8-520f-8711-cff09bda3ce7",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -114,6 +114,41 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:bbs-bls12-381-sha256",
+      "name": "BBS-BLS12-381-SHA-256",
+      "description": "W3C bbs-2023 signatures and randomized selective disclosure proofs for the synthetic age CLI.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "BBS-BLS12381-SHA-256",
+          "curve": "BLS12-381",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ]
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "deploy/bbs-age/age.mjs",
+            "symbol": "issueSyntheticBbsAge"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "W3C-CRD-vc-di-bbs"
         }
       ]
     },
@@ -2425,6 +2460,7 @@
     {
       "ref": "pkg:github/sorane-dev/send@0.1.0",
       "dependsOn": [
+        "crypto:alg:bbs-bls12-381-sha256",
         "crypto:proto:aws-sigv4",
         "crypto:proto:chunked-streaming-aead-v1",
         "crypto:proto:cose-sign-then-encrypt-v2",
