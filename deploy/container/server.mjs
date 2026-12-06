@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Zero-dependency Node.js 22 container server for Distributed Document Delivery v2
+// Zero-dependency Node.js 26 container server for Distributed Document Delivery v2
 // (Cloud Run, AWS ECS/Fargate, Azure Container Apps, OCI, Sakura, or on-prem Docker).
 // Supports immutable stateless KVS mode (Firestore + S3/GCS ObjectStore) and local node:sqlite dev mode.
 

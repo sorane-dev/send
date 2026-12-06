@@ -48,7 +48,6 @@ KVS・Immutable 化とあわせて解消すべき現行実装の課題を整理�
   - `delivery_envelopes` の主キーが `envelope_id` 単独で、CC 封筒を同一リレー上の複数バケットへ投入した場合に衝突する潜在問題（DO 版はバケット別シャードのため衝突しない）。
   - リクエスト URL が `http://` 固定でリバースプロキシ配下の `X-Forwarded-Proto: https` を無視し、SD-JWT `aud` 既定値が不一致になる。
   - `SIGTERM` / `SIGINT` による Graceful Shutdown の欠如。
-  - `Dockerfile` が `node:25-alpine` かつ builder で Firebase 依存も含めて `npm ci` している（`package.json` は `node: "22"`）。
 - **Rust コンテナ（[`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs) / [`Dockerfile`](../../deploy/rust/Dockerfile)）**:
   - `ack_blob_recipient` / `delete_blob` が `blob_meta` のみ削除し `blob_data` を消し忘れている。
   - `oid4vp_nonces` が `purge_expired` で削除されず無限増加する。
@@ -73,7 +72,7 @@ KVS・Immutable 化とあわせて解消すべき現行実装の課題を整理�
    - マルチインスタンス環境での正規の着信通知は **Web Push / CloudEvents Webhook + `GET /inbox` ポーリング** とする。
    - `GET /inbox/stream`（SSE / WebSocket）および `POST /inbox/ephemeral` は、Pub/Sub バックエンド未設定時は「同一インスタンス接続中クライアントへのベストエフォート配信」と明示し、クラスタ横断のリアルタイム／WebRTC シグナリングが必要な配備のみオプションの Pub/Sub（Valkey / Redis 等）を有効化する。
 6. **ダイジェスト固定された最小コンテナイメージ**:
-   - Node コンテナ（[`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)）: `@sha256:` ダイジェスト固定の `node:25-alpine`（`USER node`、ランタイム npm 依存ゼロ、`package.json` の Node 22+ 基準に準拠）。
+   - Node コンテナ（[`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)）: `@sha256:` ダイジェスト固定の `node:26-alpine`（`USER node`、ランタイム npm 依存ゼロ、`package.json` の Node 26 LTS 基準に準拠）。
    - Rust コンテナ（[`deploy/rust/Dockerfile`](../../deploy/rust/Dockerfile)）: `@sha256:` ダイジェスト固定の `debian:bookworm-slim`（`USER send`・`rustls`・`ca-certificates`）。distroless / scratch 静的ビルドは TEE 配備時の任意強化プロファイルとして位置づける。
 
 ---
@@ -186,7 +185,7 @@ DynamoDB（1 アイテム 400 KB 上限）や OCI NoSQL（512 KB 上限）でも
 ## 6. クラウド別展開設計（優先順位順）
 
 ### 6.1 Phase 1（リファレンス実装）: Google Cloud
-- **Compute**: Cloud Run（`min-instances=0`、`--read-only`、Node `node:25-alpine` + Rust `debian:bookworm-slim` 双方で検証・`@sha256:` ダイジェスト配備）。
+- **Compute**: Cloud Run（`min-instances=0`、`--read-only`、Node `node:26-alpine` + Rust `debian:bookworm-slim` 双方で検証・`@sha256:` ダイジェスト配備）。
 - **KVS**: **Cloud Firestore（Native Mode）** — 単一コレクション `sdd_kv` を使用。
   - ドキュメント ID: `${encodeKey(pk)}__${encodeKey(sk)}`（Firestore のドキュメント ID 制約 `/` 禁止・1500 byte 制限を満たすよう base64url 化、長大キーはハッシュ接尾辞）。
   - フィールド: `{ pk: string, sk: string, rev: int64, val: string, expireAt?: Timestamp }`。

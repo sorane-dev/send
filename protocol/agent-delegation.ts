@@ -2,7 +2,7 @@
 // Profile E: AI Agent Delegation (AgentDelegationCredential), Human-in-the-Loop
 // ApprovalAttestation, Envelope ActorClaim verification, and Tamper-Evident
 // Audit Log Hash Chain (OrgOpenAuditEntry v2).
-// Runtime-neutral: compatible with Cloudflare Workers, Node.js 22, and Browsers.
+// Runtime-neutral: compatible with Cloudflare Workers, Node.js 26, and Browsers.
 
 import {
   ALL_DELEGATION_SCOPES,

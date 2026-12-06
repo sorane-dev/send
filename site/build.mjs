@@ -134,7 +134,7 @@ const guide = page('開発者ガイド | soraneSend', '合成データで sorane
   <main id="main" class="shell">
     <header class="doc-head">
       <h1>開発者ガイド</h1>
-      <p>Node.js 22 でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。外部プロジェクトでの組み込み評価（3 層 DID・Social Graph・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP・Profile E 委任）は <a href="/developers/phase4/">統合ガイド</a> を参照してください。</p>
+      <p>Node.js 26 LTS でローカルリレーを起動し、合成文書を送信して受領確認まで実行します。外部プロジェクトでの組み込み評価（3 層 DID・Social Graph・S3 Presign/Pull・WebSocket/WebRTC・OID4VCI/OID4VP・Profile E 委任）は <a href="/developers/phase4/">統合ガイド</a> を参照してください。</p>
     </header>
     <div class="doc">
       ${evaluationNotice}
@@ -445,7 +445,7 @@ const guideEn = english('Developer Guide | soraneSend', 'Run a local relay and s
   <main id="main" class="shell">
     <header class="doc-head"><h1>Developer Guide</h1><p>Send a synthetic document through a local relay and verify receipt.</p>${noticeEn}</header>
     <div class="doc">
-      <section><h2>Start a relay</h2><p>Use Node.js 22.</p><pre><code>git clone ${repository}.git
+      <section><h2>Start a relay</h2><p>Use Node.js 26 LTS.</p><pre><code>git clone ${repository}.git
 cd send
 npm ci
 npm run build

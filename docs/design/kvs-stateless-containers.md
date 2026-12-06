@@ -46,7 +46,6 @@ Cloudflare deployments achieve serverless persistence without a standing RDB via
   - `delivery_envelopes` uses `envelope_id` alone as primary key, risking collisions if a CC envelope is submitted to multiple recipient buckets on the same relay (DO shards per bucket so it does not collide).
   - Hardcodes `http://${host}` and ignores `X-Forwarded-Proto: https`, breaking default `vcAudience` (`url.origin`) behind TLS-terminating proxies.
   - Missing `SIGTERM`/`SIGINT` graceful shutdown.
-  - `Dockerfile` pins `node:25-alpine` while `package.json` declares `node: "22"`, and the builder stage installs Firebase dependencies unused by the container.
 - **Rust container ([`crates/send-relay-bin/`](../../crates/send-relay-bin/src/main.rs), [`Dockerfile`](../../deploy/rust/Dockerfile))**:
   - `ack_blob_recipient` and `delete_blob` delete `blob_meta` without deleting the corresponding `blob_data` row.
   - `oid4vp_nonces` is never purged in `purge_expired`.
@@ -71,7 +70,7 @@ Every cloud container deployment (Node and Rust) conforms to this contract. Loca
    - Cluster-wide notifications rely on **Web Push / CloudEvents Webhook + `GET /inbox` polling**.
    - `GET /inbox/stream` (SSE / WebSocket) and `POST /inbox/ephemeral` default to best-effort intra-instance fanout; cross-instance live streaming and WebRTC signaling are enabled only when an optional Pub/Sub backend (e.g., Valkey / Redis) is configured.
 6. **Minimal Digest-Pinned Container Images**:
-   - Node container ([`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)): digest-pinned `node:25-alpine` (`USER node`, zero runtime npm dependencies; compatible with `package.json` Node 22+ baseline).
+   - Node container ([`deploy/container/Dockerfile`](../../deploy/container/Dockerfile)): digest-pinned `node:26-alpine` (`USER node`, zero runtime npm dependencies; aligned with the `package.json` Node 26 LTS baseline).
    - Rust container ([`deploy/rust/Dockerfile`](../../deploy/rust/Dockerfile)): digest-pinned `debian:bookworm-slim` (`USER send`, `rustls`, `ca-certificates`); distroless/scratch static builds remain an optional hardening profile for TEE deployments.
 
 ---
@@ -169,7 +168,7 @@ To keep the protocol's one-shot COSE ceiling (`512 KiB` binary / `700 KiB` `sdd1
 ## 6. Five-Cloud Rollout Plan (In Priority Order)
 
 ### 6.1 Phase 1 (Reference Implementation): Google Cloud
-- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node `node:25-alpine` and Rust `debian:bookworm-slim` verified, deployed by immutable `@sha256:` image digest).
+- **Compute**: Cloud Run (`min-instances=0`, `--read-only`, both Node `node:26-alpine` and Rust `debian:bookworm-slim` verified, deployed by immutable `@sha256:` image digest).
 - **KVS**: **Cloud Firestore (Native Mode)** using a single collection `sdd_kv`.
   - Document ID: `${encodeKey(pk)}__${encodeKey(sk)}`.
   - Fields: `{ pk, sk, rev, val, expireAt? }`.
