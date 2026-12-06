@@ -73,18 +73,34 @@ async function verifyJwtWithKeys(
   kid: string | undefined,
   keys: JwkKeyEntry[],
 ): Promise<boolean> {
-  if (alg !== 'ES256' && alg !== 'RS256') {
+  if (alg !== 'ES256' && alg !== 'RS256' && alg !== 'ML-DSA-65') {
     throw new Error(`Unsupported VC alg: ${String(alg)}`);
   }
   const candidates = keys.filter((k) => {
     if (kid && k.kid && k.kid !== kid) return false;
     if (alg === 'ES256') return k.kty === 'EC' && k.crv === 'P-256';
+    if (alg === 'ML-DSA-65') return k.kty === 'AKP' && k.alg === 'ML-DSA-65';
     return k.kty === 'RSA';
   });
   if (candidates.length === 0) return false;
 
-  const dataBytes = toArrayBuffer(new TextEncoder().encode(signingInput));
-  const sigBytes = toArrayBuffer(base64UrlDecodeBytes(signatureB64));
+  const dataU8 = new TextEncoder().encode(signingInput);
+  const sigU8 = base64UrlDecodeBytes(signatureB64);
+  if (alg === 'ML-DSA-65') {
+    const { canonicalPublicMlDsaJwk, verifyMlDsa65 } = await import('../protocol/ml-dsa.js');
+    for (const jwk of candidates) {
+      try {
+        const pub = canonicalPublicMlDsaJwk(jwk as { kty?: unknown; alg?: unknown; pub?: unknown });
+        if (await verifyMlDsa65(dataU8, sigU8, pub)) return true;
+      } catch {
+        // Try next candidate key
+      }
+    }
+    return false;
+  }
+
+  const dataBytes = toArrayBuffer(dataU8);
+  const sigBytes = toArrayBuffer(sigU8);
 
   for (const jwk of candidates) {
     try {
@@ -481,11 +497,13 @@ async function verifyBoundSdJwt(
   }
   validateTimeClaims(claims, nowSec);
 
-  const cnf = claims.cnf as { jwk?: { kty?: string; crv?: string; x?: string; y?: string } } | undefined;
+  const cnf = claims.cnf as { jwk?: { kty?: string; crv?: string; x?: string; y?: string; alg?: string; pub?: string } } | undefined;
   if (!cnf?.jwk) {
     throw new Error('SD-JWT missing holder-binding cnf.jwk');
   }
-  const holderJwk = canonicalPublicP256Jwk(cnf.jwk);
+  const holderJwk = cnf.jwk.kty === 'AKP'
+    ? (await import('../protocol/ml-dsa.js')).canonicalPublicMlDsaJwk(cnf.jwk)
+    : canonicalPublicP256Jwk(cnf.jwk);
   if (holder) {
     const holderDid = didJwkFromPublicJwk(holderJwk);
     if (holderDid !== holder.expectedHolderDid) {
@@ -568,7 +586,7 @@ async function verifyBoundSdJwt(
     if (kbHeader.typ !== 'kb+jwt') {
       throw new Error('SD-JWT key-binding JWT must have typ kb+jwt');
     }
-    if (kbHeader.alg !== 'ES256') {
+    if (kbHeader.alg !== 'ES256' && kbHeader.alg !== 'ML-DSA-65') {
       throw new Error(`Unsupported key-binding alg: ${String(kbHeader.alg)}`);
     }
     const kbClaims = decodeJsonBase64Url<Record<string, unknown>>(kbParts[1]);

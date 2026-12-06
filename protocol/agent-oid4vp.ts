@@ -8,6 +8,14 @@
 
 import { base64UrlDecode, base64UrlEncode, toArrayBuffer } from './cose-envelope.js';
 import { canonicalPublicP256Jwk, publicJwkFromDidJwk, type P256PublicJwk } from './delivery-verify.js';
+import {
+  SIGNING_ALG_ML_DSA_65,
+  canonicalPublicMlDsaJwk,
+  signMlDsa65,
+  verifyMlDsa65,
+  type MlDsaPrivateJwk,
+  type MlDsaPublicJwk,
+} from './ml-dsa.js';
 import type { DelegationConstraints } from './agent-delegation.js';
 import {
   buildOid4vpSessionTranscript,
@@ -119,8 +127,8 @@ export async function computeP256JwkThumbprint(jwk: JsonWebKey): Promise<string>
  * Signs an OpenID4VP Request Object JWT (JAR: `typ = oauth-authz-req+jwt`) with ES256.
  */
 export async function signOid4vpRequestJwt(params: {
-  signerPrivateJwk: P256PublicJwk & { d: string };
-  signerPublicJwk: P256PublicJwk;
+  signerPrivateJwk: (P256PublicJwk & { d: string }) | MlDsaPrivateJwk;
+  signerPublicJwk: P256PublicJwk | MlDsaPublicJwk;
   clientId: string;
   nonce: string;
   dcqlQueryJson: string;
@@ -130,10 +138,13 @@ export async function signOid4vpRequestJwt(params: {
   expSec: number;
 }): Promise<string> {
   const dcqlVal = JSON.parse(params.dcqlQueryJson);
+  const isMlDsa = params.signerPrivateJwk.kty === 'AKP' && params.signerPrivateJwk.alg === SIGNING_ALG_ML_DSA_65;
   const header = {
-    alg: 'ES256',
+    alg: isMlDsa ? SIGNING_ALG_ML_DSA_65 : 'ES256',
     typ: 'oauth-authz-req+jwt',
-    jwk: canonicalPublicP256Jwk(params.signerPublicJwk),
+    jwk: isMlDsa
+      ? canonicalPublicMlDsaJwk(params.signerPublicJwk as MlDsaPublicJwk)
+      : canonicalPublicP256Jwk(params.signerPublicJwk as P256PublicJwk),
   };
   const claims: Record<string, unknown> = {
     iss: params.clientId,
@@ -155,16 +166,22 @@ export async function signOid4vpRequestJwt(params: {
   const hB64 = base64UrlEncode(TE.encode(JSON.stringify(header)));
   const pB64 = base64UrlEncode(TE.encode(JSON.stringify(claims)));
   const signingInput = `${hB64}.${pB64}`;
-  const key = await crypto.subtle.importKey(
-    'jwk',
-    { kty: 'EC', crv: 'P-256', x: params.signerPrivateJwk.x, y: params.signerPrivateJwk.y, d: params.signerPrivateJwk.d },
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign'],
-  );
-  const sig = new Uint8Array(
-    await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, toArrayBuffer(TE.encode(signingInput))),
-  );
+  let sig: Uint8Array;
+  if (isMlDsa) {
+    sig = await signMlDsa65(TE.encode(signingInput), params.signerPrivateJwk as MlDsaPrivateJwk);
+  } else {
+    const p256Priv = params.signerPrivateJwk as P256PublicJwk & { d: string };
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      { kty: 'EC', crv: 'P-256', x: p256Priv.x, y: p256Priv.y, d: p256Priv.d },
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    sig = new Uint8Array(
+      await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, toArrayBuffer(TE.encode(signingInput))),
+    );
+  }
   return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
@@ -345,7 +362,7 @@ export interface VerifiedOid4vpRequestJwt {
   nonce: string;
   dcqlQueryJson: string;
   statutoryBasis?: StatutoryBasis;
-  signerPublicJwk: P256PublicJwk;
+  signerPublicJwk: P256PublicJwk | MlDsaPublicJwk;
   iat: number;
   exp: number;
 }
@@ -360,7 +377,7 @@ export async function verifyOid4vpRequestJwt(
   options: {
     expectedClientId?: string;
     expectedNonce?: string;
-    expectedSignerPublicJwk?: P256PublicJwk;
+    expectedSignerPublicJwk?: P256PublicJwk | MlDsaPublicJwk;
     nowSec?: number;
   } = {},
 ): Promise<VerifiedOid4vpRequestJwt> {
@@ -370,9 +387,10 @@ export async function verifyOid4vpRequestJwt(
   }
   const [hB64, pB64, sB64] = parts;
   const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(hB64))) as Record<string, unknown>;
-  if (header.alg !== 'ES256') {
+  if (header.alg !== 'ES256' && header.alg !== SIGNING_ALG_ML_DSA_65) {
     throw new Error(`invalid_jar_jwt: unsupported alg ${String(header.alg)}`);
   }
+  const isMlDsa = header.alg === SIGNING_ALG_ML_DSA_65;
   if (header.typ !== 'oauth-authz-req+jwt') {
     throw new Error(`invalid_jar_jwt: invalid typ ${String(header.typ)}`);
   }
@@ -408,27 +426,38 @@ export async function verifyOid4vpRequestJwt(
       ? clientId.slice('decentralized_identifier:'.length)
       : null;
 
-  let verifyJwk: P256PublicJwk;
+  const canonicalizeJarKey = (raw: unknown): P256PublicJwk | MlDsaPublicJwk =>
+    isMlDsa
+      ? canonicalPublicMlDsaJwk(raw as { kty?: unknown; alg?: unknown; pub?: unknown })
+      : canonicalPublicP256Jwk(raw as Record<string, unknown>);
+  const sameJarKey = (a: P256PublicJwk | MlDsaPublicJwk, b: P256PublicJwk | MlDsaPublicJwk): boolean => {
+    if (a.kty !== b.kty) return false;
+    if (a.kty === 'AKP' && b.kty === 'AKP') return a.alg === b.alg && a.pub === b.pub;
+    if (a.kty === 'EC' && b.kty === 'EC') return a.x === b.x && a.y === b.y;
+    return false;
+  };
+
+  let verifyJwk: P256PublicJwk | MlDsaPublicJwk;
   if (didFromClientId) {
-    const didJwk = canonicalPublicP256Jwk(publicJwkFromDidJwk(didFromClientId) as unknown as Record<string, unknown>);
+    const didJwk = canonicalizeJarKey(publicJwkFromDidJwk(didFromClientId));
     if (options.expectedSignerPublicJwk) {
-      const expJwk = canonicalPublicP256Jwk(options.expectedSignerPublicJwk);
-      if (expJwk.x !== didJwk.x || expJwk.y !== didJwk.y) {
+      const expJwk = canonicalizeJarKey(options.expectedSignerPublicJwk);
+      if (!sameJarKey(expJwk, didJwk)) {
         throw new Error('invalid_jar_jwt: client_id did:jwk does not match expected signer');
       }
     }
     if (header.jwk && typeof header.jwk === 'object') {
-      const hdrJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
-      if (hdrJwk.x !== didJwk.x || hdrJwk.y !== didJwk.y) {
+      const hdrJwk = canonicalizeJarKey(header.jwk);
+      if (!sameJarKey(hdrJwk, didJwk)) {
         throw new Error('invalid_jar_jwt: header jwk does not match client_id did:jwk');
       }
     }
     verifyJwk = didJwk;
   } else if (options.expectedSignerPublicJwk) {
-    verifyJwk = canonicalPublicP256Jwk(options.expectedSignerPublicJwk);
+    verifyJwk = canonicalizeJarKey(options.expectedSignerPublicJwk);
     if (header.jwk && typeof header.jwk === 'object') {
-      const hdrJwk = canonicalPublicP256Jwk(header.jwk as Record<string, unknown>);
-      if (hdrJwk.x !== verifyJwk.x || hdrJwk.y !== verifyJwk.y) {
+      const hdrJwk = canonicalizeJarKey(header.jwk);
+      if (!sameJarKey(hdrJwk, verifyJwk)) {
         throw new Error('invalid_jar_jwt: header jwk does not match expected signer');
       }
     }
@@ -436,22 +465,27 @@ export async function verifyOid4vpRequestJwt(
     throw new Error('invalid_jar_jwt: missing trusted verification public key (did:jwk client_id or expectedSignerPublicJwk required)');
   }
 
-  const cryptoKey = await crypto.subtle.importKey(
-    'jwk',
-    verifyJwk,
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['verify'],
-  );
   const sigBytes = base64UrlDecode(sB64);
-  const valid = await crypto.subtle.verify(
-    { name: 'ECDSA', hash: 'SHA-256' },
-    cryptoKey,
-    toArrayBuffer(sigBytes),
-    toArrayBuffer(TE.encode(`${hB64}.${pB64}`)),
-  );
+  let valid: boolean;
+  if (isMlDsa) {
+    valid = await verifyMlDsa65(TE.encode(`${hB64}.${pB64}`), sigBytes, verifyJwk as MlDsaPublicJwk);
+  } else {
+    const cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      verifyJwk as P256PublicJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    );
+    valid = await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      cryptoKey,
+      toArrayBuffer(sigBytes),
+      toArrayBuffer(TE.encode(`${hB64}.${pB64}`)),
+    );
+  }
   if (!valid) {
-    throw new Error('invalid_jar_jwt: ES256 signature verification failed');
+    throw new Error(`invalid_jar_jwt: ${String(header.alg)} signature verification failed`);
   }
 
   const rawBasis = claims.statutory_basis as Record<string, unknown> | undefined;
