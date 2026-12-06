@@ -135,16 +135,31 @@ function buildEncStructure(protectedBytes: Uint8Array, externalAad: Uint8Array):
   return encodeCbor(['Encrypt0', protectedBytes, externalAad]);
 }
 
+export async function generateP256KeyPair(algorithm: 'ECDH' | 'ECDSA'): Promise<CryptoKeyPair> {
+  const pair = await crypto.subtle.generateKey({ name: algorithm, namedCurve: 'P-256' }, true,
+    algorithm === 'ECDH' ? ['deriveBits'] : ['sign', 'verify']);
+  if (!('publicKey' in pair)) throw new Error('Web Crypto did not generate a P-256 key pair');
+  return pair;
+}
+
+export async function exportP256Jwk(key: CryptoKey): Promise<JsonWebKey> {
+  const exported = await crypto.subtle.exportKey('jwk', key);
+  if (!('kty' in exported) || exported.kty !== 'EC') throw new Error('Web Crypto did not export an EC JWK');
+  return exported;
+}
+
+export function deriveP256Bits(privateKey: CryptoKey, publicKey: CryptoKey): Promise<ArrayBuffer> {
+  // The platform uses the Web Crypto `public` member even where generated workerd types spell it `$public`.
+  const algorithm = { name: 'ECDH', public: publicKey };
+  return crypto.subtle.deriveBits(algorithm, privateKey, 256);
+}
+
 async function deriveAesKey(
   privateKey: CryptoKey,
   publicKey: CryptoKey,
   protectedBytes: Uint8Array,
 ): Promise<CryptoKey> {
-  const sharedBits = await crypto.subtle.deriveBits(
-    { name: 'ECDH', public: publicKey },
-    privateKey,
-    256,
-  );
+  const sharedBits = await deriveP256Bits(privateKey, publicKey);
   const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
   const info = encodeCbor(['sorane.spot.hkdf.v1', protectedBytes]);
   return crypto.subtle.deriveKey(
@@ -179,13 +194,9 @@ export async function generateRecipientKeyPair(kid: string): Promise<{
   publicJwk: SpotRecipientJwk;
   privateJwk: SpotRecipientJwk;
 }> {
-  const pair = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits'],
-  );
-  const publicJwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as SpotRecipientJwk;
-  const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as SpotRecipientJwk;
+  const pair = await generateP256KeyPair('ECDH');
+  const publicJwk = (await exportP256Jwk(pair.publicKey)) as SpotRecipientJwk;
+  const privateJwk = (await exportP256Jwk(pair.privateKey)) as SpotRecipientJwk;
   publicJwk.kid = kid;
   privateJwk.kid = kid;
   return { publicJwk, privateJwk };
@@ -203,12 +214,8 @@ export async function sealSpotEnvelope(
     false,
     [],
   );
-  const ephemeral = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits'],
-  );
-  const ephemeralJwk = await crypto.subtle.exportKey('jwk', ephemeral.publicKey);
+  const ephemeral = await generateP256KeyPair('ECDH');
+  const ephemeralJwk = await exportP256Jwk(ephemeral.publicKey);
 
   const protectedMap = new Map<number | string, CborValue>([[1, ALG_ECDH_ES_HKDF_256]]);
   if (recipientPublicJwk.kid) {

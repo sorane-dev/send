@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:187537f7-8e46-5168-9ca4-642fad63b29d",
+  "serialNumber": "urn:uuid:493548bf-bf20-509c-9e50-02f6d4592420",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -656,6 +656,54 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ml-dsa-65",
+      "name": "ML-DSA-65",
+      "description": "FIPS 204 Module-Lattice-Based Digital Signature Standard with RFC 9964 seed and COSE encoding.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.18",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "65",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/ml-dsa.ts",
+            "symbol": "COSE_ALG_ML_DSA_65"
+          },
+          {
+            "location": "protocol/vendor/ml-dsa.mjs",
+            "symbol": "ml_dsa65"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-49"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-204, RFC 9964"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
         }
       ]
     },
@@ -2066,6 +2114,60 @@
     },
     {
       "type": "library",
+      "bom-ref": "vendor:noble-ml-dsa",
+      "group": "noble",
+      "name": "noble-post-quantum-ml-dsa-bundle",
+      "version": "vendored-sha256-1a6b648600d8",
+      "description": "Vendored ESM bundle of @noble/post-quantum 0.7.1, ML-DSA-65 (FIPS 204)",
+      "author": "Paul Miller (paulmillr.com)",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1a6b648600d85167f4dec5cfe09bc697c3aa7c77998e13ff81a12bf298c301ef"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/paulmillr/noble-post-quantum"
+        },
+        {
+          "type": "license",
+          "url": "https://github.com/sorane-dev/send/blob/main/protocol/vendor/noble-post-quantum-LICENSE.txt"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/vendor/ml-dsa.mjs"
+          },
+          {
+            "location": "protocol/vendor/ml-dsa.d.mts"
+          },
+          {
+            "location": "protocol/vendor/noble-post-quantum-LICENSE.txt"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "vendored-js"
+        },
+        {
+          "name": "send:upstream-packages",
+          "value": "@noble/post-quantum, @noble/hashes, @noble/curves"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "vendor:noble-slh-dsa",
       "group": "noble",
       "name": "noble-post-quantum-slh-dsa-bundle",
@@ -2223,6 +2325,7 @@
         "crypto:alg:fn-dsa-512",
         "crypto:alg:hkdf-sha256",
         "crypto:alg:hmac-sha256",
+        "crypto:alg:ml-dsa-65",
         "crypto:alg:os-csprng",
         "crypto:alg:pbkdf2-hmac-sha256",
         "crypto:alg:sha-256",
@@ -2232,6 +2335,7 @@
         "crypto:material:recipient-encryption-key",
         "crypto:material:root-signing-key",
         "vendor:noble-fn-dsa",
+        "vendor:noble-ml-dsa",
         "vendor:noble-slh-dsa",
         "vendor:noble-xwing"
       ],
@@ -2341,6 +2445,12 @@
       "ref": "vendor:noble-fn-dsa",
       "provides": [
         "crypto:alg:fn-dsa-512"
+      ]
+    },
+    {
+      "ref": "vendor:noble-ml-dsa",
+      "provides": [
+        "crypto:alg:ml-dsa-65"
       ]
     },
     {

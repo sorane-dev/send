@@ -11,6 +11,9 @@ import {
   coseKeyFromP256Jwk,
   decodeCborExact,
   decompressPayload,
+  deriveP256Bits,
+  exportP256Jwk,
+  generateP256KeyPair,
   encodeCbor,
   encodeHeader,
   p256JwkFromCoseKey,
@@ -65,6 +68,12 @@ import {
   type DelegationScope,
   type VerifiedActor,
 } from './agent-delegation.js';
+import {
+  COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65, generateMlDsaKey, signMlDsa65,
+  type MlDsaPublicJwk, type MlDsaPrivateJwk,
+} from './ml-dsa.js';
+export { COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65 };
+export type { MlDsaPublicJwk, MlDsaPrivateJwk };
 import { ml_kem768_x25519 } from './vendor/xwing.mjs';
 import {
   AEAD_ALG_AES_256_GCM,
@@ -170,13 +179,14 @@ export interface FnDsaJwk {
 }
 
 export type DeliveryPrivateJwk = P256Jwk | XWingJwk;
-export type DeliverySigningPublicJwk = P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk;
-export type DeliverySigningPrivateJwk = P256Jwk | SlhDsaJwk | FnDsaJwk;
+export type DeliverySigningPublicJwk = P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk;
+export type DeliverySigningPrivateJwk = P256Jwk | SlhDsaJwk | FnDsaJwk | MlDsaPrivateJwk;
 export type DeliveryEncryptionAlg = typeof ENCRYPTION_ALG_XWING | typeof ENCRYPTION_ALG_ECDH_P256;
 export type DeliverySigningAlg =
   | typeof SIGNING_ALG_ES256
   | typeof SIGNING_ALG_SLH_DSA_SHA2_128F
-  | typeof SIGNING_ALG_FN_DSA_512;
+  | typeof SIGNING_ALG_FN_DSA_512
+  | typeof SIGNING_ALG_ML_DSA_65;
 
 export interface DeliveryEnvelopeContext {
   senderDid: string;
@@ -229,15 +239,11 @@ export async function generateSigningKeyPair(
   privateJwk: DeliverySigningPrivateJwk;
 }> {
   if (alg === SIGNING_ALG_ES256) {
-    const pair = await crypto.subtle.generateKey(
-      { name: 'ECDSA', namedCurve: 'P-256' },
-      true,
-      ['sign', 'verify'],
-    );
+    const pair = await generateP256KeyPair('ECDSA');
     const publicJwk = canonicalPublicP256Jwk(
-      (await crypto.subtle.exportKey('jwk', pair.publicKey)) as P256Jwk,
+      (await exportP256Jwk(pair.publicKey)) as P256Jwk,
     );
-    const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as P256Jwk;
+    const privateJwk = (await exportP256Jwk(pair.privateKey)) as P256Jwk;
     return {
       did: didJwkFromPublicJwk(publicJwk),
       alg: SIGNING_ALG_ES256,
@@ -257,6 +263,10 @@ export async function generateSigningKeyPair(
       publicJwk,
       privateJwk: { ...publicJwk, priv },
     };
+  }
+  if (alg === SIGNING_ALG_ML_DSA_65) {
+    const pair = await generateMlDsaKey();
+    return { ...pair, alg, did: didJwkFromPublicJwk(pair.publicJwk) };
   }
   if (alg === SIGNING_ALG_FN_DSA_512) {
     const { falcon512 } = await import('./vendor/fn-dsa.mjs');
@@ -295,16 +305,12 @@ export async function generateEncryptionKeyPair(
     };
   }
   if (alg === ENCRYPTION_ALG_ECDH_P256) {
-    const pair = await crypto.subtle.generateKey(
-      { name: 'ECDH', namedCurve: 'P-256' },
-      true,
-      ['deriveBits'],
-    );
+    const pair = await generateP256KeyPair('ECDH');
     const publicJwk = canonicalPublicP256Jwk(
-      (await crypto.subtle.exportKey('jwk', pair.publicKey)) as P256Jwk,
+      (await exportP256Jwk(pair.publicKey)) as P256Jwk,
     );
     publicJwk.kid = id;
-    const privateJwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as P256Jwk;
+    const privateJwk = (await exportP256Jwk(pair.privateKey)) as P256Jwk;
     privateJwk.kid = id;
     return { id, alg: ENCRYPTION_ALG_ECDH_P256, publicJwk, privateJwk };
   }
@@ -358,6 +364,13 @@ const COSE_SIGN1_SIGNERS: CoseSign1Signer[] = [
       const { slh_dsa_sha2_128f } = await import('./vendor/slh-dsa.mjs');
       return slh_dsa_sha2_128f.sign(toBeSigned, privBytes);
     },
+  },
+  {
+    coseAlgId: COSE_ALG_ML_DSA_65,
+    matchesPrivateKey(jwk): jwk is MlDsaPrivateJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65 && typeof jwk.priv === 'string';
+    },
+    sign: (key, message) => signMlDsa65(message, key as MlDsaPrivateJwk),
   },
   {
     coseAlgId: COSE_ALG_FN_DSA_512,
@@ -624,17 +637,9 @@ const KEM_PROVIDERS: KemProvider[] = [
         false,
         [],
       );
-      const eph = await crypto.subtle.generateKey(
-        { name: 'ECDH', namedCurve: 'P-256' },
-        true,
-        ['deriveBits'],
-      );
-      const ephPubJwk = await crypto.subtle.exportKey('jwk', eph.publicKey);
-      const sharedBits = await crypto.subtle.deriveBits(
-        { name: 'ECDH', public: recipPub },
-        eph.privateKey,
-        256,
-      );
+      const eph = await generateP256KeyPair('ECDH');
+      const ephPubJwk = await exportP256Jwk(eph.publicKey);
+      const sharedBits = await deriveP256Bits(eph.privateKey, recipPub);
       const kekRaw = await deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
       return {
         kekRaw,
@@ -663,11 +668,7 @@ const KEM_PROVIDERS: KemProvider[] = [
         false,
         [],
       );
-      const sharedBits = await crypto.subtle.deriveBits(
-        { name: 'ECDH', public: ephPubKey },
-        recipientPrivKey,
-        256,
-      );
+      const sharedBits = await deriveP256Bits(recipientPrivKey, ephPubKey);
       return deriveRawKekFromSharedSecret(sharedBits, recipProtectedBytes, kdfAlg);
     },
   },
@@ -683,8 +684,42 @@ const KEM_BY_COSE_ALG = new Map<number, KemProvider>(
 function signingAlgOfPrivateJwk(jwk: DeliverySigningPrivateJwk): DeliverySigningAlg {
   if (jwk.kty === 'EC' && jwk.crv === 'P-256') return SIGNING_ALG_ES256;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) return SIGNING_ALG_SLH_DSA_SHA2_128F;
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) return SIGNING_ALG_ML_DSA_65;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) return SIGNING_ALG_FN_DSA_512;
   throw new Error('Unsupported signing private key JWK');
+}
+
+export class RecipientEncryptionPolicyError extends Error {
+  constructor(readonly code: 'pqc_encryption_required' | 'no_supported_recipient_key') {
+    super(code);
+  }
+}
+
+function selectRecipientKem(
+  manifest: EndpointManifest,
+  agilityPolicy?: AgilityPolicy,
+  requirePqc = false,
+) {
+  const pqcRequired = requirePqc || manifest.submission_policy?.require_pqc_encryption === true;
+  const eligible = manifest.encryption_keys.flatMap((keyEntry) => {
+    const provider = KEM_BY_ALG_NAME.get(keyEntry.alg);
+    if (!provider || keyEntry.status === 'retiring'
+      || (pqcRequired && provider.coseAlgId !== COSE_ALG_XWING)
+      || (agilityPolicy && !canMintState(effectiveLifecycleState(agilityPolicy, kemAlgFamilies(provider.algName))))) {
+      return [];
+    }
+    return [{ keyEntry, provider }];
+  }).sort((a, b) => b.provider.priority - a.provider.priority);
+  const provider = eligible[0]?.provider;
+  if (!provider) {
+    throw new RecipientEncryptionPolicyError(pqcRequired ? 'pqc_encryption_required' : 'no_supported_recipient_key');
+  }
+  return eligible.filter((entry) => entry.provider === provider);
+}
+
+/** Inspect the key selection for a manifest already verified by the caller. */
+export function selectRecipientEncryptionAlgorithm(manifest: EndpointManifest, requirePqc = false) {
+  return selectRecipientKem(manifest, undefined, requirePqc)[0].provider.algName;
 }
 
 export async function sealDeliveryEnvelope(input: {
@@ -700,9 +735,11 @@ export async function sealDeliveryEnvelope(input: {
   callId?: string;
   now?: number;
   agilityPolicy?: AgilityPolicy;
+  requirePqcEncryption?: boolean;
 }): Promise<SealedDeliveryEnvelope> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
   await verifySignedManifest(input.recipientManifest, now);
+  const selectedRecipients = selectRecipientKem(input.recipientManifest, input.agilityPolicy, input.requirePqcEncryption);
 
   const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
   const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);
@@ -774,37 +811,13 @@ export async function sealDeliveryEnvelope(input: {
   const encAad = encodeCbor(['Encrypt', encProtectedBytes, externalAad]);
   const ciphertext = await aeadProvider.encrypt(cekRaw, encIv, compressedSign1, encAad);
 
-  const activeEncryptionKeys = input.recipientManifest.encryption_keys.filter(
-    (keyEntry) => (keyEntry as ManifestEncryptionKey & { status?: string }).status !== 'retiring',
-  );
-  if (activeEncryptionKeys.length === 0) {
-    throw new Error('Recipient manifest has no active encryption keys');
-  }
-  const supportedEntries = activeEncryptionKeys
-    .map((keyEntry) => ({
-      keyEntry,
-      provider: KEM_BY_ALG_NAME.get(keyEntry.alg),
-    }))
-    .filter((item): item is { keyEntry: ManifestEncryptionKey; provider: KemProvider } => {
-      if (!item.provider) return false;
-      if (input.agilityPolicy && !canMintState(effectiveLifecycleState(policy, kemAlgFamilies(item.provider.algName)))) {
-        return false;
-      }
-      return true;
-    })
-    .sort((a, b) => b.provider.priority - a.provider.priority);
-
-  if (supportedEntries.length === 0) {
-    throw new Error('No supported encryption key algorithm found in recipient manifest');
-  }
-
   // Wrap the CEK only to keys of the strongest supported algorithm (X-Wing before P-256). Each of the recipient's
   // devices keeps its own key of that algorithm, so all of them still open it, but a weaker classical key (P-256)
   // listed beside X-Wing must not get a copy: it would let a harvest-now-decrypt-later attacker in.
   // open() still accepts envelopes that carry recipient blocks of several algorithms.
-  const strongestAlg = supportedEntries[0].provider.algName;
+  const strongestAlg = selectedRecipients[0].provider.algName;
   const recipients: unknown[] = [];
-  for (const { keyEntry, provider } of supportedEntries.filter((entry) => entry.provider.algName === strongestAlg)) {
+  for (const { keyEntry, provider } of selectedRecipients) {
     const recipProtectedMap = new Map<number | string, number | Uint8Array>([
       [1, provider.coseAlgId],
       [4, new TextEncoder().encode(keyEntry.id)],
@@ -859,6 +872,25 @@ export async function sealDeliveryEnvelope(input: {
   };
 }
 
+function usesOnlyPqcWraps(recipients: unknown[]): boolean {
+  return recipients.length > 0 && recipients.every((entry) => {
+    if (!Array.isArray(entry) || entry.length !== 3 || !(entry[0] instanceof Uint8Array)) return false;
+    const header = decodeCborExact(entry[0]).value;
+    return header instanceof Map && header.get(1) === COSE_ALG_XWING;
+  });
+}
+
+/** Inspect the outer recipient headers. The recipient still verifies and decrypts the envelope. */
+export function hasOnlyPqcRecipientWraps(bytes: Uint8Array): boolean {
+  try {
+    const { tag, value } = decodeCborExact(bytes);
+    return tag === COSE_ENCRYPT_TAG && Array.isArray(value) && value.length === 4
+      && Array.isArray(value[3]) && usesOnlyPqcWraps(value[3]);
+  } catch {
+    return false;
+  }
+}
+
 export async function openDeliveryEnvelope<T = unknown>(
   envelopeInput: string | Uint8Array,
   input: {
@@ -866,6 +898,7 @@ export async function openDeliveryEnvelope<T = unknown>(
     recipientDid: string;
     recipientAliases?: string[];
     recipientSubmissionPolicy?: SubmissionPolicy;
+    requirePqcEncryption?: boolean;
     requiredAgentAction?: DelegationScope;
     expectedSenderDid?: string;
     senderManifest?: EndpointManifest;
@@ -898,6 +931,10 @@ export async function openDeliveryEnvelope<T = unknown>(
     || !Array.isArray(recipients)
   ) {
     throw new Error('Malformed COSE_Encrypt fields');
+  }
+  if ((input.requirePqcEncryption || input.recipientSubmissionPolicy?.require_pqc_encryption)
+    && !usesOnlyPqcWraps(recipients)) {
+    throw new RecipientEncryptionPolicyError('pqc_encryption_required');
   }
   const encProtectedMap = decodeCborExact(encProtectedBytes).value;
   const encAlgId = encProtectedMap instanceof Map ? encProtectedMap.get(1) : undefined;

@@ -564,7 +564,26 @@
           "200": { "description": "Envelopes accepted or deduplicated" },
           "400": { "description": "invalid_json | invalid_recipient_bucket | invalid_items | invalid_item | invalid_envelope | envelope_hash_mismatch" },
           "401": { "description": "oid4vp_verification_failed" },
-          "403": { "description": "oid4vp_required | insufficient_delegation_scope" },
+          "403": {
+            "description": "oid4vp_required | insufficient_delegation_scope | pqc_encryption_required. The PQC policy failure supports RFC 9457 when requested in Accept.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string" } } }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "type": "object", "required": ["type", "title", "status", "error"],
+                  "properties": {
+                    "type": { "const": "about:blank" },
+                    "title": { "const": "Forbidden" },
+                    "status": { "const": 403 },
+                    "error": { "const": "pqc_encryption_required" },
+                    "detail": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
           "413": { "description": "payload_too_large" },
           "429": { "description": "rate_limit_exceeded | inbox_quota_exceeded" }
         }

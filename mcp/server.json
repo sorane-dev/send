@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.sorane-dev/send",
+  "description": "Delegated soraneSend recipient verification, encrypted delivery, and inbox tools.",
+  "repository": {
+    "url": "https://github.com/sorane-dev/send",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@sorane-dev/send-mcp",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        {
+          "name": "SORANE_SEND_AGENT_PROFILE",
+          "description": "Local CLI profile with an installed delegation.",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}

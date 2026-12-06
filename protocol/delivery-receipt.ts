@@ -3,6 +3,8 @@
 // Supports SubmissionReceiptCredential (relay), RelayDeliveryReceiptCredential (relay),
 // and RecipientReceiptCredential (recipient end-to-end receipt).
 
+import { SIGNING_ALG_ML_DSA_65, type MlDsaPrivateJwk } from './ml-dsa.js';
+
 import {
   base64UrlDecodeBytes,
   didJwkFromPublicJwk,
@@ -187,7 +189,7 @@ function canonicalPayloadBytes(vcWithoutProof: Omit<DeliveryReceiptCredential<ob
 export async function issueDeliveryReceiptCredential<TSubject extends object>(params: {
   receiptType: DeliveryReceiptType;
   subject: TSubject;
-  issuerPrivateJwk: ReceiptSigningPrivateJwk;
+  issuerPrivateJwk: ReceiptSigningPrivateJwk | MlDsaPrivateJwk;
   issuerPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   issuedAtMs?: number;
   evidence?: DeliveryReceiptEvidence;
@@ -207,7 +209,9 @@ export async function issueDeliveryReceiptCredential<TSubject extends object>(pa
   };
 
   const payload = canonicalPayloadBytes(unsigned);
-  const coseBytes = await signEs256CoseSign1(payload, params.issuerPrivateJwk, verificationMethod);
+  const coseBytes = params.issuerPrivateJwk.kty === 'AKP' && params.issuerPrivateJwk.alg === SIGNING_ALG_ML_DSA_65
+    ? await (await import('./delivery-envelope.js')).signCoseSign1(payload, params.issuerPrivateJwk as MlDsaPrivateJwk, { kid: verificationMethod })
+    : await signEs256CoseSign1(payload, params.issuerPrivateJwk, verificationMethod);
 
   return {
     ...unsigned,
@@ -291,7 +295,7 @@ export async function issueRecipientReceiptCredential(params: {
   envelopeId: string;
   docSha256: string;
   senderDid: string;
-  recipientPrivateJwk: ReceiptSigningPrivateJwk;
+  recipientPrivateJwk: ReceiptSigningPrivateJwk | MlDsaPrivateJwk;
   recipientPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   verifiedAtMs?: number;
 }): Promise<DeliveryReceiptCredential<RecipientReceiptSubject>> {

@@ -1,10 +1,12 @@
+#!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // soraneSend Principal & AI Agent Delegation CLI + MCP launcher.
 // Supports structured JSON output for deterministic automation and HITL workflows.
 
-import { existsSync, openAsBlob, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, openAsBlob, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { link, open, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import {
   collectInboxFromRelays,
@@ -23,6 +25,8 @@ import {
   type DelegationScope,
 } from '../protocol/agent-delegation.js';
 import {
+  SIGNING_ALG_ES256,
+  SIGNING_ALG_ML_DSA_65,
   createSignedManifest,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
@@ -200,7 +204,11 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
   if (cmd === 'principal' && sub === 'init') {
     const name = getFlag(rest, '--name') ?? 'default';
     const relayUrl = getFlag(rest, '--relay') ?? 'https://send.sorane.dev/api/delivery/v1';
-    const signing = await generateSigningKeyPair();
+    const signature = getFlag(rest, '--signing-alg') ?? SIGNING_ALG_ES256;
+    if (signature !== SIGNING_ALG_ES256 && signature !== SIGNING_ALG_ML_DSA_65) {
+      throw new Error('--signing-alg must be ES256 or ML-DSA-65');
+    }
+    const signing = await generateSigningKeyPair(signature);
     const enc = await generateEncryptionKeyPair('#enc-primary');
     const keyHash = await keyHashFromDid(signing.did);
     const relays = [{ priority: 1, url: relayUrl, provider: 'custom' as const }];
@@ -211,6 +219,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
       encryptionKeys: [{ id: enc.id, alg: enc.alg, role: 'primary', publicKeyJwk: enc.publicJwk }],
       signingKeys: [],
       relays,
+      ...(hasFlag(rest, '--require-pqc') ? { submissionPolicy: { require_pqc_encryption: true } } : {}),
     });
     const data: PrincipalProfileData = {
       schema: 'sorane.send.principal-profile.v1',
@@ -238,7 +247,11 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
   if (cmd === 'agent' && sub === 'init') {
     const profileName = getFlag(rest, '--profile') ?? 'default-agent';
     const relayUrl = getFlag(rest, '--relay') ?? 'https://send.sorane.dev/api/delivery/v1';
-    const signing = await generateSigningKeyPair();
+    const signature = getFlag(rest, '--signing-alg') ?? SIGNING_ALG_ES256;
+    if (signature !== SIGNING_ALG_ES256 && signature !== SIGNING_ALG_ML_DSA_65) {
+      throw new Error('--signing-alg must be ES256 or ML-DSA-65');
+    }
+    const signing = await generateSigningKeyPair(signature);
     const agentKeyHash = await keyHashFromDid(signing.did);
     const withDecrypt = hasFlag(rest, '--with-decrypt-key');
     const enc = withDecrypt ? await generateEncryptionKeyPair(`#enc-agent-${profileName}`) : undefined;
@@ -301,7 +314,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
     );
     existingSignKeys.push({
       id: signingKeyId,
-      alg: 'ES256',
+      alg: agent.signingPublicJwk.kty === 'AKP' ? agent.signingPublicJwk.alg : SIGNING_ALG_ES256,
       actor_type: 'ai_agent',
       actor_did: agent.agentDid,
       agent_label: label,
@@ -607,7 +620,7 @@ export async function runSendCli(argv: string[], baseDir = defaultSendHomeDir())
   return { code: 2, output: { error_code: 'unknown_command', argv } };
 }
 
-if (process.argv[1] && process.argv[1].endsWith('/cli.js')) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   runSendCli(process.argv.slice(2))
     .then((res) => {
       if (res.output !== undefined) {

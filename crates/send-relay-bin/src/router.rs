@@ -1226,6 +1226,7 @@ async fn enforce_intake_policy(
     headers: &HeaderMap,
     sender_auth: Option<&AuthContext>,
     target: &str,
+    envelopes: Option<&[(EnvelopeId, Vec<u8>)]>,
 ) -> Result<(), Response> {
     let manifest = match state.store.get_manifest(recipient_bucket).await {
         Ok(Some(m)) => m,
@@ -1235,6 +1236,53 @@ async fn enforce_intake_policy(
     let Some(policy) = manifest.submission_policy.as_ref() else {
         return Ok(());
     };
+    if policy.require_pqc_encryption == Some(true)
+        && envelopes.is_some_and(|items| {
+            items
+                .iter()
+                .any(|(_, bytes)| !send_crypto::cose::has_only_pqc_recipient_wraps(bytes))
+        })
+    {
+        let mut response = err_json(StatusCode::FORBIDDEN, "pqc_encryption_required");
+        let wants_problem = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| {
+                accept.split(',').any(|range| {
+                    let mut fields = range.split(';');
+                    fields.next().is_some_and(|mime| {
+                        mime.trim().eq_ignore_ascii_case("application/problem+json")
+                    }) && !fields.any(|parameter| {
+                        matches!(
+                            parameter
+                                .trim()
+                                .strip_prefix("q=")
+                                .and_then(|q| q.parse::<f64>().ok()),
+                            Some(0.0)
+                        )
+                    })
+                })
+            });
+        if wants_problem {
+            response = (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "type": "about:blank", "title": "Forbidden", "status": 403,
+                    "error": "pqc_encryption_required",
+                    "detail": "The signed recipient policy requires X-Wing for every key wrap.",
+                })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+        }
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept"));
+        return Err(response);
+    }
     if let Some(minimum) = policy.min_trust_level
         && intake_trust(state, headers, sender_auth).await? < Some(minimum)
     {
@@ -1603,6 +1651,7 @@ async fn post_presign_upload(
             &headers,
             Some(&auth),
             "POST:/api/delivery/v1/blobs/presign-upload",
+            None,
         )
         .await
         {
@@ -1794,6 +1843,7 @@ async fn post_multipart_init(
             &headers,
             Some(&auth),
             "POST:/api/delivery/v1/blobs/multipart/initiate",
+            None,
         )
         .await
         {
@@ -2501,6 +2551,7 @@ async fn put_fallback_blob(
             &headers,
             Some(&auth),
             &format!("PUT:/api/delivery/v1/blobs/{}", blob_id.0.to_hex()),
+            None,
         )
         .await
         {
@@ -2837,6 +2888,7 @@ async fn post_submit(
         &headers,
         sender_auth.as_ref(),
         "POST:/api/delivery/v1/submit",
+        Some(&items),
     )
     .await
     {
@@ -2844,25 +2896,49 @@ async fn post_submit(
     }
 
     let ms = now_ms();
-    match state.store.count_inbox(&recipient_bucket).await {
-        Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
-            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
-        }
-        Ok(_) => {}
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
-    }
     let item_ids: Vec<EnvelopeId> = items.iter().map(|(id, _)| *id).collect();
-    let (accepted, duplicates) = match state
-        .store
-        .put_envelopes(&recipient_bucket, items, ms)
-        .await
-    {
-        Ok(v) => v,
-        Err(StoreError::InboxQuotaExceeded) => {
-            return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+    let mut pending = Vec::with_capacity(items.len());
+    let mut acknowledged = Vec::new();
+    for item in items {
+        match state
+            .store
+            .list_receipts(&item.0, Some(recipient_bucket))
+            .await
+        {
+            Ok(records)
+                if records
+                    .iter()
+                    .any(|record| record.delivery_receipt.is_some()) =>
+            {
+                acknowledged.push(item.0);
+            }
+            Ok(_) => pending.push(item),
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
         }
-        Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+    }
+    let (accepted, mut duplicates) = if pending.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        match state.store.count_inbox(&recipient_bucket).await {
+            Ok(cnt) if cnt >= MAX_ENVELOPES_PER_BUCKET => {
+                return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+            }
+            Ok(_) => {}
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
+        match state
+            .store
+            .put_envelopes(&recipient_bucket, pending, ms)
+            .await
+        {
+            Ok(v) => v,
+            Err(StoreError::InboxQuotaExceeded) => {
+                return err_json(StatusCode::TOO_MANY_REQUESTS, "inbox_quota_exceeded");
+            }
+            Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
+        }
     };
+    duplicates.extend(acknowledged);
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
     for eid in &item_ids {
@@ -3511,6 +3587,7 @@ async fn post_ephemeral(
         &headers,
         Some(&auth),
         "POST:/api/delivery/v1/inbox/ephemeral",
+        None,
     )
     .await
     {
