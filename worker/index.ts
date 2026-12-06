@@ -59,6 +59,9 @@ interface WebSocketAuthorization {
   bearer?: string;
 }
 
+// Recheck already-expired records after an early release or a hold extension.
+const HELD_RETENTION_RECHECK_MS = 15 * 60 * 1000;
+
 export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
   private signingKey?: Promise<RelaySigningKeyPair>;
@@ -357,8 +360,17 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
           ? this.writeStorageRecord(key, revision, json) : remote.write(key, revision, json),
       });
       if (!storage) return;
-      const next = await maintainCustomUpload(storage, scope.slice('blob:'.length),
-        (blobId) => createR2BlobStore(this.env.DELIVERY_BLOBS).delete(blobId));
+      const blobId = scope.slice('blob:'.length);
+      const nowMs = Date.now();
+      const namespace = this.env.DELIVERY_RELAY;
+      const admin = namespace.get(namespace.idFromName('compliance:admin'));
+      const holds = await admin.getActiveComplianceLegalHolds('blob_id', blobId, nowMs);
+      if (holds.length > 0) {
+        await this.scheduleExpiry(Math.min(nowMs + HELD_RETENTION_RECHECK_MS, ...holds.map((hold) => hold.expires_at)));
+        return;
+      }
+      const next = await maintainCustomUpload(storage, blobId,
+        (id) => createR2BlobStore(this.env.DELIVERY_BLOBS).delete(id));
       if (next !== null) await this.scheduleExpiry(next);
       return;
     }
@@ -377,7 +389,8 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
     sql.exec('DELETE FROM delivery_challenges WHERE expires_at <= ?1', now);
-    sql.exec('DELETE FROM delivery_envelopes WHERE received_at <= ?1', now - DEFAULT_DELIVERY_TTL_MS);
+    await this.pruneDeliveryEnvelopes(now);
+    this.purgeReleasedPreservedEvidence(now);
     const expiredAuditCount = sql.exec<{ c: number }>(
       'SELECT COUNT(*) AS c FROM compliance_access_audit WHERE expires_at <= ?1',
       now,
@@ -392,10 +405,15 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       SELECT MIN(at) AS at FROM (
         SELECT MIN(expires_at) AS at FROM delivery_challenges
         UNION ALL
-        SELECT MIN(received_at) + ?1 AS at FROM delivery_envelopes
+        SELECT MIN(CASE WHEN received_at + ?1 > ?2 THEN received_at + ?1 ELSE ?3 END) AS at
+          FROM delivery_envelopes
         UNION ALL
-        SELECT MIN(expires_at) AS at FROM compliance_access_audit WHERE expires_at > ?2
-      )`, DEFAULT_DELIVERY_TTL_MS, now).one().at;
+        SELECT MIN(CASE WHEN expires_at > ?2 THEN expires_at ELSE ?3 END) AS at
+          FROM compliance_access_audit
+        UNION ALL
+        SELECT MIN(CASE WHEN expires_at > ?2 THEN expires_at ELSE ?3 END) AS at
+          FROM compliance_preserved_evidence
+      )`, DEFAULT_DELIVERY_TTL_MS, now, now + HELD_RETENTION_RECHECK_MS).one().at;
     if (next !== null) await this.scheduleExpiry(next);
   }
 
@@ -447,10 +465,10 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     verifiedSender: boolean,
   ): Promise<{ accepted: string[]; duplicates: string[]; quotaExceeded?: boolean }> {
     this.ensureSchema();
+    await this.pruneDeliveryEnvelopes(now);
     await this.scheduleExpiry(now + DEFAULT_DELIVERY_TTL_MS);
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
-      sql.exec('DELETE FROM delivery_envelopes WHERE received_at <= ?1', now - DEFAULT_DELIVERY_TTL_MS);
       const count = sql.exec<{ count: number }>(
         'SELECT COUNT(*) AS count FROM (SELECT 1 FROM delivery_envelopes WHERE recipient_bucket = ?1 LIMIT 256)',
         recipientBucket,
@@ -530,24 +548,39 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     return removed;
   }
 
-  async pruneExpiredDeliveryEnvelopes(recipientBucket: string, cutoffMs: number): Promise<number> {
-    this.ensureSchema();
-    const countRows = this.ctx.storage.sql
-      .exec(
-        'SELECT COUNT(*) AS cnt FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at <= ?2',
-        recipientBucket,
-        cutoffMs,
-      )
-      .toArray();
-    const count = Number(countRows[0]?.cnt ?? 0);
-    if (count > 0) {
-      this.ctx.storage.sql.exec(
-        'DELETE FROM delivery_envelopes WHERE recipient_bucket = ?1 AND received_at <= ?2',
-        recipientBucket,
-        cutoffMs,
-      );
+  private async pruneDeliveryEnvelopes(nowMs: number): Promise<number> {
+    const cutoff = nowMs - DEFAULT_DELIVERY_TTL_MS;
+    const sql = this.ctx.storage.sql;
+    const due = sql.exec<{ envelope_id: string; recipient_bucket: string; received_at: number }>(
+      'SELECT envelope_id, recipient_bucket, received_at FROM delivery_envelopes WHERE received_at <= ?1',
+      cutoff,
+    ).toArray();
+    if (due.length === 0) return 0;
+
+    const namespace = this.env.DELIVERY_RELAY;
+    const admin = namespace.get(namespace.idFromName('compliance:admin'));
+    const heldTargets = await admin.findHeldDeliveryTargets(
+      due.map((row) => row.envelope_id),
+      [...new Set(due.map((row) => row.recipient_bucket))],
+      nowMs,
+    );
+    const heldEnvelopes = new Set(heldTargets.envelopes);
+    const heldBuckets = new Set(heldTargets.buckets);
+    let removed = 0;
+    for (const row of due) {
+      if (heldEnvelopes.has(row.envelope_id) || heldBuckets.has(row.recipient_bucket)) continue;
+      // The RPC can yield. Match the version selected for expiry, never a replacement.
+      removed += sql.exec(
+        'DELETE FROM delivery_envelopes WHERE envelope_id = ?1 AND recipient_bucket = ?2 AND received_at = ?3 RETURNING envelope_id',
+        row.envelope_id, row.recipient_bucket, row.received_at,
+      ).toArray().length;
     }
-    return count;
+    return removed;
+  }
+
+  async pruneExpiredDeliveryEnvelopes(cutoffMs: number): Promise<number> {
+    this.ensureSchema();
+    return this.pruneDeliveryEnvelopes(cutoffMs + DEFAULT_DELIVERY_TTL_MS);
   }
 
   // --- Distributed Document Delivery v2 Thread DO SQLite methods ---
@@ -1112,14 +1145,51 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }));
   }
 
+  findHeldDeliveryTargets(envelopeIds: string[], buckets: string[], nowMs: number): {
+    envelopes: string[]; buckets: string[];
+  } {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql.exec<{ target_kind: string; target_id: string }>(
+      `SELECT DISTINCT target_kind, target_id
+       FROM compliance_legal_holds
+       WHERE expires_at > ?1 AND (
+         (target_kind = 'envelope_id' AND target_id IN (SELECT value FROM json_each(?2)))
+         OR (target_kind = 'key_hash' AND target_id IN (SELECT value FROM json_each(?3)))
+       )`,
+      nowMs, JSON.stringify(envelopeIds), JSON.stringify(buckets),
+    ).toArray();
+    return {
+      envelopes: rows.filter((row) => row.target_kind === 'envelope_id').map((row) => row.target_id),
+      buckets: rows.filter((row) => row.target_kind === 'key_hash').map((row) => row.target_id),
+    };
+  }
+
+  private purgeReleasedPreservedEvidence(nowMs: number, released?: { target_kind: string; target_id: string }): void {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM compliance_preserved_evidence AS evidence
+       WHERE (expires_at <= ?1 OR (?2 = target_kind AND ?3 = target_id) OR
+         (?2 = 'key_hash' AND ?3 = recipient_bucket AND target_kind = 'envelope_id'))
+       AND NOT EXISTS (
+         SELECT 1 FROM compliance_legal_holds AS hold WHERE hold.expires_at > ?1 AND (
+           (hold.target_kind = evidence.target_kind AND hold.target_id = evidence.target_id)
+           OR (evidence.target_kind = 'envelope_id' AND hold.target_kind = 'key_hash'
+               AND hold.target_id = evidence.recipient_bucket)
+         )
+       )`,
+      nowMs, released?.target_kind ?? null, released?.target_id ?? null,
+    );
+  }
+
   async deleteComplianceLegalHold(holdId: string): Promise<boolean> {
     this.ensureSchema();
-    const exists = this.ctx.storage.sql
-      .exec('SELECT 1 FROM compliance_legal_holds WHERE hold_id = ?1 LIMIT 1', holdId)
-      .toArray().length > 0;
-    if (!exists) return false;
-    this.ctx.storage.sql.exec('DELETE FROM compliance_legal_holds WHERE hold_id = ?1', holdId);
-    return true;
+    return this.ctx.storage.transactionSync(() => {
+      const [released] = this.ctx.storage.sql.exec<{ target_kind: string; target_id: string }>(
+        'DELETE FROM compliance_legal_holds WHERE hold_id = ?1 RETURNING target_kind, target_id',
+        holdId,
+      ).toArray();
+      if (released) this.purgeReleasedPreservedEvidence(Date.now(), released);
+      return Boolean(released);
+    });
   }
 
   async preserveComplianceEvidence(record: PreservedEvidenceRecord): Promise<void> {
@@ -1136,6 +1206,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       record.preserved_at,
       record.expires_at,
     );
+    await this.scheduleExpiry(record.expires_at);
   }
 
   async listPreservedComplianceEvidence(
@@ -1143,6 +1214,7 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     targetId: string,
   ): Promise<PreservedEvidenceRecord[]> {
     this.ensureSchema();
+    this.purgeReleasedPreservedEvidence(Date.now());
     const rows = this.ctx.storage.sql
       .exec(
         'SELECT preserve_id, target_kind, target_id, recipient_bucket, payload_json, preserved_at, expires_at FROM compliance_preserved_evidence WHERE target_kind = ?1 AND target_id = ?2 ORDER BY preserved_at ASC',
@@ -1244,21 +1316,22 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     input: Omit<AdminAuditEntry, 'seq' | 'prev_hash' | 'entry_hash'>,
   ): Promise<AdminAuditEntry> {
     this.ensureSchema();
-    const last = this.ctx.storage.sql
-      .exec('SELECT seq, entry_hash FROM compliance_admin_audit ORDER BY seq DESC LIMIT 1')
-      .toArray();
-    const seq = last.length > 0 ? Number(last[0].seq) + 1 : 1;
-    const prev_hash = last.length > 0 ? String(last[0].entry_hash) : GENESIS_ADMIN_AUDIT_HASH;
-    const base: Omit<AdminAuditEntry, 'entry_hash'> = { ...input, seq, prev_hash };
-    const entry_hash = await computeAdminAuditHash(base);
-    const entry: AdminAuditEntry = { ...base, entry_hash };
-    this.ctx.storage.sql.exec(
-      'INSERT INTO compliance_admin_audit (seq, entry_json, entry_hash) VALUES (?1, ?2, ?3)',
-      seq,
-      JSON.stringify(entry),
-      entry_hash,
-    );
-    return entry;
+    const sql = this.ctx.storage.sql;
+    for (;;) {
+      const [last] = sql.exec<{ seq: number; entry_hash: string }>(
+        'SELECT seq, entry_hash FROM compliance_admin_audit ORDER BY seq DESC LIMIT 1',
+      ).toArray();
+      const seq = (last?.seq ?? 0) + 1;
+      const base = { ...input, seq, prev_hash: last?.entry_hash ?? GENESIS_ADMIN_AUDIT_HASH };
+      const entry: AdminAuditEntry = { ...base, entry_hash: await computeAdminAuditHash(base) };
+      const inserted = sql.exec(
+        `INSERT INTO compliance_admin_audit (seq, entry_json, entry_hash) VALUES (?1, ?2, ?3)
+         ON CONFLICT(seq) DO NOTHING RETURNING seq`,
+        seq, JSON.stringify(entry), entry.entry_hash,
+      ).toArray();
+      if (inserted.length > 0) return entry;
+      // Hashing yields. Retry against the new chain head if another request appended first.
+    }
   }
 
   async listComplianceAdminAudit(limit = 200): Promise<AdminAuditEntry[]> {
@@ -1472,7 +1545,7 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
       return bucketStub(recipientBucket).ackDeliveryEnvelopes(recipientBucket, envelopeIds);
     },
     pruneExpiredEnvelopes(recipientBucket, cutoffMs) {
-      return bucketStub(recipientBucket).pruneExpiredDeliveryEnvelopes(recipientBucket, cutoffMs);
+      return bucketStub(recipientBucket).pruneExpiredDeliveryEnvelopes(cutoffMs);
     },
     deleteManifest(keyHash) {
       return bucketStub(keyHash).deleteDeliveryManifest(keyHash);
@@ -1754,34 +1827,36 @@ export default {
     }
 
     const wsHubStub = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName('ws-hub'));
-    const response = await dispatchDeliveryRelay(
-      request,
-      createDurableDeliveryStore(env.DELIVERY_RELAY),
-      deliveryRelayOptionsFromEnv({ ...env }, {
-        blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
-        storageRecords: createDurableStorageRecords(env.DELIVERY_RELAY),
-        threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
-        notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
-        receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
-        sessionStore: createDurableSessionStore(env.DELIVERY_RELAY),
-        tenantJwtReplayCache: createDurableTenantJwtReplayCache(env.DELIVERY_RELAY),
-        complianceStore: createDurableComplianceStore(env.DELIVERY_RELAY),
-        getRelaySigningKey: () => env.DELIVERY_RELAY
-          .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
-          .getReceiptSigningKey(),
-        onWebSocketUpgrade: (req, auth) => {
-          const headers = new Headers(req.headers);
-          headers.delete('x-ws-auth');
-          if (auth) headers.set('x-ws-auth', JSON.stringify(auth));
-          return wsHubStub.fetch(new Request(req.url, { headers }));
-        },
-        onEphemeralCose: (recipientBucket, coseBytes) => {
-          const buf = new ArrayBuffer(coseBytes.byteLength);
-          new Uint8Array(buf).set(coseBytes);
-          return wsHubStub.forwardEphemeralCose(recipientBucket, buf);
-        },
-      }),
-    );
+    const options = deliveryRelayOptionsFromEnv({ ...env }, {
+      blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
+      storageRecords: createDurableStorageRecords(env.DELIVERY_RELAY),
+      threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
+      notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
+      receiptStore: createDurableReceiptStore(env.DELIVERY_RELAY),
+      sessionStore: createDurableSessionStore(env.DELIVERY_RELAY),
+      tenantJwtReplayCache: createDurableTenantJwtReplayCache(env.DELIVERY_RELAY),
+      complianceStore: createDurableComplianceStore(env.DELIVERY_RELAY),
+      getRelaySigningKey: () => env.DELIVERY_RELAY
+        .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
+        .getReceiptSigningKey(),
+      onWebSocketUpgrade: (req, auth) => {
+        const headers = new Headers(req.headers);
+        headers.delete('x-ws-auth');
+        if (auth) headers.set('x-ws-auth', JSON.stringify(auth));
+        return wsHubStub.fetch(new Request(req.url, { headers }));
+      },
+      onEphemeralCose: (recipientBucket, coseBytes) => {
+        const buf = new ArrayBuffer(coseBytes.byteLength);
+        new Uint8Array(buf).set(coseBytes);
+        return wsHubStub.forwardEphemeralCose(recipientBucket, buf);
+      },
+    });
+    // Only attest to connection details supplied by the Cloudflare edge.
+    options.trustProxy = false;
+    if (options.accessLogPublicJwk || options.accessLogEncKey) {
+      options.peerIp = request.headers.get('CF-Connecting-IP') ?? undefined;
+    }
+    const response = await dispatchDeliveryRelay(request, createDurableDeliveryStore(env.DELIVERY_RELAY), options);
     return response ?? Response.json({ error: 'not_found' }, { status: 404 });
   },
 } satisfies ExportedHandler<CloudflareEnv>;

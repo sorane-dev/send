@@ -23,6 +23,7 @@ jobs:
       - run: npm run test:coverage
       - run: npm run check:worker
       - run: npx wrangler deploy --dry-run --outdir /tmp/send-worker
+      - run: node test/worker-legal-retention.integration.mjs /tmp/send-worker/index.js
       - run: docker build -f deploy/container/Dockerfile .
       - name: Upload TypeScript / Node coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
