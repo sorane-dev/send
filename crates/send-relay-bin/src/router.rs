@@ -1188,6 +1188,7 @@ fn restricted_intake(manifest: &EndpointManifest) -> bool {
         policy.require_oid4vp
             || policy.min_trust_level.is_some()
             || policy.pow_difficulty.unwrap_or(0) != 0
+            || policy.require_pqc_encryption == Some(true)
     })
 }
 
@@ -3593,6 +3594,13 @@ async fn post_ephemeral(
     if body.len() > MAX_COSE_BINARY_BYTES {
         return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     }
+    let ephemeral_bytes = body.to_vec();
+    let ephemeral_env = [(
+        EnvelopeId(Digest32::from_bytes(
+            Sha256::digest(&ephemeral_bytes).into(),
+        )),
+        ephemeral_bytes.clone(),
+    )];
     if let Err(response) = enforce_intake_policy(
         &state,
         &opts,
@@ -3600,7 +3608,7 @@ async fn post_ephemeral(
         &headers,
         Some(&auth),
         "POST:/api/delivery/v1/inbox/ephemeral",
-        None,
+        Some(&ephemeral_env),
     )
     .await
     {
@@ -3608,7 +3616,7 @@ async fn post_ephemeral(
     }
     let delivered = state
         .stream_hub
-        .publish(&target_bucket, StreamEvent::EphemeralCose(body.to_vec()));
+        .publish(&target_bucket, StreamEvent::EphemeralCose(ephemeral_bytes));
     Json(serde_json::json!({ "ok": true, "recipient_bucket": target_bucket, "delivered": delivered })).into_response()
 }
 
