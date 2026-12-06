@@ -1000,6 +1000,27 @@ impl SendClient {
     }
 
     /// Writes authenticated chunks as they arrive. Publish the output only after success.
+    fn is_loopback_http_url(raw: &str) -> bool {
+        let Ok(u) = reqwest::Url::parse(raw) else {
+            return false;
+        };
+        if u.scheme() != "http" && u.scheme() != "https" {
+            return false;
+        }
+        matches!(
+            u.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]") | Some("::1")
+        )
+    }
+
+    pub(crate) fn validate_presigned_url(&self, raw_url: &str) -> Result<bool, ClientError> {
+        if Self::is_loopback_http_url(&self.relay_base) && Self::is_loopback_http_url(raw_url) {
+            return Ok(false);
+        }
+        validate_notification_url(raw_url).map_err(|e| ClientError::UnsafeUrl(e.to_string()))?;
+        Ok(true)
+    }
+
     pub async fn download_blob_to_writer(
         &self,
         recipient: &IdentityBundle,
@@ -1055,7 +1076,13 @@ impl SendClient {
                     let download_url = json["download_url"]
                         .as_str()
                         .ok_or_else(|| ClientError::Malformed("missing download_url".into()))?;
-                    self.blob_http.get(download_url).send().await?
+                    let use_ssrf = self.validate_presigned_url(download_url)?;
+                    let dl_client = if use_ssrf {
+                        &self.ssrf_http
+                    } else {
+                        &self.blob_http
+                    };
+                    dl_client.get(download_url).send().await?
                 }
             }
         };

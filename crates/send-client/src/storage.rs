@@ -361,6 +361,7 @@ impl SendClient {
             if signed.part_grant.is_some() {
                 *grant = signed.part_grant;
             }
+            let use_ssrf = self.validate_presigned_url(&signed.upload_url)?;
             let mut request = template
                 .try_clone()
                 .ok_or_else(|| ClientError::Malformed("in-memory part body not cloneable".into()))?
@@ -374,7 +375,8 @@ impl SendClient {
                     .map_err(|e| ClientError::Malformed(e.to_string()))?;
                 request.headers_mut().insert(name, val);
             }
-            match storage.execute(request).await {
+            let exec_client = if use_ssrf { &self.ssrf_http } else { storage };
+            match exec_client.execute(request).await {
                 Ok(response) if response.status().is_success() => {
                     return response
                         .headers()

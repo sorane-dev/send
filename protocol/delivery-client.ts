@@ -1306,6 +1306,7 @@ export async function uploadEncryptedBlobViaPresign(
     upload_url: string;
     required_headers?: Record<string, string>;
   };
+  assertSafePresignedUrl(presignJson.upload_url, base);
   const s3Res = await fetchImpl(presignJson.upload_url, {
     method: 'PUT',
     redirect: 'error',
@@ -1316,6 +1317,24 @@ export async function uploadEncryptedBlobViaPresign(
     throw new Error(`S3 presigned PUT failed: ${s3Res.status}`);
   }
   return { blobId, method: 'presign' };
+}
+
+function isLoopbackHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function assertSafePresignedUrl(presignedUrl: string, relayBaseUrl: string): void {
+  if (isLoopbackHttpUrl(relayBaseUrl) && isLoopbackHttpUrl(presignedUrl)) {
+    return;
+  }
+  validateSafeHttpsUrl(presignedUrl);
 }
 
 export async function downloadEncryptedBlobViaPresign(
@@ -1375,6 +1394,7 @@ async function fetchBlobViaPresign<T>(
       }
       if (!presignRes.ok) continue;
       const { download_url } = (await presignRes.json()) as { download_url: string };
+      assertSafePresignedUrl(download_url, base);
       const s3Res = await fetchImpl(download_url, { method: 'GET', redirect: 'error' });
       if (s3Res.ok) {
         return await accept(s3Res);
@@ -1783,6 +1803,7 @@ export async function uploadEncryptedBlobChunksViaMultipart(
     let url = signed;
     for (let attempt = 0; ; attempt++) {
       if (url?.part_number !== partNumber) throw new Error(`Missing signature for part ${partNumber}`);
+      assertSafePresignedUrl(url.upload_url, base);
       // Keep the same ciphertext buffer across retries, including when a new signature is obtained.
       const res = await fetchImpl(url.upload_url, {
         method: 'PUT',

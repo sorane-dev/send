@@ -249,9 +249,17 @@ func (c *Client) putBlobPart(ctx context.Context, sender *Identity, id, uploadID
 		if signed.PartGrant != "" {
 			*grant = signed.PartGrant
 		}
+		useSSRF, err := c.validatePresignedURL(signed.URL)
+		if err != nil {
+			return "", err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, signed.URL, bytes.NewReader(ciphertext))
 		if err != nil {
 			return "", err
+		}
+		if useSSRF {
+			storage = *NewSSRFSafeHTTPClient(0)
+			storage.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		}
 		for k, v := range signed.Headers {
 			req.Header.Set(k, v)

@@ -310,12 +310,37 @@ func (c *Client) ResolveAlias(ctx context.Context, alias, bearerToken string) (*
 // SSRF-guarded HTTP client (DNS + Dialer.Control IP validation) and verifies its COSE proof.
 func (c *Client) ResolveWellKnown(ctx context.Context, domain string) (*WellKnownSendDescriptor, error) {
 	trimmed := strings.TrimPrefix(strings.TrimSpace(domain), "web:")
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\?#@: \t\r\n") {
+		return nil, errors.New("send: invalid domain for well-known resolution")
+	}
 	rawURL := "https://" + trimmed + "/.well-known/sorane-send.json"
 	if _, err := ValidateHTTPSURL(rawURL); err != nil {
 		return nil, err
 	}
 	ssrfClient := NewSSRFSafeHTTPClient(30 * time.Second)
 	return fetchAndVerifyWellKnown(ctx, ssrfClient, rawURL)
+}
+
+func isLoopbackHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func (c *Client) validatePresignedURL(rawURL string) (bool, error) {
+	if isLoopbackHTTPURL(c.RelayBase) && isLoopbackHTTPURL(rawURL) {
+		return false, nil
+	}
+	if _, err := ValidateHTTPSURL(rawURL); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func fetchAndVerifyWellKnown(ctx context.Context, hc *http.Client, rawURL string) (*WellKnownSendDescriptor, error) {
@@ -435,6 +460,13 @@ func (c *Client) openBlobDownload(ctx context.Context, recipient *Identity, ref 
 		}
 		if result.DownloadURL == "" {
 			return nil, errors.New("send: presign-download missing download_url")
+		}
+		useSSRF, err := c.validatePresignedURL(result.DownloadURL)
+		if err != nil {
+			return nil, err
+		}
+		if useSSRF {
+			client = NewSSRFSafeHTTPClient(0)
 		}
 		downloadURL = result.DownloadURL
 	}
