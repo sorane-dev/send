@@ -1,0 +1,46 @@
+name: OIDC RP conformance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/oidc-conformance.yml'
+      - 'deploy/oidc-registration/**'
+      - 'worker/*oidc*.ts'
+      - 'worker/delivery-relay.ts'
+      - 'worker/index.ts'
+      - 'package-lock.json'
+
+permissions: {}
+
+jobs:
+  relying-party:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      COMPOSE_FILE: deploy/oidc-registration/compose.oidf.yml
+      LOCAL_OIDF_SUITE: https://localhost:8443
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --ignore-scripts && npm run build
+      - name: Start the OpenID Foundation suite
+        run: |
+          docker compose up -d
+          docker compose exec -T nginx cat /etc/ssl/certs/nginx-selfsigned.crt > "$RUNNER_TEMP/oidf-ca.pem"
+          curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 \
+            --cacert "$RUNNER_TEMP/oidf-ca.pem" "$LOCAL_OIDF_SUITE/api/server"
+      - name: Run the Basic RP plan
+        run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs
+      - name: Run the Configuration RP plan
+        run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs --profile config
+      - name: Stop the suite
+        if: always()
+        run: docker compose down --volumes

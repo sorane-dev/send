@@ -55,7 +55,69 @@ resolving with its current evidence until it is updated, removed, or suspended.
 The relay retains the verified issuer-local subject internally for potential
 account lifecycle integration. Public resolution omits this internal field.
 
-## Run the OIDF Basic RP plan
+## Delegate organization alias decisions to AuthZEN
+
+To use a separate [AuthZEN 1.0](https://openid.net/specs/authorization-api-1_0-final.html)
+policy decision point, set `DELIVERY_OIDC_ALIAS_AUTHZEN` on the relay.
+
+```json
+{
+  "endpoint": "https://idp.example.jp/access/v1/evaluation",
+  "issuer": "https://idp.example.jp",
+  "aliases": ["corp:jp:8000012010038"]
+}
+```
+
+Store the PEP's bearer credential as `DELIVERY_OIDC_ALIAS_AUTHZEN_TOKEN`.
+Bind the credential to an evaluation client on the PDP. Send checks the signed
+OIDC identity and matching organization claim before querying the PDP with an
+`oidc-user` subject identified by the verified `sub` and `properties.issuer`, a
+`publish` action, and the canonical alias as a `send-organization-alias`
+resource. Match those fields in your policy. The decision is evaluated on each
+publication and update. Other aliases use the configured local owners.
+
+A denied decision, a malformed response or an unavailable PDP prevents a new
+binding or update. Existing directory entries use their recorded binding and
+can be suspended with [Shared Signals](shared-signals.md) or relay administration.
+In the isolated monban test, the configured PDP allowed the owner, denied the
+second member with the same corporate claim, and denied the owner's next
+update when its policy was removed. Send's tests also check timeout behavior.
+
+The [OIDF AuthZEN Basic PDP plan](https://openid.net/certification/authzen_testing/)
+recorded **41 PASSED** against monban `6bdf2d63`, which includes the AuthZEN fix
+`9302269c`. The rerun used Suite 5.3.5 (`246b2c1`), static metadata, and a bearer
+API key with the properties fixture (local plan `o11ruFjdNbXC1`). It cleared the
+earlier failures for missing `X-Request-ID` on errors and malformed request
+objects, plus the warnings for unsupported HTTP methods (local plan
+`JRBEhR9AawmVc` on `ad131ef7`). The browser integration above was repeated with
+the same fixed monban revision and confirmed allow, deny, and rejection of a
+subsequent update after policy removal.
+
+## Check a staging relay with a real provider
+
+Use an isolated relay store and a dedicated confidential client in the provider.
+Register the staging callback exactly and configure the relay with the issuer,
+client credentials and registration cookie key. In a new Send browser profile,
+open **Use a different relay** during onboarding and enter the staging HTTPS
+origin before creating the Send identity.
+
+For a corporate alias, issue the same `corporate_number` claim to two test
+accounts and configure only the first account's Send-client subject as an alias
+owner. Confirm the other account is denied, then publish the alias with the
+authorized account and deliver an encrypted message from a separate Send
+profile. With monban, use the pairwise `sub` issued to this client as the owner.
+
+This flow was exercised with Chromium, a local monban `ad131ef7` Node issuer,
+and a local HTTPS Send Worker with isolated SQLite Durable Objects. Both test
+accounts received the same synthetic company claim from monban's token-issue
+hook. The unlisted member was denied, the owner published the alias, and the
+owner decrypted the message delivered by the third profile.
+
+## Run the OIDF Basic and Configuration RP plans
+
+The **OIDC RP conformance** GitHub Actions workflow runs both plans
+on relevant pull requests and supports manual runs. It starts the pinned suite
+from [`compose.oidf.yml`](../../deploy/oidc-registration/compose.oidf.yml).
 
 Use an isolated local OIDF Conformance Suite. The driver uses synthetic keys
 and client credentials, follows the OP's redirect with a simulated browser
@@ -65,10 +127,12 @@ local suite's CA certificate for verified TLS.
 ```sh
 npm run build
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile config
 ```
 
-The driver defaults to the local Suite host `https://localhost.emobix.co.uk:8443`.
-Set `LOCAL_OIDF_SUITE` to use another local installation. Pass an optional module
+The driver defaults to `https://localhost.emobix.co.uk:8443`. When using the
+pinned Compose file, set `LOCAL_OIDF_SUITE=https://localhost:8443` to match the
+image's TLS certificate. Pass an optional module
 name to run one case. The run checks the suite verdict and whether Send created
 the intended binding. The suite can skip the unsigned ID Token module because
 Send requires signed ID Tokens. The run qualifies the tested RP path against
@@ -76,7 +140,17 @@ the local suite. Production IdP registration and formal certification are
 separate steps.
 
 Local plan `SquFqdgtviHPW` on OIDF Suite 5.3.5 at revision `246b2c1` recorded
-13 PASSED and one SKIPPED for the unsigned ID Token module. A local Chromium run
+13 PASSED and one SKIPPED for the unsigned ID Token module. The result was
+reproduced after adding AuthZEN (`BA3ZNh2flbj4K`) and after integrating the
+current main branch (`EzDIvycSyIJqQ`). A local Chromium run
 with Workerd and SQLite Durable Objects exercised Wallet registration, vault
 unlock, callback replay rejection, and encrypted message delivery to the
 published alias from a second browser account.
+
+Configuration RP plan `xO0jSQaciU6Jv` on the same suite recorded **5 PASSED,
+1 SKIPPED** for the optional unsigned ID Token. It covered discovery, rejection
+of mismatched discovery issuer metadata before authorization, the discovered
+JWKS URI, and both signing-key rotation cases. In the two-registration rotation
+case, both callbacks bound the alias. The JWKS discovery case ends at the key
+fetch in the suite. The driver verifies Send reached the UserInfo boundary after
+ID Token verification and stops there, so that case performs no alias binding.

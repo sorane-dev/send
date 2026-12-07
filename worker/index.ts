@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { DurableObject } from 'cloudflare:workers';
 import { deliveryApiRateLimitScope } from './api-rate-limit';
+import { accountSignalTakesPrecedence, type OidcAccountSignal } from './shared-signals';
 import { configureCustomStorage, maintainCustomUpload, storageMaintenanceAt, type StorageRecordStore } from './custom-storage';
 import {
   MAX_COSE_BINARY_BYTES,
@@ -71,6 +72,16 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
       this.signingKey = undefined;
       throw error;
     });
+  }
+
+  getOidcAccountSignal(): OidcAccountSignal | undefined {
+    return this.ctx.storage.kv.get<OidcAccountSignal>('oidcAccountSignal');
+  }
+
+  recordOidcAccountSignal(signal: OidcAccountSignal): void {
+    if (accountSignalTakesPrecedence(signal, this.getOidcAccountSignal())) {
+      this.ctx.storage.kv.put('oidcAccountSignal', signal);
+    }
   }
 
   private async loadReceiptSigningKey(): Promise<RelaySigningKeyPair> {
@@ -1501,7 +1512,12 @@ export function createDurableDeliveryStore(namespace: DurableObjectNamespace<Del
   const bucketStub = (keyHash: string) => namespace.get(namespace.idFromName(`delivery:${keyHash}`));
   const accountStub = (subject: string) => namespace.get(namespace.idFromName(`account:${subject}`));
   const aliasStub = (aliasKey: string) => namespace.get(namespace.idFromName(`alias:${aliasKey}`));
+  const oidcAccountStub = (issuer: string, subject: string) => namespace.getByName(`oidc-account:${JSON.stringify([issuer, subject])}`);
   return {
+    oidcAccountSignals: {
+      getOidcAccountSignal: (issuer, subject) => oidcAccountStub(issuer, subject).getOidcAccountSignal(),
+      recordOidcAccountSignal: (issuer, subject, signal) => oidcAccountStub(issuer, subject).recordOidcAccountSignal(signal),
+    },
     putManifest(keyHash, manifest) {
       return bucketStub(keyHash).putDeliveryManifest(keyHash, manifest);
     },

@@ -51,6 +51,14 @@ import {
   type OidcRegistrationConfig,
 } from './oidc-registration.js';
 import {
+  accountSignalTakesPrecedence, parseSsfReceiverConfig, receiveSsfPush, SSF_PUSH_PATH,
+  type OidcAccountSignal, type OidcAccountSignalStore, type SsfReceiverConfig,
+} from './shared-signals.js';
+import {
+  evaluateOrganizationAlias, organizationAliasEvaluation,
+  type OidcAliasAuthzenConfig, type OrganizationAliasDecision,
+} from './oidc-alias-authzen.js';
+import {
   extractTenantDomainsAndIssuers,
   parseTrustedIssuerJwksEnv,
   parseTrustedIssuersEnv,
@@ -200,6 +208,7 @@ export interface DeliveryInboxCursor { receivedAt: number; envelopeId: string }
 export const DELIVERY_INBOX_PAGE_SIZE = 8;
 
 export interface DeliveryRelayStore {
+  oidcAccountSignals?: OidcAccountSignalStore;
   putManifest(keyHash: string, manifest: EndpointManifest): Promise<'stored' | 'stale_seq'>;
   getManifest(keyHash: string): Promise<EndpointManifest | null>;
   bindAccount(record: AccountBindingRecord): Promise<void>;
@@ -389,20 +398,27 @@ function isOrganizationOidcAlias(alias: string): boolean {
   return alias.startsWith('corp:jp:') || alias.startsWith('google:hd:');
 }
 
-function organizationOidcAliasAuthorized(
+async function organizationOidcAliasDecision(
   alias: string,
   identity: VerifiedOidcIdentity,
-  owners: DeliveryRelayOptions['oidcOrganizationAliasOwners'],
-): boolean {
+  options: DeliveryRelayOptions,
+): Promise<OrganizationAliasDecision> {
   let organizationAlias = isOrganizationOidcAlias(alias) ? alias : null;
   if (!organizationAlias && identity.provider === 'gbizid' && identity.corporateNumber) {
     organizationAlias = normalizeAliasKeyInput(`corp:jp:${identity.corporateNumber}`);
-    if (!organizationAlias) return false;
+    if (!organizationAlias) return 'deny';
   }
-  if (!organizationAlias) return true;
+  if (!organizationAlias) return 'allow';
   const issuer = identity.provider === 'google' && identity.issuer === 'accounts.google.com'
     ? 'https://accounts.google.com' : identity.issuer;
-  return owners?.get(organizationAlias)?.get(issuer)?.has(identity.sub) === true;
+  const request = organizationAliasEvaluation(issuer, identity.sub, organizationAlias);
+  const authzen = options.oidcAliasAuthzen;
+  if (authzen === null) return 'unavailable';
+  if (authzen?.aliases.has(request.resource.id)) {
+    return evaluateOrganizationAlias(authzen, request, options.fetchImpl);
+  }
+  const { id, properties } = request.subject;
+  return options.oidcOrganizationAliasOwners?.get(request.resource.id)?.get(properties.issuer)?.has(id) ? 'allow' : 'deny';
 }
 
 function oidcAliasForIdentity(identity: VerifiedOidcIdentity, requested: string | null): string | null {
@@ -448,15 +464,42 @@ function parseOidcOrganizationAliasOwners(raw: unknown): DeliveryRelayOptions['o
   }
 }
 
+function parseOidcAliasAuthzen(raw: unknown, token: unknown): DeliveryRelayOptions['oidcAliasAuthzen'] {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) return null;
+  try {
+    const { endpoint, issuer, aliases } = JSON.parse(raw);
+    if (typeof endpoint !== 'string' || typeof issuer !== 'string' || !Array.isArray(aliases) || aliases.length === 0
+      || aliases.some((alias) => typeof alias !== 'string' || !isOrganizationOidcAlias(alias) || normalizeAliasKeyInput(alias) !== alias)) return null;
+    for (const rawUrl of [endpoint, issuer]) {
+      const url = new URL(rawUrl);
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+    }
+    return { endpoint, issuer, aliases: new Set<string>(aliases), token };
+  } catch {
+    return null;
+  }
+}
+
 export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
   const manifests = new Map<string, EndpointManifest>();
   const accounts = new Map<string, AccountBindingRecord>();
   const aliases = new Map<string, AliasBindingRecord>();
+  const oidcAccountSignals = new Map<string, OidcAccountSignal>();
   const challenges = new Map<string, { bucket: string; expiresAt: number }>();
   const inboxes = new Map<string, Map<string, DeliveryStoredEnvelope>>();
   const unverifiedEnvelopes = new Map<string, Set<string>>();
 
   return {
+    oidcAccountSignals: {
+      async getOidcAccountSignal(issuer, subject) {
+        return oidcAccountSignals.get(JSON.stringify([issuer, subject]));
+      },
+      async recordOidcAccountSignal(issuer, subject, next) {
+        const key = JSON.stringify([issuer, subject]);
+        if (accountSignalTakesPrecedence(next, oidcAccountSignals.get(key))) oidcAccountSignals.set(key, next);
+      },
+    },
     async putManifest(keyHash, manifest) {
       const existing = manifests.get(keyHash);
       if (existing && manifest.seq <= existing.seq) {
@@ -1093,7 +1136,10 @@ export interface DeliveryRelayOptions {
   githubAppOAuth?: GitHubAppOAuthConfig;
   oidcJwks?: OidcJwks;
   oidcRegistration?: OidcRegistrationConfig;
+  ssfReceiver?: SsfReceiverConfig;
   oidcOrganizationAliasOwners?: ReadonlyMap<string, ReadonlyMap<string, ReadonlySet<string>>>;
+  /** A null configuration denotes a malformed or incomplete PDP configuration. */
+  oidcAliasAuthzen?: OidcAliasAuthzenConfig | null;
   oidcIssuers?: Partial<Record<Exclude<OidcProviderKind, 'google'>, string[]>>;
   oidcAudience?: string;
   trustedIssuerJwks?: TrustedIssuerJwksMap;
@@ -1305,7 +1351,9 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.oidcAudience ?? oidcAudienceRaw ? { oidcAudience: extra.oidcAudience ?? oidcAudienceRaw } : {}),
     oidcIssuers: parseOidcIssuers(env.OIDC_TRUSTED_ISSUERS),
     oidcRegistration: oidcRegistrationConfigFromEnv(env),
+    ssfReceiver: parseSsfReceiverConfig(env.DELIVERY_SSF_RECEIVER),
     oidcOrganizationAliasOwners: parseOidcOrganizationAliasOwners(env.DELIVERY_OIDC_ORGANIZATION_ALIAS_OWNERS),
+    oidcAliasAuthzen: parseOidcAliasAuthzen(env.DELIVERY_OIDC_ALIAS_AUTHZEN, env.DELIVERY_OIDC_ALIAS_AUTHZEN_TOKEN),
     trustedIssuerJwks: extra.trustedIssuerJwks ?? parseTrustedIssuerJwksEnv(jwksRaw),
     trustedIssuers: extra.trustedIssuers ?? parseTrustedIssuersEnv(issuersRaw),
     tenantAuthTokens: extra.tenantAuthTokens ?? parseTenantAuthTokensEnv(tenantRaw),
@@ -1353,6 +1401,16 @@ export async function dispatchDeliveryRelay(
   const complianceStore = options.complianceStore;
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
+
+  if (url.pathname === SSF_PUSH_PATH && request.method === 'POST') {
+    if (!options.ssfReceiver || !store.oidcAccountSignals) return jsonResponse({ error: 'not_found' }, 404);
+    return receiveSsfPush(request, options.ssfReceiver, store.oidcAccountSignals, nowSec);
+  }
+
+  const oidcAccountDisabled = async (issuer: string, subject: string): Promise<boolean> => {
+    const signal = await store.oidcAccountSignals?.getOidcAccountSignal(issuer, subject);
+    return signal?.disabled === true;
+  };
 
   const constantTimeStringEq = (a: string, b: string): boolean => {
     const ab = new TextEncoder().encode(a);
@@ -1848,11 +1906,14 @@ export async function dispatchDeliveryRelay(
       }
       const alias = oidcAliasForIdentity(identity, transaction.alias);
       if (!alias) return oidcRegistrationResult(state, 'alias_mismatch');
-      if (!organizationOidcAliasAuthorized(alias, identity, options.oidcOrganizationAliasOwners)) {
-        return oidcRegistrationResult(state, 'organization_authorization_required');
-      }
-      if (await checkSuspended('alias_key', alias) || await checkSuspended('key_hash', transaction.keyHash)) {
+      if (await oidcAccountDisabled(identity.issuer, identity.sub)
+        || await checkSuspended('alias_key', alias) || await checkSuspended('key_hash', transaction.keyHash)) {
         return oidcRegistrationResult(state, 'suspended');
+      }
+      const decision = await organizationOidcAliasDecision(alias, identity, options);
+      if (decision !== 'allow') {
+        return oidcRegistrationResult(state, decision === 'deny'
+          ? 'organization_authorization_required' : 'organization_authorization_unavailable');
       }
       const manifest = await store.getManifest(transaction.keyHash);
       if (!manifest || await sha256HexBytes(new TextEncoder().encode(manifest.proof)) !== transaction.manifestDigest) {
@@ -3159,9 +3220,12 @@ export async function dispatchDeliveryRelay(
     const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
     if (verified instanceof Response) return verified;
     const identity = verified;
-    if (!organizationOidcAliasAuthorized(identity.subject, identity, options.oidcOrganizationAliasOwners)) {
-      return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
+    if (await oidcAccountDisabled(identity.issuer, identity.sub)) {
+      return jsonResponse({ error: 'oidc_account_disabled' }, 403);
     }
+    const decision = await organizationOidcAliasDecision(identity.subject, identity, options);
+    if (decision === 'unavailable') return jsonResponse({ error: 'organization_alias_authorization_unavailable' }, 503);
+    if (decision === 'deny') return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
 
     const existingManifest = await store.getManifest(keyHash);
     if (
@@ -3320,9 +3384,10 @@ export async function dispatchDeliveryRelay(
 
       aliasKey = oidcAliasForIdentity(identity, aliasKey);
       if (!aliasKey) return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-      if (!organizationOidcAliasAuthorized(aliasKey, identity, options.oidcOrganizationAliasOwners)) {
-        return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
-      }
+      if (await oidcAccountDisabled(identity.issuer, identity.sub)) return jsonResponse({ error: 'oidc_account_disabled' }, 403);
+      const decision = await organizationOidcAliasDecision(aliasKey, identity, options);
+      if (decision === 'unavailable') return jsonResponse({ error: 'organization_alias_authorization_unavailable' }, 503);
+      if (decision === 'deny') return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
       oidcSubject = identity.sub;
       trustLevel = 'idp_verified';
       displayName = identity.displayName;
@@ -3534,6 +3599,10 @@ export async function dispatchDeliveryRelay(
     if (aliasSusp) return aliasSusp;
 
     const binding = await store.getAliasBinding(aliasKey);
+    if (binding?.attestation.kind === 'oidc' && binding.attestation.issuer && binding.oidc_subject
+      && await oidcAccountDisabled(binding.attestation.issuer, binding.oidc_subject)) {
+      return jsonResponse({ error: 'alias_not_found' }, 404);
+    }
     const verified = binding?.attestation?.verification_version === 2 && binding.trust_level !== 'self_asserted';
     const verifiedDomain = verified ? binding.org_domain : undefined;
     if (isBlind) {

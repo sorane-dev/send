@@ -327,7 +327,7 @@ export function createVerifier({
     let issuer;
     let iaca;
     for (const root of roots) {
-      issuer = await verifyX5chainAndExtractLeafP256Jwk(chains[0], [root], nowSec).catch(() => undefined);
+      issuer = await verifyX5chainAndExtractLeafP256Jwk(chains[0], [root], nowSec, 'mdoc-document').catch(() => undefined);
       if (issuer) { iaca = root; break; }
     }
     if (!issuer) throw new Error('Untrusted mdoc issuer');

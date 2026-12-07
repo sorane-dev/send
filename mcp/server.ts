@@ -138,6 +138,7 @@ export async function verifyX5ChainWithIacaPems(
       certChainDer,
       rootDers,
       Math.floor(nowMs / 1000),
+      'mdoc-document',
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

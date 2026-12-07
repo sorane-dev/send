@@ -270,7 +270,7 @@ export async function prepareMdocPresentation({
     }
     const chain = verified.issuer_cert_chain_der;
     const issuerRoot = await Promise.any(issuerRoots.map(async (root) => {
-      await verifyX5chainAndExtractLeafP256Jwk(chain, [root], seconds());
+      await verifyX5chainAndExtractLeafP256Jwk(chain, [root], seconds(), 'mdoc-document');
       return root;
     }));
     const issuerSigned = decodeMdocCborExact(encoded);
