@@ -3,7 +3,8 @@
 The Send PWA Wallet uses the TypeScript relay as a confidential OIDC relying
 party. Publish your Send identity before registering its public alias. Wallet
 offers **Verify and publish** when the same-origin relay has OIDC registration
-configured. Leave the alias blank to use the verified account's address.
+configured. Leave the alias blank to use the provider's default alias. Google
+uses the verified address, and a generic OIDC provider uses its issuer and subject.
 After returning from the provider, unlock the same Send vault to confirm the
 published alias. A sender on that relay can enter the full alias in **New chat**
 to resolve and verify the recipient manifest.
@@ -11,7 +12,7 @@ to resolve and verify the recipient manifest.
 ## Configure a relay
 
 Register a confidential client with an OpenID Provider supporting authorization
-code flow with S256 PKCE and `client_secret_basic`. Register the exact callback
+code flow with S256 PKCE. Register the exact callback
 at `https://<send-host>/api/delivery/v1/oauth/oidc/callback`.
 
 Set `DELIVERY_OIDC_REGISTRATION` to a JSON configuration like this.
@@ -25,7 +26,8 @@ Set `DELIVERY_OIDC_REGISTRATION` to a JSON configuration like this.
 }
 ```
 
-Store the provider's client secret as `DELIVERY_OIDC_CLIENT_SECRET`. Generate a
+For the default `client_secret_basic`, store the provider's client secret as
+`DELIVERY_OIDC_CLIENT_SECRET`. Generate a
 separate relay-only `DELIVERY_OIDC_COOKIE_KEY` with
 `node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))'`
 and store it as a secret. Use the same cookie key on every instance of this relay.
@@ -33,6 +35,15 @@ Rotating the key expires pending registrations. The relay discovers endpoint
 metadata from the configured issuer. Signed ID Tokens use RS256 by default.
 Set `"id_token_alg": "ES256"` if the provider and client registration agree on
 ES256. The relay supports one browser OIDC provider per deployment.
+
+For Mikaki, register the client's ES256 public JWK including its `kid`. Use
+`"provider": "oidc"`, `"token_endpoint_auth_method": "private_key_jwt"`,
+`"id_token_alg": "ES256"` and `"scope": "openid"`. Store the matching private
+P-256 JWK including the same `kid` as `DELIVERY_OIDC_CLIENT_SIGNING_JWK`. Send
+signs a new assertion for each token request with the discovered token endpoint
+as its audience. Set `"scope": "openid email"` only when the Mikaki deployment
+enables verified email and the client and user have granted its release. The
+alias continues to use the issuer and the pairwise subject.
 
 Updates to OIDC-backed corporate and Workspace organization aliases require an
 explicit mapping from canonical alias to trusted issuer to issuer-local subject.
@@ -113,10 +124,11 @@ accounts received the same synthetic company claim from monban's token-issue
 hook. The unlisted member was denied, the owner published the alias, and the
 owner decrypted the message delivered by the third profile.
 
-## Run the OIDF Basic and Configuration RP plans
+## Run the OIDF RP plans
 
-The **OIDC RP conformance** GitHub Actions workflow runs both plans
-on relevant pull requests and supports manual runs. It starts the pinned suite
+The **OIDC RP conformance** GitHub Actions workflow runs the Basic and
+Configuration plans and selected Core RP cases for `private_key_jwt` on relevant
+pull requests. It supports manual runs and starts the pinned suite
 from [`compose.oidf.yml`](../../deploy/oidc-registration/compose.oidf.yml).
 
 Use an isolated local OIDF Conformance Suite. The driver uses synthetic keys
@@ -128,6 +140,7 @@ local suite's CA certificate for verified TLS.
 npm run build
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile config
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile private-key-jwt
 ```
 
 The driver defaults to `https://localhost.emobix.co.uk:8443`. When using the
@@ -154,3 +167,14 @@ JWKS URI, and both signing-key rotation cases. In the two-registration rotation
 case, both callbacks bound the alias. The JWKS discovery case ends at the key
 fetch in the suite. The driver verifies Send reached the UserInfo boundary after
 ID Token verification and stops there, so that case performs no alias binding.
+
+Core RP plan `A5P0nMPvlN1EG` recorded **17 PASSED** for the selected code-flow
+cases with `private_key_jwt`, including nonce and ID Token rejection, UserInfo
+subject matching, discovery, and signing-key rotation. The suite validated the
+client assertions against an ephemeral public JWK. These are selected cases
+from the Comprehensive Core RP plan.
+
+An isolated run against the Mikaki normal-profile Worker at `3b47fd40` also
+published the issuer-scoped subject alias with both `openid` and `openid email`.
+It used a test client, seeded SSO and consent, and ephemeral signing keys. The
+verified email appeared only for the authorized `openid email` request.

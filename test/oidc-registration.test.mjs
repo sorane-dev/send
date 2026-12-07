@@ -15,16 +15,22 @@ const clientId = 'send-registration';
 const clientSecret = 'test-only-client-secret';
 const time = 1_800_000_000_000;
 
-async function fixture() {
+async function fixture(privateJwt = false) {
   const signing = await generateSigningKeyPair();
   const encryption = await generateEncryptionKeyPair();
   const signingKey = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const jwk = await crypto.subtle.exportKey('jwk', signingKey.publicKey);
+  const assertionKey = privateJwt
+    ? await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) : undefined;
+  const assertions = new Set();
   const store = createMemoryDeliveryRelayStore();
   const options = deliveryRelayOptionsFromEnv({
     DELIVERY_OIDC_REGISTRATION: JSON.stringify({ issuer, provider: 'google', client_id: clientId,
-      redirect_uri: `${oidc}/callback`, id_token_alg: 'ES256' }),
-    DELIVERY_OIDC_CLIENT_SECRET: clientSecret,
+      redirect_uri: `${oidc}/callback`, id_token_alg: 'ES256',
+      ...(assertionKey && { token_endpoint_auth_method: 'private_key_jwt', scope: 'openid email' }) }),
+    ...(assertionKey ? { DELIVERY_OIDC_CLIENT_SIGNING_JWK: JSON.stringify({
+      ...await crypto.subtle.exportKey('jwk', assertionKey.privateKey), kid: 'send-client-key',
+    }) } : { DELIVERY_OIDC_CLIENT_SECRET: clientSecret }),
     DELIVERY_OIDC_COOKIE_KEY: randomBytes(32).toString('base64url'),
   });
   let now = time;
@@ -36,6 +42,7 @@ async function fixture() {
     issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`,
     jwks_uri: `${issuer}/jwks`, userinfo_endpoint: `${issuer}/userinfo`,
     code_challenge_methods_supported: ['S256'], authorization_response_iss_parameter_supported: true,
+    ...(assertionKey && { token_endpoint_auth_methods_supported: ['private_key_jwt'] }),
   };
   options.nowMs = () => now;
   options.fetchImpl = async (url, init) => {
@@ -48,7 +55,24 @@ async function fixture() {
     }
     assert.equal(url, metadata.token_endpoint);
     exchanges++;
-    assert.equal(init.headers.authorization, `Basic ${btoa(`${clientId}:${clientSecret}`)}`);
+    if (assertionKey) {
+      assert.equal(init.headers.authorization, undefined);
+      assert.equal(init.body.get('client_id'), clientId);
+      assert.equal(init.body.get('client_assertion_type'), 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer');
+      const [header, claims, signature] = init.body.get('client_assertion').split('.');
+      const decode = (part) => JSON.parse(Buffer.from(part, 'base64url').toString());
+      assert.deepEqual(decode(header), { alg: 'ES256', typ: 'JWT', kid: 'send-client-key' });
+      const { jti, ...fields } = decode(claims);
+      assert.deepEqual(fields, { iss: clientId, sub: clientId, aud: metadata.token_endpoint,
+        iat: now / 1000, exp: now / 1000 + 60 });
+      assert.equal(typeof jti, 'string');
+      assert.ok(jti && !assertions.has(jti));
+      assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, assertionKey.publicKey,
+        Buffer.from(signature, 'base64url'), new TextEncoder().encode(`${header}.${claims}`)));
+      assertions.add(jti);
+    } else {
+      assert.equal(init.headers.authorization, `Basic ${btoa(`${clientId}:${clientSecret}`)}`);
+    }
     assert.equal(init.body.get('redirect_uri'), `${oidc}/callback`);
     assert.equal(init.body.get('grant_type'), 'authorization_code');
     const challenge = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(init.body.get('code_verifier')));
@@ -93,6 +117,7 @@ async function fixture() {
       authorize = new URL((await started.json()).authorization_url);
       assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
       assert.equal(authorize.searchParams.get('client_id'), clientId);
+      assert.equal(authorize.searchParams.get('scope'), assertionKey ? 'openid email' : 'openid email profile');
       const callback = new URL(`${oidc}/callback`);
       callback.search = new URLSearchParams({ state: authorize.searchParams.get('state'), iss: issuer, code: 'fixture-code' });
       return { callback, cookie: cookie.split(';', 1)[0] };
@@ -123,6 +148,15 @@ test('OIDC callback binds the intended DID and alias once, and keeps the IdP sub
   const resolved = await f.send(`${base}/aliases/resolve?alias=${alias}`).then((res) => res.json());
   assert.equal(resolved.trust_level, 'idp_verified');
   assert.equal(resolved.oidc_subject, undefined);
+});
+
+test('OIDC callback signs a fresh ES256 client assertion for each token exchange', async () => {
+  const f = await fixture(true);
+  for (const attempt of [1, 2]) {
+    const { callback, cookie } = await f.start();
+    assert.equal(result(await f.send(callback, { headers: { cookie } })), 'bound');
+    assert.equal(f.exchanges(), attempt);
+  }
 });
 
 test('OIDC registration requires organization authority as well as an exact verified alias', async () => {
