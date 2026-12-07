@@ -12,9 +12,11 @@ import { connectSsfTransmitter } from './streams.mjs';
 
 const { values, positionals: [certPath, keyPath] } = parseArgs({
   allowPositionals: true,
-  options: { module: { type: 'string', multiple: true, default: [] } },
+  options: { module: { type: 'string', multiple: true, default: [] }, auth: { type: 'string', default: 'static' } },
 });
 assert.ok(certPath && keyPath, 'Supply the local receiver TLS certificate and key paths');
+assert.ok(['static', 'dynamic'].includes(values.auth), 'Auth mode must be static or dynamic');
+const dynamic = values.auth === 'dynamic';
 const suite = new URL(process.env.LOCAL_OIDF_SUITE ?? 'https://localhost.emobix.co.uk:8443');
 const pushUrl = new URL(SSF_PUSH_PATH, process.env.LOCAL_SSF_RECEIVER ?? 'https://host.docker.internal:8795');
 const audience = `send-ssf-${randomBytes(6).toString('hex')}`;
@@ -72,15 +74,16 @@ try {
   const version = await api('/api/server');
   const plan = await api('/api/plan', 'POST', {
     planName: 'openid-ssf-receiver-caep-test-plan',
-    variant: JSON.stringify({ ssf_delivery_mode: 'push', ssf_auth_mode: 'static', client_auth_type: 'client_secret_basic' }),
+    variant: JSON.stringify({ ssf_delivery_mode: 'push', ssf_auth_mode: values.auth, client_auth_type: 'client_secret_basic' }),
   }, {
     alias: audience, description: 'Send Shared Signals Receiver isolated push test',
+    ...(dynamic && { client: { client_id: audience, client_secret: randomBytes(32).toString('base64url') } }),
     ssf: { stream: { audience }, subjects: { valid: [
       { format: 'email', email: 'test@example.test' },
       { format: 'iss_sub', iss: 'https://idp.example.test', sub: 'synthetic-ssf-subject' },
     ] } },
   });
-  console.log(JSON.stringify({ suite: version.version, revision: version.revision, plan: plan.id }));
+  console.log(JSON.stringify({ suite: version.version, revision: version.revision, plan: plan.id, auth: values.auth }));
   for (const name of values.module) assert.ok(plan.modules.some(({ testModule }) => name === testModule), `Unknown module ${name}`);
 
   for (const { testModule: name } of plan.modules) {
@@ -91,10 +94,14 @@ try {
     let transmitter;
     let streamId;
     try {
+      await waitFor(() => api(`/api/info/${id}`), (run) => run.status === 'WAITING');
       const { exposed } = await waitFor(() => api(`/api/runner/${id}`), (run) => run.exposed?.ssf_configuration_url);
       transmitter = await connectSsfTransmitter({
         issuer: exposed.ssf_issuer, metadataUrl: exposed.ssf_configuration_url,
-        audience, token: exposed.ssf_tx_access_token,
+        audience,
+        ...(dynamic ? { credentials: {
+          tokenEndpoint: exposed.ssf_token_endpoint, clientId: exposed.ssf_client_id, clientSecret: exposed.ssf_client_secret,
+        } } : { token: exposed.ssf_tx_access_token }),
       }, suiteFetch);
       const jwks = await transmitter.keys();
       if (name.endsWith('-stream-issuer-mismatch')) {
@@ -117,6 +124,9 @@ try {
         }
         if (!name.endsWith('-create-delete')) {
           await waitFor(() => fixture.statuses.includes(202), Boolean);
+          if (name.endsWith('-access-token-expiry')) {
+            await waitFor(() => fixture.statuses.filter((status) => status === 202).length >= 2, Boolean);
+          }
           // Keep the stream open while later queued events and retry deliveries arrive.
           if (/supported-events|invalid-set-rejection|queued-events|redelivered-set|caep-interop/.test(name)) {
             await delay(name.endsWith('-caep-interop') ? 18_000 : 9000);

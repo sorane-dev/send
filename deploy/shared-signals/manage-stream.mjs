@@ -11,7 +11,11 @@ const { positionals: [command], values } = parseArgs({
   },
 });
 if (!['create', 'verify', 'delete'].includes(command)) throw new Error('Expected create, verify, or delete');
-const stream = await connectSsfTransmitter({ issuer: values.issuer, audience: values.audience, token: process.env.SSF_MANAGEMENT_TOKEN });
+const { SSF_MANAGEMENT_TOKEN: token, SSF_TOKEN_ENDPOINT: tokenEndpoint,
+  SSF_CLIENT_ID: clientId, SSF_CLIENT_SECRET: clientSecret } = process.env;
+const credentials = tokenEndpoint !== undefined || clientId !== undefined || clientSecret !== undefined
+  ? { tokenEndpoint, clientId, clientSecret } : undefined;
+const stream = await connectSsfTransmitter({ issuer: values.issuer, audience: values.audience, token, credentials });
 if (command === 'create') {
   const jwks = await stream.keys();
   if (!Array.isArray(jwks.keys) || !jwks.keys.length || jwks.keys.length > 16

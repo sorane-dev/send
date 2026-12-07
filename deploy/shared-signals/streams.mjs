@@ -13,24 +13,78 @@ function httpsUrl(raw) {
   return url;
 }
 
-export async function connectSsfTransmitter({ issuer, metadataUrl, audience, token }, fetcher = fetch) {
+const READ_SCOPE = 'ssf.read';
+const MANAGE_SCOPE = 'ssf.manage';
+
+function clientCredentialsTokens({ tokenEndpoint, clientId, clientSecret }, fetcher) {
+  const url = httpsUrl(tokenEndpoint);
+  if (!clientId || !clientSecret) throw new Error('SSF client ID and secret are required');
+  const basicPart = (value) => new URLSearchParams({ v: value }).toString().slice(2);
+  const basic = btoa(`${basicPart(clientId)}:${basicPart(clientSecret)}`);
+  const tokens = new Map();
+
+  return async (scope, rejectedToken) => {
+    const cached = tokens.get(scope);
+    if (cached && cached.token !== rejectedToken && Date.now() < cached.expiresAt) return cached.token;
+    const requestedAt = Date.now();
+    const response = await fetcher(url, {
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000),
+      headers: { accept: 'application/json', authorization: `Basic ${basic}` },
+      body: new URLSearchParams({ grant_type: 'client_credentials', scope }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`SSF token endpoint returned HTTP ${response.status}`);
+    }
+    const issued = await readJsonObject(response, 64 * 1024);
+    const token = issued?.access_token;
+    if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)
+      || typeof issued.token_type !== 'string' || issued.token_type.toLowerCase() !== 'bearer' || issued.error !== undefined) {
+      throw new Error('Invalid SSF token response');
+    }
+    if (issued.scope !== undefined) {
+      const granted = typeof issued.scope === 'string' ? issued.scope.split(' ') : [];
+      if (!granted.includes(scope) && !(scope === READ_SCOPE && granted.includes(MANAGE_SCOPE))) {
+        throw new Error('SSF access token lacks the requested scope');
+      }
+    }
+    const lifetime = issued.expires_in;
+    if (lifetime !== undefined && (!Number.isSafeInteger(lifetime) || lifetime <= 0)) {
+      throw new Error('Invalid SSF access token lifetime');
+    }
+    if (lifetime !== undefined) tokens.set(scope, { token, expiresAt: requestedAt + (lifetime - 1) * 1000 });
+    return token;
+  };
+}
+
+export async function connectSsfTransmitter({ issuer, metadataUrl, audience, token, credentials }, fetcher = fetch) {
   const { origin } = httpsUrl(issuer);
-  if (!audience || !token) throw new Error('An SSF audience and management token are required');
+  if (!audience || Boolean(token) === Boolean(credentials)) {
+    throw new Error('An SSF audience and either a management token or OAuth client credentials are required');
+  }
+  const getToken = credentials ? clientCredentialsTokens(credentials, fetcher) : () => token;
   const endpoint = (raw) => {
     const url = httpsUrl(raw);
     if (url.origin !== origin) throw new Error('SSF endpoint does not belong to the configured issuer origin');
     return url;
   };
-  const call = async (url, method = 'GET', body, sendToken = true) => {
-    const result = await fetcher(url, {
+  const call = async (url, method = 'GET', body, scope = method === 'GET' ? READ_SCOPE : MANAGE_SCOPE) => {
+    const send = (bearer) => fetcher(url, {
       method, redirect: 'manual', signal: AbortSignal.timeout(8000),
       headers: {
         accept: 'application/json',
-        ...(sendToken ? { authorization: `Bearer ${token}` } : {}),
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    const bearer = scope && await getToken(scope);
+    let result = await send(bearer);
+    if (credentials && bearer && result.status === 401
+      && /\bBearer\s+[^\r\n]*\berror\s*=\s*"?invalid_token\b/i.test(result.headers.get('www-authenticate') ?? '')) {
+      await result.body?.cancel();
+      result = await send(await getToken(scope, bearer));
+    }
     if (!result.ok) {
       await result.body?.cancel();
       throw new Error(`${method} ${url.pathname} returned HTTP ${result.status}`);
@@ -42,7 +96,7 @@ export async function connectSsfTransmitter({ issuer, metadataUrl, audience, tok
     if (!value) throw new Error('Invalid SSF JSON response');
     return value;
   };
-  const metadata = await json(endpoint(metadataUrl ?? `${issuer.replace(/\/$/, '')}/.well-known/ssf-configuration`), 'GET', undefined, false);
+  const metadata = await json(endpoint(metadataUrl ?? `${issuer.replace(/\/$/, '')}/.well-known/ssf-configuration`), 'GET', undefined, null);
   if (metadata.issuer !== issuer) throw new Error('SSF discovery issuer mismatch');
   const configurationEndpoint = endpoint(metadata.configuration_endpoint);
   const verificationEndpoint = endpoint(metadata.verification_endpoint);
@@ -69,7 +123,7 @@ export async function connectSsfTransmitter({ issuer, metadataUrl, audience, tok
   const remove = async (id) => { await call(streamUrl(id), 'DELETE'); };
   return {
     issuer, audience,
-    keys: () => json(jwksEndpoint, 'GET', undefined, false),
+    keys: () => json(jwksEndpoint, 'GET', undefined, null),
     async create(pushEndpoint, events = RISC_ACCOUNT_EVENTS) {
       const stream = await json(configurationEndpoint, 'POST', {
         delivery: { method: 'urn:ietf:rfc:8935', endpoint_url: httpsUrl(pushEndpoint).href },
