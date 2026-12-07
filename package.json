@@ -14,6 +14,7 @@
     "test": "npm run build:site && node --test test/*.test.mjs",
     "test:procedure-browser": "npm run build:site && node --test test/browser/procedure-intake.mjs",
     "test:coverage": "npm run build && npm run build:site && mkdir -p artifacts && node --test --experimental-test-coverage --test-coverage-exclude=\"test/**\" --test-coverage-exclude=\"protocol/vendor/**\" --test-coverage-exclude=\"dist/app/protocol/**\" --test-reporter=lcov --test-reporter-destination=artifacts/ts-coverage.lcov --test-reporter=spec --test-reporter-destination=stdout test/*.test.mjs",
+    "test:e2e": "npm run build:site && node --test test/e2e/*.e2e.mjs",
     "metrics": "node scripts/metrics.mjs",
     "metrics:record": "node scripts/metrics.mjs --record",
     "start": "node deploy/container/server.mjs",
