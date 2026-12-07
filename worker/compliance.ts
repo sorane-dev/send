@@ -2,6 +2,22 @@
 // Legal compliance, takedown, suspension, legal hold, encrypted access audit,
 // tamper-evident admin audit chain, and verified abuse report primitives.
 
+import { ml_kem768_x25519, ml_kem1024 } from '../protocol/vendor/xwing.mjs';
+import {
+  AEAD_ALG_AES_256_GCM,
+  AEAD_BY_ALG_NAME,
+  HASH_ALG_SHA256,
+  HASH_BY_ALG_NAME,
+  KDF_ALG_HKDF_SHA256,
+  KDF_ALG_HKDF_SHA384,
+  KDF_BY_ALG_NAME,
+  canMintState,
+  canVerifyState,
+  effectiveAlgorithmState,
+  type AgilityPolicy,
+  type HashAlgName,
+} from '../protocol/crypto-agility.js';
+
 export type ComplianceTargetKind =
   | 'key_hash'
   | 'alias_key'
@@ -111,6 +127,8 @@ export interface AdminAuditEntry {
   case_ref?: string;
   detail?: Record<string, unknown>;
   occurred_at_ms: number;
+  /** Hash algorithm used to compute entry_hash (defaults to 'sha-256' for legacy entries). */
+  hash_alg?: HashAlgName;
   prev_hash: string;
   entry_hash: string;
 }
@@ -288,19 +306,57 @@ export async function openAccessNetworkInfo(
 }
 
 const ECIES_ACCESS_LOG_INFO = new TextEncoder().encode('sorane.access-log.ecies-p256.v1');
+const XWING_ACCESS_LOG_INFO = new TextEncoder().encode('sorane.access-log.xwing.v1');
+const MLKEM1024_ACCESS_LOG_INFO = new TextEncoder().encode('sorane.access-log.mlkem1024.v1');
 
 /**
- * Write-only asymmetric sealing using ephemeral P-256 ECDH + HKDF-SHA256 + AES-256-GCM.
+ * Write-only asymmetric sealing supporting:
+ * - Post-Quantum Hybrid `X-Wing` (`xwing1:...`, HNDL-resistant)
+ * - Post-Quantum CNSA 2.0 `ML-KEM-1024` (`mlkem1024v1:...`, Category 5 HNDL-resistant)
+ * - Legacy classical P-256 ECIES (`eciesp256v1:...`)
  * The live relay only holds the public JWK and cannot decrypt historical IP/port logs
  * even if compromised; decryption requires the offline/KMS private JWK.
  */
 export async function sealAccessNetworkInfoWithPublicJwk(
   info: ClientNetworkInfo,
-  recipientPublicJwk: JsonWebKey,
+  recipientPublicJwk: JsonWebKey | Record<string, unknown>,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<string> {
+  const jwk = recipientPublicJwk as Record<string, unknown>;
+  const plaintext = new TextEncoder().encode(JSON.stringify(info));
+  const aead = AEAD_BY_ALG_NAME.get(AEAD_ALG_AES_256_GCM)!;
+
+  if (jwk.kty === 'AKP' && (jwk.alg === 'X-Wing' || jwk.alg === 'ML-KEM-1024') && typeof jwk.pub === 'string') {
+    const isMlKem1024 = jwk.alg === 'ML-KEM-1024';
+    const kemAlg = isMlKem1024 ? 'ML-KEM-1024' : 'X-Wing';
+    const kdfAlg = isMlKem1024 ? KDF_ALG_HKDF_SHA384 : KDF_ALG_HKDF_SHA256;
+    if (agilityPolicy) {
+      if (!canMintState(effectiveAlgorithmState(agilityPolicy, kemAlg))) {
+        throw new Error(`Access log KEM ${kemAlg} is denied for minting by active agility policy`);
+      }
+      if (!canMintState(effectiveAlgorithmState(agilityPolicy, kdfAlg))) {
+        throw new Error(`Access log KDF ${kdfAlg} is denied for minting by active agility policy`);
+      }
+    }
+    const pubBytes = decodeBase64Url(jwk.pub);
+    const { cipherText, sharedSecret } = isMlKem1024
+      ? ml_kem1024.encapsulate(pubBytes)
+      : ml_kem768_x25519.encapsulate(pubBytes);
+    const kdf = KDF_BY_ALG_NAME.get(kdfAlg)!;
+    const infoLabel = isMlKem1024 ? MLKEM1024_ACCESS_LOG_INFO : XWING_ACCESS_LOG_INFO;
+    const key = await kdf.deriveBytes(sharedSecret, cipherText, infoLabel, 32);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await aead.encrypt(key, iv, plaintext, cipherText);
+    const prefix = isMlKem1024 ? 'mlkem1024v1:' : 'xwing1:';
+    return `${prefix}${encodeBase64Url(cipherText)}.${encodeBase64Url(iv)}.${encodeBase64Url(ciphertext)}`;
+  }
+
+  if (agilityPolicy && !canMintState(effectiveAlgorithmState(agilityPolicy, 'ECDH-ES+HKDF-256'))) {
+    throw new Error('Access log P-256 ECIES is denied for minting by active agility policy');
+  }
   const recipientPub = await crypto.subtle.importKey(
     'jwk',
-    { kty: 'EC', crv: 'P-256', x: recipientPublicJwk.x, y: recipientPublicJwk.y },
+    { kty: 'EC', crv: 'P-256', x: jwk.x as string, y: jwk.y as string },
     { name: 'ECDH', namedCurve: 'P-256' },
     false,
     [],
@@ -325,7 +381,6 @@ export async function sealAccessNetworkInfoWithPublicJwk(
     ['encrypt'],
   );
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plaintext = new TextEncoder().encode(JSON.stringify(info));
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: epkRaw }, aesKey, plaintext),
   );
@@ -334,10 +389,52 @@ export async function sealAccessNetworkInfoWithPublicJwk(
 
 export async function openAccessNetworkInfoWithPrivateJwk(
   sealed: string,
-  recipientPrivateJwk: JsonWebKey,
+  recipientPrivateJwk: JsonWebKey | Record<string, unknown>,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<ClientNetworkInfo> {
+  const jwk = recipientPrivateJwk as Record<string, unknown>;
+  const aead = AEAD_BY_ALG_NAME.get(AEAD_ALG_AES_256_GCM)!;
+
+  if (sealed.startsWith('xwing1:') || sealed.startsWith('mlkem1024v1:')) {
+    const isMlKem1024 = sealed.startsWith('mlkem1024v1:');
+    const prefix = isMlKem1024 ? 'mlkem1024v1:' : 'xwing1:';
+    const kemAlg = isMlKem1024 ? 'ML-KEM-1024' : 'X-Wing';
+    const kdfAlg = isMlKem1024 ? KDF_ALG_HKDF_SHA384 : KDF_ALG_HKDF_SHA256;
+    if (agilityPolicy) {
+      if (!canVerifyState(effectiveAlgorithmState(agilityPolicy, kemAlg))) {
+        throw new Error(`Access log KEM ${kemAlg} is denied by active agility policy`);
+      }
+      if (!canVerifyState(effectiveAlgorithmState(agilityPolicy, kdfAlg))) {
+        throw new Error(`Access log KDF ${kdfAlg} is denied by active agility policy`);
+      }
+    }
+    if (jwk.kty !== 'AKP' || jwk.alg !== kemAlg || typeof jwk.priv !== 'string') {
+      throw new Error(`Expected ${kemAlg} private JWK to open ${prefix} access audit entry`);
+    }
+    const parts = sealed.slice(prefix.length).split('.');
+    if (parts.length !== 3) throw new Error(`Malformed ${prefix} access audit entry`);
+    const kemCt = decodeBase64Url(parts[0]);
+    const iv = decodeBase64Url(parts[1]);
+    const ciphertext = decodeBase64Url(parts[2]);
+    const privBytes = decodeBase64Url(jwk.priv);
+    const sharedSecret = isMlKem1024
+      ? ml_kem1024.decapsulate(
+          kemCt,
+          privBytes.length === 64 ? ml_kem1024.keygen(privBytes).secretKey : privBytes,
+        )
+      : ml_kem768_x25519.decapsulate(kemCt, privBytes);
+    const kdf = KDF_BY_ALG_NAME.get(kdfAlg)!;
+    const infoLabel = isMlKem1024 ? MLKEM1024_ACCESS_LOG_INFO : XWING_ACCESS_LOG_INFO;
+    const key = await kdf.deriveBytes(sharedSecret, kemCt, infoLabel, 32);
+    const plainBuf = await aead.decrypt(key, iv, ciphertext, kemCt);
+    return JSON.parse(new TextDecoder().decode(plainBuf)) as ClientNetworkInfo;
+  }
+
   if (!sealed.startsWith('eciesp256v1:')) {
-    throw new Error('Access audit entry is not P-256 ECIES sealed');
+    throw new Error('Access audit entry is not P-256 ECIES or PQC KEM sealed');
+  }
+  if (agilityPolicy && !canVerifyState(effectiveAlgorithmState(agilityPolicy, 'ECDH-ES+HKDF-256'))) {
+    throw new Error('Access log P-256 ECIES is denied by active agility policy');
   }
   const parts = sealed.slice('eciesp256v1:'.length).split('.');
   if (parts.length !== 3) throw new Error('Malformed ECIES access audit entry');
@@ -347,7 +444,7 @@ export async function openAccessNetworkInfoWithPrivateJwk(
 
   const recipientPriv = await crypto.subtle.importKey(
     'jwk',
-    { kty: 'EC', crv: 'P-256', x: recipientPrivateJwk.x, y: recipientPrivateJwk.y, d: recipientPrivateJwk.d },
+    { kty: 'EC', crv: 'P-256', x: jwk.x as string, y: jwk.y as string, d: jwk.d as string },
     { name: 'ECDH', namedCurve: 'P-256' },
     false,
     ['deriveBits'],
@@ -380,8 +477,15 @@ export async function openAccessNetworkInfoWithPrivateJwk(
   return JSON.parse(new TextDecoder().decode(plainBuf)) as ClientNetworkInfo;
 }
 
-export async function computeAdminAuditHash(entry: Omit<AdminAuditEntry, 'entry_hash'>): Promise<string> {
-  const canonical = JSON.stringify({
+export async function computeAdminAuditHash(
+  entry: Omit<AdminAuditEntry, 'entry_hash'>,
+  agilityPolicy?: AgilityPolicy,
+): Promise<string> {
+  const alg: HashAlgName = entry.hash_alg ?? HASH_ALG_SHA256;
+  if (agilityPolicy && !canMintState(effectiveAlgorithmState(agilityPolicy, alg))) {
+    throw new Error(`Admin audit hash algorithm ${alg} is denied for minting by active agility policy`);
+  }
+  const canonicalObj: Record<string, unknown> = {
     seq: entry.seq,
     action: entry.action,
     actor: entry.actor,
@@ -390,16 +494,32 @@ export async function computeAdminAuditHash(entry: Omit<AdminAuditEntry, 'entry_
     case_ref: entry.case_ref ?? null,
     detail: entry.detail ?? null,
     occurred_at_ms: entry.occurred_at_ms,
+    ...(entry.hash_alg ? { hash_alg: entry.hash_alg } : {}),
     prev_hash: entry.prev_hash,
-  });
-  return sha256Hex(canonical);
+  };
+  const canonical = JSON.stringify(canonicalObj);
+  if (!entry.hash_alg || entry.hash_alg === HASH_ALG_SHA256) {
+    return sha256Hex(canonical);
+  }
+  const provider = HASH_BY_ALG_NAME.get(alg);
+  if (!provider) {
+    throw new Error(`Unsupported admin audit hash algorithm: ${alg}`);
+  }
+  return provider.digestHex(new TextEncoder().encode(canonical));
 }
 
-export async function verifyAdminAuditChain(entries: readonly AdminAuditEntry[]): Promise<boolean> {
+export async function verifyAdminAuditChain(
+  entries: readonly AdminAuditEntry[],
+  agilityPolicy?: AgilityPolicy,
+): Promise<boolean> {
   let expectedPrev = GENESIS_ADMIN_AUDIT_HASH;
   let expectedSeq = 1;
   for (const entry of entries) {
     if (entry.seq !== expectedSeq || entry.prev_hash !== expectedPrev) return false;
+    const alg: HashAlgName = entry.hash_alg ?? HASH_ALG_SHA256;
+    if (agilityPolicy && !canVerifyState(effectiveAlgorithmState(agilityPolicy, alg))) {
+      return false;
+    }
     const expectedHash = await computeAdminAuditHash({
       seq: entry.seq,
       action: entry.action,
@@ -409,6 +529,7 @@ export async function verifyAdminAuditChain(entries: readonly AdminAuditEntry[])
       case_ref: entry.case_ref,
       detail: entry.detail,
       occurred_at_ms: entry.occurred_at_ms,
+      ...(entry.hash_alg ? { hash_alg: entry.hash_alg } : {}),
       prev_hash: entry.prev_hash,
     });
     if (entry.entry_hash !== expectedHash) return false;

@@ -3,14 +3,11 @@
 #![allow(deprecated)]
 
 use crate::cbor::{CborError, decode_cbor_exact, encode_cbor};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use ciborium::Value;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use hkdf::Hkdf;
 use ml_dsa::{
     EncodedSignature as MlDsaEncodedSignature, EncodedVerifyingKey as MlDsaEncodedVerifyingKey,
     Keypair as MlDsaKeypair, MlDsa65, MlDsa87, Seed as MlDsaSeed, Signature as MlDsaSignature,
@@ -356,7 +353,9 @@ impl SigningKeyPair {
         let jwk = val.get("privateJwk").unwrap_or(&val);
         let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
         if kty == "EC" {
-            return Ok(Self::Es256(Es256SigningKeyPair::from_private_jwk_json(raw)?));
+            return Ok(Self::Es256(Es256SigningKeyPair::from_private_jwk_json(
+                raw,
+            )?));
         }
         if kty == "AKP" {
             let alg = jwk.get("alg").and_then(|v| v.as_str()).unwrap_or("");
@@ -488,15 +487,25 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
         .map_err(|_| CoseError::InvalidSignature)
 }
 
-pub fn verify_ml_dsa_65_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+pub fn verify_ml_dsa_65_jwk(
+    jwk: &PublicJwk,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
     let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
-        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-65 key".into()));
+        return Err(CoseError::UnsupportedAlg(
+            "expected AKP ML-DSA-65 key".into(),
+        ));
     };
     if alg != "ML-DSA-65" {
-        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-65, got {alg}")));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected ML-DSA-65, got {alg}"
+        )));
     }
-    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
-    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES {
+    let pk_bytes =
+        Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES
+    {
         return Err(CoseError::InvalidSignature);
     }
     let enc_vk: MlDsaEncodedVerifyingKey<MlDsa65> = pk_bytes
@@ -515,15 +524,25 @@ pub fn verify_ml_dsa_65_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Re
     }
 }
 
-pub fn verify_ml_dsa_87_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+pub fn verify_ml_dsa_87_jwk(
+    jwk: &PublicJwk,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
     let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
-        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-87 key".into()));
+        return Err(CoseError::UnsupportedAlg(
+            "expected AKP ML-DSA-87 key".into(),
+        ));
     };
     if alg != "ML-DSA-87" {
-        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-87, got {alg}")));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected ML-DSA-87, got {alg}"
+        )));
     }
-    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
-    if pk_bytes.len() != ML_DSA_87_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_87_SIGNATURE_BYTES {
+    let pk_bytes =
+        Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_87_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_87_SIGNATURE_BYTES
+    {
         return Err(CoseError::InvalidSignature);
     }
     let enc_vk: MlDsaEncodedVerifyingKey<MlDsa87> = pk_bytes
@@ -692,8 +711,8 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Value, [u8; 32]), CoseEr
                 .as_slice()
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
-            let ek = ml_kem_1024::EncapsulationKey::new(&ek_arr)
-                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek =
+                ml_kem_1024::EncapsulationKey::new(&ek_arr).map_err(|_| CoseError::CryptoFailed)?;
             let (ct_m, ss_m) = ek.encapsulate();
             let mut ss = [0u8; 32];
             ss.copy_from_slice(ss_m.as_slice());
@@ -889,18 +908,6 @@ fn decapsulate_with_key(
     }
 }
 
-fn derive_kek(shared_secret: &[u8; 32], recip_protected: &[u8]) -> Result<[u8; 32], CoseError> {
-    let info = encode_cbor(&Value::Array(vec![
-        Value::Text("sorane.delivery.kek.v2".into()),
-        Value::Bytes(recip_protected.to_vec()),
-    ]))?;
-    let hk = Hkdf::<Sha256>::new(None, shared_secret);
-    let mut kek = [0u8; 32];
-    hk.expand(&info, &mut kek)
-        .map_err(|_| CoseError::CryptoFailed)?;
-    Ok(kek)
-}
-
 pub fn sign_cose_sign1<S: CoseSigner + ?Sized>(
     payload: &[u8],
     signer: &S,
@@ -940,6 +947,7 @@ pub fn sign_cose_sign1<S: CoseSigner + ?Sized>(
 
 pub struct VerifiedCoseSign1 {
     pub payload: Vec<u8>,
+    pub alg: i64,
     pub kid: Option<String>,
     pub unprotected: Vec<(Value, Value)>,
 }
@@ -987,7 +995,8 @@ pub fn verify_cose_sign1(
         .and_then(|(_, v)| v.as_integer())
         .map(i128::from)
         .ok_or_else(|| CoseError::Malformed("missing alg".into()))?;
-    let alg_i64 = i64::try_from(alg).map_err(|_| CoseError::UnsupportedAlg(format!("alg {alg}")))?;
+    let alg_i64 =
+        i64::try_from(alg).map_err(|_| CoseError::UnsupportedAlg(format!("alg {alg}")))?;
     let kid = pmap
         .iter()
         .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -1006,6 +1015,7 @@ pub fn verify_cose_sign1(
     verify_signature_for_jwk(public_jwk, alg_i64, &sig_structure, &sig)?;
     Ok(VerifiedCoseSign1 {
         payload,
+        alg: alg_i64,
         kid,
         unprotected,
     })
@@ -1046,6 +1056,7 @@ pub struct SealEnvelopeOptions<'a> {
     pub doc_sha256: Option<&'a str>,
     pub call_id: Option<&'a str>,
     pub now_sec: u64,
+    pub agility_policy: Option<&'a crate::agility::AgilityPolicy>,
 }
 
 impl<'a> SealEnvelopeOptions<'a> {
@@ -1054,7 +1065,90 @@ impl<'a> SealEnvelopeOptions<'a> {
             doc_sha256: None,
             call_id: None,
             now_sec,
+            agility_policy: None,
         }
+    }
+}
+
+fn select_best_aead(
+    manifest: &EndpointManifest,
+    policy: &crate::agility::AgilityPolicy,
+) -> Result<crate::agility::AeadAlg, CoseError> {
+    let default_aeads = vec!["AES-256-GCM".to_owned()];
+    let candidates = manifest
+        .crypto_capabilities
+        .as_ref()
+        .and_then(|c| c.aead.as_ref())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&default_aeads);
+    let mut fallback = None;
+    for name in candidates {
+        let Some(alg) = crate::agility::AeadAlg::from_name(name) else {
+            continue;
+        };
+        let st = policy.effective_algorithm_state(name);
+        if st == crate::agility::LifecycleState::Preferred {
+            return Ok(alg);
+        }
+        if st == crate::agility::LifecycleState::Allowed && fallback.is_none() {
+            fallback = Some(alg);
+        }
+    }
+    fallback.ok_or_else(|| {
+        CoseError::UnsupportedAlg(
+            "no permitted AEAD algorithm in recipient manifest capabilities".into(),
+        )
+    })
+}
+
+fn select_best_kdf(
+    manifest: &EndpointManifest,
+    policy: &crate::agility::AgilityPolicy,
+) -> Result<crate::agility::KdfAlg, CoseError> {
+    let default_kdfs = vec!["hkdf-sha256".to_owned()];
+    let candidates = manifest
+        .crypto_capabilities
+        .as_ref()
+        .and_then(|c| c.kdf.as_ref())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&default_kdfs);
+    let mut fallback = None;
+    for name in candidates {
+        let Some(alg) = crate::agility::KdfAlg::from_name(name) else {
+            continue;
+        };
+        let st = policy.effective_algorithm_state(name);
+        if st == crate::agility::LifecycleState::Preferred {
+            return Ok(alg);
+        }
+        if st == crate::agility::LifecycleState::Allowed && fallback.is_none() {
+            fallback = Some(alg);
+        }
+    }
+    fallback.ok_or_else(|| {
+        CoseError::UnsupportedAlg(
+            "no permitted KDF algorithm in recipient manifest capabilities".into(),
+        )
+    })
+}
+
+fn signing_alg_name_from_cose_alg(alg: i64) -> Option<&'static str> {
+    match alg {
+        COSE_ALG_ES256 => Some("ES256"),
+        COSE_ALG_ML_DSA_65 => Some("ML-DSA-65"),
+        COSE_ALG_ML_DSA_87 => Some("ML-DSA-87"),
+        -65538 => Some("SLH-DSA-SHA2-128f"),
+        -65539 => Some("FN-DSA-512"),
+        _ => None,
+    }
+}
+
+fn kem_alg_name_from_cose_alg(alg: i64) -> Option<&'static str> {
+    match alg {
+        COSE_ALG_ML_KEM_1024 => Some("ML-KEM-1024"),
+        COSE_ALG_XWING => Some("X-Wing"),
+        COSE_ALG_ECDH_ES_HKDF_256 => Some("ECDH-ES+HKDF-256"),
+        _ => None,
     }
 }
 
@@ -1078,6 +1172,7 @@ pub fn seal_delivery_envelope_with_options<S: CoseSigner + ?Sized>(
         opts.doc_sha256,
         opts.call_id,
         opts.now_sec,
+        opts.agility_policy,
     )
 }
 
@@ -1110,6 +1205,7 @@ pub fn seal_delivery_envelope_with_signer(
         doc_sha256,
         None,
         now_sec,
+        None,
     )
 }
 
@@ -1134,6 +1230,7 @@ pub fn seal_delivery_envelope<S: CoseSigner + ?Sized>(
         doc_sha256,
         None,
         now_sec,
+        None,
     )
 }
 
@@ -1149,8 +1246,23 @@ fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
     doc_sha256: Option<&str>,
     call_id: Option<&str>,
     now_sec: u64,
+    agility_policy: Option<&crate::agility::AgilityPolicy>,
 ) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
-    verify_signed_manifest(recipient_manifest, now_sec)?;
+    verify_signed_manifest_with_policy(recipient_manifest, now_sec, agility_policy)?;
+
+    let default_policy = crate::agility::AgilityPolicy::default();
+    let effective_policy = agility_policy.unwrap_or(&default_policy);
+    if let Some(policy) = agility_policy {
+        let sig_name = signing_alg_name_from_cose_alg(signing_key.cose_alg()).unwrap_or("");
+        if !policy.effective_algorithm_state(sig_name).can_mint() {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "signing algorithm {sig_name} is not permitted for minting under active agility policy"
+            )));
+        }
+    }
+
+    let chosen_aead = select_best_aead(recipient_manifest, effective_policy)?;
+    let chosen_kdf = select_best_kdf(recipient_manifest, effective_policy)?;
 
     let external_aad = build_external_aad(
         sender_did,
@@ -1186,87 +1298,98 @@ fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
 
     let enc_protected = encode_cbor(&Value::Map(vec![(
         Value::Integer(1.into()),
-        Value::Integer(COSE_ALG_A256GCM.into()),
+        Value::Integer(chosen_aead.cose_alg_id().into()),
     )]))?;
     let enc_aad = encode_cbor(&Value::Array(vec![
         Value::Text("Encrypt".into()),
         Value::Bytes(enc_protected.clone()),
         Value::Bytes(external_aad),
     ]))?;
-    let cipher = Aes256Gcm::new_from_slice(&cek).map_err(|_| CoseError::CryptoFailed)?;
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&enc_iv),
-            Payload {
-                msg: &compressed,
-                aad: &enc_aad,
-            },
-        )
+    let ciphertext = chosen_aead
+        .encrypt(&cek, &enc_iv, &compressed, &enc_aad)
         .map_err(|_| CoseError::CryptoFailed)?;
 
-    // Prefer PQC KEMs (ML-KEM-1024 first, then X-Wing) exclusively when available (no classical downgrade).
-    let active_keys: Vec<_> = recipient_manifest
-        .encryption_keys
-        .iter()
-        .filter(|k| k.status != Some(send_types::EncryptionKeyStatus::Retiring))
-        .collect();
-    let ml_kem_1024_keys: Vec<_> = active_keys
-        .iter()
-        .copied()
-        .filter(|k| k.alg == "ML-KEM-1024")
-        .collect();
-    let xwing_keys: Vec<_> = active_keys
-        .iter()
-        .copied()
-        .filter(|k| k.alg == "X-Wing")
-        .collect();
-    let target_keys = if !ml_kem_1024_keys.is_empty() {
-        ml_kem_1024_keys
-    } else if !xwing_keys.is_empty() {
-        xwing_keys
-    } else {
-        if recipient_manifest
-            .submission_policy
-            .as_ref()
-            .and_then(|policy| policy.require_pqc_encryption)
-            == Some(true)
-        {
-            return Err(CoseError::UnsupportedAlg("pqc_encryption_required".into()));
+    let pqc_required = recipient_manifest
+        .submission_policy
+        .as_ref()
+        .and_then(|policy| policy.require_pqc_encryption)
+        == Some(true);
+
+    let mut eligible: Vec<(&send_types::ManifestEncryptionKey, u8, u16)> = Vec::new();
+    for k in &recipient_manifest.encryption_keys {
+        if k.status == Some(send_types::EncryptionKeyStatus::Retiring) {
+            continue;
         }
-        active_keys
-            .into_iter()
-            .filter(|k| k.alg == "ECDH-ES+HKDF-256")
-            .collect()
-    };
-    if target_keys.is_empty() {
-        return Err(CoseError::UnsupportedAlg(
-            "no supported recipient encryption keys".into(),
-        ));
+        let (is_pqc, base_prio) = match k.alg.as_str() {
+            "ML-KEM-1024" => (true, 300u16),
+            "X-Wing" => (true, 200u16),
+            "ECDH-ES+HKDF-256" => (false, 100u16),
+            _ => continue,
+        };
+        if pqc_required && !is_pqc {
+            continue;
+        }
+        let policy_rank = if let Some(policy) = agility_policy {
+            let st = policy.effective_algorithm_state(&k.alg);
+            if !st.can_mint() {
+                continue;
+            }
+            if st == crate::agility::LifecycleState::Preferred {
+                2u8
+            } else {
+                1u8
+            }
+        } else {
+            1u8
+        };
+        eligible.push((k, policy_rank, base_prio));
     }
+    eligible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let best_alg = eligible.first().map(|e| e.0.alg.as_str());
+    let target_keys: Vec<_> = match best_alg {
+        Some(alg) => eligible
+            .into_iter()
+            .filter(|e| e.0.alg == alg)
+            .map(|e| e.0)
+            .collect(),
+        None => {
+            return Err(CoseError::UnsupportedAlg(if pqc_required {
+                "pqc_encryption_required".into()
+            } else {
+                "no supported recipient encryption keys".into()
+            }));
+        }
+    };
 
     let mut recip_entries = Vec::with_capacity(target_keys.len());
     for rk in target_keys {
         let (alg_id, kem_key_header, mut ss) = encapsulate_for_jwk(&rk.public_key_jwk)?;
-        let recip_protected = encode_cbor(&Value::Map(vec![
+        let mut r_prot_entries = vec![
             (Value::Integer(1.into()), Value::Integer(alg_id.into())),
             (
                 Value::Integer(4.into()),
                 Value::Bytes(rk.id.as_bytes().to_vec()),
             ),
+        ];
+        if chosen_kdf != crate::agility::KdfAlg::HkdfSha256 {
+            r_prot_entries.push((
+                Value::Integer(crate::agility::COSE_HEADER_KDF_ALG.into()),
+                Value::Integer(chosen_kdf.cose_kdf_id().into()),
+            ));
+        }
+        let recip_protected = encode_cbor(&Value::Map(r_prot_entries))?;
+        let kek_info = encode_cbor(&Value::Array(vec![
+            Value::Text("sorane.delivery.kek.v2".into()),
+            Value::Bytes(recip_protected.clone()),
         ]))?;
-        let mut kek = derive_kek(&ss, &recip_protected)?;
+        let mut kek = chosen_kdf
+            .derive_32(&ss, &[0u8; 32], &kek_info)
+            .map_err(|_| CoseError::CryptoFailed)?;
         ss.zeroize();
         let mut wrap_iv = [0u8; 12];
         getrandom::fill(&mut wrap_iv).expect("OS randomness unavailable");
-        let kek_cipher = Aes256Gcm::new_from_slice(&kek).map_err(|_| CoseError::CryptoFailed)?;
-        let wrapped_cek = kek_cipher
-            .encrypt(
-                Nonce::from_slice(&wrap_iv),
-                Payload {
-                    msg: &cek,
-                    aad: &recip_protected,
-                },
-            )
+        let wrapped_cek = chosen_aead
+            .encrypt(&kek, &wrap_iv, &cek, &recip_protected)
             .map_err(|_| CoseError::CryptoFailed)?;
         kek.zeroize();
 
@@ -1390,6 +1513,7 @@ pub struct OpenEnvelopeOptions<'a> {
     pub call_id: Option<&'a str>,
     pub now_sec: u64,
     pub now_ms: Option<u64>,
+    pub agility_policy: Option<&'a crate::agility::AgilityPolicy>,
 }
 
 impl<'a> OpenEnvelopeOptions<'a> {
@@ -1403,6 +1527,7 @@ impl<'a> OpenEnvelopeOptions<'a> {
             call_id: None,
             now_sec,
             now_ms: None,
+            agility_policy: None,
         }
     }
 }
@@ -1554,6 +1679,16 @@ pub fn open_delivery_envelope_with_manifest(
         .ok_or_else(|| CoseError::Malformed("missing COSE_Encrypt alg".into()))?;
     let aead_alg = crate::agility::AeadAlg::from_cose_alg_id(enc_alg_id)
         .ok_or_else(|| CoseError::UnsupportedAlg(format!("COSE_Encrypt alg {enc_alg_id}")))?;
+    if let Some(policy) = opts.agility_policy
+        && !policy
+            .effective_algorithm_state(aead_alg.alg_name())
+            .can_verify()
+    {
+        return Err(CoseError::UnsupportedAlg(format!(
+            "COSE_Encrypt AEAD algorithm {} is denied by active agility policy",
+            aead_alg.alg_name()
+        )));
+    }
 
     let get_text = |key: &str| -> Result<String, CoseError> {
         enc_unprotected
@@ -1624,6 +1759,18 @@ pub fn open_delivery_envelope_with_manifest(
             },
             None => crate::agility::KdfAlg::HkdfSha256,
         };
+        if let Some(policy) = opts.agility_policy {
+            let kem_name = kem_alg_name_from_cose_alg(alg).unwrap_or("");
+            if !policy.effective_algorithm_state(kem_name).can_verify() {
+                continue;
+            }
+            if !policy
+                .effective_algorithm_state(kdf_alg.alg_name())
+                .can_verify()
+            {
+                continue;
+            }
+        }
         let recip_kid = r_pmap
             .iter()
             .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -1678,24 +1825,6 @@ pub fn open_delivery_envelope_with_manifest(
     }
 
     let mut cek = cek_opt.ok_or(CoseError::CryptoFailed)?;
-    let enc_prot_val = decode_cbor_exact(&enc_protected)?;
-    let Value::Map(enc_prot_map) = &enc_prot_val else {
-        cek.zeroize();
-        return Err(CoseError::Malformed(
-            "COSE_Encrypt protected header must be a CBOR map".into(),
-        ));
-    };
-    let enc_alg = enc_prot_map
-        .iter()
-        .find(|(k, _)| k == &Value::Integer(1.into()))
-        .and_then(|(_, v)| v.as_integer())
-        .and_then(|i| i128::from(i).try_into().ok());
-    if enc_alg != Some(COSE_ALG_A256GCM) {
-        cek.zeroize();
-        return Err(CoseError::UnsupportedAlg(
-            "outer COSE_Encrypt alg must be A256GCM (3)".into(),
-        ));
-    }
     let external_aad = build_external_aad(
         &sender_did,
         &recipient_did,
@@ -1733,7 +1862,7 @@ pub fn open_delivery_envelope_with_manifest(
                     "sender manifest required to verify operational subkey {k}"
                 ))
             })?;
-            verify_signed_manifest(manifest, now_sec)?;
+            verify_signed_manifest_with_policy(manifest, now_sec, opts.agility_policy)?;
             if manifest.subject_did != sender_did {
                 return Err(CoseError::Manifest(
                     "sender manifest subject_did mismatch".into(),
@@ -1756,6 +1885,14 @@ pub fn open_delivery_envelope_with_manifest(
     };
 
     let verified = verify_cose_sign1(&sign1_bytes, &sender_pub, &external_aad)?;
+    if let Some(policy) = opts.agility_policy {
+        let alg_name = signing_alg_name_from_cose_alg(verified.alg).unwrap_or("");
+        if !policy.effective_algorithm_state(alg_name).can_verify() {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "COSE_Sign1 algorithm {alg_name} is denied by active agility policy"
+            )));
+        }
+    }
     let inner_sender = verified
         .unprotected
         .iter()
@@ -1876,6 +2013,8 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
         successor: Option<&'a KeySuccessionCert>,
         #[serde(skip_serializing_if = "Option::is_none")]
         submission_policy: Option<&'a send_types::SubmissionPolicy>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        crypto_capabilities: Option<&'a send_types::CryptoCapabilities>,
         relays: &'a [send_types::RelayEndpoint],
     }
 
@@ -1917,6 +2056,7 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
         signing_keys,
         successor: manifest.successor.as_ref(),
         submission_policy: manifest.submission_policy.as_ref(),
+        crypto_capabilities: manifest.crypto_capabilities.as_ref(),
         relays: &manifest.relays,
     };
     serde_json::to_vec(&canonical).map_err(|e| CoseError::Manifest(e.to_string()))
@@ -1941,6 +2081,14 @@ pub fn sign_manifest<S: CoseSigner + ?Sized>(
 }
 
 pub fn verify_signed_manifest(manifest: &EndpointManifest, now_sec: u64) -> Result<(), CoseError> {
+    verify_signed_manifest_with_policy(manifest, now_sec, None)
+}
+
+pub fn verify_signed_manifest_with_policy(
+    manifest: &EndpointManifest,
+    now_sec: u64,
+    agility_policy: Option<&crate::agility::AgilityPolicy>,
+) -> Result<(), CoseError> {
     if manifest.schema != "sorane.delivery.manifest.v2" {
         return Err(CoseError::Manifest("invalid manifest schema".into()));
     }
@@ -1962,6 +2110,14 @@ pub fn verify_signed_manifest(manifest: &EndpointManifest, now_sec: u64) -> Resu
     let cose = Base64UrlUnpadded::decode_vec(proof_b64).map_err(|_| CoseError::InvalidSignature)?;
     let pub_jwk = manifest.subject_did.decode_public_jwk()?;
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    if let Some(policy) = agility_policy {
+        let alg_name = signing_alg_name_from_cose_alg(verified.alg).unwrap_or("");
+        if !policy.effective_algorithm_state(alg_name).can_verify() {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "manifest signing algorithm {alg_name} is denied by active agility policy"
+            )));
+        }
+    }
     let expected = canonical_manifest_payload(manifest)?;
     if verified.payload != expected {
         return Err(CoseError::InvalidSignature);
@@ -2230,6 +2386,7 @@ mod tests {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -2398,6 +2555,7 @@ mod tests {
                     signing_keys,
                     successor: None,
                     submission_policy: None,
+                    crypto_capabilities: None,
                     relays: vec![RelayEndpoint {
                         priority: 1,
                         url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -2588,10 +2746,16 @@ mod tests {
         let seed32 = [0x42u8; 32];
         let kp65 = SigningKeyPair::from_ml_dsa_65_seed(seed32).unwrap();
         let kp87 = SigningKeyPair::from_ml_dsa_87_seed(seed32).unwrap();
-        let PublicJwk::Akp { pub_key: pk65_b64, .. } = kp65.public_jwk() else {
+        let PublicJwk::Akp {
+            pub_key: pk65_b64, ..
+        } = kp65.public_jwk()
+        else {
             panic!("expected AKP ML-DSA-65");
         };
-        let PublicJwk::Akp { pub_key: pk87_b64, .. } = kp87.public_jwk() else {
+        let PublicJwk::Akp {
+            pub_key: pk87_b64, ..
+        } = kp87.public_jwk()
+        else {
             panic!("expected AKP ML-DSA-87");
         };
         let pk65_bytes = Base64UrlUnpadded::decode_vec(pk65_b64).unwrap();
@@ -2671,6 +2835,7 @@ mod tests {
                     },
                 ],
                 signing_keys: vec![],
+                crypto_capabilities: None,
                 relays: vec![send_types::RelayEndpoint {
                     priority: 1,
                     url: "https://relay.example.invalid".into(),
@@ -2711,7 +2876,8 @@ mod tests {
         assert!(has_only_pqc_recipient_wraps(&cose));
 
         // ML-KEM-1024 opens it; X-Wing and P-256 must NOT open it (ML-KEM-1024 exclusive selection)
-        let opened = open_delivery_envelope(&cose, &[&rec_mlkem1024], kp87.did(), None, now).unwrap();
+        let opened =
+            open_delivery_envelope(&cose, &[&rec_mlkem1024], kp87.did(), None, now).unwrap();
         assert_eq!(opened.sender_did, *kp65.did());
         assert_eq!(opened.payload.filename.as_deref(), Some("cnsa2-doc-1.json"));
         assert!(open_delivery_envelope(&cose, &[&rec_xwing], kp87.did(), None, now).is_err());

@@ -5,8 +5,6 @@ package send
 import (
 	"bytes"
 	"compress/flate"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -860,13 +858,124 @@ type SealEnvelopeRequest struct {
 	Payload            any
 	DocSHA256          string
 	CallID             string
-	NowSec             int64 // Optional; defaults to time.Now().Unix()
+	NowSec             int64          // Optional; defaults to time.Now().Unix()
+	AgilityPolicy      *AgilityPolicy // Optional; enforces lifecycle policy and selects AEAD/KDF
 }
 
 type SealedEnvelope struct {
 	Envelope   string // "sdd1:<base64url>"
 	EnvelopeID string // 64-char hex SHA-256(Bytes)
 	Bytes      []byte
+}
+
+func aeadNameFromCOSEAlg(alg int64) (string, bool) {
+	switch alg {
+	case COSEAlgA256GCM:
+		return "AES-256-GCM", true
+	case 24:
+		return "ChaCha20-Poly1305", true
+	case -65540:
+		return "Camellia-256-GCM", true
+	case -65541:
+		return "AES256GCM+Camellia256GCM", true
+	default:
+		return "", false
+	}
+}
+
+func coseAlgFromAEADName(name string) (int64, bool) {
+	switch name {
+	case "AES-256-GCM":
+		return COSEAlgA256GCM, true
+	case "ChaCha20-Poly1305":
+		return 24, true
+	case "Camellia-256-GCM":
+		return -65540, true
+	case "AES256GCM+Camellia256GCM":
+		return -65541, true
+	default:
+		return 0, false
+	}
+}
+
+func kdfNameFromCOSEID(id int64) (string, bool) {
+	switch id {
+	case 1:
+		return "hkdf-sha256", true
+	case 2:
+		return "hkdf-sha3-256", true
+	case 3:
+		return "kmac256", true
+	default:
+		return "", false
+	}
+}
+
+func coseIDFromKDFName(name string) (int64, bool) {
+	switch name {
+	case "hkdf-sha256":
+		return 1, true
+	case "hkdf-sha3-256":
+		return 2, true
+	case "kmac256":
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+func selectBestGoAEAD(m *EndpointManifest, policy AgilityPolicy) (string, int64, error) {
+	candidates := []string{"AES-256-GCM"}
+	if m.CryptoCapabilities != nil && len(m.CryptoCapabilities.AEAD) > 0 {
+		candidates = m.CryptoCapabilities.AEAD
+	}
+	var fallbackName string
+	var fallbackID int64
+	for _, name := range candidates {
+		id, ok := coseAlgFromAEADName(name)
+		if !ok {
+			continue
+		}
+		st := policy.EffectiveAlgorithmState(name)
+		if st == StatePreferred {
+			return name, id, nil
+		}
+		if st == StateAllowed && fallbackName == "" {
+			fallbackName = name
+			fallbackID = id
+		}
+	}
+	if fallbackName != "" {
+		return fallbackName, fallbackID, nil
+	}
+	return "", 0, fmt.Errorf("%w: no permitted AEAD algorithm in manifest capabilities", ErrUnsupportedAlg)
+}
+
+func selectBestGoKDF(m *EndpointManifest, policy AgilityPolicy) (string, int64, error) {
+	candidates := []string{"hkdf-sha256"}
+	if m.CryptoCapabilities != nil && len(m.CryptoCapabilities.KDF) > 0 {
+		candidates = m.CryptoCapabilities.KDF
+	}
+	var fallbackName string
+	var fallbackID int64
+	for _, name := range candidates {
+		id, ok := coseIDFromKDFName(name)
+		if !ok {
+			continue
+		}
+		st := policy.EffectiveAlgorithmState(name)
+		if st == StatePreferred {
+			return name, id, nil
+		}
+		if st == StateAllowed && fallbackName == "" {
+			fallbackName = name
+			fallbackID = id
+		}
+	}
+	if fallbackName != "" {
+		return fallbackName, fallbackID, nil
+	}
+	return "", 0, fmt.Errorf("%w: no permitted KDF algorithm in manifest capabilities", ErrUnsupportedAlg)
 }
 
 // SealDeliveryEnvelope performs COSE Sign-then-Encrypt v2 (COSE_Sign1 inside COSE_Encrypt).
@@ -880,6 +989,21 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 		nowSec = time.Now().Unix()
 	}
 	if err := VerifySignedManifest(req.RecipientManifest, nowSec); err != nil {
+		return nil, err
+	}
+	effectivePolicy := DefaultAgilityPolicy()
+	if req.AgilityPolicy != nil {
+		effectivePolicy = *req.AgilityPolicy
+		if !effectivePolicy.EffectiveAlgorithmState(AlgES256).CanMint() {
+			return nil, fmt.Errorf("%w: signing algorithm ES256 is not permitted for minting under active agility policy", ErrUnsupportedAlg)
+		}
+	}
+	chosenAEADName, chosenAEADID, err := selectBestGoAEAD(req.RecipientManifest, effectivePolicy)
+	if err != nil {
+		return nil, err
+	}
+	chosenKDFName, chosenKDFID, err := selectBestGoKDF(req.RecipientManifest, effectivePolicy)
+	if err != nil {
 		return nil, err
 	}
 
@@ -943,7 +1067,7 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 		return nil, err
 	}
 
-	encProtected, err := EncodeCBOR(map[int64]any{1: int64(COSEAlgA256GCM)})
+	encProtected, err := EncodeCBOR(map[int64]any{1: chosenAEADID})
 	if err != nil {
 		return nil, err
 	}
@@ -951,21 +1075,19 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	aesBlock, err := aes.NewCipher(cek)
+	ciphertext, err := AgileAEADEncrypt(chosenAEADName, cek, encIV, compressed, encAAD)
 	if err != nil {
 		return nil, ErrCryptoFailed
 	}
-	gcm, err := cipher.NewGCM(aesBlock)
-	if err != nil {
-		return nil, ErrCryptoFailed
-	}
-	ciphertext := gcm.Seal(nil, encIV, compressed, encAAD)
 
 	// Select only the strongest supported algorithm among active (non-retiring) keys.
 	// Never co-wrap classical P-256 alongside X-Wing (HNDL protection).
 	var xwingKeys, p256Keys []ManifestEncryptionKey
 	for _, k := range req.RecipientManifest.EncryptionKeys {
 		if k.Status == "retiring" {
+			continue
+		}
+		if req.AgilityPolicy != nil && !req.AgilityPolicy.EffectiveAlgorithmState(k.Alg).CanMint() {
 			continue
 		}
 		switch k.Alg {
@@ -992,15 +1114,24 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 		if err != nil {
 			return nil, err
 		}
-		recipProtected, err := EncodeCBOR(map[int64]any{
+		rProtMap := map[int64]any{
 			1: algID,
 			4: []byte(rk.ID),
-		})
+		}
+		if chosenKDFName != "hkdf-sha256" {
+			rProtMap[-65500] = chosenKDFID
+		}
+		recipProtected, err := EncodeCBOR(rProtMap)
 		if err != nil {
 			clear(ss)
 			return nil, err
 		}
-		kek, err := deriveKEK(ss, recipProtected)
+		kekInfo, err := EncodeCBOR([]any{"sorane.delivery.kek.v2", recipProtected})
+		if err != nil {
+			clear(ss)
+			return nil, err
+		}
+		kek, err := DeriveKEKWithKDF(chosenKDFName, ss, make([]byte, 32), kekInfo)
 		clear(ss)
 		if err != nil {
 			return nil, err
@@ -1010,16 +1141,11 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 			clear(kek)
 			return nil, err
 		}
-		kekBlock, err := aes.NewCipher(kek)
+		wrappedCEK, err := AgileAEADEncrypt(chosenAEADName, kek, wrapIV, cek, recipProtected)
 		clear(kek)
 		if err != nil {
 			return nil, ErrCryptoFailed
 		}
-		kekGCM, err := cipher.NewGCM(kekBlock)
-		if err != nil {
-			return nil, ErrCryptoFailed
-		}
-		wrappedCEK := kekGCM.Seal(nil, wrapIV, cek, recipProtected)
 		recipUnprotected := map[int64]any{
 			-1: unprotKeyHeader,
 			5:  wrapIV,
@@ -1068,8 +1194,9 @@ type OpenEnvelopeOptions struct {
 	RequiredAgentAction       string
 	DocSHA256                 string
 	CallID                    string
-	NowSec                    int64 // Optional; defaults to time.Now().Unix()
-	NowMs                     int64 // Optional; defaults to NowSec*1000
+	NowSec                    int64          // Optional; defaults to time.Now().Unix()
+	NowMs                     int64          // Optional; defaults to NowSec*1000
+	AgilityPolicy             *AgilityPolicy // Optional; enforces lifecycle policy during decryption/verification
 }
 
 type OpenedEnvelope struct {
@@ -1171,8 +1298,15 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		return nil, fmt.Errorf("%w: missing content alg", ErrMalformedCOSE)
 	}
 	encAlg, ok := cborAsInt64(encAlgVal)
-	if !ok || encAlg != COSEAlgA256GCM {
+	if !ok {
 		return nil, fmt.Errorf("%w: unsupported content alg", ErrUnsupportedAlg)
+	}
+	aeadAlgName, ok := aeadNameFromCOSEAlg(encAlg)
+	if !ok {
+		return nil, fmt.Errorf("%w: unsupported content alg", ErrUnsupportedAlg)
+	}
+	if opts.AgilityPolicy != nil && !opts.AgilityPolicy.EffectiveAlgorithmState(aeadAlgName).CanVerify() {
+		return nil, fmt.Errorf("%w: AEAD algorithm %s is denied by active agility policy", ErrUnsupportedAlg, aeadAlgName)
 	}
 
 	getMetaString := func(k string) (string, error) {
@@ -1257,6 +1391,33 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		if !ok {
 			continue
 		}
+		kdfAlgName := "hkdf-sha256"
+		if rawKdf, exists := cborMapGetInt(rProtMap, -65500); exists {
+			kdfID, okKdf := cborAsInt64(rawKdf)
+			if !okKdf {
+				continue
+			}
+			var okName bool
+			kdfAlgName, okName = kdfNameFromCOSEID(kdfID)
+			if !okName {
+				continue
+			}
+		}
+		if opts.AgilityPolicy != nil {
+			kemName := ""
+			switch rAlg {
+			case COSEAlgXWing:
+				kemName = AlgXWing
+			case COSEAlgECDHESHKDF256:
+				kemName = AlgECDHESHKDF256
+			}
+			if !opts.AgilityPolicy.EffectiveAlgorithmState(kemName).CanVerify() {
+				continue
+			}
+			if !opts.AgilityPolicy.EffectiveAlgorithmState(kdfAlgName).CanVerify() {
+				continue
+			}
+		}
 		var recipKid string
 		if rawKid, exists := cborMapGetInt(rProtMap, 4); exists {
 			if b, ok := cborAsBytes(rawKid); ok {
@@ -1266,6 +1427,10 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 			}
 		}
 
+		kekInfo, err := EncodeCBOR([]any{"sorane.delivery.kek.v2", rProt})
+		if err != nil {
+			continue
+		}
 		for _, priv := range opts.RecipientKeys {
 			if priv == nil {
 				continue
@@ -1277,21 +1442,13 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 			if err != nil {
 				continue
 			}
-			kek, err := deriveKEK(ss, rProt)
+			kek, err := DeriveKEKWithKDF(kdfAlgName, ss, make([]byte, 32), kekInfo)
 			clear(ss)
 			if err != nil {
 				continue
 			}
-			kekBlock, err := aes.NewCipher(kek)
+			plainCEK, err := AgileAEADDecrypt(aeadAlgName, kek, wrapIV, wrappedCEK, rProt)
 			clear(kek)
-			if err != nil {
-				continue
-			}
-			kekGCM, err := cipher.NewGCM(kekBlock)
-			if err != nil {
-				continue
-			}
-			plainCEK, err := kekGCM.Open(nil, wrapIV, wrappedCEK, rProt)
 			if err != nil || len(plainCEK) != 32 {
 				continue
 			}
@@ -1315,15 +1472,7 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 	if err != nil {
 		return nil, err
 	}
-	aesBlock, err := aes.NewCipher(cek)
-	if err != nil {
-		return nil, ErrCryptoFailed
-	}
-	gcm, err := cipher.NewGCM(aesBlock)
-	if err != nil {
-		return nil, ErrCryptoFailed
-	}
-	decryptedCompressed, err := gcm.Open(nil, encIV, ciphertext, encAAD)
+	decryptedCompressed, err := AgileAEADDecrypt(aeadAlgName, cek, encIV, ciphertext, encAAD)
 	if err != nil {
 		return nil, ErrCryptoFailed
 	}

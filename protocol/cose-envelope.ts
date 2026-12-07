@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Minimal RFC 9052 COSE_Encrypt0 envelope using Web Crypto (ECDH-ES + HKDF-SHA256 + AES-256-GCM).
+// Minimal RFC 9052 COSE_Encrypt0 envelope using Web Crypto (ECDH-ES + HKDF-SHA256 + AES-256-GCM) or X-Wing.
+
+import {
+  AEAD_ALG_AES_256_GCM,
+  KDF_ALG_HKDF_SHA256,
+  canMintState,
+  canVerifyState,
+  effectiveAlgorithmState,
+  type AgilityPolicy,
+} from './crypto-agility.js';
 
 export interface SpotRecipientJwk extends JsonWebKey {
   kty: 'EC';
@@ -242,8 +251,17 @@ export async function sealSpotEnvelope(
   recipientPublicJwk: SpotRecipientKey,
   context: SpotEnvelopeContext,
   payload: unknown,
+  options?: { agilityPolicy?: AgilityPolicy },
 ): Promise<SealedSpotEnvelope> {
   const isXWing = recipientPublicJwk.kty === 'AKP' && recipientPublicJwk.alg === 'X-Wing';
+  const kemAlgName = isXWing ? 'X-Wing' : 'ECDH-ES+HKDF-256';
+  if (options?.agilityPolicy) {
+    for (const algName of [kemAlgName, KDF_ALG_HKDF_SHA256, AEAD_ALG_AES_256_GCM]) {
+      if (!canMintState(effectiveAlgorithmState(options.agilityPolicy, algName))) {
+        throw new Error(`Spot envelope algorithm ${algName} is denied for minting by active agility policy`);
+      }
+    }
+  }
   const protectedMap = new Map<number | string, CborValue>([
     [1, isXWing ? COSE_ALG_XWING : ALG_ECDH_ES_HKDF_256],
   ]);
@@ -306,6 +324,7 @@ export async function openSpotEnvelope<T = unknown>(
   envelopeStr: string,
   recipientPrivateJwk: SpotRecipientKey,
   context: SpotEnvelopeContext,
+  options?: { agilityPolicy?: AgilityPolicy },
 ): Promise<OpenedSpotEnvelope<T>> {
   if (!envelopeStr.startsWith(ENVELOPE_PREFIX)) {
     throw new Error('Invalid Spot envelope prefix');
@@ -329,6 +348,14 @@ export async function openSpotEnvelope<T = unknown>(
   const alg = protectedDecoded.get(1);
   if (alg !== ALG_ECDH_ES_HKDF_256 && alg !== COSE_ALG_XWING) {
     throw new Error('Unsupported COSE algorithm');
+  }
+  if (options?.agilityPolicy) {
+    const kemAlgName = alg === COSE_ALG_XWING ? 'X-Wing' : 'ECDH-ES+HKDF-256';
+    for (const algName of [kemAlgName, KDF_ALG_HKDF_SHA256, AEAD_ALG_AES_256_GCM]) {
+      if (!canVerifyState(effectiveAlgorithmState(options.agilityPolicy, algName))) {
+        throw new Error(`Spot envelope algorithm ${algName} is denied by active agility policy`);
+      }
+    }
   }
   const rawKid = protectedDecoded.get(4);
   const kid = rawKid instanceof Uint8Array ? new TextDecoder().decode(rawKid) : null;

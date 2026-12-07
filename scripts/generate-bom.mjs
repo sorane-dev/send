@@ -437,16 +437,26 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [
+          { location: 'protocol/crypto-agility.ts' },
+          { location: 'protocol/crypto-primitives-pure.ts' },
+          { location: 'protocol/pqc-migration.ts' },
+          { location: 'protocol/ml-dsa.ts' },
           { location: 'protocol/delivery-envelope.ts' },
           { location: 'protocol/delivery-verify.ts' },
           { location: 'protocol/cose-envelope.ts' },
           { location: 'protocol/delivery-receipt.ts' },
           { location: 'protocol/alias-resolver.ts' },
+          { location: 'protocol/alias-vault.ts' },
           { location: 'protocol/findability.ts' },
           { location: 'protocol/oid4vp-mdoc.ts' },
+          { location: 'protocol/mdoc-issuer.ts' },
+          { location: 'protocol/sdjwt-issuer.ts' },
+          { location: 'protocol/spot-intake.ts' },
           { location: 'protocol/social-graph.ts' },
           { location: 'protocol/agent-delegation.ts' },
           { location: 'protocol/agent-oid4vp.ts' },
+          { location: 'protocol/ai-assistant.ts' },
+          { location: 'protocol/roster.ts' },
         ],
       },
       properties: [{ name: 'send:runtime', value: 'typescript-webcrypto' }],
@@ -457,15 +467,20 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       group: '@sorane-dev',
       name: 'send-relay-worker-ts',
       version,
-      description: 'Cloudflare Workers / Node.js relay (receipt issuance, AWS SigV4 presign, OID4VP/SD-JWT & OIDC JWT verification, VAPID/HMAC webhook notifications)',
+      description: 'Cloudflare Workers / Node.js relay (receipt issuance, AWS SigV4 presign, OID4VP/SD-JWT & OIDC JWT verification, PQC/ECIES compliance audit, VAPID/HMAC webhook notifications)',
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [
           { location: 'worker/delivery-relay.ts' },
+          { location: 'worker/compliance.ts' },
           { location: 'worker/s3-presign.ts' },
           { location: 'worker/vc-verifier.ts' },
           { location: 'worker/oidc-provider.ts' },
+          { location: 'worker/oidc-registration.ts' },
           { location: 'worker/notification-dispatcher.ts' },
+          { location: 'worker/azure-blob-store.ts' },
+          { location: 'worker/cosmos-kv.ts' },
+          { location: 'worker/custom-storage.ts' },
           { location: 'worker/index.ts' },
         ],
       },
@@ -477,10 +492,11 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       name: 'send-crypto',
       version,
       purl: `pkg:cargo/send-crypto@${version}`,
-      description: 'Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, encrypted vault)',
+      description: 'Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ML-KEM-1024, ML-DSA-65/87, SLH-DSA, FN-DSA-512, Camellia/ChaCha20/AES-GCM, KMAC256, chunked AEAD, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, agile encrypted vault)',
       licenses: [{ expression: 'MIT OR Apache-2.0' }],
       evidence: {
         occurrences: [
+          { location: 'crates/send-crypto/src/agility.rs' },
           { location: 'crates/send-crypto/src/cose.rs' },
           { location: 'crates/send-crypto/src/chunked.rs' },
           { location: 'crates/send-crypto/src/receipt.rs' },
@@ -495,6 +511,34 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       properties: [
         { name: 'send:ecosystem', value: 'cargo' },
         { name: 'send:runtime', value: 'rust' },
+      ],
+    },
+    {
+      type: 'library',
+      'bom-ref': 'module:go-interop',
+      group: '@sorane-dev',
+      name: 'send-interop-go',
+      version,
+      description: 'Go interoperability SDK (COSE_Sign1/COSE_Encrypt, X-Wing, Camellia-256-GCM, ChaCha20-Poly1305, AESxCamellia Cascade, KMAC256, chunked AEAD, VC receipts, delegation, social graph)',
+      licenses: [{ expression: 'MIT OR Apache-2.0' }],
+      evidence: {
+        occurrences: [
+          { location: 'interop/go/send/agility.go' },
+          { location: 'interop/go/send/cose.go' },
+          { location: 'interop/go/send/chunked.go' },
+          { location: 'interop/go/send/xwing.go' },
+          { location: 'interop/go/send/receipt.go' },
+          { location: 'interop/go/send/delegation.go' },
+          { location: 'interop/go/send/social_graph.go' },
+          { location: 'interop/go/send/oid4vp.go' },
+          { location: 'interop/go/send/storage.go' },
+          { location: 'interop/go/send/tofu.go' },
+          { location: 'interop/go/send/types.go' },
+        ],
+      },
+      properties: [
+        { name: 'send:ecosystem', value: 'go' },
+        { name: 'send:runtime', value: 'go' },
       ],
     },
     {
@@ -2426,6 +2470,54 @@ export function checkCryptoAndSlsaHygiene(rootDir = REPO_ROOT) {
   return errors;
 }
 
+export function checkCbomSourceCoverage(rootDir, cbom) {
+  const errors = [];
+  const trackedLocations = new Set();
+  for (const comp of cbom.components || []) {
+    for (const occ of comp.evidence?.occurrences || []) {
+      if (occ?.location) trackedLocations.add(occ.location);
+    }
+  }
+  const scanSpecs = [
+    {
+      dir: 'protocol',
+      ext: '.ts',
+      re: /\b(?:crypto\.subtle\.(?:digest|encrypt|decrypt|sign|verify|deriveBits|deriveKey|generateKey)|ml_kem768_x25519|ml_kem1024|ml_dsa65|ml_dsa87|slh_dsa|camellia256GcmEncrypt|chacha20Poly1305Encrypt|kmac256)\b/,
+    },
+    {
+      dir: 'worker',
+      ext: '.ts',
+      re: /\b(?:crypto\.subtle\.(?:digest|encrypt|decrypt|sign|verify|deriveBits|deriveKey|generateKey)|ml_kem768_x25519|ml_kem1024)\b/,
+    },
+    {
+      dir: 'crates/send-crypto/src',
+      ext: '.rs',
+      re: /\b(?:Aes256Gcm|ChaCha20Poly1305|Camellia256|ml_kem|ml_dsa|slh_dsa|fn_dsa|Sha256|Sha384|Sha512|Sha3_256|Hkdf|Hmac)\b/,
+    },
+    {
+      dir: 'interop/go/send',
+      ext: '.go',
+      re: /"(?:crypto\/aes|crypto\/ecdsa|crypto\/ecdh|crypto\/hkdf|crypto\/hmac|crypto\/sha256|crypto\/sha3|crypto\/sha512)"/,
+    },
+  ];
+  for (const spec of scanSpecs) {
+    const absDir = join(rootDir, spec.dir);
+    if (!existsSync(absDir)) continue;
+    for (const entry of readdirSync(absDir)) {
+      if (!entry.endsWith(spec.ext)) continue;
+      if (entry.endsWith('_test.go') || entry.endsWith('.d.ts')) continue;
+      const rel = `${spec.dir}/${entry}`;
+      const abs = join(absDir, entry);
+      if (!statSync(abs).isFile()) continue;
+      const content = readFileSync(abs, 'utf8');
+      if (spec.re.test(content) && !trackedLocations.has(rel)) {
+        errors.push(`Undiscovered cryptographic source file not inventoried in CBOM: ${rel}`);
+      }
+    }
+  }
+  return errors;
+}
+
 function main() {
   const args = process.argv.slice(2);
   let outDir = 'bom-out';
@@ -2458,6 +2550,7 @@ function main() {
     ...validateCycloneDx16(bom, REPO_ROOT).map((e) => `[bom] ${e}`),
     ...validateCycloneDx16(vex, REPO_ROOT).map((e) => `[vex] ${e}`),
     ...checkCryptoAndSlsaHygiene(REPO_ROOT).map((e) => `[hygiene] ${e}`),
+    ...checkCbomSourceCoverage(REPO_ROOT, cbom).map((e) => `[cbom-coverage] ${e}`),
   ];
 
   // Deterministic canonical CBOM (without timestamp) for checked-in drift comparison

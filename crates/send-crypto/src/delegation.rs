@@ -2674,6 +2674,7 @@ mod tests {
             expires_at: now_sec + 3600,
             encryption_keys: vec![],
             signing_keys: vec![agent_subkey.clone()],
+            crypto_capabilities: None,
             relays: vec![],
             submission_policy: None,
             successor: None,

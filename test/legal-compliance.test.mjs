@@ -653,7 +653,7 @@ test('US/EU compliance: Write-Only P-256 ECIES access log, NCMEC CSAM auto-hold,
   const auditPrivJwk = await crypto.subtle.exportKey('jwk', auditKp.privateKey);
   assert.throws(() => deliveryRelayOptionsFromEnv({
     DELIVERY_AUDIT_PUBLIC_KEY_JWK: JSON.stringify(auditPrivJwk),
-  }), /must contain only a P-256 public key/);
+  }), /must contain only a P-256, X-Wing, or ML-KEM-1024 public key/);
 
   const trustedFlagger = await makeIdentity();
   const infringer = await makeIdentity();

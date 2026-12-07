@@ -5,6 +5,17 @@
 // - Email gateway trigger (zero-knowledge wake-up only)
 // - Real-time SSE stream hub (Web Standard ReadableStream)
 
+import {
+  HASH_ALG_SHA256,
+  HASH_ALG_SHA384,
+  HASH_ALG_SHA512,
+  HASH_ALG_SHA3_256,
+  canMintState,
+  effectiveAlgorithmState,
+  hmacSha3_256,
+  type AgilityPolicy,
+  type HashAlgName,
+} from '../protocol/crypto-agility.js';
 import { isAllowedNotificationEndpoint } from './https-endpoint.js';
 import type { FetchLike } from './git-provider.js';
 
@@ -24,6 +35,8 @@ export interface NotificationSubscriptionRecord {
   p256dh?: string;
   auth?: string;
   webhook_secret?: string;
+  /** Optional webhook HMAC hash algorithm (defaults to 'sha-256'). */
+  webhook_hmac_alg?: HashAlgName;
   created_at: number;
 }
 
@@ -46,16 +59,39 @@ function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function signWebhookHmac(secret: string, body: string): Promise<string> {
+export async function signWebhookHmac(
+  secret: string,
+  body: string,
+  hashAlg: HashAlgName = HASH_ALG_SHA256,
+  agilityPolicy?: AgilityPolicy,
+): Promise<string> {
+  if (agilityPolicy && !canMintState(effectiveAlgorithmState(agilityPolicy, hashAlg))) {
+    throw new Error(`Webhook HMAC hash algorithm ${hashAlg} is denied by active agility policy`);
+  }
+  const secretBytes = new TextEncoder().encode(secret);
+  const bodyBytes = new TextEncoder().encode(body);
+  if (hashAlg === HASH_ALG_SHA3_256) {
+    return `sha3-256=${toHex(hmacSha3_256(secretBytes, bodyBytes))}`;
+  }
+  const webCryptoHash = hashAlg === HASH_ALG_SHA384
+    ? 'SHA-384'
+    : hashAlg === HASH_ALG_SHA512
+      ? 'SHA-512'
+      : 'SHA-256';
+  const prefix = hashAlg === HASH_ALG_SHA384
+    ? 'sha384'
+    : hashAlg === HASH_ALG_SHA512
+      ? 'sha512'
+      : 'sha256';
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
+    secretBytes,
+    { name: 'HMAC', hash: webCryptoHash },
     false,
     ['sign'],
   );
-  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
-  return `sha256=${toHex(new Uint8Array(sig))}`;
+  const sig = await crypto.subtle.sign('HMAC', key, bodyBytes);
+  return `${prefix}=${toHex(new Uint8Array(sig))}`;
 }
 
 async function createVapidAuthHeader(endpointUrl: string, vapid: VapidConfig, nowMs: number): Promise<string> {
@@ -142,6 +178,7 @@ export async function dispatchZeroKnowledgeNotifications(
     vapid?: VapidConfig;
     streamHub?: NotificationStreamHub;
     allowedHosts?: ReadonlySet<string>;
+    agilityPolicy?: AgilityPolicy;
   } = {},
 ): Promise<{ attempted: number; delivered: number }> {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -181,7 +218,12 @@ export async function dispatchZeroKnowledgeNotifications(
             'content-type': 'application/cloudevents+json; charset=utf-8',
           };
           if (sub.webhook_secret) {
-            headers['x-sorane-signature-256'] = await signWebhookHmac(sub.webhook_secret, body);
+            headers['x-sorane-signature-256'] = await signWebhookHmac(
+              sub.webhook_secret,
+              body,
+              sub.webhook_hmac_alg ?? HASH_ALG_SHA256,
+              options.agilityPolicy,
+            );
           }
           const res = await fetchImpl(sub.endpoint, { ...request, headers, body });
           if (res.ok) delivered++;

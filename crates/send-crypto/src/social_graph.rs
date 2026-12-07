@@ -444,6 +444,7 @@ pub fn create_channel_invitation(
         signing_keys: Vec::new(),
         successor: None,
         submission_policy: None,
+        crypto_capabilities: None,
         relays,
         proof: None,
     };
@@ -1435,6 +1436,7 @@ mod tests {
                 signing_keys: Vec::new(),
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: sample_relays(),
                 proof: None,
             },
@@ -1474,6 +1476,7 @@ mod tests {
                 signing_keys: Vec::new(),
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: sample_relays(),
                 proof: None,
             },

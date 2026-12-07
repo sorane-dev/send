@@ -98,6 +98,7 @@ import {
   COSE_HEADER_KDF_ALG,
   DEFAULT_AGILITY_POLICY,
   HASH_ALG_SHA256,
+  HASH_BY_ALG_NAME,
   KDF_ALG_HKDF_SHA256,
   KDF_BY_ALG_NAME,
   KDF_BY_COSE_ID,
@@ -106,12 +107,11 @@ import {
   canMintState,
   canVerifyState,
   computeTaggedDigest,
-  effectiveLifecycleState,
+  effectiveAlgorithmState,
   hashAlgFamilies,
   kdfAlgFamilies,
-  kemAlgFamilies,
   selectBestAlgorithmByPolicy,
-  signingAlgFamilies,
+  verifyTaggedDigest,
   type AeadAlgName,
   type AgilityPolicy,
   type CryptoCapabilities,
@@ -807,18 +807,17 @@ function selectRecipientKem(
     const provider = KEM_BY_ALG_NAME.get(keyEntry.alg);
     if (!provider || keyEntry.status === 'retiring'
       || (allowedRoles !== undefined && (typeof keyEntry.role !== 'string' || !allowedRoles.includes(keyEntry.role)))
-      || (pqcRequired && !isPqcCoseKemAlg(provider.coseAlgId))
-      || (agilityPolicy && !canMintState(
-        effectiveLifecycleState(
-          agilityPolicy,
-          kemAlgFamilies(provider.algName),
-          algorithmQuantumSecurityLevel(provider.algName),
-        ),
-      ))) {
+      || (pqcRequired && !isPqcCoseKemAlg(provider.coseAlgId))) {
       return [];
     }
-    return [{ keyEntry, provider }];
-  }).sort((a, b) => b.provider.priority - a.provider.priority);
+    let policyRank = 1;
+    if (agilityPolicy) {
+      const state = effectiveAlgorithmState(agilityPolicy, provider.algName);
+      if (!canMintState(state)) return [];
+      policyRank = state === 'preferred' ? 2 : 1;
+    }
+    return [{ keyEntry, provider, policyRank }];
+  }).sort((a, b) => (b.policyRank - a.policyRank) || (b.provider.priority - a.provider.priority));
   const provider = eligible[0]?.provider;
   if (!provider) {
     throw new RecipientEncryptionPolicyError(pqcRequired ? 'pqc_encryption_required' : 'no_supported_recipient_key');
@@ -827,8 +826,12 @@ function selectRecipientKem(
 }
 
 /** Inspect the key selection for a manifest already verified by the caller. */
-export function selectRecipientEncryptionAlgorithm(manifest: EndpointManifest, requirePqc = false) {
-  return selectRecipientKem(manifest, undefined, requirePqc)[0].provider.algName;
+export function selectRecipientEncryptionAlgorithm(
+  manifest: EndpointManifest,
+  requirePqc = false,
+  agilityPolicy?: AgilityPolicy,
+) {
+  return selectRecipientKem(manifest, agilityPolicy, requirePqc)[0].provider.algName;
 }
 
 export async function sealDeliveryEnvelope(input: {
@@ -860,13 +863,7 @@ export async function sealDeliveryEnvelope(input: {
   const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);
   if (
     input.agilityPolicy
-    && !canMintState(
-      effectiveLifecycleState(
-        policy,
-        signingAlgFamilies(signingAlg),
-        algorithmQuantumSecurityLevel(signingAlg),
-      ),
-    )
+    && !canMintState(effectiveAlgorithmState(policy, signingAlg))
   ) {
     throw new Error(`Signing algorithm ${signingAlg} is not permitted for minting under active agility policy`);
   }
@@ -908,7 +905,12 @@ export async function sealDeliveryEnvelope(input: {
   const candidateHashes: readonly HashAlgName[] = input.recipientManifest.crypto_capabilities?.hash?.length
     ? input.recipientManifest.crypto_capabilities.hash
     : [HASH_ALG_SHA256];
-  const chosenHashAlg = selectBestAlgorithmByPolicy(policy, candidateHashes, hashAlgFamilies);
+  const chosenHashAlg = selectBestAlgorithmByPolicy(
+    policy,
+    candidateHashes,
+    hashAlgFamilies,
+    algorithmQuantumSecurityLevel,
+  );
   if (!chosenHashAlg) {
     throw new Error('No permitted hash algorithm found in recipient manifest capabilities');
   }
@@ -990,7 +992,10 @@ export async function sealDeliveryEnvelope(input: {
   ]);
   const coseBytes = concatBytes(encodeHeader(6, COSE_ENCRYPT_TAG), body);
   const envelopeDigest = await computeTaggedDigest(coseBytes, chosenHashAlg, input.agilityPolicy);
-  const envelopeId = chosenHashAlg === HASH_ALG_SHA256 ? envelopeDigest.value : await sha256Hex(coseBytes);
+  const sha2Permitted = canVerifyState(effectiveAlgorithmState(policy, HASH_ALG_SHA256));
+  const envelopeId = (chosenHashAlg === HASH_ALG_SHA256 || !sha2Permitted)
+    ? envelopeDigest.value
+    : await sha256Hex(coseBytes);
   return {
     envelope: `${SDD_PREFIX}${base64UrlEncode(coseBytes)}`,
     envelopeId,
@@ -1078,7 +1083,7 @@ export async function openDeliveryEnvelope<T = unknown>(
   }
   if (
     input.agilityPolicy
-    && !canVerifyState(effectiveLifecycleState(input.agilityPolicy, aeadProvider.families))
+    && !canVerifyState(effectiveAlgorithmState(input.agilityPolicy, aeadProvider.algName))
   ) {
     throw new Error(`COSE_Encrypt AEAD algorithm ${aeadProvider.algName} is denied by active agility policy`);
   }
@@ -1145,10 +1150,10 @@ export async function openDeliveryEnvelope<T = unknown>(
       : KDF_BY_ALG_NAME.get(KDF_ALG_HKDF_SHA256);
     if (!kdfProvider) continue;
     if (input.agilityPolicy) {
-      if (!canVerifyState(effectiveLifecycleState(input.agilityPolicy, kemAlgFamilies(provider.algName)))) {
+      if (!canVerifyState(effectiveAlgorithmState(input.agilityPolicy, provider.algName))) {
         continue;
       }
-      if (!canVerifyState(effectiveLifecycleState(input.agilityPolicy, kdfProvider.families))) {
+      if (!canVerifyState(effectiveAlgorithmState(input.agilityPolicy, kdfProvider.algName))) {
         continue;
       }
     }
@@ -1318,6 +1323,12 @@ export interface DeliveryBlobRef {
   /** Present when encrypted as fixed-size AEAD chunks (e.g. for S3 Multipart / large files). */
   chunk_size?: number;
   chunk_count?: number;
+  /** AEAD algorithm used for blob encryption (defaults to AES-256-GCM when omitted). */
+  aead_alg?: AeadAlgName;
+  /** Algorithm-tagged plaintext digest (complements legacy plain_sha256). */
+  plain_digest?: TaggedDigest;
+  /** Algorithm-tagged ciphertext digest (complements legacy cipher_sha256 / blob_id). */
+  cipher_digest?: TaggedDigest;
 }
 
 export const DEFAULT_BLOB_CHUNK_SIZE = 5 * 1024 * 1024; // 5 MiB (matches S3 Multipart minimum part size)
@@ -1493,47 +1504,53 @@ export async function* encryptBlobChunks(
     chunkSize?: number;
     rawKey?: Uint8Array;
     noncePrefix?: Uint8Array;
+    aeadAlg?: AeadAlgName;
+    hashAlg?: HashAlgName;
+    agilityPolicy?: AgilityPolicy;
   },
 ): AsyncGenerator<EncryptedBlobChunk, DeliveryBlobRef> {
   const chunkSize = meta.chunkSize ?? DEFAULT_BLOB_CHUNK_SIZE;
   if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
     throw new Error(`Invalid chunkSize: ${chunkSize}`);
   }
-  const rawKey = meta.rawKey ?? crypto.getRandomValues(new Uint8Array(32));
+  const aeadAlg: AeadAlgName = meta.aeadAlg ?? AEAD_ALG_AES_256_GCM;
+  const aeadProvider = AEAD_BY_ALG_NAME.get(aeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported blob AEAD algorithm: ${aeadAlg}`);
+  }
+  if (meta.agilityPolicy && !canMintState(effectiveAlgorithmState(meta.agilityPolicy, aeadAlg))) {
+    throw new Error(`Blob AEAD algorithm ${aeadAlg} is not permitted for minting under active agility policy`);
+  }
+  const hashAlg: HashAlgName | undefined = meta.hashAlg;
+  if (hashAlg && meta.agilityPolicy && !canMintState(effectiveAlgorithmState(meta.agilityPolicy, hashAlg))) {
+    throw new Error(`Blob hash algorithm ${hashAlg} is not permitted for minting under active agility policy`);
+  }
+  const rawKey = meta.rawKey ?? crypto.getRandomValues(new Uint8Array(aeadProvider.keyBytes));
   const noncePrefix = meta.noncePrefix ?? crypto.getRandomValues(new Uint8Array(8));
-  if (rawKey.byteLength !== 32) {
-    throw new Error(`Expected 32-byte rawKey, got ${rawKey.byteLength}`);
+  if (rawKey.byteLength !== aeadProvider.keyBytes) {
+    throw new Error(`Expected ${aeadProvider.keyBytes}-byte rawKey, got ${rawKey.byteLength}`);
   }
   if (noncePrefix.byteLength !== 8) {
     throw new Error(`Expected 8-byte noncePrefix, got ${noncePrefix.byteLength}`);
   }
-  const key = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(rawKey),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  );
 
   const plainHasher = new IncrementalSha256();
   const cipherHasher = new IncrementalSha256();
+  const plainBufs: Uint8Array[] = [];
+  const cipherBufs: Uint8Array[] = [];
   let totalPlainBytes = 0;
   let chunkIndex = 0;
 
   for await (const { chunk, isLast } of rechunkBlobStream(plainStream, chunkSize)) {
     plainHasher.update(chunk);
+    if (hashAlg) plainBufs.push(chunk);
     totalPlainBytes += chunk.byteLength;
     const iv = deriveChunkIv(noncePrefix, chunkIndex);
     const aad = buildChunkAad(meta.docId, chunkIndex, isLast);
-    const encryptedChunk = new Uint8Array(
-      await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
-        key,
-        chunk,
-      ),
-    );
+    const encryptedChunk = new Uint8Array(await aeadProvider.encrypt(rawKey, iv, chunk, aad));
     cipherHasher.update(encryptedChunk);
-    const chunkDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', encryptedChunk));
+    if (hashAlg) cipherBufs.push(encryptedChunk);
+    const chunkDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(encryptedChunk)));
     const sha256Base64 = btoa(String.fromCharCode(...chunkDigest));
     const sha256HexStr = Array.from(chunkDigest, (b) => b.toString(16).padStart(2, '0')).join('');
     yield {
@@ -1546,6 +1563,15 @@ export async function* encryptBlobChunks(
     chunkIndex += 1;
   }
 
+  const extra: Partial<DeliveryBlobRef> = {};
+  if (aeadAlg !== AEAD_ALG_AES_256_GCM) {
+    extra.aead_alg = aeadAlg;
+  }
+  if (hashAlg) {
+    extra.plain_digest = await computeTaggedDigest(concatBytes(...plainBufs), hashAlg, meta.agilityPolicy);
+    extra.cipher_digest = await computeTaggedDigest(concatBytes(...cipherBufs), hashAlg, meta.agilityPolicy);
+  }
+
   return {
     blob_id: cipherHasher.digestHex(),
     plain_sha256: plainHasher.digestHex(),
@@ -1556,39 +1582,50 @@ export async function* encryptBlobChunks(
     size: totalPlainBytes,
     chunk_size: chunkSize,
     chunk_count: chunkIndex,
+    ...extra,
   };
 }
 
-export function blobChunkLayout(ref: DeliveryBlobRef): { chunkSize: number; chunkCount: number } {
+export function blobChunkLayout(ref: DeliveryBlobRef): { chunkSize: number; chunkCount: number; tagBytes: number } {
   const chunkSize = ref.chunk_size;
   const chunkCount = ref.chunk_count;
+  const aeadAlg = ref.aead_alg ?? AEAD_ALG_AES_256_GCM;
+  const aeadProvider = AEAD_BY_ALG_NAME.get(aeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported blob AEAD algorithm: ${aeadAlg}`);
+  }
+  const tagBytes = aeadProvider.tagBytes;
   if (typeof chunkSize !== 'number' || !Number.isSafeInteger(chunkSize) || chunkSize <= 0 ||
       typeof chunkCount !== 'number' || !Number.isSafeInteger(chunkCount) || chunkCount <= 0 ||
       chunkCount > 0x100000000 || !Number.isSafeInteger(ref.size) || ref.size < 0 ||
       chunkCount !== Math.max(1, Math.ceil(ref.size / chunkSize)) ||
-      !Number.isSafeInteger(chunkSize + 16) || !Number.isSafeInteger(ref.size + 16 * chunkCount)) {
+      !Number.isSafeInteger(chunkSize + tagBytes) || !Number.isSafeInteger(ref.size + tagBytes * chunkCount)) {
     throw new Error('Invalid DeliveryBlobRef chunk layout');
   }
-  return { chunkSize, chunkCount };
+  return { chunkSize, chunkCount, tagBytes };
 }
 
 export async function* decryptBlobChunks(
   encryptedChunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
   ref: DeliveryBlobRef,
   docId: string,
+  agilityPolicy?: AgilityPolicy,
 ): AsyncGenerator<Uint8Array> {
-  const { chunkSize, chunkCount } = blobChunkLayout(ref);
+  const aeadAlg = ref.aead_alg ?? AEAD_ALG_AES_256_GCM;
+  const aeadProvider = AEAD_BY_ALG_NAME.get(aeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported blob AEAD algorithm: ${aeadAlg}`);
+  }
+  if (agilityPolicy && !canVerifyState(effectiveAlgorithmState(agilityPolicy, aeadAlg))) {
+    throw new Error(`Blob AEAD algorithm ${aeadAlg} is denied by active agility policy`);
+  }
+  const { chunkSize, chunkCount, tagBytes } = blobChunkLayout(ref);
   const rawKey = base64UrlDecode(ref.blob_key);
   const noncePrefix = base64UrlDecode(ref.blob_iv);
-  const key = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(rawKey),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
   const plainHasher = new IncrementalSha256();
   const cipherHasher = new IncrementalSha256();
+  const plainBufs: Uint8Array[] = [];
+  const cipherBufs: Uint8Array[] = [];
   let chunkIndex = 0;
 
   for await (const encChunk of encryptedChunks) {
@@ -1597,20 +1634,16 @@ export async function* decryptBlobChunks(
     }
     const isLast = chunkIndex === chunkCount - 1;
     const expectedBytes = isLast ? ref.size - chunkIndex * chunkSize : chunkSize;
-    if (encChunk.byteLength !== expectedBytes + 16) {
+    if (encChunk.byteLength !== expectedBytes + tagBytes) {
       throw new Error(`Invalid ciphertext size at chunk ${chunkIndex}`);
     }
     const iv = deriveChunkIv(noncePrefix, chunkIndex);
     const aad = buildChunkAad(docId, chunkIndex, isLast);
     cipherHasher.update(encChunk);
-    const plainChunk = new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
-        key,
-        toArrayBuffer(encChunk),
-      ),
-    );
+    if (ref.cipher_digest) cipherBufs.push(encChunk);
+    const plainChunk = await aeadProvider.decrypt(rawKey, iv, encChunk, aad);
     plainHasher.update(plainChunk);
+    if (ref.plain_digest) plainBufs.push(plainChunk);
     yield plainChunk;
     chunkIndex += 1;
   }
@@ -1618,39 +1651,66 @@ export async function* decryptBlobChunks(
   if (chunkIndex !== chunkCount) {
     throw new Error(`Truncated blob stream: expected ${ref.chunk_count} chunks, got ${chunkIndex}`);
   }
-  const actualBlobId = cipherHasher.digestHex();
-  const expectedDigest = ref.cipher_sha256 ?? ref.blob_id;
-  if (actualBlobId !== expectedDigest) {
-    throw new Error(`Encrypted blob hash mismatch: expected ${expectedDigest}, got ${actualBlobId}`);
+  if (ref.cipher_digest) {
+    const provider = HASH_BY_ALG_NAME.get(ref.cipher_digest.alg);
+    if (!provider) throw new Error(`Unsupported blob cipher_digest alg: ${ref.cipher_digest.alg}`);
+    const actual: TaggedDigest = { alg: ref.cipher_digest.alg, value: await provider.digestHex(concatBytes(...cipherBufs)) };
+    if (!verifyTaggedDigest(agilityPolicy ?? DEFAULT_AGILITY_POLICY, ref.cipher_digest, actual)) {
+      throw new Error('Encrypted blob cipher_digest mismatch or denied by agility policy');
+    }
+  } else {
+    const actualBlobId = cipherHasher.digestHex();
+    const expectedDigest = ref.cipher_sha256 ?? ref.blob_id;
+    if (actualBlobId !== expectedDigest) {
+      throw new Error(`Encrypted blob hash mismatch: expected ${expectedDigest}, got ${actualBlobId}`);
+    }
   }
-  const actualPlainSha256 = plainHasher.digestHex();
-  if (actualPlainSha256 !== ref.plain_sha256) {
-    throw new Error(`Decrypted blob SHA-256 mismatch: expected ${ref.plain_sha256}, got ${actualPlainSha256}`);
+  if (ref.plain_digest) {
+    const provider = HASH_BY_ALG_NAME.get(ref.plain_digest.alg);
+    if (!provider) throw new Error(`Unsupported blob plain_digest alg: ${ref.plain_digest.alg}`);
+    const actual: TaggedDigest = { alg: ref.plain_digest.alg, value: await provider.digestHex(concatBytes(...plainBufs)) };
+    if (!verifyTaggedDigest(agilityPolicy ?? DEFAULT_AGILITY_POLICY, ref.plain_digest, actual)) {
+      throw new Error('Decrypted blob plain_digest mismatch or denied by agility policy');
+    }
+  } else {
+    const actualPlainSha256 = plainHasher.digestHex();
+    if (actualPlainSha256 !== ref.plain_sha256) {
+      throw new Error(`Decrypted blob SHA-256 mismatch: expected ${ref.plain_sha256}, got ${actualPlainSha256}`);
+    }
   }
 }
 
 export async function encryptBlobBytes(
   plainBytes: Uint8Array,
-  meta: { filename: string; mimeType: string },
+  meta: {
+    filename: string;
+    mimeType: string;
+    aeadAlg?: AeadAlgName;
+    hashAlg?: HashAlgName;
+    agilityPolicy?: AgilityPolicy;
+  },
 ): Promise<{ encryptedBytes: Uint8Array; ref: DeliveryBlobRef }> {
+  const aeadAlg: AeadAlgName = meta.aeadAlg ?? AEAD_ALG_AES_256_GCM;
+  const aeadProvider = AEAD_BY_ALG_NAME.get(aeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported blob AEAD algorithm: ${aeadAlg}`);
+  }
+  if (meta.agilityPolicy && !canMintState(effectiveAlgorithmState(meta.agilityPolicy, aeadAlg))) {
+    throw new Error(`Blob AEAD algorithm ${aeadAlg} is not permitted for minting under active agility policy`);
+  }
   const plainSha256 = await sha256Hex(plainBytes);
-  const rawKey = crypto.getRandomValues(new Uint8Array(32));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(rawKey),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt'],
-  );
-  const encryptedBytes = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv) },
-      key,
-      toArrayBuffer(plainBytes),
-    ),
-  );
+  const rawKey = crypto.getRandomValues(new Uint8Array(aeadProvider.keyBytes));
+  const iv = crypto.getRandomValues(new Uint8Array(aeadProvider.ivBytes));
+  const encryptedBytes = await aeadProvider.encrypt(rawKey, iv, plainBytes, new Uint8Array(0));
   const blobId = await sha256Hex(encryptedBytes);
+  const extra: Partial<DeliveryBlobRef> = {};
+  if (aeadAlg !== AEAD_ALG_AES_256_GCM) {
+    extra.aead_alg = aeadAlg;
+  }
+  if (meta.hashAlg) {
+    extra.plain_digest = await computeTaggedDigest(plainBytes, meta.hashAlg, meta.agilityPolicy);
+    extra.cipher_digest = await computeTaggedDigest(encryptedBytes, meta.hashAlg, meta.agilityPolicy);
+  }
   return {
     encryptedBytes,
     ref: {
@@ -1661,6 +1721,7 @@ export async function encryptBlobBytes(
       filename: meta.filename,
       mime_type: meta.mimeType,
       size: plainBytes.byteLength,
+      ...extra,
     },
   };
 }
@@ -1669,12 +1730,14 @@ export async function decryptBlobBytes(
   encryptedBytes: Uint8Array,
   ref: DeliveryBlobRef,
   docId?: string,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<Uint8Array> {
   if (ref.chunk_size !== undefined || ref.chunk_count !== undefined) {
     if (!docId) {
       throw new Error('docId is required to decrypt chunked blob');
     }
-    const encChunkStride = blobChunkLayout(ref).chunkSize + 16; // AES-GCM 16-byte tag per chunk
+    const { chunkSize, tagBytes } = blobChunkLayout(ref);
+    const encChunkStride = chunkSize + tagBytes;
     const chunks: Uint8Array[] = [];
     for (let offset = 0; offset < encryptedBytes.byteLength; offset += encChunkStride) {
       chunks.push(encryptedBytes.subarray(offset, Math.min(offset + encChunkStride, encryptedBytes.byteLength)));
@@ -1683,36 +1746,49 @@ export async function decryptBlobBytes(
       chunks.push(encryptedBytes);
     }
     const plainChunks: Uint8Array[] = [];
-    for await (const plain of decryptBlobChunks(chunks, ref, docId)) {
+    for await (const plain of decryptBlobChunks(chunks, ref, docId, agilityPolicy)) {
       plainChunks.push(plain);
     }
     return concatBytes(...plainChunks);
   }
 
   if (ref.cipher_sha256 !== undefined) throw new Error('cipher_sha256 requires chunked AEAD');
-  const actualBlobId = await sha256Hex(encryptedBytes);
-  if (actualBlobId !== ref.blob_id) {
-    throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);
+  const aeadAlg = ref.aead_alg ?? AEAD_ALG_AES_256_GCM;
+  const aeadProvider = AEAD_BY_ALG_NAME.get(aeadAlg);
+  if (!aeadProvider) {
+    throw new Error(`Unsupported blob AEAD algorithm: ${aeadAlg}`);
+  }
+  if (agilityPolicy && !canVerifyState(effectiveAlgorithmState(agilityPolicy, aeadAlg))) {
+    throw new Error(`Blob AEAD algorithm ${aeadAlg} is denied by active agility policy`);
+  }
+  if (ref.cipher_digest) {
+    const provider = HASH_BY_ALG_NAME.get(ref.cipher_digest.alg);
+    if (!provider) throw new Error(`Unsupported blob cipher_digest alg: ${ref.cipher_digest.alg}`);
+    const actual: TaggedDigest = { alg: ref.cipher_digest.alg, value: await provider.digestHex(encryptedBytes) };
+    if (!verifyTaggedDigest(agilityPolicy ?? DEFAULT_AGILITY_POLICY, ref.cipher_digest, actual)) {
+      throw new Error('Encrypted blob cipher_digest mismatch or denied by agility policy');
+    }
+  } else {
+    const actualBlobId = await sha256Hex(encryptedBytes);
+    if (actualBlobId !== ref.blob_id) {
+      throw new Error(`Encrypted blob hash mismatch: expected ${ref.blob_id}, got ${actualBlobId}`);
+    }
   }
   const rawKey = base64UrlDecode(ref.blob_key);
   const iv = base64UrlDecode(ref.blob_iv);
-  const key = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(rawKey),
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['decrypt'],
-  );
-  const plainBytes = new Uint8Array(
-    await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv) },
-      key,
-      toArrayBuffer(encryptedBytes),
-    ),
-  );
-  const actualPlainSha256 = await sha256Hex(plainBytes);
-  if (actualPlainSha256 !== ref.plain_sha256) {
-    throw new Error(`Decrypted blob SHA-256 mismatch: expected ${ref.plain_sha256}, got ${actualPlainSha256}`);
+  const plainBytes = await aeadProvider.decrypt(rawKey, iv, encryptedBytes, new Uint8Array(0));
+  if (ref.plain_digest) {
+    const provider = HASH_BY_ALG_NAME.get(ref.plain_digest.alg);
+    if (!provider) throw new Error(`Unsupported blob plain_digest alg: ${ref.plain_digest.alg}`);
+    const actual: TaggedDigest = { alg: ref.plain_digest.alg, value: await provider.digestHex(plainBytes) };
+    if (!verifyTaggedDigest(agilityPolicy ?? DEFAULT_AGILITY_POLICY, ref.plain_digest, actual)) {
+      throw new Error('Decrypted blob plain_digest mismatch or denied by agility policy');
+    }
+  } else {
+    const actualPlainSha256 = await sha256Hex(plainBytes);
+    if (actualPlainSha256 !== ref.plain_sha256) {
+      throw new Error(`Decrypted blob SHA-256 mismatch: expected ${ref.plain_sha256}, got ${actualPlainSha256}`);
+    }
   }
   return plainBytes;
 }

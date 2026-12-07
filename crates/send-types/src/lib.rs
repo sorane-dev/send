@@ -507,6 +507,17 @@ pub struct SubmissionPolicy {
     pub require_pqc_encryption: Option<bool>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptoCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aead: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf: Option<Vec<String>>,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointManifest {
@@ -522,6 +533,8 @@ pub struct EndpointManifest {
     pub successor: Option<KeySuccessionCert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_policy: Option<SubmissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto_capabilities: Option<CryptoCapabilities>,
     pub relays: Vec<RelayEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,

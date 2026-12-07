@@ -11,6 +11,7 @@ import {
   algorithmQuantumSecurityLevel,
   canMintState,
   canVerifyState,
+  effectiveAlgorithmState,
   effectiveLifecycleState,
   signingAlgFamilies,
   type AgilityPolicy,
@@ -665,16 +666,7 @@ export async function verifyCoseSign1(
   }
   if (agilityPolicy) {
     const algName = signingAlgNameFromCoseAlg(alg);
-    if (
-      !algName
-      || !canVerifyState(
-        effectiveLifecycleState(
-          agilityPolicy,
-          signingAlgFamilies(algName),
-          algorithmQuantumSecurityLevel(algName),
-        ),
-      )
-    ) {
+    if (!algName || !canVerifyState(effectiveAlgorithmState(agilityPolicy, algName))) {
       throw new Error(`COSE_Sign1 algorithm ${algName ?? String(alg)} is denied by active agility policy`);
     }
   }
@@ -822,7 +814,7 @@ export async function verifyKeySuccessionCert(
   );
   if (agilityPolicy) {
     const newAlgName = signingAlgNameFromCoseAlg(newVerified.alg);
-    if (!newAlgName || !canMintState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(newAlgName)))) {
+    if (!newAlgName || !canMintState(effectiveAlgorithmState(agilityPolicy, newAlgName))) {
       throw new Error(`Succession new_sig algorithm ${newAlgName ?? String(newVerified.alg)} is not permitted for minting`);
     }
   }

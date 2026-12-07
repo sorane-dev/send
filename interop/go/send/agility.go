@@ -70,7 +70,8 @@ func minLifecycleState(a, b LifecycleState) LifecycleState {
 }
 
 type AgilityPolicy struct {
-	Families map[CryptoFamily]LifecycleState
+	Families                map[CryptoFamily]LifecycleState
+	MinQuantumSecurityLevel int
 }
 
 func DefaultAgilityPolicy() AgilityPolicy {
@@ -79,20 +80,24 @@ func DefaultAgilityPolicy() AgilityPolicy {
 			FamilySHA2:      StatePreferred,
 			FamilySHA3:      StateAllowed,
 			FamilyAES:       StatePreferred,
-			FamilyCamellia:  StateAllowed,
+			FamilyCamellia:  StateDenied,
 			FamilyChaCha20:  StateAllowed,
 			FamilyECDSAP256: StateAllowed,
 			FamilyECDHP256:  StateAllowed,
 			FamilyMLKEM:     StatePreferred,
 			FamilyX25519:    StatePreferred,
 			FamilyMLDSA:     StatePreferred,
-			FamilyFNDSA:     StatePreferred,
+			FamilyFNDSA:     StateDenied,
 			FamilySLHDSA:    StateAllowed,
 		},
+		MinQuantumSecurityLevel: 0,
 	}
 }
 
 func (p AgilityPolicy) EffectiveState(fams ...CryptoFamily) LifecycleState {
+	if len(fams) == 0 {
+		return StateDenied
+	}
 	acc := StatePreferred
 	for _, f := range fams {
 		st, ok := p.Families[f]
@@ -102,6 +107,56 @@ func (p AgilityPolicy) EffectiveState(fams ...CryptoFamily) LifecycleState {
 		acc = minLifecycleState(acc, st)
 	}
 	return acc
+}
+
+func AlgorithmFamiliesAndLevel(alg string) ([]CryptoFamily, int) {
+	switch alg {
+	case "ES256":
+		return []CryptoFamily{FamilyECDSAP256, FamilySHA2}, 0
+	case "ML-DSA-65":
+		return []CryptoFamily{FamilyMLDSA, FamilySHA3}, 3
+	case "ML-DSA-87":
+		return []CryptoFamily{FamilyMLDSA, FamilySHA3}, 5
+	case "FN-DSA-512":
+		return []CryptoFamily{FamilyFNDSA, FamilySHA3}, 1
+	case "SLH-DSA-SHA2-128f":
+		return []CryptoFamily{FamilySLHDSA, FamilySHA2}, 1
+	case "SLH-DSA-SHAKE-128f":
+		return []CryptoFamily{FamilySLHDSA, FamilySHA3}, 1
+	case "ML-KEM-1024":
+		return []CryptoFamily{FamilyMLKEM, FamilySHA3}, 5
+	case "X-Wing":
+		return []CryptoFamily{FamilyMLKEM, FamilyX25519, FamilySHA3}, 3
+	case "ECDH-ES+HKDF-256":
+		return []CryptoFamily{FamilyECDHP256, FamilySHA2}, 0
+	case "AES-256-GCM":
+		return []CryptoFamily{FamilyAES}, 5
+	case "Camellia-256-GCM":
+		return []CryptoFamily{FamilyCamellia}, 5
+	case "ChaCha20-Poly1305":
+		return []CryptoFamily{FamilyChaCha20}, 5
+	case "AES256GCM+Camellia256GCM":
+		return []CryptoFamily{FamilyAES, FamilyCamellia, FamilySHA3}, 5
+	case "sha-256", "hkdf-sha256":
+		return []CryptoFamily{FamilySHA2}, 2
+	case "sha-384", "sha-512", "hkdf-sha384", "hkdf-sha512":
+		return []CryptoFamily{FamilySHA2}, 5
+	case "sha3-256", "hkdf-sha3-256":
+		return []CryptoFamily{FamilySHA3}, 2
+	case "kmac256":
+		return []CryptoFamily{FamilySHA3}, 3
+	default:
+		return nil, 0
+	}
+}
+
+func (p AgilityPolicy) EffectiveAlgorithmState(alg string) LifecycleState {
+	fams, level := AlgorithmFamiliesAndLevel(alg)
+	st := p.EffectiveState(fams...)
+	if p.MinQuantumSecurityLevel > 0 && level < p.MinQuantumSecurityLevel {
+		return StateDenied
+	}
+	return st
 }
 
 // ============================================================================
@@ -172,13 +227,16 @@ func KMAC256(key, data []byte, outLen int, customization []byte) []byte {
 
 // DeriveKEKWithKDF derives a 32-byte KEK using hkdf-sha256, hkdf-sha3-256, or kmac256.
 func DeriveKEKWithKDF(kdfAlg string, ikm, salt, info []byte) ([]byte, error) {
-	if len(salt) == 0 {
-		salt = make([]byte, 32)
-	}
 	switch kdfAlg {
 	case "hkdf-sha256":
+		if len(salt) == 0 {
+			salt = make([]byte, 32)
+		}
 		return hkdf.Key(sha256.New, ikm, salt, string(info), 32)
 	case "hkdf-sha3-256":
+		if len(salt) == 0 {
+			salt = make([]byte, 32)
+		}
 		return hkdf.Key(sha3.New256, ikm, salt, string(info), 32)
 	case "kmac256":
 		buf := make([]byte, len(salt)+len(info))
