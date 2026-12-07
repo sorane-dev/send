@@ -130,8 +130,9 @@ NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oid
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile config
 ```
 
-The driver defaults to the local Suite host `https://localhost.emobix.co.uk:8443`.
-Set `LOCAL_OIDF_SUITE` to use another local installation. Pass an optional module
+The driver defaults to `https://localhost.emobix.co.uk:8443`. When using the
+pinned Compose file, set `LOCAL_OIDF_SUITE=https://localhost:8443` to match the
+image's TLS certificate. Pass an optional module
 name to run one case. The run checks the suite verdict and whether Send created
 the intended binding. The suite can skip the unsigned ID Token module because
 Send requires signed ID Tokens. The run qualifies the tested RP path against

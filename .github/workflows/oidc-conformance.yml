@@ -21,6 +21,7 @@ jobs:
       contents: read
     env:
       COMPOSE_FILE: deploy/oidc-registration/compose.oidf.yml
+      LOCAL_OIDF_SUITE: https://localhost:8443
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,7 +36,7 @@ jobs:
           docker compose up -d
           docker compose exec -T nginx cat /etc/ssl/certs/nginx-selfsigned.crt > "$RUNNER_TEMP/oidf-ca.pem"
           curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-all-errors --max-time 5 \
-            --cacert "$RUNNER_TEMP/oidf-ca.pem" https://localhost.emobix.co.uk:8443/api/server
+            --cacert "$RUNNER_TEMP/oidf-ca.pem" "$LOCAL_OIDF_SUITE/api/server"
       - name: Run the Basic RP plan
         run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs
       - name: Run the Configuration RP plan
