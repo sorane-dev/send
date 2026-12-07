@@ -294,6 +294,12 @@ export function assessManifestPqcReadiness(
   if (hasClassicalEncryption) {
     cnsa2Gaps.push('CNSA2_CLASSICAL_ENC_KEY: Active non-PQC encryption key present');
   }
+  const nonMlKem1024PqcKeys = activeEncKeys.filter(
+    (k) => PQC_ENCRYPTION_ALGS.has(k.alg) && k.alg !== ENCRYPTION_ALG_ML_KEM_1024,
+  );
+  if (nonMlKem1024PqcKeys.length > 0) {
+    cnsa2Gaps.push(`CNSA2_NON_CAT5_ENC_KEY: Active non-CNSA-2.0 PQC encryption key present (${nonMlKem1024PqcKeys.map((k) => k.alg).join(', ')})`);
+  }
   if (!requirePqcEncryption) {
     cnsa2Gaps.push('CNSA2_POLICY: submission_policy.require_pqc_encryption must be true');
   }
@@ -301,17 +307,21 @@ export function assessManifestPqcReadiness(
     cnsa2Gaps.push('CNSA2_DELEGATED_AGENTS: All active delegated agent keys must use ML-DSA-87');
   }
   const caps = manifest.crypto_capabilities;
-  const hasCnsa2Hash = Boolean(caps?.hash?.some((h) => h === HASH_ALG_SHA384 || h === HASH_ALG_SHA512));
-  const hasCnsa2Kdf = Boolean(caps?.kdf?.some((k) => k === KDF_ALG_HKDF_SHA384 || k === KDF_ALG_HKDF_SHA512));
-  const hasAes256 = !caps?.aead?.length || caps.aead.includes(AEAD_ALG_AES_256_GCM);
+  const cnsa2AllowedHashes = new Set<string>([HASH_ALG_SHA384, HASH_ALG_SHA512]);
+  const cnsa2AllowedKdfs = new Set<string>([KDF_ALG_HKDF_SHA384, KDF_ALG_HKDF_SHA512]);
+  const hasCnsa2Hash = Boolean(caps?.hash?.length && caps.hash.every((h) => cnsa2AllowedHashes.has(h)));
+  const hasCnsa2Kdf = Boolean(caps?.kdf?.length && caps.kdf.every((k) => cnsa2AllowedKdfs.has(k)));
+  const hasOnlyAes256 = !caps?.aead?.length
+    ? true
+    : caps.aead.every((a) => a === AEAD_ALG_AES_256_GCM);
   if (!hasCnsa2Hash) {
-    cnsa2Gaps.push('CNSA2_HASH: crypto_capabilities.hash must include sha-384 or sha-512');
+    cnsa2Gaps.push('CNSA2_HASH: crypto_capabilities.hash must contain only sha-384 and/or sha-512');
   }
   if (!hasCnsa2Kdf) {
-    cnsa2Gaps.push('CNSA2_KDF: crypto_capabilities.kdf must include hkdf-sha384 or hkdf-sha512');
+    cnsa2Gaps.push('CNSA2_KDF: crypto_capabilities.kdf must contain only hkdf-sha384 and/or hkdf-sha512');
   }
-  if (!hasAes256) {
-    cnsa2Gaps.push('CNSA2_AEAD: crypto_capabilities.aead must include AES-256-GCM');
+  if (!hasOnlyAes256) {
+    cnsa2Gaps.push('CNSA2_AEAD: crypto_capabilities.aead must contain only AES-256-GCM');
   }
   const cnsa2Compliant = cnsa2Gaps.length === 0;
 

@@ -257,18 +257,25 @@ type SubmissionPolicy struct {
 	RequirePQCEncryption             *bool    `json:"require_pqc_encryption,omitempty"`
 }
 
+type CryptoCapabilities struct {
+	AEAD []string `json:"aead,omitempty"`
+	Hash []string `json:"hash,omitempty"`
+	KDF  []string `json:"kdf,omitempty"`
+}
+
 type EndpointManifest struct {
-	Schema           string                  `json:"schema"`
-	SubjectDID       string                  `json:"subject_did"`
-	Seq              int64                   `json:"seq"`
-	UpdatedAt        int64                   `json:"updated_at"`
-	ExpiresAt        int64                   `json:"expires_at"`
-	EncryptionKeys   []ManifestEncryptionKey `json:"encryption_keys"`
-	SigningKeys      []ManifestSigningKey    `json:"signing_keys,omitempty"`
-	Successor        *KeySuccessionCert      `json:"successor,omitempty"`
-	SubmissionPolicy *SubmissionPolicy       `json:"submission_policy,omitempty"`
-	Relays           []RelayEndpoint         `json:"relays"`
-	Proof            string                  `json:"proof,omitempty"`
+	Schema             string                  `json:"schema"`
+	SubjectDID         string                  `json:"subject_did"`
+	Seq                int64                   `json:"seq"`
+	UpdatedAt          int64                   `json:"updated_at"`
+	ExpiresAt          int64                   `json:"expires_at"`
+	EncryptionKeys     []ManifestEncryptionKey `json:"encryption_keys"`
+	SigningKeys        []ManifestSigningKey    `json:"signing_keys,omitempty"`
+	Successor          *KeySuccessionCert      `json:"successor,omitempty"`
+	SubmissionPolicy   *SubmissionPolicy       `json:"submission_policy,omitempty"`
+	CryptoCapabilities *CryptoCapabilities     `json:"crypto_capabilities,omitempty"`
+	Relays             []RelayEndpoint         `json:"relays"`
+	Proof              string                  `json:"proof,omitempty"`
 }
 
 // CanonicalManifestPayloadBytes serializes the unsigned EndpointManifest in the exact
@@ -349,29 +356,31 @@ func CanonicalManifestPayloadBytes(m *EndpointManifest) ([]byte, error) {
 	}
 
 	type unsignedManifest struct {
-		Schema           string                  `json:"schema"`
-		SubjectDID       string                  `json:"subject_did"`
-		Seq              int64                   `json:"seq"`
-		UpdatedAt        int64                   `json:"updated_at"`
-		ExpiresAt        int64                   `json:"expires_at"`
-		EncryptionKeys   []ManifestEncryptionKey `json:"encryption_keys"`
-		SigningKeys      []ManifestSigningKey    `json:"signing_keys,omitempty"`
-		Successor        *KeySuccessionCert      `json:"successor,omitempty"`
-		SubmissionPolicy *SubmissionPolicy       `json:"submission_policy,omitempty"`
-		Relays           []RelayEndpoint         `json:"relays"`
+		Schema             string                  `json:"schema"`
+		SubjectDID         string                  `json:"subject_did"`
+		Seq                int64                   `json:"seq"`
+		UpdatedAt          int64                   `json:"updated_at"`
+		ExpiresAt          int64                   `json:"expires_at"`
+		EncryptionKeys     []ManifestEncryptionKey `json:"encryption_keys"`
+		SigningKeys        []ManifestSigningKey    `json:"signing_keys,omitempty"`
+		Successor          *KeySuccessionCert      `json:"successor,omitempty"`
+		SubmissionPolicy   *SubmissionPolicy       `json:"submission_policy,omitempty"`
+		CryptoCapabilities *CryptoCapabilities     `json:"crypto_capabilities,omitempty"`
+		Relays             []RelayEndpoint         `json:"relays"`
 	}
 
 	body := unsignedManifest{
-		Schema:           m.Schema,
-		SubjectDID:       m.SubjectDID,
-		Seq:              m.Seq,
-		UpdatedAt:        m.UpdatedAt,
-		ExpiresAt:        m.ExpiresAt,
-		EncryptionKeys:   canonEncKeys,
-		SigningKeys:      canonSignKeys,
-		Successor:        m.Successor,
-		SubmissionPolicy: m.SubmissionPolicy,
-		Relays:           relays,
+		Schema:             m.Schema,
+		SubjectDID:         m.SubjectDID,
+		Seq:                m.Seq,
+		UpdatedAt:          m.UpdatedAt,
+		ExpiresAt:          m.ExpiresAt,
+		EncryptionKeys:     canonEncKeys,
+		SigningKeys:        canonSignKeys,
+		Successor:          m.Successor,
+		SubmissionPolicy:   m.SubmissionPolicy,
+		CryptoCapabilities: m.CryptoCapabilities,
+		Relays:             relays,
 	}
 	return marshalJSONNoEscape(body)
 }

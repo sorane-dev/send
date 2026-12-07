@@ -37,6 +37,8 @@ use thiserror::Error;
 pub enum AgilityError {
     #[error("algorithm {0} is not permitted under active agility policy")]
     PolicyDenied(String),
+    #[error("invalid agility policy: {0}")]
+    InvalidPolicy(String),
     #[error("invalid key length: expected {expected}, got {got}")]
     InvalidKeyLength { expected: usize, got: usize },
     #[error("invalid nonce/iv length: expected {expected}, got {got}")]
@@ -117,14 +119,14 @@ impl Default for AgilityPolicy {
             sha2: LifecycleState::Preferred,
             sha3: LifecycleState::Allowed,
             aes: LifecycleState::Preferred,
-            camellia: LifecycleState::Allowed,
+            camellia: LifecycleState::Denied,
             chacha20: LifecycleState::Allowed,
             ecdsa_p256: LifecycleState::Allowed,
             ecdh_p256: LifecycleState::Allowed,
             ml_kem: LifecycleState::Preferred,
             x25519: LifecycleState::Preferred,
             ml_dsa: LifecycleState::Preferred,
-            fn_dsa: LifecycleState::Preferred,
+            fn_dsa: LifecycleState::Denied,
             slh_dsa: LifecycleState::Allowed,
             min_quantum_security_level: 0,
         }
@@ -163,7 +165,7 @@ impl AgilityPolicy {
 
     /// NSA CNSA 2.0 strict profile: AES-256, SHA-384/SHA-512, ML-KEM-1024, ML-DSA-87 (NIST Cat. 5).
     /// Note: ML-DSA internally uses SHAKE256 (SHA-3 family), so `sha3` stays `Allowed` for ML-DSA
-    /// while `min_quantum_security_level = 5` blocks SHA-256, SHA3-256, ML-KEM-768, and ML-DSA-65.
+    /// while `min_quantum_security_level = 5` blocks SHA-256, SHA3-256, KMAC256, ML-KEM-768, and ML-DSA-65.
     pub fn cnsa2_strict() -> Self {
         Self {
             sha2: LifecycleState::Preferred,
@@ -182,11 +184,86 @@ impl AgilityPolicy {
         }
     }
 
+    /// Parses a named profile (`default`, `cnsa-2.0`, `es256-verify-only`, `sha2-kill-switch`,
+    /// `sha2-verify-only`, `aes-kill-switch`) or JSON policy configuration string.
+    pub fn parse(spec: &str) -> Result<Self, AgilityError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(AgilityError::InvalidPolicy("empty agility policy".into()));
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "default" => return Ok(Self::default()),
+            "cnsa-2.0" | "cnsa2" => return Ok(Self::cnsa2_strict()),
+            "es256-verify-only" => return Ok(Self::es256_verify_only_fire_drill()),
+            "sha2-kill-switch" => return Ok(Self::sha2_kill_switch_fire_drill(LifecycleState::Denied)),
+            "sha2-verify-only" => return Ok(Self::sha2_kill_switch_fire_drill(LifecycleState::VerifyOnly)),
+            "aes-kill-switch" => return Ok(Self::aes_kill_switch_fire_drill()),
+            _ => {}
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| AgilityError::InvalidPolicy(format!("invalid agility policy JSON: {e}")))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| AgilityError::InvalidPolicy("agility policy must be a JSON object".into()))?;
+        let mut policy = Self::default();
+        if let Some(fams) = obj.get("families") {
+            let map = fams
+                .as_object()
+                .ok_or_else(|| AgilityError::InvalidPolicy("families must be an object".into()))?;
+            for (k, v) in map {
+                let st_str = v
+                    .as_str()
+                    .ok_or_else(|| AgilityError::InvalidPolicy(format!("invalid state for {k}")))?;
+                let st = match st_str {
+                    "preferred" => LifecycleState::Preferred,
+                    "allowed" => LifecycleState::Allowed,
+                    "verify-only" => LifecycleState::VerifyOnly,
+                    "denied" => LifecycleState::Denied,
+                    other => {
+                        return Err(AgilityError::InvalidPolicy(format!(
+                            "unknown lifecycle state '{other}' for family '{k}'"
+                        )))
+                    }
+                };
+                match k.as_str() {
+                    "sha2" => policy.sha2 = st,
+                    "sha3" => policy.sha3 = st,
+                    "blake3" => {}
+                    "aes" => policy.aes = st,
+                    "camellia" => policy.camellia = st,
+                    "chacha20" => policy.chacha20 = st,
+                    "ecdsaP256" => policy.ecdsa_p256 = st,
+                    "ecdhP256" => policy.ecdh_p256 = st,
+                    "mlKem" => policy.ml_kem = st,
+                    "x25519" => policy.x25519 = st,
+                    "mlDsa" => policy.ml_dsa = st,
+                    "fnDsa" => policy.fn_dsa = st,
+                    "slhDsa" => policy.slh_dsa = st,
+                    other => {
+                        return Err(AgilityError::InvalidPolicy(format!(
+                            "unknown crypto family in agility policy: {other}"
+                        )))
+                    }
+                }
+            }
+        }
+        if let Some(lvl) = obj.get("minQuantumSecurityLevel") {
+            let n = lvl
+                .as_u64()
+                .ok_or_else(|| AgilityError::InvalidPolicy("minQuantumSecurityLevel must be an integer 0..=5".into()))?;
+            if n > 5 {
+                return Err(AgilityError::InvalidPolicy("minQuantumSecurityLevel must be 0..=5".into()));
+            }
+            policy.min_quantum_security_level = n as u8;
+        }
+        Ok(policy)
+    }
+
     pub fn family_state(&self, f: CryptoFamily) -> LifecycleState {
         match f {
             CryptoFamily::Sha2 => self.sha2,
             CryptoFamily::Sha3 => self.sha3,
-            CryptoFamily::Blake3 => LifecycleState::Allowed,
+            CryptoFamily::Blake3 => LifecycleState::Denied,
             CryptoFamily::Aes => self.aes,
             CryptoFamily::Camellia => self.camellia,
             CryptoFamily::ChaCha20 => self.chacha20,
@@ -201,6 +278,9 @@ impl AgilityPolicy {
     }
 
     pub fn effective_state(&self, families: &[CryptoFamily]) -> LifecycleState {
+        if families.is_empty() {
+            return LifecycleState::Denied;
+        }
         families.iter().fold(LifecycleState::Preferred, |acc, &f| {
             acc.min(self.family_state(f))
         })
@@ -217,6 +297,34 @@ impl AgilityPolicy {
         } else {
             base
         }
+    }
+
+    pub fn effective_algorithm_state(&self, alg: &str) -> LifecycleState {
+        let (fams, level) = algorithm_families_and_level(alg);
+        self.effective_alg_state(fams, level)
+    }
+}
+
+pub fn algorithm_families_and_level(alg: &str) -> (&'static [CryptoFamily], u8) {
+    match alg {
+        "ES256" => (&[CryptoFamily::EcdsaP256, CryptoFamily::Sha2], 0),
+        "ML-DSA-65" => (&[CryptoFamily::MlDsa, CryptoFamily::Sha3], 3),
+        "ML-DSA-87" => (&[CryptoFamily::MlDsa, CryptoFamily::Sha3], 5),
+        "FN-DSA-512" => (&[CryptoFamily::FnDsa, CryptoFamily::Sha3], 1),
+        "SLH-DSA-SHA2-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha2], 1),
+        "SLH-DSA-SHAKE-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha3], 1),
+        "ML-KEM-1024" => (&[CryptoFamily::MlKem, CryptoFamily::Sha3], 5),
+        "X-Wing" => (&[CryptoFamily::MlKem, CryptoFamily::X25519, CryptoFamily::Sha3], 3),
+        "ECDH-ES+HKDF-256" => (&[CryptoFamily::EcdhP256, CryptoFamily::Sha2], 0),
+        "AES-256-GCM" => (&[CryptoFamily::Aes], 5),
+        "Camellia-256-GCM" => (&[CryptoFamily::Camellia], 5),
+        "ChaCha20-Poly1305" => (&[CryptoFamily::ChaCha20], 5),
+        "AES256GCM+Camellia256GCM" => (&[CryptoFamily::Aes, CryptoFamily::Camellia, CryptoFamily::Sha3], 5),
+        "sha-256" | "hkdf-sha256" => (&[CryptoFamily::Sha2], 2),
+        "sha-384" | "sha-512" | "hkdf-sha384" | "hkdf-sha512" => (&[CryptoFamily::Sha2], 5),
+        "sha3-256" | "hkdf-sha3-256" => (&[CryptoFamily::Sha3], 2),
+        "kmac256" => (&[CryptoFamily::Sha3], 3),
+        _ => (&[], 0),
     }
 }
 
@@ -503,6 +611,37 @@ impl KdfAlg {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "hkdf-sha256" => Some(Self::HkdfSha256),
+            "hkdf-sha384" => Some(Self::HkdfSha384),
+            "hkdf-sha512" => Some(Self::HkdfSha512),
+            "hkdf-sha3-256" => Some(Self::HkdfSha3_256),
+            "kmac256" => Some(Self::Kmac256),
+            _ => None,
+        }
+    }
+
+    pub fn alg_name(self) -> &'static str {
+        match self {
+            Self::HkdfSha256 => "hkdf-sha256",
+            Self::HkdfSha384 => "hkdf-sha384",
+            Self::HkdfSha512 => "hkdf-sha512",
+            Self::HkdfSha3_256 => "hkdf-sha3-256",
+            Self::Kmac256 => "kmac256",
+        }
+    }
+
+    pub fn cose_kdf_id(self) -> i64 {
+        match self {
+            Self::HkdfSha256 => 1,
+            Self::HkdfSha3_256 => 2,
+            Self::Kmac256 => 3,
+            Self::HkdfSha384 => 4,
+            Self::HkdfSha512 => 5,
+        }
+    }
+
     pub fn families(self) -> &'static [CryptoFamily] {
         match self {
             Self::HkdfSha256 | Self::HkdfSha384 | Self::HkdfSha512 => &[CryptoFamily::Sha2],
@@ -513,7 +652,8 @@ impl KdfAlg {
     pub fn quantum_security_level(self) -> u8 {
         match self {
             Self::HkdfSha256 | Self::HkdfSha3_256 => 2,
-            Self::HkdfSha384 | Self::HkdfSha512 | Self::Kmac256 => 5,
+            Self::Kmac256 => 3,
+            Self::HkdfSha384 | Self::HkdfSha512 => 5,
         }
     }
 
@@ -775,12 +915,31 @@ impl AeadAlg {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "AES-256-GCM" => Some(Self::Aes256Gcm),
+            "Camellia-256-GCM" => Some(Self::Camellia256Gcm),
+            "ChaCha20-Poly1305" => Some(Self::ChaCha20Poly1305),
+            "AES256GCM+Camellia256GCM" => Some(Self::AesCamelliaCascade),
+            _ => None,
+        }
+    }
+
+    pub fn alg_name(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "AES-256-GCM",
+            Self::Camellia256Gcm => "Camellia-256-GCM",
+            Self::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+            Self::AesCamelliaCascade => "AES256GCM+Camellia256GCM",
+        }
+    }
+
     pub fn families(self) -> &'static [CryptoFamily] {
         match self {
             Self::Aes256Gcm => &[CryptoFamily::Aes],
             Self::Camellia256Gcm => &[CryptoFamily::Camellia],
             Self::ChaCha20Poly1305 => &[CryptoFamily::ChaCha20],
-            Self::AesCamelliaCascade => &[CryptoFamily::Aes, CryptoFamily::Camellia],
+            Self::AesCamelliaCascade => &[CryptoFamily::Aes, CryptoFamily::Camellia, CryptoFamily::Sha3],
         }
     }
 

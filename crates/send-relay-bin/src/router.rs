@@ -1746,7 +1746,7 @@ async fn enforce_intake_policy(
                 Json(serde_json::json!({
                     "type": "about:blank", "title": "Forbidden", "status": 403,
                     "error": "pqc_encryption_required",
-                    "detail": "The signed recipient policy requires X-Wing for every key wrap.",
+                    "detail": "The signed recipient policy requires PQC encryption (X-Wing or ML-KEM-1024) for every key wrap.",
                 })),
             )
                 .into_response();

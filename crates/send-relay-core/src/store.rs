@@ -1429,6 +1429,7 @@ pub(crate) mod tests {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![],
             proof: None,
         };

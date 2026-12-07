@@ -468,6 +468,7 @@ impl SendClient {
                 signing_keys: vec![],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: self.relay_base.clone(),
@@ -1871,6 +1872,7 @@ mod tests {
                 signing_keys: vec![],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![
                     RelayEndpoint {
                         priority: 1,
@@ -2338,6 +2340,7 @@ mod tests {
                 }],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: relay_base.clone(),
@@ -2497,6 +2500,7 @@ mod tests {
                 signing_keys: vec![],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -3034,6 +3038,7 @@ mod tests {
                 }],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: relay_base.clone(),
@@ -3237,6 +3242,7 @@ mod tests {
                 signing_keys: vec![],
                 successor: None,
                 submission_policy: None,
+                crypto_capabilities: None,
                 relays: vec![],
                 proof: None,
             },

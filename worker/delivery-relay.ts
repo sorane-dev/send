@@ -3,6 +3,11 @@
 // Uses only Web Standard APIs (Request/Response/crypto.subtle) so it runs identically
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
+import {
+  parseAgilityPolicy,
+  type AgilityPolicy,
+  type CryptoAlgorithmTelemetry,
+} from '../protocol/crypto-agility.js';
 import { hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
 import {
   base64UrlDecodeBytes,
@@ -1176,8 +1181,8 @@ export interface DeliveryRelayOptions {
   adminAuthToken?: string;
   /** Symmetric secret used to AES-256-GCM seal client IP + TCP port in access audit logs. */
   accessLogEncKey?: string;
-  /** Write-only P-256 public JWK for ECIES sealing of access audit logs (decryption key stays offline/KMS). */
-  accessLogPublicJwk?: JsonWebKey;
+  /** Write-only P-256, X-Wing, or ML-KEM-1024 public JWK for asymmetric sealing of access audit logs (decryption key stays offline/KMS). */
+  accessLogPublicJwk?: JsonWebKey | Record<string, unknown>;
   /** Retention window for encrypted access audit logs (defaults to 90 days). */
   accessLogTtlMs?: number;
   /** EU DSA Art. 22 trusted flagger key_hash allowlist for priority abuse report handling. */
@@ -1197,6 +1202,10 @@ export interface DeliveryRelayOptions {
   allowedRecipientBuckets?: ReadonlySet<string>;
   /** Optional stricter maximum envelope TTL (e.g. for My Number / high-sensitivity profiles). */
   maxEnvelopeTtlMs?: number;
+  /** Optional external cryptographic agility policy (named profile, JSON string, or AgilityPolicy object). */
+  agilityPolicy?: AgilityPolicy | string;
+  /** Optional algorithm usage telemetry collector for RFC 7696 migration observability. */
+  cryptoTelemetry?: CryptoAlgorithmTelemetry;
 }
 
 export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | undefined {
@@ -1252,17 +1261,20 @@ export function parseTenantAuthTokensEnv(raw?: string): Record<string, string> |
   }
 }
 
-function accessAuditPublicKeyFromEnv(raw: unknown): P256PublicJwk | undefined {
+function accessAuditPublicKeyFromEnv(raw: unknown): JsonWebKey | Record<string, unknown> | undefined {
   if (raw === undefined) return undefined;
   try {
     if (typeof raw !== 'string') throw new Error();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || 'd' in parsed) throw new Error();
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || 'd' in parsed || 'priv' in parsed) throw new Error();
+    if (parsed.kty === 'AKP' && (parsed.alg === 'X-Wing' || parsed.alg === 'ML-KEM-1024') && typeof parsed.pub === 'string' && parsed.pub.length > 0) {
+      return { kty: 'AKP', alg: parsed.alg, pub: parsed.pub };
+    }
     const key = canonicalPublicP256Jwk(parsed);
     if (![key.x, key.y].every((value) => /^[A-Za-z0-9_-]{43}$/.test(value))) throw new Error();
     return key;
   } catch {
-    throw new Error('DELIVERY_AUDIT_PUBLIC_KEY_JWK must contain only a P-256 public key');
+    throw new Error('DELIVERY_AUDIT_PUBLIC_KEY_JWK must contain only a P-256, X-Wing, or ML-KEM-1024 public key');
   }
 }
 
@@ -1331,8 +1343,12 @@ export function deliveryRelayOptionsFromEnv(
   const relaySigningKey = extra.relaySigningKey ?? parseRelaySigningKeyEnv(
     typeof env.RELAY_SIGNING_KEY_JWK === 'string' ? env.RELAY_SIGNING_KEY_JWK : undefined,
   );
+  const agilityPolicyRaw = typeof env.DELIVERY_AGILITY_POLICY === 'string' && env.DELIVERY_AGILITY_POLICY.trim()
+    ? env.DELIVERY_AGILITY_POLICY.trim()
+    : undefined;
   const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
+    ...(agilityPolicyRaw ? { agilityPolicy: parseAgilityPolicy(agilityPolicyRaw) } : {}),
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
@@ -1423,6 +1439,9 @@ export async function dispatchDeliveryRelay(
   const blobStore = options.blobStore ?? defaultBlobStore;
   const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
   const complianceStore = options.complianceStore;
+  const activeAgilityPolicy = options.agilityPolicy !== undefined
+    ? parseAgilityPolicy(options.agilityPolicy)
+    : undefined;
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
@@ -2064,7 +2083,7 @@ export async function dispatchDeliveryRelay(
       );
       if (wantsProblem) return Response.json({
         type: 'about:blank', title: 'Forbidden', status: 403, error: 'pqc_encryption_required',
-        detail: 'The signed recipient policy requires X-Wing for every key wrap.',
+        detail: 'The signed recipient policy requires PQC encryption (X-Wing or ML-KEM-1024) for every key wrap.',
       }, { status: 403, headers: { ...headers, 'content-type': 'application/problem+json' } });
       return Response.json({ error: 'pqc_encryption_required' }, { status: 403, headers });
     }
@@ -2995,7 +3014,7 @@ export async function dispatchDeliveryRelay(
 
       const manifest = body as unknown as EndpointManifest;
       try {
-        await verifySignedManifest(manifest, nowSec);
+        await verifySignedManifest(manifest, nowSec, activeAgilityPolicy);
         const computedHash = await keyHashFromDid(manifest.subject_did);
         if (computedHash !== keyHash) {
           return jsonResponse({ error: 'key_hash_mismatch' }, 400);
@@ -3005,6 +3024,28 @@ export async function dispatchDeliveryRelay(
           { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
           400,
         );
+      }
+
+      if (options.cryptoTelemetry) {
+        const rootJwk = publicJwkFromDidJwk(manifest.subject_did) as { kty?: string; crv?: string; alg?: string };
+        const rootAlg = rootJwk.kty === 'AKP' && typeof rootJwk.alg === 'string'
+          ? rootJwk.alg
+          : rootJwk.kty === 'EC' && rootJwk.crv === 'P-256'
+            ? 'ES256'
+            : 'unknown';
+        options.cryptoTelemetry.record('signing', rootAlg);
+        for (const ek of manifest.encryption_keys ?? []) {
+          if (ek.status !== 'retiring') options.cryptoTelemetry.record('kem', ek.alg);
+        }
+        for (const a of manifest.crypto_capabilities?.aead ?? ['AES-256-GCM']) {
+          options.cryptoTelemetry.record('aead', a);
+        }
+        for (const k of manifest.crypto_capabilities?.kdf ?? ['hkdf-sha256']) {
+          options.cryptoTelemetry.record('kdf', k);
+        }
+        for (const h of manifest.crypto_capabilities?.hash ?? ['sha-256']) {
+          options.cryptoTelemetry.record('hash', h);
+        }
       }
 
       const outcome = await store.putManifest(keyHash, manifest);
@@ -3035,18 +3076,18 @@ export async function dispatchDeliveryRelay(
 
     let newKeyHash: string;
     try {
-      await verifyKeySuccessionCert(cert);
+      await verifyKeySuccessionCert(cert, undefined, undefined, activeAgilityPolicy);
       const computedOldHash = await keyHashFromDid(cert.old_did);
       if (computedOldHash !== oldKeyHash) {
         return jsonResponse({ error: 'key_hash_mismatch' }, 400);
       }
-      await verifySignedManifest(newManifest, nowSec);
+      await verifySignedManifest(newManifest, nowSec, activeAgilityPolicy);
       if (newManifest.subject_did !== cert.new_did) {
         return jsonResponse({ error: 'new_manifest_did_mismatch' }, 400);
       }
       newKeyHash = await keyHashFromDid(newManifest.subject_did);
       if (oldManifest !== undefined) {
-        await verifySignedManifest(oldManifest, nowSec);
+        await verifySignedManifest(oldManifest, nowSec, activeAgilityPolicy);
         if (oldManifest.subject_did !== cert.old_did) {
           return jsonResponse({ error: 'old_manifest_did_mismatch' }, 400);
         }

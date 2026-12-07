@@ -189,6 +189,7 @@ async fn full_relay_e2e_sqlite_binary_cose_receipts_ssrf_and_presign() {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -605,6 +606,7 @@ async fn profile_a_b_d_aliases_blind_oid4vp_and_threads() {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![],
             proof: None,
         },
@@ -636,6 +638,7 @@ async fn profile_a_b_d_aliases_blind_oid4vp_and_threads() {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![],
             proof: None,
         },
@@ -784,6 +787,7 @@ async fn phase4_ws_token_rejection_sub_cap_and_oid4vp_push_gate() {
                 accepted_vc_types: vec!["jp.go.digital.IdentityCredential".into()],
                 ..Default::default()
             }),
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -1186,6 +1190,7 @@ async fn profile_e_agent_delegation_scopes_revocation_and_receipts() {
             }],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -1564,6 +1569,7 @@ async fn profile_e_agent_delegation_scopes_revocation_and_receipts() {
             signing_keys: vec![],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -1680,6 +1686,7 @@ async fn openapi_multipart_routes_and_storage_buckets_root_only_enforcement() {
             }],
             successor: None,
             submission_policy: None,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -2420,6 +2427,7 @@ async fn sd_jwt_presentation_and_oid4vp_push_policy_enforcement() {
                 public_key_jwk: recipient_enc.public_jwk().clone(),
             }],
             signing_keys: vec![],
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: relay_url.clone(),
@@ -2612,6 +2620,7 @@ async fn manifest_succession_oidc_and_vc_attested_alias_lifecycle() {
                     public_key_jwk: enc_kp.public_jwk().clone(),
                 }],
                 signing_keys: vec![],
+                crypto_capabilities: None,
                 relays: vec![RelayEndpoint {
                     priority: 1,
                     url: relay_url.clone(),
@@ -3208,6 +3217,7 @@ fn make_signed_manifest(
             signing_keys,
             successor,
             submission_policy,
+            crypto_capabilities: None,
             relays: vec![RelayEndpoint {
                 priority: 1,
                 url: "https://relay.example.jp/api/delivery/v1".into(),

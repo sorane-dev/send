@@ -27,6 +27,7 @@ const ASSETS = [
   './protocol/base64url.js',
   './protocol/cose-envelope.js',
   './protocol/crypto-agility.js',
+  './protocol/crypto-primitives-pure.js',
   './protocol/delivery-client.js',
   './protocol/delivery-envelope.js',
   './protocol/delivery-receipt.js',

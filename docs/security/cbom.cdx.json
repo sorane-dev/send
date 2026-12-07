@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:f8b41d74-f5d1-58d6-ab83-a3b98bc39b95",
+  "serialNumber": "urn:uuid:3f651e1b-d89e-5311-b189-ea0857b6f5ec",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -2219,6 +2219,66 @@
     },
     {
       "type": "library",
+      "bom-ref": "module:go-interop",
+      "group": "@sorane-dev",
+      "name": "send-interop-go",
+      "version": "0.1.0",
+      "description": "Go interoperability SDK (COSE_Sign1/COSE_Encrypt, X-Wing, Camellia-256-GCM, ChaCha20-Poly1305, AESxCamellia Cascade, KMAC256, chunked AEAD, VC receipts, delegation, social graph)",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "interop/go/send/agility.go"
+          },
+          {
+            "location": "interop/go/send/cose.go"
+          },
+          {
+            "location": "interop/go/send/chunked.go"
+          },
+          {
+            "location": "interop/go/send/xwing.go"
+          },
+          {
+            "location": "interop/go/send/receipt.go"
+          },
+          {
+            "location": "interop/go/send/delegation.go"
+          },
+          {
+            "location": "interop/go/send/social_graph.go"
+          },
+          {
+            "location": "interop/go/send/oid4vp.go"
+          },
+          {
+            "location": "interop/go/send/storage.go"
+          },
+          {
+            "location": "interop/go/send/tofu.go"
+          },
+          {
+            "location": "interop/go/send/types.go"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:ecosystem",
+          "value": "go"
+        },
+        {
+          "name": "send:runtime",
+          "value": "go"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "module:ts-protocol",
       "group": "@sorane-dev",
       "name": "send-protocol-ts",
@@ -2231,6 +2291,18 @@
       ],
       "evidence": {
         "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts"
+          },
+          {
+            "location": "protocol/crypto-primitives-pure.ts"
+          },
+          {
+            "location": "protocol/pqc-migration.ts"
+          },
+          {
+            "location": "protocol/ml-dsa.ts"
+          },
           {
             "location": "protocol/delivery-envelope.ts"
           },
@@ -2247,10 +2319,22 @@
             "location": "protocol/alias-resolver.ts"
           },
           {
+            "location": "protocol/alias-vault.ts"
+          },
+          {
             "location": "protocol/findability.ts"
           },
           {
             "location": "protocol/oid4vp-mdoc.ts"
+          },
+          {
+            "location": "protocol/mdoc-issuer.ts"
+          },
+          {
+            "location": "protocol/sdjwt-issuer.ts"
+          },
+          {
+            "location": "protocol/spot-intake.ts"
           },
           {
             "location": "protocol/social-graph.ts"
@@ -2260,6 +2344,12 @@
           },
           {
             "location": "protocol/agent-oid4vp.ts"
+          },
+          {
+            "location": "protocol/ai-assistant.ts"
+          },
+          {
+            "location": "protocol/roster.ts"
           }
         ]
       },
@@ -2276,7 +2366,7 @@
       "group": "@sorane-dev",
       "name": "send-relay-worker-ts",
       "version": "0.1.0",
-      "description": "Cloudflare Workers / Node.js relay (receipt issuance, AWS SigV4 presign, OID4VP/SD-JWT & OIDC JWT verification, VAPID/HMAC webhook notifications)",
+      "description": "Cloudflare Workers / Node.js relay (receipt issuance, AWS SigV4 presign, OID4VP/SD-JWT & OIDC JWT verification, PQC/ECIES compliance audit, VAPID/HMAC webhook notifications)",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -2288,6 +2378,9 @@
             "location": "worker/delivery-relay.ts"
           },
           {
+            "location": "worker/compliance.ts"
+          },
+          {
             "location": "worker/s3-presign.ts"
           },
           {
@@ -2297,7 +2390,19 @@
             "location": "worker/oidc-provider.ts"
           },
           {
+            "location": "worker/oidc-registration.ts"
+          },
+          {
             "location": "worker/notification-dispatcher.ts"
+          },
+          {
+            "location": "worker/azure-blob-store.ts"
+          },
+          {
+            "location": "worker/cosmos-kv.ts"
+          },
+          {
+            "location": "worker/custom-storage.ts"
           },
           {
             "location": "worker/index.ts"
@@ -2380,7 +2485,7 @@
       "name": "send-crypto",
       "version": "0.1.0",
       "purl": "pkg:cargo/send-crypto@0.1.0",
-      "description": "Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ECDH-ES+HKDF-256, chunked AES-256-GCM, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, encrypted vault)",
+      "description": "Rust cryptography crate (COSE_Sign1/COSE_Encrypt, X-Wing ML-KEM-768+X25519, ML-KEM-1024, ML-DSA-65/87, SLH-DSA, FN-DSA-512, Camellia/ChaCha20/AES-GCM, KMAC256, chunked AEAD, VC receipts, AWS SigV4, ISO 18013-5 mDOC, X.509 x5chain, Social Graph, Profile E delegation, agile encrypted vault)",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -2388,6 +2493,9 @@
       ],
       "evidence": {
         "occurrences": [
+          {
+            "location": "crates/send-crypto/src/agility.rs"
+          },
           {
             "location": "crates/send-crypto/src/cose.rs"
           },

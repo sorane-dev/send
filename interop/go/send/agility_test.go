@@ -83,10 +83,108 @@ func TestGoAgilityMatchesTypeScriptAndRustVectors(t *testing.T) {
 		t.Fatalf("Cascade decrypt failed: %v", err)
 	}
 
-	// 6. AgilityPolicy transitive family meet
+	// 6. AgilityPolicy transitive family meet & fail-closed on empty families
+	def := DefaultAgilityPolicy()
+	if got := def.EffectiveState(); got != StateDenied {
+		t.Fatalf("expected fail-closed StateDenied for empty families, got %s", got)
+	}
+	if got := def.EffectiveAlgorithmState("FN-DSA-512"); got != StateDenied {
+		t.Fatalf("expected FN-DSA-512 denied by default, got %s", got)
+	}
+	if got := def.EffectiveAlgorithmState("Camellia-256-GCM"); got != StateDenied {
+		t.Fatalf("expected Camellia-256-GCM denied by default, got %s", got)
+	}
 	sha2Denied := DefaultAgilityPolicy()
 	sha2Denied.Families[FamilySHA2] = StateDenied
 	if got := sha2Denied.EffectiveState(FamilySLHDSA, FamilySHA2); got != StateDenied {
 		t.Fatalf("expected transitive denial for SLH-DSA-SHA2, got %s", got)
+	}
+	if got := sha2Denied.EffectiveAlgorithmState("ECDH-ES+HKDF-256"); got != StateDenied {
+		t.Fatalf("expected transitive denial for ECDH-ES+HKDF-256 under sha2=denied, got %s", got)
+	}
+	sha3Denied := DefaultAgilityPolicy()
+	sha3Denied.Families[FamilyCamellia] = StatePreferred
+	sha3Denied.Families[FamilySHA3] = StateDenied
+	if got := sha3Denied.EffectiveAlgorithmState("AES256GCM+Camellia256GCM"); got != StateDenied {
+		t.Fatalf("expected transitive denial for Cascade under sha3=denied, got %s", got)
+	}
+
+	// 7. End-to-end CryptoCapabilities negotiation with ChaCha20-Poly1305 + KMAC256
+	sender, err := GenerateES256SigningKey()
+	if err != nil {
+		t.Fatalf("keygen sender: %v", err)
+	}
+	recipRoot, err := GenerateES256SigningKey()
+	if err != nil {
+		t.Fatalf("keygen recipient: %v", err)
+	}
+	recipEnc, err := GenerateXWingEncryptionKey("#enc-xwing-1")
+	if err != nil {
+		t.Fatalf("keygen xwing: %v", err)
+	}
+	xwingEntry, err := recipEnc.ManifestEntry()
+	if err != nil {
+		t.Fatalf("manifest entry: %v", err)
+	}
+	now := int64(1770000000)
+	manifest, err := SignManifest(EndpointManifest{
+		Schema:         ManifestSchemaV2,
+		SubjectDID:     recipRoot.DID,
+		Seq:            1,
+		UpdatedAt:      now,
+		ExpiresAt:      now + 3600,
+		EncryptionKeys: []ManifestEncryptionKey{xwingEntry},
+		CryptoCapabilities: &CryptoCapabilities{
+			AEAD: []string{"AES-256-GCM", "ChaCha20-Poly1305"},
+			Hash: []string{"sha-256", "sha3-256"},
+			KDF:  []string{"hkdf-sha256", "kmac256"},
+		},
+		Relays: []RelayEndpoint{{Priority: 1, URL: "https://relay.example.test", Provider: "custom"}},
+	}, recipRoot)
+	if err != nil {
+		t.Fatalf("sign manifest with crypto_capabilities: %v", err)
+	}
+	if err := VerifySignedManifest(manifest, now); err != nil {
+		t.Fatalf("verify manifest with crypto_capabilities: %v", err)
+	}
+
+	chachaPolicy := DefaultAgilityPolicy()
+	chachaPolicy.Families[FamilyAES] = StateDenied
+	chachaPolicy.Families[FamilyChaCha20] = StatePreferred
+	chachaPolicy.Families[FamilySHA3] = StatePreferred
+	sealed, err := SealDeliveryEnvelope(SealEnvelopeRequest{
+		Sender:            sender,
+		RecipientManifest: manifest,
+		DocID:             "go-agile-1",
+		ContentType:       "application/json",
+		Payload:           map[string]any{"msg": "go-chacha-kmac"},
+		NowSec:            now,
+		AgilityPolicy:     &chachaPolicy,
+	})
+	if err != nil {
+		t.Fatalf("seal with ChaCha20 policy: %v", err)
+	}
+	opened, err := OpenDeliveryEnvelope(sealed.Bytes, OpenEnvelopeOptions{
+		RecipientKeys: []*EncryptionKey{recipEnc},
+		RecipientDID:  recipRoot.DID,
+		NowSec:        now,
+		AgilityPolicy: &chachaPolicy,
+	})
+	if err != nil {
+		t.Fatalf("open with ChaCha20 policy: %v", err)
+	}
+	if !bytes.Contains(opened.PayloadRaw, []byte("go-chacha-kmac")) {
+		t.Fatalf("unexpected opened payload: %s", string(opened.PayloadRaw))
+	}
+	// Denying ChaCha20 must reject opening the ChaCha20-sealed envelope
+	noChaCha := DefaultAgilityPolicy()
+	noChaCha.Families[FamilyChaCha20] = StateDenied
+	if _, err := OpenDeliveryEnvelope(sealed.Bytes, OpenEnvelopeOptions{
+		RecipientKeys: []*EncryptionKey{recipEnc},
+		RecipientDID:  recipRoot.DID,
+		NowSec:        now,
+		AgilityPolicy: &noChaCha,
+	}); err == nil {
+		t.Fatalf("expected error when opening ChaCha20 envelope under chacha20=denied")
 	}
 }
