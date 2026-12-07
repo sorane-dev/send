@@ -736,6 +736,26 @@
         </div>
       </div>
 
+      <div class="setting-block">
+        <h3>Post-Quantum Cryptography (PQC) readiness</h3>
+        <p id="pqc-readiness-summary" class="muted small">Audit your manifest for X-Wing KEM and PQC root signing.</p>
+        <ul id="pqc-readiness-risks" class="muted small"></ul>
+        <div class="field">
+          <label for="pqc-target-alg">Target PQC root signing algorithm</label>
+          <select id="pqc-target-alg">
+            <option value="ML-DSA-65" selected>ML-DSA-65 (Recommended)</option>
+            <option value="FN-DSA-512">FN-DSA-512</option>
+            <option value="SLH-DSA-SHA2-128f">SLH-DSA-SHA2-128f</option>
+            <option value="SLH-DSA-SHAKE-128f">SLH-DSA-SHAKE-128f</option>
+          </select>
+        </div>
+        <label class="small"><input type="checkbox" id="pqc-keep-classical-fallback"> Keep classical P-256 fallback encryption key</label>
+        <div class="btn-row">
+          <button type="button" id="btn-pqc-audit" class="btn">Audit readiness</button>
+          <button type="button" id="btn-pqc-migrate" class="btn primary">Migrate identity to PQC</button>
+        </div>
+      </div>
+
       <details class="dev-details" id="storage-details">
         <summary>S3 storage</summary>
         <div id="storage-buckets"></div>

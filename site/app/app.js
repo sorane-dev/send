@@ -1,3 +1,4 @@
+import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
 import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
@@ -2895,8 +2896,23 @@ function init() {
   $('modal-new-chat').addEventListener('close', () => {
     if ($('new-peer-query').readOnly) clearPendingContact();
   });
-  $('btn-open-settings').addEventListener('click', () => $('modal-settings').showModal());
-  $('me-avatar').addEventListener('click', () => $('modal-settings').showModal());
+  const pqcUi = initPqcUi({
+    $,
+    state,
+    toast,
+    saveState,
+    renderShell,
+    getRelayApiBase,
+    defaultRelayUrl: DEFAULT_PUBLIC_RELAY_URL,
+    verifyPrincipalPresenceIfPasskeyProtected,
+    ensureUnlockedPrivateKeys,
+  });
+  const openSettingsModal = () => {
+    pqcUi.refresh();
+    $('modal-settings').showModal();
+  };
+  $('btn-open-settings').addEventListener('click', openSettingsModal);
+  $('me-avatar').addEventListener('click', openSettingsModal);
   for (const btn of document.querySelectorAll('.close-modal')) {
     btn.addEventListener('click', () => $(btn.dataset.close).close());
   }

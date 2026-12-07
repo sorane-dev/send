@@ -21,6 +21,7 @@ jobs:
       - run: npm run bom:check
       - run: npm test
       - run: npm run test:coverage
+      - run: npm run test:e2e
       - run: npx playwright-core install --with-deps --only-shell chromium
       - run: node --test test/browser/procedure-intake.mjs
       - run: npm run check:worker
