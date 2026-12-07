@@ -6,9 +6,16 @@ Create a push stream in the transmitter and use the Send relay's `/api/delivery/
 
 ## Manage a push stream
 
-Build Send and supply the transmitter's management bearer credential through
-`SSF_MANAGEMENT_TOKEN`. Set `SSF_ISSUER`, `SSF_AUDIENCE`, and `SSF_PUSH_URL` to the
-agreed issuer, stream audience, and Send push endpoint URL.
+Build Send and choose one way to authorize the transmitter's management API.
+Supply a bearer credential through `SSF_MANAGEMENT_TOKEN`, or set
+`SSF_TOKEN_ENDPOINT` to the authorization server's HTTPS token endpoint and
+supply `SSF_CLIENT_ID` and `SSF_CLIENT_SECRET`. The second option uses the
+OAuth Client Credentials grant with `client_secret_basic`. The command requests
+`ssf.read` for reads and `ssf.manage` for changes, renews expired tokens, and
+keeps the client secret out of stream requests and receiver configuration.
+
+Set `SSF_ISSUER`, `SSF_AUDIENCE`, and `SSF_PUSH_URL` to the agreed issuer,
+stream audience, and Send push endpoint URL.
 
 ```sh
 npm run build
@@ -44,6 +51,8 @@ The PWA refreshes resolution when opening a new chat by alias. Existing conversa
 
 In the isolated monban and Send Workerd environment, the operator command created a stream, verified it with the configured state, and deleted it after the test. Monban emitted signed account events from its admin account controls. Send returned the registered alias before the disable, hid it after disable, and restored it after enable. The relay tests also cover issuer and subject isolation, the audience, signature and token type, duplicate delivery, and out-of-order updates.
 
+The same monban test used the operator's Client Credentials mode with both SSF scopes and repeated the stream and alias lifecycle checks.
+
 ## Run the OIDF push plan
 
 Reuse the local suite from the [OIDC workflow](oidc-registration.md). The runner
@@ -55,6 +64,13 @@ reaches the receiver at `https://host.docker.internal:8795`.
 ```sh
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/shared-signals/test-oidf-local.mjs \
   /path/to/receiver-test.pem /path/to/receiver-test.key
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/shared-signals/test-oidf-local.mjs \
+  /path/to/receiver-test.pem /path/to/receiver-test.key --auth dynamic
 ```
 
+Set `LOCAL_OIDF_SUITE` to the suite origin. The pinned Compose setup uses
+`https://localhost:8443`.
+
 OIDF Suite 5.3.5 at revision `246b2c1`, local plan `eLRZzgIwIYXfU`, recorded **11 PASSED** in the [SSF Receiver CAEP Interop push plan](https://openid.net/certification/ssf_testing/) with static authorization. The run covered stream creation and deletion, requested and unsolicited verification, wrong state and stream subject rejection, a mismatched stream issuer, supported events, invalid SET rejection, queued and repeated delivery, and CAEP events. The suite sent HTTPS requests to the Send push dispatcher backed by its in-memory store. The runner used the operator's stream-management code.
+
+On the same suite release, plan `Hptn8tVXBDhGP` recorded **12 PASSED** with dynamic authorization and `client_secret_basic`. The expiry module issued a 20-second access token, delivered another event after expiry, and observed stream deletion with a new token. The static variant also passed all 11 modules on rerun (`GNExGLKw0rwQp`).

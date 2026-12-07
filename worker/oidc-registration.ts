@@ -12,16 +12,22 @@ export const OIDC_REGISTRATION_PATH = '/api/delivery/v1/oauth/oidc';
 export const OIDC_REGISTRATION_TTL_MS = 5 * 60 * 1000;
 const STATE_RE = /^[a-f0-9]{32}$/;
 const encoder = new TextEncoder();
+const CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
 
-export interface OidcRegistrationConfig {
+type ClientSigningJwk = { kty: 'EC'; crv: 'P-256'; x: string; y: string; d: string; kid: string };
+type ClientAuthentication =
+  | { clientAuthMethod?: 'client_secret_basic'; clientSecret: string }
+  | { clientAuthMethod: 'private_key_jwt'; clientSigningJwk: ClientSigningJwk };
+
+export type OidcRegistrationConfig = ClientAuthentication & {
   issuer: string;
   provider: OidcProviderKind;
   clientId: string;
-  clientSecret: string;
   cookieKey: string;
   redirectUri: string;
   signingAlgorithm: 'RS256' | 'ES256';
-}
+  scope?: string;
+};
 
 interface RegistrationTarget {
   keyHash: string;
@@ -48,18 +54,33 @@ function endpoint(value: unknown): string {
   return value;
 }
 
+function parseClientSigningJwk(raw: unknown): ClientSigningJwk {
+  if (typeof raw !== 'string') throw new Error('Missing OIDC client signing key');
+  const { kty, crv, x, y, d, kid, alg, use } = JSON.parse(raw) as JsonWebKey & { kid?: string };
+  const coordinate = /^[A-Za-z0-9_-]{43}$/;
+  if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || !coordinate.test(x)
+    || typeof y !== 'string' || !coordinate.test(y) || typeof d !== 'string' || !coordinate.test(d)
+    || typeof kid !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(kid)
+    || (alg !== undefined && alg !== 'ES256') || (use !== undefined && use !== 'sig')) {
+    throw new Error('Invalid OIDC ES256 client signing key');
+  }
+  return { kty, crv, x, y, d, kid };
+}
+
 export function oidcRegistrationConfigFromEnv(env: Record<string, unknown>): OidcRegistrationConfig | undefined {
   const raw = env.DELIVERY_OIDC_REGISTRATION;
   if (typeof raw !== 'string' || !raw.trim()) return undefined;
   try {
     const settings = JSON.parse(raw) as Record<string, unknown>;
-    const { provider, issuer, client_id: clientId, redirect_uri: redirectUri, id_token_alg: alg = 'RS256' } = settings;
-    const clientSecret = env.DELIVERY_OIDC_CLIENT_SECRET;
+    const { provider, issuer, client_id: clientId, redirect_uri: redirectUri, id_token_alg: alg = 'RS256',
+      token_endpoint_auth_method: method = 'client_secret_basic', scope = 'openid email profile' } = settings;
     const cookieKey = env.DELIVERY_OIDC_COOKIE_KEY;
+    const scopes = typeof scope === 'string' ? scope.trim().split(/\s+/) : [];
     if ((provider !== 'google' && provider !== 'oidc' && provider !== 'gbizid' && provider !== 'digital-auth')
       || typeof clientId !== 'string' || !clientId.trim()
-      || typeof clientSecret !== 'string' || !clientSecret.trim()
       || typeof cookieKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(cookieKey)
+      || !scopes.includes('openid') || new Set(scopes).size !== scopes.length
+      || scopes.some((value) => !['openid', 'email', 'profile'].includes(value))
       || (alg !== 'RS256' && alg !== 'ES256')) {
       return undefined;
     }
@@ -69,7 +90,14 @@ export function oidcRegistrationConfigFromEnv(env: Record<string, unknown>): Oid
       || (provider === 'google' && issuer !== 'https://accounts.google.com')) {
       return undefined;
     }
-    return { issuer: endpoint(issuer), provider, clientId, clientSecret, cookieKey, redirectUri: endpoint(redirectUri), signingAlgorithm: alg };
+    const common = { issuer: endpoint(issuer), provider, clientId, cookieKey,
+      redirectUri: endpoint(redirectUri), signingAlgorithm: alg, scope: scopes.join(' ') } as const;
+    if (method === 'private_key_jwt') {
+      return { ...common, clientAuthMethod: method, clientSigningJwk: parseClientSigningJwk(env.DELIVERY_OIDC_CLIENT_SIGNING_JWK) };
+    }
+    const clientSecret = env.DELIVERY_OIDC_CLIENT_SECRET;
+    if (method !== 'client_secret_basic' || typeof clientSecret !== 'string' || !clientSecret.trim()) return undefined;
+    return { ...common, clientSecret };
   } catch {
     return undefined;
   }
@@ -127,6 +155,13 @@ export async function beginOidcRegistration(
   if (Array.isArray(metadata.code_challenge_methods_supported) && !metadata.code_challenge_methods_supported.includes('S256')) {
     throw new Error('OIDC provider does not advertise S256');
   }
+  if (config.clientAuthMethod === 'private_key_jwt'
+    && (!Array.isArray(metadata.token_endpoint_auth_methods_supported)
+      || !metadata.token_endpoint_auth_methods_supported.includes('private_key_jwt')
+      || (Array.isArray(metadata.token_endpoint_auth_signing_alg_values_supported)
+        && !metadata.token_endpoint_auth_signing_alg_values_supported.includes('ES256')))) {
+    throw new Error('OIDC provider does not advertise ES256 private_key_jwt');
+  }
   const state = crypto.randomUUID().replaceAll('-', '');
   const verifier = randomToken();
   const digest = await crypto.subtle.digest('SHA-256', encoder.encode(verifier));
@@ -145,7 +180,7 @@ export async function beginOidcRegistration(
     redirectUri: config.redirectUri,
     state,
     nonce: transaction.nonce,
-    scope: 'openid email profile',
+    scope: config.scope ?? 'openid email profile',
     codeChallenge: base64UrlEncodeBytes(new Uint8Array(digest)),
   });
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -185,6 +220,17 @@ export async function readOidcRegistration(
   }
 }
 
+async function signClientAssertion({ kid, ...jwk }: ClientSigningJwk,
+  clientId: string, tokenEndpoint: string, nowSec: number): Promise<string> {
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const encode = (value: object) => base64UrlEncodeBytes(encoder.encode(JSON.stringify(value)));
+  const input = `${encode({ alg: 'ES256', typ: 'JWT', kid })}.${encode({
+    iss: clientId, sub: clientId, aud: tokenEndpoint, iat: nowSec, exp: nowSec + 60, jti: crypto.randomUUID(),
+  })}`;
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, encoder.encode(input));
+  return `${input}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
+}
+
 export async function exchangeOidcRegistrationCode(
   config: OidcRegistrationConfig,
   transaction: RegistrationTransaction,
@@ -198,17 +244,20 @@ export async function exchangeOidcRegistrationCode(
     || ((issuer !== null || transaction.responseIssuerRequired) && issuer !== config.issuer)) {
     throw new Error('Invalid OIDC authorization response');
   }
-  const basicPart = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
-  const basicAuth = btoa(`${basicPart(config.clientId)}:${basicPart(config.clientSecret)}`);
+  const headers: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded' };
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code', redirect_uri: config.redirectUri, code, code_verifier: transaction.verifier,
+  });
+  if (config.clientAuthMethod === 'private_key_jwt') {
+    form.set('client_id', config.clientId);
+    form.set('client_assertion_type', CLIENT_ASSERTION_TYPE);
+    form.set('client_assertion', await signClientAssertion(config.clientSigningJwk, config.clientId, transaction.tokenEndpoint, nowSec));
+  } else {
+    const basicPart = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
+    headers.authorization = `Basic ${btoa(`${basicPart(config.clientId)}:${basicPart(config.clientSecret)}`)}`;
+  }
   const token = await loadJson(fetcher, transaction.tokenEndpoint, {
-    method: 'POST',
-    headers: { authorization: `Basic ${basicAuth}`, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'authorization_code',
-      redirect_uri: config.redirectUri,
-      code,
-      code_verifier: transaction.verifier,
-    }),
+    method: 'POST', headers, body: form,
   });
   if (typeof token.id_token !== 'string' || token.error !== undefined) throw new Error('OIDC ID Token is missing');
   const accessToken = typeof token.access_token === 'string' && token.access_token

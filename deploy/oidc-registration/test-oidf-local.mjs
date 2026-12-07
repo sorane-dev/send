@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Run OIDF relying-party plans with a synthetic Send identity and a local OIDF suite.
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { buildChallengeHeaders } from '../../protocol/delivery-client.js';
@@ -19,8 +19,15 @@ const cookieKey = randomBytes(32).toString('base64url');
 const { values: { profile }, positionals: [onlyModule, ...extraArgs] } = parseArgs({
   options: { profile: { type: 'string', default: 'basic' } }, allowPositionals: true,
 });
-assert.ok(profile === 'basic' || profile === 'config', 'Profile must be basic or config');
+assert.ok(['basic', 'config', 'private-key-jwt'].includes(profile), 'Unknown OIDC RP profile');
 assert.equal(extraArgs.length, 0, 'Specify at most one module name');
+const privateJwt = profile === 'private-key-jwt';
+const assertionKey = privateJwt ? generateKeyPairSync('ec', { namedCurve: 'prime256v1' }) : undefined;
+const assertionKeyMetadata = { alg: 'ES256', use: 'sig', kid: 'send-local-client' };
+const clientAuthentication = assertionKey ? {
+  clientAuthMethod: 'private_key_jwt',
+  clientSigningJwk: { ...assertionKey.privateKey.export({ format: 'jwk' }), ...assertionKeyMetadata },
+} : { clientSecret };
 const discovery = 'oidcc-client-test-discovery-openid-config';
 const issuerMismatch = 'oidcc-client-test-discovery-issuer-mismatch';
 const jwksDiscovery = 'oidcc-client-test-discovery-jwks-uri-keys';
@@ -33,6 +40,13 @@ const positive = new Set([
   'oidcc-client-test-client-secret-basic',
   keyRotation,
   'oidcc-client-test-signing-key-rotation-just-before-signing',
+]);
+const privateJwtModules = new Set([
+  ...[...positive].filter((name) => name !== 'oidcc-client-test-client-secret-basic'),
+  discovery, jwksDiscovery, issuerMismatch,
+  'oidcc-client-test-invalid-iss', 'oidcc-client-test-missing-sub', 'oidcc-client-test-invalid-aud',
+  'oidcc-client-test-missing-iat', 'oidcc-client-test-kid-absent-multiple-jwks', 'oidcc-client-test-invalid-sig-rs256',
+  'oidcc-client-test-userinfo-invalid-sub', 'oidcc-client-test-nonce-invalid',
 ]);
 
 async function suiteFetch(input, init) {
@@ -63,19 +77,24 @@ async function waitFor(read, ready, limitMs) {
 
 const version = await api('/api/server');
 const plan = await api('/api/plan', {
-  planName: `oidcc-client-${profile}-certification-test-plan`,
+  planName: privateJwt ? 'oidcc-client-test-plan' : `oidcc-client-${profile}-certification-test-plan`,
   variant: JSON.stringify({
     client_registration: 'static_client', request_type: 'plain_http_request',
     ...(profile === 'config' ? { client_auth_type: 'client_secret_basic' } : {}),
+    ...(privateJwt ? { client_auth_type: 'private_key_jwt', response_type: 'code', response_mode: 'default' } : {}),
   }),
 }, {
   alias: `send-rp-${randomBytes(5).toString('hex')}`,
   description: 'Local synthetic Send OIDC registration',
-  client: { client_id: clientId, client_secret: clientSecret, redirect_uri: redirectUri },
+  client: { client_id: clientId, redirect_uri: redirectUri, ...(assertionKey ? {
+    jwks: { keys: [{ ...assertionKey.publicKey.export({ format: 'jwk' }), ...assertionKeyMetadata }] },
+  } : { client_secret: clientSecret }) },
   waitTimeoutSeconds: 5,
 });
 console.log(JSON.stringify({ suite: version.version, revision: version.revision, profile, plan: plan.id }));
-if (onlyModule) assert.ok(plan.modules.some(({ testModule }) => testModule === onlyModule), 'Unknown OIDF module');
+const modules = privateJwt ? plan.modules.filter(({ testModule }) => privateJwtModules.has(testModule)) : plan.modules;
+if (privateJwt) assert.equal(modules.length, privateJwtModules.size, 'The Core RP plan is missing selected modules');
+if (onlyModule) assert.ok(modules.some(({ testModule }) => testModule === onlyModule), 'Unknown OIDF module');
 
 const signing = await generateSigningKeyPair();
 const encryption = await generateEncryptionKeyPair();
@@ -86,7 +105,7 @@ const manifest = await createSignedManifest({
 });
 const keyHash = await keyHashFromDid(manifest.subject_did);
 let failed = false;
-for (const { testModule: name } of plan.modules) {
+for (const { testModule: name } of modules) {
   if (onlyModule && name !== onlyModule) continue;
   const { id } = await api('/api/runner', { test: name, plan: plan.id });
   try {
@@ -95,7 +114,8 @@ for (const { testModule: name } of plan.modules) {
     const store = createMemoryDeliveryRelayStore();
     let reachedUserInfo = false;
     const options = {
-      oidcRegistration: { issuer: exposed.issuer, provider: 'oidc', clientId, clientSecret, cookieKey, redirectUri, signingAlgorithm: 'RS256' },
+      oidcRegistration: { issuer: exposed.issuer, provider: 'oidc', clientId, ...clientAuthentication,
+        cookieKey, redirectUri, signingAlgorithm: 'RS256' },
       fetchImpl(input, init) {
         if (name === jwksDiscovery && String(input) === `${exposed.issuer.replace(/\/$/, '')}/userinfo`) {
           // The suite finishes at the JWKS response and cannot serve UserInfo afterwards.
