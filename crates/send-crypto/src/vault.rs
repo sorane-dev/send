@@ -126,7 +126,7 @@ fn hmac_sha3_256(key: &[u8], data: &[u8]) -> [u8; 32] {
     ipad[BLOCK_SIZE..].copy_from_slice(data);
     let inner = Sha3_256::digest(&ipad);
     opad[BLOCK_SIZE..].copy_from_slice(&inner);
-    let out = Sha3_256::digest(&opad);
+    let out = Sha3_256::digest(opad);
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
     arr
@@ -148,16 +148,29 @@ fn pbkdf2_hmac_sha3_256(passphrase: &[u8], salt: &[u8], iterations: u32) -> [u8;
     out
 }
 
-fn derive_vault_key(kdf: &str, passphrase: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], CoseError> {
+fn derive_vault_key(
+    kdf: &str,
+    passphrase: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<[u8; 32], CoseError> {
     match kdf {
         VAULT_KDF_PBKDF2_SHA256 => Ok(pbkdf2_hmac_sha256(passphrase, salt, iterations)),
         VAULT_KDF_PBKDF2_SHA512 => Ok(pbkdf2_hmac_sha512(passphrase, salt, iterations)),
         VAULT_KDF_PBKDF2_SHA3_256 => Ok(pbkdf2_hmac_sha3_256(passphrase, salt, iterations)),
-        other => Err(CoseError::UnsupportedAlg(format!("unsupported vault kdf: {other}"))),
+        other => Err(CoseError::UnsupportedAlg(format!(
+            "unsupported vault kdf: {other}"
+        ))),
     }
 }
 
-fn vault_aad(schema: &str, kdf: &str, aead_alg: Option<&str>, iterations: u32, salt: &[u8]) -> Vec<u8> {
+fn vault_aad(
+    schema: &str,
+    kdf: &str,
+    aead_alg: Option<&str>,
+    iterations: u32,
+    salt: &[u8],
+) -> Vec<u8> {
     let mut aad = Vec::with_capacity(schema.len() + kdf.len() + salt.len() + 32);
     aad.extend_from_slice(schema.as_bytes());
     aad.push(b'|');
@@ -214,7 +227,10 @@ pub fn encrypt_vault_bytes_with_options(
         )));
     }
     let Some((kdf_fams, kdf_level)) = vault_kdf_families_and_level(opts.kdf) else {
-        return Err(CoseError::UnsupportedAlg(format!("unsupported vault kdf: {}", opts.kdf)));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "unsupported vault kdf: {}",
+            opts.kdf
+        )));
     };
     if let Some(policy) = opts.agility_policy {
         if !policy.effective_alg_state(kdf_fams, kdf_level).can_mint() {
@@ -306,7 +322,10 @@ pub fn decrypt_vault_bytes_with_policy(
                 env.kdf
             )));
         }
-        if !policy.effective_algorithm_state(aead_alg.alg_name()).can_verify() {
+        if !policy
+            .effective_algorithm_state(aead_alg.alg_name())
+            .can_verify()
+        {
             return Err(CoseError::UnsupportedAlg(format!(
                 "vault AEAD {} is denied by active agility policy",
                 aead_alg.alg_name()
@@ -354,7 +373,8 @@ pub fn rekey_vault_bytes(
     new_passphrase: &str,
     new_opts: VaultCryptoOptions<'_>,
 ) -> Result<EncryptedVaultEnvelope, CoseError> {
-    let mut plaintext = decrypt_vault_bytes_with_policy(env, old_passphrase, new_opts.agility_policy)?;
+    let mut plaintext =
+        decrypt_vault_bytes_with_policy(env, old_passphrase, new_opts.agility_policy)?;
     let res = encrypt_vault_bytes_with_options(&plaintext, new_passphrase, new_opts);
     plaintext.zeroize();
     res
@@ -397,15 +417,13 @@ mod tests {
     #[test]
     fn vault_crypto_agility_and_rekey_data_at_rest() {
         let secret = br#"{"did":"did:jwk:agile","seed":"010203"}"#;
-        let legacy =
-            encrypt_vault_bytes_with_iterations(secret, "old-pass", 100_000).unwrap();
+        let legacy = encrypt_vault_bytes_with_iterations(secret, "old-pass", 100_000).unwrap();
         assert_eq!(legacy.kdf, VAULT_KDF_PBKDF2_SHA256);
         assert_eq!(legacy.aead_alg, None);
 
         // Rekey from legacy SHA-256 + AES-256-GCM to SHA3-256 + ChaCha20-Poly1305 under SHA-2 verify-only
-        let mut migration_policy = AgilityPolicy::sha2_kill_switch_fire_drill(
-            crate::agility::LifecycleState::VerifyOnly,
-        );
+        let mut migration_policy =
+            AgilityPolicy::sha2_kill_switch_fire_drill(crate::agility::LifecycleState::VerifyOnly);
         migration_policy.aes = crate::agility::LifecycleState::VerifyOnly;
         migration_policy.chacha20 = crate::agility::LifecycleState::Preferred;
 
@@ -425,9 +443,8 @@ mod tests {
         assert_eq!(migrated.aead_alg.as_deref(), Some("ChaCha20-Poly1305"));
 
         // After cutoff (sha2=denied, aes=denied), legacy fails while migrated vault opens cleanly
-        let mut cutoff = AgilityPolicy::sha2_kill_switch_fire_drill(
-            crate::agility::LifecycleState::Denied,
-        );
+        let mut cutoff =
+            AgilityPolicy::sha2_kill_switch_fire_drill(crate::agility::LifecycleState::Denied);
         cutoff.aes = crate::agility::LifecycleState::Denied;
         assert!(decrypt_vault_bytes_with_policy(&legacy, "old-pass", Some(&cutoff)).is_err());
         let plain = decrypt_vault_bytes_with_policy(&migrated, "new-pass", Some(&cutoff)).unwrap();

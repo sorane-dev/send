@@ -8,7 +8,6 @@ use ciborium::Value;
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
-use hkdf::Hkdf;
 use ml_dsa::{
     EncodedSignature as MlDsaEncodedSignature, EncodedVerifyingKey as MlDsaEncodedVerifyingKey,
     Keypair as MlDsaKeypair, MlDsa65, MlDsa87, Seed as MlDsaSeed, Signature as MlDsaSignature,
@@ -354,7 +353,9 @@ impl SigningKeyPair {
         let jwk = val.get("privateJwk").unwrap_or(&val);
         let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
         if kty == "EC" {
-            return Ok(Self::Es256(Es256SigningKeyPair::from_private_jwk_json(raw)?));
+            return Ok(Self::Es256(Es256SigningKeyPair::from_private_jwk_json(
+                raw,
+            )?));
         }
         if kty == "AKP" {
             let alg = jwk.get("alg").and_then(|v| v.as_str()).unwrap_or("");
@@ -486,15 +487,25 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
         .map_err(|_| CoseError::InvalidSignature)
 }
 
-pub fn verify_ml_dsa_65_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+pub fn verify_ml_dsa_65_jwk(
+    jwk: &PublicJwk,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
     let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
-        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-65 key".into()));
+        return Err(CoseError::UnsupportedAlg(
+            "expected AKP ML-DSA-65 key".into(),
+        ));
     };
     if alg != "ML-DSA-65" {
-        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-65, got {alg}")));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected ML-DSA-65, got {alg}"
+        )));
     }
-    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
-    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES {
+    let pk_bytes =
+        Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES
+    {
         return Err(CoseError::InvalidSignature);
     }
     let enc_vk: MlDsaEncodedVerifyingKey<MlDsa65> = pk_bytes
@@ -513,15 +524,25 @@ pub fn verify_ml_dsa_65_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Re
     }
 }
 
-pub fn verify_ml_dsa_87_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+pub fn verify_ml_dsa_87_jwk(
+    jwk: &PublicJwk,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
     let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
-        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-87 key".into()));
+        return Err(CoseError::UnsupportedAlg(
+            "expected AKP ML-DSA-87 key".into(),
+        ));
     };
     if alg != "ML-DSA-87" {
-        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-87, got {alg}")));
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected ML-DSA-87, got {alg}"
+        )));
     }
-    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
-    if pk_bytes.len() != ML_DSA_87_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_87_SIGNATURE_BYTES {
+    let pk_bytes =
+        Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_87_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_87_SIGNATURE_BYTES
+    {
         return Err(CoseError::InvalidSignature);
     }
     let enc_vk: MlDsaEncodedVerifyingKey<MlDsa87> = pk_bytes
@@ -690,8 +711,8 @@ fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Value, [u8; 32]), CoseEr
                 .as_slice()
                 .try_into()
                 .map_err(|_| CoseError::CryptoFailed)?;
-            let ek = ml_kem_1024::EncapsulationKey::new(&ek_arr)
-                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek =
+                ml_kem_1024::EncapsulationKey::new(&ek_arr).map_err(|_| CoseError::CryptoFailed)?;
             let (ct_m, ss_m) = ek.encapsulate();
             let mut ss = [0u8; 32];
             ss.copy_from_slice(ss_m.as_slice());
@@ -887,18 +908,6 @@ fn decapsulate_with_key(
     }
 }
 
-fn derive_kek(shared_secret: &[u8; 32], recip_protected: &[u8]) -> Result<[u8; 32], CoseError> {
-    let info = encode_cbor(&Value::Array(vec![
-        Value::Text("sorane.delivery.kek.v2".into()),
-        Value::Bytes(recip_protected.to_vec()),
-    ]))?;
-    let hk = Hkdf::<Sha256>::new(None, shared_secret);
-    let mut kek = [0u8; 32];
-    hk.expand(&info, &mut kek)
-        .map_err(|_| CoseError::CryptoFailed)?;
-    Ok(kek)
-}
-
 pub fn sign_cose_sign1<S: CoseSigner + ?Sized>(
     payload: &[u8],
     signer: &S,
@@ -986,7 +995,8 @@ pub fn verify_cose_sign1(
         .and_then(|(_, v)| v.as_integer())
         .map(i128::from)
         .ok_or_else(|| CoseError::Malformed("missing alg".into()))?;
-    let alg_i64 = i64::try_from(alg).map_err(|_| CoseError::UnsupportedAlg(format!("alg {alg}")))?;
+    let alg_i64 =
+        i64::try_from(alg).map_err(|_| CoseError::UnsupportedAlg(format!("alg {alg}")))?;
     let kid = pmap
         .iter()
         .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -1085,7 +1095,9 @@ fn select_best_aead(
         }
     }
     fallback.ok_or_else(|| {
-        CoseError::UnsupportedAlg("no permitted AEAD algorithm in recipient manifest capabilities".into())
+        CoseError::UnsupportedAlg(
+            "no permitted AEAD algorithm in recipient manifest capabilities".into(),
+        )
     })
 }
 
@@ -1114,7 +1126,9 @@ fn select_best_kdf(
         }
     }
     fallback.ok_or_else(|| {
-        CoseError::UnsupportedAlg("no permitted KDF algorithm in recipient manifest capabilities".into())
+        CoseError::UnsupportedAlg(
+            "no permitted KDF algorithm in recipient manifest capabilities".into(),
+        )
     })
 }
 
@@ -1320,7 +1334,11 @@ fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
             if !st.can_mint() {
                 continue;
             }
-            if st == crate::agility::LifecycleState::Preferred { 2u8 } else { 1u8 }
+            if st == crate::agility::LifecycleState::Preferred {
+                2u8
+            } else {
+                1u8
+            }
         } else {
             1u8
         };
@@ -1662,7 +1680,9 @@ pub fn open_delivery_envelope_with_manifest(
     let aead_alg = crate::agility::AeadAlg::from_cose_alg_id(enc_alg_id)
         .ok_or_else(|| CoseError::UnsupportedAlg(format!("COSE_Encrypt alg {enc_alg_id}")))?;
     if let Some(policy) = opts.agility_policy
-        && !policy.effective_algorithm_state(aead_alg.alg_name()).can_verify()
+        && !policy
+            .effective_algorithm_state(aead_alg.alg_name())
+            .can_verify()
     {
         return Err(CoseError::UnsupportedAlg(format!(
             "COSE_Encrypt AEAD algorithm {} is denied by active agility policy",
@@ -1744,7 +1764,10 @@ pub fn open_delivery_envelope_with_manifest(
             if !policy.effective_algorithm_state(kem_name).can_verify() {
                 continue;
             }
-            if !policy.effective_algorithm_state(kdf_alg.alg_name()).can_verify() {
+            if !policy
+                .effective_algorithm_state(kdf_alg.alg_name())
+                .can_verify()
+            {
                 continue;
             }
         }
@@ -2723,10 +2746,16 @@ mod tests {
         let seed32 = [0x42u8; 32];
         let kp65 = SigningKeyPair::from_ml_dsa_65_seed(seed32).unwrap();
         let kp87 = SigningKeyPair::from_ml_dsa_87_seed(seed32).unwrap();
-        let PublicJwk::Akp { pub_key: pk65_b64, .. } = kp65.public_jwk() else {
+        let PublicJwk::Akp {
+            pub_key: pk65_b64, ..
+        } = kp65.public_jwk()
+        else {
             panic!("expected AKP ML-DSA-65");
         };
-        let PublicJwk::Akp { pub_key: pk87_b64, .. } = kp87.public_jwk() else {
+        let PublicJwk::Akp {
+            pub_key: pk87_b64, ..
+        } = kp87.public_jwk()
+        else {
             panic!("expected AKP ML-DSA-87");
         };
         let pk65_bytes = Base64UrlUnpadded::decode_vec(pk65_b64).unwrap();
@@ -2847,7 +2876,8 @@ mod tests {
         assert!(has_only_pqc_recipient_wraps(&cose));
 
         // ML-KEM-1024 opens it; X-Wing and P-256 must NOT open it (ML-KEM-1024 exclusive selection)
-        let opened = open_delivery_envelope(&cose, &[&rec_mlkem1024], kp87.did(), None, now).unwrap();
+        let opened =
+            open_delivery_envelope(&cose, &[&rec_mlkem1024], kp87.did(), None, now).unwrap();
         assert_eq!(opened.sender_did, *kp65.did());
         assert_eq!(opened.payload.filename.as_deref(), Some("cnsa2-doc-1.json"));
         assert!(open_delivery_envelope(&cose, &[&rec_xwing], kp87.did(), None, now).is_err());

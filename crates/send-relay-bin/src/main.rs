@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use async_trait::async_trait;
-use send_crypto::cose::{CoseSigner, SigningKeyPair};
+use send_crypto::cose::SigningKeyPair;
 use send_crypto::sigv4::S3PresignConfig;
 use send_relay_bin::azure_blob_store::{AzureBlobObjectStore, AzureBlobStoreConfig};
 use send_relay_bin::cosmos_kv::{CosmosKvBackend, CosmosKvConfig};
@@ -131,8 +131,7 @@ async fn load_or_init_relay_key_with(
     {
         return SigningKeyPair::from_private_jwk_json(&raw).expect("parse RELAY_SIGNING_KEY_JWK");
     }
-    let candidate =
-        SigningKeyPair::generate_es256().expect("generate candidate relay signing key");
+    let candidate = SigningKeyPair::generate_es256().expect("generate candidate relay signing key");
     let candidate_json = candidate
         .to_relay_signing_key_json()
         .expect("serialize candidate relay signing key");
@@ -560,6 +559,7 @@ mod tests {
     use axum::extract::State as AxState;
     use axum::http::{Method, StatusCode, Uri};
     use axum::response::IntoResponse;
+    use send_crypto::cose::CoseSigner;
     use std::collections::HashMap;
     use std::sync::Mutex;
 

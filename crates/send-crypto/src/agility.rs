@@ -195,16 +195,23 @@ impl AgilityPolicy {
             "default" => return Ok(Self::default()),
             "cnsa-2.0" | "cnsa2" => return Ok(Self::cnsa2_strict()),
             "es256-verify-only" => return Ok(Self::es256_verify_only_fire_drill()),
-            "sha2-kill-switch" => return Ok(Self::sha2_kill_switch_fire_drill(LifecycleState::Denied)),
-            "sha2-verify-only" => return Ok(Self::sha2_kill_switch_fire_drill(LifecycleState::VerifyOnly)),
+            "sha2-kill-switch" => {
+                return Ok(Self::sha2_kill_switch_fire_drill(LifecycleState::Denied));
+            }
+            "sha2-verify-only" => {
+                return Ok(Self::sha2_kill_switch_fire_drill(
+                    LifecycleState::VerifyOnly,
+                ));
+            }
             "aes-kill-switch" => return Ok(Self::aes_kill_switch_fire_drill()),
             _ => {}
         }
-        let val: serde_json::Value = serde_json::from_str(trimmed)
-            .map_err(|e| AgilityError::InvalidPolicy(format!("invalid agility policy JSON: {e}")))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| AgilityError::InvalidPolicy("agility policy must be a JSON object".into()))?;
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            AgilityError::InvalidPolicy(format!("invalid agility policy JSON: {e}"))
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            AgilityError::InvalidPolicy("agility policy must be a JSON object".into())
+        })?;
         let mut policy = Self::default();
         if let Some(fams) = obj.get("families") {
             let map = fams
@@ -222,7 +229,7 @@ impl AgilityPolicy {
                     other => {
                         return Err(AgilityError::InvalidPolicy(format!(
                             "unknown lifecycle state '{other}' for family '{k}'"
-                        )))
+                        )));
                     }
                 };
                 match k.as_str() {
@@ -242,17 +249,21 @@ impl AgilityPolicy {
                     other => {
                         return Err(AgilityError::InvalidPolicy(format!(
                             "unknown crypto family in agility policy: {other}"
-                        )))
+                        )));
                     }
                 }
             }
         }
         if let Some(lvl) = obj.get("minQuantumSecurityLevel") {
-            let n = lvl
-                .as_u64()
-                .ok_or_else(|| AgilityError::InvalidPolicy("minQuantumSecurityLevel must be an integer 0..=5".into()))?;
+            let n = lvl.as_u64().ok_or_else(|| {
+                AgilityError::InvalidPolicy(
+                    "minQuantumSecurityLevel must be an integer 0..=5".into(),
+                )
+            })?;
             if n > 5 {
-                return Err(AgilityError::InvalidPolicy("minQuantumSecurityLevel must be 0..=5".into()));
+                return Err(AgilityError::InvalidPolicy(
+                    "minQuantumSecurityLevel must be 0..=5".into(),
+                ));
             }
             policy.min_quantum_security_level = n as u8;
         }
@@ -314,12 +325,26 @@ pub fn algorithm_families_and_level(alg: &str) -> (&'static [CryptoFamily], u8) 
         "SLH-DSA-SHA2-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha2], 1),
         "SLH-DSA-SHAKE-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha3], 1),
         "ML-KEM-1024" => (&[CryptoFamily::MlKem, CryptoFamily::Sha3], 5),
-        "X-Wing" => (&[CryptoFamily::MlKem, CryptoFamily::X25519, CryptoFamily::Sha3], 3),
+        "X-Wing" => (
+            &[
+                CryptoFamily::MlKem,
+                CryptoFamily::X25519,
+                CryptoFamily::Sha3,
+            ],
+            3,
+        ),
         "ECDH-ES+HKDF-256" => (&[CryptoFamily::EcdhP256, CryptoFamily::Sha2], 0),
         "AES-256-GCM" => (&[CryptoFamily::Aes], 5),
         "Camellia-256-GCM" => (&[CryptoFamily::Camellia], 5),
         "ChaCha20-Poly1305" => (&[CryptoFamily::ChaCha20], 5),
-        "AES256GCM+Camellia256GCM" => (&[CryptoFamily::Aes, CryptoFamily::Camellia, CryptoFamily::Sha3], 5),
+        "AES256GCM+Camellia256GCM" => (
+            &[
+                CryptoFamily::Aes,
+                CryptoFamily::Camellia,
+                CryptoFamily::Sha3,
+            ],
+            5,
+        ),
         "sha-256" | "hkdf-sha256" => (&[CryptoFamily::Sha2], 2),
         "sha-384" | "sha-512" | "hkdf-sha384" | "hkdf-sha512" => (&[CryptoFamily::Sha2], 5),
         "sha3-256" | "hkdf-sha3-256" => (&[CryptoFamily::Sha3], 2),
@@ -939,7 +964,11 @@ impl AeadAlg {
             Self::Aes256Gcm => &[CryptoFamily::Aes],
             Self::Camellia256Gcm => &[CryptoFamily::Camellia],
             Self::ChaCha20Poly1305 => &[CryptoFamily::ChaCha20],
-            Self::AesCamelliaCascade => &[CryptoFamily::Aes, CryptoFamily::Camellia, CryptoFamily::Sha3],
+            Self::AesCamelliaCascade => &[
+                CryptoFamily::Aes,
+                CryptoFamily::Camellia,
+                CryptoFamily::Sha3,
+            ],
         }
     }
 
