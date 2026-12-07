@@ -5,7 +5,7 @@ Send was tested on 2026-12-06 with the official OIDF suite 5.3.5 (revision `246b
 | Send role | OIDF plan and variants | Local plan ID | Suite result |
 | --- | --- | --- | --- |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `wallet_initiated` | `ittJVUXQ9H9iB` | All 23 modules `FINISHED/PASSED`, including 11 FAPI modules. |
-| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `iso_mdl`, `direct_post.jwt` | `Hk3qiraYsFfyw` | 7 `FINISHED`, 3 `PASSED`, 4 `REVIEW`. |
+| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `iso_mdl`, `direct_post.jwt` | `90cmI6ctKYRd5` | 7 `FINISHED`, 3 `PASSED`, 4 `REVIEW` with browser evidence attached. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `mdoc`, `wallet_initiated`, `eu.europa.ec.eudi.pid.mdoc.1.jwt.keyattest` | `2deqFQPDiPqgr` | All 23 modules `FINISHED/PASSED`, including batch and encrypted issuance. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `issuer_initiated`, `by_reference` | `0taIJaI8tW8YL` | All 23 modules `FINISHED/PASSED`. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `issuer_initiated`, `by_value` | `fMsJJK39ketrS` | All 23 modules `FINISHED/PASSED`. |
@@ -14,7 +14,7 @@ Send was tested on 2026-12-06 with the official OIDF suite 5.3.5 (revision `246b
 
 The Wallet runs covered immediate, deferred, batch and encrypted issuance, Client Attestation challenges, issuance notifications, and FAPI rejection cases. They loaded each accepted mdoc from the encrypted vault and checked its binding to the original holder key. A separate Chrome run (`U31TynxIGrnzA`) exercised the CLI callback and rejected callback reuse.
 
-The mdoc Verifier rejected the invalid session transcript, the revoked status-list entry, and the revoked identifier-list entry. A regression run after adding SD-JWT VC (`ynB19YBDVQLH3`) had the same 3 `PASSED` and 4 `REVIEW` results.
+The mdoc Verifier rejected the invalid session transcript, the revoked status-list entry, and the revoked identifier-list entry. All four positive modules showed `Presentation verified` in the initiating browser, rejected access from another browser with HTTP 403, and rejected reuse of the return code with HTTP 400. The December 7 rerun verified the suite's critical `mdlDS` certificate extension against the document-signing purpose.
 
 The issuer-initiated runs checked both ways of conveying a Credential Offer, including the issuer state in PAR. A browser run also exercised the Send Wallet CLI with a reference offer (`tjWxnjcySjk4h`, module `r3SjxDXJjKFvq7F`). It stored the credential and rejected callback reuse. Send then received a synthetic EU PID mdoc from the suite's issuer (`vwdOFJnWQV2PG`, module `NrOHLcvDaoW9cUw`), loaded it with its original holder key from the encrypted vault, and used that same mdoc for the OID4VP Wallet plan. Chrome exercised Send's confirmation page and Verifier return. The negative modules have screenshots of Send's rejection or missing-credential screen.
 

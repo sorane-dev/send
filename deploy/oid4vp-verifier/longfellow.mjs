@@ -70,7 +70,7 @@ export async function verifyLongfellowAge({
       claim.get('elementValue') !== true) throw new Error('Longfellow presentation does not disclose exactly age_over_18=true');
   const chain = readChain(data.get('msoX5chain'));
   if (new X509Certificate(chain[0]).ca) throw new Error('Expected a Longfellow document signer certificate');
-  await verifyX5chainAndExtractLeafP256Jwk(chain, roots, nowSec);
+  await verifyX5chainAndExtractLeafP256Jwk(chain, roots, nowSec, 'mdoc-document');
 
   const result = await fetch(longfellowVerifierUrl(endpoint.toString()), {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),

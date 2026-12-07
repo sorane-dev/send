@@ -492,6 +492,10 @@ const OID_SECP256R1 = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 
 const OID_BASIC_CONSTRAINTS = new Uint8Array([0x55, 0x1d, 0x13]);
 const OID_KEY_USAGE = new Uint8Array([0x55, 0x1d, 0x0f]);
 const OID_SUBJECT_KEY_IDENTIFIER = new Uint8Array([0x55, 0x1d, 0x0e]);
+const OID_EXTENDED_KEY_USAGE = new Uint8Array([0x55, 0x1d, 0x25]);
+const OID_MDL_DS = new Uint8Array([0x28, 0x81, 0x8c, 0x5d, 0x05, 0x01, 0x02]); // 1.0.18013.5.1.2
+
+type MdocSignerPurpose = 'mdoc-document' | 'mdoc-status';
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -618,7 +622,7 @@ function parseDerNonNegativeInt(val: Uint8Array): number {
   return out;
 }
 
-function parseX509Der(der: Uint8Array): ParsedX509Cert {
+function parseX509Der(der: Uint8Array, purpose?: MdocSignerPurpose): ParsedX509Cert {
   const certSeq = expectDerTlv(der, 0, 0x30);
   if (certSeq.next !== der.length) throw new Error('Trailing bytes after X.509 DER');
   const tbs = expectDerTlv(certSeq.value, 0, 0x30);
@@ -731,6 +735,19 @@ function parseX509Der(der: Uint8Array): ParsedX509Cert {
           }
         } else if (bytesEqual(oid.value, OID_SUBJECT_KEY_IDENTIFIER)) {
           subjectKeyIdentifier = expectDerTlv(octets.value, 0, 0x04).value;
+        } else if (purpose && bytesEqual(oid.value, OID_EXTENDED_KEY_USAGE)) {
+          const usages = expectDerTlv(octets.value, 0, 0x30);
+          if (usages.next !== octets.value.length) throw new Error('Trailing bytes in ExtendedKeyUsage');
+          let hasMdlDs = false;
+          for (let pos = 0; pos < usages.value.length;) {
+            const usage = expectDerTlv(usages.value, pos, 0x06);
+            hasMdlDs ||= bytesEqual(usage.value, OID_MDL_DS);
+            pos = usage.next;
+          }
+          // Status signers currently use KeyUsage without an assigned status-signing EKU.
+          if (purpose !== 'mdoc-document' || !hasMdlDs) {
+            throw new Error('ExtendedKeyUsage does not permit this mdoc signing purpose');
+          }
         } else if (critical) {
           throw new Error('Unsupported critical X.509 extension');
         }
@@ -783,6 +800,7 @@ export async function verifyX5chainAndExtractLeafP256Jwk(
   certChainDer: Uint8Array[],
   trustedIacaRootsDer: Uint8Array[],
   nowUnixSec: number = Math.floor(Date.now() / 1000),
+  purpose?: MdocSignerPurpose,
 ): Promise<JsonWebKey> {
   if (!certChainDer || certChainDer.length === 0) {
     throw new Error('Missing x5chain certificates in mdoc issuerAuth');
@@ -794,8 +812,8 @@ export async function verifyX5chainAndExtractLeafP256Jwk(
     throw new Error('x5chain depth exceeds maximum (8)');
   }
 
-  const chain = certChainDer.map(parseX509Der);
-  const roots = trustedIacaRootsDer.map(parseX509Der);
+  const chain = certChainDer.map((cert, index) => parseX509Der(cert, index === 0 ? purpose : undefined));
+  const roots = trustedIacaRootsDer.map((cert) => parseX509Der(cert));
   const checkValid = (c: ParsedX509Cert): boolean =>
     nowUnixSec >= c.notBeforeUnix && nowUnixSec <= c.notAfterUnix;
 
@@ -992,7 +1010,7 @@ export async function verifyMdocStatusCwt(
   const x5 = headers.get(33);
   const certs = Array.isArray(x5) ? x5 : [x5];
   if (!certs.every((cert) => cert instanceof Uint8Array)) throw new Error('Invalid status CWT chain');
-  const jwk = await verifyX5chainAndExtractLeafP256Jwk(certs, [iaca], nowSec);
+  const jwk = await verifyX5chainAndExtractLeafP256Jwk(certs, [iaca], nowSec, 'mdoc-status');
   const { payload } = await verifyCoseSign1Array(cose, null, jwk);
   const claims = asMap(decodeMdocCborExact(payload), 'status CWT claims');
   const exp = claims.get(4);
@@ -1161,7 +1179,7 @@ export async function verifyIssuedMdoc(
   nowSec: number,
 ): Promise<VerifiedMdocDocument> {
   const issuerSigned = asMap(decodeMdocCborExact(credential), 'OID4VCI IssuerSigned');
-  const jwk = await verifyX5chainAndExtractLeafP256Jwk(issuerSignedChain(issuerSigned), iacaRoots, nowSec);
+  const jwk = await verifyX5chainAndExtractLeafP256Jwk(issuerSignedChain(issuerSigned), iacaRoots, nowSec, 'mdoc-document');
   const doc = await verifyMdocIssuerSigned(issuerSigned, docType, jwk);
   checkMdocValidity(doc, nowSec * 1000);
   if (!doc.device_key_jwk) throw new Error('Issued mdoc lacks its holder key');
@@ -1321,6 +1339,7 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
     chains[0],
     params.trustedIacaRootsDer,
     nowSec,
+    'mdoc-document',
   );
   const jwkThumbprint = isJweEncrypted
     ? await jwkThumbprintSha256(session.ephemeral_jwe_key.publicJwk)

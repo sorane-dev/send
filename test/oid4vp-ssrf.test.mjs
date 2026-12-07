@@ -42,7 +42,7 @@ function rawSig64ToDer(raw64) {
   return derWrap(0x30, concatBytes(encodeInt(raw64.slice(0, 32)), encodeInt(raw64.slice(32, 64))));
 }
 
-async function issueTestP256Cert({ subjectCn, issuerCn, subjectPubJwk, issuerPrivKey, isCa, notBefore, notAfter }) {
+async function issueTestP256Cert({ subjectCn, issuerCn, subjectPubJwk, issuerPrivKey, isCa, notBefore, notAfter, extendedKeyUsage }) {
   const enc = new TextEncoder();
   const derCn = (cn) =>
     derWrap(
@@ -79,6 +79,14 @@ async function issueTestP256Cert({ subjectCn, issuerCn, subjectPubJwk, issuerPri
       concatBytes(derWrap(0x06, oidKu), derWrap(0x01, new Uint8Array([0xff])), derWrap(0x04, derWrap(0x03, new Uint8Array([0x02, 0x04])))),
     );
     extsBody = concatBytes(extsBody, kuExt);
+  }
+  if (extendedKeyUsage) {
+    const ekuExt = derWrap(0x30, concatBytes(
+      derWrap(0x06, new Uint8Array([0x55, 0x1d, 0x25])),
+      derWrap(0x01, new Uint8Array([0xff])),
+      derWrap(0x04, derWrap(0x30, derWrap(0x06, extendedKeyUsage))),
+    ));
+    extsBody = concatBytes(extsBody, ekuExt);
   }
   const exts = derWrap(0xa3, derWrap(0x30, extsBody));
   const tbs = derWrap(0x30, concatBytes(version, serial, sigAlg, issuer, validity, subject, spki, exts));
@@ -183,7 +191,7 @@ test('OID4VP JWE + x5chain PKIX + mDOC DeviceResponse + one-time Verifier sessio
     notBefore: '260101000000Z',
     notAfter: '300101000000Z',
   });
-  const dsDer = await issueTestP256Cert({
+  const dsCertificate = {
     subjectCn: 'JP-DS-Leaf',
     issuerCn: 'JP-IACA-Root',
     subjectPubJwk: dsPub,
@@ -191,6 +199,14 @@ test('OID4VP JWE + x5chain PKIX + mDOC DeviceResponse + one-time Verifier sessio
     isCa: false,
     notBefore: '260101000000Z',
     notAfter: '300101000000Z',
+  };
+  const dsDer = await issueTestP256Cert({
+    ...dsCertificate,
+    extendedKeyUsage: new Uint8Array([0x28, 0x81, 0x8c, 0x5d, 0x05, 0x01, 0x02]), // mdlDS
+  });
+  const wrongPurposeDer = await issueTestP256Cert({
+    ...dsCertificate,
+    extendedKeyUsage: new Uint8Array([0x28, 0x81, 0x8c, 0x5d, 0x05, 0x01, 0x06]), // mdlReaderAuth
   });
   const rogueDer = await issueTestP256Cert({
     subjectCn: 'Rogue-IACA',
@@ -203,9 +219,11 @@ test('OID4VP JWE + x5chain PKIX + mDOC DeviceResponse + one-time Verifier sessio
   });
 
   const nowSec = Math.floor(Date.parse('2026-06-01T12:00:00Z') / 1000);
-  const leafJwk = await verifyX5chainAndExtractLeafP256Jwk([dsDer], [iacaDer], nowSec);
+  const leafJwk = await verifyX5chainAndExtractLeafP256Jwk([dsDer], [iacaDer], nowSec, 'mdoc-document');
   assert.equal(leafJwk.x, dsPub.x);
-  await assert.rejects(verifyX5chainAndExtractLeafP256Jwk([dsDer], [rogueDer], nowSec));
+  await assert.rejects(verifyX5chainAndExtractLeafP256Jwk([dsDer], [rogueDer], nowSec, 'mdoc-document'), /not anchored/);
+  await assert.rejects(verifyX5chainAndExtractLeafP256Jwk([dsDer], [iacaDer], nowSec, 'mdoc-status'), /ExtendedKeyUsage/);
+  await assert.rejects(verifyX5chainAndExtractLeafP256Jwk([wrongPurposeDer], [iacaDer], nowSec, 'mdoc-document'), /ExtendedKeyUsage/);
 
   // Create Verifier session
   const session = await createOid4vpVerifierSession({
