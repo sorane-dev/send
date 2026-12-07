@@ -5,12 +5,12 @@ Send was tested on 2026-12-06 with the official OIDF suite 5.3.5 (revision `246b
 | Send role | OIDF plan and variants | Local plan ID | Suite result |
 | --- | --- | --- | --- |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `wallet_initiated` | `ittJVUXQ9H9iB` | All 23 modules `FINISHED/PASSED`, including 11 FAPI modules. |
-| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `iso_mdl`, `direct_post.jwt` | `90cmI6ctKYRd5` | 7 `FINISHED`, 3 `PASSED`, 4 `REVIEW` with browser evidence attached. |
+| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `iso_mdl`, `direct_post.jwt` | `c1Df5ErNQJIZW` | 7 `FINISHED`, 3 `PASSED`, 4 `REVIEW` with browser evidence attached. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `mdoc`, `wallet_initiated`, `eu.europa.ec.eudi.pid.mdoc.1.jwt.keyattest` | `2deqFQPDiPqgr` | All 23 modules `FINISHED/PASSED`, including batch and encrypted issuance. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `issuer_initiated`, `by_reference` | `0taIJaI8tW8YL` | All 23 modules `FINISHED/PASSED`. |
 | OpenID4VCI 1.0 Final / HAIP 1.0 Wallet | `oid4vci-1_0-wallet-haip-test-plan`, `mdoc`, `issuer_initiated`, `by_value` | `fMsJJK39ketrS` | All 23 modules `FINISHED/PASSED`. |
 | OpenID4VP 1.0 Final / HAIP 1.0 Wallet | `oid4vp-1final-wallet-haip-test-plan`, `iso_mdl` format, `eudi_pid` credential type, `direct_post.jwt` | `GlhjokSpsHs1s` | 18 `FINISHED`, 8 `PASSED`, 10 `REVIEW`. |
-| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `sd_jwt_vc`, `direct_post.jwt` | `esaWULPHgAIMX` | 14 `FINISHED`, 9 `PASSED`, 5 `REVIEW`. |
+| OpenID4VP 1.0 Final / HAIP 1.0 Verifier | `oid4vp-1final-verifier-haip-test-plan`, `sd_jwt_vc`, `direct_post.jwt` | `1gts78kumfHy2` | 14 `FINISHED`, 9 `PASSED`, 5 `REVIEW` with browser evidence attached. |
 
 The Wallet runs covered immediate, deferred, batch and encrypted issuance, Client Attestation challenges, issuance notifications, and FAPI rejection cases. They loaded each accepted mdoc from the encrypted vault and checked its binding to the original holder key. A separate Chrome run (`U31TynxIGrnzA`) exercised the CLI callback and rejected callback reuse.
 

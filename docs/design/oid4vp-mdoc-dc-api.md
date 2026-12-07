@@ -107,7 +107,7 @@ node deploy/oid4vp-verifier/server.mjs
 - Suite 付属の `scripts/generate-vp-test-cert.py --hostname host.docker.internal --output <dir>/reader.json --ca-output <dir>/ca.pem` で合成 Reader 鍵と CA を生成します。
 - 同じディレクトリに Verifier の一時 HTTPS 証明書と鍵を `https.pem`、`https.key` として置きます。RSA の TLS 証明書を使い、SAN に `host.docker.internal` と `localhost` を含めます。Suite コンテナから `host.docker.internal:8793` へ到達できるようにします。
 - Playwright のモジュールを指定して次のコマンドを実行します。Chrome が結果画面を撮影し、画像をローカル suite に添付します。`OIDF_EVIDENCE_DIR` を指定すると、プラン ID ごとのディレクトリにも画像と `results.json` を保存します。
-- SD-JWT VC では証明書チェーン付きの発行者鍵を同じ CA から生成し、`issuer.json` として置きます。Suite の証明書生成スクリプトでは、Reader 鍵と同時に `--mdoc-output <dir>/issuer.json` を指定できます。実行時に `OIDF_VERIFIER_FORMAT=sd_jwt_vc` を指定します。
+- SD-JWT VC では同じ CA で署名した、`digitalSignature` 用の発行者証明書付き JWK を `issuer.json` に置きます。Suite の証明書生成スクリプトの `--server-output <dir>/issuer.json` で試験用の鍵を生成できます。実行時に `OIDF_VERIFIER_FORMAT=sd_jwt_vc` を指定します。
 
 ```sh
 OIDF_EVIDENCE_DIR="$PWD/artifacts/oid4vp-verifier" \
@@ -115,4 +115,4 @@ OIDF_EVIDENCE_DIR="$PWD/artifacts/oid4vp-verifier" \
   node deploy/oid4vp-verifier/test-oidf-local.mjs /path/to/fixture-dir
 ```
 
-2026-12-07 のローカル suite 5.3.5 (`246b2c1`、plan `90cmI6ctKYRd5`) では7モジュールすべてが `FINISHED`。不正 transcript、失効ステータス、失効識別子の3件が `PASSED`、正常系4件はスクリーンショットを添付して `REVIEW`。FAILURE/WARNING は0件でした。使用した資格情報は suite の合成 mDL です。
+2026-12-07 のローカル suite 5.3.5 (`246b2c1`、plan `c1Df5ErNQJIZW`) では7モジュールすべてが `FINISHED`。不正 transcript、失効ステータス、失効識別子の3件が `PASSED`、正常系4件はスクリーンショットを添付して `REVIEW`。FAILURE/WARNING は0件でした。使用した資格情報は suite の合成 mDL です。

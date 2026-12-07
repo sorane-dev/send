@@ -42,7 +42,7 @@ A disable hides the matching OIDC-backed alias from fresh public resolution and 
 
 The PWA refreshes resolution when opening a new chat by alias. Existing conversations retain the recipient's pinned DID and encryption keys. Delivery addressed directly to those keys uses its existing policy, and the signal leaves stored encrypted messages and vault keys intact. A CAEP session-revoked event does not change alias visibility. Send's OIDC registration does not create an IdP-backed Send session.
 
-In the isolated monban and Send Worker environment, monban successfully delivered a verification event and emitted signed account events from its admin account controls. Send returned the registered alias before the disable, hid it after disable, and restored it after enable. The relay tests also cover issuer and subject isolation, the audience, signature and token type, duplicate delivery, and out-of-order updates.
+In the isolated monban and Send Workerd environment, the operator command created a stream, verified it with the configured state, and deleted it after the test. Monban emitted signed account events from its admin account controls. Send returned the registered alias before the disable, hid it after disable, and restored it after enable. The relay tests also cover issuer and subject isolation, the audience, signature and token type, duplicate delivery, and out-of-order updates.
 
 ## Run the OIDF push plan
 
@@ -57,4 +57,4 @@ NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/shared-signals/test-oidf-l
   /path/to/receiver-test.pem /path/to/receiver-test.key
 ```
 
-OIDF Suite 5.3.5 at revision `246b2c1`, local plan `PIfj3RdM8w91X`, recorded **11 PASSED** in the [SSF Receiver CAEP Interop push plan](https://openid.net/certification/ssf_testing/) with static authorization. The run covered stream creation and deletion, requested and unsolicited verification, wrong state and stream subject rejection, a mismatched stream issuer, supported events, invalid SET rejection, queued and repeated delivery, and CAEP events. The suite sent HTTPS requests to the Send push dispatcher backed by its in-memory store. The runner used the operator's stream-management code.
+OIDF Suite 5.3.5 at revision `246b2c1`, local plan `eLRZzgIwIYXfU`, recorded **11 PASSED** in the [SSF Receiver CAEP Interop push plan](https://openid.net/certification/ssf_testing/) with static authorization. The run covered stream creation and deletion, requested and unsolicited verification, wrong state and stream subject rejection, a mismatched stream issuer, supported events, invalid SET rejection, queued and repeated delivery, and CAEP events. The suite sent HTTPS requests to the Send push dispatcher backed by its in-memory store. The runner used the operator's stream-management code.

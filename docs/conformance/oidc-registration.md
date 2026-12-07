@@ -140,12 +140,13 @@ separate steps.
 
 Local plan `SquFqdgtviHPW` on OIDF Suite 5.3.5 at revision `246b2c1` recorded
 13 PASSED and one SKIPPED for the unsigned ID Token module. The result was
-reproduced in local plan `BA3ZNh2flbj4K` after adding AuthZEN. A local Chromium run
+reproduced after adding AuthZEN (`BA3ZNh2flbj4K`) and after integrating the
+current main branch (`EzDIvycSyIJqQ`). A local Chromium run
 with Workerd and SQLite Durable Objects exercised Wallet registration, vault
 unlock, callback replay rejection, and encrypted message delivery to the
 published alias from a second browser account.
 
-Configuration RP plan `rY78tBUNvKWf3` on the same suite recorded **5 PASSED,
+Configuration RP plan `xO0jSQaciU6Jv` on the same suite recorded **5 PASSED,
 1 SKIPPED** for the optional unsigned ID Token. It covered discovery, rejection
 of mismatched discovery issuer metadata before authorization, the discovered
 JWKS URI, and both signing-key rotation cases. In the two-registration rotation
