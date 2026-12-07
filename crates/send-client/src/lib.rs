@@ -1758,7 +1758,7 @@ mod tests {
     #[tokio::test]
     async fn client_e2e_against_real_relay_on_tcp_loopback() {
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let relay_base = format!("http://{addr}/api/delivery/v1");
@@ -1820,7 +1820,7 @@ mod tests {
     #[tokio::test]
     async fn multi_relay_failover_routes_to_healthy_secondary_relay() {
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let secondary_base = format!("http://{addr}/api/delivery/v1");
@@ -1976,7 +1976,7 @@ mod tests {
 
         // 1. Independent soraneSend Relay (host A)
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay_listener.local_addr().unwrap();
         let relay_base = format!("http://{relay_addr}/api/delivery/v1");
@@ -2273,7 +2273,7 @@ mod tests {
         };
 
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let relay_base = format!("http://{addr}/api/delivery/v1");
@@ -2608,7 +2608,7 @@ mod tests {
         let cbor_tag = |tag: u64, inner: &[u8]| [cbor_head(6, tag), inner.to_vec()].concat();
 
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_base = format!("http://{}/api/delivery/v1", listener.local_addr().unwrap());
         let state = AppState {
@@ -2982,7 +2982,7 @@ mod tests {
         use send_types::{ActorClaim, ActorType, DelegationConstraints, ManifestSigningKey};
 
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_base = format!("http://{}/api/delivery/v1", listener.local_addr().unwrap());
         let state = AppState {

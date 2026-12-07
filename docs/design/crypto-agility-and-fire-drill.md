@@ -4,7 +4,7 @@ English · [日本語](crypto-agility-and-fire-drill-ja.md)
 
 This specification extends soraneSend's cryptographic agility beyond KEMs and signatures so that **hash functions, KDFs, and symmetric AEAD ciphers** are all first-class policy-governed primitives.
 
-The goal is **not** to immediately delete SHA-2 or ES256 from the codebase. SHA-256 and AES-256-GCM remain standard mainstream defaults (CNSA 2.0 / FIPS), and retaining legacy verifier code is required to validate historical receipts, audit chains, and `KeySuccessionCert` transitions. Instead, as a cryptographic agility proof of concept, the system keeps algorithms implemented while governing them through a **4-stage lifecycle policy** and **Crypto-Break Fire Drills** that demonstrate safe phase-out, downgrade rejection, and zero-downtime failover.
+The goal is **not** to immediately delete SHA-2 or ES256 from the codebase. `AES-256-GCM` remains the CNSA 2.0 / FIPS symmetric standard and `SHA-256` remains a mainstream FIPS default, while **strict NSA CNSA 2.0 compliance requires NIST Category 5 primitives (`SHA-384`/`SHA-512`, `ML-KEM-1024`, `ML-DSA-87`)**. Retaining legacy verifier code is also required to validate historical receipts, audit chains, and `KeySuccessionCert` transitions. Instead, the system keeps algorithms implemented while governing them through a **4-stage lifecycle policy + quantum security level floor (`minQuantumSecurityLevel`)**, **Crypto-Break Fire Drills**, and a strict **CNSA 2.0 profile** that demonstrate safe phase-out, downgrade rejection, and zero-downtime failover.
 
 ---
 
@@ -107,12 +107,15 @@ To preserve full visibility into draft-standard vs. finalized-standard agility b
 
 | Algorithm | Standard Status | TS | Rust | Go | Cross-SDK Parity | Test Suite |
 |---|---|---|---|---|---|---|
-| **AES-256-GCM** (`3`) | FIPS 197 / SP 800-38D (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `delivery-protocol.test.mjs`, `cose.rs`, `interop_test.go` |
+| **AES-256-GCM** (`3`) | FIPS 197 / SP 800-38D / **CNSA 2.0** | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `delivery-protocol.test.mjs`, `cose.rs`, `interop_test.go` |
 | **Camellia-256-GCM** (`-65540`) | RFC 3713 / SP 800-38D (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **ChaCha20-Poly1305** (`24`) | RFC 8439 (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **AES×Camellia Cascade** (`-65541`) | Experimental Hybrid | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
+| **SHA-384 / SHA-512 / HKDF-SHA384 / 512** | FIPS 180-4 / RFC 5869 / **CNSA 2.0** | Yes | Yes | — | **Byte-identical (TS ↔ Rust)** | `cnsa2-pqc.test.mjs`, `agility.rs` |
 | **SHA3-256 / KMAC256** | FIPS 202 / SP 800-185 (Final) | Yes | Yes | Yes | **Byte-identical (TS/Rust/Go)** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
-| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964 (Final) | Yes | — | — | Verified in TS (COSE, agent DIDs, OID4VP JAR, SD-JWT KB-JWT, PQC migration) | `pqc-migration.test.mjs`, `agent-delegation.test.mjs`, `alias-resolver.test.mjs` |
+| **ML-KEM-1024** (`-65542`) | FIPS 203 / **CNSA 2.0** (Cat. 5) | Yes | Yes | — | **Byte-identical (TS ↔ Rust, 64B seed keygen & seal/open)** | `cnsa2-pqc.test.mjs`, `cose.rs` |
+| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964 (Cat. 3) | Yes | Yes | — | **Byte-identical (TS ↔ Rust, 32B seed keygen, COSE, receipts, relay)** | `ml-dsa.test.mjs`, `cnsa2-pqc.test.mjs`, `cose.rs` |
+| **ML-DSA-87** (`-50`) | FIPS 204 / RFC 9964 / **CNSA 2.0** (Cat. 5) | Yes | Yes | — | **Byte-identical (TS ↔ Rust, 32B seed keygen, COSE, receipts, relay)** | `cnsa2-pqc.test.mjs`, `cose.rs`, `receipt.rs` |
 | **SLH-DSA-SHA2-128f** (`-65538`) | FIPS 205 (Final) | Yes | Yes | — | **Byte-identical (TS ↔ Rust)** | `agility.rs` (`slh_dsa_sha2_and_shake_sign_verify_and_match_ts_keygen`) |
 | **SLH-DSA-SHAKE-128f** | FIPS 205 (Final) | — | Yes | — | Verified in Rust | `agility.rs` |
 | **FN-DSA-512** (`-65539`) | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Divergent (3 gaps measured below)** | `agility.rs` (`fn_dsa_512_rust_roundtrip_and_draft_interop_gap_diagnostic`) |

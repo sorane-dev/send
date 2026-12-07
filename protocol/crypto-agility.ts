@@ -32,14 +32,24 @@ export const COSE_ALG_CAMELLIA_256_GCM = -65540;
 export const COSE_ALG_AES_CAMELLIA_CASCADE = -65541;
 
 export const HASH_ALG_SHA256 = 'sha-256';
+export const HASH_ALG_SHA384 = 'sha-384';
+export const HASH_ALG_SHA512 = 'sha-512';
 export const HASH_ALG_SHA3_256 = 'sha3-256';
-export type HashAlgName = typeof HASH_ALG_SHA256 | typeof HASH_ALG_SHA3_256;
+export type HashAlgName =
+  | typeof HASH_ALG_SHA256
+  | typeof HASH_ALG_SHA384
+  | typeof HASH_ALG_SHA512
+  | typeof HASH_ALG_SHA3_256;
 
 export const KDF_ALG_HKDF_SHA256 = 'hkdf-sha256';
+export const KDF_ALG_HKDF_SHA384 = 'hkdf-sha384';
+export const KDF_ALG_HKDF_SHA512 = 'hkdf-sha512';
 export const KDF_ALG_HKDF_SHA3_256 = 'hkdf-sha3-256';
 export const KDF_ALG_KMAC256 = 'kmac256';
 export type KdfAlgName =
   | typeof KDF_ALG_HKDF_SHA256
+  | typeof KDF_ALG_HKDF_SHA384
+  | typeof KDF_ALG_HKDF_SHA512
   | typeof KDF_ALG_HKDF_SHA3_256
   | typeof KDF_ALG_KMAC256;
 
@@ -48,6 +58,8 @@ export const COSE_HEADER_KDF_ALG = -65500;
 export const COSE_KDF_ID_HKDF_SHA256 = 1;
 export const COSE_KDF_ID_HKDF_SHA3_256 = 2;
 export const COSE_KDF_ID_KMAC256 = 3;
+export const COSE_KDF_ID_HKDF_SHA384 = 4;
+export const COSE_KDF_ID_HKDF_SHA512 = 5;
 
 // ============================================================================
 // 2. 4-Stage Lifecycle Policy & Transitive Family Meet
@@ -72,6 +84,8 @@ export type LifecycleState = 'preferred' | 'allowed' | 'verify-only' | 'denied';
 
 export interface AgilityPolicy {
   families: Record<CryptoFamily, LifecycleState>;
+  /** Minimum NIST post-quantum security category required (0 = no floor, 5 = CNSA 2.0). */
+  minQuantumSecurityLevel?: number;
 }
 
 export interface CryptoCapabilities {
@@ -96,16 +110,19 @@ export const DEFAULT_AGILITY_POLICY: AgilityPolicy = {
     fnDsa: 'preferred',
     slhDsa: 'allowed',
   },
+  minQuantumSecurityLevel: 0,
 };
 
 export function createAgilityPolicy(
   overrides: Partial<Record<CryptoFamily, LifecycleState>>,
+  options?: { minQuantumSecurityLevel?: number },
 ): AgilityPolicy {
   return {
     families: {
       ...DEFAULT_AGILITY_POLICY.families,
       ...overrides,
     },
+    minQuantumSecurityLevel: options?.minQuantumSecurityLevel ?? 0,
   };
 }
 
@@ -140,6 +157,31 @@ export function createAesKillSwitchFireDrillPolicy(): AgilityPolicy {
   });
 }
 
+/**
+ * NSA CNSA 2.0 strict profile: AES-256-GCM, SHA-384/SHA-512, HKDF-SHA384/512, ML-KEM-1024, ML-DSA-87.
+ * Enforces NIST Security Category 5 (`minQuantumSecurityLevel = 5`) and denies classical/Cat. 1–3 suites.
+ */
+export function createCnsa2Policy(): AgilityPolicy {
+  return createAgilityPolicy(
+    {
+      sha2: 'preferred',
+      sha3: 'allowed', // Required internally by ML-DSA-87 (SHAKE256); SHA3-256 is blocked by Cat. 5 floor
+      blake3: 'denied',
+      aes: 'preferred',
+      camellia: 'denied',
+      chacha20: 'denied',
+      ecdsaP256: 'denied',
+      ecdhP256: 'denied',
+      mlKem: 'preferred',
+      x25519: 'denied',
+      mlDsa: 'preferred',
+      fnDsa: 'denied',
+      slhDsa: 'denied',
+    },
+    { minQuantumSecurityLevel: 5 },
+  );
+}
+
 export function canMintState(state: LifecycleState): boolean {
   return state === 'preferred' || state === 'allowed';
 }
@@ -158,27 +200,65 @@ export function minLifecycleState(a: LifecycleState, b: LifecycleState): Lifecyc
 export function effectiveLifecycleState(
   policy: AgilityPolicy,
   families: readonly CryptoFamily[],
+  quantumSecurityLevel?: number,
 ): LifecycleState {
   if (families.length === 0) return 'denied';
   let acc: LifecycleState = 'preferred';
   for (const f of families) {
     acc = minLifecycleState(acc, policy.families[f] ?? 'denied');
   }
+  const minLevel = policy.minQuantumSecurityLevel ?? 0;
+  if (minLevel > 0 && quantumSecurityLevel !== undefined && quantumSecurityLevel < minLevel) {
+    return 'denied';
+  }
   return acc;
+}
+
+export function algorithmQuantumSecurityLevel(alg: string): number {
+  switch (alg) {
+    case 'AES-256-GCM':
+    case 'Camellia-256-GCM':
+    case 'ChaCha20-Poly1305':
+    case 'AES256GCM+Camellia256GCM':
+    case 'ML-KEM-1024':
+    case 'ML-DSA-87':
+    case 'sha-384':
+    case 'sha-512':
+    case 'hkdf-sha384':
+    case 'hkdf-sha512':
+    case 'kmac256':
+      return 5;
+    case 'X-Wing':
+    case 'ML-KEM-768':
+    case 'ML-DSA-65':
+      return 3;
+    case 'sha-256':
+    case 'sha3-256':
+    case 'hkdf-sha256':
+    case 'hkdf-sha3-256':
+      return 2;
+    case 'FN-DSA-512':
+    case 'SLH-DSA-SHA2-128f':
+    case 'SLH-DSA-SHAKE-128f':
+      return 1;
+    default:
+      return 0;
+  }
 }
 
 export function selectBestAlgorithmByPolicy<T>(
   policy: AgilityPolicy,
   candidates: readonly T[],
   familiesOf: (item: T) => readonly CryptoFamily[],
+  quantumLevelOf?: (item: T) => number,
 ): T | null {
   for (const item of candidates) {
-    if (effectiveLifecycleState(policy, familiesOf(item)) === 'preferred') {
+    if (effectiveLifecycleState(policy, familiesOf(item), quantumLevelOf?.(item)) === 'preferred') {
       return item;
     }
   }
   for (const item of candidates) {
-    if (effectiveLifecycleState(policy, familiesOf(item)) === 'allowed') {
+    if (effectiveLifecycleState(policy, familiesOf(item), quantumLevelOf?.(item)) === 'allowed') {
       return item;
     }
   }
@@ -196,6 +276,7 @@ export function signingAlgFamilies(alg: string): readonly CryptoFamily[] {
     case 'FN-DSA-512':
       return ['fnDsa', 'sha3'];
     case 'ML-DSA-65':
+    case 'ML-DSA-87':
       return ['mlDsa', 'sha3'];
     default:
       return [];
@@ -204,6 +285,8 @@ export function signingAlgFamilies(alg: string): readonly CryptoFamily[] {
 
 export function kemAlgFamilies(alg: string): readonly CryptoFamily[] {
   switch (alg) {
+    case 'ML-KEM-1024':
+      return ['mlKem', 'sha3'];
     case 'X-Wing':
       return ['mlKem', 'x25519', 'sha3'];
     case 'ECDH-ES+HKDF-256':
@@ -216,6 +299,8 @@ export function kemAlgFamilies(alg: string): readonly CryptoFamily[] {
 export function hashAlgFamilies(alg: HashAlgName): readonly CryptoFamily[] {
   switch (alg) {
     case HASH_ALG_SHA256:
+    case HASH_ALG_SHA384:
+    case HASH_ALG_SHA512:
       return ['sha2'];
     case HASH_ALG_SHA3_256:
       return ['sha3'];
@@ -225,6 +310,8 @@ export function hashAlgFamilies(alg: HashAlgName): readonly CryptoFamily[] {
 export function kdfAlgFamilies(alg: KdfAlgName): readonly CryptoFamily[] {
   switch (alg) {
     case KDF_ALG_HKDF_SHA256:
+    case KDF_ALG_HKDF_SHA384:
+    case KDF_ALG_HKDF_SHA512:
       return ['sha2'];
     case KDF_ALG_HKDF_SHA3_256:
     case KDF_ALG_KMAC256:
@@ -485,6 +572,7 @@ export function bytesToHex(bytes: Uint8Array): string {
 export interface HashProvider {
   algName: HashAlgName;
   families: readonly CryptoFamily[];
+  hexLength: number;
   digest(bytes: Uint8Array): Promise<Uint8Array>;
   digestHex(bytes: Uint8Array): Promise<string>;
 }
@@ -493,6 +581,7 @@ export const HASH_PROVIDERS: readonly HashProvider[] = [
   {
     algName: HASH_ALG_SHA256,
     families: ['sha2'],
+    hexLength: 64,
     async digest(bytes: Uint8Array): Promise<Uint8Array> {
       return new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(bytes)));
     },
@@ -501,8 +590,31 @@ export const HASH_PROVIDERS: readonly HashProvider[] = [
     },
   },
   {
+    algName: HASH_ALG_SHA384,
+    families: ['sha2'],
+    hexLength: 96,
+    async digest(bytes: Uint8Array): Promise<Uint8Array> {
+      return new Uint8Array(await crypto.subtle.digest('SHA-384', toArrayBuffer(bytes)));
+    },
+    async digestHex(bytes: Uint8Array): Promise<string> {
+      return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-384', toArrayBuffer(bytes))));
+    },
+  },
+  {
+    algName: HASH_ALG_SHA512,
+    families: ['sha2'],
+    hexLength: 128,
+    async digest(bytes: Uint8Array): Promise<Uint8Array> {
+      return new Uint8Array(await crypto.subtle.digest('SHA-512', toArrayBuffer(bytes)));
+    },
+    async digestHex(bytes: Uint8Array): Promise<string> {
+      return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-512', toArrayBuffer(bytes))));
+    },
+  },
+  {
     algName: HASH_ALG_SHA3_256,
     families: ['sha3'],
+    hexLength: 64,
     async digest(bytes: Uint8Array): Promise<Uint8Array> {
       return sha3_256(bytes);
     },
@@ -522,6 +634,13 @@ export interface TaggedDigest {
 }
 
 const HEX_64_RE = /^[a-f0-9]{64}$/;
+const LOWER_HEX_RE = /^[a-f0-9]+$/;
+
+function isValidHexForAlg(alg: HashAlgName, value: string): boolean {
+  const provider = HASH_BY_ALG_NAME.get(alg);
+  if (!provider) return false;
+  return value.length === provider.hexLength && LOWER_HEX_RE.test(value);
+}
 
 export function formatTaggedDigest(digest: TaggedDigest): string {
   return `${digest.alg}:${digest.value}`;
@@ -529,7 +648,7 @@ export function formatTaggedDigest(digest: TaggedDigest): string {
 
 export function parseTaggedDigest(input: string | TaggedDigest): TaggedDigest {
   if (typeof input === 'object' && input !== null) {
-    if (!HASH_BY_ALG_NAME.has(input.alg) || !HEX_64_RE.test(input.value)) {
+    if (!isValidHexForAlg(input.alg, input.value)) {
       throw new Error(`Invalid TaggedDigest: ${JSON.stringify(input)}`);
     }
     return { alg: input.alg, value: input.value };
@@ -544,7 +663,7 @@ export function parseTaggedDigest(input: string | TaggedDigest): TaggedDigest {
   }
   const alg = input.slice(0, idx) as HashAlgName;
   const value = input.slice(idx + 1);
-  if (!HASH_BY_ALG_NAME.has(alg) || !HEX_64_RE.test(value)) {
+  if (!isValidHexForAlg(alg, value)) {
     throw new Error(`Unsupported or malformed TaggedDigest: ${input}`);
   }
   return { alg, value };
@@ -557,7 +676,12 @@ export async function computeTaggedDigest(
 ): Promise<TaggedDigest> {
   const provider = HASH_BY_ALG_NAME.get(alg);
   if (!provider) throw new Error(`Unsupported hash algorithm: ${alg}`);
-  if (policy && !canMintState(effectiveLifecycleState(policy, provider.families))) {
+  if (
+    policy
+    && !canMintState(
+      effectiveLifecycleState(policy, provider.families, algorithmQuantumSecurityLevel(alg)),
+    )
+  ) {
     throw new Error(`Hash algorithm ${alg} is not permitted for minting under active agility policy`);
   }
   return { alg, value: await provider.digestHex(bytes) };
@@ -570,7 +694,13 @@ export function verifyTaggedDigest(
 ): boolean {
   const provider = HASH_BY_ALG_NAME.get(claimed.alg);
   if (!provider) return false;
-  if (!canVerifyState(effectiveLifecycleState(policy, provider.families))) return false;
+  if (
+    !canVerifyState(
+      effectiveLifecycleState(policy, provider.families, algorithmQuantumSecurityLevel(claimed.alg)),
+    )
+  ) {
+    return false;
+  }
   if (claimed.alg !== expected.alg) return false;
   return claimed.value === expected.value;
 }
@@ -657,6 +787,46 @@ export const KDF_PROVIDERS: readonly KdfProvider[] = [
         {
           name: 'HKDF',
           hash: 'SHA-256',
+          salt: toArrayBuffer(actualSalt),
+          info: toArrayBuffer(info),
+        },
+        baseKey,
+        length * 8,
+      );
+      return new Uint8Array(bits);
+    },
+  },
+  {
+    algName: KDF_ALG_HKDF_SHA384,
+    coseKdfId: COSE_KDF_ID_HKDF_SHA384,
+    families: ['sha2'],
+    async deriveBytes(ikm, salt, info, length): Promise<Uint8Array> {
+      const actualSalt = salt.length > 0 ? salt : new Uint8Array(48);
+      const baseKey = await crypto.subtle.importKey('raw', toArrayBuffer(ikm), 'HKDF', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        {
+          name: 'HKDF',
+          hash: 'SHA-384',
+          salt: toArrayBuffer(actualSalt),
+          info: toArrayBuffer(info),
+        },
+        baseKey,
+        length * 8,
+      );
+      return new Uint8Array(bits);
+    },
+  },
+  {
+    algName: KDF_ALG_HKDF_SHA512,
+    coseKdfId: COSE_KDF_ID_HKDF_SHA512,
+    families: ['sha2'],
+    async deriveBytes(ikm, salt, info, length): Promise<Uint8Array> {
+      const actualSalt = salt.length > 0 ? salt : new Uint8Array(64);
+      const baseKey = await crypto.subtle.importKey('raw', toArrayBuffer(ikm), 'HKDF', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        {
+          name: 'HKDF',
+          hash: 'SHA-512',
           salt: toArrayBuffer(actualSalt),
           info: toArrayBuffer(info),
         },

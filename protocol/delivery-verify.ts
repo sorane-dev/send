@@ -8,6 +8,7 @@ import {
   COSE_ALG_AES_CAMELLIA_CASCADE,
   COSE_ALG_CAMELLIA_256_GCM,
   COSE_ALG_CHACHA20_POLY1305,
+  algorithmQuantumSecurityLevel,
   canMintState,
   canVerifyState,
   effectiveLifecycleState,
@@ -17,7 +18,13 @@ import {
 } from './crypto-agility.js';
 
 import {
-  COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65, canonicalPublicMlDsaJwk, verifyMlDsa65,
+  COSE_ALG_ML_DSA_65,
+  COSE_ALG_ML_DSA_87,
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
+  canonicalPublicMlDsaJwk,
+  verifyMlDsa65,
+  verifyMlDsa87,
   type MlDsaPublicJwk,
 } from './ml-dsa.js';
 
@@ -25,9 +32,14 @@ export {
   COSE_ALG_AES_CAMELLIA_CASCADE,
   COSE_ALG_CAMELLIA_256_GCM,
   COSE_ALG_CHACHA20_POLY1305,
+  COSE_ALG_ML_DSA_65,
+  COSE_ALG_ML_DSA_87,
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
 };
 export type { AgilityPolicy, CryptoCapabilities };
 
+export const ENCRYPTION_ALG_ML_KEM_1024 = 'ML-KEM-1024';
 export const ENCRYPTION_ALG_XWING = 'X-Wing';
 export const ENCRYPTION_ALG_ECDH_P256 = 'ECDH-ES+HKDF-256';
 
@@ -41,10 +53,15 @@ export const COSE_ALG_ECDH_ES_HKDF_256 = -29;
 export const COSE_ALG_XWING = -65537;
 export const COSE_ALG_SLH_DSA_SHA2_128F = -65538;
 export const COSE_ALG_FN_DSA_512 = -65539;
+export const COSE_ALG_ML_KEM_1024 = -65542;
 
 export const XWING_PUBLIC_KEY_BYTES = 1216;
 export const XWING_SECRET_KEY_BYTES = 32;
 export const XWING_CIPHERTEXT_BYTES = 1120;
+
+export const ML_KEM_1024_PUBLIC_KEY_BYTES = 1568;
+export const ML_KEM_1024_SECRET_KEY_BYTES = 64;
+export const ML_KEM_1024_CIPHERTEXT_BYTES = 1568;
 
 export const SLH_DSA_SHA2_128F_PUBLIC_KEY_BYTES = 32;
 export const SLH_DSA_SHA2_128F_SECRET_KEY_BYTES = 64;
@@ -66,6 +83,13 @@ export interface XWingPublicJwk {
   kid?: string;
 }
 
+export interface MlKem1024PublicJwk {
+  kty: 'AKP';
+  alg: 'ML-KEM-1024';
+  pub: string;
+  kid?: string;
+}
+
 export interface SlhDsaPublicJwk {
   kty: 'AKP';
   alg: 'SLH-DSA-SHA2-128f';
@@ -80,7 +104,13 @@ export interface FnDsaPublicJwk {
   kid?: string;
 }
 
-export type DeliveryPublicJwk = P256PublicJwk | XWingPublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk;
+export type DeliveryPublicJwk =
+  | P256PublicJwk
+  | XWingPublicJwk
+  | MlKem1024PublicJwk
+  | SlhDsaPublicJwk
+  | FnDsaPublicJwk
+  | MlDsaPublicJwk;
 
 export interface RelayEndpoint {
   priority: number;
@@ -410,6 +440,23 @@ export function canonicalPublicXWingJwk(jwk: { kty?: unknown; alg?: unknown; pub
   };
 }
 
+export function canonicalPublicMlKem1024Jwk(jwk: { kty?: unknown; alg?: unknown; pub?: unknown }): MlKem1024PublicJwk {
+  if (jwk.kty !== 'AKP' || jwk.alg !== ENCRYPTION_ALG_ML_KEM_1024 || typeof jwk.pub !== 'string' || !jwk.pub) {
+    throw new Error('Invalid ML-KEM-1024 JWK');
+  }
+  const pubBytes = base64UrlDecodeBytes(jwk.pub);
+  if (pubBytes.length !== ML_KEM_1024_PUBLIC_KEY_BYTES) {
+    throw new Error(
+      `Invalid ML-KEM-1024 public key length: expected ${ML_KEM_1024_PUBLIC_KEY_BYTES}, got ${pubBytes.length}`,
+    );
+  }
+  return {
+    alg: ENCRYPTION_ALG_ML_KEM_1024,
+    kty: 'AKP',
+    pub: jwk.pub,
+  };
+}
+
 export function canonicalPublicSlhDsaJwk(jwk: { kty?: unknown; alg?: unknown; pub?: unknown }): SlhDsaPublicJwk {
   if (jwk.kty !== 'AKP' || jwk.alg !== SIGNING_ALG_SLH_DSA_SHA2_128F || typeof jwk.pub !== 'string' || !jwk.pub) {
     throw new Error('Invalid SLH-DSA-SHA2-128f JWK');
@@ -448,13 +495,16 @@ export function canonicalPublicJwk(jwk: Record<string, unknown>): DeliveryPublic
   if (jwk.kty === 'EC' && jwk.crv === 'P-256') {
     return canonicalPublicP256Jwk(jwk);
   }
+  if (jwk.kty === 'AKP' && jwk.alg === ENCRYPTION_ALG_ML_KEM_1024) {
+    return canonicalPublicMlKem1024Jwk(jwk);
+  }
   if (jwk.kty === 'AKP' && jwk.alg === ENCRYPTION_ALG_XWING) {
     return canonicalPublicXWingJwk(jwk);
   }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) {
     return canonicalPublicSlhDsaJwk(jwk);
   }
-  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) {
+  if (jwk.kty === 'AKP' && (jwk.alg === SIGNING_ALG_ML_DSA_65 || jwk.alg === SIGNING_ALG_ML_DSA_87)) {
     return canonicalPublicMlDsaJwk(jwk);
   }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) {
@@ -470,7 +520,7 @@ export function canonicalPublicSigningJwk(jwk: Record<string, unknown>): P256Pub
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) {
     return canonicalPublicSlhDsaJwk(jwk);
   }
-  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) {
+  if (jwk.kty === 'AKP' && (jwk.alg === SIGNING_ALG_ML_DSA_65 || jwk.alg === SIGNING_ALG_ML_DSA_87)) {
     return canonicalPublicMlDsaJwk(jwk);
   }
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) {
@@ -545,6 +595,10 @@ const COSE_SIGN1_VERIFIERS = new Map<number, CoseSign1Verifier>([
     { verify: (key, message, signature) => verifyMlDsa65(message, signature, key) },
   ],
   [
+    COSE_ALG_ML_DSA_87,
+    { verify: (key, message, signature) => verifyMlDsa87(message, signature, key) },
+  ],
+  [
     COSE_ALG_FN_DSA_512,
     {
       async verify(signingPublicJwk, toBeSigned, signature) {
@@ -564,6 +618,8 @@ function signingAlgNameFromCoseAlg(alg: number): string | null {
       return SIGNING_ALG_SLH_DSA_SHA2_128F;
     case COSE_ALG_ML_DSA_65:
       return SIGNING_ALG_ML_DSA_65;
+    case COSE_ALG_ML_DSA_87:
+      return SIGNING_ALG_ML_DSA_87;
     case COSE_ALG_FN_DSA_512:
       return SIGNING_ALG_FN_DSA_512;
     default:
@@ -609,7 +665,16 @@ export async function verifyCoseSign1(
   }
   if (agilityPolicy) {
     const algName = signingAlgNameFromCoseAlg(alg);
-    if (!algName || !canVerifyState(effectiveLifecycleState(agilityPolicy, signingAlgFamilies(algName)))) {
+    if (
+      !algName
+      || !canVerifyState(
+        effectiveLifecycleState(
+          agilityPolicy,
+          signingAlgFamilies(algName),
+          algorithmQuantumSecurityLevel(algName),
+        ),
+      )
+    ) {
       throw new Error(`COSE_Sign1 algorithm ${algName ?? String(alg)} is denied by active agility policy`);
     }
   }
@@ -639,6 +704,14 @@ function canonicalManifestEncryptionKey(k: ManifestEncryptionKey): ManifestEncry
   if (k.decrypt_only_until !== undefined) extra.decrypt_only_until = k.decrypt_only_until;
   if (k.holder_label !== undefined) extra.holder_label = k.holder_label;
   if (k.role !== undefined) extra.role = k.role;
+  if (k.alg === ENCRYPTION_ALG_ML_KEM_1024) {
+    return {
+      id: k.id,
+      alg: k.alg,
+      ...extra,
+      publicKeyJwk: canonicalPublicMlKem1024Jwk(k.publicKeyJwk),
+    };
+  }
   if (k.alg === ENCRYPTION_ALG_XWING) {
     return {
       id: k.id,

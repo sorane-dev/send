@@ -616,6 +616,40 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:ml-kem-1024',
+      name: 'ML-KEM-1024',
+      description: 'NIST FIPS 203 / NSA CNSA 2.0 Module-Lattice Key Encapsulation Mechanism (parameter set 1024, Category 5, COSE alg -65542). Preferred over X-Wing when present in recipient manifest.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.4.3',
+        algorithmProperties: {
+          primitive: 'kem',
+          parameterSetIdentifier: '1024',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keygen', 'encapsulate', 'decapsulate'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/delivery-envelope.ts', symbol: 'ENCRYPTION_ALG_ML_KEM_1024' },
+          { location: 'protocol/vendor/xwing.mjs', symbol: 'ml_kem1024' },
+          { location: 'crates/send-crypto/src/cose.rs', symbol: 'MlKem1024' },
+        ],
+      },
+      properties: [
+        { name: 'send:cose-alg', value: '-65542' },
+        { name: 'send:standard', value: 'FIPS-203, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'pqc-kem' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:slh-dsa-sha2-128f',
       name: 'SLH-DSA-SHA2-128f',
       description: 'NIST FIPS 205 Stateless Hash-Based Digital Signature Algorithm (COSE alg -65538). Optional PQC signing algorithm supported in TypeScript protocol.',
@@ -652,7 +686,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:ml-dsa-65',
       name: 'ML-DSA-65',
-      description: 'FIPS 204 Module-Lattice-Based Digital Signature Standard with RFC 9964 seed and COSE encoding.',
+      description: 'FIPS 204 Module-Lattice-Based Digital Signature Standard (Category 3) with RFC 9964 seed and COSE encoding (-49). Supported in both TypeScript and Rust.',
       cryptoProperties: {
         assetType: 'algorithm',
         oid: '2.16.840.1.101.3.4.3.18',
@@ -662,6 +696,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           executionEnvironment: 'software-plain-ram',
           implementationPlatform: 'generic',
           cryptoFunctions: ['keygen', 'sign', 'verify'],
+          classicalSecurityLevel: 192,
           nistQuantumSecurityLevel: 3,
         },
       },
@@ -669,12 +704,50 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         occurrences: [
           { location: 'protocol/ml-dsa.ts', symbol: 'COSE_ALG_ML_DSA_65' },
           { location: 'protocol/vendor/ml-dsa.mjs', symbol: 'ml_dsa65' },
+          { location: 'crates/send-crypto/src/cose.rs', symbol: 'SigningKeyPair::MlDsa65' },
         ],
       },
       properties: [
         { name: 'send:cose-alg', value: '-49' },
         { name: 'send:standard', value: 'FIPS-204, RFC 9964' },
         { name: 'send:pqc-category', value: 'pqc-signature' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:ml-dsa-87',
+      name: 'ML-DSA-87',
+      description: 'FIPS 204 / NSA CNSA 2.0 Module-Lattice-Based Digital Signature Standard (Category 5) with RFC 9964 32-byte seed and COSE encoding (-50). Supported in TypeScript, Cloudflare Worker relay, and Rust.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.3.19',
+        algorithmProperties: {
+          primitive: 'signature',
+          parameterSetIdentifier: '87',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keygen', 'sign', 'verify'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/ml-dsa.ts', symbol: 'COSE_ALG_ML_DSA_87' },
+          { location: 'protocol/vendor/ml-dsa.mjs', symbol: 'ml_dsa87' },
+          { location: 'crates/send-crypto/src/cose.rs', symbol: 'SigningKeyPair::MlDsa87' },
+          { location: 'worker/delivery-relay.ts', symbol: 'parseRelaySigningKeyEnv' },
+        ],
+      },
+      properties: [
+        { name: 'send:cose-alg', value: '-50' },
+        { name: 'send:standard', value: 'FIPS-204, RFC 9964, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'pqc-signature' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
       ],
     },
     {
@@ -935,6 +1008,70 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:sha-384',
+      name: 'SHA-384',
+      description: 'NIST FIPS 180-4 / NSA CNSA 2.0 SHA-384 hash function for CNSA 2.0 TaggedDigest and HKDF-SHA384 key derivation.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.2.2',
+        algorithmProperties: {
+          primitive: 'hash',
+          parameterSetIdentifier: '384',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['digest'],
+          classicalSecurityLevel: 192,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'HASH_ALG_SHA384' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'HashAlg::Sha384' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'FIPS-180-4, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'quantum-safe-hash' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:sha-512',
+      name: 'SHA-512',
+      description: 'NIST FIPS 180-4 / NSA CNSA 2.0 SHA-512 hash function for CNSA 2.0 TaggedDigest and HKDF-SHA512 key derivation.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        oid: '2.16.840.1.101.3.4.2.3',
+        algorithmProperties: {
+          primitive: 'hash',
+          parameterSetIdentifier: '512',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['digest'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'HASH_ALG_SHA512' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'HashAlg::Sha512' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'FIPS-180-4, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'quantum-safe-hash' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:sha3-256',
       name: 'SHA3-256',
       description: 'NIST FIPS 202 Keccak SHA3-256 hash function used as the X-Wing KEM combiner with domain label "\\./^\\\\".',
@@ -1075,7 +1212,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           implementationPlatform: 'generic',
           cryptoFunctions: ['keyderive'],
           classicalSecurityLevel: 256,
-          nistQuantumSecurityLevel: 5,
+          nistQuantumSecurityLevel: 2,
         },
       },
       evidence: {
@@ -1106,7 +1243,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           implementationPlatform: 'generic',
           cryptoFunctions: ['tag', 'verify'],
           classicalSecurityLevel: 256,
-          nistQuantumSecurityLevel: 5,
+          nistQuantumSecurityLevel: 2,
         },
       },
       evidence: {
@@ -1138,7 +1275,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           implementationPlatform: 'generic',
           cryptoFunctions: ['keyderive'],
           classicalSecurityLevel: 256,
-          nistQuantumSecurityLevel: 5,
+          nistQuantumSecurityLevel: 2,
         },
       },
       evidence: {
@@ -1157,6 +1294,68 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:hkdf-sha384',
+      name: 'HKDF-SHA384',
+      description: 'RFC 5869 / NSA CNSA 2.0 HKDF with SHA-384 (COSE KDF ID 4) for CNSA 2.0 KEK derivation.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'kdf',
+          parameterSetIdentifier: '384',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keyderive'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'KDF_ALG_HKDF_SHA384' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'KdfAlg::HkdfSha384' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'RFC-5869, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'quantum-safe-kdf' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
+      'bom-ref': 'crypto:alg:hkdf-sha512',
+      name: 'HKDF-SHA512',
+      description: 'RFC 5869 / NSA CNSA 2.0 HKDF with SHA-512 (COSE KDF ID 5) for CNSA 2.0 KEK derivation.',
+      cryptoProperties: {
+        assetType: 'algorithm',
+        algorithmProperties: {
+          primitive: 'kdf',
+          parameterSetIdentifier: '512',
+          executionEnvironment: 'software-plain-ram',
+          implementationPlatform: 'generic',
+          cryptoFunctions: ['keyderive'],
+          classicalSecurityLevel: 256,
+          nistQuantumSecurityLevel: 5,
+        },
+      },
+      evidence: {
+        occurrences: [
+          { location: 'protocol/crypto-agility.ts', symbol: 'KDF_ALG_HKDF_SHA512' },
+          { location: 'crates/send-crypto/src/agility.rs', symbol: 'KdfAlg::HkdfSha512' },
+        ],
+      },
+      properties: [
+        { name: 'send:standard', value: 'RFC-5869, CNSA-2.0' },
+        { name: 'send:pqc-category', value: 'quantum-safe-kdf' },
+        { name: 'send:agility-scope', value: 'protocol-agile' },
+        { name: 'send:cnsa2-approved', value: 'true' },
+        { name: 'send:rust-parity', value: 'full' },
+      ],
+    },
+    {
+      type: 'cryptographic-asset',
       'bom-ref': 'crypto:alg:pbkdf2-hmac-sha256',
       name: 'PBKDF2-HMAC-SHA256',
       description: 'RFC 8018 PBKDF2 with HMAC-SHA256 (310,000 iterations, 128-bit random salt). Fallback passphrase KDF for PWA local vault wrapping when WebAuthn PRF is unavailable.',
@@ -1170,7 +1369,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           implementationPlatform: 'generic',
           cryptoFunctions: ['keyderive'],
           classicalSecurityLevel: 256,
-          nistQuantumSecurityLevel: 5,
+          nistQuantumSecurityLevel: 2,
         },
       },
       evidence: {
@@ -1555,8 +1754,8 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     {
       type: 'cryptographic-asset',
       'bom-ref': 'crypto:material:relay-receipt-issuer-key',
-      name: 'Relay Receipt Issuer Signing Key (ES256)',
-      description: 'Relay-managed ES256 private key persisted in Cloudflare Durable Object / SQLite storage for issuing SubmissionReceiptCredential and RelayDeliveryReceiptCredential.',
+      name: 'Relay Receipt Issuer Signing Key (ES256 / ML-DSA-65 / ML-DSA-87)',
+      description: 'Relay-managed signing private key (ES256, ML-DSA-65, or CNSA 2.0 ML-DSA-87) persisted in Cloudflare Durable Object / SQLite storage or injected via RELAY_SIGNING_KEY_JWK for issuing SubmissionReceiptCredential and RelayDeliveryReceiptCredential.',
       cryptoProperties: {
         assetType: 'related-crypto-material',
         relatedCryptoMaterialProperties: {
@@ -1629,6 +1828,8 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'vendor:noble-fn-dsa',
         'vendor:noble-ml-dsa',
         'crypto:alg:ml-dsa-65',
+        'crypto:alg:ml-dsa-87',
+        'crypto:alg:ml-kem-1024',
         'crypto:alg:x-wing',
         'crypto:alg:slh-dsa-sha2-128f',
         'crypto:alg:fn-dsa-512',
@@ -1636,8 +1837,12 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'crypto:alg:ecdh-es-p256',
         'crypto:alg:aes-256-gcm',
         'crypto:alg:sha-256',
+        'crypto:alg:sha-384',
+        'crypto:alg:sha-512',
         'crypto:alg:hmac-sha256',
         'crypto:alg:hkdf-sha256',
+        'crypto:alg:hkdf-sha384',
+        'crypto:alg:hkdf-sha512',
         'crypto:alg:pbkdf2-hmac-sha256',
         'crypto:alg:os-csprng',
         'crypto:material:root-signing-key',
@@ -1655,6 +1860,8 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       ref: 'module:ts-worker',
       dependsOn: [
         'module:ts-protocol',
+        'crypto:alg:ml-dsa-65',
+        'crypto:alg:ml-dsa-87',
         'crypto:alg:ecdsa-p256-sha256',
         'crypto:alg:rsassa-pkcs1v15-sha256',
         'crypto:alg:sha-256',
@@ -1672,7 +1879,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       ref: 'vendor:noble-xwing',
-      provides: ['crypto:alg:x-wing', 'crypto:alg:ml-kem-768', 'crypto:alg:x25519', 'crypto:alg:sha3-256'],
+      provides: ['crypto:alg:x-wing', 'crypto:alg:ml-kem-768', 'crypto:alg:ml-kem-1024', 'crypto:alg:x25519', 'crypto:alg:sha3-256'],
     },
     {
       ref: 'vendor:noble-slh-dsa',
@@ -1680,7 +1887,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     },
     {
       ref: 'vendor:noble-ml-dsa',
-      provides: ['crypto:alg:ml-dsa-65'],
+      provides: ['crypto:alg:ml-dsa-65', 'crypto:alg:ml-dsa-87'],
     },
     {
       ref: 'vendor:noble-fn-dsa',
@@ -1689,6 +1896,9 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     {
       ref: `pkg:cargo/send-crypto@${version}`,
       dependsOn: [
+        'crypto:alg:ml-dsa-65',
+        'crypto:alg:ml-dsa-87',
+        'crypto:alg:ml-kem-1024',
         'crypto:alg:x-wing',
         'crypto:alg:ml-kem-768',
         'crypto:alg:x25519',
@@ -1697,8 +1907,12 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         'crypto:alg:ecdh-es-p256',
         'crypto:alg:aes-256-gcm',
         'crypto:alg:sha-256',
+        'crypto:alg:sha-384',
+        'crypto:alg:sha-512',
         'crypto:alg:hmac-sha256',
         'crypto:alg:hkdf-sha256',
+        'crypto:alg:hkdf-sha384',
+        'crypto:alg:hkdf-sha512',
         'crypto:alg:os-csprng',
         'crypto:material:root-signing-key',
         'crypto:material:recipient-encryption-key',

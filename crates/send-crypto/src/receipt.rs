@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! eDelivery Verifiable Credentials (W3C VC v2.0 + CoseSign1Proof2024).
 
-use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
+use crate::cose::{CoseError, CoseSigner, sign_cose_sign1, verify_cose_sign1};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_types::{DeliveryReceiptCredential, DidJwk, ReceiptLevel, ReceiptProof};
 use serde_json::Value;
@@ -24,18 +24,18 @@ fn canonicalize_json(val: &Value) -> Value {
     }
 }
 
-pub fn issue_receipt_credential(
+pub fn issue_receipt_credential<S: CoseSigner + ?Sized>(
     receipt_type: &str,
     subject: Value,
-    issuer: &Es256SigningKeyPair,
+    issuer: &S,
     created_iso: &str,
     evidence: Option<Value>,
 ) -> Result<DeliveryReceiptCredential, CoseError> {
-    let verification_method = format!("{}#root", issuer.did);
+    let verification_method = format!("{}#root", issuer.did());
     let unsigned = serde_json::json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "type": ["VerifiableCredential", receipt_type],
-        "issuer": issuer.did,
+        "issuer": issuer.did(),
         "validFrom": created_iso,
         "credentialSubject": subject,
     });
@@ -50,7 +50,7 @@ pub fn issue_receipt_credential(
     Ok(DeliveryReceiptCredential {
         context: vec!["https://www.w3.org/ns/credentials/v2".into()],
         vc_type: vec!["VerifiableCredential".into(), receipt_type.into()],
-        issuer: issuer.did.clone(),
+        issuer: issuer.did().clone(),
         valid_from: created_iso.into(),
         credential_subject: subject,
         evidence,
@@ -137,6 +137,7 @@ pub fn verify_receipt_credential_with_issuer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cose::{Es256SigningKeyPair, SigningKeyPair};
 
     #[test]
     fn receipt_vc_issue_verify_and_reject_tampering() {
@@ -188,5 +189,19 @@ mod tests {
         )
         .unwrap();
         assert!(verify_receipt_credential(&invalid).is_err());
+    }
+
+    #[test]
+    fn receipt_vc_issue_and_verify_with_ml_dsa_87() {
+        let issuer = SigningKeyPair::generate_ml_dsa_87().unwrap();
+        let vc = issue_receipt_credential(
+            "SubmissionReceiptCredential",
+            serde_json::json!({ "envelope_id": "c".repeat(64) }),
+            &issuer,
+            "2026-12-07T00:00:00Z",
+            None,
+        )
+        .unwrap();
+        assert!(verify_receipt_credential_with_issuer(&vc, Some(issuer.did())).is_ok());
     }
 }
