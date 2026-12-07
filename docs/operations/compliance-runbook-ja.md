@@ -27,7 +27,7 @@ node scripts/compliance-ops.mjs keygen \
 | 環境変数 | 設定先 | 内容・注意点 |
 | --- | --- | --- |
 | `ADMIN_AUTH_TOKEN` | Secret | 32バイト以上の高エントロピー文字列（管理 API `Authorization: Bearer ...` 用） |
-| `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | 1.1 で生成した **公開鍵 JWK のみ**（`d` パラメータを含まないこと） |
+| `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | 1.1 で生成した **公開鍵 JWK のみ**（`P-256`・`X-Wing`・`ML-KEM-1024` に対応。秘密鍵 `d` / `priv` を含まないこと） |
 | `DELIVERY_TRUSTED_FLAGGER_DIDS` | Env | EU DSA Art. 22 認定 Trusted Flagger の DID をカンマ区切りで指定（任意） |
 | `ACCESS_LOG_TTL_DAYS` | Env | アクセス監査ログの自動消去期間（デフォルト: `90` 日） |
 

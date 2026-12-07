@@ -23,7 +23,7 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 ### 1. 暗号アジリティーと 3 段階データプレーン（Core）
 
 - **COSE Sign-then-Encrypt 封筒**: すべてのペイロードを `COSE_Sign1` で署名し、`COSE_Encrypt` で暗号化します。宛先 DID・文書 ID・メタデータを External AAD にバインドし、取り違えを防ぎます。
-- **耐量子優先の鍵選択**: 宛先 Manifest に利用可能な `X-Wing`（ML-KEM-768 + X25519）鍵がある場合は `X-Wing` 鍵のみに CEK をラップして HNDL 耐性を維持し（soraneSpot の `COSE_Encrypt0` 封筒を含む）、古典鍵のみの宛先には `P-256`（`ECDH-ES+HKDF-256`）へフォールバックします。既定の署名は `ES256` で、TypeScript 実装では `ML-DSA-65`（FIPS 204 / RFC 9964、OID4VP JAR・SD-JWT キーバインディング・エージェント DID 対応）、`SLH-DSA`、`FN-DSA` およびワンクリック PQC 移行・準備監査（[`protocol/pqc-migration.ts`](../protocol/pqc-migration.ts)）も備えます（対応アルゴリズムは SDK により異なります）。
+- **耐量子優先の鍵選択と全層暗号アジリティー**: 宛先 Manifest に利用可能な `X-Wing`（ML-KEM-768 + X25519）または `ML-KEM-1024`（FIPS 203 / CNSA 2.0 Cat. 5）鍵がある場合は PQC 鍵のみに CEK をラップして HNDL 耐性を維持し（soraneSpot の `COSE_Encrypt0` 封筒や Write-Only アクセス証跡封緘を含む）、古典鍵のみの宛先には `P-256`（`ECDH-ES+HKDF-256`）へフォールバックします。既定の署名は `ES256` で、TypeScript・Rust 双方で `ML-DSA-65` / `ML-DSA-87`（FIPS 204 / RFC 9964、COSE・レシート・リレー・OID4VP JAR・SD-JWT キーバインディング・エージェント DID 対応）をパリティ実装するほか、`SLH-DSA`、ドラフト `FN-DSA`（オプトイン）、`EndpointManifest.crypto_capabilities` による AEAD/KDF/ハッシュ交渉、およびワンクリック PQC / CNSA 2.0 移行・準備監査（[`protocol/pqc-migration.ts`](../protocol/pqc-migration.ts)）を備えます（対応アルゴリズムは SDK により異なります）。
 - **3 段階ペイロード配信（Push / Pull 両対応）**: 512 KiB 以下の COSE ワンショット、10 MiB 未満の単発 S3 Presigned PUT、10 MiB 以上（または利用者別 S3 指定時）のストリーミング Multipart + チャンク AEAD を自動切替します。受信者ホスト型（Push）と送信者ホスト型（Pull / `blob_url` + 検疫・二重ハッシュ照合）の両方を扱います。
 
 ### 2. 3 層 `did:jwk` モデルと一般化 Social Graph（2 プリミティブ × 3 軸）

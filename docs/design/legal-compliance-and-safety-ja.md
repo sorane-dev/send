@@ -19,7 +19,7 @@ soraneSend はエンドツーエンド暗号化（E2EE）と自己認証 `did:jw
 
 ### 2.1 管理 API（`/internal/admin/*`、`Authorization: Bearer <ADMIN_AUTH_TOKEN>` 必須）
 
-すべての管理操作は SHA-256 ハッシュチェーン（`GET /internal/admin/audit-log` で `chain_valid` を検証可能）に自動記録される。
+すべての管理操作はハッシュアジリティー対応の監査チェーン（既定 `sha-256`、`hash_alg` により `sha-384` / `sha-512` / `sha3-256` へのエポック遷移に対応、`GET /internal/admin/audit-log` で `chain_valid` を検証可能）に自動記録される。
 
 | エンドポイント | 用途 | 主な挙動 |
 | :--- | :--- | :--- |
@@ -30,12 +30,12 @@ soraneSend はエンドツーエンド暗号化（E2EE）と自己認証 `did:jw
 | `GET /internal/admin/audit-log` | 管理者操作監査ログの取得・改ざん検証 | ハッシュチェーンの全件検証結果（`chain_valid`）を返却 |
 | `GET /internal/admin/abuse-reports` | 検証済み E2EE 通報一覧の取得 | 受信者から提出された `sorane.delivery.abuse_report.v1` を参照 |
 
-### 2.2 暗号化アクセス証跡（CGNAT / MAP-E / DS-Lite 対応・Write-Only ECIES）
+### 2.2 暗号化アクセス証跡（CGNAT / MAP-E / DS-Lite 対応・Write-Only 公開鍵封緘）
 
 - **記録対象**: `manifest_put`, `alias_bind`, `account_bind`, `auth_session`, `submit`, `blob_upload`, `abuse_report`
 - **取得項目**: クライアント IP アドレスに加え、**TCP 送信元ポート番号**（`ConnectInfo<SocketAddr>` の `port()`、`X-Forwarded-Port`、`CF-Connecting-Port`、RFC 7239 `Forwarded` ヘッダ）および UTC ミリ秒時刻を取得。
 - **保護方式**:
-  - **Write-Only ECIES（推奨・PR #88）**: リレー側には法務・監査用の **公開鍵** のみを配置し、ECIES（P-256 ECDH + HKDF-SHA256 + AES-256-GCM）で追記専用に暗号化保存する。リレー本番環境には復号秘密鍵を持たず、開示請求時のみオフライン環境で [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) により復号する。
+  - **Write-Only 公開鍵封緘（推奨・PR #88、PQC 対応 PR #124）**: リレー側には法務・監査用の **公開鍵**（`DELIVERY_AUDIT_PUBLIC_KEY_JWK`）のみを配置し、`P-256` ECIES（`p256v1:...`）、`X-Wing` ハイブリッド PQC（`xwing1:...`）、または `ML-KEM-1024` CNSA 2.0 Cat. 5（`mlkem1024v1:...`）＋ AES-256-GCM で追記専用に暗号化保存する。リレー本番環境には復号秘密鍵を持たず、開示請求時のみオフライン環境で [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) により復号する。
   - **対称鍵暗号化 / ハッシュフォールバック**: `ACCESS_LOG_ENC_KEY` 設定時は AES-256-GCM (`aesgcm1:<iv>.<ct>`) で保存。暗号化鍵未設定時は非可逆ハッシュ（`unsealed_hash:<sha256>`）のみ保存し、平文 IP を残さない。
 
 ### 2.3 E2EE 暗号学的証拠付き通報（`POST /api/delivery/v1/abuse/report`）
