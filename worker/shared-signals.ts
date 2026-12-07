@@ -6,11 +6,14 @@ import { BodyTooLargeError, readBody } from './request-body.js';
 export const SSF_PUSH_PATH = '/api/delivery/v1/ssf/push';
 const ACCOUNT_DISABLED = 'https://schemas.openid.net/secevent/risc/event-type/account-disabled';
 const ACCOUNT_ENABLED = 'https://schemas.openid.net/secevent/risc/event-type/account-enabled';
+const STREAM_VERIFICATION = 'https://schemas.openid.net/secevent/ssf/event-type/verification';
 
 export interface SsfReceiverConfig {
   issuer: string;
   audience: string;
   keys: JwkKeyEntry[];
+  streamId?: string;
+  verificationState?: string;
 }
 
 export interface OidcAccountSignal {
@@ -42,7 +45,10 @@ export function parseSsfReceiverConfig(raw: unknown): SsfReceiverConfig | undefi
     if (issuer.protocol !== 'https:' || issuer.username || issuer.password || issuer.hash || issuer.search) return undefined;
     const keys = object(config.jwks)?.keys;
     if (!Array.isArray(keys) || keys.length === 0 || keys.length > 16 || keys.some((key) => !object(key))) return undefined;
-    return { issuer: config.issuer, audience: config.audience, keys };
+    const { stream_id: streamId, verification_state: verificationState } = config;
+    if (streamId !== undefined && !isEventIdentifier(streamId)) return undefined;
+    if (verificationState !== undefined && (!streamId || !isEventIdentifier(verificationState))) return undefined;
+    return { issuer: config.issuer, audience: config.audience, keys, streamId, verificationState };
   } catch {
     return undefined;
   }
@@ -53,7 +59,12 @@ const SET_ERRORS = {
   invalid_issuer: 'The token issuer is not trusted by this receiver.',
   invalid_audience: 'The token does not name this receiver as an audience.',
   invalid_key: 'The token signature could not be verified with a trusted key.',
+  invalid_state: 'The stream verification state does not match the expected value.',
 };
+
+function isEventIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[\x21-\x7e]{1,255}$/.test(value);
+}
 
 function setError(err: keyof typeof SET_ERRORS, status = 400): Response {
   return Response.json({ err, description: SET_ERRORS[err] }, {
@@ -107,11 +118,20 @@ export async function receiveSsfPush(
   const subject = object(claims.sub_id);
   if (!events || Object.keys(events).length === 0 || Object.values(events).some((event) => !object(event))
     || typeof subject?.format !== 'string' || !subject.format) return setError('invalid_request');
+  const verification = object(events[STREAM_VERIFICATION]);
+  if (verification) {
+    if (subject.format !== 'opaque' || !isEventIdentifier(subject.id)
+      || (config.streamId !== undefined && config.streamId !== subject.id)) return setError('invalid_request');
+    // A transmitter-initiated verification carries no state. An echoed state
+    // must match the configured request when the receiver is bound to a stream.
+    if (verification.state !== undefined && (!isEventIdentifier(verification.state)
+      || (config.streamId !== undefined && verification.state !== config.verificationState))) return setError('invalid_state');
+  }
   const disabled = Object.hasOwn(events, ACCOUNT_DISABLED);
   const enabled = Object.hasOwn(events, ACCOUNT_ENABLED);
   if (disabled || enabled) {
     if ((disabled && enabled) || subject.format !== 'iss_sub' || subject.iss !== config.issuer
-      || typeof subject.sub !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(subject.sub)) return setError('invalid_request');
+      || !isEventIdentifier(subject.sub)) return setError('invalid_request');
     await store.recordOidcAccountSignal(config.issuer, subject.sub, { issuedAt: claims.iat, disabled });
   }
   return new Response(null, { status: 202, headers: { 'cache-control': 'no-store' } });

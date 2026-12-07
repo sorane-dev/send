@@ -75,4 +75,22 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
   const restored = await (await resolve()).json();
   assert.equal(restored.trust_level, 'idp_verified');
   assert.equal(Object.hasOwn(restored, 'oidc_subject'), false);
+
+  const verification = 'https://schemas.openid.net/secevent/ssf/event-type/verification';
+  const verifiedStream = {
+    ...options, ssfReceiver: deliveryRelayOptionsFromEnv({ DELIVERY_SSF_RECEIVER: JSON.stringify({
+      ...config, stream_id: 'stream-a', verification_state: 'challenge-a',
+    }) }).ssfReceiver,
+  };
+  async function verify(id, state) {
+    return push(await token(verification, {
+      sub_id: { format: 'opaque', id }, events: { [verification]: { state } },
+    }), verifiedStream);
+  }
+  assert.equal((await verify('stream-a')).status, 202, 'Transmitter-initiated verification');
+  assert.equal((await verify('stream-a', 'challenge-a')).status, 202);
+  const wrongState = await verify('stream-a', 'challenge-b');
+  assert.equal(wrongState.status, 400);
+  assert.equal((await wrongState.json()).err, 'invalid_state');
+  assert.equal((await verify('stream-b', 'challenge-a')).status, 400);
 });
