@@ -15,7 +15,7 @@ const clientId = 'send-registration';
 const clientSecret = 'test-only-client-secret';
 const time = 1_800_000_000_000;
 
-async function fixture(privateJwt = false) {
+async function fixture({ privateJwt = false, responseIssuerSupported = true } = {}) {
   const signing = await generateSigningKeyPair();
   const encryption = await generateEncryptionKeyPair();
   const signingKey = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
@@ -41,7 +41,7 @@ async function fixture(privateJwt = false) {
   const metadata = {
     issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`,
     jwks_uri: `${issuer}/jwks`, userinfo_endpoint: `${issuer}/userinfo`,
-    code_challenge_methods_supported: ['S256'], authorization_response_iss_parameter_supported: true,
+    code_challenge_methods_supported: ['S256'], authorization_response_iss_parameter_supported: responseIssuerSupported,
     ...(assertionKey && { token_endpoint_auth_methods_supported: ['private_key_jwt'] }),
   };
   options.nowMs = () => now;
@@ -151,11 +151,46 @@ test('OIDC callback binds the intended DID and alias once, and keeps the IdP sub
 });
 
 test('OIDC callback signs a fresh ES256 client assertion for each token exchange', async () => {
-  const f = await fixture(true);
+  const f = await fixture({ privateJwt: true });
   for (const attempt of [1, 2]) {
     const { callback, cookie } = await f.start();
     assert.equal(result(await f.send(callback, { headers: { cookie } })), 'bound');
     assert.equal(f.exchanges(), attempt);
+  }
+});
+
+test('OIDC callback validates the issuer on both successful and error responses', async () => {
+  const f = await fixture();
+  for (const canceled of [false, true]) {
+    for (const issuers of [[], ['https://other-idp.example'], [issuer, issuer]]) {
+      const { callback, cookie } = await f.start();
+      callback.searchParams.delete('iss');
+      for (const value of issuers) callback.searchParams.append('iss', value);
+      if (canceled) {
+        callback.searchParams.delete('code');
+        callback.searchParams.set('error', 'access_denied');
+      }
+      assert.equal(result(await f.send(callback, { headers: { cookie } })), 'verification_failed');
+    }
+  }
+
+  const mixedResponse = await f.start();
+  mixedResponse.callback.searchParams.set('error', 'access_denied');
+  assert.equal(result(await f.send(mixedResponse.callback, { headers: { cookie: mixedResponse.cookie } })),
+    'verification_failed');
+  assert.equal(f.exchanges(), 0);
+  assert.equal(await f.store.getAliasBinding('google:email:person@example.jp'), null);
+});
+
+test('OIDC callback accepts cancellation from the configured provider', async () => {
+  for (const responseIssuerSupported of [true, false]) {
+    const f = await fixture({ responseIssuerSupported });
+    const { callback, cookie } = await f.start();
+    if (!responseIssuerSupported) callback.searchParams.delete('iss');
+    callback.searchParams.delete('code');
+    callback.searchParams.set('error', 'access_denied');
+    assert.equal(result(await f.send(callback, { headers: { cookie } })), 'canceled');
+    assert.equal(f.exchanges(), 0);
   }
 });
 

@@ -34,7 +34,10 @@ and store it as a secret. Use the same cookie key on every instance of this rela
 Rotating the key expires pending registrations. The relay discovers endpoint
 metadata from the configured issuer. Signed ID Tokens use RS256 by default.
 Set `"id_token_alg": "ES256"` if the provider and client registration agree on
-ES256. The relay supports one browser OIDC provider per deployment.
+ES256. The relay supports one browser OIDC provider per deployment. When the
+provider advertises [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html)
+support, Send requires the issuer in both successful responses and errors such
+as an authorization cancellation.
 
 For Mikaki, register the client's ES256 public JWK including its `kid`. Use
 `"provider": "oidc"`, `"token_endpoint_auth_method": "private_key_jwt"`,
@@ -136,8 +139,9 @@ owner decrypted the message delivered by the third profile.
 ## Run the OIDF RP plans
 
 The **OIDC RP conformance** GitHub Actions workflow runs the Basic and
-Configuration plans and selected Core RP cases for `private_key_jwt` on relevant
-pull requests. It supports manual runs and starts the pinned suite
+Configuration plans and selected Core RP cases for `private_key_jwt` with RS256
+and ES256 ID Tokens on relevant pull requests. It supports manual runs and
+starts the pinned suite
 from [`compose.oidf.yml`](../../deploy/oidc-registration/compose.oidf.yml).
 
 Use an isolated local OIDF Conformance Suite. The driver uses synthetic keys
@@ -150,6 +154,7 @@ npm run build
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile config
 NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile private-key-jwt
+NODE_EXTRA_CA_CERTS=/path/to/suite-ca.pem node deploy/oidc-registration/test-oidf-local.mjs --profile private-key-jwt --id-token-alg ES256
 ```
 
 The driver defaults to `https://localhost.emobix.co.uk:8443`. When using the
@@ -182,6 +187,14 @@ cases with `private_key_jwt`, including nonce and ID Token rejection, UserInfo
 subject matching, discovery, and signing-key rotation. The suite validated the
 client assertions against an ephemeral public JWK. These are selected cases
 from the Comprehensive Core RP plan.
+
+The expanded Suite 5.3.5 run recorded **19 PASSED** with RS256 ID Tokens
+(`fTazy4gQYnxmH`), including missing audiences and the UserInfo Bearer header.
+With ES256 ID Tokens it recorded **9 PASSED** (`eJUhkOl1wvLVF`), covering a
+successful registration, missing audience, the UserInfo Bearer header, an
+invalid signature reaching signing-key lookup, Discovery, and both OP signing
+key rotation cases. The Basic and Configuration plans also passed again
+(`FIccttdqMvp1P`: 13 passed, one skipped; `lnAKtEPSxvpIh`: five passed, one skipped).
 
 An isolated run against the Mikaki normal-profile Worker at `3b47fd40` also
 published the issuer-scoped subject alias with both `openid` and `openid email`.

@@ -41,8 +41,10 @@ jobs:
         run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs
       - name: Run the Configuration RP plan
         run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs --profile config
-      - name: Run the Core RP cases with private_key_jwt
+      - name: Run Core RP cases with private_key_jwt and RS256 ID Tokens
         run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs --profile private-key-jwt
+      - name: Run Core RP cases with private_key_jwt and ES256 ID Tokens
+        run: NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/oidf-ca.pem" node deploy/oidc-registration/test-oidf-local.mjs --profile private-key-jwt --id-token-alg ES256
       - name: Stop the suite
         if: always()
         run: docker compose down --volumes

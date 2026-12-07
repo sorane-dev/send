@@ -1897,13 +1897,13 @@ export async function dispatchDeliveryRelay(
       if (!transaction || !await store.consumeChallenge(state, await oidcRegistrationChallengeScope(state), nowMs)) {
         return jsonResponse({ error: 'invalid_or_expired_oidc_registration' }, 401);
       }
-      if (url.searchParams.has('error')) return oidcRegistrationResult(state, 'canceled');
-      let identity: VerifiedOidcIdentity;
+      let identity: VerifiedOidcIdentity | null;
       try {
         identity = await exchangeOidcRegistrationCode(config, transaction, url.searchParams, nowSec, options.fetchImpl);
       } catch {
         return oidcRegistrationResult(state, 'verification_failed');
       }
+      if (!identity) return oidcRegistrationResult(state, 'canceled');
       const alias = oidcAliasForIdentity(identity, transaction.alias);
       if (!alias) return oidcRegistrationResult(state, 'alias_mismatch');
       if (await oidcAccountDisabled(identity.issuer, identity.sub)

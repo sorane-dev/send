@@ -16,12 +16,18 @@ const redirectUri = `${origin}${OIDC_REGISTRATION_PATH}/callback`;
 const clientId = 'send-oidc-registration';
 const clientSecret = randomBytes(24).toString('base64url');
 const cookieKey = randomBytes(32).toString('base64url');
-const { values: { profile }, positionals: [onlyModule, ...extraArgs] } = parseArgs({
-  options: { profile: { type: 'string', default: 'basic' } }, allowPositionals: true,
+const { values: { profile, 'id-token-alg': signingAlgorithm }, positionals: [onlyModule, ...extraArgs] } = parseArgs({
+  options: {
+    profile: { type: 'string', default: 'basic' },
+    'id-token-alg': { type: 'string', default: 'RS256' },
+  },
+  allowPositionals: true,
 });
 assert.ok(['basic', 'config', 'private-key-jwt'].includes(profile), 'Unknown OIDC RP profile');
 assert.equal(extraArgs.length, 0, 'Specify at most one module name');
 const privateJwt = profile === 'private-key-jwt';
+assert.ok(signingAlgorithm === 'RS256' || (privateJwt && signingAlgorithm === 'ES256'),
+  'Use RS256 for Basic and Configuration. The private_key_jwt Core cases also support ES256.');
 const assertionKey = privateJwt ? generateKeyPairSync('ec', { namedCurve: 'prime256v1' }) : undefined;
 const assertionKeyMetadata = { alg: 'ES256', use: 'sig', kid: 'send-local-client' };
 const clientAuthentication = assertionKey ? {
@@ -32,6 +38,10 @@ const discovery = 'oidcc-client-test-discovery-openid-config';
 const issuerMismatch = 'oidcc-client-test-discovery-issuer-mismatch';
 const jwksDiscovery = 'oidcc-client-test-discovery-jwks-uri-keys';
 const keyRotation = 'oidcc-client-test-signing-key-rotation';
+const keyRotationBeforeSigning = 'oidcc-client-test-signing-key-rotation-just-before-signing';
+const missingAudience = 'oidcc-client-test-missing-aud';
+const userinfoBearerHeader = 'oidcc-client-test-userinfo-bearer-header';
+const invalidEs256Signature = 'oidcc-client-test-invalid-sig-es256';
 const positive = new Set([
   'oidcc-client-test',
   'oidcc-client-test-kid-absent-single-jwks',
@@ -39,14 +49,19 @@ const positive = new Set([
   'oidcc-client-test-scope-userinfo-claims',
   'oidcc-client-test-client-secret-basic',
   keyRotation,
-  'oidcc-client-test-signing-key-rotation-just-before-signing',
+  keyRotationBeforeSigning,
+  userinfoBearerHeader,
 ]);
-const privateJwtModules = new Set([
+const privateJwtRs256Modules = new Set([
   ...[...positive].filter((name) => name !== 'oidcc-client-test-client-secret-basic'),
-  discovery, jwksDiscovery, issuerMismatch,
+  discovery, jwksDiscovery, issuerMismatch, missingAudience,
   'oidcc-client-test-invalid-iss', 'oidcc-client-test-missing-sub', 'oidcc-client-test-invalid-aud',
   'oidcc-client-test-missing-iat', 'oidcc-client-test-kid-absent-multiple-jwks', 'oidcc-client-test-invalid-sig-rs256',
   'oidcc-client-test-userinfo-invalid-sub', 'oidcc-client-test-nonce-invalid',
+]);
+const privateJwtEs256Modules = new Set([
+  'oidcc-client-test', invalidEs256Signature, missingAudience, userinfoBearerHeader,
+  discovery, jwksDiscovery, issuerMismatch, keyRotationBeforeSigning, keyRotation,
 ]);
 
 async function suiteFetch(input, init) {
@@ -87,13 +102,15 @@ const plan = await api('/api/plan', {
   alias: `send-rp-${randomBytes(5).toString('hex')}`,
   description: 'Local synthetic Send OIDC registration',
   client: { client_id: clientId, redirect_uri: redirectUri, ...(assertionKey ? {
+    id_token_signed_response_alg: signingAlgorithm,
     jwks: { keys: [{ ...assertionKey.publicKey.export({ format: 'jwk' }), ...assertionKeyMetadata }] },
   } : { client_secret: clientSecret }) },
   waitTimeoutSeconds: 5,
 });
-console.log(JSON.stringify({ suite: version.version, revision: version.revision, profile, plan: plan.id }));
-const modules = privateJwt ? plan.modules.filter(({ testModule }) => privateJwtModules.has(testModule)) : plan.modules;
-if (privateJwt) assert.equal(modules.length, privateJwtModules.size, 'The Core RP plan is missing selected modules');
+console.log(JSON.stringify({ suite: version.version, revision: version.revision, profile, signingAlgorithm, plan: plan.id }));
+const selectedCoreModules = signingAlgorithm === 'ES256' ? privateJwtEs256Modules : privateJwtRs256Modules;
+const modules = privateJwt ? plan.modules.filter(({ testModule }) => selectedCoreModules.has(testModule)) : plan.modules;
+if (privateJwt) assert.equal(modules.length, selectedCoreModules.size, 'The Core RP plan is missing selected modules');
 if (onlyModule) assert.ok(modules.some(({ testModule }) => testModule === onlyModule), 'Unknown OIDF module');
 
 const signing = await generateSigningKeyPair();
@@ -113,16 +130,20 @@ for (const { testModule: name } of modules) {
     const { exposed } = await api(`/api/runner/${id}`);
     const store = createMemoryDeliveryRelayStore();
     let reachedUserInfo = false;
+    let fetchedJwks = false;
+    const issuerBase = exposed.issuer.replace(/\/$/, '');
     const options = {
       oidcRegistration: { issuer: exposed.issuer, provider: 'oidc', clientId, ...clientAuthentication,
-        cookieKey, redirectUri, signingAlgorithm: 'RS256' },
-      fetchImpl(input, init) {
-        if (name === jwksDiscovery && String(input) === `${exposed.issuer.replace(/\/$/, '')}/userinfo`) {
+        cookieKey, redirectUri, signingAlgorithm },
+      async fetchImpl(input, init) {
+        if (name === jwksDiscovery && String(input) === `${issuerBase}/userinfo`) {
           // The suite finishes at the JWKS response and cannot serve UserInfo afterwards.
           reachedUserInfo = true;
           throw new Error('Suite stopped after serving the discovered JWKS');
         }
-        return suiteFetch(input, init);
+        const response = await suiteFetch(input, init);
+        if (String(input) === `${issuerBase}/jwks` && response.ok) fetchedJwks = true;
+        return response;
       },
     };
     const send = (input, init) => dispatchDeliveryRelay(new Request(input, init), store, options);
@@ -173,6 +194,11 @@ for (const { testModule: name } of modules) {
         outcomes.push(outcome);
       } else {
         assert.equal(outcome, 'verification_failed');
+        assert.equal(params.has('alias'), false);
+        if (name === invalidEs256Signature) {
+          // An algorithm mismatch could also return verification_failed, before looking up a key.
+          assert.ok(fetchedJwks, 'The ES256 token reached signing-key lookup');
+        }
         outcomes.push(outcome);
       }
     }

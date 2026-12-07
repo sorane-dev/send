@@ -238,10 +238,21 @@ export async function exchangeOidcRegistrationCode(
   nowSec: number,
   fetcher: FetchLike = fetch,
 ) {
-  const code = query.get('code');
   const issuer = query.get('iss');
-  if (!code || code.length > 2048 || query.getAll('code').length !== 1 || query.getAll('iss').length > 1
+  // RFC 9207 also applies to error responses from the authorization endpoint.
+  if (query.getAll('iss').length > 1
     || ((issuer !== null || transaction.responseIssuerRequired) && issuer !== config.issuer)) {
+    throw new Error('Invalid OIDC authorization response issuer');
+  }
+
+  const code = query.get('code');
+  if (query.has('error')) {
+    if (code !== null || !query.get('error') || query.getAll('error').length !== 1) {
+      throw new Error('Invalid OIDC authorization response');
+    }
+    return null;
+  }
+  if (!code || code.length > 2048 || query.getAll('code').length !== 1) {
     throw new Error('Invalid OIDC authorization response');
   }
   const headers: Record<string, string> = { 'content-type': 'application/x-www-form-urlencoded' };
