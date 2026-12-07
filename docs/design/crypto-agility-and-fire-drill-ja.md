@@ -4,7 +4,7 @@
 
 本設計は、soraneSend のプロトコル全体において、KEM・署名だけでなく **ハッシュ関数・KDF・対称暗号（AEAD）を含む全層を暗号アジリティー（Cryptographic Agility）の対象とする**ための仕様と形式モデルを定義する。
 
-本設計は「今すぐ SHA-2 や ES256 をコードベースから物理削除する」ことを目的としない。SHA-256 や AES-256-GCM は依然として標準（CNSA 2.0 / FIPS）の主力であり、また過去の署名・レシート・`KeySuccessionCert` の検証には旧アルゴリズムの実装が残っている必要がある。**実装を残したまま、ポリシーによる 4 段階ライフサイクルと鍵・ハッシュ遷移メカニズムによって無停止で切り替え・遮断できることを実証する（予行演習 / Fire Drill）**ことが、暗号アジリティー PoC としての核心である。
+本設計は「今すぐ SHA-2 や ES256 をコードベースから物理削除する」ことを目的としない。`AES-256-GCM` は CNSA 2.0 / FIPS 準拠の主力であり、`SHA-256` も一般 FIPS 標準として広く利用される一方、**NSA CNSA 2.0 厳格準拠では `SHA-384` / `SHA-512`・`ML-KEM-1024`・`ML-DSA-87`（NIST Category 5）が要求される**。また過去の署名・レシート・`KeySuccessionCert` の検証には旧アルゴリズムの実装が残っている必要がある。**実装を残したまま、ポリシーによる 4 段階ライフサイクル＋量子セキュリティレベル下限（`minQuantumSecurityLevel`）と鍵・ハッシュ遷移メカニズムによって無停止で切り替え・遮断できることを実証する（予行演習 / Fire Drill および CNSA 2.0 厳格プロファイル）**ことが、暗号アジリティー設計の核心である。
 
 ---
 
@@ -114,6 +114,7 @@
 | **Phase 2（完了）** | `protocol/`, `docs/schemas/`, `scripts/generate-bom.mjs` | [`protocol/crypto-agility.ts`](../../protocol/crypto-agility.ts) に `AEAD_PROVIDERS`（AES-256-GCM / ChaCha20-Poly1305 / Camellia-256-GCM / Cascade）、`HASH_PROVIDERS`（SHA-256 / SHA3-256）、`KDF_PROVIDERS`（HKDF-SHA256 / HKDF-SHA3-256 / KMAC256）、`AgilityPolicy`、3 つの Fire Drill E2E テスト（[`test/crypto-agility-fire-drill.test.mjs`](../../test/crypto-agility-fire-drill.test.mjs)）、CBOM の `agility-scope` タグ追加 |
 | **Phase 3（完了・一部ドラフト差異記録）** | `crates/send-crypto`, `interop/go/send` | Rust [`crates/send-crypto/src/agility.rs`](../../crates/send-crypto/src/agility.rs) + [`cose.rs`](../../crates/send-crypto/src/cose.rs)（Camellia-256-GCM / ChaCha20-Poly1305 / Cascade / KMAC256 / SLH-DSA / FN-DSA-512）、Go [`interop/go/send/agility.go`](../../interop/go/send/agility.go)（Camellia-256-GCM / ChaCha20-Poly1305 / Cascade / KMAC256）の実装とクロス言語回帰試験 |
 | **Phase 4（完了・PQC 全面展開とワンクリック移行）** | `protocol/`, `worker/` | 未知アルゴリズムの fail-closed 拒否＆Manifest 検証での `agilityPolicy` 強制（PR #70）、`agent-workflow` / `agent-delegation` / `delivery-receipt` での `ML-DSA-65` / `FN-DSA-512` / `SLH-DSA` エージェント DID 対応（PR #100）、soraneSpot `COSE_Encrypt0` の `X-Wing` KEM 対応（PR #102）、OID4VP JAR 署名・検証および SD-JWT ホルダー鍵束縛の `ML-DSA-65` 対応（PR #103）、ワンクリック PQC 移行（`KeySuccessionCert`＋`ML-DSA-65`/`X-Wing` Manifest 生成）と組織 PQC 準備監査（[`protocol/pqc-migration.ts`](../../protocol/pqc-migration.ts), PR #104） |
+| **Phase 5（完了・CNSA 2.0 厳格プロファイルと Rust/Relay ML-DSA 全面対応）** | `protocol/`, `worker/`, `crates/send-crypto`, `crates/send-relay-bin`, `scripts/generate-bom.mjs` | Rust [`send-crypto`](../../crates/send-crypto/src/cose.rs) へ `ML-DSA-65` (`-49`) / `ML-DSA-87` (`-50`) / `ML-KEM-1024` (`-65542`) および `CoseSigner` / `SigningKeyPair` を実装し、TS ↔ Rust クロス言語パリティを達成。`SHA-384` / `SHA-512`・`HKDF-SHA384` / `HKDF-SHA512`・可変長 `TaggedDigest`・`createCnsa2Policy()` / `AgilityPolicy::cnsa2_strict()`（`minQuantumSecurityLevel = 5`）を導入。Worker / Rust リレーの `RELAY_SIGNING_KEY_JWK` とレシート発行を ML-DSA 対応にし、`send-relay-bin` の `rustls` を TLS 1.3 限定化。`migrateIdentityToPqc({ profile: 'cnsa-2.0' })` および `cnsa2_compliant` 準備度監査を追加（注: CNSA 2.0 ソフトウェア配布向けの LMS/XMSS リリース署名は Sigstore/SLSA L3 との併用候補として継続検討） |
 
 ---
 
@@ -123,12 +124,15 @@
 
 | アルゴリズム | 標準化状態 | TS | Rust | Go | SDK 間クロス言語一致 | 試験ファイル |
 |---|---|---|---|---|---|---|
-| **AES-256-GCM** (`3`) | FIPS 197 / SP 800-38D（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `delivery-protocol.test.mjs`, `cose.rs`, `interop_test.go` |
+| **AES-256-GCM** (`3`) | FIPS 197 / SP 800-38D / **CNSA 2.0** | ○ | ○ | ○ | **完全一致（3 言語）** | `delivery-protocol.test.mjs`, `cose.rs`, `interop_test.go` |
 | **Camellia-256-GCM** (`-65540`) | RFC 3713 / SP 800-38D（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **ChaCha20-Poly1305** (`24`) | RFC 8439（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
 | **AES×Camellia Cascade** (`-65541`) | 実験ハイブリッド | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
+| **SHA-384 / SHA-512 / HKDF-SHA384 / 512** | FIPS 180-4 / RFC 5869 / **CNSA 2.0** | ○ | ○ | — | **完全一致（TS ↔ Rust）** | `cnsa2-pqc.test.mjs`, `agility.rs` |
 | **SHA3-256 / KMAC256** | FIPS 202 / SP 800-185（確定） | ○ | ○ | ○ | **完全一致（3 言語）** | `crypto-agility-fire-drill.test.mjs`, `agility.rs`, `agility_test.go` |
-| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964（確定） | ○ | — | — | TS 単体検証済み（COSE・エージェント DID・OID4VP JAR・SD-JWT KB・PQC 移行） | `pqc-migration.test.mjs`, `agent-delegation.test.mjs`, `alias-resolver.test.mjs` |
+| **ML-KEM-1024** (`-65542`) | FIPS 203 / **CNSA 2.0**（Cat. 5） | ○ | ○ | — | **完全一致（TS ↔ Rust、64B seed 鍵生成・封緘/開封）** | `cnsa2-pqc.test.mjs`, `cose.rs` |
+| **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964（Cat. 3） | ○ | ○ | — | **完全一致（TS ↔ Rust、32B seed 鍵生成・COSE・レシート・Relay）** | `ml-dsa.test.mjs`, `cnsa2-pqc.test.mjs`, `cose.rs` |
+| **ML-DSA-87** (`-50`) | FIPS 204 / RFC 9964 / **CNSA 2.0**（Cat. 5） | ○ | ○ | — | **完全一致（TS ↔ Rust、32B seed 鍵生成・COSE・レシート・Relay）** | `cnsa2-pqc.test.mjs`, `cose.rs`, `receipt.rs` |
 | **SLH-DSA-SHA2-128f** (`-65538`) | FIPS 205（確定） | ○ | ○ | — *(未組込)* | **完全一致（TS ↔ Rust）** | `agility.rs` (`slh_dsa_sha2_and_shake_sign_verify_and_match_ts_keygen`) |
 | **SLH-DSA-SHAKE-128f** | FIPS 205（確定） | — | ○ | — | Rust 単体検証済み | `agility.rs` |
 | **FN-DSA-512** (`-65539`) | **FIPS 206（ドラフト）** | ○ *(Round 3)* | ○ *(FIPS 206 draft)* | — | **非互換（下記 3 点を実測記録）** | `agility.rs` (`fn_dsa_512_rust_roundtrip_and_draft_interop_gap_diagnostic`) |

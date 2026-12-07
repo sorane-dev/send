@@ -19,6 +19,7 @@ hex.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 ml-kem.workspace = true
+ml-dsa.workspace = true
 p256.workspace = true
 getrandom.workspace = true
 send-types = { version = "0.1.0", path = "../send-types" }

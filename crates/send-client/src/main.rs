@@ -891,7 +891,7 @@ mod tests {
         let bob_key = dir.join("bob.json");
 
         let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+        let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap().into());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let relay_base = format!("http://{addr}/api/delivery/v1");

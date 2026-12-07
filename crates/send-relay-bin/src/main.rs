@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use async_trait::async_trait;
-use send_crypto::cose::Es256SigningKeyPair;
+use send_crypto::cose::{CoseSigner, SigningKeyPair};
 use send_crypto::sigv4::S3PresignConfig;
 use send_relay_bin::azure_blob_store::{AzureBlobObjectStore, AzureBlobStoreConfig};
 use send_relay_bin::cosmos_kv::{CosmosKvBackend, CosmosKvConfig};
@@ -105,7 +105,7 @@ async fn load_or_init_relay_key_with(
     cs_provider: Option<&ConfidentialSpaceAttestationProvider>,
     kms_cfg: Option<GcpKmsTeeUnwrapConfig>,
     get: impl Fn(&str) -> Option<String>,
-) -> Es256SigningKeyPair {
+) -> SigningKeyPair {
     if let Some(kms_cfg) = kms_cfg
         && let Some(ciphertext_b64) = get("RELAY_SIGNING_KEY_CIPHERTEXT_B64")
         && !ciphertext_b64.trim().is_empty()
@@ -123,16 +123,16 @@ async fn load_or_init_relay_key_with(
         let secret = unwrap_secret_via_gcp_kms(provider, &kms_cfg, &ciphertext_b64)
             .await
             .expect("unwrap RELAY_SIGNING_KEY_CIPHERTEXT_B64 via Cloud KMS");
-        return Es256SigningKeyPair::from_private_jwk_json(secret.expose())
+        return SigningKeyPair::from_private_jwk_json(secret.expose())
             .expect("parse unwrapped relay signing key JWK");
     }
     if let Some(raw) = get("RELAY_SIGNING_KEY_JWK")
         && !raw.trim().is_empty()
     {
-        return Es256SigningKeyPair::from_private_jwk_json(&raw)
-            .expect("parse RELAY_SIGNING_KEY_JWK");
+        return SigningKeyPair::from_private_jwk_json(&raw).expect("parse RELAY_SIGNING_KEY_JWK");
     }
-    let candidate = Es256SigningKeyPair::generate().expect("generate candidate relay signing key");
+    let candidate =
+        SigningKeyPair::generate_es256().expect("generate candidate relay signing key");
     let candidate_json = candidate
         .to_relay_signing_key_json()
         .expect("serialize candidate relay signing key");
@@ -140,14 +140,13 @@ async fn load_or_init_relay_key_with(
         .get_or_init_relay_signing_key(&candidate_json)
         .await
         .expect("persist or load relay signing key");
-    Es256SigningKeyPair::from_private_jwk_json(&persisted)
-        .expect("parse persisted relay signing key")
+    SigningKeyPair::from_private_jwk_json(&persisted).expect("parse persisted relay signing key")
 }
 
 async fn load_or_init_relay_key(
     store: &dyn RelayStore,
     cs_provider: Option<&ConfidentialSpaceAttestationProvider>,
-) -> Es256SigningKeyPair {
+) -> SigningKeyPair {
     load_or_init_relay_key_with(store, cs_provider, GcpKmsTeeUnwrapConfig::from_env(), |k| {
         std::env::var(k).ok()
     })
@@ -431,7 +430,7 @@ fn build_app_state_and_options(
     store: Arc<dyn RelayStore>,
     storage_kind: String,
     immutable: bool,
-    relay_key: Arc<Es256SigningKeyPair>,
+    relay_key: Arc<SigningKeyPair>,
     s3_presign: Option<S3PresignConfig>,
     tee_provider: Option<Arc<dyn TeeAttestationProvider>>,
 ) -> (AppState, RouterOptions) {
@@ -860,19 +859,28 @@ mod tests {
         );
         assert!(az_obj.delete("k/az").await.unwrap());
 
-        // load_or_init_relay_key_with: env JWK path + store persistence path
+        // load_or_init_relay_key_with: env JWK path (ES256 & ML-DSA-87) + store persistence path
         let store = SqliteRelayStore::open(":memory:").unwrap();
-        let preset = Es256SigningKeyPair::generate().unwrap();
+        let preset = SigningKeyPair::generate_es256().unwrap();
         let preset_json = preset.to_relay_signing_key_json().unwrap();
         let loaded_env = load_or_init_relay_key_with(&store, None, None, |k| {
             (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_json.clone())
         })
         .await;
-        assert_eq!(loaded_env.did, preset.did);
+        assert_eq!(loaded_env.did(), preset.did());
+
+        let preset_pqc = SigningKeyPair::generate_ml_dsa_87().unwrap();
+        let preset_pqc_json = preset_pqc.to_relay_signing_key_json().unwrap();
+        let loaded_pqc = load_or_init_relay_key_with(&store, None, None, |k| {
+            (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_pqc_json.clone())
+        })
+        .await;
+        assert_eq!(loaded_pqc.did(), preset_pqc.did());
+        assert_eq!(loaded_pqc.alg_name(), "ML-DSA-87");
 
         let k1 = load_or_init_relay_key_with(&store, None, None, |_| None).await;
         let k2 = load_or_init_relay_key_with(&store, None, None, |_| None).await;
-        assert_eq!(k1.did, k2.did);
+        assert_eq!(k1.did(), k2.did());
 
         // TEE provider builder & AppState/RouterOptions assembly
         let (cs_none, tee_none) =

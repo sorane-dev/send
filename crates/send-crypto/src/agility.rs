@@ -20,7 +20,7 @@ use fn_dsa::{
     VerifyingKeyStandard, sign_key_size, signature_size, vrfy_key_size,
 };
 use hkdf::Hkdf;
-use sha2::{Digest as Sha2Digest, Sha256};
+use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
 use sha3::Sha3_256;
 use slh_dsa::{
     Sha2_128f, Shake128f, Signature as SlhSignature, SigningKey as SlhSigningKey,
@@ -107,6 +107,8 @@ pub struct AgilityPolicy {
     pub ml_dsa: LifecycleState,
     pub fn_dsa: LifecycleState,
     pub slh_dsa: LifecycleState,
+    /// Minimum NIST post-quantum security category required for minting (0 = no floor, 5 = CNSA 2.0).
+    pub min_quantum_security_level: u8,
 }
 
 impl Default for AgilityPolicy {
@@ -124,6 +126,7 @@ impl Default for AgilityPolicy {
             ml_dsa: LifecycleState::Preferred,
             fn_dsa: LifecycleState::Preferred,
             slh_dsa: LifecycleState::Allowed,
+            min_quantum_security_level: 0,
         }
     }
 }
@@ -158,6 +161,27 @@ impl AgilityPolicy {
         }
     }
 
+    /// NSA CNSA 2.0 strict profile: AES-256, SHA-384/SHA-512, ML-KEM-1024, ML-DSA-87 (NIST Cat. 5).
+    /// Note: ML-DSA internally uses SHAKE256 (SHA-3 family), so `sha3` stays `Allowed` for ML-DSA
+    /// while `min_quantum_security_level = 5` blocks SHA-256, SHA3-256, ML-KEM-768, and ML-DSA-65.
+    pub fn cnsa2_strict() -> Self {
+        Self {
+            sha2: LifecycleState::Preferred,
+            sha3: LifecycleState::Allowed,
+            aes: LifecycleState::Preferred,
+            camellia: LifecycleState::Denied,
+            chacha20: LifecycleState::Denied,
+            ecdsa_p256: LifecycleState::Denied,
+            ecdh_p256: LifecycleState::Denied,
+            ml_kem: LifecycleState::Preferred,
+            x25519: LifecycleState::Denied,
+            ml_dsa: LifecycleState::Preferred,
+            fn_dsa: LifecycleState::Denied,
+            slh_dsa: LifecycleState::Denied,
+            min_quantum_security_level: 5,
+        }
+    }
+
     pub fn family_state(&self, f: CryptoFamily) -> LifecycleState {
         match f {
             CryptoFamily::Sha2 => self.sha2,
@@ -181,29 +205,61 @@ impl AgilityPolicy {
             acc.min(self.family_state(f))
         })
     }
+
+    pub fn effective_alg_state(
+        &self,
+        families: &[CryptoFamily],
+        quantum_security_level: u8,
+    ) -> LifecycleState {
+        let base = self.effective_state(families);
+        if quantum_security_level < self.min_quantum_security_level {
+            base.min(LifecycleState::Denied)
+        } else {
+            base
+        }
+    }
 }
 
 // ============================================================================
-// 2. Hash & KDF Providers (SHA-256, SHA3-256, HKDF-SHA256, HKDF-SHA3-256, KMAC256)
+// 2. Hash & KDF Providers (SHA-256, SHA-384, SHA-512, SHA3-256, HKDF-*, KMAC256)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashAlg {
     Sha256,
+    Sha384,
+    Sha512,
     Sha3_256,
 }
 
 impl HashAlg {
     pub fn families(self) -> &'static [CryptoFamily] {
         match self {
-            Self::Sha256 => &[CryptoFamily::Sha2],
+            Self::Sha256 | Self::Sha384 | Self::Sha512 => &[CryptoFamily::Sha2],
             Self::Sha3_256 => &[CryptoFamily::Sha3],
+        }
+    }
+
+    pub fn quantum_security_level(self) -> u8 {
+        match self {
+            Self::Sha256 | Self::Sha3_256 => 2,
+            Self::Sha384 | Self::Sha512 => 5,
+        }
+    }
+
+    pub fn hex_len(self) -> usize {
+        match self {
+            Self::Sha256 | Self::Sha3_256 => 64,
+            Self::Sha384 => 96,
+            Self::Sha512 => 128,
         }
     }
 
     pub fn digest_hex(self, data: &[u8]) -> String {
         match self {
             Self::Sha256 => hex::encode(Sha256::digest(data)),
+            Self::Sha384 => hex::encode(Sha384::digest(data)),
+            Self::Sha512 => hex::encode(Sha512::digest(data)),
             Self::Sha3_256 => hex::encode(Sha3_256::digest(data)),
         }
     }
@@ -222,7 +278,9 @@ impl TaggedDigest {
         policy: Option<&AgilityPolicy>,
     ) -> Result<Self, AgilityError> {
         if let Some(p) = policy
-            && !p.effective_state(alg.families()).can_mint()
+            && !p
+                .effective_alg_state(alg.families(), alg.quantum_security_level())
+                .can_mint()
         {
             return Err(AgilityError::PolicyDenied(format!("{alg:?}")));
         }
@@ -233,8 +291,11 @@ impl TaggedDigest {
     }
 
     pub fn verify(&self, expected: &Self, policy: &AgilityPolicy) -> bool {
-        policy.effective_state(self.alg.families()).can_verify()
+        policy
+            .effective_alg_state(self.alg.families(), self.alg.quantum_security_level())
+            .can_verify()
             && self.alg == expected.alg
+            && self.hex_value.len() == self.alg.hex_len()
             && self.hex_value == expected.hex_value
     }
 }
@@ -422,6 +483,8 @@ pub fn kmac256(key: &[u8], data: &[u8], out_len: usize, customization: &[u8]) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KdfAlg {
     HkdfSha256,
+    HkdfSha384,
+    HkdfSha512,
     HkdfSha3_256,
     Kmac256,
 }
@@ -434,14 +497,23 @@ impl KdfAlg {
             1 => Some(Self::HkdfSha256),
             2 => Some(Self::HkdfSha3_256),
             3 => Some(Self::Kmac256),
+            4 => Some(Self::HkdfSha384),
+            5 => Some(Self::HkdfSha512),
             _ => None,
         }
     }
 
     pub fn families(self) -> &'static [CryptoFamily] {
         match self {
-            Self::HkdfSha256 => &[CryptoFamily::Sha2],
+            Self::HkdfSha256 | Self::HkdfSha384 | Self::HkdfSha512 => &[CryptoFamily::Sha2],
             Self::HkdfSha3_256 | Self::Kmac256 => &[CryptoFamily::Sha3],
+        }
+    }
+
+    pub fn quantum_security_level(self) -> u8 {
+        match self {
+            Self::HkdfSha256 | Self::HkdfSha3_256 => 2,
+            Self::HkdfSha384 | Self::HkdfSha512 | Self::Kmac256 => 5,
         }
     }
 
@@ -457,6 +529,22 @@ impl KdfAlg {
                 let mut okm = [0u8; 32];
                 hk.expand(info, &mut okm)
                     .map_err(|_| AgilityError::EncryptFailed("HKDF-SHA256 expand failed".into()))?;
+                Ok(okm)
+            }
+            Self::HkdfSha384 => {
+                let s = if salt.is_empty() { None } else { Some(salt) };
+                let hk = Hkdf::<Sha384>::new(s, ikm);
+                let mut okm = [0u8; 32];
+                hk.expand(info, &mut okm)
+                    .map_err(|_| AgilityError::EncryptFailed("HKDF-SHA384 expand failed".into()))?;
+                Ok(okm)
+            }
+            Self::HkdfSha512 => {
+                let s = if salt.is_empty() { None } else { Some(salt) };
+                let hk = Hkdf::<Sha512>::new(s, ikm);
+                let mut okm = [0u8; 32];
+                hk.expand(info, &mut okm)
+                    .map_err(|_| AgilityError::EncryptFailed("HKDF-SHA512 expand failed".into()))?;
                 Ok(okm)
             }
             Self::HkdfSha3_256 => {
@@ -1131,5 +1219,25 @@ mod tests {
             aes_denied.effective_state(AeadAlg::Camellia256Gcm.families()),
             LifecycleState::Preferred
         );
+
+        let cnsa2 = AgilityPolicy::cnsa2_strict();
+        assert!(TaggedDigest::compute(b"cnsa2", HashAlg::Sha256, Some(&cnsa2)).is_err());
+        assert!(TaggedDigest::compute(b"cnsa2", HashAlg::Sha3_256, Some(&cnsa2)).is_err());
+        let d384 = TaggedDigest::compute(b"cnsa2", HashAlg::Sha384, Some(&cnsa2)).unwrap();
+        let d512 = TaggedDigest::compute(b"cnsa2", HashAlg::Sha512, Some(&cnsa2)).unwrap();
+        assert_eq!(d384.hex_value.len(), 96);
+        assert_eq!(d512.hex_value.len(), 128);
+        assert!(d384.verify(&d384, &cnsa2));
+        assert!(d512.verify(&d512, &cnsa2));
+
+        let k384 = KdfAlg::HkdfSha384
+            .derive_32(b"ikm", b"salt", b"info")
+            .unwrap();
+        let k512 = KdfAlg::HkdfSha512
+            .derive_32(b"ikm", b"salt", b"info")
+            .unwrap();
+        assert_ne!(k384, k512);
+        assert_eq!(KdfAlg::from_cose_kdf_id(4), Some(KdfAlg::HkdfSha384));
+        assert_eq!(KdfAlg::from_cose_kdf_id(5), Some(KdfAlg::HkdfSha512));
     }
 }

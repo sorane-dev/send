@@ -17,3 +17,4 @@ export interface KemAlgorithm {
 }
 
 export declare const ml_kem768_x25519: KemAlgorithm;
+export declare const ml_kem1024: KemAlgorithm;

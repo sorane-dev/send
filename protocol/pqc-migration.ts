@@ -3,6 +3,14 @@
 // and organization-wide Post-Quantum Cryptography (PQC) readiness audit helpers.
 
 import {
+  AEAD_ALG_AES_256_GCM,
+  HASH_ALG_SHA384,
+  HASH_ALG_SHA512,
+  KDF_ALG_HKDF_SHA384,
+  KDF_ALG_HKDF_SHA512,
+  type CryptoCapabilities,
+} from './crypto-agility.js';
+import {
   createKeySuccessionCert,
   createSignedManifest,
   generateEncryptionKeyPair,
@@ -13,8 +21,11 @@ import {
   type DeliverySigningPublicJwk,
 } from './delivery-envelope.js';
 import {
+  ENCRYPTION_ALG_ML_KEM_1024,
   ENCRYPTION_ALG_XWING,
   SIGNING_ALG_ES256,
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
   publicJwkFromDidJwk,
   type EndpointManifest,
   type KeySuccessionCert,
@@ -22,21 +33,32 @@ import {
 } from './delivery-verify.js';
 
 export type PqcSigningAlg = Exclude<DeliverySigningAlg, typeof SIGNING_ALG_ES256>;
+export type PqcEncryptionAlg = typeof ENCRYPTION_ALG_XWING | typeof ENCRYPTION_ALG_ML_KEM_1024;
+export type PqcMigrationProfile = 'standard-pqc' | 'cnsa-2.0';
 export type GeneratedSigningKeyPair = Awaited<ReturnType<typeof generateSigningKeyPair>>;
 export type GeneratedEncryptionKeyPair = Awaited<ReturnType<typeof generateEncryptionKeyPair>>;
 
 const PQC_SIGNING_ALGS = new Set<string>([
-  'ML-DSA-65',
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
   'FN-DSA-512',
   'SLH-DSA-SHA2-128f',
   'SLH-DSA-SHAKE-128f',
+]);
+
+const PQC_ENCRYPTION_ALGS = new Set<string>([
+  ENCRYPTION_ALG_XWING,
+  ENCRYPTION_ALG_ML_KEM_1024,
 ]);
 
 export interface MigrateIdentityToPqcInput {
   oldPrivateJwk: DeliverySigningPrivateJwk;
   oldPublicJwk?: DeliverySigningPublicJwk;
   currentManifest: EndpointManifest;
+  /** Target PQC profile: `'standard-pqc'` (ML-DSA-65 + X-Wing) or `'cnsa-2.0'` (ML-DSA-87 + ML-KEM-1024 + SHA-384/512). */
+  profile?: PqcMigrationProfile;
   targetSigningAlg?: PqcSigningAlg;
+  targetEncryptionAlg?: PqcEncryptionAlg;
   encryptionKeyId?: string;
   requirePqcEncryption?: boolean;
   keepClassicalFallbackEncKey?: boolean;
@@ -55,24 +77,33 @@ export interface MigrateIdentityToPqcResult {
 }
 
 /**
- * Generates a fresh PQC identity (ML-DSA-65 + X-Wing by default), signs a bidirectional
- * `KeySuccessionCert` from the old root key to the new PQC root key, and produces a signed
- * `EndpointManifest` with `require_pqc_encryption: true` ready for `POST /manifests/{old_kh}/succeed`.
+ * Generates a fresh PQC identity (ML-DSA-65 + X-Wing by default, or ML-DSA-87 + ML-KEM-1024
+ * when `profile: 'cnsa-2.0'`), signs a bidirectional `KeySuccessionCert` from the old root key
+ * to the new PQC root key, and produces a signed `EndpointManifest` with `require_pqc_encryption: true`
+ * ready for `POST /manifests/{old_kh}/succeed`.
  */
 export async function migrateIdentityToPqc(
   input: MigrateIdentityToPqcInput,
 ): Promise<MigrateIdentityToPqcResult> {
-  const targetAlg: PqcSigningAlg = input.targetSigningAlg ?? 'ML-DSA-65';
+  const isCnsa2 = input.profile === 'cnsa-2.0';
+  const targetAlg: PqcSigningAlg = input.targetSigningAlg
+    ?? (isCnsa2 ? SIGNING_ALG_ML_DSA_87 : SIGNING_ALG_ML_DSA_65);
   if (!PQC_SIGNING_ALGS.has(targetAlg)) {
     throw new Error(`Unsupported PQC target signing algorithm: ${String(targetAlg)}`);
+  }
+  const targetEncAlg: PqcEncryptionAlg = input.targetEncryptionAlg
+    ?? (isCnsa2 ? ENCRYPTION_ALG_ML_KEM_1024 : ENCRYPTION_ALG_XWING);
+  if (!PQC_ENCRYPTION_ALGS.has(targetEncAlg)) {
+    throw new Error(`Unsupported PQC target encryption algorithm: ${String(targetEncAlg)}`);
   }
   const nowMs = input.nowMs ?? Date.now();
   const nowSec = Math.floor(nowMs / 1000);
 
   const newSigning = await generateSigningKeyPair(targetAlg);
+  const defaultEncId = targetEncAlg === ENCRYPTION_ALG_ML_KEM_1024 ? '#enc-mlkem1024-1' : '#enc-xwing-1';
   const newEncryption = await generateEncryptionKeyPair(
-    input.encryptionKeyId ?? '#enc-xwing-1',
-    ENCRYPTION_ALG_XWING,
+    input.encryptionKeyId ?? defaultEncId,
+    targetEncAlg,
   );
 
   const successionCert = await createKeySuccessionCert({
@@ -91,13 +122,21 @@ export async function migrateIdentityToPqc(
       status: 'active',
     },
   ];
-  if (input.keepClassicalFallbackEncKey) {
+  if (input.keepClassicalFallbackEncKey && !isCnsa2) {
     for (const k of input.currentManifest.encryption_keys ?? []) {
-      if (k.alg !== ENCRYPTION_ALG_XWING && k.status !== 'retiring') {
+      if (!PQC_ENCRYPTION_ALGS.has(k.alg) && k.status !== 'retiring') {
         encryptionKeys.push({ ...k, status: 'active' });
       }
     }
   }
+
+  const cryptoCapabilities: CryptoCapabilities | undefined = isCnsa2
+    ? {
+        aead: [AEAD_ALG_AES_256_GCM],
+        hash: [HASH_ALG_SHA384, HASH_ALG_SHA512],
+        kdf: [KDF_ALG_HKDF_SHA384, KDF_ALG_HKDF_SHA512],
+      }
+    : input.currentManifest.crypto_capabilities;
 
   const requirePqcEncryption = input.requirePqcEncryption ?? true;
   const newManifest = await createSignedManifest({
@@ -110,6 +149,7 @@ export async function migrateIdentityToPqc(
       ...(input.currentManifest.submission_policy ?? {}),
       require_pqc_encryption: requirePqcEncryption,
     },
+    ...(cryptoCapabilities ? { cryptoCapabilities } : {}),
     now: nowSec,
   });
 
@@ -141,6 +181,8 @@ export interface ManifestPqcAssessment {
   require_pqc_encryption: boolean;
   delegated_agents_total: number;
   delegated_agents_pqc: number;
+  cnsa2_compliant: boolean;
+  cnsa2_gaps: string[];
   score: number;
   grade: PqcReadinessGrade;
   risks: string[];
@@ -155,6 +197,7 @@ export interface PqcReadinessReport {
   pqc_root_signing_coverage_pct: number;
   pqc_policy_enforced_pct: number;
   hndl_vulnerable_count: number;
+  cnsa2_compliant_count: number;
   manifests: ManifestPqcAssessment[];
   recommendations: string[];
 }
@@ -180,7 +223,8 @@ function detectRootSigningAlg(did: string): string {
 
 /**
  * Evaluates a single `EndpointManifest` for Post-Quantum readiness (HNDL protection,
- * downgrade resistance via `require_pqc_encryption`, PQC root DID, and delegated agent keys).
+ * downgrade resistance via `require_pqc_encryption`, PQC root DID, delegated agent keys,
+ * and NSA CNSA 2.0 compliance).
  */
 export function assessManifestPqcReadiness(
   manifest: EndpointManifest,
@@ -190,8 +234,9 @@ export function assessManifestPqcReadiness(
   const rootSigningPqc = PQC_SIGNING_ALGS.has(rootAlg);
 
   const activeEncKeys = (manifest.encryption_keys ?? []).filter((k) => k.status !== 'retiring');
-  const hasPqcEncryption = activeEncKeys.some((k) => k.alg === ENCRYPTION_ALG_XWING);
-  const hasClassicalEncryption = activeEncKeys.some((k) => k.alg !== ENCRYPTION_ALG_XWING);
+  const hasPqcEncryption = activeEncKeys.some((k) => PQC_ENCRYPTION_ALGS.has(k.alg));
+  const hasMlKem1024 = activeEncKeys.some((k) => k.alg === ENCRYPTION_ALG_ML_KEM_1024);
+  const hasClassicalEncryption = activeEncKeys.some((k) => !PQC_ENCRYPTION_ALGS.has(k.alg));
   const requirePqcEncryption = manifest.submission_policy?.require_pqc_encryption === true;
 
   const activeSigningKeys = (manifest.signing_keys ?? []).filter(
@@ -207,8 +252,8 @@ export function assessManifestPqcReadiness(
   if (hasPqcEncryption) {
     score += 35;
   } else {
-    risks.push('HNDL_VULNERABLE: No active X-Wing hybrid PQC encryption key in manifest');
-    recommendations.push('Add an active X-Wing (ML-KEM-768 + X25519) encryption key to protect against Harvest-Now-Decrypt-Later attacks');
+    risks.push('HNDL_VULNERABLE: No active PQC encryption key (ML-KEM-1024 or X-Wing) in manifest');
+    recommendations.push('Add an active X-Wing (ML-KEM-768 + X25519) or ML-KEM-1024 encryption key to protect against Harvest-Now-Decrypt-Later attacks');
   }
 
   if (requirePqcEncryption) {
@@ -222,7 +267,7 @@ export function assessManifestPqcReadiness(
     score += 30;
   } else {
     risks.push(`CLASSICAL_ROOT_DID: Root DID uses ${rootAlg} instead of a PQC signature algorithm`);
-    recommendations.push('Use migrateIdentityToPqc() to rotate the root DID to ML-DSA-65 via KeySuccessionCert');
+    recommendations.push('Use migrateIdentityToPqc() to rotate the root DID to ML-DSA-65 or ML-DSA-87 via KeySuccessionCert');
   }
 
   if (delegatedAgentsTotal === 0 || delegatedAgentsPqc === delegatedAgentsTotal) {
@@ -231,12 +276,44 @@ export function assessManifestPqcReadiness(
     const ratio = delegatedAgentsPqc / delegatedAgentsTotal;
     score += Math.round(15 * ratio);
     risks.push(`CLASSICAL_DELEGATED_AGENTS: ${delegatedAgentsTotal - delegatedAgentsPqc} of ${delegatedAgentsTotal} active agent keys are non-PQC`);
-    recommendations.push('Rotate delegated AI agent DIDs to ML-DSA-65 or SLH-DSA-SHA2-128f');
+    recommendations.push('Rotate delegated AI agent DIDs to ML-DSA-65 or ML-DSA-87');
   }
 
   if (hasPqcEncryption && hasClassicalEncryption && !requirePqcEncryption) {
-    recommendations.push('Retire classical P-256 fallback encryption keys once all senders support X-Wing');
+    recommendations.push('Retire classical P-256 fallback encryption keys once all senders support PQC KEMs');
   }
+
+  // NSA CNSA 2.0 compliance evaluation (Category 5: ML-DSA-87, ML-KEM-1024, AES-256-GCM, SHA-384/512)
+  const cnsa2Gaps: string[] = [];
+  if (rootAlg !== SIGNING_ALG_ML_DSA_87) {
+    cnsa2Gaps.push(`CNSA2_ROOT_SIGNING: Root DID uses ${rootAlg} (requires ML-DSA-87)`);
+  }
+  if (!hasMlKem1024) {
+    cnsa2Gaps.push('CNSA2_KEM: No active ML-KEM-1024 encryption key in manifest');
+  }
+  if (hasClassicalEncryption) {
+    cnsa2Gaps.push('CNSA2_CLASSICAL_ENC_KEY: Active non-PQC encryption key present');
+  }
+  if (!requirePqcEncryption) {
+    cnsa2Gaps.push('CNSA2_POLICY: submission_policy.require_pqc_encryption must be true');
+  }
+  if (activeSigningKeys.some((k) => k.alg !== SIGNING_ALG_ML_DSA_87)) {
+    cnsa2Gaps.push('CNSA2_DELEGATED_AGENTS: All active delegated agent keys must use ML-DSA-87');
+  }
+  const caps = manifest.crypto_capabilities;
+  const hasCnsa2Hash = Boolean(caps?.hash?.some((h) => h === HASH_ALG_SHA384 || h === HASH_ALG_SHA512));
+  const hasCnsa2Kdf = Boolean(caps?.kdf?.some((k) => k === KDF_ALG_HKDF_SHA384 || k === KDF_ALG_HKDF_SHA512));
+  const hasAes256 = !caps?.aead?.length || caps.aead.includes(AEAD_ALG_AES_256_GCM);
+  if (!hasCnsa2Hash) {
+    cnsa2Gaps.push('CNSA2_HASH: crypto_capabilities.hash must include sha-384 or sha-512');
+  }
+  if (!hasCnsa2Kdf) {
+    cnsa2Gaps.push('CNSA2_KDF: crypto_capabilities.kdf must include hkdf-sha384 or hkdf-sha512');
+  }
+  if (!hasAes256) {
+    cnsa2Gaps.push('CNSA2_AEAD: crypto_capabilities.aead must include AES-256-GCM');
+  }
+  const cnsa2Compliant = cnsa2Gaps.length === 0;
 
   return {
     subject_did: manifest.subject_did,
@@ -247,6 +324,8 @@ export function assessManifestPqcReadiness(
     require_pqc_encryption: requirePqcEncryption,
     delegated_agents_total: delegatedAgentsTotal,
     delegated_agents_pqc: delegatedAgentsPqc,
+    cnsa2_compliant: cnsa2Compliant,
+    cnsa2_gaps: cnsa2Gaps,
     score,
     grade: gradeFromScore(score),
     risks,
@@ -256,7 +335,7 @@ export function assessManifestPqcReadiness(
 
 /**
  * Evaluates an organization's collection of `EndpointManifest`s and returns an aggregate
- * PQC readiness score, grade, coverage metrics, and deduplicated upgrade recommendations.
+ * PQC readiness score, grade, coverage metrics, CNSA 2.0 compliance count, and deduplicated recommendations.
  */
 export function assessPqcReadiness(manifests: readonly EndpointManifest[]): PqcReadinessReport {
   const assessments = manifests.map(assessManifestPqcReadiness);
@@ -270,6 +349,7 @@ export function assessPqcReadiness(manifests: readonly EndpointManifest[]): PqcR
       pqc_root_signing_coverage_pct: 0,
       pqc_policy_enforced_pct: 0,
       hndl_vulnerable_count: 0,
+      cnsa2_compliant_count: 0,
       manifests: [],
       recommendations: ['Publish at least one PQC-enabled EndpointManifest'],
     };
@@ -278,6 +358,7 @@ export function assessPqcReadiness(manifests: readonly EndpointManifest[]): PqcR
   const encCount = assessments.filter((a) => a.has_pqc_encryption).length;
   const rootCount = assessments.filter((a) => a.root_signing_pqc).length;
   const policyCount = assessments.filter((a) => a.require_pqc_encryption).length;
+  const cnsa2Count = assessments.filter((a) => a.cnsa2_compliant).length;
   const recSet = new Set<string>();
   for (const a of assessments) {
     for (const r of a.recommendations) recSet.add(r);
@@ -290,6 +371,7 @@ export function assessPqcReadiness(manifests: readonly EndpointManifest[]): PqcR
     pqc_root_signing_coverage_pct: Math.round((rootCount / total) * 100),
     pqc_policy_enforced_pct: Math.round((policyCount / total) * 100),
     hndl_vulnerable_count: total - encCount,
+    cnsa2_compliant_count: cnsa2Count,
     manifests: assessments,
     recommendations: Array.from(recSet),
   };

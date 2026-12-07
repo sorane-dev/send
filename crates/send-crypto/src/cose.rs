@@ -11,8 +11,13 @@ use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use hkdf::Hkdf;
-use ml_kem::ml_kem_768;
-use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem768};
+use ml_dsa::{
+    EncodedSignature as MlDsaEncodedSignature, EncodedVerifyingKey as MlDsaEncodedVerifyingKey,
+    Keypair as MlDsaKeypair, MlDsa65, MlDsa87, Seed as MlDsaSeed, Signature as MlDsaSignature,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
+};
+use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem768, MlKem1024};
+use ml_kem::{ml_kem_768, ml_kem_1024};
 use p256::ecdh::EphemeralSecret;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -34,14 +39,23 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const COSE_SIGN1_TAG: u64 = 18;
 pub const COSE_ENCRYPT_TAG: u64 = 96;
 pub const COSE_ALG_ES256: i64 = -7;
+pub const COSE_ALG_ML_DSA_65: i64 = -49;
+pub const COSE_ALG_ML_DSA_87: i64 = -50;
 pub const COSE_ALG_A256GCM: i64 = 3;
 pub const COSE_ALG_ECDH_ES_HKDF_256: i64 = -29;
 pub const COSE_ALG_XWING: i64 = -65537;
+pub const COSE_ALG_ML_KEM_1024: i64 = -65542;
 
 // IETF draft-connolly-cfrg-xwing-kem §5.2 domain separation label: `\.//^\` (0x5c2e2f2f5e5c)
 const XWING_LABEL: &[u8; 6] = b"\\.//^\\";
 const XWING_EK_MLKEM_LEN: usize = 1184;
 const XWING_CT_MLKEM_LEN: usize = 1088;
+const ML_KEM_1024_EK_LEN: usize = 1568;
+const ML_KEM_1024_CT_LEN: usize = 1568;
+pub const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
+pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
+pub const ML_DSA_87_PUBLIC_KEY_BYTES: usize = 2592;
+pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
 
 #[derive(Debug, Error)]
 pub enum CoseError {
@@ -203,6 +217,252 @@ impl Es256SigningKeyPair {
     }
 }
 
+pub trait CoseSigner {
+    fn did(&self) -> &DidJwk;
+    fn public_jwk(&self) -> &PublicJwk;
+    fn cose_alg(&self) -> i64;
+    fn alg_name(&self) -> &'static str;
+    fn sign_bytes(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError>;
+}
+
+impl CoseSigner for Es256SigningKeyPair {
+    fn did(&self) -> &DidJwk {
+        &self.did
+    }
+
+    fn public_jwk(&self) -> &PublicJwk {
+        &self.public_jwk
+    }
+
+    fn cose_alg(&self) -> i64 {
+        COSE_ALG_ES256
+    }
+
+    fn alg_name(&self) -> &'static str {
+        "ES256"
+    }
+
+    fn sign_bytes(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError> {
+        self.sign(msg)
+    }
+}
+
+/// Algorithm-agile signing key pair supporting classical ES256 and FIPS 204 ML-DSA-65 / ML-DSA-87.
+/// ML-DSA private keys store the 32-byte FIPS 204 seed per RFC 9964 for bit-for-bit TS/Rust interop.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub enum SigningKeyPair {
+    Es256(Es256SigningKeyPair),
+    MlDsa65 {
+        #[zeroize(skip)]
+        did: DidJwk,
+        #[zeroize(skip)]
+        public_jwk: PublicJwk,
+        seed: [u8; 32],
+    },
+    MlDsa87 {
+        #[zeroize(skip)]
+        did: DidJwk,
+        #[zeroize(skip)]
+        public_jwk: PublicJwk,
+        seed: [u8; 32],
+    },
+}
+
+impl From<Es256SigningKeyPair> for SigningKeyPair {
+    fn from(kp: Es256SigningKeyPair) -> Self {
+        Self::Es256(kp)
+    }
+}
+
+impl SigningKeyPair {
+    pub fn generate_es256() -> Result<Self, CoseError> {
+        Ok(Self::Es256(Es256SigningKeyPair::generate()?))
+    }
+
+    pub fn generate_ml_dsa_65() -> Result<Self, CoseError> {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| CoseError::CryptoFailed)?;
+        Self::from_ml_dsa_65_seed(seed)
+    }
+
+    pub fn generate_ml_dsa_87() -> Result<Self, CoseError> {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| CoseError::CryptoFailed)?;
+        Self::from_ml_dsa_87_seed(seed)
+    }
+
+    pub fn from_ml_dsa_65_seed(seed: [u8; 32]) -> Result<Self, CoseError> {
+        let seed_arr: MlDsaSeed = seed.into();
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr);
+        let vk_bytes = sk.verifying_key().encode();
+        let public_jwk = PublicJwk::Akp {
+            alg: "ML-DSA-65".into(),
+            pub_key: Base64UrlUnpadded::encode_string(vk_bytes.as_slice()),
+            kid: None,
+        };
+        let did = DidJwk::from_public_jwk(&public_jwk)?;
+        Ok(Self::MlDsa65 {
+            did,
+            public_jwk,
+            seed,
+        })
+    }
+
+    pub fn from_ml_dsa_87_seed(seed: [u8; 32]) -> Result<Self, CoseError> {
+        let seed_arr: MlDsaSeed = seed.into();
+        let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr);
+        let vk_bytes = sk.verifying_key().encode();
+        let public_jwk = PublicJwk::Akp {
+            alg: "ML-DSA-87".into(),
+            pub_key: Base64UrlUnpadded::encode_string(vk_bytes.as_slice()),
+            kid: None,
+        };
+        let did = DidJwk::from_public_jwk(&public_jwk)?;
+        Ok(Self::MlDsa87 {
+            did,
+            public_jwk,
+            seed,
+        })
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError> {
+        match self {
+            Self::Es256(kp) => kp.sign(msg),
+            Self::MlDsa65 { seed, .. } => {
+                let seed_arr: MlDsaSeed = (*seed).into();
+                let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr);
+                let sig = sk.sign(msg);
+                Ok(sig.encode().as_slice().to_vec())
+            }
+            Self::MlDsa87 { seed, .. } => {
+                let seed_arr: MlDsaSeed = (*seed).into();
+                let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_arr);
+                let sig = sk.sign(msg);
+                Ok(sig.encode().as_slice().to_vec())
+            }
+        }
+    }
+
+    /// Loads an ES256, ML-DSA-65, or ML-DSA-87 signing key pair from raw JSON or base64url JSON.
+    pub fn from_private_jwk_json(raw: &str) -> Result<Self, CoseError> {
+        let trimmed = raw.trim();
+        let decoded_bytes = if trimmed.starts_with('{') {
+            trimmed.as_bytes().to_vec()
+        } else {
+            Base64UrlUnpadded::decode_vec(trimmed).map_err(|_| CoseError::CryptoFailed)?
+        };
+        let val: serde_json::Value =
+            serde_json::from_slice(&decoded_bytes).map_err(|_| CoseError::CryptoFailed)?;
+        let jwk = val.get("privateJwk").unwrap_or(&val);
+        let kty = jwk.get("kty").and_then(|v| v.as_str()).unwrap_or("");
+        if kty == "EC" {
+            return Ok(Self::Es256(Es256SigningKeyPair::from_private_jwk_json(raw)?));
+        }
+        if kty == "AKP" {
+            let alg = jwk.get("alg").and_then(|v| v.as_str()).unwrap_or("");
+            let priv_b64 = jwk
+                .get("priv")
+                .and_then(|v| v.as_str())
+                .ok_or(CoseError::CryptoFailed)?;
+            let mut seed_vec =
+                Base64UrlUnpadded::decode_vec(priv_b64).map_err(|_| CoseError::CryptoFailed)?;
+            if seed_vec.len() != 32 {
+                seed_vec.zeroize();
+                return Err(CoseError::CryptoFailed);
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&seed_vec);
+            seed_vec.zeroize();
+            let kp = match alg {
+                "ML-DSA-65" => Self::from_ml_dsa_65_seed(seed)?,
+                "ML-DSA-87" => Self::from_ml_dsa_87_seed(seed)?,
+                _ => return Err(CoseError::UnsupportedAlg(alg.into())),
+            };
+            if let Some(given_pub) = jwk.get("pub").and_then(|v| v.as_str())
+                && let PublicJwk::Akp { pub_key, .. } = kp.public_jwk()
+                && given_pub != pub_key
+            {
+                return Err(CoseError::CryptoFailed);
+            }
+            return Ok(kp);
+        }
+        Err(CoseError::UnsupportedAlg(format!("unsupported kty {kty}")))
+    }
+
+    pub fn to_relay_signing_key_json(&self) -> Result<String, CoseError> {
+        match self {
+            Self::Es256(kp) => kp.to_relay_signing_key_json(),
+            Self::MlDsa65 {
+                did,
+                public_jwk,
+                seed,
+            }
+            | Self::MlDsa87 {
+                did,
+                public_jwk,
+                seed,
+            } => {
+                let PublicJwk::Akp { alg, pub_key, .. } = public_jwk else {
+                    return Err(CoseError::CryptoFailed);
+                };
+                let mut priv_b64 = Base64UrlUnpadded::encode_string(seed);
+                let payload = serde_json::json!({
+                    "did": did.as_str(),
+                    "publicJwk": {
+                        "kty": "AKP",
+                        "alg": alg,
+                        "pub": pub_key,
+                    },
+                    "privateJwk": {
+                        "kty": "AKP",
+                        "alg": alg,
+                        "pub": pub_key,
+                        "priv": priv_b64,
+                    }
+                });
+                priv_b64.zeroize();
+                serde_json::to_string(&payload).map_err(|_| CoseError::CryptoFailed)
+            }
+        }
+    }
+}
+
+impl CoseSigner for SigningKeyPair {
+    fn did(&self) -> &DidJwk {
+        match self {
+            Self::Es256(kp) => &kp.did,
+            Self::MlDsa65 { did, .. } | Self::MlDsa87 { did, .. } => did,
+        }
+    }
+
+    fn public_jwk(&self) -> &PublicJwk {
+        match self {
+            Self::Es256(kp) => &kp.public_jwk,
+            Self::MlDsa65 { public_jwk, .. } | Self::MlDsa87 { public_jwk, .. } => public_jwk,
+        }
+    }
+
+    fn cose_alg(&self) -> i64 {
+        match self {
+            Self::Es256(_) => COSE_ALG_ES256,
+            Self::MlDsa65 { .. } => COSE_ALG_ML_DSA_65,
+            Self::MlDsa87 { .. } => COSE_ALG_ML_DSA_87,
+        }
+    }
+
+    fn alg_name(&self) -> &'static str {
+        match self {
+            Self::Es256(_) => "ES256",
+            Self::MlDsa65 { .. } => "ML-DSA-65",
+            Self::MlDsa87 { .. } => "ML-DSA-87",
+        }
+    }
+
+    fn sign_bytes(&self, msg: &[u8]) -> Result<Vec<u8>, CoseError> {
+        self.sign(msg)
+    }
+}
+
 pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
     let PublicJwk::Ec { crv, x, y, .. } = jwk else {
         return Err(CoseError::UnsupportedAlg("expected EC P-256 key".into()));
@@ -228,8 +488,83 @@ pub fn verify_es256_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result
         .map_err(|_| CoseError::InvalidSignature)
 }
 
+pub fn verify_ml_dsa_65_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+    let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
+        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-65 key".into()));
+    };
+    if alg != "ML-DSA-65" {
+        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-65, got {alg}")));
+    }
+    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_65_SIGNATURE_BYTES {
+        return Err(CoseError::InvalidSignature);
+    }
+    let enc_vk: MlDsaEncodedVerifyingKey<MlDsa65> = pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CoseError::InvalidSignature)?;
+    let vk = MlDsaVerifyingKey::<MlDsa65>::decode(&enc_vk);
+    let enc_sig: MlDsaEncodedSignature<MlDsa65> = sig_bytes
+        .try_into()
+        .map_err(|_| CoseError::InvalidSignature)?;
+    let sig = MlDsaSignature::<MlDsa65>::decode(&enc_sig).ok_or(CoseError::InvalidSignature)?;
+    if vk.verify_with_context(msg, &[], &sig) {
+        Ok(())
+    } else {
+        Err(CoseError::InvalidSignature)
+    }
+}
+
+pub fn verify_ml_dsa_87_jwk(jwk: &PublicJwk, msg: &[u8], sig_bytes: &[u8]) -> Result<(), CoseError> {
+    let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
+        return Err(CoseError::UnsupportedAlg("expected AKP ML-DSA-87 key".into()));
+    };
+    if alg != "ML-DSA-87" {
+        return Err(CoseError::UnsupportedAlg(format!("expected ML-DSA-87, got {alg}")));
+    }
+    let pk_bytes = Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    if pk_bytes.len() != ML_DSA_87_PUBLIC_KEY_BYTES || sig_bytes.len() != ML_DSA_87_SIGNATURE_BYTES {
+        return Err(CoseError::InvalidSignature);
+    }
+    let enc_vk: MlDsaEncodedVerifyingKey<MlDsa87> = pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| CoseError::InvalidSignature)?;
+    let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_vk);
+    let enc_sig: MlDsaEncodedSignature<MlDsa87> = sig_bytes
+        .try_into()
+        .map_err(|_| CoseError::InvalidSignature)?;
+    let sig = MlDsaSignature::<MlDsa87>::decode(&enc_sig).ok_or(CoseError::InvalidSignature)?;
+    if vk.verify_with_context(msg, &[], &sig) {
+        Ok(())
+    } else {
+        Err(CoseError::InvalidSignature)
+    }
+}
+
+pub fn verify_signature_for_jwk(
+    jwk: &PublicJwk,
+    cose_alg: i64,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
+    match cose_alg {
+        COSE_ALG_ES256 => verify_es256_jwk(jwk, msg, sig_bytes),
+        COSE_ALG_ML_DSA_65 => verify_ml_dsa_65_jwk(jwk, msg, sig_bytes),
+        COSE_ALG_ML_DSA_87 => verify_ml_dsa_87_jwk(jwk, msg, sig_bytes),
+        other => Err(CoseError::UnsupportedAlg(format!("alg {other}"))),
+    }
+}
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub enum EncryptionPrivateKey {
+    MlKem1024 {
+        #[zeroize(skip)]
+        id: String,
+        #[zeroize(skip)]
+        public_jwk: PublicJwk,
+        dk_mlkem: Vec<u8>,
+    },
     XWing {
         #[zeroize(skip)]
         id: String,
@@ -249,6 +584,22 @@ pub enum EncryptionPrivateKey {
 }
 
 impl EncryptionPrivateKey {
+    pub fn generate_ml_kem_1024(id: impl Into<String>) -> Self {
+        let id = id.into();
+        let (dk, ek) = MlKem1024::generate_keypair();
+        let ek_bytes = ek.to_bytes();
+        let public_jwk = PublicJwk::Akp {
+            alg: "ML-KEM-1024".into(),
+            pub_key: Base64UrlUnpadded::encode_string(ek_bytes.as_slice()),
+            kid: Some(id.clone()),
+        };
+        Self::MlKem1024 {
+            id,
+            public_jwk,
+            dk_mlkem: dk.to_bytes().as_slice().to_vec(),
+        }
+    }
+
     pub fn generate_xwing(id: impl Into<String>) -> Self {
         let id = id.into();
         let (dk, ek) = MlKem768::generate_keypair();
@@ -296,12 +647,13 @@ impl EncryptionPrivateKey {
 
     pub fn id(&self) -> &str {
         match self {
-            Self::XWing { id, .. } | Self::EcdhP256 { id, .. } => id,
+            Self::MlKem1024 { id, .. } | Self::XWing { id, .. } | Self::EcdhP256 { id, .. } => id,
         }
     }
 
     pub fn alg_name(&self) -> &'static str {
         match self {
+            Self::MlKem1024 { .. } => "ML-KEM-1024",
             Self::XWing { .. } => "X-Wing",
             Self::EcdhP256 { .. } => "ECDH-ES+HKDF-256",
         }
@@ -309,7 +661,9 @@ impl EncryptionPrivateKey {
 
     pub fn public_jwk(&self) -> &PublicJwk {
         match self {
-            Self::XWing { public_jwk, .. } | Self::EcdhP256 { public_jwk, .. } => public_jwk,
+            Self::MlKem1024 { public_jwk, .. }
+            | Self::XWing { public_jwk, .. }
+            | Self::EcdhP256 { public_jwk, .. } => public_jwk,
         }
     }
 }
@@ -326,6 +680,29 @@ fn xwing_combine(ss_m: &[u8], ss_x: &[u8], ct_x: &[u8], pk_x: &[u8]) -> [u8; 32]
 
 fn encapsulate_for_jwk(jwk: &PublicJwk) -> Result<(i64, Value, [u8; 32]), CoseError> {
     match jwk {
+        PublicJwk::Akp { alg, pub_key, .. } if alg == "ML-KEM-1024" => {
+            let raw =
+                Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
+            if raw.len() != ML_KEM_1024_EK_LEN {
+                return Err(CoseError::Malformed(
+                    "invalid ML-KEM-1024 public key length".into(),
+                ));
+            }
+            let ek_arr: ml_kem::Key<ml_kem_1024::EncapsulationKey> = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek = ml_kem_1024::EncapsulationKey::new(&ek_arr)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let (ct_m, ss_m) = ek.encapsulate();
+            let mut ss = [0u8; 32];
+            ss.copy_from_slice(ss_m.as_slice());
+            Ok((
+                COSE_ALG_ML_KEM_1024,
+                Value::Bytes(ct_m.as_slice().to_vec()),
+                ss,
+            ))
+        }
         PublicJwk::Akp { alg, pub_key, .. } if alg == "X-Wing" => {
             let raw =
                 Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
@@ -410,6 +787,27 @@ fn decapsulate_with_key(
     key_header: &Value,
 ) -> Result<[u8; 32], CoseError> {
     match (priv_key, alg) {
+        (EncryptionPrivateKey::MlKem1024 { dk_mlkem, .. }, COSE_ALG_ML_KEM_1024) => {
+            let Value::Bytes(ct) = key_header else {
+                return Err(CoseError::CryptoFailed);
+            };
+            if ct.len() != ML_KEM_1024_CT_LEN {
+                return Err(CoseError::CryptoFailed);
+            }
+            let seed: ml_kem::Seed = dk_mlkem
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let dk = ml_kem_1024::DecapsulationKey::from_seed(seed);
+            let ct_m: ml_kem_1024::Ciphertext = ct
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ss_m = dk.decapsulate(&ct_m);
+            let mut ss = [0u8; 32];
+            ss.copy_from_slice(ss_m.as_slice());
+            Ok(ss)
+        }
         (
             EncryptionPrivateKey::XWing {
                 dk_mlkem,
@@ -503,16 +901,16 @@ fn derive_kek(shared_secret: &[u8; 32], recip_protected: &[u8]) -> Result<[u8; 3
     Ok(kek)
 }
 
-pub fn sign_cose_sign1(
+pub fn sign_cose_sign1<S: CoseSigner + ?Sized>(
     payload: &[u8],
-    signer: &Es256SigningKeyPair,
+    signer: &S,
     kid: &str,
     external_aad: &[u8],
     unprotected_entries: Vec<(Value, Value)>,
 ) -> Result<Vec<u8>, CoseError> {
     let mut prot_entries = vec![(
         Value::Integer(1.into()),
-        Value::Integer(COSE_ALG_ES256.into()),
+        Value::Integer(signer.cose_alg().into()),
     )];
     if !kid.is_empty() {
         prot_entries.push((
@@ -527,7 +925,7 @@ pub fn sign_cose_sign1(
         Value::Bytes(external_aad.to_vec()),
         Value::Bytes(payload.to_vec()),
     ]))?;
-    let sig = signer.sign(&sig_structure)?;
+    let sig = signer.sign_bytes(&sig_structure)?;
     let tagged = Value::Tag(
         COSE_SIGN1_TAG,
         Box::new(Value::Array(vec![
@@ -589,9 +987,7 @@ pub fn verify_cose_sign1(
         .and_then(|(_, v)| v.as_integer())
         .map(i128::from)
         .ok_or_else(|| CoseError::Malformed("missing alg".into()))?;
-    if alg != COSE_ALG_ES256 as i128 {
-        return Err(CoseError::UnsupportedAlg(format!("alg {alg}")));
-    }
+    let alg_i64 = i64::try_from(alg).map_err(|_| CoseError::UnsupportedAlg(format!("alg {alg}")))?;
     let kid = pmap
         .iter()
         .find(|(k, _)| k == &Value::Integer(4.into()))
@@ -607,7 +1003,7 @@ pub fn verify_cose_sign1(
         Value::Bytes(external_aad.to_vec()),
         Value::Bytes(payload.clone()),
     ]))?;
-    verify_es256_jwk(public_jwk, &sig_structure, &sig)?;
+    verify_signature_for_jwk(public_jwk, alg_i64, &sig_structure, &sig)?;
     Ok(VerifiedCoseSign1 {
         payload,
         kid,
@@ -662,17 +1058,17 @@ impl<'a> SealEnvelopeOptions<'a> {
     }
 }
 
-pub fn seal_delivery_envelope_with_options(
-    sender: &Es256SigningKeyPair,
+pub fn seal_delivery_envelope_with_options<S: CoseSigner + ?Sized>(
+    sender: &S,
     recipient_manifest: &EndpointManifest,
     doc_id: &str,
     content_type: &str,
     payload: &DeliveryPayload,
     opts: &SealEnvelopeOptions<'_>,
 ) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
-    let root_kid = format!("{}#root", sender.did);
+    let root_kid = format!("{}#root", sender.did());
     seal_delivery_envelope_inner(
-        &sender.did,
+        sender.did(),
         sender,
         &root_kid,
         recipient_manifest,
@@ -717,8 +1113,8 @@ pub fn seal_delivery_envelope_with_signer(
     )
 }
 
-pub fn seal_delivery_envelope(
-    sender: &Es256SigningKeyPair,
+pub fn seal_delivery_envelope<S: CoseSigner + ?Sized>(
+    sender: &S,
     recipient_manifest: &EndpointManifest,
     doc_id: &str,
     content_type: &str,
@@ -726,9 +1122,9 @@ pub fn seal_delivery_envelope(
     doc_sha256: Option<&str>,
     now_sec: u64,
 ) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
-    let root_kid = format!("{}#root", sender.did);
+    let root_kid = format!("{}#root", sender.did());
     seal_delivery_envelope_inner(
-        &sender.did,
+        sender.did(),
         sender,
         &root_kid,
         recipient_manifest,
@@ -742,9 +1138,9 @@ pub fn seal_delivery_envelope(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seal_delivery_envelope_inner(
+fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
     sender_did: &DidJwk,
-    signing_key: &Es256SigningKeyPair,
+    signing_key: &S,
     kid: &str,
     recipient_manifest: &EndpointManifest,
     doc_id: &str,
@@ -808,18 +1204,25 @@ fn seal_delivery_envelope_inner(
         )
         .map_err(|_| CoseError::CryptoFailed)?;
 
-    // Prefer X-Wing exclusively when available (no classical downgrade).
+    // Prefer PQC KEMs (ML-KEM-1024 first, then X-Wing) exclusively when available (no classical downgrade).
     let active_keys: Vec<_> = recipient_manifest
         .encryption_keys
         .iter()
         .filter(|k| k.status != Some(send_types::EncryptionKeyStatus::Retiring))
+        .collect();
+    let ml_kem_1024_keys: Vec<_> = active_keys
+        .iter()
+        .copied()
+        .filter(|k| k.alg == "ML-KEM-1024")
         .collect();
     let xwing_keys: Vec<_> = active_keys
         .iter()
         .copied()
         .filter(|k| k.alg == "X-Wing")
         .collect();
-    let target_keys = if !xwing_keys.is_empty() {
+    let target_keys = if !ml_kem_1024_keys.is_empty() {
+        ml_kem_1024_keys
+    } else if !xwing_keys.is_empty() {
         xwing_keys
     } else {
         if recipient_manifest
@@ -1070,7 +1473,9 @@ fn uses_only_pqc_wraps(recipients: &[Value]) -> bool {
                 return false;
             };
             header.iter().any(|(key, value)| {
-                key == &Value::Integer(1.into()) && value == &Value::Integer(COSE_ALG_XWING.into())
+                key == &Value::Integer(1.into())
+                    && (value == &Value::Integer(COSE_ALG_XWING.into())
+                        || value == &Value::Integer(COSE_ALG_ML_KEM_1024.into()))
             })
         })
 }
@@ -1517,17 +1922,17 @@ pub fn canonical_manifest_payload(manifest: &EndpointManifest) -> Result<Vec<u8>
     serde_json::to_vec(&canonical).map_err(|e| CoseError::Manifest(e.to_string()))
 }
 
-pub fn sign_manifest(
+pub fn sign_manifest<S: CoseSigner + ?Sized>(
     mut manifest: EndpointManifest,
-    signer: &Es256SigningKeyPair,
+    signer: &S,
 ) -> Result<EndpointManifest, CoseError> {
-    manifest.subject_did = signer.did.clone();
+    manifest.subject_did = signer.did().clone();
     manifest.relays.sort_by_key(|r| r.priority);
     let payload = canonical_manifest_payload(&manifest)?;
     let sig = sign_cose_sign1(
         &payload,
         signer,
-        &format!("{}#root", signer.did),
+        &format!("{}#root", signer.did()),
         &[],
         vec![],
     )?;
@@ -1593,34 +1998,34 @@ pub fn canonical_succession_payload(
     .map_err(|e| CoseError::Manifest(e.to_string()))
 }
 
-pub fn sign_key_succession(
-    old_key: &Es256SigningKeyPair,
-    new_key: &Es256SigningKeyPair,
+pub fn sign_key_succession<S1: CoseSigner + ?Sized, S2: CoseSigner + ?Sized>(
+    old_key: &S1,
+    new_key: &S2,
     issued_at: u64,
 ) -> Result<KeySuccessionCert, CoseError> {
-    if old_key.did == new_key.did {
+    if old_key.did() == new_key.did() {
         return Err(CoseError::Manifest(
             "old_did and new_did must differ".into(),
         ));
     }
-    let payload = canonical_succession_payload(&old_key.did, &new_key.did, issued_at)?;
+    let payload = canonical_succession_payload(old_key.did(), new_key.did(), issued_at)?;
     let old_sig = sign_cose_sign1(
         &payload,
         old_key,
-        &format!("{}#root", old_key.did),
+        &format!("{}#root", old_key.did()),
         &[],
         vec![],
     )?;
     let new_sig = sign_cose_sign1(
         &payload,
         new_key,
-        &format!("{}#root", new_key.did),
+        &format!("{}#root", new_key.did()),
         &[],
         vec![],
     )?;
     Ok(KeySuccessionCert {
-        old_did: old_key.did.clone(),
-        new_did: new_key.did.clone(),
+        old_did: old_key.did().clone(),
+        new_did: new_key.did().clone(),
         issued_at,
         old_sig: Base64UrlUnpadded::encode_string(&old_sig),
         new_sig: Base64UrlUnpadded::encode_string(&new_sig),
@@ -1651,19 +2056,19 @@ pub fn verify_key_succession(cert: &KeySuccessionCert) -> Result<(), CoseError> 
     Ok(())
 }
 
-pub fn sign_well_known_descriptor(
+pub fn sign_well_known_descriptor<S: CoseSigner + ?Sized>(
     mut desc: WellKnownSendDescriptor,
-    signer: &Es256SigningKeyPair,
+    signer: &S,
 ) -> Result<WellKnownSendDescriptor, CoseError> {
     desc.schema = "sorane.delivery.wellknown.v1".into();
-    desc.did = signer.did.clone();
-    desc.key_hash = key_hash_from_did(&signer.did)?;
+    desc.did = signer.did().clone();
+    desc.key_hash = key_hash_from_did(signer.did())?;
     desc.proof = None;
     let payload = serde_json::to_vec(&desc).map_err(|e| CoseError::Manifest(e.to_string()))?;
     let sig = sign_cose_sign1(
         &payload,
         signer,
-        &format!("{}#root", signer.did),
+        &format!("{}#root", signer.did()),
         &[],
         vec![],
     )?;
@@ -1694,19 +2099,19 @@ pub fn verify_well_known_descriptor(desc: &WellKnownSendDescriptor) -> Result<()
     Ok(())
 }
 
-pub fn sign_matrix_binding(
+pub fn sign_matrix_binding<S: CoseSigner + ?Sized>(
     mut binding: MatrixEndpointBinding,
-    signer: &Es256SigningKeyPair,
+    signer: &S,
 ) -> Result<MatrixEndpointBinding, CoseError> {
     binding.schema = "dev.sorane.send.endpoint.v1".into();
-    binding.did = signer.did.clone();
-    binding.key_hash = key_hash_from_did(&signer.did)?;
+    binding.did = signer.did().clone();
+    binding.key_hash = key_hash_from_did(signer.did())?;
     binding.proof = None;
     let payload = serde_json::to_vec(&binding).map_err(|e| CoseError::Manifest(e.to_string()))?;
     let sig = sign_cose_sign1(
         &payload,
         signer,
-        &format!("{}#root", signer.did),
+        &format!("{}#root", signer.did()),
         &[],
         vec![],
     )?;
@@ -1740,19 +2145,19 @@ pub fn verify_matrix_binding(binding: &MatrixEndpointBinding) -> Result<(), Cose
     Ok(())
 }
 
-pub fn sign_contact_card(
+pub fn sign_contact_card<S: CoseSigner + ?Sized>(
     mut card: SignedContactCard,
-    signer: &Es256SigningKeyPair,
+    signer: &S,
 ) -> Result<SignedContactCard, CoseError> {
     card.schema = "sorane.delivery.contact.v1".into();
-    card.did = signer.did.clone();
-    card.key_hash = key_hash_from_did(&signer.did)?;
+    card.did = signer.did().clone();
+    card.key_hash = key_hash_from_did(signer.did())?;
     card.proof = None;
     let payload = serde_json::to_vec(&card).map_err(|e| CoseError::Manifest(e.to_string()))?;
     let sig = sign_cose_sign1(
         &payload,
         signer,
-        &format!("{}#root", signer.did),
+        &format!("{}#root", signer.did()),
         &[],
         vec![],
     )?;
@@ -2175,5 +2580,141 @@ mod tests {
             open_delivery_envelope_with_manifest(&cose_ok, &[&rec_xwing], &recipient.did, &opts)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ml_dsa_65_87_and_ml_kem_1024_roundtrip_succession_and_ts_cross_lang_parity() {
+        // 1. Cross-language keygen parity against @noble/post-quantum 0.7.1 (TypeScript)
+        let seed32 = [0x42u8; 32];
+        let kp65 = SigningKeyPair::from_ml_dsa_65_seed(seed32).unwrap();
+        let kp87 = SigningKeyPair::from_ml_dsa_87_seed(seed32).unwrap();
+        let PublicJwk::Akp { pub_key: pk65_b64, .. } = kp65.public_jwk() else {
+            panic!("expected AKP ML-DSA-65");
+        };
+        let PublicJwk::Akp { pub_key: pk87_b64, .. } = kp87.public_jwk() else {
+            panic!("expected AKP ML-DSA-87");
+        };
+        let pk65_bytes = Base64UrlUnpadded::decode_vec(pk65_b64).unwrap();
+        let pk87_bytes = Base64UrlUnpadded::decode_vec(pk87_b64).unwrap();
+        assert_eq!(pk65_bytes.len(), ML_DSA_65_PUBLIC_KEY_BYTES);
+        assert_eq!(pk87_bytes.len(), ML_DSA_87_PUBLIC_KEY_BYTES);
+        assert_eq!(
+            hex::encode(Sha256::digest(&pk65_bytes)),
+            "2f40048b7202cf1d33e0af88f0695e076d00fea5be3d201d667021afe09c23c1"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&pk87_bytes)),
+            "45a9a541defc3959ee916f5fa0a692dd5fb2141256e8ae59d700cf1fea16aafa"
+        );
+
+        let seed64: ml_kem::Seed = [0x24u8; 64].into();
+        let dk1024 = ml_kem_1024::DecapsulationKey::from_seed(seed64);
+        let ek1024_bytes = dk1024.encapsulation_key().to_bytes();
+        assert_eq!(ek1024_bytes.as_slice().len(), ML_KEM_1024_EK_LEN);
+        assert_eq!(
+            hex::encode(Sha256::digest(ek1024_bytes.as_slice())),
+            "e492b94ba50fc517f3f518b29ea7b9c150639d3c209b5a66c6b2e282d04715b2"
+        );
+
+        // 2. Relay JWK JSON roundtrip for ML-DSA-65 and ML-DSA-87
+        let jwk65_json = kp65.to_relay_signing_key_json().unwrap();
+        let loaded65 = SigningKeyPair::from_private_jwk_json(&jwk65_json).unwrap();
+        assert_eq!(loaded65.did(), kp65.did());
+        let jwk87_json = kp87.to_relay_signing_key_json().unwrap();
+        let loaded87 = SigningKeyPair::from_private_jwk_json(&jwk87_json).unwrap();
+        assert_eq!(loaded87.did(), kp87.did());
+
+        // 3. Heterogeneous ES256 -> ML-DSA-87 KeySuccessionCert
+        let old_es256 = Es256SigningKeyPair::generate().unwrap();
+        let cert = sign_key_succession(&old_es256, &kp87, 1_770_000_000).unwrap();
+        verify_key_succession(&cert).unwrap();
+
+        // 4. CNSA 2.0 end-to-end envelope: ML-DSA-87 signer + ML-KEM-1024 recipient (preferred over X-Wing/P-256)
+        let now = 1_770_000_000u64;
+        let rec_mlkem1024 = EncryptionPrivateKey::generate_ml_kem_1024("#enc-mlkem1024-1");
+        let rec_xwing = EncryptionPrivateKey::generate_xwing("#enc-xwing-1");
+        let rec_p256 = EncryptionPrivateKey::generate_p256("#enc-p256-1").unwrap();
+        let manifest = sign_manifest(
+            EndpointManifest {
+                schema: "sorane.delivery.manifest.v2".into(),
+                subject_did: kp87.did().clone(),
+                seq: 1,
+                updated_at: now,
+                expires_at: now + 3600,
+                encryption_keys: vec![
+                    send_types::ManifestEncryptionKey {
+                        id: rec_p256.id().into(),
+                        alg: rec_p256.alg_name().into(),
+                        status: Some(send_types::EncryptionKeyStatus::Active),
+                        decrypt_only_until: None,
+                        holder_label: None,
+                        role: None,
+                        public_key_jwk: rec_p256.public_jwk().clone(),
+                    },
+                    send_types::ManifestEncryptionKey {
+                        id: rec_xwing.id().into(),
+                        alg: rec_xwing.alg_name().into(),
+                        status: Some(send_types::EncryptionKeyStatus::Active),
+                        decrypt_only_until: None,
+                        holder_label: None,
+                        role: None,
+                        public_key_jwk: rec_xwing.public_jwk().clone(),
+                    },
+                    send_types::ManifestEncryptionKey {
+                        id: rec_mlkem1024.id().into(),
+                        alg: rec_mlkem1024.alg_name().into(),
+                        status: Some(send_types::EncryptionKeyStatus::Active),
+                        decrypt_only_until: None,
+                        holder_label: None,
+                        role: None,
+                        public_key_jwk: rec_mlkem1024.public_jwk().clone(),
+                    },
+                ],
+                signing_keys: vec![],
+                relays: vec![send_types::RelayEndpoint {
+                    priority: 1,
+                    url: "https://relay.example.invalid".into(),
+                    provider: "custom".into(),
+                }],
+                submission_policy: Some(send_types::SubmissionPolicy {
+                    require_pqc_encryption: Some(true),
+                    ..Default::default()
+                }),
+                successor: Some(cert),
+                proof: None,
+            },
+            &kp87,
+        )
+        .unwrap();
+        verify_signed_manifest(&manifest, now).unwrap();
+
+        let payload = DeliveryPayload {
+            kind: "document".into(),
+            filename: Some("cnsa2-doc-1.json".into()),
+            body: send_types::DeliveryBody::Inline {
+                bytes_b64: Base64UrlUnpadded::encode_string(br#"{"ok":true}"#),
+            },
+            call_id: None,
+            expires_at: Some(now + 3600),
+            act: None,
+        };
+        let (_id, cose) = seal_delivery_envelope(
+            &kp65,
+            &manifest,
+            "cnsa2-doc-1",
+            "application/json",
+            &payload,
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(has_only_pqc_recipient_wraps(&cose));
+
+        // ML-KEM-1024 opens it; X-Wing and P-256 must NOT open it (ML-KEM-1024 exclusive selection)
+        let opened = open_delivery_envelope(&cose, &[&rec_mlkem1024], kp87.did(), None, now).unwrap();
+        assert_eq!(opened.sender_did, *kp65.did());
+        assert_eq!(opened.payload.filename.as_deref(), Some("cnsa2-doc-1.json"));
+        assert!(open_delivery_envelope(&cose, &[&rec_xwing], kp87.did(), None, now).is_err());
+        assert!(open_delivery_envelope(&cose, &[&rec_p256], kp87.did(), None, now).is_err());
     }
 }

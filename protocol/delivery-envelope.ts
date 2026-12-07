@@ -25,11 +25,15 @@ import {
   COSE_ALG_ECDH_ES_HKDF_256,
   COSE_ALG_ES256,
   COSE_ALG_FN_DSA_512,
+  COSE_ALG_ML_KEM_1024,
   COSE_ALG_SLH_DSA_SHA2_128F,
   COSE_ALG_XWING,
   ENCRYPTION_ALG_ECDH_P256,
+  ENCRYPTION_ALG_ML_KEM_1024,
   ENCRYPTION_ALG_XWING,
   FN_DSA_512_SECRET_KEY_BYTES,
+  ML_KEM_1024_CIPHERTEXT_BYTES,
+  ML_KEM_1024_SECRET_KEY_BYTES,
   SIGNING_ALG_ES256,
   SIGNING_ALG_FN_DSA_512,
   SIGNING_ALG_SLH_DSA_SHA2_128F,
@@ -39,6 +43,7 @@ import {
   canonicalManifestPayloadBytes,
   canonicalPublicFnDsaJwk,
   canonicalPublicJwk,
+  canonicalPublicMlKem1024Jwk,
   canonicalPublicP256Jwk,
   canonicalPublicSlhDsaJwk,
   canonicalPublicXWingJwk,
@@ -57,6 +62,7 @@ import {
   type KeySuccessionCert,
   type ManifestEncryptionKey,
   type ManifestSigningKey,
+  type MlKem1024PublicJwk,
   type P256PublicJwk,
   type RelayEndpoint,
   type SlhDsaPublicJwk,
@@ -69,12 +75,19 @@ import {
   type VerifiedActor,
 } from './agent-delegation.js';
 import {
-  COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65, generateMlDsaKey, signMlDsa65,
-  type MlDsaPublicJwk, type MlDsaPrivateJwk,
+  COSE_ALG_ML_DSA_65,
+  COSE_ALG_ML_DSA_87,
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
+  generateMlDsaKey,
+  signMlDsa65,
+  signMlDsa87,
+  type MlDsaPublicJwk,
+  type MlDsaPrivateJwk,
 } from './ml-dsa.js';
-export { COSE_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_65 };
+export { COSE_ALG_ML_DSA_65, COSE_ALG_ML_DSA_87, SIGNING_ALG_ML_DSA_65, SIGNING_ALG_ML_DSA_87 };
 export type { MlDsaPublicJwk, MlDsaPrivateJwk };
-import { ml_kem768_x25519 } from './vendor/xwing.mjs';
+import { ml_kem768_x25519, ml_kem1024 } from './vendor/xwing.mjs';
 import {
   AEAD_ALG_AES_256_GCM,
   AEAD_BY_ALG_NAME,
@@ -89,6 +102,7 @@ import {
   KDF_BY_ALG_NAME,
   KDF_BY_COSE_ID,
   aeadAlgFamilies,
+  algorithmQuantumSecurityLevel,
   canMintState,
   canVerifyState,
   computeTaggedDigest,
@@ -114,9 +128,11 @@ export {
   COSE_ALG_ECDH_ES_HKDF_256,
   COSE_ALG_ES256,
   COSE_ALG_FN_DSA_512,
+  COSE_ALG_ML_KEM_1024,
   COSE_ALG_SLH_DSA_SHA2_128F,
   COSE_ALG_XWING,
   ENCRYPTION_ALG_ECDH_P256,
+  ENCRYPTION_ALG_ML_KEM_1024,
   ENCRYPTION_ALG_XWING,
   SIGNING_ALG_ES256,
   SIGNING_ALG_FN_DSA_512,
@@ -137,6 +153,7 @@ export type {
   KeySuccessionCert,
   ManifestEncryptionKey,
   ManifestSigningKey,
+  MlKem1024PublicJwk,
   P256PublicJwk,
   RelayEndpoint,
   SlhDsaPublicJwk,
@@ -162,6 +179,14 @@ export interface XWingJwk {
   kid?: string;
 }
 
+export interface MlKem1024Jwk {
+  kty: 'AKP';
+  alg: 'ML-KEM-1024';
+  pub: string;
+  priv?: string;
+  kid?: string;
+}
+
 export interface SlhDsaJwk {
   kty: 'AKP';
   alg: 'SLH-DSA-SHA2-128f';
@@ -178,15 +203,19 @@ export interface FnDsaJwk {
   kid?: string;
 }
 
-export type DeliveryPrivateJwk = P256Jwk | XWingJwk;
+export type DeliveryPrivateJwk = P256Jwk | XWingJwk | MlKem1024Jwk;
 export type DeliverySigningPublicJwk = P256PublicJwk | SlhDsaPublicJwk | FnDsaPublicJwk | MlDsaPublicJwk;
 export type DeliverySigningPrivateJwk = P256Jwk | SlhDsaJwk | FnDsaJwk | MlDsaPrivateJwk;
-export type DeliveryEncryptionAlg = typeof ENCRYPTION_ALG_XWING | typeof ENCRYPTION_ALG_ECDH_P256;
+export type DeliveryEncryptionAlg =
+  | typeof ENCRYPTION_ALG_ML_KEM_1024
+  | typeof ENCRYPTION_ALG_XWING
+  | typeof ENCRYPTION_ALG_ECDH_P256;
 export type DeliverySigningAlg =
   | typeof SIGNING_ALG_ES256
   | typeof SIGNING_ALG_SLH_DSA_SHA2_128F
   | typeof SIGNING_ALG_FN_DSA_512
-  | typeof SIGNING_ALG_ML_DSA_65;
+  | typeof SIGNING_ALG_ML_DSA_65
+  | typeof SIGNING_ALG_ML_DSA_87;
 
 export interface DeliveryEnvelopeContext {
   senderDid: string;
@@ -264,8 +293,8 @@ export async function generateSigningKeyPair(
       privateJwk: { ...publicJwk, priv },
     };
   }
-  if (alg === SIGNING_ALG_ML_DSA_65) {
-    const pair = await generateMlDsaKey();
+  if (alg === SIGNING_ALG_ML_DSA_65 || alg === SIGNING_ALG_ML_DSA_87) {
+    const pair = await generateMlDsaKey(alg);
     return { ...pair, alg, did: didJwkFromPublicJwk(pair.publicJwk) };
   }
   if (alg === SIGNING_ALG_FN_DSA_512) {
@@ -293,6 +322,23 @@ export async function generateEncryptionKeyPair(
   publicJwk: DeliveryPublicJwk;
   privateJwk: DeliveryPrivateJwk;
 }> {
+  if (alg === ENCRYPTION_ALG_ML_KEM_1024) {
+    const seed = crypto.getRandomValues(new Uint8Array(ML_KEM_1024_SECRET_KEY_BYTES));
+    const pair = ml_kem1024.keygen(seed);
+    try {
+      const pub = base64UrlEncode(pair.publicKey);
+      const priv = base64UrlEncode(seed);
+      return {
+        id,
+        alg: ENCRYPTION_ALG_ML_KEM_1024,
+        publicJwk: { kty: 'AKP', alg: ENCRYPTION_ALG_ML_KEM_1024, pub, kid: id },
+        privateJwk: { kty: 'AKP', alg: ENCRYPTION_ALG_ML_KEM_1024, pub, priv, kid: id },
+      };
+    } finally {
+      seed.fill(0);
+      pair.secretKey.fill(0);
+    }
+  }
   if (alg === ENCRYPTION_ALG_XWING) {
     const pair = ml_kem768_x25519.keygen();
     const pub = base64UrlEncode(pair.publicKey);
@@ -371,6 +417,13 @@ const COSE_SIGN1_SIGNERS: CoseSign1Signer[] = [
       return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65 && typeof jwk.priv === 'string';
     },
     sign: (key, message) => signMlDsa65(message, key as MlDsaPrivateJwk),
+  },
+  {
+    coseAlgId: COSE_ALG_ML_DSA_87,
+    matchesPrivateKey(jwk): jwk is MlDsaPrivateJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_87 && typeof jwk.priv === 'string';
+    },
+    sign: (key, message) => signMlDsa87(message, key as MlDsaPrivateJwk),
   },
   {
     coseAlgId: COSE_ALG_FN_DSA_512,
@@ -468,11 +521,13 @@ export async function createSignedManifest(input: {
       ...(k.decrypt_only_until !== undefined ? { decrypt_only_until: k.decrypt_only_until } : {}),
       ...(k.holder_label !== undefined ? { holder_label: k.holder_label } : {}),
       ...(k.role !== undefined ? { role: k.role } : {}),
-      publicKeyJwk: k.alg === ENCRYPTION_ALG_XWING
-        ? canonicalPublicXWingJwk(k.publicKeyJwk)
-        : k.alg === ENCRYPTION_ALG_ECDH_P256
-          ? canonicalPublicP256Jwk(k.publicKeyJwk)
-          : k.publicKeyJwk,
+      publicKeyJwk: k.alg === ENCRYPTION_ALG_ML_KEM_1024
+        ? canonicalPublicMlKem1024Jwk(k.publicKeyJwk)
+        : k.alg === ENCRYPTION_ALG_XWING
+          ? canonicalPublicXWingJwk(k.publicKeyJwk)
+          : k.alg === ENCRYPTION_ALG_ECDH_P256
+            ? canonicalPublicP256Jwk(k.publicKeyJwk)
+            : k.publicKeyJwk,
     })),
     ...(input.signingKeys?.length
       ? {
@@ -589,6 +644,47 @@ interface KemProvider {
 
 const KEM_PROVIDERS: KemProvider[] = [
   {
+    algName: ENCRYPTION_ALG_ML_KEM_1024,
+    coseAlgId: COSE_ALG_ML_KEM_1024,
+    priority: 110,
+    matchesPrivateKey(jwk): jwk is MlKem1024Jwk {
+      return jwk.kty === 'AKP' && jwk.alg === ENCRYPTION_ALG_ML_KEM_1024 && typeof jwk.priv === 'string' && jwk.priv.length > 0;
+    },
+    async encapsulate(recipientPublicJwk, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
+      const canonical = canonicalPublicMlKem1024Jwk(recipientPublicJwk);
+      const pubBytes = base64UrlDecode(canonical.pub);
+      const { cipherText, sharedSecret } = ml_kem1024.encapsulate(pubBytes);
+      const kekRaw = await deriveRawKekFromSharedSecret(sharedSecret, recipProtectedBytes, kdfAlg);
+      return {
+        kekRaw,
+        unprotectedKeyHeader: cipherText,
+      };
+    },
+    async decapsulate(recipientPrivateJwk, recipUnprotected, recipProtectedBytes, kdfAlg = KDF_ALG_HKDF_SHA256) {
+      if (recipientPrivateJwk.kty !== 'AKP' || recipientPrivateJwk.alg !== ENCRYPTION_ALG_ML_KEM_1024 || !recipientPrivateJwk.priv) {
+        throw new Error('Private key is not an ML-KEM-1024 AKP key');
+      }
+      const seedBytes = base64UrlDecode(recipientPrivateJwk.priv);
+      if (seedBytes.length !== ML_KEM_1024_SECRET_KEY_BYTES) {
+        seedBytes.fill(0);
+        throw new Error('Invalid ML-KEM-1024 private key seed length');
+      }
+      const cipherText = recipUnprotected.get(-1);
+      if (!(cipherText instanceof Uint8Array) || cipherText.length !== ML_KEM_1024_CIPHERTEXT_BYTES) {
+        seedBytes.fill(0);
+        throw new Error('Missing or invalid ML-KEM-1024 ciphertext');
+      }
+      const pair = ml_kem1024.keygen(seedBytes);
+      try {
+        const sharedSecret = ml_kem1024.decapsulate(cipherText, pair.secretKey);
+        return deriveRawKekFromSharedSecret(sharedSecret, recipProtectedBytes, kdfAlg);
+      } finally {
+        seedBytes.fill(0);
+        pair.secretKey.fill(0);
+      }
+    },
+  },
+  {
     algName: ENCRYPTION_ALG_XWING,
     coseAlgId: COSE_ALG_XWING,
     priority: 100,
@@ -681,10 +777,15 @@ const KEM_BY_COSE_ALG = new Map<number, KemProvider>(
   KEM_PROVIDERS.map((p) => [p.coseAlgId, p]),
 );
 
+function isPqcCoseKemAlg(coseAlgId: unknown): boolean {
+  return coseAlgId === COSE_ALG_XWING || coseAlgId === COSE_ALG_ML_KEM_1024;
+}
+
 function signingAlgOfPrivateJwk(jwk: DeliverySigningPrivateJwk): DeliverySigningAlg {
   if (jwk.kty === 'EC' && jwk.crv === 'P-256') return SIGNING_ALG_ES256;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_128F) return SIGNING_ALG_SLH_DSA_SHA2_128F;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_65) return SIGNING_ALG_ML_DSA_65;
+  if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_ML_DSA_87) return SIGNING_ALG_ML_DSA_87;
   if (jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_FN_DSA_512) return SIGNING_ALG_FN_DSA_512;
   throw new Error('Unsupported signing private key JWK');
 }
@@ -706,8 +807,14 @@ function selectRecipientKem(
     const provider = KEM_BY_ALG_NAME.get(keyEntry.alg);
     if (!provider || keyEntry.status === 'retiring'
       || (allowedRoles !== undefined && (typeof keyEntry.role !== 'string' || !allowedRoles.includes(keyEntry.role)))
-      || (pqcRequired && provider.coseAlgId !== COSE_ALG_XWING)
-      || (agilityPolicy && !canMintState(effectiveLifecycleState(agilityPolicy, kemAlgFamilies(provider.algName))))) {
+      || (pqcRequired && !isPqcCoseKemAlg(provider.coseAlgId))
+      || (agilityPolicy && !canMintState(
+        effectiveLifecycleState(
+          agilityPolicy,
+          kemAlgFamilies(provider.algName),
+          algorithmQuantumSecurityLevel(provider.algName),
+        ),
+      ))) {
       return [];
     }
     return [{ keyEntry, provider }];
@@ -751,14 +858,28 @@ export async function sealDeliveryEnvelope(input: {
 
   const policy = input.agilityPolicy ?? DEFAULT_AGILITY_POLICY;
   const signingAlg = signingAlgOfPrivateJwk(input.senderPrivateJwk);
-  if (input.agilityPolicy && !canMintState(effectiveLifecycleState(policy, signingAlgFamilies(signingAlg)))) {
+  if (
+    input.agilityPolicy
+    && !canMintState(
+      effectiveLifecycleState(
+        policy,
+        signingAlgFamilies(signingAlg),
+        algorithmQuantumSecurityLevel(signingAlg),
+      ),
+    )
+  ) {
     throw new Error(`Signing algorithm ${signingAlg} is not permitted for minting under active agility policy`);
   }
 
   const candidateAeads: readonly AeadAlgName[] = input.recipientManifest.crypto_capabilities?.aead?.length
     ? input.recipientManifest.crypto_capabilities.aead
     : [AEAD_ALG_AES_256_GCM];
-  const chosenAeadAlg = selectBestAlgorithmByPolicy(policy, candidateAeads, aeadAlgFamilies);
+  const chosenAeadAlg = selectBestAlgorithmByPolicy(
+    policy,
+    candidateAeads,
+    aeadAlgFamilies,
+    algorithmQuantumSecurityLevel,
+  );
   if (!chosenAeadAlg) {
     throw new Error('No permitted AEAD algorithm found in recipient manifest capabilities');
   }
@@ -770,7 +891,12 @@ export async function sealDeliveryEnvelope(input: {
   const candidateKdfs: readonly KdfAlgName[] = input.recipientManifest.crypto_capabilities?.kdf?.length
     ? input.recipientManifest.crypto_capabilities.kdf
     : [KDF_ALG_HKDF_SHA256];
-  const chosenKdfAlg = selectBestAlgorithmByPolicy(policy, candidateKdfs, kdfAlgFamilies);
+  const chosenKdfAlg = selectBestAlgorithmByPolicy(
+    policy,
+    candidateKdfs,
+    kdfAlgFamilies,
+    algorithmQuantumSecurityLevel,
+  );
   if (!chosenKdfAlg) {
     throw new Error('No permitted KDF algorithm found in recipient manifest capabilities');
   }
@@ -884,7 +1010,7 @@ function usesOnlyPqcWraps(recipients: unknown[]): boolean {
   return recipients.length > 0 && recipients.every((entry) => {
     if (!Array.isArray(entry) || entry.length !== 3 || !(entry[0] instanceof Uint8Array)) return false;
     const header = decodeCborExact(entry[0]).value;
-    return header instanceof Map && header.get(1) === COSE_ALG_XWING;
+    return header instanceof Map && isPqcCoseKemAlg(header.get(1));
   });
 }
 

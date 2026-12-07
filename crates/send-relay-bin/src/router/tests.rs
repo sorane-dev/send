@@ -4,8 +4,8 @@ use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
 use send_crypto::cose::{
-    EncryptionPrivateKey, open_delivery_envelope, seal_delivery_envelope, sign_cose_sign1,
-    sign_key_succession, sign_manifest,
+    EncryptionPrivateKey, Es256SigningKeyPair, open_delivery_envelope, seal_delivery_envelope,
+    sign_cose_sign1, sign_key_succession, sign_manifest,
 };
 use send_types::{DeliveryBody, DeliveryPayload, ManifestEncryptionKey, RelayEndpoint};
 use tower::ServiceExt;
@@ -140,7 +140,7 @@ async fn auth_headers(app: &Router, kp: &Es256SigningKeyPair) -> Vec<(&'static s
 #[tokio::test]
 async fn full_relay_e2e_sqlite_binary_cose_receipts_ssrf_and_presign() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -411,7 +411,7 @@ async fn full_relay_e2e_sqlite_binary_cose_receipts_ssrf_and_presign() {
 #[tokio::test]
 async fn profile_a_b_d_aliases_blind_oid4vp_and_threads() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -672,7 +672,7 @@ async fn profile_a_b_d_aliases_blind_oid4vp_and_threads() {
 #[tokio::test]
 async fn phase4_ws_token_rejection_sub_cap_and_oid4vp_push_gate() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -926,7 +926,7 @@ async fn spawn_mock_s3_server() -> String {
 async fn phase4_multipart_fallback_blob_and_webhook_dispatch() {
     let s3_endpoint = spawn_mock_s3_server().await;
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -1130,7 +1130,7 @@ async fn profile_e_agent_delegation_scopes_revocation_and_receipts() {
     use send_types::{ActorType, DelegationConstraints, DelegationScope, ManifestSigningKey};
 
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -1623,7 +1623,7 @@ async fn openapi_multipart_routes_and_storage_buckets_root_only_enforcement() {
 
     let s3_endpoint = spawn_mock_s3_server().await;
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -1920,10 +1920,10 @@ async fn kv_stateless_replicas_threads_blob_delete_maintenance_and_tee_attestati
     let kv = Arc::new(MemoryKvBackend::new());
     let obj = Arc::new(MemoryObjectStore::new());
     let store = Arc::new(KvRelayStore::new(kv, Some(obj)));
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
-    let issuer_did = relay_key.did.as_str().to_owned();
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
+    let issuer_did = relay_key.did().as_str().to_owned();
 
-    let mk_app = |store: Arc<dyn RelayStore>, relay_key: Arc<Es256SigningKeyPair>| {
+    let mk_app = |store: Arc<dyn RelayStore>, relay_key: Arc<SigningKeyPair>| {
         let state = AppState {
             store,
             stream_hub: StreamHub::new(),
@@ -2383,7 +2383,7 @@ async fn sd_jwt_presentation_and_oid4vp_push_policy_enforcement() {
 
     // Full HTTP /submit OID4VP push policy enforcement
     let store = Arc::new(send_relay_core::store::MemoryRelayStore::new());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let state = AppState {
         store: store.clone(),
         stream_hub: StreamHub::new(),
@@ -2577,7 +2577,7 @@ async fn manifest_succession_oidc_and_vc_attested_alias_lifecycle() {
     let state = AppState {
         store: store.clone(),
         stream_hub: StreamHub::new(),
-        relay_key: Arc::new(Es256SigningKeyPair::generate().unwrap()),
+        relay_key: Arc::new(SigningKeyPair::generate_es256().unwrap()),
         s3_presign: None,
         max_blob_bytes_per_key: 1024 * 1024,
         relay_public_url: relay_url.clone(),
@@ -2978,7 +2978,7 @@ async fn storage_buckets_crud_threads_security_and_helpers() {
     let state = AppState {
         store,
         stream_hub: StreamHub::new(),
-        relay_key: Arc::new(Es256SigningKeyPair::generate().unwrap()),
+        relay_key: Arc::new(SigningKeyPair::generate_es256().unwrap()),
         s3_presign: None,
         max_blob_bytes_per_key: 1024 * 1024,
         relay_public_url: "https://relay.example.jp/api/delivery/v1".into(),
@@ -3332,7 +3332,7 @@ async fn cors_preflight_client_ip_rate_limit_attestation_and_maintenance() {
 
     // 2. Maintenance not configured (503) & attestation disabled (404) & receipt-issuer (200)
     let store_plain = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let app_plain = build_router(AppState {
         store: store_plain,
         stream_hub: StreamHub::new(),
@@ -3579,7 +3579,7 @@ async fn cors_preflight_client_ip_rate_limit_attestation_and_maintenance() {
 #[tokio::test]
 async fn manifest_succession_edge_cases_alias_migration_and_overwrite_blocking() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let app = build_router(AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -4055,7 +4055,7 @@ async fn sd_jwt_oid4vp_push_policy_vc_alias_and_oidc_accounts() {
         vec![issuer.public_jwk.clone()],
     );
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let app = build_router_with_options(
         AppState {
             store: store.clone(),
@@ -4540,7 +4540,7 @@ async fn sd_jwt_oid4vp_push_policy_vc_alias_and_oidc_accounts() {
 #[tokio::test]
 async fn aliases_blind_tenant_auth_inline_manifest_and_delete() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let mut tenant_tokens = HashMap::new();
     tenant_tokens.insert("tenant-alpha".into(), "alpha-secret-token".into());
     tenant_tokens.insert("tenant-beta".into(), "beta-secret-token".into());
@@ -4812,7 +4812,7 @@ async fn root_session_token(app: &Router, kp: &Es256SigningKeyPair) -> String {
 #[tokio::test]
 async fn storage_buckets_full_crud_and_s3_resolution() {
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let app = build_router_with_options(
         AppState {
             store: store.clone(),
@@ -5235,7 +5235,7 @@ async fn multipart_and_fallback_blob_error_paths_and_s3_cleanup() {
     });
 
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let app = build_router(AppState {
         store,
         stream_hub: StreamHub::new(),
@@ -5622,7 +5622,7 @@ async fn submit_inbox_ack_notifications_ephemeral_sse_and_ws_scope_denial() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let stream_hub = StreamHub::new();
     let app = build_router(AppState {
         store,
@@ -6215,7 +6215,7 @@ async fn delegated_live_scope_reintersection_auth_session_and_threads_errors() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
-    let relay_key = Arc::new(Es256SigningKeyPair::generate().unwrap());
+    let relay_key = Arc::new(SigningKeyPair::generate_es256().unwrap());
     let stream_hub = StreamHub::new();
     let app = build_router(AppState {
         store,

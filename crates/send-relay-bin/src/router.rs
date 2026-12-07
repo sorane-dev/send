@@ -15,7 +15,7 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use send_crypto::cose::{
-    Es256SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_es256_jwk,
+    CoseSigner, SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_es256_jwk,
     verify_key_succession, verify_signed_manifest,
 };
 use send_crypto::delegation::{compute_effective_scopes, verify_delegation_credential};
@@ -67,7 +67,7 @@ const MAX_LOCAL_RATE_LIMIT_BUCKETS: usize = 50_000;
 pub struct AppState {
     pub store: Arc<dyn RelayStore>,
     pub stream_hub: StreamHub,
-    pub relay_key: Arc<Es256SigningKeyPair>,
+    pub relay_key: Arc<SigningKeyPair>,
     pub s3_presign: Option<S3PresignConfig>,
     pub max_blob_bytes_per_key: u64,
     pub relay_public_url: String,
@@ -505,7 +505,7 @@ async fn healthz(Extension(opts): Extension<Arc<RouterOptions>>) -> impl IntoRes
 }
 
 async fn get_receipt_issuer(State(state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({ "issuer": state.relay_key.did }))
+    Json(serde_json::json!({ "issuer": state.relay_key.did() }))
 }
 
 #[derive(Deserialize)]
@@ -532,7 +532,7 @@ async fn get_attestation(
         return err_json(StatusCode::BAD_REQUEST, "invalid_attestation_nonce");
     }
     match provider
-        .attest(state.relay_key.did.as_str(), nonce, ms)
+        .attest(state.relay_key.did().as_str(), nonce, ms)
         .await
     {
         Ok(report) => Json(report).into_response(),
@@ -3542,7 +3542,7 @@ async fn post_submit(
         let Ok(vc) = issue_receipt_credential(
             "SubmissionReceiptCredential",
             subject,
-            &state.relay_key,
+            state.relay_key.as_ref(),
             &now_iso(ms),
             None,
         ) else {
@@ -3778,7 +3778,7 @@ async fn post_inbox_ack(
         let Ok(vc) = issue_receipt_credential(
             "RelayDeliveryReceiptCredential",
             subject,
-            &state.relay_key,
+            state.relay_key.as_ref(),
             &now_iso(ms),
             None,
         ) else {

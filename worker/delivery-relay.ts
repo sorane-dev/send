@@ -114,6 +114,13 @@ import {
   type SubmissionReceiptSubject,
 } from '../protocol/delivery-receipt.js';
 import {
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
+  canonicalPublicMlDsaJwk,
+  type MlDsaPrivateJwk,
+  type MlDsaPublicJwk,
+} from '../protocol/ml-dsa.js';
+import {
   dispatchZeroKnowledgeNotifications,
   NotificationStreamHub,
   type NotificationChannel,
@@ -1067,8 +1074,8 @@ export function createMemoryReceiptStore(): DeliveryReceiptStore {
 
 export interface RelaySigningKeyPair {
   did: string;
-  publicJwk: P256PublicJwk;
-  privateJwk: ReceiptSigningPrivateJwk;
+  publicJwk: P256PublicJwk | MlDsaPublicJwk;
+  privateJwk: ReceiptSigningPrivateJwk | MlDsaPrivateJwk;
 }
 
 const defaultBlobStore = createMemoryBlobStore();
@@ -1198,7 +1205,24 @@ export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | und
   const decoded = trimmed.startsWith('{')
     ? trimmed
     : new TextDecoder().decode(base64UrlDecodeBytes(trimmed));
-  const parsed = JSON.parse(decoded) as Record<string, unknown>;
+  const rawParsed = JSON.parse(decoded) as Record<string, unknown>;
+  const parsed = (rawParsed.privateJwk && typeof rawParsed.privateJwk === 'object'
+    ? rawParsed.privateJwk
+    : rawParsed) as Record<string, unknown>;
+  if (
+    parsed.kty === 'AKP'
+    && (parsed.alg === SIGNING_ALG_ML_DSA_65 || parsed.alg === SIGNING_ALG_ML_DSA_87)
+    && typeof parsed.pub === 'string'
+    && typeof parsed.priv === 'string'
+  ) {
+    const publicJwk = canonicalPublicMlDsaJwk(parsed);
+    const seedBytes = base64UrlDecodeBytes(parsed.priv);
+    if (seedBytes.length !== 32) {
+      throw new Error(`RELAY_SIGNING_KEY_JWK ${publicJwk.alg} priv must be a 32-byte FIPS 204 seed`);
+    }
+    const privateJwk: MlDsaPrivateJwk = { ...publicJwk, priv: parsed.priv };
+    return { did: didJwkFromPublicJwk(publicJwk), publicJwk, privateJwk };
+  }
   if (
     parsed.kty !== 'EC'
     || parsed.crv !== 'P-256'
@@ -1206,7 +1230,7 @@ export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | und
     || typeof parsed.y !== 'string'
     || typeof parsed.d !== 'string'
   ) {
-    throw new Error('RELAY_SIGNING_KEY_JWK must be a P-256 private JWK with x, y, and d');
+    throw new Error('RELAY_SIGNING_KEY_JWK must be a P-256 private JWK or an ML-DSA-65/ML-DSA-87 AKP private JWK');
   }
   const publicJwk: P256PublicJwk = { kty: 'EC', crv: 'P-256', x: parsed.x, y: parsed.y };
   const privateJwk: ReceiptSigningPrivateJwk = { ...publicJwk, d: parsed.d };

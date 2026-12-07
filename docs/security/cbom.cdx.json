@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:1b7e2d95-c1d8-520f-8711-cff09bda3ce7",
+  "serialNumber": "urn:uuid:f8b41d74-f5d1-58d6-ab83-a3b98bc39b95",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -494,7 +494,7 @@
             "keyderive"
           ],
           "classicalSecurityLevel": 256,
-          "nistQuantumSecurityLevel": 5
+          "nistQuantumSecurityLevel": 2
         }
       },
       "evidence": {
@@ -548,7 +548,7 @@
             "keyderive"
           ],
           "classicalSecurityLevel": 256,
-          "nistQuantumSecurityLevel": 5
+          "nistQuantumSecurityLevel": 2
         }
       },
       "evidence": {
@@ -584,6 +584,114 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:hkdf-sha384",
+      "name": "HKDF-SHA384",
+      "description": "RFC 5869 / NSA CNSA 2.0 HKDF with SHA-384 (COSE KDF ID 4) for CNSA 2.0 KEK derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "384",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "KDF_ALG_HKDF_SHA384"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "KdfAlg::HkdfSha384"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-5869, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-kdf"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:hkdf-sha512",
+      "name": "HKDF-SHA512",
+      "description": "RFC 5869 / NSA CNSA 2.0 HKDF with SHA-512 (COSE KDF ID 5) for CNSA 2.0 KEK derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kdf",
+          "parameterSetIdentifier": "512",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "KDF_ALG_HKDF_SHA512"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "KdfAlg::HkdfSha512"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "RFC-5869, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-kdf"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:hmac-sha256",
       "name": "HMAC-SHA256",
       "description": "RFC 2104 HMAC with SHA-256. Used for AWS SigV4 request/URL signing, CloudEvents webhook HMAC signatures, and tenant-peppered blind person alias derivation.",
@@ -600,7 +708,7 @@
             "verify"
           ],
           "classicalSecurityLevel": 256,
-          "nistQuantumSecurityLevel": 5
+          "nistQuantumSecurityLevel": 2
         }
       },
       "evidence": {
@@ -698,7 +806,7 @@
       "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:ml-dsa-65",
       "name": "ML-DSA-65",
-      "description": "FIPS 204 Module-Lattice-Based Digital Signature Standard with RFC 9964 seed and COSE encoding.",
+      "description": "FIPS 204 Module-Lattice-Based Digital Signature Standard (Category 3) with RFC 9964 seed and COSE encoding (-49). Supported in both TypeScript and Rust.",
       "cryptoProperties": {
         "assetType": "algorithm",
         "oid": "2.16.840.1.101.3.4.3.18",
@@ -712,6 +820,7 @@
             "sign",
             "verify"
           ],
+          "classicalSecurityLevel": 192,
           "nistQuantumSecurityLevel": 3
         }
       },
@@ -724,6 +833,10 @@
           {
             "location": "protocol/vendor/ml-dsa.mjs",
             "symbol": "ml_dsa65"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "SigningKeyPair::MlDsa65"
           }
         ]
       },
@@ -739,6 +852,148 @@
         {
           "name": "send:pqc-category",
           "value": "pqc-signature"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ml-dsa-87",
+      "name": "ML-DSA-87",
+      "description": "FIPS 204 / NSA CNSA 2.0 Module-Lattice-Based Digital Signature Standard (Category 5) with RFC 9964 32-byte seed and COSE encoding (-50). Supported in TypeScript, Cloudflare Worker relay, and Rust.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.19",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "87",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/ml-dsa.ts",
+            "symbol": "COSE_ALG_ML_DSA_87"
+          },
+          {
+            "location": "protocol/vendor/ml-dsa.mjs",
+            "symbol": "ml_dsa87"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "SigningKeyPair::MlDsa87"
+          },
+          {
+            "location": "worker/delivery-relay.ts",
+            "symbol": "parseRelaySigningKeyEnv"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-50"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-204, RFC 9964, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:ml-kem-1024",
+      "name": "ML-KEM-1024",
+      "description": "NIST FIPS 203 / NSA CNSA 2.0 Module-Lattice Key Encapsulation Mechanism (parameter set 1024, Category 5, COSE alg -65542). Preferred over X-Wing when present in recipient manifest.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.4.3",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "parameterSetIdentifier": "1024",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "ENCRYPTION_ALG_ML_KEM_1024"
+          },
+          {
+            "location": "protocol/vendor/xwing.mjs",
+            "symbol": "ml_kem1024"
+          },
+          {
+            "location": "crates/send-crypto/src/cose.rs",
+            "symbol": "MlKem1024"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65542"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-203, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-kem"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
         }
       ]
     },
@@ -1033,7 +1288,7 @@
             "keyderive"
           ],
           "classicalSecurityLevel": 256,
-          "nistQuantumSecurityLevel": 5
+          "nistQuantumSecurityLevel": 2
         }
       },
       "evidence": {
@@ -1217,6 +1472,116 @@
         {
           "name": "send:pqc-category",
           "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:sha-384",
+      "name": "SHA-384",
+      "description": "NIST FIPS 180-4 / NSA CNSA 2.0 SHA-384 hash function for CNSA 2.0 TaggedDigest and HKDF-SHA384 key derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.2",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "384",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "HASH_ALG_SHA384"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "HashAlg::Sha384"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "FIPS-180-4, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "full"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:sha-512",
+      "name": "SHA-512",
+      "description": "NIST FIPS 180-4 / NSA CNSA 2.0 SHA-512 hash function for CNSA 2.0 TaggedDigest and HKDF-SHA512 key derivation.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.2.3",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "512",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/crypto-agility.ts",
+            "symbol": "HASH_ALG_SHA512"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "HashAlg::Sha512"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:standard",
+          "value": "FIPS-180-4, CNSA-2.0"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "quantum-safe-hash"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:cnsa2-approved",
+          "value": "true"
         },
         {
           "name": "send:rust-parity",
@@ -1544,8 +1909,8 @@
     {
       "type": "cryptographic-asset",
       "bom-ref": "crypto:material:relay-receipt-issuer-key",
-      "name": "Relay Receipt Issuer Signing Key (ES256)",
-      "description": "Relay-managed ES256 private key persisted in Cloudflare Durable Object / SQLite storage for issuing SubmissionReceiptCredential and RelayDeliveryReceiptCredential.",
+      "name": "Relay Receipt Issuer Signing Key (ES256 / ML-DSA-65 / ML-DSA-87)",
+      "description": "Relay-managed signing private key (ES256, ML-DSA-65, or CNSA 2.0 ML-DSA-87) persisted in Cloudflare Durable Object / SQLite storage or injected via RELAY_SIGNING_KEY_JWK for issuing SubmissionReceiptCredential and RelayDeliveryReceiptCredential.",
       "cryptoProperties": {
         "assetType": "related-crypto-material",
         "relatedCryptoMaterialProperties": {
@@ -2152,7 +2517,7 @@
       "bom-ref": "vendor:noble-ml-dsa",
       "group": "noble",
       "name": "noble-post-quantum-ml-dsa-bundle",
-      "version": "vendored-sha256-1a6b648600d8",
+      "version": "vendored-sha256-fa27db0f80fa",
       "description": "Vendored ESM bundle of @noble/post-quantum 0.7.1, ML-DSA-65 (FIPS 204)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2164,7 +2529,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "1a6b648600d85167f4dec5cfe09bc697c3aa7c77998e13ff81a12bf298c301ef"
+          "content": "fa27db0f80fad21db58dd34f9227e02a9e7d53f855ea0b745255937f03a7d529"
         }
       ],
       "externalReferences": [
@@ -2260,7 +2625,7 @@
       "bom-ref": "vendor:noble-xwing",
       "group": "noble",
       "name": "noble-post-quantum-xwing-bundle",
-      "version": "vendored-sha256-d2f8d6f0e049",
+      "version": "vendored-sha256-9126b5ec5a84",
       "description": "Vendored ESM bundle of @noble/post-quantum (ML-KEM-768 + X-Wing hybrid) and @noble/curves (X25519)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2272,7 +2637,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "d2f8d6f0e0490861174abc57f6fbde46668f114bce70eff0fe06500ff8b5c5ab"
+          "content": "9126b5ec5a840d9c3f7ded49e74e53524d064968810f9142443e1d271191d72b"
         }
       ],
       "externalReferences": [
@@ -2359,11 +2724,17 @@
         "crypto:alg:ecdsa-p256-sha256",
         "crypto:alg:fn-dsa-512",
         "crypto:alg:hkdf-sha256",
+        "crypto:alg:hkdf-sha384",
+        "crypto:alg:hkdf-sha512",
         "crypto:alg:hmac-sha256",
         "crypto:alg:ml-dsa-65",
+        "crypto:alg:ml-dsa-87",
+        "crypto:alg:ml-kem-1024",
         "crypto:alg:os-csprng",
         "crypto:alg:pbkdf2-hmac-sha256",
         "crypto:alg:sha-256",
+        "crypto:alg:sha-384",
+        "crypto:alg:sha-512",
         "crypto:alg:slh-dsa-sha2-128f",
         "crypto:alg:x-wing",
         "crypto:material:cek-and-blob-key",
@@ -2386,6 +2757,8 @@
       "dependsOn": [
         "crypto:alg:ecdsa-p256-sha256",
         "crypto:alg:hmac-sha256",
+        "crypto:alg:ml-dsa-65",
+        "crypto:alg:ml-dsa-87",
         "crypto:alg:os-csprng",
         "crypto:alg:rsassa-pkcs1v15-sha256",
         "crypto:alg:sha-1-websocket-rfc6455",
@@ -2426,10 +2799,17 @@
         "crypto:alg:ecdh-es-p256",
         "crypto:alg:ecdsa-p256-sha256",
         "crypto:alg:hkdf-sha256",
+        "crypto:alg:hkdf-sha384",
+        "crypto:alg:hkdf-sha512",
         "crypto:alg:hmac-sha256",
+        "crypto:alg:ml-dsa-65",
+        "crypto:alg:ml-dsa-87",
+        "crypto:alg:ml-kem-1024",
         "crypto:alg:ml-kem-768",
         "crypto:alg:os-csprng",
         "crypto:alg:sha-256",
+        "crypto:alg:sha-384",
+        "crypto:alg:sha-512",
         "crypto:alg:sha3-256",
         "crypto:alg:x-wing",
         "crypto:alg:x25519",
@@ -2486,7 +2866,8 @@
     {
       "ref": "vendor:noble-ml-dsa",
       "provides": [
-        "crypto:alg:ml-dsa-65"
+        "crypto:alg:ml-dsa-65",
+        "crypto:alg:ml-dsa-87"
       ]
     },
     {
@@ -2498,6 +2879,7 @@
     {
       "ref": "vendor:noble-xwing",
       "provides": [
+        "crypto:alg:ml-kem-1024",
         "crypto:alg:ml-kem-768",
         "crypto:alg:sha3-256",
         "crypto:alg:x-wing",
