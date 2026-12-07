@@ -23,9 +23,11 @@ The generator writes CycloneDX 1.6 SBOM (`sbom.cdx.json`), CBOM
 (`bom.cdx.json`) under `bom-out/`. It inventories npm and Cargo dependencies,
 vendored cryptographic bundles, pinned container images, algorithms, protocols,
 and key classes. The checked-in [CBOM](cbom.cdx.json) is compared against
-generated output in CI. Run `npm run bom:update-cbom` when an intentional
-cryptographic inventory change requires updating it. Review the diff and run
-the BOM checks again.
+generated output in CI, and `npm run bom:check` also enforces source-coverage
+drift detection (`checkCbomSourceCoverage`) so any new first-party source file
+importing or implementing cryptography must be registered in the CBOM. Run
+`npm run bom:update-cbom` when an intentional cryptographic inventory change
+requires updating it. Review the diff and run the BOM checks again.
 
 ## Verify release artifacts
 

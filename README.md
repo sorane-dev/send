@@ -21,14 +21,18 @@ self-certifying `did:jwk` identifiers and signed `EndpointManifest` documents:
 - **COSE Sign-then-Encrypt envelopes**: every payload is signed (`COSE_Sign1`)
   and encrypted (`COSE_Encrypt`) with external AAD binding the recipient DID,
   document ID, and metadata.
-- **Post-quantum-first key selection**: `X-Wing` (ML-KEM-768 + X25519) is the
-  preferred KEM (wrapped exclusively when available to preserve HNDL security,
-  including soraneSpot `COSE_Encrypt0` envelopes), with `P-256`
-  (`ECDH-ES+HKDF-256`) fallback for classical-only recipients. Signing defaults
-  to `ES256`; TypeScript also supports `ML-DSA-65` (FIPS 204 / RFC 9964,
-  including OID4VP JAR, SD-JWT holder key-binding, and agent DIDs),
-  `SLH-DSA`, and `FN-DSA`, plus one-click PQC identity migration and readiness
-  auditing ([`protocol/pqc-migration.ts`](protocol/pqc-migration.ts)). Algorithm
+- **Post-quantum-first key selection & full-stack agility**: `X-Wing`
+  (ML-KEM-768 + X25519) and `ML-KEM-1024` (FIPS 203 / CNSA 2.0 Cat. 5) are
+  preferred KEMs (wrapped exclusively when available to preserve HNDL security,
+  including soraneSpot `COSE_Encrypt0` envelopes and Write-Only compliance
+  sealing), with `P-256` (`ECDH-ES+HKDF-256`) fallback for classical-only
+  recipients. Signing defaults to `ES256`, with `ML-DSA-65` and `ML-DSA-87`
+  (FIPS 204 / RFC 9964) supported in parity across TypeScript and Rust (COSE
+  envelopes, receipts, relays, OID4VP JAR, SD-JWT holder key-binding, and agent
+  DIDs), alongside `SLH-DSA`, draft `FN-DSA` (opt-in), agile AEAD/KDF/hash
+  negotiation via `EndpointManifest.crypto_capabilities`, and one-click PQC /
+  CNSA 2.0 migration and readiness auditing
+  ([`protocol/pqc-migration.ts`](protocol/pqc-migration.ts)). Algorithm
   availability varies by SDK.
 - **Three-tier payload transport (Push & Pull)**: inline COSE envelopes
   (`<= 512 KiB` binary), single presigned S3 PUT (`< 10 MiB`), and streaming
@@ -317,7 +321,11 @@ dry run so branch checks can validate packaging without provisioning preview
 storage.
 Set `DELIVERY_NOTIFICATION_HOSTS` as a Worker runtime variable when enabling
 notifications. Enable Rust Webhooks with the same variable on the Rust relay.
-S3 presign and issuer-backed OID4VP also require their deployment settings.
+Set `DELIVERY_AGILITY_POLICY` to a preset name (`default` or `cnsa-2.0`) or a
+JSON policy object to enforce cryptographic agility rules at runtime (including
+manifest signature verification, webhook HMAC selection, and algorithm-usage
+telemetry). S3 presign and issuer-backed OID4VP also require their deployment
+settings.
 
 The PWA Wallet can publish a verified alias using an OIDC authorization code
 flow on the TypeScript relay. See [OIDC registration setup and tests](docs/conformance/oidc-registration.md).
@@ -381,21 +389,26 @@ assumed the full inbox would be returned in one response.
 
 | Algorithm | COSE Alg | Standard Status | TS | Rust | Go | Cross-SDK Interop |
 | --- | ---: | --- | :---: | :---: | :---: | --- |
+| `ML-KEM-1024` (CNSA 2.0 Cat. 5) | `-65542` | FIPS 203 (Final) | Yes | Yes | — | Byte-identical (TS ↔ Rust, 64B seed keygen & seal/open) |
 | `X-Wing` (ML-KEM-768 + X25519) | `-65537` | IETF draft (hybrid KEM) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
 | `ECDH-ES+HKDF-256` (P-256 fallback) | `-29` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
-| `AES-256-GCM` (SPN) | `3` | FIPS 197 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
-| `Camellia-256-GCM` (Feistel) | `-65540` | RFC 3713 / SP 800-38D (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `AES-256-GCM` (SPN) | `3` | FIPS 197 / SP 800-38D / CNSA 2.0 | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
 | `ChaCha20-Poly1305` (ARX) | `24` | RFC 8439 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
-| `AES256GCM+Camellia256GCM` (Cascade) | `-65541` | Experimental hybrid | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
+| `Camellia-256-GCM` (Feistel) | `-65540` | RFC 3713 / SP 800-38D (opt-in PoC) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go; `denied` by default, opt-in for Fire Drill) |
+| `AES256GCM+Camellia256GCM` (Cascade) | `-65541` | Experimental hybrid (opt-in PoC) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go; `denied` by default, opt-in for Fire Drill) |
+| `SHA-384` / `SHA-512` / `HKDF-SHA384/512` | — | FIPS 180-4 / RFC 5869 / CNSA 2.0 | Yes | Yes | — | Byte-identical (TS ↔ Rust) |
 | `SHA-256` / `SHA3-256` / `KMAC256` | — | FIPS 180-4 / 202 / SP 800-185 | Yes | Yes | Yes | Byte-identical (TS / Rust / Go) |
 | `ES256` (ECDSA P-256) | `-7` | RFC 9053 (Final) | Yes | Yes | Yes | Byte-identical (TS / Rust / Go); lifecycle-governed (`verify-only` / `denied` Fire Drill) |
-| `ML-DSA-65` | `-49` | FIPS 204 / RFC 9964 (Final) | Yes | — | — | Verified in TS (COSE, agent DIDs, OID4VP JAR, SD-JWT KB-JWT, PQC migration) |
+| `ML-DSA-65` | `-49` | FIPS 204 / RFC 9964 (Final, Cat. 3) | Yes | Yes | — | Byte-identical (TS ↔ Rust; COSE, receipts, relays, OID4VP JAR, SD-JWT KB-JWT, agent DIDs) |
+| `ML-DSA-87` (CNSA 2.0 Cat. 5) | `-50` | FIPS 204 / RFC 9964 (Final, Cat. 5) | Yes | Yes | — | Byte-identical (TS ↔ Rust; COSE, receipts, relays) |
 | `SLH-DSA-SHA2-128f` | `-65538` | FIPS 205 (Final) | Yes | Yes | — | Byte-identical keygen/verify (TS ↔ Rust) |
 | `SLH-DSA-SHAKE-128f` | — | FIPS 205 (Final) | — | Yes | — | Verified in Rust (SHA-2-free) |
-| `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
+| `FN-DSA-512` (Falcon-512) | `-65539` | **FIPS 206 (Draft, opt-in)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Broken cross-SDK interop** (`denied` by default; TS 1281B sk / 653B compressed sig vs Rust `fn-dsa 0.4.0` 1345B sk / 666B padded sig & pk decode mismatch; retained intentionally as a draft-standard regression test — see [agility design](docs/design/crypto-agility-and-fire-drill.md#6-cross-sdk-regression--interoperability-matrix-ts--rust--go)) |
 
 The interoperable client modules are in [protocol](protocol) (including
-[`social-graph.ts`](protocol/social-graph.ts) and standalone discovery / Passkey
+[`crypto-agility.ts`](protocol/crypto-agility.ts),
+[`crypto-primitives-pure.ts`](protocol/crypto-primitives-pure.ts),
+[`social-graph.ts`](protocol/social-graph.ts), and standalone discovery / Passkey
 WebAuthn PRF vault helpers in [`findability.ts`](protocol/findability.ts)). A
 static Web PWA client is built into `dist/app/` from
 [site/app](site/app/index.html). Docs-specific Vault, form, editor and native
@@ -405,8 +418,8 @@ integration lives in [Sorane Docs](https://github.com/sorane-dev/docs).
 
 Strict, single-binary Rust implementations live in the Cargo workspace:
 
-- `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest`, Profile A/B/D/E types)
-- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (X-Wing + ECDH-ES+HKDF-256), chunked AES-GCM streaming, VC receipts, Social Graph (`Invite`/`Knock`, `ContactVault`, endorsement & proxy channel verification), Profile E delegation/approval/audit-chain v2 crypto, OID4VP/mdoc (`mdoc`, `x509`), SigV4 presigner
+- `crates/send-types`: validated Newtypes (`Digest32`, `KeyHash`, `EnvelopeId`, `BlobId`, `DidJwk`, `EndpointManifest` with `CryptoCapabilities`, Profile A/B/D/E types)
+- `crates/send-crypto`: COSE_Sign1 / COSE_Encrypt (`X-Wing`, `ML-KEM-1024`, `ECDH-ES+HKDF-256`; `ES256`, `ML-DSA-65/87`, `SLH-DSA`, draft `FN-DSA`), full-stack `AgilityPolicy` (including `cnsa2_strict()` and `AgilityPolicy::parse`), agile AEAD/KDF/hash negotiation, agile local Vault & `rekey_vault_bytes`, chunked AES-GCM streaming, VC receipts, Social Graph (`Invite`/`Knock`, `ContactVault`, endorsement & proxy channel verification), Profile E delegation/approval/audit-chain v2 crypto, OID4VP/mdoc (`mdoc`, `x509`), SigV4 presigner
 - `crates/send-relay-core`: `RelayStore` trait, `KvBackend` / `KvsRelayStore`, `MemoryRelayStore`, notification URL validation, alias normalization, holder-key signature helper, `StreamHub`, TEE attestation primitives
 - `crates/send-relay-bin`: Axum + bundled SQLite & 5-cloud stateless KVS relay server (`PORT=8080`, `DB_PATH`, `STORAGE_BACKEND`, `S3_*`, `DELIVERY_BLIND_READ_TOKEN`), full TS/OpenAPI parity (server-side S3 multipart, custom `/storage/buckets` CRUD, SD-JWT OID4VP verification, `/accounts/*`, CORS, SHA-256 fallback blob verification), container build at `deploy/rust/Dockerfile`
 - `crates/send-client`: `rustls` client library & CLI (`keygen`, `manifest`, `send`, `send-file`, `save-file`, `storage-*`, `inbox`, `ack`, `alias-*`, `delegate-grant`, `delegate-verify`, `audit-verify`, `oid4vp-dcql-check`, `oid4vp-session-create`, `oid4vp-verify`)

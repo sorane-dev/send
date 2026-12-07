@@ -20,7 +20,7 @@ Because soraneSend uses end-to-end encryption (E2EE) and self-certifying `did:jw
 
 ### 2.1 Admin API (`/internal/admin/*`, `Authorization: Bearer <ADMIN_AUTH_TOKEN>` Required)
 
-Every administrative action is automatically appended to a SHA-256 hash chain whose integrity (`chain_valid`) can be verified via `GET /internal/admin/audit-log`.
+Every administrative action is automatically appended to an agile hash chain (default `sha-256`, with cross-epoch `hash_alg` transitions supporting `sha-384`, `sha-512`, and `sha3-256`) whose integrity (`chain_valid`) can be verified via `GET /internal/admin/audit-log`.
 
 | Endpoint | Purpose | Behavior |
 | :--- | :--- | :--- |
@@ -32,12 +32,12 @@ Every administrative action is automatically appended to a SHA-256 hash chain wh
 | `GET /internal/admin/audit-log` | Admin audit log retrieval & chain check | Returns entries along with full hash-chain verification (`chain_valid`) |
 | `GET /internal/admin/abuse-reports` | Verified E2EE abuse reports | Lists submitted `sorane.delivery.abuse_report.v1` bundles |
 
-### 2.2 Encrypted Access Audit (CGNAT / MAP-E / DS-Lite & Write-Only ECIES)
+### 2.2 Encrypted Access Audit (CGNAT / MAP-E / DS-Lite & Write-Only Public-Key Sealing)
 
 - **Audited Events**: `manifest_put`, `alias_bind`, `account_bind`, `auth_session`, `submit`, `blob_upload`, `abuse_report`.
 - **Captured Fields**: Client IP address, **TCP source port** (`ConnectInfo<SocketAddr>::port()`, `X-Forwarded-Port`, `CF-Connecting-Port`, RFC 7239 `Forwarded`), and UTC millisecond timestamp.
 - **Protection Modes**:
-  - **Write-Only ECIES (Recommended — PR #88)**: Only the legal/audit **public key** (`DELIVERY_AUDIT_PUBLIC_KEY_JWK`) is deployed to the relay. Records are sealed append-only using ECIES (P-256 ECDH + HKDF-SHA256 + AES-256-GCM). The production relay holds no decryption private key; decryption occurs exclusively offline during lawful disclosure via [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs).
+  - **Write-Only Public-Key Sealing (Recommended — PR #88, PQC added in PR #124)**: Only the legal/audit **public key** (`DELIVERY_AUDIT_PUBLIC_KEY_JWK`) is deployed to the relay. Records are sealed append-only using `P-256` ECIES (`p256v1:...`), `X-Wing` hybrid PQC (`xwing1:...`), or `ML-KEM-1024` CNSA 2.0 Cat. 5 (`mlkem1024v1:...`) with AES-256-GCM. The production relay holds no decryption private key; decryption occurs exclusively offline during lawful disclosure via [`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs).
   - **Symmetric Encryption / Hash Fallback**: When `ACCESS_LOG_ENC_KEY` is configured, records are encrypted with AES-256-GCM (`aesgcm1:<iv>.<ct>`). When no key is configured, only an irreversible hash (`unsealed_hash:<sha256>`) is retained—never plaintext IP addresses.
 
 ### 2.3 Cryptographic E2EE Abuse Reporting (`POST /api/delivery/v1/abuse/report`)

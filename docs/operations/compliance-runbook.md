@@ -27,7 +27,7 @@ node scripts/compliance-ops.mjs keygen \
 | Variable | Storage | Purpose & Notes |
 | --- | --- | --- |
 | `ADMIN_AUTH_TOKEN` | Secret | High-entropy token (32+ bytes) for Admin API `Authorization: Bearer ...` |
-| `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | **Public JWK only** from Section 1.1 (must NOT contain the `d` parameter) |
+| `DELIVERY_AUDIT_PUBLIC_KEY_JWK` | Env / Secret | **Public JWK only** (`P-256`, `X-Wing`, or `ML-KEM-1024`; must NOT contain private `d` / `priv` parameters) |
 | `DELIVERY_TRUSTED_FLAGGER_DIDS` | Env | Comma-separated DIDs of EU DSA Art. 22 certified Trusted Flaggers (optional) |
 | `ACCESS_LOG_TTL_DAYS` | Env | Auto-purge TTL for access audit logs (default: `90` days) |
 

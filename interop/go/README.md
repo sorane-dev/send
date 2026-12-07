@@ -41,7 +41,7 @@ third-party crypto dependencies):
 - **X-Wing Hybrid PQ KEM** (`draft-connolly-cfrg-xwing-kem`): `crypto/mlkem` (FIPS 203 ML-KEM-768) + `crypto/ecdh` (X25519) + `crypto/sha3` (SHAKE256 + SHA3-256, label `\.//^\`)
 - **Classical Fallback KEM** (`ECDH-ES+HKDF-256`): `crypto/ecdh` (P-256) + `crypto/hkdf` (SHA-256)
 - **Signatures (`ES256`)**: `crypto/ecdsa` (P-256, raw 64-byte IEEE P1363 `r || s`)
-- **AEAD**: `crypto/aes` + `crypto/cipher` (AES-256-GCM for COSE content, KEK wrap, single & chunked blobs)
+- **Agile AEAD & KDF (`agility.go`, `cose.go`)**: `AES-256-GCM` (default), `ChaCha20-Poly1305`, `Camellia-256-GCM` (opt-in PoC), `AES256GCM+Camellia256GCM` cascade (opt-in PoC), plus `HKDF-SHA256`, `HKDF-SHA3-256`, and `KMAC256` — negotiated via `EndpointManifest.CryptoCapabilities` and enforced by `AgilityPolicy` (with fail-closed empty-family checks)
 - **Compression**: `compress/flate` with deflate-bomb bounds (64 MiB max, 200x ratio cap, 1 MiB floor)
 - **CBOR**: single external dependency `github.com/fxamacker/cbor/v2` configured with duplicate-key rejection, max nesting depth 32, indefinite-length forbidden, and trailing-byte rejection.
 
