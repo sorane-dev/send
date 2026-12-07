@@ -104,6 +104,15 @@ objects, plus the warnings for unsupported HTTP methods (local plan
 the same fixed monban revision and confirmed allow, deny, and rejection of a
 subsequent update after policy removal.
 
+On monban `114f32cf`, the same static-metadata Evaluation w/properties plan
+passed all 41 cases (`Ziip2UIKsSLAH`). The independent Discovery plan
+(`cYCmicmDHBH9J`) and the 41 Evaluation modules using discovery
+(`TNOXyixjmCsTH`) finished with zero failures. Their only warning was about the
+five published monban metadata extensions `authzen_version`,
+`combining_algorithm`, `evaluations_semantics_supported`,
+`subject_attributes_schema`, and `subject_types_supported`. The Suite labels
+those modules `WARNING`.
+
 ## Check a staging relay with a real provider
 
 Use an isolated relay store and a dedicated confidential client in the provider.
