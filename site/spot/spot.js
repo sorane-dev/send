@@ -113,6 +113,11 @@ function focusChatField() {
 function renderChatQuestion(form) {
   const field = form.fields[questionIndex];
   element('chat-progress').textContent = `${questionIndex + 1} / ${form.fields.length} 項目`;
+  const progressBar = element('chat-progress-bar');
+  if (progressBar) {
+    progressBar.max = Math.max(1, form.fields.length);
+    progressBar.value = questionIndex + 1;
+  }
   const requirement = field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
   element('chat-prompt').textContent = `「${field.label}」を教えてください。${requirement}`;
   element('chat-field').replaceChildren(renderFieldControl(field, true, {

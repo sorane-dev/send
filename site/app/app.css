@@ -30,15 +30,17 @@ html, body {
 /* Toast */
 .toast {
   position: fixed;
-  top: 1rem;
+  top: max(1rem, env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 1000;
+  max-width: calc(100vw - 2rem);
   background: var(--surface);
   border: 1px solid var(--border);
-  padding: 0.55rem 1rem;
-  border-radius: 999px;
+  padding: 0.6rem 1rem;
+  border-radius: 0.75rem;
   font-size: 0.88rem;
+  text-align: center;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
 .toast.ok { border-color: var(--ok); color: var(--ok); }
@@ -1538,6 +1540,104 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
     color: #333;
   }
 }
+
+/* Mobile UX Polish: Safe-area, Touch Targets, Bottom-Sheet Modals, Card Table & Anti-Zoom */
+.pane-header {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+.chat-header .chat-peer-info {
+  min-width: 0;
+  flex: 1;
+}
+.chat-header #peer-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mode-nav {
+  padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
+}
+.composer {
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+@media (max-width: 720px) {
+  input[type="text"],
+  input[type="url"],
+  input[type="password"],
+  input[type="search"],
+  input[type="number"],
+  input[type="date"],
+  select,
+  textarea {
+    font-size: 16px;
+  }
+
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .btn,
+  .mode-btn {
+    min-height: 44px;
+  }
+  .chat-header {
+    gap: 0.3rem;
+    padding-inline: 0.6rem;
+  }
+  .chat-header .icon-btn {
+    min-width: 38px;
+    min-height: 38px;
+    font-size: 1.05rem;
+  }
+
+  /* Bottom-sheet modal presentation on mobile */
+  dialog.modal {
+    margin: auto 0 0 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: 88dvh;
+    border-radius: 1.1rem 1.1rem 0 0;
+  }
+  dialog.modal .modal-card {
+    max-width: 100%;
+    width: 100%;
+    border-radius: 1.1rem 1.1rem 0 0;
+    border-bottom: none;
+    padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
+  }
+
+  /* Roster entries table -> vertical cards without horizontal scrolling */
+  .roster-table thead {
+    display: none;
+  }
+  .roster-table,
+  .roster-table tbody,
+  .roster-table tr,
+  .roster-table td {
+    display: block;
+    width: 100%;
+  }
+  .roster-table tr {
+    background: rgba(15, 23, 42, 0.32);
+    border: 1px solid var(--border);
+    border-radius: 0.7rem;
+    padding: 0.65rem 0.75rem;
+    margin-bottom: 0.65rem;
+  }
+  .roster-table td {
+    border-bottom: none;
+    padding: 0.28rem 0;
+  }
+  .roster-table td[hidden] {
+    display: none;
+  }
+  .roster-status-select {
+    max-width: 100%;
+  }
+}
+
 
 
 
