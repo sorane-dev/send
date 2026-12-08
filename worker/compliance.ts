@@ -50,6 +50,8 @@ export interface SuspensionRecord {
   takedown: boolean;
   /** US DMCA §512: temporary quarantine that can be restored on valid counter-notice without permanent deletion. */
   dispute_hold?: boolean;
+  /** US DMCA §512(g)(2)(C): earliest epoch ms when dispute-restore is permitted (waiting period floor). */
+  restore_after_ms?: number;
   /** EU DSA Art. 17: whether automated detection/decision-making was used. */
   automated_decision?: boolean;
   /** EU DSA Art. 17: available redress mechanisms (e.g. internal_complaint, out_of_court_dispute, judicial_redress). */

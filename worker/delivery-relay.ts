@@ -1568,6 +1568,13 @@ export async function dispatchDeliveryRelay(
       const redressOptions = Array.isArray(body?.redress_options)
         ? body.redress_options.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
         : undefined;
+      const restoreAfterMs = disputeHold
+        ? (typeof body?.restore_after_ms === 'number' && Number.isFinite(body.restore_after_ms)
+            ? body.restore_after_ms
+            : (typeof body?.waiting_period_ms === 'number' && Number.isFinite(body.waiting_period_ms) && body.waiting_period_ms > 0
+                ? nowMs + body.waiting_period_ms
+                : undefined))
+        : undefined;
       await complianceStore.putSuspension({
         target_kind: targetKind,
         target_id: targetId,
@@ -1577,6 +1584,7 @@ export async function dispatchDeliveryRelay(
         appeal_url: typeof body?.appeal_url === 'string' ? body.appeal_url : options.appealUrl,
         takedown: true,
         dispute_hold: disputeHold,
+        ...(restoreAfterMs !== undefined ? { restore_after_ms: restoreAfterMs } : {}),
         automated_decision: Boolean(body?.automated_decision),
         ...(redressOptions ? { redress_options: redressOptions } : {}),
         created_at: nowMs,
@@ -1621,6 +1629,7 @@ export async function dispatchDeliveryRelay(
           reason_code: reasonCode,
           deleted,
           dispute_hold: disputeHold,
+          ...(restoreAfterMs !== undefined ? { restore_after_ms: restoreAfterMs } : {}),
           ...(strikeCount !== undefined ? { strike_count: strikeCount, auto_suspended_infringer: autoSuspendedInfringer } : {}),
         },
         occurred_at_ms: nowMs,
@@ -1630,6 +1639,7 @@ export async function dispatchDeliveryRelay(
           ok: true,
           deleted,
           dispute_hold: disputeHold,
+          ...(restoreAfterMs !== undefined ? { restore_after_ms: restoreAfterMs } : {}),
           ...(strikeCount !== undefined ? { strike_count: strikeCount, auto_suspended_infringer: autoSuspendedInfringer } : {}),
           audit_seq: audit.seq,
           entry_hash: audit.entry_hash,
@@ -1649,6 +1659,12 @@ export async function dispatchDeliveryRelay(
       const existing = await complianceStore.getSuspension(targetKind, targetId, nowMs);
       if (!existing || !existing.dispute_hold) {
         return jsonResponse({ error: 'not_under_dispute_hold' }, 409);
+      }
+      if (typeof existing.restore_after_ms === 'number' && nowMs < existing.restore_after_ms) {
+        return jsonResponse(
+          { error: 'dispute_hold_waiting_period_active', restore_after_ms: existing.restore_after_ms },
+          409,
+        );
       }
       const restored = await complianceStore.deleteSuspension(targetKind, targetId);
       const audit = await complianceStore.appendAdminAudit({

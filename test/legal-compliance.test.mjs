@@ -1016,3 +1016,57 @@ test('Expired access audit rows remain exportable until the hold on their actor 
   assert.equal(await complianceStore.purgeExpiredAccessAudit(nowMs), 1);
   assert.deepEqual((await (await disclose()).json()).access_audit_records, []);
 });
+
+test('DMCA dispute-restore rejects early restoration while restore_after_ms waiting period is active', async () => {
+  const store = createMemoryDeliveryRelayStore();
+  const complianceStore = createMemoryComplianceStore();
+  let fakeNow = 1_700_000_000_000;
+  const opts = {
+    adminAuthToken: 'admin-secret',
+    complianceStore,
+    nowMs: () => fakeNow,
+  };
+  const targetId = 'e'.repeat(64);
+  const admin = (path, body) => dispatchDeliveryRelay(
+    new Request(`https://relay.example/internal/admin/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer admin-secret' },
+      body: JSON.stringify(body),
+    }),
+    store,
+    opts,
+  );
+
+  // Place dispute_hold with 10-day waiting period
+  const tenDaysMs = 10 * 24 * 60 * 60 * 1000;
+  const holdRes = await admin('takedown', {
+    target_kind: 'key_hash',
+    target_id: targetId,
+    reason_code: 'dmca_copyright',
+    dispute_hold: true,
+    waiting_period_ms: tenDaysMs,
+    case_ref: 'DMCA-WAIT-1',
+  });
+  assert.equal(holdRes.status, 200);
+  const holdJson = await holdRes.json();
+  assert.equal(holdJson.restore_after_ms, fakeNow + tenDaysMs);
+
+  // Attempting to restore before waiting period elapses returns 409
+  const earlyRes = await admin('dispute-restore', {
+    target_kind: 'key_hash',
+    target_id: targetId,
+    case_ref: 'DMCA-COUNTER-1',
+  });
+  assert.equal(earlyRes.status, 409);
+  assert.equal((await earlyRes.json()).error, 'dispute_hold_waiting_period_active');
+
+  // After waiting period elapses, restore succeeds
+  fakeNow += tenDaysMs + 1;
+  const okRes = await admin('dispute-restore', {
+    target_kind: 'key_hash',
+    target_id: targetId,
+    case_ref: 'DMCA-COUNTER-1',
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal((await okRes.json()).restored, true);
+});

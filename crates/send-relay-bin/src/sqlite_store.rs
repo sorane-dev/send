@@ -1490,6 +1490,8 @@ impl SqliteComplianceStore {
                 case_ref    TEXT,
                 appeal_url  TEXT,
                 takedown    INTEGER NOT NULL,
+                dispute_hold INTEGER NOT NULL DEFAULT 0,
+                restore_after_ms INTEGER,
                 created_at  INTEGER NOT NULL,
                 expires_at  INTEGER,
                 PRIMARY KEY (target_kind, target_id)
@@ -1578,14 +1580,16 @@ impl ComplianceStore for SqliteComplianceStore {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
             "INSERT INTO compliance_suspensions
-                (target_kind, target_id, reason_code, legal_basis, case_ref, appeal_url, takedown, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                (target_kind, target_id, reason_code, legal_basis, case_ref, appeal_url, takedown, dispute_hold, restore_after_ms, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(target_kind, target_id) DO UPDATE SET
                 reason_code = excluded.reason_code,
                 legal_basis = excluded.legal_basis,
                 case_ref = excluded.case_ref,
                 appeal_url = excluded.appeal_url,
                 takedown = excluded.takedown,
+                dispute_hold = excluded.dispute_hold,
+                restore_after_ms = excluded.restore_after_ms,
                 created_at = excluded.created_at,
                 expires_at = excluded.expires_at",
             params![
@@ -1596,6 +1600,8 @@ impl ComplianceStore for SqliteComplianceStore {
                 rec.case_ref,
                 rec.appeal_url,
                 if rec.takedown { 1i64 } else { 0i64 },
+                if rec.dispute_hold { 1i64 } else { 0i64 },
+                rec.restore_after_ms.map(|v| v as i64),
                 rec.created_at as i64,
                 rec.expires_at.map(|v| v as i64),
             ],
@@ -1611,7 +1617,7 @@ impl ComplianceStore for SqliteComplianceStore {
         let conn = self.conn.lock().unwrap();
         let rec: Option<SuspensionRecord> = conn
             .query_row(
-                "SELECT reason_code, legal_basis, case_ref, appeal_url, takedown, created_at, expires_at
+                "SELECT reason_code, legal_basis, case_ref, appeal_url, takedown, dispute_hold, restore_after_ms, created_at, expires_at
                  FROM compliance_suspensions
                  WHERE target_kind = ?1 AND target_id = ?2",
                 params![kind_to_str(kind), id],
@@ -1624,8 +1630,10 @@ impl ComplianceStore for SqliteComplianceStore {
                         case_ref: row.get(2)?,
                         appeal_url: row.get(3)?,
                         takedown: row.get::<_, i64>(4)? != 0,
-                        created_at: row.get::<_, i64>(5)? as u64,
-                        expires_at: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        dispute_hold: row.get::<_, i64>(5)? != 0,
+                        restore_after_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                        created_at: row.get::<_, i64>(7)? as u64,
+                        expires_at: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
                     })
                 },
             )
@@ -2764,6 +2772,8 @@ mod tests {
                 case_ref: Some("CASE-100".into()),
                 appeal_url: Some("https://send.sorane.dev/android/privacy/".into()),
                 takedown: true,
+                dispute_hold: false,
+                restore_after_ms: None,
                 created_at: 1000,
                 expires_at: None,
             });

@@ -270,6 +270,8 @@ struct ParsedServerConfig {
     maintenance_auth_token: Option<String>,
     admin_auth_token: Option<String>,
     access_log_enc_key: Option<String>,
+    audit_public_jwk: Option<send_types::PublicJwk>,
+    agility_policy: send_crypto::agility::AgilityPolicy,
     appeal_url: Option<String>,
     allow_public_submit: bool,
     compliance_db_path: Option<String>,
@@ -336,6 +338,19 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
     let maintenance_auth_token = get("MAINTENANCE_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
     let admin_auth_token = get("ADMIN_AUTH_TOKEN").filter(|s| !s.trim().is_empty());
     let access_log_enc_key = get("ACCESS_LOG_ENC_KEY").filter(|s| !s.trim().is_empty());
+    let audit_public_jwk = get("DELIVERY_AUDIT_PUBLIC_KEY_JWK")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_relay_core::compliance::parse_audit_public_jwk(&raw)
+                .expect("invalid DELIVERY_AUDIT_PUBLIC_KEY_JWK")
+        });
+    let agility_policy = get("DELIVERY_AGILITY_POLICY")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_crypto::agility::AgilityPolicy::parse(&raw)
+                .expect("invalid DELIVERY_AGILITY_POLICY")
+        })
+        .unwrap_or_default();
     let appeal_url = get("LEGAL_APPEAL_URL").filter(|s| !s.trim().is_empty());
     let allow_public_submit = get("RELAY_ALLOW_PUBLIC_SUBMIT")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
@@ -381,6 +396,8 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         maintenance_auth_token,
         admin_auth_token,
         access_log_enc_key,
+        audit_public_jwk,
+        agility_policy,
         appeal_url,
         allow_public_submit,
         compliance_db_path,
@@ -446,6 +463,8 @@ fn build_app_state_and_options(
         maintenance_auth_token: cfg.maintenance_auth_token,
         admin_auth_token: cfg.admin_auth_token,
         access_log_enc_key: cfg.access_log_enc_key,
+        audit_public_jwk: cfg.audit_public_jwk,
+        agility_policy: cfg.agility_policy,
         appeal_url: cfg.appeal_url,
         allow_public_submit: cfg.allow_public_submit,
         compliance,

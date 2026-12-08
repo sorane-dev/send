@@ -60,6 +60,10 @@ pub struct SuspensionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appeal_url: Option<String>,
     pub takedown: bool,
+    #[serde(default)]
+    pub dispute_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_after_ms: Option<u64>,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
@@ -178,6 +182,56 @@ pub fn open_access_network_info(
     let plain = cipher
         .decrypt(&Nonce::from(iv), ct.as_ref())
         .map_err(|_| "decrypt_failed")?;
+    serde_json::from_slice(&plain).map_err(|e| e.to_string())
+}
+
+/// Parses `DELIVERY_AUDIT_PUBLIC_KEY_JWK`, strictly rejecting any JWK carrying private parameters (`d` or `priv`).
+pub fn parse_audit_public_jwk(raw: &str) -> Result<send_types::PublicJwk, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid audit public JWK JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "audit public JWK must be a JSON object".to_owned())?;
+    if obj.contains_key("d") || obj.contains_key("priv") {
+        return Err(
+            "DELIVERY_AUDIT_PUBLIC_KEY_JWK must contain only a P-256, X-Wing, or ML-KEM-1024 public key (no private d/priv)"
+                .to_owned(),
+        );
+    }
+    let jwk: send_types::PublicJwk =
+        serde_json::from_value(val).map_err(|e| format!("invalid audit public JWK: {e}"))?;
+    match &jwk {
+        send_types::PublicJwk::Ec { crv, .. } if crv == "P-256" => Ok(jwk),
+        send_types::PublicJwk::Akp { alg, .. } if alg == "X-Wing" || alg == "ML-KEM-1024" => {
+            Ok(jwk)
+        }
+        _ => Err(
+            "DELIVERY_AUDIT_PUBLIC_KEY_JWK must be a P-256, X-Wing, or ML-KEM-1024 public JWK"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Write-only public-key sealing for access audit logs (`eciesp256v1:`, `xwing1:`, `mlkem1024v1:`),
+/// wire-compatible with TypeScript `sealAccessNetworkInfoWithPublicJwk`.
+pub fn seal_access_network_info_with_public_jwk(
+    info: &ClientNetworkInfo,
+    pub_jwk: &send_types::PublicJwk,
+    policy: &send_crypto::agility::AgilityPolicy,
+) -> Result<String, String> {
+    let plain = serde_json::to_vec(info).map_err(|e| e.to_string())?;
+    send_crypto::cose::seal_write_only_public_jwk(&plain, pub_jwk, policy)
+        .map_err(|e| e.to_string())
+}
+
+/// Opens a write-only public-key sealed access audit entry using the offline private key.
+pub fn open_access_network_info_with_keypair(
+    sealed: &str,
+    priv_key: &send_crypto::cose::EncryptionPrivateKey,
+    policy: &send_crypto::agility::AgilityPolicy,
+) -> Result<ClientNetworkInfo, String> {
+    let plain = send_crypto::cose::open_write_only_private_key(sealed, priv_key, policy)
+        .map_err(|e| e.to_string())?;
     serde_json::from_slice(&plain).map_err(|e| e.to_string())
 }
 
@@ -484,5 +538,68 @@ mod tests {
         assert!(verify_admin_audit_chain(&entries));
         entries[0].case_ref = Some("TAMPERED".into());
         assert!(!verify_admin_audit_chain(&entries));
+    }
+
+    #[test]
+    fn write_only_pqc_and_cnsa2_access_audit_roundtrip_and_private_key_rejection() {
+        use send_crypto::agility::AgilityPolicy;
+        use send_crypto::cose::EncryptionPrivateKey;
+
+        let info = ClientNetworkInfo {
+            ip: "198.51.100.77".into(),
+            port: Some(44321),
+            user_agent: Some("soraneSend-PQC/1.0".into()),
+        };
+
+        // 1. Reject JWKs containing private parameters (`d` or `priv`)
+        assert!(
+            parse_audit_public_jwk(r#"{"kty":"EC","crv":"P-256","x":"AA","y":"BB","d":"SECRET"}"#)
+                .is_err()
+        );
+        assert!(
+            parse_audit_public_jwk(r#"{"kty":"AKP","alg":"X-Wing","pub":"AA","priv":"SECRET"}"#)
+                .is_err()
+        );
+
+        // 2. X-Wing Write-Only roundtrip under default policy, blocked under CNSA 2.0 strict
+        let xwing = EncryptionPrivateKey::generate_xwing("audit-xwing");
+        let xwing_pub_json = serde_json::to_string(xwing.public_jwk()).unwrap();
+        let xwing_pub = parse_audit_public_jwk(&xwing_pub_json).unwrap();
+        let sealed_xw =
+            seal_access_network_info_with_public_jwk(&info, &xwing_pub, &AgilityPolicy::default())
+                .unwrap();
+        assert!(sealed_xw.starts_with("xwing1:"));
+        assert!(!sealed_xw.contains("198.51.100.77"));
+        let opened_xw =
+            open_access_network_info_with_keypair(&sealed_xw, &xwing, &AgilityPolicy::default())
+                .unwrap();
+        assert_eq!(opened_xw, info);
+        assert!(
+            seal_access_network_info_with_public_jwk(
+                &info,
+                &xwing_pub,
+                &AgilityPolicy::cnsa2_strict()
+            )
+            .is_err()
+        );
+
+        // 3. ML-KEM-1024 Write-Only roundtrip succeeds under CNSA 2.0 strict policy
+        let mlkem = EncryptionPrivateKey::generate_ml_kem_1024("audit-mlkem1024");
+        let mlkem_pub_json = serde_json::to_string(mlkem.public_jwk()).unwrap();
+        let mlkem_pub = parse_audit_public_jwk(&mlkem_pub_json).unwrap();
+        let sealed_ml = seal_access_network_info_with_public_jwk(
+            &info,
+            &mlkem_pub,
+            &AgilityPolicy::cnsa2_strict(),
+        )
+        .unwrap();
+        assert!(sealed_ml.starts_with("mlkem1024v1:"));
+        let opened_ml = open_access_network_info_with_keypair(
+            &sealed_ml,
+            &mlkem,
+            &AgilityPolicy::cnsa2_strict(),
+        )
+        .unwrap();
+        assert_eq!(opened_ml, info);
     }
 }

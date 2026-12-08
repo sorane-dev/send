@@ -91,6 +91,8 @@ pub struct RouterOptions {
     pub maintenance_auth_token: Option<String>,
     pub admin_auth_token: Option<String>,
     pub access_log_enc_key: Option<String>,
+    pub audit_public_jwk: Option<PublicJwk>,
+    pub agility_policy: send_crypto::agility::AgilityPolicy,
     pub access_log_ttl_ms: u64,
     pub appeal_url: Option<String>,
     pub allow_public_submit: bool,
@@ -117,6 +119,8 @@ impl Default for RouterOptions {
             maintenance_auth_token: None,
             admin_auth_token: None,
             access_log_enc_key: None,
+            audit_public_jwk: None,
+            agility_policy: send_crypto::agility::AgilityPolicy::default(),
             access_log_ttl_ms: DEFAULT_ACCESS_LOG_TTL_MS,
             appeal_url: None,
             allow_public_submit: true,
@@ -638,7 +642,16 @@ fn record_access_audit_rust(
     actor_bucket: Option<String>,
 ) {
     let net = extract_client_network_info(headers, opts.trust_proxy, peer_addr);
-    if let Ok(sealed) = seal_access_network_info(&net, opts.access_log_enc_key.as_deref()) {
+    let sealed_res = if let Some(ref pub_jwk) = opts.audit_public_jwk {
+        send_relay_core::compliance::seal_access_network_info_with_public_jwk(
+            &net,
+            pub_jwk,
+            &opts.agility_policy,
+        )
+    } else {
+        seal_access_network_info(&net, opts.access_log_enc_key.as_deref())
+    };
+    if let Ok(sealed) = sealed_res {
         let now = now_ms();
         opts.compliance.append_access_audit(AccessAuditRecord {
             event_id: random_hex(16),
@@ -666,6 +679,12 @@ struct AdminTakedownReq {
     appeal_url: Option<String>,
     #[serde(default)]
     recipient_bucket: Option<String>,
+    #[serde(default)]
+    dispute_hold: bool,
+    #[serde(default)]
+    restore_after_ms: Option<u64>,
+    #[serde(default)]
+    waiting_period_ms: Option<u64>,
 }
 
 async fn post_admin_takedown(
@@ -686,31 +705,45 @@ async fn post_admin_takedown(
         .reason_code
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "legal_takedown".to_owned());
-    let mut deleted = false;
-    match req.target_kind {
-        ComplianceTargetKind::BlobId => {
-            if let Ok(blob_id) = BlobId::from_str(&target_id) {
-                deleted = state.store.delete_blob(&blob_id).await.unwrap_or(false);
-            }
-        }
-        ComplianceTargetKind::EnvelopeId => {
-            if let (Some(rb), Ok(eid)) = (
-                req.recipient_bucket
-                    .as_deref()
-                    .and_then(|s| KeyHash::from_str(s).ok()),
-                EnvelopeId::from_str(&target_id),
-            ) {
-                deleted = !state
-                    .store
-                    .ack_envelopes(&rb, &[eid])
-                    .await
-                    .unwrap_or_default()
-                    .is_empty();
-            }
-        }
-        _ => {}
-    }
     let now = now_ms();
+    let active_holds = opts
+        .compliance
+        .get_active_legal_holds(req.target_kind, &target_id, now);
+    let mut deleted = false;
+    if !req.dispute_hold && active_holds.is_empty() {
+        match req.target_kind {
+            ComplianceTargetKind::BlobId => {
+                if let Ok(blob_id) = BlobId::from_str(&target_id) {
+                    deleted = state.store.delete_blob(&blob_id).await.unwrap_or(false);
+                }
+            }
+            ComplianceTargetKind::EnvelopeId => {
+                if let (Some(rb), Ok(eid)) = (
+                    req.recipient_bucket
+                        .as_deref()
+                        .and_then(|s| KeyHash::from_str(s).ok()),
+                    EnvelopeId::from_str(&target_id),
+                ) {
+                    deleted = !state
+                        .store
+                        .ack_envelopes(&rb, &[eid])
+                        .await
+                        .unwrap_or_default()
+                        .is_empty();
+                }
+            }
+            _ => {}
+        }
+    }
+    let restore_after_ms = if req.dispute_hold {
+        req.restore_after_ms.or_else(|| {
+            req.waiting_period_ms
+                .filter(|&w| w > 0)
+                .map(|w| now.saturating_add(w))
+        })
+    } else {
+        None
+    };
     opts.compliance.put_suspension(SuspensionRecord {
         target_kind: req.target_kind,
         target_id: target_id.clone(),
@@ -719,23 +752,103 @@ async fn post_admin_takedown(
         case_ref: req.case_ref.clone(),
         appeal_url: req.appeal_url.or_else(|| opts.appeal_url.clone()),
         takedown: true,
+        dispute_hold: req.dispute_hold,
+        restore_after_ms,
         created_at: now,
         expires_at: None,
     });
+    let action = if req.dispute_hold {
+        "dispute_hold"
+    } else {
+        "takedown"
+    };
     let audit = opts.compliance.append_admin_audit(
-        "takedown".into(),
+        action.into(),
         actor,
         Some(req.target_kind),
         Some(target_id),
         req.case_ref,
-        Some(serde_json::json!({ "reason_code": reason_code, "deleted": deleted })),
+        Some(serde_json::json!({
+            "reason_code": reason_code,
+            "deleted": deleted,
+            "dispute_hold": req.dispute_hold,
+            "restore_after_ms": restore_after_ms,
+        })),
         now,
     );
     Json(serde_json::json!({
         "ok": true,
         "deleted": deleted,
+        "dispute_hold": req.dispute_hold,
+        "restore_after_ms": restore_after_ms,
         "audit_seq": audit.seq,
         "entry_hash": audit.entry_hash,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminDisputeRestoreReq {
+    target_kind: ComplianceTargetKind,
+    target_id: String,
+    case_ref: String,
+}
+
+async fn post_admin_dispute_restore(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
+    Json(req): Json<AdminDisputeRestoreReq>,
+) -> Response {
+    let actor = match require_admin_auth(&opts, &headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let target_id = req.target_id.trim().to_owned();
+    let case_ref = req.case_ref.trim().to_owned();
+    if target_id.is_empty() || case_ref.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_dispute_restore_request");
+    }
+    let now = now_ms();
+    let Some(existing) = opts
+        .compliance
+        .get_suspension(req.target_kind, &target_id, now)
+    else {
+        return err_json(StatusCode::CONFLICT, "not_under_dispute_hold");
+    };
+    if !existing.dispute_hold {
+        return err_json(StatusCode::CONFLICT, "not_under_dispute_hold");
+    }
+    if let Some(restore_after) = existing.restore_after_ms
+        && now < restore_after
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "dispute_hold_waiting_period_active",
+                "restore_after_ms": restore_after,
+            })),
+        )
+            .into_response();
+    }
+    let restored = opts
+        .compliance
+        .delete_suspension(req.target_kind, &target_id);
+    let audit = opts.compliance.append_admin_audit(
+        "dispute_restore".into(),
+        actor,
+        Some(req.target_kind),
+        Some(target_id),
+        Some(case_ref),
+        Some(serde_json::json!({
+            "restored": restored,
+            "previous_reason_code": existing.reason_code,
+        })),
+        now,
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "restored": restored,
+        "audit_seq": audit.seq,
     }))
     .into_response()
 }
@@ -786,6 +899,8 @@ async fn post_admin_suspend(
         case_ref: req.case_ref.clone(),
         appeal_url: req.appeal_url.or_else(|| opts.appeal_url.clone()),
         takedown: req.takedown,
+        dispute_hold: false,
+        restore_after_ms: None,
         created_at: now,
         expires_at,
     });
@@ -5782,6 +5897,10 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_internal_maintenance_storage),
         )
         .route("/internal/admin/takedown", post(post_admin_takedown))
+        .route(
+            "/internal/admin/dispute-restore",
+            post(post_admin_dispute_restore),
+        )
         .route(
             "/internal/admin/suspend",
             post(post_admin_suspend).delete(delete_admin_suspend),

@@ -19,7 +19,7 @@ export interface McpHttpOptions {
   introspectionEndpoint: string;
   introspectionClientId: string;
   introspectionClientSecret: string;
-  grants: { subject: string; clientId: string; profile: string; fileRoot: string }[];
+  grants: { subject: string; clientId: string; profile: string; fileRoot: string; allowedScopes?: string[] }[];
   baseDir: string;
   fetchImpl?: typeof fetch;
   relayFetch?: SendMcpOptions['fetchImpl'];
@@ -58,7 +58,7 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
     throw new Error('Configure a resource path, introspection credentials, an absolute profile directory and OAuth grants');
   }
   const grantKey = (subject: string, id: string) => JSON.stringify([subject, id]);
-  const handlers = new Map<string, ReturnType<typeof createSendMcpHandler>>();
+  const handlers = new Map<string, { handler: ReturnType<typeof createSendMcpHandler>; allowedScopes?: string[] }>();
   const profiles = new Map<string, { handler: ReturnType<typeof createSendMcpHandler>; fileRoot: string }>();
   const profileRoot = realpathSync(options.baseDir);
   const contains = (root: string, file: string) => {
@@ -82,7 +82,10 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
       ...(options.relayFetch ? { fetchImpl: options.relayFetch } : {}),
     });
     profiles.set(grant.profile, { handler, fileRoot });
-    handlers.set(key, handler);
+    handlers.set(key, {
+      handler,
+      ...(grant.allowedScopes ? { allowedScopes: [...grant.allowedScopes] } : {}),
+    });
   }
   const encodeOAuth = (value: string) => new URLSearchParams({ v: value }).toString().slice(2);
   const credential = Buffer.from(
@@ -134,9 +137,22 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
       || typeof token.sub !== 'string' || typeof token.client_id !== 'string') {
       return challenge(401, 'invalid_token');
     }
-    const handler = handlers.get(grantKey(token.sub, token.client_id));
-    if (!handler || typeof token.scope !== 'string' || !token.scope.split(/\s+/).includes(RESOURCE_SCOPE)) {
+    const entry = handlers.get(grantKey(token.sub, token.client_id));
+    const tokenScopes = typeof token.scope === 'string' ? token.scope.split(/\s+/).filter(Boolean) : [];
+    if (!entry || !tokenScopes.includes(RESOURCE_SCOPE)) {
       return challenge(403, 'insufficient_scope');
+    }
+    // Lean theorem `mcp_http_double_attenuation`: intersect fine-grained OAuth token scopes
+    // and optional grant-level scope ceilings with the Profile E AgentDelegationCredential.
+    const tokenFineScopes = tokenScopes.filter((s) => s !== RESOURCE_SCOPE && s.includes(':'));
+    let effectiveOAuthScopes: string[] | undefined;
+    if (tokenFineScopes.length > 0 && entry.allowedScopes) {
+      const grantSet = new Set(entry.allowedScopes);
+      effectiveOAuthScopes = tokenFineScopes.filter((s) => grantSet.has(s));
+    } else if (tokenFineScopes.length > 0) {
+      effectiveOAuthScopes = tokenFineScopes;
+    } else if (entry.allowedScopes) {
+      effectiveOAuthScopes = entry.allowedScopes;
     }
     if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
       return new Response(null, { status: 415, headers: RESPONSE_HEADERS });
@@ -167,7 +183,10 @@ export function createMcpHttpHandler(options: McpHttpOptions): (req: Request) =>
     if (version !== PROTOCOL_VERSION) {
       return error(-32022, 'Unsupported protocol version', { supported: [PROTOCOL_VERSION], requested: version });
     }
-    const reply = await handler.handleMessage(body as unknown as JsonRpcRequest);
+    const reply = await entry.handler.handleMessage(
+      body as unknown as JsonRpcRequest,
+      effectiveOAuthScopes ? { allowedScopes: effectiveOAuthScopes } : undefined,
+    );
     if (!reply) return new Response(null, { status: 202, headers: RESPONSE_HEADERS });
     const result = body.method === 'server/discover' && reply.result
       ? { ...reply, result: { ...reply.result, supportedVersions: [PROTOCOL_VERSION] } }
