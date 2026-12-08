@@ -74,7 +74,7 @@
         <button type="button" id="btn-check-first-inbox" class="link-btn">新着を確認</button>
       </section>
       <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
-        <button type="button" id="btn-mode-chat" class="mode-btn active" data-mode="chat" aria-pressed="true">🏠 ホーム</button>
+        <button type="button" id="btn-mode-chat" class="mode-btn active badge-host" data-mode="chat" aria-pressed="true">🏠 ホーム<span id="chat-unread-badge" class="badge hidden">0</span></button>
         <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-pressed="false">📋 フォーム</button>
         <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">🛡 ガイド</button>
         <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 証明書</button>
@@ -134,12 +134,17 @@
         </header>
 
         <div id="chat-drop-overlay" class="drop-overlay hidden" aria-hidden="true">
-          <div class="drop-overlay-box">📎 ここにファイルをドロップして暗号化送信</div>
+          <div class="drop-overlay-box">📎 ここにファイルをドロップして添付（送信前に確認できます）</div>
         </div>
 
         <div id="messages" class="messages" aria-live="polite"></div>
 
         <div id="upload-status" class="upload-status hidden" role="status" aria-live="polite"></div>
+
+        <div id="staged-file-bar" class="staged-file-bar hidden" role="status" aria-live="polite">
+          <span id="staged-file-info" class="staged-file-info"></span>
+          <button type="button" id="btn-clear-staged-file" class="btn small-btn" aria-label="添付を取り消す">✕ 取消</button>
+        </div>
 
         <form id="composer-form" class="composer">
           <input id="composer-input" type="text" placeholder="メッセージを入力（ファイルは下のボタンかドラッグ＆ドロップ）..." autocomplete="off">
@@ -313,48 +318,51 @@
           <select id="roster-select" class="ai-select" aria-label="対象フォーム・名簿を選択">
             <option value="">フォーム・名簿を選択...</option>
           </select>
+          <button type="button" id="btn-roster-delete" class="btn small-btn hidden" title="選択中のフォーム・名簿を削除">🗑 削除</button>
         </div>
       </header>
 
       <div class="roster-body">
         <!-- Easy Procedure Form Builder (compiles to sorane.procedure.template.v1) -->
         <article class="roster-card" id="procedure-builder-card">
-          <div class="roster-card-head">
-            <h3>✨ かんたんフォームを作成（暗号化アンケート・提出）</h3>
-            <div class="btn-row">
-              <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
-              <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
-            </div>
-          </div>
-          <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成します。</p>
-          <form id="procedure-builder-form" class="builder-form">
-            <div class="field">
-              <label for="builder-title">フォーム名（必須）</label>
-              <input id="builder-title" type="text" placeholder="例: 研修アンケート / 入社手続き事前確認" required maxlength="120">
-            </div>
-            <div class="builder-meta-grid">
-              <div class="field">
-                <label for="builder-overview">回答者への案内（概要）</label>
-                <input id="builder-overview" type="text" placeholder="例: 回答内容は担当者のみ復号できます" maxlength="240">
+          <details id="procedure-builder-details" open>
+            <summary class="roster-summary-head">✨ かんたんフォームを作成（暗号化アンケート・提出）</summary>
+            <div class="mt-sm">
+              <div class="btn-row mb-md">
+                <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
+                <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
               </div>
-              <div class="field">
-                <label for="builder-deadline">締切の目安（任意）</label>
-                <input id="builder-deadline" type="text" placeholder="例: 今週金曜日 17:00 まで" maxlength="240">
-              </div>
+              <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成し、そのまま招待 URL・QR を発行します。</p>
+              <form id="procedure-builder-form" class="builder-form">
+                <div class="field">
+                  <label for="builder-title">フォーム名（必須）</label>
+                  <input id="builder-title" type="text" placeholder="例: 研修アンケート / 入社手続き事前確認" required maxlength="120">
+                </div>
+                <div class="builder-meta-grid">
+                  <div class="field">
+                    <label for="builder-overview">回答者への案内（概要）</label>
+                    <input id="builder-overview" type="text" placeholder="例: 回答内容は担当者のみ復号できます" maxlength="240">
+                  </div>
+                  <div class="field">
+                    <label for="builder-deadline">締切の目安（任意）</label>
+                    <input id="builder-deadline" type="text" placeholder="例: 今週金曜日 17:00 まで" maxlength="240">
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="builder-documents">準備物・注意事項（任意）</label>
+                  <input id="builder-documents" type="text" placeholder="例: 社員番号をお手元にご用意ください" maxlength="240">
+                </div>
+                <div class="builder-fields-head">
+                  <span class="small fw-600">質問項目</span>
+                  <button type="button" id="btn-builder-add-field" class="btn small-btn">＋ 質問を追加</button>
+                </div>
+                <div id="builder-fields-list" class="builder-fields-list"></div>
+                <div class="btn-row mt-sm">
+                  <button type="submit" id="btn-builder-create" class="btn primary small-btn">フォームを作成して URL・QR を発行</button>
+                </div>
+              </form>
             </div>
-            <div class="field">
-              <label for="builder-documents">準備物・注意事項（任意）</label>
-              <input id="builder-documents" type="text" placeholder="例: 社員番号をお手元にご用意ください" maxlength="240">
-            </div>
-            <div class="builder-fields-head">
-              <span class="small fw-600">質問項目</span>
-              <button type="button" id="btn-builder-add-field" class="btn small-btn">＋ 質問を追加</button>
-            </div>
-            <div id="builder-fields-list" class="builder-fields-list"></div>
-            <div class="btn-row mt-sm">
-              <button type="submit" id="btn-builder-create" class="btn primary small-btn">フォームを作成して招待準備へ</button>
-            </div>
-          </form>
+          </details>
         </article>
 
         <article class="roster-card" id="procedure-import">
@@ -376,16 +384,18 @@
 
         <!-- Create Roster Bar (Evacuee / Attendee / Employee presets) -->
         <article class="roster-card">
-          <h3>名簿テンプレートから作成（避難所・イベント・社員）</h3>
-          <form id="roster-create-form" class="roster-create-row">
-            <select id="roster-template-kind" class="ai-select" aria-label="名簿テンプレート">
-              <option value="evacuee">避難者名簿（要配慮・世帯・配給対応）</option>
-              <option value="attendee">イベント参加者名簿</option>
-              <option value="employee">社員名簿（社員証 mdoc 対応）</option>
-            </select>
-            <input id="roster-create-title" type="text" placeholder="例: 第一小学校 避難所名簿" required maxlength="100">
-            <button type="submit" class="btn primary small-btn">名簿を作成</button>
-          </form>
+          <details id="roster-create-details" open>
+            <summary class="roster-summary-head">🏥 名簿テンプレートから作成（避難所・イベント・社員）</summary>
+            <form id="roster-create-form" class="roster-create-row mt-sm">
+              <select id="roster-template-kind" class="ai-select" aria-label="名簿テンプレート">
+                <option value="evacuee">避難者名簿（要配慮・世帯・配給対応）</option>
+                <option value="attendee">イベント参加者名簿</option>
+                <option value="employee">社員名簿（社員証 mdoc 対応）</option>
+              </select>
+              <input id="roster-create-title" type="text" placeholder="例: 第一小学校 避難所名簿" required maxlength="100">
+              <button type="submit" class="btn primary small-btn">名簿を作成</button>
+            </form>
+          </details>
         </article>
 
         <!-- Active Roster Workspace -->
@@ -412,7 +422,7 @@
           <div id="roster-decrypted-box" class="roster-decrypted hidden" role="region" aria-label="復号済み要配慮情報"></div>
 
           <!-- QR Intake & Collection -->
-          <article class="roster-card">
+          <article class="roster-card" id="roster-invite-card">
             <div class="roster-card-head">
               <h3>回答の招待・回収（soraneSpot v2）</h3>
               <div class="btn-row">
@@ -432,9 +442,11 @@
                 <div class="copy-row">
                   <input id="roster-invite-url" type="url" readonly>
                   <button type="button" id="btn-roster-copy-url" class="btn primary small-btn">🔗 URL をコピー</button>
+                  <button type="button" id="btn-roster-share-url" class="btn small-btn hidden">📤 共有</button>
                 </div>
                 <div class="btn-row">
                   <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページをプレビュー ↗</a>
+                  <button type="button" id="btn-roster-print-qr" class="btn small-btn">🖨 掲示用 QR を印刷</button>
                 </div>
                 <details class="dev-details">
                   <summary>詳細（オフライン招待コード・主催者 DID）</summary>
@@ -772,6 +784,7 @@
         <div class="copy-row">
           <input id="invite-contact-url" type="url" readonly>
           <button type="button" id="btn-copy-invite-link" class="btn primary">リンクをコピー</button>
+          <button type="button" id="btn-share-invite-link" class="btn hidden">📤 共有</button>
         </div>
       </div>
     </div>

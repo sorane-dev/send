@@ -8,8 +8,8 @@ import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
 import {
-  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, renderAnswerSummary,
-  renderApplicantGuidance, renderFieldControl, renderV2Options,
+  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, readLocalPublicAccount,
+  renderAnswerSummary, renderApplicantGuidance, renderFieldControl, renderV2Options,
 } from './form-view.js';
 
 const element = (id) => document.getElementById(id);
@@ -82,7 +82,12 @@ function openReview(answers) {
 }
 
 function resetDraft() {
-  draft = { values: Object.create(null), options: {} };
+  const form = state?.openForm?.form;
+  const localAccount = form?.allowReplyChannel !== false ? readLocalPublicAccount() : null;
+  draft = {
+    values: Object.create(null),
+    options: localAccount ? { replyTarget: { did: localAccount.did } } : {},
+  };
   reviewed = null;
   inputMode = 'chat';
   questionIndex = 0;
@@ -92,7 +97,6 @@ function resetDraft() {
   element('chat-field').replaceChildren();
   element('chat-help').reset();
   element('applicant-guidance').replaceChildren();
-  const form = state?.openForm.form;
   const guidance = renderApplicantGuidance(form?.procedure?.guidance);
   if (guidance) element('applicant-guidance').append(guidance);
 }
