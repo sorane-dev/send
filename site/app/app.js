@@ -125,6 +125,8 @@ async function openAdminContact() {
   await addContactForChat(query, 'システム管理者', requireManifest);
 }
 
+const STORAGE_PUBLIC_DID = 'sorane_send_public_did_v1';
+
 const state = {
   pendingContactLink: null,
   inboxSyncInFlight: false,
@@ -132,6 +134,8 @@ const state = {
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
   rosters: {},    // roster_id -> { roster, events, invitation? }
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
+  unreadCounts: {}, // peerKeyHash -> unread count
+  stagedFile: null, // File staged before send
   pendingApprovals: [], // AgentApprovalRequest[]
   activePeer: null,
   activeMode: 'chat', // 'chat' | 'roster' | 'ai' | 'wallet'
@@ -147,6 +151,36 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function updateUnreadBadge() {
+  const total = Object.values(state.unreadCounts || {}).reduce((sum, n) => sum + (Number(n) > 0 ? Number(n) : 0), 0);
+  const badge = $('chat-unread-badge');
+  if (!badge) return;
+  badge.textContent = total > 99 ? '99+' : String(total);
+  badge.classList.toggle('hidden', total === 0);
+}
+
+function clearStagedFile() {
+  state.stagedFile = null;
+  const bar = $('staged-file-bar');
+  const info = $('staged-file-info');
+  if (info) info.textContent = '';
+  if (bar) bar.classList.add('hidden');
+}
+
+function stageFileForChat(file) {
+  if (!file) return;
+  state.stagedFile = file;
+  const bar = $('staged-file-bar');
+  const info = $('staged-file-info');
+  const safety = assessAttachmentSafety({ filename: file.name, declaredMimeType: file.type || undefined });
+  const sizeText = formatFileSize(file.size);
+  if (info) {
+    info.textContent = `📎 送信待ち: ${safety.sanitizedFilename}${sizeText ? ` (${sizeText})` : ''}${safety.risk === 'high' ? ' · ⚠ 要注意形式' : ''}`;
+  }
+  if (bar) bar.classList.remove('hidden');
+  $('composer-input')?.focus?.();
+}
 
 function toast(msg, kind = 'ok') {
   const el = $('toast');
@@ -293,6 +327,16 @@ function renderShell() {
 
   const name = state.identity.displayName || 'S';
   $('me-avatar').textContent = name.slice(0, 1).toUpperCase();
+  try {
+    if (state.identity.did) {
+      localStorage.setItem(STORAGE_PUBLIC_DID, JSON.stringify({
+        did: state.identity.did,
+        displayName: state.identity.displayName || '',
+      }));
+    }
+  } catch {
+    // ignore storage errors
+  }
   $('settings-keyhash').value = state.identity.keyHash;
   $('settings-relay-url').value = state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
   const adminInput = $('settings-admin-contact');
@@ -423,8 +467,16 @@ function renderChatList() {
 
     meta.append(nameEl, prevEl);
     li.append(avatar, meta);
+    const unread = Number(state.unreadCounts?.[c.keyHash] || 0);
+    if (unread > 0) {
+      const ub = document.createElement('span');
+      ub.className = 'unread-badge';
+      ub.textContent = unread > 99 ? '99+' : String(unread);
+      li.append(ub);
+    }
     list.appendChild(li);
   }
+  updateUnreadBadge();
 }
 
 function formatPeerTrustBadge(peer) {
@@ -645,7 +697,12 @@ function renderActiveChat() {
 }
 
 function openChat(keyHash) {
+  if (state.activePeer !== keyHash) clearStagedFile();
   state.activePeer = keyHash;
+  if (state.unreadCounts?.[keyHash]) {
+    delete state.unreadCounts[keyHash];
+    updateUnreadBadge();
+  }
   setWorkspaceMode('chat');
 }
 
@@ -1218,7 +1275,8 @@ async function sendMessage(e) {
   if (!state.identity || !state.activePeer) return;
   ensureUnlockedPrivateKeys();
   const text = $('composer-input').value.trim();
-  if (!text) return;
+  const staged = state.stagedFile;
+  if (!text && !staged) return;
 
   const peer = state.contacts[state.activePeer];
   if (!peer.manifest) {
@@ -1229,28 +1287,41 @@ async function sendMessage(e) {
     pinContact({ ...peer, manifest: fetched });
   }
 
-  const ts = Date.now();
-  const sealed = await sealDeliveryEnvelope({
-    senderPrivateJwk: state.identity.signing.privateJwk,
-    senderPublicJwk: state.identity.signing.publicJwk,
-    senderDid: state.identity.did,
-    recipientManifest: state.contacts[state.activePeer].manifest,
-    docId: crypto.randomUUID(),
-    contentType: 'application/json',
-    payload: { kind: 'text', body: { type: 'text', text } },
-  });
+  if (text) {
+    const ts = Date.now();
+    const sealed = await sealDeliveryEnvelope({
+      senderPrivateJwk: state.identity.signing.privateJwk,
+      senderPublicJwk: state.identity.signing.publicJwk,
+      senderDid: state.identity.did,
+      recipientManifest: state.contacts[state.activePeer].manifest,
+      docId: crypto.randomUUID(),
+      contentType: 'application/json',
+      payload: { kind: 'text', body: { type: 'text', text } },
+    });
 
-  const result = await deliverEnvelopeToRelays(state.contacts[state.activePeer].manifest, sealed, { mode: 'fallback' });
-  if (result.succeeded.length === 0) {
-    throw new Error(result.failed[0]?.error || 'Delivery failed');
+    const result = await deliverEnvelopeToRelays(state.contacts[state.activePeer].manifest, sealed, { mode: 'fallback' });
+    if (result.succeeded.length === 0) {
+      throw new Error(result.failed[0]?.error || 'Delivery failed');
+    }
+
+    state.messages[peer.keyHash] = state.messages[peer.keyHash] || [];
+    state.messages[peer.keyHash].push({ id: result.envelopeId, dir: 'out', text, ts });
+    saveState();
+    $('composer-input').value = '';
+    renderChatList();
+    renderActiveChat();
   }
 
-  state.messages[peer.keyHash] = state.messages[peer.keyHash] || [];
-  state.messages[peer.keyHash].push({ id: result.envelopeId, dir: 'out', text, ts });
-  saveState();
-  $('composer-input').value = '';
-  renderChatList();
-  renderActiveChat();
+  if (staged) {
+    $('btn-attach').disabled = true;
+    try {
+      await sendAttachment(staged);
+      clearStagedFile();
+      toast('ファイルを暗号化送信しました');
+    } finally {
+      $('btn-attach').disabled = false;
+    }
+  }
 }
 
 function isActiveDelegatedAgentInManifest(senderDid, verifiedActor) {
@@ -1511,6 +1582,9 @@ async function syncInbox(quiet = false) {
           });
         }
         added++;
+        if (!(state.activeMode === 'chat' && state.activePeer === senderKh)) {
+          state.unreadCounts[senderKh] = (state.unreadCounts[senderKh] || 0) + 1;
+        }
       }
       processedIds.push(item.envelope_id);
     } catch {
@@ -3067,27 +3141,18 @@ function init() {
   $('form-new-chat').addEventListener('submit', (e) => resolveNewChat(e).catch((err) => toast(err.message, 'err')));
   $('composer-form').addEventListener('submit', (e) => sendMessage(e).catch((err) => toast(err.message, 'err')));
 
-  const sendFileFromUi = async (file) => {
-    if (!file) return;
-    $('btn-attach').disabled = true;
-    try {
-      toast('ファイルを暗号化して送信しています...');
-      await sendAttachment(file);
-      toast('ファイルを暗号化送信しました');
-    } catch (error) {
-      toast(error.message, 'err');
-    } finally {
-      $('btn-attach').disabled = false;
-    }
-  };
+  $('btn-clear-staged-file')?.addEventListener('click', () => {
+    clearStagedFile();
+    toast('添付を取り消しました');
+  });
   $('btn-attach').addEventListener('click', () => $('composer-file').click());
-  $('composer-file').addEventListener('change', async (event) => {
+  $('composer-file').addEventListener('change', (event) => {
     const file = event.target.files[0];
     event.target.value = '';
-    await sendFileFromUi(file);
+    if (file) stageFileForChat(file);
   });
 
-  // Drag-and-drop file upload on active chat pane
+  // Drag-and-drop file staging on active chat pane
   const activeChatEl = $('active-chat');
   const dropOverlay = $('chat-drop-overlay');
   if (activeChatEl && dropOverlay) {
@@ -3112,7 +3177,26 @@ function init() {
       dragDepth = 0;
       dropOverlay.classList.add('hidden');
       const file = e.dataTransfer?.files?.[0];
-      if (file && state.activePeer) void sendFileFromUi(file);
+      if (file && state.activePeer) stageFileForChat(file);
+    });
+  }
+
+  // Web Share API for contact invite link (mobile OS share sheet)
+  const shareInviteBtn = $('btn-share-invite-link');
+  if (shareInviteBtn && typeof navigator?.share === 'function') {
+    shareInviteBtn.classList.remove('hidden');
+    shareInviteBtn.addEventListener('click', async () => {
+      const url = $('invite-contact-url')?.value;
+      if (!url) return;
+      try {
+        await navigator.share({
+          title: 'soraneSend 招待リンク',
+          text: '暗号化チャット・ファイル送信用の招待リンクです。',
+          url,
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError') toast(err.message || '共有できませんでした', 'err');
+      }
     });
   }
 

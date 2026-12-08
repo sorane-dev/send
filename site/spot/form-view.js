@@ -17,12 +17,63 @@ const MIME_FRIENDLY = {
 };
 
 function formatFileLimit(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
 }
 
 function formatMimeList(accept) {
   return (accept || []).map((m) => MIME_FRIENDLY[m] || m).join(' / ');
+}
+
+const COMPRESSIBLE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+async function compressImageToLimit(file, acceptList, maxBytes) {
+  if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') return null;
+  const targetMime = acceptList.includes('image/jpeg')
+    ? 'image/jpeg'
+    : acceptList.includes('image/webp')
+      ? 'image/webp'
+      : acceptList.includes('image/png')
+        ? 'image/png'
+        : null;
+  if (!targetMime) return null;
+
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return null;
+  }
+  try {
+    const maxDims = [1600, 1200, 960, 720, 560];
+    const qualities = targetMime === 'image/png' ? [1.0] : [0.82, 0.68, 0.52];
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext?.('2d');
+    if (!ctx) return null;
+    for (const maxDim of maxDims) {
+      const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of qualities) {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, targetMime, quality));
+        if (blob && blob.size > 0 && blob.size <= maxBytes) {
+          const ext = targetMime === 'image/jpeg' ? '.jpg' : targetMime === 'image/webp' ? '.webp' : '.png';
+          const baseName = file.name.replace(/\.[^.]+$/, '') || 'photo';
+          return {
+            bytes: new Uint8Array(await blob.arrayBuffer()),
+            mime: targetMime,
+            name: `${baseName}${ext}`,
+          };
+        }
+      }
+    }
+    return null;
+  } finally {
+    bitmap.close?.();
+  }
 }
 
 export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false } = {}) {
@@ -53,7 +104,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
     const acceptList = (field.accept || []).map((m) => m.trim().toLowerCase());
     const constraint = document.createElement('p');
     constraint.className = 'hint';
-    constraint.textContent = `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)}`;
+    constraint.textContent = `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)}（大きい画像は自動圧縮します）`;
 
     const input = document.createElement('input');
     input.type = 'file';
@@ -77,23 +128,49 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
         statusNote.textContent = '';
         return;
       }
-      const mime = (file.type || '').trim().toLowerCase();
-      if (!acceptList.includes(mime)) {
+      let mime = (file.type || '').trim().toLowerCase();
+      let fileName = file.name;
+      let bytes;
+      let compressedFrom = null;
+
+      if (!acceptList.includes(mime) && !COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
         input._fileValue = undefined;
         input.value = '';
         statusNote.textContent = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
         return;
       }
-      if (file.size < 1 || file.size > maxBytes) {
-        input._fileValue = undefined;
-        input.value = '';
-        statusNote.textContent = `⚠ ファイルサイズが大きすぎます（最大 ${formatFileLimit(maxBytes)}）。`;
-        return;
-      }
+
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (file.size > maxBytes || !acceptList.includes(mime)) {
+          if (COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
+            statusNote.textContent = '画像を端末内で自動圧縮しています…';
+            const compressed = await compressImageToLimit(file, acceptList, maxBytes);
+            if (compressed) {
+              compressedFrom = file.size;
+              bytes = compressed.bytes;
+              mime = compressed.mime;
+              fileName = compressed.name;
+            }
+          }
+        }
+        if (!bytes) {
+          if (!acceptList.includes(mime)) {
+            input._fileValue = undefined;
+            input.value = '';
+            statusNote.textContent = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
+            return;
+          }
+          if (file.size < 1 || file.size > maxBytes) {
+            input._fileValue = undefined;
+            input.value = '';
+            statusNote.textContent = `⚠ ファイルサイズが大きすぎます（最大 ${formatFileLimit(maxBytes)}）。`;
+            return;
+          }
+          bytes = new Uint8Array(await file.arrayBuffer());
+        }
+
         const safety = assessAttachmentSafety({
-          filename: file.name,
+          filename: fileName,
           declaredMimeType: mime,
           headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
         });
@@ -112,7 +189,9 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
           data_b64u: base64UrlEncode(bytes),
         };
         input.required = false;
-        statusNote.textContent = `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
+        statusNote.textContent = compressedFrom
+          ? `✓ 画像を自動最適化しました: ${safety.sanitizedFilename} (${formatFileLimit(compressedFrom)} → ${formatFileLimit(bytes.byteLength)})`
+          : `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
       } catch {
         input._fileValue = undefined;
         input.value = '';
@@ -256,6 +335,22 @@ export function checkApplicantAnswers(fields, values) {
   }
 }
 
+export const PUBLIC_DID_STORAGE_KEY = 'sorane_send_public_did_v1';
+
+export function readLocalPublicAccount() {
+  try {
+    const raw = globalThis.localStorage?.getItem?.(PUBLIC_DID_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.did === 'string' && parsed.did.startsWith('did:jwk:')) {
+      return { did: parsed.did, displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '' };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export function renderV2Options(form, values = {}) {
   if (!form.allowProxy && !form.allowReplyChannel) return null;
   const details = document.createElement('details');
@@ -289,15 +384,35 @@ export function renderV2Options(form, values = {}) {
   }
 
   if (form.allowReplyChannel !== false) {
+    const localAccount = readLocalPublicAccount();
+    const initialDid = values.replyTarget?.did ?? localAccount?.did ?? '';
+
     const replyLabel = document.createElement('label');
     replyLabel.htmlFor = 'opt-reply-did';
-    replyLabel.textContent = '返信・証明証（VC）受取用の宛先 DID（任意）';
+    replyLabel.textContent = '返信・補正連絡・証明証（VC）受取用の宛先 DID（任意）';
     const replyInput = document.createElement('input');
     replyInput.type = 'text';
     replyInput.id = 'opt-reply-did';
     replyInput.placeholder = 'did:jwk:...';
     replyInput.spellcheck = false;
-    replyInput.value = values.replyTarget?.did ?? '';
+    replyInput.value = initialDid;
+
+    if (localAccount) {
+      const autoLabel = document.createElement('label');
+      autoLabel.className = 'check-row';
+      const autoCb = document.createElement('input');
+      autoCb.type = 'checkbox';
+      autoCb.id = 'opt-reply-auto';
+      autoCb.checked = initialDid === localAccount.did;
+      autoCb.addEventListener('change', () => {
+        replyInput.value = autoCb.checked ? localAccount.did : '';
+      });
+      const caption = document.createElement('span');
+      caption.textContent = `💬 補正や結果の連絡を受け取る（この端末のアカウント${localAccount.displayName ? `「${localAccount.displayName}」` : ''}を返信先に設定）`;
+      autoLabel.append(autoCb, caption);
+      details.append(autoLabel);
+    }
+
     details.append(replyLabel, replyInput);
   }
   return details;
