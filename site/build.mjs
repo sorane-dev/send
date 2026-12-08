@@ -720,7 +720,10 @@ if (androidSigners.some((value) => !/^[A-F0-9]{2}(?::[A-F0-9]{2}){31}$/.test(val
 }
 
 const assetLinks = [{
-  relation: ['delegate_permission/common.get_login_creds'],
+  relation: [
+    'delegate_permission/common.handle_all_urls',
+    'delegate_permission/common.get_login_creds',
+  ],
   target: { namespace: 'android_app', package_name: 'dev.sorane.send', sha256_cert_fingerprints: androidSigners },
 }];
 
