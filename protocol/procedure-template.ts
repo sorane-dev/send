@@ -50,6 +50,8 @@ export interface ProcedureFieldSpec {
   label: string;
   type: RosterFieldType;
   options?: string[];
+  accept?: string[];
+  max_file_bytes?: number;
   required: boolean;
   sensitivity: 'general' | 'restricted';
   allowed_roles?: string[];
@@ -345,7 +347,7 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
 
 function normalizeFieldSpec(input: unknown, path: string, applicant = false): ProcedureFieldSpec {
   const raw = procedureMapping(input, path, [
-    'id', 'label', 'type', 'options', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
+    'id', 'label', 'type', 'options', 'accept', 'max_file_bytes', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
     ...(applicant ? ['input_help'] : []),
   ]);
   if (typeof raw.id !== 'string' || typeof raw.label !== 'string') {
@@ -369,6 +371,16 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     || new Set(options).size !== options.length || !['select', 'multiselect'].includes(String(raw.type)))) {
     invalidSetting(raw, 'options', `${path}.options requires unique strings and type select or multiselect`);
   }
+  const accept = raw.accept;
+  if (accept !== undefined && (!Array.isArray(accept) || accept.some((item) => typeof item !== 'string' || !item.trim())
+    || String(raw.type) !== 'file')) {
+    invalidSetting(raw, 'accept', `${path}.accept requires a list of MIME types and type file`);
+  }
+  const maxFileBytes = raw.max_file_bytes;
+  if (maxFileBytes !== undefined && (typeof maxFileBytes !== 'number' || !Number.isSafeInteger(maxFileBytes)
+    || String(raw.type) !== 'file')) {
+    invalidSetting(raw, 'max_file_bytes', `${path}.max_file_bytes requires an integer byte limit and type file`);
+  }
   const roles = raw.allowed_roles;
   if (roles !== undefined && (raw.sensitivity !== 'restricted' || !Array.isArray(roles)
     || roles.some((role) => typeof role !== 'string' || !role.trim()))) {
@@ -388,6 +400,8 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     required: Boolean(raw.required ?? false),
     sensitivity: raw.sensitivity === 'restricted' ? 'restricted' : 'general',
     ...(Array.isArray(options) ? { options } : {}),
+    ...(Array.isArray(accept) ? { accept: accept.map((m) => m.trim().toLowerCase()) } : {}),
+    ...(typeof maxFileBytes === 'number' ? { max_file_bytes: maxFileBytes } : {}),
     ...(Array.isArray(roles) ? { allowed_roles: roles } : {}),
     ...(raw.dedup_key ? { dedup_key: true } : {}),
     ...(mask !== undefined ? { export_mask: mask } : {}),
@@ -625,6 +639,19 @@ function fieldTypeToJsonSchema(field: ProcedureFieldSpec): Record<string, unknow
       return { type: 'string', enum: field.options ?? [], title: field.label };
     case 'multiselect':
       return { type: 'array', items: { type: 'string', enum: field.options ?? [] }, title: field.label };
+    case 'file':
+      return {
+        type: 'object',
+        title: field.label,
+        properties: {
+          name: { type: 'string' },
+          mime_type: { type: 'string', enum: field.accept ?? [] },
+          size: { type: 'integer', minimum: 1, maximum: field.max_file_bytes ?? 262144 },
+          sha256: { type: 'string' },
+          data_b64u: { type: 'string' },
+        },
+        required: ['name', 'mime_type', 'size', 'sha256', 'data_b64u'],
+      };
     default:
       return { type: 'string', title: field.label };
   }
@@ -656,6 +683,8 @@ export function compileProcedureTemplate(
       required: f.required,
       sensitivity: f.sensitivity,
       ...(f.options ? { options: [...f.options] } : {}),
+      ...(f.accept ? { accept: [...f.accept] } : {}),
+      ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
       ...(f.dedup_key ? { dedup_key: true } : {}),
       ...(f.export_mask ? { export_mask: f.export_mask } : {}),
@@ -749,6 +778,8 @@ export function compileProcedureTemplate(
       required: f.required,
       sensitivity: f.sensitivity,
       ...(f.options ? { options: [...f.options] } : {}),
+      ...(f.accept ? { accept: [...f.accept] } : {}),
+      ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
       ...(f.input_help ? { input_help: f.input_help } : {}),
     })),

@@ -72,6 +72,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const owner = await openPage();
     await owner.goto(origin + '/app/#procedure-template');
     await owner.locator('#onboard-name').fill('テスト受付');
+    await owner.locator('.onboard-advanced summary').click();
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
     await owner.locator('#btn-start').click();
     const uploadControl = owner.locator('#procedure-file');

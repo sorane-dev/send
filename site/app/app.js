@@ -84,9 +84,46 @@ const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
 const STORAGE_WALLET_VAULT = 'sorane_send_wallet_vault_v1';
 const STORAGE_WALLET_INDEX = 'sorane_send_wallet_index_v1';
 const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
-const FIRST_CONTACT_POLL_MS = 20_000;
+const STORAGE_ADMIN_CONTACT = 'sorane_send_admin_contact_v1';
+const FIRST_CONTACT_POLL_MS = 10_000;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function formatFileSize(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getAdminContactUri() {
+  try {
+    return (localStorage.getItem(STORAGE_ADMIN_CONTACT) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function openAdminContact() {
+  const raw = getAdminContactUri();
+  if (!raw) {
+    toast('システム管理者の窓口が未設定です。設定画面から登録するか、使い方ガイドをご利用ください。');
+    setWorkspaceMode('ai');
+    return;
+  }
+  let query = raw;
+  let requireManifest = false;
+  if (query.startsWith('https://')) {
+    const url = new URL(query);
+    if (url.origin !== location.origin || url.pathname !== location.pathname) {
+      throw new Error('Paste a contact link from this soraneSend site.');
+    }
+    query = parseBrowserContactLink(url.hash.slice(1)).uri;
+    requireManifest = true;
+  }
+  await addContactForChat(query, 'システム管理者', requireManifest);
+}
 
 const state = {
   pendingContactLink: null,
@@ -240,15 +277,15 @@ async function fetchManifest(relays, keyHash) {
 function renderShell() {
   if (!state.identity) {
     const pending = state.pendingContactLink;
-    $('onboard-contact-note').textContent = pending ? `Start a chat with ${pending.name}.` : '';
+    $('onboard-contact-note').textContent = pending ? `「${pending.name}」さんとのやり取りを始めるために鍵を作成します。` : '';
     $('onboard-contact-note').classList.toggle('hidden', !pending);
-    $('btn-start').textContent = pending ? 'Create keys and open chat' : 'Get started';
+    $('btn-start').textContent = pending ? '鍵を作成してチャットを開く' : 'はじめる';
     $('onboarding').classList.remove('hidden');
     $('app-shell').classList.add('hidden');
     const storedVault = localStorage.getItem(STORAGE_VAULT);
     $('btn-start').disabled = Boolean(storedVault);
-    $('btn-onboard-passkey').textContent = storedVault ? 'Unlock local account' : 'Restore account with a passkey';
-    if (!storedVault && localStorage.getItem(STORAGE_STATE)) $('btn-start').textContent = 'Protect and migrate this account';
+    $('btn-onboard-passkey').textContent = storedVault ? 'ローカルアカウントのロックを解除' : 'パスキーでアカウントを復元';
+    if (!storedVault && localStorage.getItem(STORAGE_STATE)) $('btn-start').textContent = '既存アカウントを暗号化保護して移行';
     return;
   }
   $('onboarding').classList.add('hidden');
@@ -258,6 +295,8 @@ function renderShell() {
   $('me-avatar').textContent = name.slice(0, 1).toUpperCase();
   $('settings-keyhash').value = state.identity.keyHash;
   $('settings-relay-url').value = state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
+  const adminInput = $('settings-admin-contact');
+  if (adminInput) adminInput.value = getAdminContactUri();
   $('settings-send-uri').value = formatSendUri({
     keyHash: state.identity.keyHash,
     did: state.identity.did,
@@ -279,16 +318,72 @@ function renderChatList() {
   const q = ($('chat-search').value || '').trim().toLowerCase();
   list.innerHTML = '';
 
+  // Always show built-in support/guide & system admin entries so the chat list is never a dead end
+  if (!q || '使い方ガイド'.includes(q) || 'guide'.includes(q) || 'サポート'.includes(q) || '管理者'.includes(q)) {
+    const secLabel = document.createElement('li');
+    secLabel.className = 'chat-section-label';
+    secLabel.textContent = 'サポート・質問';
+    list.appendChild(secLabel);
+
+    if (!q || '使い方ガイド'.includes(q) || 'guide'.includes(q) || 'サポート'.includes(q)) {
+      const guideLi = document.createElement('li');
+      guideLi.className = `chat-item system-item${state.activeMode === 'ai' ? ' active' : ''}`;
+      guideLi.addEventListener('click', () => setWorkspaceMode('ai'));
+      const gAv = document.createElement('div');
+      gAv.className = 'avatar guide-avatar';
+      gAv.textContent = '🛡';
+      const gMeta = document.createElement('div');
+      gMeta.className = 'chat-meta';
+      const gName = document.createElement('div');
+      gName.className = 'chat-name';
+      gName.textContent = '使い方ガイド（オフライン可）';
+      const gPrev = document.createElement('div');
+      gPrev.className = 'chat-preview';
+      gPrev.textContent = 'ファイル送信や暗号化の仕組みを質問できます';
+      gMeta.append(gName, gPrev);
+      guideLi.append(gAv, gMeta);
+      list.appendChild(guideLi);
+    }
+
+    if (!q || 'システム管理者'.includes(q) || '管理者'.includes(q) || 'サポート'.includes(q)) {
+      const hasAdmin = Boolean(getAdminContactUri());
+      const adminLi = document.createElement('li');
+      adminLi.className = 'chat-item system-item';
+      adminLi.addEventListener('click', () => {
+        openAdminContact().catch((err) => toast(err.message, 'err'));
+      });
+      const aAv = document.createElement('div');
+      aAv.className = 'avatar admin-avatar';
+      aAv.textContent = '🧑‍💼';
+      const aMeta = document.createElement('div');
+      aMeta.className = 'chat-meta';
+      const aName = document.createElement('div');
+      aName.className = 'chat-name';
+      aName.textContent = 'システム管理者（お問い合わせ）';
+      const aPrev = document.createElement('div');
+      aPrev.className = 'chat-preview';
+      aPrev.textContent = hasAdmin ? '暗号化チャットで直接質問できます' : '設定から組織の窓口を登録できます';
+      aMeta.append(aName, aPrev);
+      adminLi.append(aAv, aMeta);
+      list.appendChild(adminLi);
+    }
+  }
+
   const peers = Object.values(state.contacts).filter((c) => {
     if (!q) return true;
     return (c.label || '').toLowerCase().includes(q) || c.alias.toLowerCase().includes(q);
   });
 
   if (firstContact) return;
+  const peerLabel = document.createElement('li');
+  peerLabel.className = 'chat-section-label';
+  peerLabel.textContent = '連絡先';
+  list.appendChild(peerLabel);
+
   if (peers.length === 0) {
     const li = document.createElement('li');
     li.className = 'muted small empty-list-note';
-    li.textContent = 'No matching contacts';
+    li.textContent = '一致する連絡先がありません';
     list.appendChild(li);
     return;
   }
@@ -314,12 +409,14 @@ function renderChatList() {
     const prevEl = document.createElement('div');
     prevEl.className = 'chat-preview';
     if (!last) {
-      prevEl.textContent = 'Select to send a message';
+      prevEl.textContent = 'タップしてメッセージ・ファイルを送信';
     } else if (last.kind === 'oid4vp.request') {
       prevEl.textContent = last.fulfilled ? '✓ 証明書を提示しました' : '🪪 証明書提示リクエスト待機中';
     } else if (last.kind === KIND_SELECTIVE_DISCLOSURE) {
       const labels = Object.keys(last.disclosedClaims || {}).map(friendlyClaimLabel).join('・');
       prevEl.textContent = `🪪 選択的開示（${labels}）`;
+    } else if (last.attachment || last.fileMeta) {
+      prevEl.textContent = `📎 ${last.attachment?.name || last.fileMeta?.name || last.text}`;
     } else {
       prevEl.textContent = last.text;
     }
@@ -468,6 +565,32 @@ function renderActiveChat() {
       }
       wrap.appendChild(table);
       bubble.appendChild(wrap);
+    } else if (m.attachment || m.fileMeta) {
+      const card = document.createElement('div');
+      card.className = 'attachment-card';
+      const fileName = m.attachment?.name || m.fileMeta?.name || m.text || 'attachment';
+      const fileSize = m.attachment?.ref?.plain_size ?? m.fileMeta?.size ?? (m.attachment?.inline ? Math.floor((m.attachment.inline.length * 3) / 4) : null);
+      const mimeType = m.attachment?.ref?.mime_type || m.fileMeta?.mimeType || '';
+      const safety = assessAttachmentSafety({ filename: fileName, declaredMimeType: mimeType || undefined });
+
+      const head = document.createElement('div');
+      head.className = 'attachment-card-head';
+      head.textContent = `📎 ${safety.sanitizedFilename || fileName}`;
+      card.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'attachment-meta';
+      if (fileSize !== null) {
+        const sizeSpan = document.createElement('span');
+        sizeSpan.textContent = formatFileSize(fileSize);
+        meta.appendChild(sizeSpan);
+      }
+      const badge = document.createElement('span');
+      badge.className = `attachment-badge ${safety.risk === 'high' ? 'risk-high' : 'risk-safe'}`;
+      badge.textContent = safety.risk === 'high' ? '⚠ 要注意ファイル' : '🔒 E2EE・安全性確認済み';
+      meta.appendChild(badge);
+      card.appendChild(meta);
+      bubble.appendChild(card);
     } else {
       const body = document.createElement('div');
       body.textContent = m.text;
@@ -482,12 +605,13 @@ function renderActiveChat() {
     if (m.dir === 'in' && m.attachment) {
       const save = document.createElement('button');
       save.type = 'button';
-      save.className = 'btn';
-      save.textContent = 'Save attachment';
+      save.className = 'btn primary small-btn';
+      save.textContent = '安全に保存';
       save.addEventListener('click', async () => {
         save.disabled = true;
         try {
           await saveAttachment(m.attachment);
+          toast('ファイルを保存しました');
         } catch (error) {
           if (error.name !== 'AbortError') toast(error.message, 'err');
         } finally {
@@ -501,8 +625,8 @@ function renderActiveChat() {
       const reportBtn = document.createElement('button');
       reportBtn.type = 'button';
       reportBtn.className = 'btn small-btn';
-      reportBtn.textContent = 'Report';
-      reportBtn.title = 'Submit a signed E2EE abuse report for this message';
+      reportBtn.textContent = '報告';
+      reportBtn.title = 'このメッセージについて署名付きE2EE不適切報告を送信します';
       reportBtn.addEventListener('click', async () => {
         reportBtn.disabled = true;
         try {
@@ -900,7 +1024,7 @@ async function refreshStorageBuckets() {
   const { buckets, default_id } = await requestStorageBuckets(relay, { method: 'GET' }, { auth });
   const chooser = $('composer-storage');
   const selected = chooser.value;
-  chooser.replaceChildren(new Option('Default', ''));
+  chooser.replaceChildren(new Option('標準ストレージ', ''));
   const list = $('storage-buckets');
   list.replaceChildren();
   const mutate = async (method, storage_id) => {
@@ -915,20 +1039,22 @@ async function refreshStorageBuckets() {
     element.addEventListener('click', () => action().catch((error) => toast(error.message, 'err')));
     return element;
   };
-  for (const profile of buckets.filter((item) => item.active)) {
+  const activeBuckets = buckets.filter((item) => item.active);
+  for (const profile of activeBuckets) {
     chooser.add(new Option(profile.label, profile.id));
     const row = document.createElement('div');
     const title = document.createElement('p');
     title.textContent = `${profile.label} · ${profile.maxFileBytes / 1_000_000_000} GB`;
     row.append(title);
     if (profile.id === default_id) {
-      row.append(button('Clear default', () => mutate('PATCH', null)));
+      row.append(button('既定を解除', () => mutate('PATCH', null)));
     } else {
-      row.append(button('Set as default', () => mutate('PATCH', profile.id)));
+      row.append(button('既定に設定', () => mutate('PATCH', profile.id)));
     }
-    row.append(button('Disable', () => mutate('DELETE', profile.id)));
+    row.append(button('無効化', () => mutate('DELETE', profile.id)));
     list.append(row);
   }
+  chooser.classList.toggle('hidden', activeBuckets.length === 0);
   if ([...chooser.options].some((option) => option.value === selected)) chooser.value = selected;
 }
 
@@ -936,30 +1062,51 @@ async function sendAttachment(file) {
   const identity = state.identity;
   const peer = state.contacts[state.activePeer];
   if (!identity || !peer) return;
-  if (!peer.manifest) peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
-  if (!peer.manifest) throw new Error('Recipient public key not found');
-  const { relay, auth } = storageContext(identity);
-  const primary = [...peer.manifest.relays].sort((a, b) => a.priority - b.priority)[0];
-  if (!primary || getRelayApiBase(primary.url) !== relay.url) {
-    throw new Error('Choose the recipient’s relay before sending an attachment');
+  const statusEl = $('upload-status');
+  const sizeLabel = formatFileSize(file.size);
+  if (statusEl) {
+    statusEl.textContent = `🔒 暗号化して送信中: ${file.name}${sizeLabel ? ` (${sizeLabel})` : ''} ...`;
+    statusEl.classList.remove('hidden');
   }
-  const { result } = await sealAndDeliverDocumentAuto({
-    senderPrivateJwk: auth.rootPrivateJwk,
-    senderPublicJwk: auth.rootPublicJwk,
-    recipientManifest: peer.manifest,
-    docId: crypto.randomUUID(),
-    source: file,
-    filename: file.name,
-    mimeType: file.type || 'application/octet-stream',
-    storageBucketId: $('composer-storage').value || 'default',
-  });
-  if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
-  (state.messages[peer.keyHash] ||= []).push({
-    id: result.envelopeId, dir: 'out', text: file.name, ts: Date.now(),
-  });
-  saveState();
-  renderChatList();
-  renderActiveChat();
+  try {
+    if (!peer.manifest) peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
+    if (!peer.manifest) throw new Error('Recipient public key not found');
+    const { relay, auth } = storageContext(identity);
+    const primary = [...peer.manifest.relays].sort((a, b) => a.priority - b.priority)[0];
+    if (!primary || getRelayApiBase(primary.url) !== relay.url) {
+      throw new Error('Choose the recipient’s relay before sending an attachment');
+    }
+    const { result } = await sealAndDeliverDocumentAuto({
+      senderPrivateJwk: auth.rootPrivateJwk,
+      senderPublicJwk: auth.rootPublicJwk,
+      recipientManifest: peer.manifest,
+      docId: crypto.randomUUID(),
+      source: file,
+      filename: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      storageBucketId: $('composer-storage').value || 'default',
+    });
+    if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+    (state.messages[peer.keyHash] ||= []).push({
+      id: result.envelopeId,
+      dir: 'out',
+      text: file.name,
+      fileMeta: {
+        name: file.name,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+      },
+      ts: Date.now(),
+    });
+    saveState();
+    renderChatList();
+    renderActiveChat();
+  } finally {
+    if (statusEl) {
+      statusEl.textContent = '';
+      statusEl.classList.add('hidden');
+    }
+  }
 }
 
 function attachmentFileName(name) {
@@ -971,9 +1118,9 @@ function confirmRiskyAttachment(assessment) {
   if (typeof window.confirm !== 'function') return false;
   const detail = assessment.reasons.join(', ');
   return window.confirm(
-    `Security warning: "${assessment.sanitizedFilename}" was flagged as high-risk (${detail}). `
-    + 'Because soraneSend uses end-to-end encryption, the relay cannot scan attachments for malware. '
-    + 'Save this file anyway?',
+    `セキュリティ警告:「${assessment.sanitizedFilename}」は高リスクと判定されました（${detail}）。\n`
+    + 'soraneSend はエンドツーエンド暗号化を使用しているため、サーバー側でマルウェア検査を行えません。\n'
+    + '送信元を信頼できる場合のみ保存してください。このまま保存しますか？',
   );
 }
 
@@ -1219,7 +1366,7 @@ async function checkInbox(quiet = false) {
 }
 
 function checkForFirstMessage() {
-  if (document.visibilityState !== 'visible' || state.activeMode !== 'chat' || Object.keys(state.contacts).length) return;
+  if (document.visibilityState !== 'visible') return;
   if (state.identity?.signing?.privateJwk && state.identity?.encryption?.privateJwk) checkInbox(true);
 }
 
@@ -2919,22 +3066,96 @@ function init() {
 
   $('form-new-chat').addEventListener('submit', (e) => resolveNewChat(e).catch((err) => toast(err.message, 'err')));
   $('composer-form').addEventListener('submit', (e) => sendMessage(e).catch((err) => toast(err.message, 'err')));
-  $('btn-attach').addEventListener('click', () => $('composer-file').click());
-  $('composer-file').addEventListener('change', async (event) => {
-    const file = event.target.files[0];
-    event.target.value = '';
+
+  const sendFileFromUi = async (file) => {
     if (!file) return;
     $('btn-attach').disabled = true;
     try {
-      toast('Sending attachment');
+      toast('ファイルを暗号化して送信しています...');
       await sendAttachment(file);
-      toast('Attachment sent');
+      toast('ファイルを暗号化送信しました');
     } catch (error) {
       toast(error.message, 'err');
     } finally {
       $('btn-attach').disabled = false;
     }
+  };
+  $('btn-attach').addEventListener('click', () => $('composer-file').click());
+  $('composer-file').addEventListener('change', async (event) => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    await sendFileFromUi(file);
   });
+
+  // Drag-and-drop file upload on active chat pane
+  const activeChatEl = $('active-chat');
+  const dropOverlay = $('chat-drop-overlay');
+  if (activeChatEl && dropOverlay) {
+    let dragDepth = 0;
+    activeChatEl.addEventListener('dragenter', (e) => {
+      if (!state.activePeer) return;
+      e.preventDefault();
+      dragDepth += 1;
+      dropOverlay.classList.remove('hidden');
+    });
+    activeChatEl.addEventListener('dragover', (e) => {
+      if (!state.activePeer) return;
+      e.preventDefault();
+    });
+    activeChatEl.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.classList.add('hidden');
+    });
+    activeChatEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.classList.add('hidden');
+      const file = e.dataTransfer?.files?.[0];
+      if (file && state.activePeer) void sendFileFromUi(file);
+    });
+  }
+
+  // Purpose-driven home launcher actions
+  $('btn-home-send-file')?.addEventListener('click', () => {
+    const keys = Object.keys(state.contacts);
+    if (keys.length > 0) {
+      openChat(keys[0]);
+      toast('相手を選択しました。「📎 添付」またはドラッグ＆ドロップで送信できます');
+    } else {
+      openNewChat();
+    }
+  });
+  $('btn-home-invite')?.addEventListener('click', (event) => {
+    shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
+  });
+  $('btn-home-open-forms')?.addEventListener('click', () => setWorkspaceMode('roster'));
+  $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
+  $('btn-home-sync')?.addEventListener('click', () => checkInbox());
+  $('btn-home-open-settings')?.addEventListener('click', openSettingsModal);
+  $('btn-home-open-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
+
+  // System administrator contact settings
+  $('btn-save-admin-contact')?.addEventListener('click', () => {
+    const val = ($('settings-admin-contact')?.value || '').trim();
+    if (!val) {
+      localStorage.removeItem(STORAGE_ADMIN_CONTACT);
+      renderChatList();
+      toast('システム管理者の窓口設定をクリアしました');
+      return;
+    }
+    localStorage.setItem(STORAGE_ADMIN_CONTACT, val);
+    renderChatList();
+    toast('システム管理者の窓口を保存しました');
+  });
+  $('btn-clear-admin-contact')?.addEventListener('click', () => {
+    localStorage.removeItem(STORAGE_ADMIN_CONTACT);
+    const input = $('settings-admin-contact');
+    if (input) input.value = '';
+    renderChatList();
+    toast('システム管理者の窓口設定をクリアしました');
+  });
+
   $('storage-details').addEventListener('toggle', () => {
     if ($('storage-details').open) refreshStorageBuckets().catch((error) => toast(error.message, 'err'));
   });
@@ -2978,7 +3199,7 @@ function init() {
 
   $('btn-copy-uri').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('settings-send-uri').value);
-    toast('Sharing link copied');
+    toast('共有アドレスをコピーしました');
   });
   $('btn-passkey-protect').addEventListener('click', () => protectWithPasskey().catch((e) => toast(e.message, 'err')));
   $('btn-passkey-restore').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
@@ -3063,7 +3284,7 @@ function setWorkspaceMode(mode) {
 
   const titleEl = $('sidebar-title');
   if (titleEl) {
-    titleEl.textContent = next === 'roster' ? '名簿管理' : next === 'ai' ? 'AI Hub' : next === 'wallet' ? 'Wallet' : 'Chats';
+    titleEl.textContent = next === 'roster' ? 'フォーム・名簿' : next === 'ai' ? '使い方ガイド' : next === 'wallet' ? '証明書ウォレット' : 'ホーム・トーク';
   }
 
   if (next === 'roster') {
@@ -3461,6 +3682,23 @@ function initAiAndWalletModes() {
     async ensureManifest(identity, relay) {
       const published = await fetchManifest(relay, identity.keyHash);
       if (!published || published.seq < identity.manifest.seq) await publishManifest(identity);
+    },
+    async openChatWithDid(did, label = '') {
+      if (!state.identity) throw new Error('先にアカウントを作成してください');
+      const keyHash = await keyHashFromDid(did);
+      const relay = state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
+      const manifest = await fetchManifest([relay], keyHash).catch(() => null);
+      pinContact({
+        keyHash,
+        did,
+        alias: label || `did:${keyHash.slice(0, 8)}`,
+        label: label || '',
+        relays: [relay],
+        manifest,
+        trustLevel: 'self_asserted',
+      });
+      openChat(keyHash);
+      toast(`${label || '申請者'}との暗号化チャットを開きました`);
     },
     attachProcedureGuide(guide) {
       procedureGuide = guide;

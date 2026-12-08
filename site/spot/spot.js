@@ -3,7 +3,8 @@ import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
   prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
-import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
+import { DEFAULT_PUBLIC_RELAY_URL, formatSendUri } from '../app/protocol/findability.js';
+import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
 import {
@@ -202,6 +203,26 @@ function render() {
   element('retry').hidden = !state.pending;
   element('download').hidden = !state.pending;
   element('show-qr').hidden = !fitsQr;
+  const connectBox = element('connect-organizer-box');
+  const connectLink = element('connect-organizer-app');
+  if (connectBox && connectLink) {
+    connectBox.hidden = !state.sent || !form.receiverDid;
+    if (state.sent && form.receiverDid) {
+      const targetDid = form.receiverDid;
+      const targetRelay = form.relay ? new URL(form.relay).origin : DEFAULT_PUBLIC_RELAY_URL;
+      void keyHashFromDid(targetDid).then((keyHash) => {
+        const uri = formatSendUri({
+          keyHash,
+          did: targetDid,
+          relays: [targetRelay],
+          displayName: form.title || '主催者',
+        });
+        connectLink.href = `../app/#${new URLSearchParams({ contact: uri }).toString()}`;
+      }).catch(() => {
+        connectBox.hidden = true;
+      });
+    }
+  }
 
   if (downloadUrl) URL.revokeObjectURL(downloadUrl);
   if (state.pending) {
@@ -308,21 +329,40 @@ function stopInviteCamera() {
   if (stopBtn) stopBtn.hidden = true;
 }
 
-async function applyInvitationToken(token) {
+function extractInvitationToken(raw) {
+  const text = String(raw || '').trim();
+  if (text.startsWith('sorane-spot:') || text.startsWith('sorane-spot-ref:')) return text;
+  try {
+    const url = new URL(text);
+    if (url.hash.startsWith('#invite=')) {
+      const inner = decodeURIComponent(url.hash.slice('#invite='.length)).trim();
+      if (inner.startsWith('sorane-spot:') || inner.startsWith('sorane-spot-ref:')) return inner;
+    }
+  } catch {
+    // not a URL
+  }
+  return text;
+}
+
+async function applyInvitationToken(rawToken) {
+  const token = extractInvitationToken(rawToken);
   element('invitation').value = token;
   const fpEl = element('organizer-fingerprint');
+  const manualDetails = element('invitation-manual-details');
   try {
     const preview = await inspectSpotInvitationUnverified(token);
     if (!element('recipient').value.trim()) {
       element('recipient').value = preview.receiverDid;
     }
     if (fpEl) {
-      fpEl.textContent = `主催者確認コード: ${preview.keyHashShort}${preview.title ? `（${preview.title}）` : ''}。主催者から案内されたコードと照合して「帳票を開く」を押してください。`;
+      fpEl.textContent = `宛先フォーム${preview.title ? `「${preview.title}」` : ''} · 主催者確認コード: ${preview.keyHashShort}。主催者から案内されたコードと照合して「このフォームを開く」を押してください。`;
       fpEl.hidden = false;
     }
-    status.textContent = '招待 QR を読み取りました。主催者確認コードを確認して「帳票を開く」を押してください。';
+    if (manualDetails) manualDetails.open = false;
+    status.textContent = '招待を読み込みました。主催者確認コードを確認して「このフォームを開く」を押してください。';
   } catch {
     if (fpEl) fpEl.hidden = true;
+    if (manualDetails) manualDetails.open = true;
     status.textContent = '招待 QR を読み取りました。主催者の宛先 DID を入力してください。';
   }
 }
@@ -336,10 +376,12 @@ element('btn-invite-camera')?.addEventListener('click', () => {
     element('btn-invite-camera-stop').hidden = false;
     status.textContent = 'カメラを起動しました。掲示板の招待 QR を映してください。';
     inviteScanner = await startCameraQrScanner(video, {
-      acceptPrefixes: ['sorane-spot:', 'sorane-spot-ref:'],
+      acceptPrefixes: ['sorane-spot:', 'sorane-spot-ref:', 'https://', 'http://'],
       onDetect: async (data) => {
+        const extracted = extractInvitationToken(data);
+        if (!extracted.startsWith('sorane-spot:') && !extracted.startsWith('sorane-spot-ref:')) return;
         stopInviteCamera();
-        await applyInvitationToken(data);
+        await applyInvitationToken(extracted);
       },
     });
   }, 'カメラを起動できませんでした。権限を確認するか、画像ファイルを選択してください。');

@@ -1227,3 +1227,207 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   color: #bbf7d0;
   margin-top: 0.2rem;
 }
+
+/* Step 1: Purpose-driven Home Launcher, Support Items, D&D & Attachment Cards */
+.onboard-context-note {
+  background: rgba(44, 107, 237, 0.16);
+  border: 1px solid rgba(44, 107, 237, 0.45);
+  color: #dbeafe;
+  border-radius: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.86rem;
+  margin: 0.75rem 0 0;
+}
+.onboard-advanced {
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  background: rgba(255, 255, 255, 0.02);
+}
+.onboard-advanced summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.empty-chat.home-launcher {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+  text-align: left;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+.home-hero {
+  text-align: center;
+  padding: 0.5rem 0;
+}
+.home-hero h2 {
+  margin: 0.25rem 0 0.4rem;
+  font-size: 1.35rem;
+}
+.home-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.9rem;
+}
+.home-card {
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+  border-radius: 0.85rem;
+  padding: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.home-card h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+.home-card p {
+  margin: 0;
+  flex: 1;
+}
+.home-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem 1.25rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.chat-section-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 0.55rem 0.75rem 0.25rem;
+  letter-spacing: 0.03em;
+}
+.chat-item.system-item {
+  border: 1px solid rgba(44, 107, 237, 0.22);
+  background: rgba(44, 107, 237, 0.06);
+  margin-bottom: 0.35rem;
+}
+.chat-item.system-item:hover {
+  background: rgba(44, 107, 237, 0.14);
+}
+.avatar.guide-avatar {
+  background: #1d4ed8;
+}
+.avatar.admin-avatar {
+  background: #0f766e;
+}
+
+.active-chat {
+  position: relative;
+}
+.drop-overlay {
+  position: absolute;
+  inset: 3.5rem 0 0 0;
+  z-index: 30;
+  background: rgba(18, 19, 22, 0.82);
+  display: grid;
+  place-items: center;
+  padding: 1.5rem;
+  pointer-events: none;
+}
+.drop-overlay-box {
+  border: 2px dashed var(--signal-blue-hover);
+  border-radius: 1rem;
+  padding: 2rem 2.5rem;
+  background: rgba(44, 107, 237, 0.16);
+  color: #eff6ff;
+  font-weight: 700;
+  font-size: 1.05rem;
+  text-align: center;
+}
+
+.upload-status {
+  padding: 0.45rem 1rem;
+  background: rgba(44, 107, 237, 0.14);
+  border-top: 1px solid rgba(44, 107, 237, 0.35);
+  color: #dbeafe;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.attachment-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 210px;
+}
+.attachment-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  word-break: break-all;
+}
+.attachment-meta {
+  font-size: 0.78rem;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.attachment-badge {
+  display: inline-block;
+  font-size: 0.72rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.attachment-badge.risk-safe {
+  background: rgba(52, 211, 153, 0.18);
+  color: #a7f3d0;
+}
+.attachment-badge.risk-high {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+}
+
+/* Step 2: Easy Procedure Form Builder */
+.builder-form {
+  margin-top: 0.75rem;
+}
+.builder-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.75rem;
+}
+.builder-fields-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.5rem;
+}
+.builder-fields-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.builder-field-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1.4fr) 110px minmax(140px, 1.2fr) auto auto;
+  gap: 0.45rem;
+  align-items: center;
+  padding: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 0.55rem;
+  background: rgba(15, 23, 42, 0.28);
+}
+@media (max-width: 720px) {
+  .builder-field-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+

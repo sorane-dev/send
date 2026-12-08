@@ -11,7 +11,7 @@ import {
 } from './delivery-envelope.js';
 import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance } from './procedure-guidance.js';
 import {
-  computeDedupDigests, createSignedRosterEvent, sealRestrictedRosterFields,
+  computeDedupDigests, createSignedRosterEvent, isRosterFileValue, sealRestrictedRosterFields,
   validateRosterFieldDefinition, validateRosterValues,
   type ProxyRegistrationMeta, type ReplyTarget, type Roster, type RosterField,
   type RosterFieldValue, type RosterTrustLevel, type SignedRosterEvent,
@@ -447,6 +447,8 @@ function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
       label: f.label,
       type: f.type,
       ...(f.options ? { options: f.options } : {}),
+      ...(f.accept ? { accept: f.accept } : {}),
+      ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
       ...(f.required ? { required: true } : {}),
       ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
       ...(f.input_help ? { input_help: f.input_help } : {}),
@@ -478,6 +480,8 @@ export function spotFormV2FromRoster(
     required: f.required,
     sensitivity: f.sensitivity,
     ...(f.options ? { options: f.options } : {}),
+    ...(f.accept ? { accept: f.accept } : {}),
+    ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
     ...(f.allowed_roles ? { allowed_roles: f.allowed_roles } : {}),
   }));
   return {
@@ -599,9 +603,23 @@ export async function loadSpotFormV2(
   return { form, formSha256, manifest };
 }
 
+const MAX_V2_FILES_TOTAL_BYTES = 327_680; // 320 KiB total raw file bytes across inline file fields
+
 export function validateSpotResponseV2Values(fields: readonly RosterField[], values: Record<string, unknown>) {
   const normalized = validateRosterValues(fields, values);
-  if (encoder.encode(JSON.stringify(normalized.general)).length > MAX_V2_ANSWER_BYTES) {
+  const nonFileGeneral: Record<string, RosterFieldValue> = {};
+  let totalFileBytes = 0;
+  for (const [k, v] of Object.entries(normalized.general)) {
+    if (isRosterFileValue(v)) {
+      totalFileBytes += v.size;
+    } else {
+      nonFileGeneral[k] = v;
+    }
+  }
+  if (encoder.encode(JSON.stringify(nonFileGeneral)).length > MAX_V2_ANSWER_BYTES) {
+    throw new SpotV2AnswerSizeError();
+  }
+  if (totalFileBytes > MAX_V2_FILES_TOTAL_BYTES) {
     throw new SpotV2AnswerSizeError();
   }
   return normalized;
