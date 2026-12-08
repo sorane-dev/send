@@ -1,6 +1,23 @@
+---
+type: user-manual
+title: soraneSend 取扱説明書（利用者・現場運用者マニュアル）
+status: active
+topic: Manual
+audience: ["user", "operator", "developer"]
+updated_at: "2026-12-08"
+tags:
+  - soraneSend
+  - manual
+  - pwa
+  - pqc
+  - soraneSpot
+  - mcp
+---
+
 # soraneSend 取扱説明書（利用者・現場運用者マニュアル）
 
-> **評価プロトタイプに関する注意**: 本リポジトリはエンドツーエンド暗号化（E2EE）文書配信・現場受付・名簿管理プロトコルの評価プロトタイプです。公開評価リレーでは合成データおよびテスト鍵を使用してください。本番運用には独自リレーおよび法務体制の整備が必要です。
+> [!IMPORTANT] 評価プロトタイプに関する注意
+> 本リポジトリはエンドツーエンド暗号化（E2EE）文書配信・現場受付・名簿管理プロトコルの評価プロトタイプです。公開評価リレーでは合成データおよびテスト鍵を使用してください。本番運用には独自リレーおよび法務体制の整備が必要です。
 
 ---
 
@@ -69,12 +86,12 @@ soraneSend は、リレーサーバーが本文や添付ファイルを一切復
 
 ## 3. ポスト量子暗号（PQC）準備度監査とワンクリック移行
 
-既存アカウント（古典 `ES256` ルート鍵等）を **ML-DSA-65 + X-Wing（`require_pqc_encryption: true`）** へ安全に移行できます。
+既存アカウント（古典 `ES256` ルート鍵等）を **ML-DSA-65 + X-Wing（標準 PQC、`require_pqc_encryption: true`）** または **ML-DSA-87 + ML-KEM-1024（CNSA 2.0 厳格プロファイル / NIST Category 5）** へ安全に移行できます。
 
 ### 3.1 Web PWA からの手順
 1. **⚙（Settings）** を開き、**「Post-Quantum Cryptography (PQC) readiness」** セクションを確認します。
-2. 現在の Manifest に対する **Grade（A〜F）・スコア（0〜100）・検出リスク** が自動表示されます。
-3. 移行先の署名アルゴリズム（既定：`ML-DSA-65`、他に `FN-DSA-512` / `SLH-DSA-SHA2-128f` / `SLH-DSA-SHAKE-128f`）を選択し、必要に応じて古典 P-256 フォールバック維持チェックを設定します。
+2. 現在の Manifest に対する **Grade（A〜F）・スコア（0〜100）・CNSA 2.0 準拠判定・検出リスク** が自動表示されます。
+3. 移行先の署名アルゴリズム（既定：`ML-DSA-65`、CNSA 2.0 厳格：`ML-DSA-87`、他に `SLH-DSA-SHA2-128f` / `SLH-DSA-SHAKE-128f`。なお `FN-DSA-512` は FIPS 206 ドラフトのため既定 `denied`・オプトイン専用）を選択し、必要に応じて古典 P-256 フォールバック維持チェックを設定します。
 4. **「Migrate identity to PQC」** をクリックすると、双方向署名の `KeySuccessionCert` と新 Manifest が生成され、リレーの `POST /manifests/{old_key_hash}/succeed` へ自動送信されます（オフライン時はローカル更新後に再公開可能）。
 
 ### 3.2 CLI からの手順
@@ -82,9 +99,15 @@ soraneSend は、リレーサーバーが本文や添付ファイルを一切復
 # 現在の準備度を監査（JSON 出力）
 npm run send:cli -- pqc audit --principal alice
 
-# ML-DSA-65 + X-Wing へワンクリック移行（--publish でリレー継承 API へ送信）
+# 標準 PQC（ML-DSA-65 + X-Wing）へワンクリック移行（--publish でリレー継承 API へ送信）
 npm run send:cli -- pqc migrate --principal alice --alg ML-DSA-65 --publish
+
+# CNSA 2.0 厳格プロファイル（ML-DSA-87 + ML-KEM-1024）へ移行
+npm run send:cli -- pqc migrate --principal alice --profile cnsa-2.0 --publish
 ```
+
+> [!TIP] リレー側のランタイム暗号ポリシー強制
+> リレー環境変数 `DELIVERY_AGILITY_POLICY` に `cnsa-2.0`（またはカスタム JSON ポリシー）を設定すると、Manifest 検証・Webhook HMAC・アルゴリズム利用テレメトリまで一貫してランタイム強制できます。
 
 ---
 
@@ -154,16 +177,16 @@ npm run send:cli -- mcp serve --profile triage-bot
 
 ## 8. 法務・コンプライアンス運用 CLI
 
-開示請求・権利侵害申告（DMCA / DSA / プロバイダ責任制限法）・CSAM/NCMEC 通報およびアクセス監査ログのオフライン運用には、[`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) を使用します。詳細な手順は [`docs/operations/compliance-runbook-ja.md`](../operations/compliance-runbook-ja.md) に従ってください。
+開示請求・権利侵害申告（DMCA / DSA / 情報流通プラットフォーム対処法）・CSAM/NCMEC 通報およびアクセス監査ログのオフライン運用には、[`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) を使用します。リレー側公開鍵（`DELIVERY_AUDIT_PUBLIC_KEY_JWK`）は `P-256` ECIES に加え **PQC 公開鍵（`X-Wing` / `ML-KEM-1024`）による Write-Only 封緘** に対応し、管理者監査チェーンは `sha-256` / `sha-384` / `sha-512` / `sha3-256` のエポック遷移を検証できます。詳細な手順は [`docs/operations/compliance-runbook-ja.md`](../operations/compliance-runbook-ja.md) に従ってください。
 
 ```bash
-# 監査用 ECIES 鍵ペア生成（オフライン端末で実行）
+# 監査用鍵ペア生成（オフライン端末で実行）
 node scripts/compliance-ops.mjs keygen --out-dir ./audit-keys
 
-# Write-Only 暗号化アクセス監査ログの復号
+# Write-Only 暗号化アクセス監査ログの復号（p256v1: / xwing1: / mlkem1024v1: 対応）
 node scripts/compliance-ops.mjs decrypt-audit --private-key ./audit-keys/audit-priv.jwk.json --input ./audit-log.ndjson
 
-# ハッシュチェーン整合性検証
+# ハッシュチェーン整合性検証（エポック遷移対応）
 node scripts/compliance-ops.mjs verify-chain --input ./audit-log.ndjson
 
 # 透明性レポート集計
@@ -172,7 +195,7 @@ node scripts/compliance-ops.mjs transparency-report --input ./compliance-export.
 
 ---
 
-## 9. テスト・E2E・トラブルシューティング
+## 9. テスト・E2E・soraneDocs 変換・トラブルシューティング
 
 ### ローカル検証コマンド
 ```bash
@@ -190,8 +213,25 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# SBOM / CBOM 整合性チェック
+# Go 相互運用 SDK テスト
+(cd interop/go && go test -v -race ./...)
+
+# SBOM / CBOM 整合性・ソース網羅性・弱暗号チェック
 npm run bom:check
+```
+
+### soraneDocs での文書出力・PQC 移行ワークブック生成
+```bash
+# 本マニュアル・総合設計書を配布用 DOCX / PDF/A-2b へ書き出し
+soraneDocs --export pdf     --out-dir ./out docs/manual/user-manual-ja.md
+soraneDocs --export docx    --out-dir ./out docs/architecture/soranesend-comprehensive-guide-ja.md
+soraneDocs --export pdfa-2b --out-dir ./out docs/architecture/soranesend-comprehensive-guide-ja.md
+
+# 概要解説スライドを PowerPoint (.pptx) へ書き出し
+soraneDocs --export pptx --out-dir ./out docs/architecture/soranesend-overview-slides-ja.marp.md
+
+# CycloneDX 1.6 CBOM から PQC 移行リスク評価ワークブック（XLSX）を生成
+soraneDocs --export cbom-migration --out-file ./out/soranesend-pqc-migration.xlsx docs/security/cbom.cdx.json
 ```
 
 ### よくあるトラブル

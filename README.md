@@ -369,6 +369,7 @@ assumed the full inbox would be returned in one response.
 
 ## Protocol
 
+- [Comprehensive architecture & technical guide (Japanese, soraneDocs-ready)](docs/architecture/soranesend-comprehensive-guide-ja.md) · [Overview slides (Marp / PPTX, Japanese)](docs/architecture/soranesend-overview-slides-ja.marp.md) · [Documentation Live Base index (`soraneDocs`)](docs/soranesend-docs.base.md)
 - [Distributed delivery design](docs/design/distributed-document-delivery.md)
 - [Full-stack cryptographic agility & Crypto-Break Fire Drill design](docs/design/crypto-agility-and-fire-drill.md)
 - [DID management, pairwise anti-spam, and social graph design](docs/design/did-management-and-social-graph.md)

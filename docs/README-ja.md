@@ -90,6 +90,8 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 
 ## 設計書・仕様一覧
 
+- **[soraneSend 総合設計書・技術解説書（全機能網羅・soraneDocs 対応）](architecture/soranesend-comprehensive-guide-ja.md)** · [概要解説スライド（Marp / PPTX 互換）](architecture/soranesend-overview-slides-ja.marp.md) · [ドキュメント一覧（soraneDocs Live Base View）](soranesend-docs.base.md)
+- [取扱説明書（利用者・現場運用者マニュアル）](manual/user-manual-ja.md)
 - [文書配信プロトコル設計書](design/distributed-document-delivery-ja.md)
 - [全層暗号アジリティーと予行演習（Fire Drill）](design/crypto-agility-and-fire-drill-ja.md)
 - [DID 管理モデル・Pairwise Spam 対策・Social Graph 設計書](design/did-management-and-social-graph-ja.md)
