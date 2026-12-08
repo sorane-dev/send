@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { parseLegalIntakeConfig } from '../protocol/legal-intake.js';
 import { legalIntakeSection } from './legal-intake.mjs';
@@ -711,11 +711,18 @@ if (protocolFiles.length === 0) {
   throw new Error('Compiled protocol/*.js files not found. Run `npm run build` before `site/build.mjs`.');
 }
 const vendorFiles = (await readdir(new URL('protocol/vendor/', root))).filter((f) => f.endsWith('.mjs'));
-const signerConfig = process.env.SEND_ANDROID_SIGNING_CERT_SHA256?.trim();
-const androidSigners = signerConfig ? [...new Set(signerConfig.split(',').map((value) => value.trim().toUpperCase()))] : [];
+// Google Play app signing certificate for the distributed dev.sorane.send APK.
+const playAppSigningFingerprint = '8B:35:88:69:17:E3:6C:96:7E:CD:63:4D:AF:DB:C6:ED:E6:CB:5A:08:BE:31:6E:93:99:28:16:64:16:B9:AB:AD';
+const signerConfig = process.env.SEND_ANDROID_SIGNING_CERT_SHA256?.trim() || playAppSigningFingerprint;
+const androidSigners = [...new Set(signerConfig.split(',').map((value) => value.trim().toUpperCase()))];
 if (androidSigners.some((value) => !/^[A-F0-9]{2}(?::[A-F0-9]{2}){31}$/.test(value))) {
   throw new Error('SEND_ANDROID_SIGNING_CERT_SHA256 must list comma-separated SHA-256 certificate fingerprints');
 }
+
+const assetLinks = [{
+  relation: ['delegate_permission/common.get_login_creds'],
+  target: { namespace: 'android_app', package_name: 'dev.sorane.send', sha256_cert_fingerprints: androidSigners },
+}];
 
 const securityTxt = [
   'Contact: mailto:security@sorane.dev',
@@ -728,14 +735,7 @@ const securityTxt = [
   '',
 ].join('\n');
 
-const assetLinksPath = '.well-known/assetlinks.json';
-const assetLinks = androidSigners.length ? output(assetLinksPath, (target) => writeFile(target, JSON.stringify([{
-  relation: ['delegate_permission/common.get_login_creds'],
-  target: { namespace: 'android_app', package_name: 'dev.sorane.send', sha256_cert_fingerprints: androidSigners },
-}], null, 2) + '\n')) : rm(new URL('dist/' + assetLinksPath, root), { force: true });
-
 await Promise.all([
-  assetLinks,
   ...Object.entries({
     'index.html': homeEn,
     'developers/index.html': guideEn,
@@ -743,6 +743,7 @@ await Promise.all([
     'developers/reference/index.html': referenceEn,
     '404.html': notFoundEn,
     [apiCatalogPath.slice(1)]: JSON.stringify(apiCatalog, null, 2) + '\n',
+    '.well-known/assetlinks.json': JSON.stringify(assetLinks, null, 2) + '\n',
     '.well-known/security.txt': securityTxt,
     'llms.txt': llms,
     'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
