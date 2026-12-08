@@ -106,6 +106,14 @@
             </div>
           </article>
           <article class="home-card">
+            <h3>🪪 本人確認・マイナンバー</h3>
+            <p class="muted small">相手に必要な証明書項目（氏名・住所・個人番号など）を安全にリクエストしたり、ウォレットから選択的開示できます。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-home-request-id" class="btn primary small-btn">提出を依頼する</button>
+              <button type="button" id="btn-home-open-wallet-card" class="btn small-btn">ウォレットを開く</button>
+            </div>
+          </article>
+          <article class="home-card">
             <h3>💬 質問する・受信箱を確認</h3>
             <p class="muted small">使い方に迷ったらオフラインガイドに質問できます。チャットは必要な相手とのやり取りに使えます。</p>
             <div class="btn-row">
@@ -331,6 +339,7 @@
               <div class="btn-row mb-md">
                 <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
                 <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
+                <button type="button" id="btn-builder-preset-onboarding" class="btn small-btn">入社・本人確認例</button>
               </div>
               <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成し、そのまま招待 URL・QR を発行します。</p>
               <form id="procedure-builder-form" class="builder-form">
@@ -684,7 +693,7 @@
         <label>提示元</label>
         <div class="btn-row">
           <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット</button>
-          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">Browser DC API</button>
+          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">📱 スマホのマイナンバーカード (DC API)</button>
         </div>
       </div>
       <div id="disclosure-local-body">
@@ -698,7 +707,8 @@
         </div>
       </div>
       <div id="disclosure-dcapi-body" class="hidden">
-        <p class="muted small">ブラウザの Digital Credentials API（<code>navigator.credentials.get({ digital })</code>）を通じてOS/ウォレットから署名付きクレデンシャルを提示します。</p>
+        <p id="disclosure-dcapi-status" class="disclosure-hint-box small"></p>
+        <p class="muted small">ブラウザの Digital Credentials API（<code>navigator.credentials.get({ digital })</code>）を通じて、Apple Wallet / Google ウォレット等に格納された署名付きクレデンシャルを提示します。</p>
       </div>
       <div class="modal-actions mt-md">
         <button type="submit" id="btn-submit-disclosure" class="btn primary full">選択した項目をE2EE送信</button>
@@ -713,24 +723,38 @@
         <h2>証明書提示をリクエスト</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
       </header>
-      <div class="btn-row mb-md">
-        <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
-        <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
-        <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
-      </div>
+      <p class="muted small">相手に求める項目を選んでリクエストを送ります。相手は自分の端末で内容を確認したうえで選択的開示します。</p>
       <div class="field">
-        <label for="req-doctype">docType</label>
-        <input id="req-doctype" type="text" value="jp.go.digital.mynumber.1" required>
+        <label>プリセット</label>
+        <div class="btn-row">
+          <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
+          <button type="button" id="preset-req-id-basic" class="btn small-btn">本人確認のみ（基本3情報）</button>
+          <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
+          <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
+        </div>
       </div>
-      <div class="field">
-        <label for="req-namespace">namespace</label>
-        <input id="req-namespace" type="text" value="jp.go.digital.mynumber.1" required>
+      <div class="field" id="req-claims-picker">
+        <label>求める項目</label>
+        <div class="req-claims-grid">
+          <label class="req-claim-chip">
+            <input type="checkbox" class="req-claim-cb" data-req-claim="name" checked>
+            <span>氏名</span>
+          </label>
+          <label class="req-claim-chip">
+            <input type="checkbox" class="req-claim-cb" data-req-claim="date_of_birth" checked>
+            <span>生年月日</span>
+          </label>
+          <label class="req-claim-chip">
+            <input type="checkbox" class="req-claim-cb" data-req-claim="address" checked>
+            <span>住所</span>
+          </label>
+          <label class="req-claim-chip sensitive">
+            <input type="checkbox" class="req-claim-cb" data-req-claim="individual_number" checked>
+            <span>⚠ 個人番号（12桁）</span>
+          </label>
+        </div>
       </div>
-      <div class="field">
-        <label for="req-claims">要求項目（カンマ区切り）</label>
-        <input id="req-claims" type="text" value="name, date_of_birth, address, individual_number" required>
-      </div>
-      <div id="req-statutory-wrap">
+      <div id="req-statutory-wrap" class="sensitive-box">
         <div class="field">
           <label for="req-law-name">根拠法令（個人番号要求時は必須）</label>
           <input id="req-law-name" type="text" value="行政手続における特定の個人を識別するための番号の利用等に関する法律">
@@ -744,6 +768,21 @@
           <input id="req-purpose" type="text" value="法定調書・社会保険手続き">
         </div>
       </div>
+      <details class="dev-details mt-xs" id="req-advanced-details">
+        <summary>詳細設定（OID4VP: docType / namespace / 要求項目）</summary>
+        <div class="field">
+          <label for="req-doctype">docType</label>
+          <input id="req-doctype" type="text" value="jp.go.digital.mynumber.1" required>
+        </div>
+        <div class="field">
+          <label for="req-namespace">namespace</label>
+          <input id="req-namespace" type="text" value="jp.go.digital.mynumber.1" required>
+        </div>
+        <div class="field">
+          <label for="req-claims">要求項目（カンマ区切り）</label>
+          <input id="req-claims" type="text" value="name, date_of_birth, address, individual_number" required>
+        </div>
+      </details>
       <div class="modal-actions">
         <button type="submit" class="btn primary full">リクエストを送信</button>
       </div>
