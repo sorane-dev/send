@@ -58,6 +58,7 @@ export function answerProcedureQuestion(question: string, guide: ProcedureGuidan
       date: '年月日を選んでください。入力する場合は YYYY-MM-DD 形式です。',
       select: '選択肢から1つ選んでください。',
       multiselect: '当てはまる選択肢を選んでください。複数選べます。',
+      file: '指定された形式・サイズ上限のファイルを選んでください。端末内で暗号化して送信します。',
     };
     return [
       `${field.label}（${field.required ? '必須' : '任意'}）`,

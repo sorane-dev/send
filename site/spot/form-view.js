@@ -1,8 +1,29 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { validateRosterFieldValue } from '../app/protocol/roster.js';
+import { base64UrlEncode, sha256Hex } from '../app/protocol/cose-envelope.js';
+import { assessAttachmentSafety } from '../app/protocol/file-safety.js';
+import { isRosterFileValue, MAX_ROSTER_FILE_BYTES, validateRosterFieldValue } from '../app/protocol/roster.js';
 import { PROCEDURE_GUIDANCE_HEADINGS } from '../app/protocol/procedure-guidance.js';
 import { SpotV2AnswerSizeError, validateSpotResponseV2Values } from '../app/protocol/spot-intake.js';
+
+const MIME_FRIENDLY = {
+  'application/pdf': 'PDF',
+  'image/jpeg': 'JPEG',
+  'image/png': 'PNG',
+  'image/webp': 'WebP',
+  'text/plain': 'テキスト',
+  'text/csv': 'CSV',
+  'application/json': 'JSON',
+};
+
+function formatFileLimit(bytes) {
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function formatMimeList(accept) {
+  return (accept || []).map((m) => MIME_FRIENDLY[m] || m).join(' / ');
+}
 
 export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false } = {}) {
   const type = isV2 ? field.type : 'textarea';
@@ -21,6 +42,92 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
         textContent: `🔒 限定閲覧 (${(field.allowed_roles || []).join(', ')})`,
       })
     : null;
+
+  if (type === 'file') {
+    const label = document.createElement('label');
+    label.htmlFor = id;
+    label.textContent = field.label + (field.required ? '（必須）' : '');
+    if (badge) label.append(badge);
+
+    const maxBytes = Math.min(field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES, MAX_ROSTER_FILE_BYTES);
+    const acceptList = (field.accept || []).map((m) => m.trim().toLowerCase());
+    const constraint = document.createElement('p');
+    constraint.className = 'hint';
+    constraint.textContent = `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)}`;
+
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.id = id;
+    input.name = field.id;
+    input.accept = acceptList.join(',');
+    input.required = !!field.required && !isRosterFileValue(value);
+
+    const statusNote = document.createElement('p');
+    statusNote.className = 'hint';
+    statusNote.setAttribute?.('role', 'status');
+    if (isRosterFileValue(value)) {
+      input._fileValue = value;
+      statusNote.textContent = `✓ 選択済み: ${value.name} (${formatFileLimit(value.size)})`;
+    }
+
+    input.addEventListener('change', async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        input._fileValue = undefined;
+        statusNote.textContent = '';
+        return;
+      }
+      const mime = (file.type || '').trim().toLowerCase();
+      if (!acceptList.includes(mime)) {
+        input._fileValue = undefined;
+        input.value = '';
+        statusNote.textContent = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
+        return;
+      }
+      if (file.size < 1 || file.size > maxBytes) {
+        input._fileValue = undefined;
+        input.value = '';
+        statusNote.textContent = `⚠ ファイルサイズが大きすぎます（最大 ${formatFileLimit(maxBytes)}）。`;
+        return;
+      }
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const safety = assessAttachmentSafety({
+          filename: file.name,
+          declaredMimeType: mime,
+          headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+        });
+        if (safety.risk === 'high') {
+          input._fileValue = undefined;
+          input.value = '';
+          statusNote.textContent = `⚠ 安全性の確認でブロックされました（${safety.reasons.join(', ')}）。`;
+          return;
+        }
+        const sha256 = await sha256Hex(bytes);
+        input._fileValue = {
+          name: safety.sanitizedFilename,
+          mime_type: mime,
+          size: bytes.byteLength,
+          sha256,
+          data_b64u: base64UrlEncode(bytes),
+        };
+        input.required = false;
+        statusNote.textContent = `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
+      } catch {
+        input._fileValue = undefined;
+        input.value = '';
+        statusNote.textContent = '⚠ ファイルを読み込めませんでした。別のファイルを選び直してください。';
+      }
+    });
+
+    row.append(label, constraint);
+    if (help) {
+      input.setAttribute?.('aria-describedby', help.id);
+      row.append(help);
+    }
+    row.append(input, statusNote);
+    return row;
+  }
 
   if (type === 'boolean' && !explicitBoolean) {
     const label = document.createElement('label');
@@ -112,6 +219,9 @@ export function readFieldControl(container, field, prefix = 'answer-') {
     return selected.length || field.required ? selected : undefined;
   }
   const input = container.querySelector(`#${prefix}${field.id}`);
+  if (field.type === 'file') {
+    return input?._fileValue;
+  }
   if (field.type === 'boolean') {
     if (input?.tagName === 'SELECT') return input.value === '' ? undefined : input.value === 'true';
     return Boolean(input?.checked);
@@ -127,9 +237,11 @@ export function checkedFieldAnswer(field, value) {
   } catch {
     if (field.required && (value === undefined || (typeof value === 'string' && !value.trim())
       || (Array.isArray(value) && !value.length))) {
-      throw new Error(`「${field.label}」を入力してください。`);
+      throw new Error(field.type === 'file' ? `「${field.label}」のファイルを選択してください。` : `「${field.label}」を入力してください。`);
     }
-    throw new Error(`「${field.label}」の入力形式を確認してください。`);
+    throw new Error(field.type === 'file'
+      ? `「${field.label}」のファイル形式またはサイズを確認してください。`
+      : `「${field.label}」の入力形式を確認してください。`);
   }
 }
 
@@ -193,6 +305,7 @@ export function renderV2Options(form, values = {}) {
 
 export function formatApplicantAnswer(value) {
   if (typeof value === 'boolean') return value ? 'はい' : 'いいえ';
+  if (isRosterFileValue(value)) return `📎 ${value.name} (${formatFileLimit(value.size)})`;
   if (Array.isArray(value)) return value.join('、') || '未入力';
   return value === undefined || value === '' ? '未入力' : String(value);
 }

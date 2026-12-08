@@ -15,6 +15,7 @@ import {
 import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
 import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from './protocol/procedure-template.js';
 import { renderApplicantPreview } from '../spot/form-view.js';
+import { assessAttachmentSafety } from './protocol/file-safety.js';
 import {
   computeDedupDigests,
   createAttendeeRosterTemplate,
@@ -30,6 +31,7 @@ import {
   generateShelterSituationReport,
   hasReceivedSupplyRound,
   importRosterEventsBundle,
+  isRosterFileValue,
   listCredentialsRequiringRevocation,
   materializeRosterEntries,
   mergeRosterEvents,
@@ -85,7 +87,7 @@ function downloadText(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide, getRelayApiBase, ensureManifest }) {
+export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide, getRelayApiBase, ensureManifest, openChatWithDid }) {
   let activeRosterId = null;
   let cameraScanner = null;
   let pendingDuplicates = []; // [{ sourceEntryId, targetEntryId, label }]
@@ -351,7 +353,13 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       title.textContent = String(primaryName);
       const subParts = rec.procedure ? rec.roster.fields.flatMap((field) => {
         const value = entry.general_values[field.id];
-        return value === undefined ? [] : [`${field.label} ${Array.isArray(value) ? value.join('、') : value}`];
+        if (value === undefined) return [];
+        const formatted = isRosterFileValue(value)
+          ? `📎 ${value.name}`
+          : Array.isArray(value)
+            ? value.join('、')
+            : value;
+        return [`${field.label} ${formatted}`];
       }) : [
         entry.general_values.shelter_type,
         entry.general_values.zone_or_room,
@@ -437,38 +445,90 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const actWrap = document.createElement('div');
       actWrap.className = 'btn-row';
 
-      const btnSupply = document.createElement('button');
-      btnSupply.type = 'button';
-      btnSupply.className = 'btn small-btn';
-      btnSupply.textContent = receivedCurrent ? '✓配給済' : '+配給打刻';
-      btnSupply.disabled = entry.status === 'removed' || receivedCurrent;
-      btnSupply.addEventListener('click', async () => {
-        if (!state.identity?.signing) return;
-        const roundId = ($('roster-supply-round')?.value || 'supply:配給1回目').trim() || 'staff_checkin';
-        if (hasReceivedSupplyRound(entry, roundId)) {
-          toast(`「${roundId}」はすでに配給済みです（二重受給防止）`, 'err');
-          return;
-        }
-        const ev = await createSignedRosterEvent({
-          rosterId: rec.roster.roster_id,
-          entryId: entry.entry_id,
-          actorSigning: state.identity.signing,
-          body: {
-            kind: 'entry.checkin',
-            checkin: {
-              checkin_id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-              kind: roundId,
-              recorded_at: Date.now(),
-              actor_did: state.identity.did,
+      if (!rec.procedure) {
+        const btnSupply = document.createElement('button');
+        btnSupply.type = 'button';
+        btnSupply.className = 'btn small-btn';
+        btnSupply.textContent = receivedCurrent ? '✓配給済' : '+配給打刻';
+        btnSupply.disabled = entry.status === 'removed' || receivedCurrent;
+        btnSupply.addEventListener('click', async () => {
+          if (!state.identity?.signing) return;
+          const roundId = ($('roster-supply-round')?.value || 'supply:配給1回目').trim() || 'staff_checkin';
+          if (hasReceivedSupplyRound(entry, roundId)) {
+            toast(`「${roundId}」はすでに配給済みです（二重受給防止）`, 'err');
+            return;
+          }
+          const ev = await createSignedRosterEvent({
+            rosterId: rec.roster.roster_id,
+            entryId: entry.entry_id,
+            actorSigning: state.identity.signing,
+            body: {
+              kind: 'entry.checkin',
+              checkin: {
+                checkin_id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                kind: roundId,
+                recorded_at: Date.now(),
+                actor_did: state.identity.did,
+              },
             },
-          },
+          });
+          rec.events = mergeRosterEvents(rec.events, [ev]);
+          saveState();
+          renderRosterView();
+          toast(`「${roundId}」を打刻しました`);
         });
-        rec.events = mergeRosterEvents(rec.events, [ev]);
-        saveState();
-        renderRosterView();
-        toast(`「${roundId}」を打刻しました`);
-      });
-      actWrap.append(btnSupply);
+        actWrap.append(btnSupply);
+      }
+
+      if (entry.reply_target?.did && typeof openChatWithDid === 'function') {
+        const btnReply = document.createElement('button');
+        btnReply.type = 'button';
+        btnReply.className = 'btn primary small-btn';
+        btnReply.textContent = '💬 補正・連絡';
+        btnReply.title = '申請者とE2EEチャットを開いて補正や追加確認を依頼します';
+        btnReply.addEventListener('click', () => {
+          openChatWithDid(entry.reply_target.did, String(primaryName)).catch((err) => toast(err.message, 'err'));
+        });
+        actWrap.append(btnReply);
+      }
+
+      for (const field of rec.roster.fields) {
+        const val = entry.general_values[field.id];
+        if (!isRosterFileValue(val)) continue;
+        const btnDl = document.createElement('button');
+        btnDl.type = 'button';
+        btnDl.className = 'btn small-btn';
+        btnDl.textContent = `📎 ${val.name}`;
+        btnDl.title = 'SHA-256 と安全性を検証して保存';
+        btnDl.addEventListener('click', async () => {
+          try {
+            const bytes = base64UrlDecode(val.data_b64u);
+            const actualHash = await sha256Hex(bytes);
+            if (actualHash !== val.sha256) {
+              throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
+            }
+            const safety = assessAttachmentSafety({
+              filename: val.name,
+              declaredMimeType: val.mime_type,
+              headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+            });
+            if (safety.risk === 'high') {
+              throw new Error(`高リスクファイルのため保存をブロックしました (${safety.reasons.join(', ')})`);
+            }
+            const blob = new Blob([bytes], { type: 'application/octet-stream' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = safety.sanitizedFilename;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            toast(`「${safety.sanitizedFilename}」を検証して保存しました`);
+          } catch (err) {
+            toast(err.message || 'ファイルの保存に失敗しました', 'err');
+          }
+        });
+        actWrap.append(btnDl);
+      }
 
       // Medical officer restricted field decryption button
       if (entry.restricted_envelopes?.medical_officer) {
@@ -515,7 +575,6 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       tr.append(tdMain, tdStatus, tdTrust, tdMeta, tdCheckin, tdAct);
       if (rec.procedure) {
         tdCheckin.hidden = true;
-        tdAct.hidden = true;
       }
       return tr;
     });
@@ -544,13 +603,30 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         organizerNote.hidden = false;
       }).catch(() => {});
     }
+    const relHref = `../spot/#invite=${encodeURIComponent(rec.invitation.invitation)}`;
     const spotLink = $('link-roster-spot-open');
     if (spotLink) {
-      spotLink.href = `../spot/#invite=${encodeURIComponent(rec.invitation.invitation)}`;
+      spotLink.href = relHref;
     }
+    let shareUrl = relHref;
+    try {
+      shareUrl = new URL(relHref, location.href).href;
+    } catch {
+      // keep relative href in non-browser test environments
+    }
+    const urlInput = $('roster-invite-url');
+    if (urlInput) urlInput.value = shareUrl;
+    const caption = $('roster-qr-caption');
     import('../spot/qr.js').then(({ drawQrCode }) => {
       const canvas = $('roster-invite-qr');
-      if (canvas) drawQrCode(canvas, rec.invitation.invitation, 'Byte');
+      if (!canvas) return;
+      try {
+        drawQrCode(canvas, shareUrl, 'Byte');
+        if (caption) caption.textContent = 'スマホの標準カメラで読み取ってそのまま回答できます';
+      } catch {
+        drawQrCode(canvas, rec.invitation.invitation, 'Byte');
+        if (caption) caption.textContent = '/spot/ のカメラ読取でスキャンできます';
+      }
     }).catch(() => {});
   }
 
@@ -564,12 +640,16 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
     const summary = summarizeRoster(rec.roster, entries);
     const procedure = rec.procedure;
-    for (const id of ['roster-summary-grid', 'roster-manual-card', 'roster-hq-card', 'roster-vc-card', 'btn-roster-enable-medical']) {
+    const isEvacuee = !procedure && rec.roster.template_kind === 'evacuee';
+    for (const id of ['roster-manual-card', 'roster-hq-card', 'btn-roster-enable-medical']) {
+      $(id)?.classList.toggle('hidden', !isEvacuee);
+    }
+    for (const id of ['roster-summary-grid', 'roster-vc-card']) {
       $(id)?.classList.toggle('hidden', Boolean(procedure));
     }
     $('procedure-active')?.classList.toggle('hidden', !procedure);
     $('roster-checkin-heading').hidden = Boolean(procedure);
-    $('roster-actions-heading').hidden = Boolean(procedure);
+    $('roster-actions-heading').hidden = false;
     const filters = $('roster-filter-status').options;
     filters[0].textContent = procedure ? 'すべて（取り消し除く）' : 'すべて（抹消除く）';
     for (const [value, label] of procedure ? PROCEDURE_STATUS_OPTIONS : STATUS_OPTIONS) {
@@ -587,7 +667,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     renderDuplicateBanner(rec);
     renderInviteBox(rec);
     renderEntries(rec, entries);
-    if (!procedure) renderHqReport(rec.roster, entries);
+    if (isEvacuee) renderHqReport(rec.roster, entries);
 
     const vcStatusEl = $('roster-vc-status');
     if (vcStatusEl) {
@@ -861,6 +941,13 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
   });
 
+  $('btn-roster-copy-url')?.addEventListener('click', async () => {
+    const val = $('roster-invite-url')?.value;
+    if (!val) return;
+    await navigator.clipboard.writeText(val);
+    toast('回答用 URL をコピーしました');
+  });
+
   $('btn-roster-copy-invite')?.addEventListener('click', async () => {
     const val = $('roster-invite-token')?.value;
     if (!val) return;
@@ -872,6 +959,247 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (!state.identity?.did) return;
     await navigator.clipboard.writeText(state.identity.did);
     toast('主催者 DID をコピーしました');
+  });
+
+  // Easy Procedure Form Builder (compiles to sorane.procedure.template.v1 .procedure.md)
+  const builderList = $('builder-fields-list');
+  const yamlQuote = (v) => JSON.stringify(String(v ?? '').replace(/[\r\n]+/g, ' ').trim());
+  const MIME_SHORTCUTS = {
+    pdf: 'application/pdf',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    txt: 'text/plain',
+    text: 'text/plain',
+    csv: 'text/csv',
+    json: 'application/json',
+  };
+  const DEFAULT_FILE_ACCEPT = ['application/pdf', 'image/jpeg', 'image/png'];
+
+  function parseBuilderAcceptList(raw) {
+    const tokens = String(raw || '').split(/[、,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (tokens.length === 0) return [...DEFAULT_FILE_ACCEPT];
+    return [...new Set(tokens.map((t) => MIME_SHORTCUTS[t] || t))];
+  }
+
+  function addBuilderFieldRow(initial = {}) {
+    if (!builderList) return;
+    const row = document.createElement('div');
+    row.className = 'builder-field-row';
+
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.placeholder = '質問名（例: お名前）';
+    labelInput.value = initial.label || '';
+    labelInput.maxLength = 64;
+    labelInput.required = true;
+
+    const typeSel = document.createElement('select');
+    typeSel.className = 'ai-select';
+    typeSel.setAttribute?.('aria-label', '回答形式');
+    for (const [val, txt] of [
+      ['text', '1行テキスト'],
+      ['textarea', '長文'],
+      ['select', '選択式'],
+      ['date', '日付'],
+      ['number', '数値'],
+      ['boolean', 'はい/いいえ'],
+      ['file', '📎 ファイル添付'],
+    ]) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = txt;
+      typeSel.append(o);
+    }
+    typeSel.value = initial.type || 'text';
+
+    const extraInput = document.createElement('input');
+    extraInput.type = 'text';
+    const syncExtraPlaceholder = () => {
+      extraInput.placeholder = typeSel.value === 'select'
+        ? '選択肢（カンマ区切り 例: 満足, 普通, 不満）'
+        : typeSel.value === 'file'
+          ? '許可形式（例: pdf, jpg, png / 省略でPDF・画像）'
+          : '記入例・ガイド（任意）';
+    };
+    syncExtraPlaceholder();
+    extraInput.value = initial.type === 'select'
+      ? (initial.options || []).join(', ')
+      : initial.type === 'file'
+        ? (initial.accept_hint || '')
+        : (initial.input_help || '');
+    typeSel.addEventListener('change', syncExtraPlaceholder);
+
+    const reqLabel = document.createElement('label');
+    reqLabel.className = 'roster-check';
+    const reqCb = document.createElement('input');
+    reqCb.type = 'checkbox';
+    reqCb.checked = initial.required !== false;
+    const reqText = document.createElement('span');
+    reqText.textContent = '必須';
+    reqLabel.append(reqCb, reqText);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn small-btn';
+    delBtn.textContent = '削除';
+    delBtn.addEventListener('click', () => {
+      if (builderList.children.length <= 1) {
+        toast('質問項目は1つ以上必要です', 'err');
+        return;
+      }
+      row.remove();
+    });
+
+    row._refs = { labelInput, typeSel, extraInput, reqCb };
+    row.append(labelInput, typeSel, extraInput, reqLabel, delBtn);
+    builderList.append(row);
+  }
+
+  function applyBuilderPreset(kind) {
+    if (!builderList) return;
+    builderList.replaceChildren();
+    if (kind === 'submission') {
+      if ($('builder-title')) $('builder-title').value = '事前情報・書類提出フォーム';
+      if ($('builder-overview')) $('builder-overview').value = '必要事項と対象書類を暗号化提出してください。内容に確認が必要な場合は暗号化チャットでご連絡します。';
+      if ($('builder-deadline')) $('builder-deadline').value = 'ご案内から3営業日以内';
+      if ($('builder-documents')) $('builder-documents').value = 'PDF または画像（JPEG/PNG・256KB以内）をご用意ください。';
+      addBuilderFieldRow({ label: '氏名', type: 'text', required: true, input_help: 'フルネームをご入力ください' });
+      addBuilderFieldRow({ label: '区分', type: 'select', required: true, options: ['新規提出', '変更・補正', '再提出'] });
+      addBuilderFieldRow({ label: '提出書類（PDF・画像）', type: 'file', required: true, accept_hint: 'pdf, jpg, png' });
+      addBuilderFieldRow({ label: '補足メモ・連絡事項', type: 'textarea', required: false, input_help: '担当者への連絡事項があれば記入してください' });
+    } else {
+      if ($('builder-title')) $('builder-title').value = 'アンケート';
+      if ($('builder-overview')) $('builder-overview').value = '回答内容は主催者の鍵で暗号化され、第三者からは閲覧できません。';
+      if ($('builder-deadline')) $('builder-deadline').value = '';
+      if ($('builder-documents')) $('builder-documents').value = '';
+      addBuilderFieldRow({ label: 'お名前（ニックネーム可）', type: 'text', required: true });
+      addBuilderFieldRow({ label: '満足度', type: 'select', required: true, options: ['とても満足', '満足', '普通', '改善してほしい'] });
+      addBuilderFieldRow({ label: 'ご意見・ご感想', type: 'textarea', required: false, input_help: '自由にご記入ください' });
+    }
+  }
+
+  if (builderList && builderList.children.length === 0) {
+    applyBuilderPreset('survey');
+  }
+  $('btn-builder-preset-survey')?.addEventListener('click', () => applyBuilderPreset('survey'));
+  $('btn-builder-preset-submission')?.addEventListener('click', () => applyBuilderPreset('submission'));
+  $('btn-builder-add-field')?.addEventListener('click', () => {
+    if (builderList && builderList.children.length >= SPOT_V2_MAX_FIELDS) {
+      toast(`質問項目は最大 ${SPOT_V2_MAX_FIELDS} 件までです`, 'err');
+      return;
+    }
+    addBuilderFieldRow({ required: false });
+  });
+
+  $('procedure-builder-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const identity = state.identity;
+    if (!identity?.signing) {
+      toast('先にアカウントを作成してください', 'err');
+      return;
+    }
+    const title = ($('builder-title')?.value || '').trim();
+    if (!title) return;
+    const overview = ($('builder-overview')?.value || '').trim();
+    const deadline = ($('builder-deadline')?.value || '').trim();
+    const documents = ($('builder-documents')?.value || '').trim();
+    const rows = Array.from(builderList?.children || []);
+    const fields = rows.map((row, idx) => {
+      const { labelInput, typeSel, extraInput, reqCb } = row._refs || {};
+      const label = (labelInput?.value || '').trim();
+      const type = typeSel?.value || 'text';
+      const extra = (extraInput?.value || '').trim();
+      const options = type === 'select'
+        ? extra.split(/[、,]/).map((s) => s.trim()).filter(Boolean)
+        : [];
+      const accept = type === 'file' ? parseBuilderAcceptList(extra) : [];
+      return {
+        id: `q_${idx + 1}`,
+        label,
+        type,
+        required: Boolean(reqCb?.checked),
+        options,
+        accept,
+        input_help: type === 'select' || type === 'file' ? '' : extra,
+      };
+    }).filter((f) => f.label);
+
+    if (fields.length === 0) {
+      toast('質問項目を1つ以上入力してください', 'err');
+      return;
+    }
+    for (const f of fields) {
+      if (f.type === 'select' && f.options.length < 2) {
+        toast(`「${f.label}」の選択肢はカンマ区切りで2つ以上入力してください`, 'err');
+        return;
+      }
+    }
+
+    const formId = `form-${Date.now().toString(36)}`;
+    const lines = [
+      '---',
+      'schema: sorane.procedure.template.v1',
+      `id: ${formId}`,
+      'version: "1.0.0"',
+      `title: ${yamlQuote(title)}`,
+    ];
+    if (overview || documents || deadline) {
+      lines.push('applicant_guide:');
+      if (overview) lines.push(`  overview: ${yamlQuote(overview)}`);
+      if (documents) lines.push(`  documents: ${yamlQuote(documents)}`);
+      if (deadline) lines.push(`  deadline: ${yamlQuote(deadline)}`);
+    }
+    lines.push('intake_fields:');
+    for (const f of fields) {
+      lines.push(`  - id: ${f.id}`);
+      lines.push(`    label: ${yamlQuote(f.label)}`);
+      if (f.type !== 'text') lines.push(`    type: ${f.type}`);
+      if (f.type === 'select') {
+        lines.push(`    options: [${f.options.map(yamlQuote).join(', ')}]`);
+      }
+      if (f.type === 'file') {
+        lines.push(`    accept: [${f.accept.map(yamlQuote).join(', ')}]`);
+        lines.push('    max_file_bytes: 262144');
+      }
+      lines.push(`    required: ${f.required ? 'true' : 'false'}`);
+      if (f.input_help) lines.push(`    input_help: ${yamlQuote(f.input_help)}`);
+    }
+    lines.push('review_fields:');
+    lines.push('  - id: staff_note');
+    lines.push('    label: "担当者メモ"');
+    lines.push('---', '', `## ${title}`, '', overview || '回答内容は暗号化して送信されます。', '');
+    const source = lines.join('\n');
+
+    try {
+      const template = parseProcedureTemplateMarkdown(source);
+      const compiled = compileProcedureTemplate(template, {
+        ownerAnchorDid: identity.did,
+        relayUrl: getRelayApiBase(identity.relayUrl),
+      });
+      const record = {
+        roster: compiled.roster,
+        events: [],
+        invitation: null,
+        medicalKey: null,
+        procedure: {
+          source,
+          template,
+          form: compiled.spotFormV2,
+          guide: compiled.guide,
+        },
+      };
+      const rosters = ensureStore();
+      rosters[record.roster.roster_id] = record;
+      activeRosterId = record.roster.roster_id;
+      pendingDuplicates = [];
+      await saveState();
+      renderRosterView();
+      toast(`フォーム「${title}」を作成しました。「招待 URL・QR を生成」から共有できます`);
+    } catch (err) {
+      toast(err.message || 'フォームの作成に失敗しました', 'err');
+    }
   });
 
   $('btn-roster-collect-online')?.addEventListener('click', async () => {

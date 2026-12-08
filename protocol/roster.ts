@@ -24,6 +24,7 @@ import {
   type DeliverySigningPublicJwk,
   type EndpointManifest,
 } from './delivery-envelope.js';
+import { assessAttachmentSafety } from './file-safety.js';
 
 export const ROSTER_SCHEMA = 'sorane.roster.v1';
 export const ROSTER_EVENT_SCHEMA = 'sorane.roster.event.v1';
@@ -31,13 +32,48 @@ export const ROSTER_EVENT_BUNDLE_SCHEMA = 'sorane.roster.event-bundle.v1';
 export const ROSTER_EVENT_CONTENT_TYPE = 'application/vnd.sorane.roster-event-v1+json';
 export const ROSTER_RESTRICTED_CONTENT_TYPE = 'application/vnd.sorane.roster-restricted-v1+json';
 
+export const MAX_ROSTER_FILE_BYTES = 262_144; // 256 KiB per inline schema-bound file
+export const SAFE_ROSTER_FILE_MIMES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'text/plain',
+  'text/csv',
+  'application/json',
+] as const;
+const SAFE_ROSTER_FILE_MIME_SET = new Set<string>(SAFE_ROSTER_FILE_MIMES);
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
+const B64U_RE = /^[A-Za-z0-9_-]+$/;
+
+export interface RosterFileValue {
+  name: string;
+  mime_type: string;
+  size: number;
+  sha256: string;
+  data_b64u: string;
+}
+
+export function isRosterFileValue(value: unknown): value is RosterFileValue {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof (value as RosterFileValue).name === 'string'
+    && typeof (value as RosterFileValue).mime_type === 'string'
+    && typeof (value as RosterFileValue).size === 'number'
+    && typeof (value as RosterFileValue).sha256 === 'string'
+    && typeof (value as RosterFileValue).data_b64u === 'string',
+  );
+}
+
 export type RosterTemplateKind = 'evacuee' | 'attendee' | 'employee' | 'custom';
-export type RosterFieldType = 'text' | 'textarea' | 'select' | 'multiselect' | 'boolean' | 'number' | 'date';
+export type RosterFieldType = 'text' | 'textarea' | 'select' | 'multiselect' | 'boolean' | 'number' | 'date' | 'file';
 export type RosterFieldSensitivity = 'general' | 'restricted';
 export type RosterExportMask = 'none' | 'partial' | 'omit';
 export type RosterTrustLevel = 'self_asserted' | 'staff_verified' | 'vc_attested';
 export type RosterEntryStatus = 'pending' | 'active' | 'temporarily_away' | 'checked_out' | 'removed';
-export type RosterFieldValue = string | number | boolean | string[];
+export type RosterFieldValue = string | number | boolean | string[] | RosterFileValue;
 
 export interface Oid4vpClaimHint {
   doctype?: string;
@@ -51,6 +87,8 @@ export interface RosterField {
   label: string;
   type: RosterFieldType;
   options?: string[];
+  accept?: string[];
+  max_file_bytes?: number;
   required: boolean;
   sensitivity: RosterFieldSensitivity;
   allowed_roles?: string[];
@@ -260,7 +298,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true });
 const FIELD_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_FIELD_TYPES = new Set<RosterFieldType>([
-  'text', 'textarea', 'select', 'multiselect', 'boolean', 'number', 'date',
+  'text', 'textarea', 'select', 'multiselect', 'boolean', 'number', 'date', 'file',
 ]);
 
 function randomId(prefix: string): string {
@@ -315,6 +353,18 @@ export function validateRosterFieldDefinition(field: RosterField): RosterField {
       || field.options.some((o) => typeof o !== 'string' || !o.trim() || o.length > 64))) {
     throw new Error(`Invalid options for roster field ${field.id}`);
   }
+  if (field.type === 'file') {
+    if (!Array.isArray(field.accept) || field.accept.length === 0 || field.accept.length > 16
+      || field.accept.some((m) => typeof m !== 'string' || !SAFE_ROSTER_FILE_MIME_SET.has(m.trim().toLowerCase()))) {
+      throw new Error(`Invalid accept MIME allowlist for file field ${field.id}`);
+    }
+    const maxBytes = field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_ROSTER_FILE_BYTES) {
+      throw new Error(`Invalid max_file_bytes for file field ${field.id}`);
+    }
+  } else if (field.accept !== undefined || field.max_file_bytes !== undefined) {
+    throw new Error(`accept and max_file_bytes are only allowed for file fields (${field.id})`);
+  }
   if (field.sensitivity !== 'general' && field.sensitivity !== 'restricted') {
     throw new Error(`Invalid sensitivity for roster field ${field.id}`);
   }
@@ -324,6 +374,10 @@ export function validateRosterFieldDefinition(field: RosterField): RosterField {
   return {
     ...field,
     ...(field.options ? { options: [...field.options] } : {}),
+    ...(field.type === 'file' ? {
+      accept: [...new Set((field.accept ?? []).map((m) => m.trim().toLowerCase()))],
+      max_file_bytes: field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES,
+    } : {}),
     ...(field.allowed_roles ? { allowed_roles: [...new Set(field.allowed_roles.map((r) => r.trim()).filter(Boolean))].sort() } : {}),
   };
 }
@@ -380,6 +434,42 @@ export function validateRosterFieldValue(field: RosterField, raw: unknown): Rost
         throw new Error(`Invalid date value for ${field.id}`);
       }
       return raw;
+    }
+    case 'file': {
+      if (!isRosterFileValue(raw)) {
+        throw new Error(`Invalid file value for ${field.id}`);
+      }
+      const allowedMimes = (field.accept ?? []).map((m) => m.trim().toLowerCase());
+      const mime = raw.mime_type.trim().toLowerCase();
+      if (!allowedMimes.includes(mime) || !SAFE_ROSTER_FILE_MIME_SET.has(mime)) {
+        throw new Error(`Disallowed file MIME type for ${field.id}: ${mime}`);
+      }
+      const maxBytes = Math.min(field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES, MAX_ROSTER_FILE_BYTES);
+      if (!Number.isSafeInteger(raw.size) || raw.size < 1 || raw.size > maxBytes) {
+        throw new Error(`File size out of bounds for ${field.id}`);
+      }
+      if (!HEX_SHA256_RE.test(raw.sha256) || !B64U_RE.test(raw.data_b64u)) {
+        throw new Error(`Invalid file integrity metadata for ${field.id}`);
+      }
+      const bytes = base64UrlDecode(raw.data_b64u);
+      if (bytes.byteLength !== raw.size) {
+        throw new Error(`File byte length mismatch for ${field.id}`);
+      }
+      const safety = assessAttachmentSafety({
+        filename: raw.name,
+        declaredMimeType: mime,
+        headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+      });
+      if (safety.risk === 'high') {
+        throw new Error(`High-risk file rejected for ${field.id}: ${safety.reasons.join(', ')}`);
+      }
+      return {
+        name: safety.sanitizedFilename,
+        mime_type: mime,
+        size: raw.size,
+        sha256: raw.sha256,
+        data_b64u: raw.data_b64u,
+      };
     }
   }
 }
@@ -864,7 +954,11 @@ export function formatRosterCsv(
           ? restricted?.[field.id]
           : entry.general_values[field.id];
         if (val === undefined) return '';
-        const text = Array.isArray(val) ? val.join('; ') : String(val);
+        const text = isRosterFileValue(val)
+          ? `${val.name} (${val.size}B, sha256:${val.sha256.slice(0, 8)})`
+          : Array.isArray(val)
+            ? val.join('; ')
+            : String(val);
         return applyMask && field.export_mask === 'partial' ? maskPartialValue(text) : text;
       });
       return [

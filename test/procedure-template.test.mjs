@@ -693,3 +693,142 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
     globalThis.URL = origUrl;
   }
 });
+
+test('schema-bound file fields enforce MIME allowlist, size bounds, safety checks, E2EE delivery, and safe CSV export', async () => {
+  const { base64UrlEncode, sha256Hex } = await import('../protocol/cose-envelope.js');
+  const { didJwkFromPublicJwk } = await import('../protocol/delivery-envelope.js');
+  const { formatRosterCsv, materializeRosterEntries } = await import('../protocol/roster.js');
+  const { collectSpotRosterV2, createSpotInvitationV2, loadSpotFormV2, prepareSpotResponseV2, spotRowV2ToRosterCreatedEvent } = await import('../protocol/spot-intake.js');
+
+  const validMd = `---
+schema: sorane.procedure.template.v1
+id: file-submission-test
+version: "1.0.0"
+title: 書類提出フォーム
+intake_fields:
+  - id: applicant_name
+    label: 氏名
+    required: true
+  - id: proof_doc
+    label: 証明書類
+    type: file
+    accept: ["application/pdf", "image/png"]
+    max_file_bytes: 16384
+    required: true
+---
+
+## 提出案内
+PDF または PNG で提出してください。
+`;
+
+  // 1. Unsafe MIME or wildcard in schema must be rejected fail-closed
+  for (const badAccept of ['["*/*"]', '["text/html"]', '["image/svg+xml"]']) {
+    const badMd = validMd.replace('["application/pdf", "image/png"]', badAccept);
+    assert.throws(() => parseProcedureTemplateMarkdown(badMd), /Invalid accept MIME allowlist/);
+  }
+  assert.throws(
+    () => parseProcedureTemplateMarkdown(validMd.replace('16384', '999999')),
+    /Invalid max_file_bytes/,
+  );
+
+  // 2. Compile, sign Spot v2 invitation, and load
+  const signing = await generateSigningKeyPair();
+  const encryption = await generateEncryptionKeyPair();
+  const ownerDid = didJwkFromPublicJwk(signing.publicJwk);
+  const relayUrl = 'https://send.sorane.dev/api/delivery/v1';
+  const manifest = await createSignedManifest({
+    rootPrivateJwk: signing.privateJwk,
+    rootPublicJwk: signing.publicJwk,
+    encryptionKeys: [{ id: encryption.id, alg: encryption.alg, publicKeyJwk: encryption.publicJwk }],
+    relays: [{ priority: 1, url: relayUrl, provider: 'cloudflare' }],
+    seq: 1,
+  });
+
+  const parsed = parseProcedureTemplateMarkdown(validMd);
+  const compiled = compileProcedureTemplate(parsed, { ownerAnchorDid: ownerDid, relayUrl });
+  const invite = await createSpotInvitationV2(compiled.spotFormV2, signing);
+  const openForm = await loadSpotFormV2(invite.invitation, ownerDid, async () => new Response(JSON.stringify(manifest), { status: 200 }));
+
+  // 3. Valid PDF attachment passes validation & E2EE sealing
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+  const validFile = {
+    name: 'proof.pdf',
+    mime_type: 'application/pdf',
+    size: pdfBytes.byteLength,
+    sha256: await sha256Hex(pdfBytes),
+    data_b64u: base64UrlEncode(pdfBytes),
+  };
+
+  // Disallowed MIME (not in field.accept) is rejected
+  const txtBytes = new TextEncoder().encode('hello');
+  await assert.rejects(
+    () => prepareSpotResponseV2(openForm, {
+      applicant_name: '空音 太郎',
+      proof_doc: {
+        name: 'note.txt',
+        mime_type: 'text/plain',
+        size: txtBytes.byteLength,
+        sha256: '0'.repeat(64),
+        data_b64u: base64UrlEncode(txtBytes),
+      },
+    }),
+    /Disallowed file MIME type/,
+  );
+
+  // Oversized file is rejected
+  const bigBytes = new Uint8Array(20000);
+  bigBytes.set([0x25, 0x50, 0x44, 0x46]);
+  const bigHash = await sha256Hex(bigBytes);
+  await assert.rejects(
+    () => prepareSpotResponseV2(openForm, {
+      applicant_name: '空音 太郎',
+      proof_doc: {
+        name: 'big.pdf',
+        mime_type: 'application/pdf',
+        size: bigBytes.byteLength,
+        sha256: bigHash,
+        data_b64u: base64UrlEncode(bigBytes),
+      },
+    }),
+    /File size out of bounds/,
+  );
+
+  // High-risk executable disguised with .exe extension is rejected
+  const mzBytes = new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
+  const mzHash = await sha256Hex(mzBytes);
+  await assert.rejects(
+    () => prepareSpotResponseV2(openForm, {
+      applicant_name: '空音 太郎',
+      proof_doc: {
+        name: 'invoice.pdf.exe',
+        mime_type: 'application/pdf',
+        size: mzBytes.byteLength,
+        sha256: mzHash,
+        data_b64u: base64UrlEncode(mzBytes),
+      },
+    }),
+    /High-risk file rejected/,
+  );
+
+  // Valid PDF succeeds end-to-end through Spot v2 -> Roster -> CSV (no raw base64 leak)
+  const sealed = await prepareSpotResponseV2(openForm, {
+    applicant_name: '空音 太郎',
+    proof_doc: validFile,
+  });
+  const collected = await collectSpotRosterV2(
+    openForm,
+    { signing, encryption: encryption.privateJwk },
+    [sealed.envelope],
+    { offlineOnly: true },
+  );
+  assert.equal(collected.rows.length, 1);
+  assert.equal(collected.rows[0].generalValues.proof_doc.name, 'proof.pdf');
+  assert.equal(collected.rows[0].generalValues.proof_doc.sha256, validFile.sha256);
+
+  const createdEv = await spotRowV2ToRosterCreatedEvent(compiled.roster, collected.rows[0], signing);
+  const entries = materializeRosterEntries(compiled.roster, [createdEv]);
+  const csv = formatRosterCsv(compiled.roster, entries);
+  assert.match(csv, /proof\.pdf/);
+  assert.equal(csv.includes(validFile.data_b64u), false, 'CSV export must never leak raw base64 file payloads');
+});
+

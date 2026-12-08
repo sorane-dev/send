@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1b1c1f">
-  <meta name="description" content="soraneSend — Encrypted messaging, attachments, and credential sharing">
+  <meta name="description" content="soraneSend — エンドツーエンド暗号化ファイル転送・フォーム収集・チャット">
   <title>soraneSend</title>
   <link rel="icon" href="../assets/sorane-send.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="../assets/sorane-send-512.png">
@@ -20,94 +20,133 @@
     <div class="onboard-card">
       <img class="onboard-logo" src="../assets/sorane-send.svg" alt="" width="56" height="56">
       <h1>soraneSend</h1>
-      <p class="muted">Encrypted messaging and document delivery</p>
-      <p class="small muted">Use this public evaluation service with synthetic data and test keys.</p>
-      <p id="onboard-contact-note" class="hidden"></p>
+      <p class="muted">暗号化ファイル転送・フォーム収集・チャット</p>
+      <p class="small muted">評価プロトタイプです。テスト用のデータ・鍵でご利用ください。</p>
+      <p id="onboard-contact-note" class="onboard-context-note hidden"></p>
       <div class="field">
-        <label for="onboard-name">Your display name</label>
-        <input id="onboard-name" type="text" placeholder="Example: Alex" value="Sorane User" autocomplete="name">
+        <label for="onboard-name">あなたの表示名</label>
+        <input id="onboard-name" type="text" placeholder="例: 山田 太郎" value="Sorane User" autocomplete="name">
       </div>
-      <div class="field">
-        <label for="onboard-vault-passphrase">Vault passphrase (optional with a passkey)</label>
-        <input id="onboard-vault-passphrase" type="password" autocomplete="current-password">
-      </div>
-      <details class="field">
-        <summary>Use a different relay</summary>
-        <label for="onboard-relay-url">Relay URL</label>
-        <input id="onboard-relay-url" type="url" placeholder="https://send.sorane.dev" autocomplete="off">
+      <details class="field onboard-advanced">
+        <summary>詳細設定（パスフレーズ・接続先リレー）</summary>
+        <div class="field mt-sm">
+          <label for="onboard-vault-passphrase">暗号化パスフレーズ（任意・パスキー利用時は不要）</label>
+          <input id="onboard-vault-passphrase" type="password" autocomplete="current-password" placeholder="未入力のまま開始できます">
+        </div>
+        <div class="field">
+          <label for="onboard-relay-url">接続先リレー URL</label>
+          <input id="onboard-relay-url" type="url" placeholder="https://send.sorane.dev" autocomplete="off">
+        </div>
       </details>
-      <button type="button" id="btn-start" class="btn primary full">Get started</button>
+      <button type="button" id="btn-start" class="btn primary full">はじめる</button>
       <div class="onboard-links">
-        <button type="button" id="btn-onboard-passkey" class="link-btn">Restore account with a passkey</button>
+        <button type="button" id="btn-onboard-passkey" class="link-btn">パスキーでアカウントを復元</button>
         <label class="link-btn">
-          Restore from a backup file
+          バックアップファイルから復元
           <input id="input-onboard-import" type="file" accept="application/json" hidden>
         </label>
       </div>
     </div>
   </section>
 
-  <!-- 2. Main 3-Mode Shell (Chat — AI — Wallet) -->
+  <!-- 2. Main Workspace Shell -->
   <div id="app-shell" class="shell hidden">
-    <!-- Left Pane: Chat List + Mode Navigation -->
+    <!-- Left Pane: Chat & Support List + Mode Navigation -->
     <aside id="sidebar" class="sidebar">
       <header class="pane-header">
-        <div class="me-badge" id="me-avatar" title="Open settings">S</div>
-        <span class="pane-title" id="sidebar-title">Chats</span>
+        <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
+        <span class="pane-title" id="sidebar-title">ホーム・トーク</span>
         <div class="icon-actions">
-          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="Agent delegation and approvals" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
-          <button type="button" id="btn-open-new-chat" class="icon-btn" title="New chat" aria-label="New chat">＋</button>
-          <button type="button" id="btn-open-settings" class="icon-btn" title="Settings and sharing" aria-label="Settings">⚙</button>
+          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AIエージェント委任と承認" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
+          <button type="button" id="btn-open-new-chat" class="icon-btn" title="連絡先を追加" aria-label="New chat">＋</button>
+          <button type="button" id="btn-open-settings" class="icon-btn" title="設定と共有リンク" aria-label="Settings">⚙</button>
         </div>
       </header>
       <div class="search-wrap">
         <input id="chat-search" type="search" placeholder="相手名・エイリアスで検索...">
       </div>
+      <ul id="chat-list" class="chat-list" aria-label="トークとサポート一覧"></ul>
       <section id="first-contact" class="first-contact hidden" aria-labelledby="first-contact-title">
-        <h2 id="first-contact-title">Add your first contact</h2>
-        <p class="muted small">Share a link in an app you already use. A new chat appears here when your friend sends a message.</p>
-        <button type="button" id="btn-invite-first-contact" class="btn primary full">Invite a friend</button>
-        <button type="button" id="btn-add-contact-link" class="btn full">Add from a link</button>
-        <button type="button" id="btn-check-first-inbox" class="link-btn">Check for messages</button>
+        <h2 id="first-contact-title">最初の相手を追加</h2>
+        <p class="muted small">招待リンクを普段のメールやチャットで送ると、相手からメッセージやファイルが届きます。</p>
+        <button type="button" id="btn-invite-first-contact" class="btn primary full">招待リンクを発行</button>
+        <button type="button" id="btn-add-contact-link" class="btn full">相手のリンクを登録</button>
+        <button type="button" id="btn-check-first-inbox" class="link-btn">新着を確認</button>
       </section>
-      <ul id="chat-list" class="chat-list" aria-label="Chats"></ul>
       <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
-        <button type="button" id="btn-mode-chat" class="mode-btn active" data-mode="chat" aria-pressed="true">💬 Chat</button>
-        <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-pressed="false">📋 名簿</button>
-        <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">✨ AI</button>
-        <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 Wallet</button>
+        <button type="button" id="btn-mode-chat" class="mode-btn active" data-mode="chat" aria-pressed="true">🏠 ホーム</button>
+        <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-pressed="false">📋 フォーム</button>
+        <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">🛡 ガイド</button>
+        <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 証明書</button>
       </nav>
     </aside>
 
-    <!-- Right Pane: Active Conversation (Chat Mode) -->
+    <!-- Right Pane: Purpose-Driven Home & Active Conversation -->
     <main id="chat-pane" class="chat-pane">
-      <div id="empty-chat" class="empty-chat">
-        <div class="empty-icon" aria-hidden="true">🔒</div>
-        <p>連絡先を選択するか、<strong>＋</strong> から新しいトークを始めてください。</p>
-        <p class="muted small">メッセージと証明書提示は端末間でエンドツーエンド暗号化（COSE）されます。</p>
+      <div id="empty-chat" class="empty-chat home-launcher">
+        <div class="home-hero">
+          <div class="empty-icon" aria-hidden="true">🔒</div>
+          <h2>何をしますか？</h2>
+          <p class="muted small">本文・添付ファイル・回答内容は端末間でエンドツーエンド暗号化され、サーバーからは読めません。</p>
+        </div>
+        <div class="home-grid">
+          <article class="home-card">
+            <h3>📤 ファイルを安全に送る</h3>
+            <p class="muted small">相手を選んでファイルを暗号化送信します。まだつながっていない相手には招待リンクを共有できます。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-home-send-file" class="btn primary small-btn">相手を選んで送る</button>
+              <button type="button" id="btn-home-invite" class="btn small-btn">招待リンクを共有</button>
+            </div>
+          </article>
+          <article class="home-card">
+            <h3>📋 アンケート・提出を集める</h3>
+            <p class="muted small">暗号化フォームや申請テンプレートを作成し、QR・URLで安全に回答を回収します。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-home-open-forms" class="btn primary small-btn">フォーム・名簿を開く</button>
+            </div>
+          </article>
+          <article class="home-card">
+            <h3>💬 質問する・受信箱を確認</h3>
+            <p class="muted small">使い方に迷ったらオフラインガイドに質問できます。チャットは必要な相手とのやり取りに使えます。</p>
+            <div class="btn-row">
+              <button type="button" id="btn-home-open-guide" class="btn small-btn">🛡 使い方ガイド</button>
+              <button type="button" id="btn-home-sync" class="btn small-btn">↻ 受信箱を確認</button>
+            </div>
+          </article>
+        </div>
+        <div class="home-footer-links">
+          <button type="button" id="btn-home-open-settings" class="link-btn">⚙ 設定・バックアップ・パスキー保護</button>
+          <button type="button" id="btn-home-open-wallet" class="link-btn">🪪 証明書ウォレット</button>
+        </div>
       </div>
 
       <div id="active-chat" class="active-chat hidden">
         <header class="pane-header chat-header">
-          <button type="button" id="btn-back-list" class="icon-btn mobile-only" aria-label="Back to chats">←</button>
+          <button type="button" id="btn-back-list" class="icon-btn" title="ホームに戻る" aria-label="Back to home">←</button>
           <div class="chat-peer-info">
-            <strong id="peer-name">Recipient</strong>
+            <strong id="peer-name">送信先</strong>
             <span id="peer-trust" class="trust-pill">🔒 Trust on first use</span>
           </div>
-          <button type="button" id="btn-ask-ai-chat" class="icon-btn" title="Ask AI about this conversation" aria-label="Ask AI">✨</button>
+          <button type="button" id="btn-ask-ai-chat" class="icon-btn" title="この会話についてガイドに質問" aria-label="Ask AI">✨</button>
           <button type="button" id="btn-open-oid4vp-req" class="icon-btn" title="証明書提示をリクエスト" aria-label="Request credential">📋</button>
           <button type="button" id="btn-open-disclosure" class="icon-btn" title="ウォレットから選択的開示" aria-label="Present credential">🪪</button>
-          <button type="button" id="btn-sync-inbox" class="icon-btn" title="Check inbox" aria-label="Check inbox">↻</button>
+          <button type="button" id="btn-sync-inbox" class="icon-btn" title="新着を確認" aria-label="Check inbox">↻</button>
         </header>
+
+        <div id="chat-drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+          <div class="drop-overlay-box">📎 ここにファイルをドロップして暗号化送信</div>
+        </div>
 
         <div id="messages" class="messages" aria-live="polite"></div>
 
+        <div id="upload-status" class="upload-status hidden" role="status" aria-live="polite"></div>
+
         <form id="composer-form" class="composer">
-          <input id="composer-input" type="text" placeholder="Write a message..." autocomplete="off">
+          <input id="composer-input" type="text" placeholder="メッセージを入力（ファイルは下のボタンかドラッグ＆ドロップ）..." autocomplete="off">
           <input type="file" id="composer-file" hidden>
-          <button type="button" id="btn-attach" class="btn">Attach</button>
-          <select id="composer-storage" aria-label="Attachment storage"><option value="">Default</option></select>
-          <button type="submit" id="btn-send" class="send-btn" aria-label="Send">➤</button>
+          <button type="button" id="btn-attach" class="btn">📎 添付</button>
+          <select id="composer-storage" class="hidden" aria-label="添付ファイルの保存先"><option value="">標準ストレージ</option></select>
+          <button type="submit" id="btn-send" class="send-btn" aria-label="送信">➤</button>
         </form>
       </div>
     </main>
@@ -263,40 +302,84 @@
       </div>
     </section>
 
-    <!-- Right Pane: Organizer Roster Management (Roster Mode) -->
-    <section id="roster-pane" class="mode-pane hidden" aria-label="名簿管理">
+    <!-- Right Pane: Forms, Surveys & Organizer Roster Management (Roster Mode) -->
+    <section id="roster-pane" class="mode-pane hidden" aria-label="フォーム・名簿管理">
       <header class="pane-header roster-header">
         <div class="roster-header-title">
-          <strong>📋 名簿管理（QR 調製・CRDT 同期）</strong>
-          <span class="trust-badge local">🔒 E2EE Vault</span>
+          <strong>📋 フォーム・アンケート収集</strong>
+          <span class="trust-badge local">🔒 E2EE 台帳</span>
         </div>
         <div class="roster-header-controls">
-          <select id="roster-select" class="ai-select" aria-label="対象名簿を選択">
-            <option value="">名簿を選択...</option>
+          <select id="roster-select" class="ai-select" aria-label="対象フォーム・名簿を選択">
+            <option value="">フォーム・名簿を選択...</option>
           </select>
         </div>
       </header>
 
       <div class="roster-body">
-        <article class="roster-card" id="procedure-import">
-          <h3>申請テンプレートを読み込む</h3>
-          <label for="procedure-file" class="small">soraneDocs で保存した .procedure.md</label>
-          <input id="procedure-file" type="file" accept=".md,text/markdown">
-          <p class="small"><a href="./site-entry.procedure.md" download>入構申請の試用テンプレートを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
-          <p id="procedure-import-status" class="small" role="status"></p>
-          <div id="procedure-preview" class="hidden">
-            <div id="procedure-preview-content"></div>
-            <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。</p>
-            <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
+        <!-- Easy Procedure Form Builder (compiles to sorane.procedure.template.v1) -->
+        <article class="roster-card" id="procedure-builder-card">
+          <div class="roster-card-head">
+            <h3>✨ かんたんフォームを作成（暗号化アンケート・提出）</h3>
+            <div class="btn-row">
+              <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
+              <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
+            </div>
           </div>
+          <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成します。</p>
+          <form id="procedure-builder-form" class="builder-form">
+            <div class="field">
+              <label for="builder-title">フォーム名（必須）</label>
+              <input id="builder-title" type="text" placeholder="例: 研修アンケート / 入社手続き事前確認" required maxlength="120">
+            </div>
+            <div class="builder-meta-grid">
+              <div class="field">
+                <label for="builder-overview">回答者への案内（概要）</label>
+                <input id="builder-overview" type="text" placeholder="例: 回答内容は担当者のみ復号できます" maxlength="240">
+              </div>
+              <div class="field">
+                <label for="builder-deadline">締切の目安（任意）</label>
+                <input id="builder-deadline" type="text" placeholder="例: 今週金曜日 17:00 まで" maxlength="240">
+              </div>
+            </div>
+            <div class="field">
+              <label for="builder-documents">準備物・注意事項（任意）</label>
+              <input id="builder-documents" type="text" placeholder="例: 社員番号をお手元にご用意ください" maxlength="240">
+            </div>
+            <div class="builder-fields-head">
+              <span class="small fw-600">質問項目</span>
+              <button type="button" id="btn-builder-add-field" class="btn small-btn">＋ 質問を追加</button>
+            </div>
+            <div id="builder-fields-list" class="builder-fields-list"></div>
+            <div class="btn-row mt-sm">
+              <button type="submit" id="btn-builder-create" class="btn primary small-btn">フォームを作成して招待準備へ</button>
+            </div>
+          </form>
         </article>
 
-        <!-- Create Roster Bar -->
+        <article class="roster-card" id="procedure-import">
+          <details id="procedure-import-details" open>
+            <summary class="roster-summary-head">📄 申請テンプレート（<code>.procedure.md</code>）を読み込む</summary>
+            <div class="mt-sm">
+              <label for="procedure-file" class="small">soraneDocs 等で保存した .procedure.md</label>
+              <input id="procedure-file" type="file" accept=".md,text/markdown">
+              <p class="small"><a href="./site-entry.procedure.md" download>入構申請の試用テンプレートを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
+              <p id="procedure-import-status" class="small" role="status"></p>
+              <div id="procedure-preview" class="hidden">
+                <div id="procedure-preview-content"></div>
+                <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。</p>
+                <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
+              </div>
+            </div>
+          </details>
+        </article>
+
+        <!-- Create Roster Bar (Evacuee / Attendee / Employee presets) -->
         <article class="roster-card">
-          <h3>新しい名簿を作成</h3>
+          <h3>名簿テンプレートから作成（避難所・イベント・社員）</h3>
           <form id="roster-create-form" class="roster-create-row">
             <select id="roster-template-kind" class="ai-select" aria-label="名簿テンプレート">
-              <option value="evacuee">避難者名簿（要配慮・世帯対応）</option>
+              <option value="evacuee">避難者名簿（要配慮・世帯・配給対応）</option>
               <option value="attendee">イベント参加者名簿</option>
               <option value="employee">社員名簿（社員証 mdoc 対応）</option>
             </select>
@@ -307,15 +390,15 @@
 
         <!-- Active Roster Workspace -->
         <div id="roster-empty" class="roster-empty muted small">
-          上のフォームから名簿を作成するか、既存のオフライン同期バンドルを読み込んでください。
+          上のフォーム作成またはテンプレートから台帳を作成すると、回答用 URL・QR コードの発行と回収ができます。
         </div>
 
         <div id="roster-workspace" class="hidden">
           <article class="roster-card hidden" id="procedure-active">
             <div id="procedure-active-content"></div>
             <div class="btn-row">
-              <button type="button" id="btn-procedure-export" class="btn small-btn">テンプレートを保存</button>
-              <button type="button" id="btn-procedure-ask-ai" class="btn small-btn">申請案内を AI に添付</button>
+              <button type="button" id="btn-procedure-export" class="btn small-btn">テンプレートを保存 (.procedure.md)</button>
+              <button type="button" id="btn-procedure-ask-ai" class="btn small-btn">申請案内をガイドに添付</button>
             </div>
             <p id="procedure-intake-status" class="small" role="status"></p>
           </article>
@@ -331,26 +414,37 @@
           <!-- QR Intake & Collection -->
           <article class="roster-card">
             <div class="roster-card-head">
-              <h3>QR 招待・受付回収（soraneSpot v2）</h3>
+              <h3>回答の招待・回収（soraneSpot v2）</h3>
               <div class="btn-row">
-                <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 QR を生成</button>
-                <button type="button" id="btn-roster-collect-online" class="btn small-btn">オンライン回収</button>
+                <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 URL・QR を生成</button>
+                <button type="button" id="btn-roster-collect-online" class="btn small-btn">↻ オンライン回収</button>
                 <button type="button" id="btn-roster-enable-medical" class="btn small-btn">🩺 救護班鍵を有効化</button>
               </div>
             </div>
             <div id="roster-invite-box" class="roster-invite-box hidden">
               <div class="roster-qr-wrap">
                 <canvas id="roster-invite-qr" aria-label="招待 QR コード"></canvas>
+                <p id="roster-qr-caption" class="small muted">スマホの標準カメラで読み取って回答できます</p>
               </div>
               <div class="roster-invite-meta">
                 <p class="small" hidden>主催者確認コード <strong id="roster-organizer-code"></strong>。招待とあわせて申請者に案内してください。</p>
-                <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で開く）</label>
-                <textarea id="roster-invite-token" rows="3" readonly></textarea>
-                <div class="btn-row">
-                  <button type="button" id="btn-roster-copy-invite" class="btn small-btn">招待コードをコピー</button>
-                  <button type="button" id="btn-roster-copy-did" class="btn small-btn">主催者 DID をコピー</button>
-                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
+                <label class="small muted" for="roster-invite-url">回答用 URL（メールやチャットでそのまま共有できます）</label>
+                <div class="copy-row">
+                  <input id="roster-invite-url" type="url" readonly>
+                  <button type="button" id="btn-roster-copy-url" class="btn primary small-btn">🔗 URL をコピー</button>
                 </div>
+                <div class="btn-row">
+                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページをプレビュー ↗</a>
+                </div>
+                <details class="dev-details">
+                  <summary>詳細（オフライン招待コード・主催者 DID）</summary>
+                  <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で直接貼付用）</label>
+                  <textarea id="roster-invite-token" rows="2" readonly></textarea>
+                  <div class="btn-row mt-sm">
+                    <button type="button" id="btn-roster-copy-invite" class="btn small-btn">招待コードをコピー</button>
+                    <button type="button" id="btn-roster-copy-did" class="btn small-btn">主催者 DID をコピー</button>
+                  </div>
+                </details>
               </div>
             </div>
 
@@ -648,20 +742,20 @@
   <dialog id="modal-new-chat" class="modal">
     <form method="dialog" class="modal-card" id="form-new-chat">
       <header class="modal-head">
-        <h2 id="new-chat-title">New chat</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="Close">✕</button>
+        <h2 id="new-chat-title">連絡先を追加</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-new-chat" aria-label="閉じる">✕</button>
       </header>
-      <p id="new-chat-help" class="muted small">Paste a Send link, verified alias, or account address.</p>
+      <p id="new-chat-help" class="muted small">相手から受け取った招待リンク、認証済みエイリアス、またはアカウントアドレスを貼り付けてください。</p>
       <div class="field">
-        <label for="new-peer-query">Recipient ID or link</label>
+        <label for="new-peer-query">相手の招待リンクまたは ID</label>
         <input id="new-peer-query" type="text" placeholder="https://send.sorane.dev/app/#contact=…" required>
       </div>
       <div class="field">
-        <label for="new-peer-label">Display name (optional)</label>
-        <input id="new-peer-label" type="text" placeholder="Example: Alice">
+        <label for="new-peer-label">表示名（任意）</label>
+        <input id="new-peer-label" type="text" placeholder="例: 佐藤さん">
       </div>
       <div class="modal-actions">
-        <button type="submit" id="btn-confirm-new-chat" class="btn primary full">Start chat</button>
+        <button type="submit" id="btn-confirm-new-chat" class="btn primary full">追加して開く</button>
       </div>
     </form>
   </dialog>
@@ -669,15 +763,15 @@
   <dialog id="modal-invite-contact" class="modal" aria-labelledby="invite-contact-title">
     <div class="modal-card">
       <header class="modal-head">
-        <h2 id="invite-contact-title">Invite a friend</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-invite-contact" aria-label="Close">✕</button>
+        <h2 id="invite-contact-title">招待リンクを共有</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-invite-contact" aria-label="閉じる">✕</button>
       </header>
-      <p class="muted small">Send this link privately to someone you know. Anyone with the link can start a chat with you.</p>
+      <p class="muted small">このリンクを信頼できる相手に送ってください。リンクを開いた相手は、あなたの公開鍵で暗号化してメッセージやファイルを送れるようになります。</p>
       <div class="field">
-        <label for="invite-contact-url">Your contact link</label>
+        <label for="invite-contact-url">あなたの招待リンク</label>
         <div class="copy-row">
           <input id="invite-contact-url" type="url" readonly>
-          <button type="button" id="btn-copy-invite-link" class="btn primary">Copy link</button>
+          <button type="button" id="btn-copy-invite-link" class="btn primary">リンクをコピー</button>
         </div>
       </div>
     </div>
@@ -687,101 +781,113 @@
   <dialog id="modal-settings" class="modal">
     <div class="modal-card">
       <header class="modal-head">
-        <h2>Settings and key protection</h2>
-        <button type="button" class="icon-btn close-modal" data-close="modal-settings" aria-label="Close">✕</button>
+        <h2>設定と鍵の保護</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-settings" aria-label="閉じる">✕</button>
       </header>
-      <p class="small muted">Evaluation prototype. Use synthetic data and test keys.<a href="https://github.com/sorane-dev/send#validation-status">Validation status</a></p>
-
+      <p class="small muted">評価プロトタイプです。テスト用のデータ・鍵でご利用ください。<a href="https://github.com/sorane-dev/send#validation-status">検証状況</a></p>
 
       <div class="setting-block">
-        <h3>Your sharing link</h3>
-        <p class="muted small">Share a browser link so a contact can start a chat with you.</p>
-        <button type="button" id="btn-invite-from-settings" class="btn">Invite a friend</button>
-        <p class="muted small">Contact address for other clients</p>
+        <h3>あなたの招待リンク</h3>
+        <p class="muted small">相手にこのリンクを共有すると、暗号化トークやファイル送信を始められます。</p>
+        <button type="button" id="btn-invite-from-settings" class="btn">招待リンクを表示</button>
+        <p class="muted small mt-sm">他クライアント用アドレス（<code>send:</code> URI）</p>
         <div class="copy-row">
           <input id="settings-send-uri" type="text" readonly>
-          <button type="button" id="btn-copy-uri" class="btn primary">Copy</button>
+          <button type="button" id="btn-copy-uri" class="btn primary">コピー</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>Sync keys across devices with a passkey</h3>
+        <h3>パスキーで鍵を保護・他端末へ同期</h3>
         <p id="passkey-hint" class="muted small"></p>
         <div class="btn-row">
-          <button type="button" id="btn-passkey-protect" class="btn primary">Protect with a passkey</button>
-          <button type="button" id="btn-passkey-restore" class="btn">Restore from a passkey</button>
+          <button type="button" id="btn-passkey-protect" class="btn primary">パスキーで保護する</button>
+          <button type="button" id="btn-passkey-restore" class="btn">パスキーから復元</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>Backup file for devices without passkey support</h3>
+        <h3>バックアップファイル（パスキー非対応端末向け）</h3>
         <div class="field">
-          <input id="settings-passphrase" type="password" placeholder="Backup passphrase">
+          <input id="settings-passphrase" type="password" placeholder="バックアップ用パスフレーズ">
         </div>
         <div class="btn-row">
-          <button type="button" id="btn-export-backup" class="btn">Save backup</button>
+          <button type="button" id="btn-export-backup" class="btn">バックアップを保存</button>
           <label class="btn">
-            Load backup
+            バックアップを読み込む
             <input id="input-import-backup" type="file" accept="application/json" hidden>
           </label>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>Privacy &amp; relay data (APPI / GDPR)</h3>
-        <p class="muted small">Export or erase your manifest, notification subscriptions, and pending envelopes stored on the configured relay.</p>
+        <h3>システム管理者・お問い合わせ窓口（任意）</h3>
+        <p class="muted small">組織の管理者やサポート窓口の招待リンク／アドレスを設定すると、チャット一覧から直接暗号化で質問できます。</p>
+        <div class="field">
+          <label for="settings-admin-contact">管理者の招待リンクまたは <code>send:</code> アドレス</label>
+          <input id="settings-admin-contact" type="text" placeholder="https://send.sorane.dev/app/#contact=... または send:...">
+        </div>
         <div class="btn-row">
-          <button type="button" id="btn-export-relay-data" class="btn">Export relay data</button>
-          <button type="button" id="btn-delete-relay-data" class="btn">Delete relay data</button>
+          <button type="button" id="btn-save-admin-contact" class="btn small-btn">窓口を保存</button>
+          <button type="button" id="btn-clear-admin-contact" class="btn small-btn">クリア</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>Post-Quantum Cryptography (PQC) readiness</h3>
-        <p id="pqc-readiness-summary" class="muted small">Audit your manifest for X-Wing KEM and PQC root signing.</p>
+        <h3>プライバシー・リレー上のデータ管理（個人情報保護法 / GDPR）</h3>
+        <p class="muted small">リレーに保存された公開鍵マニフェスト・通知購読・未読データをエクスポートまたは即時削除できます。</p>
+        <div class="btn-row">
+          <button type="button" id="btn-export-relay-data" class="btn">リレーデータを出力</button>
+          <button type="button" id="btn-delete-relay-data" class="btn">リレーデータを削除</button>
+        </div>
+      </div>
+
+      <details class="dev-details">
+        <summary>耐量子暗号（PQC）準備度監査と移行</summary>
+        <p id="pqc-readiness-summary" class="muted small">X-Wing KEM と PQC ルート署名の対応状況を監査します。</p>
         <ul id="pqc-readiness-risks" class="muted small"></ul>
         <div class="field">
-          <label for="pqc-target-alg">Target PQC root signing algorithm</label>
+          <label for="pqc-target-alg">移行先の PQC ルート署名アルゴリズム</label>
           <select id="pqc-target-alg">
-            <option value="ML-DSA-65" selected>ML-DSA-65 (Recommended)</option>
+            <option value="ML-DSA-65" selected>ML-DSA-65（推奨）</option>
             <option value="FN-DSA-512">FN-DSA-512</option>
             <option value="SLH-DSA-SHA2-128f">SLH-DSA-SHA2-128f</option>
             <option value="SLH-DSA-SHAKE-128f">SLH-DSA-SHAKE-128f</option>
           </select>
         </div>
-        <label class="small"><input type="checkbox" id="pqc-keep-classical-fallback"> Keep classical P-256 fallback encryption key</label>
-        <div class="btn-row">
-          <button type="button" id="btn-pqc-audit" class="btn">Audit readiness</button>
-          <button type="button" id="btn-pqc-migrate" class="btn primary">Migrate identity to PQC</button>
+        <label class="small"><input type="checkbox" id="pqc-keep-classical-fallback"> 古典 P-256 フォールバック暗号鍵を維持する</label>
+        <div class="btn-row mt-sm">
+          <button type="button" id="btn-pqc-audit" class="btn">準備度を監査</button>
+          <button type="button" id="btn-pqc-migrate" class="btn primary">PQC へ移行する</button>
         </div>
-      </div>
+      </details>
 
       <details class="dev-details" id="storage-details">
-        <summary>S3 storage</summary>
+        <summary>外部 S3 ストレージ設定（大容量ファイル向け）</summary>
         <div id="storage-buckets"></div>
         <form id="storage-form" autocomplete="off">
-          <div class="field"><label>Display name <input name="label" required></label></div>
-          <div class="field"><label>HTTPS endpoint <input name="endpoint" type="url" required></label></div>
-          <div class="field"><label>Bucket name <input name="bucket" required></label></div>
-          <div class="field"><label>Region <input name="region" required></label></div>
+          <div class="field"><label>表示名 <input name="label" required></label></div>
+          <div class="field"><label>HTTPS エンドポイント <input name="endpoint" type="url" required></label></div>
+          <div class="field"><label>バケット名 <input name="bucket" required></label></div>
+          <div class="field"><label>リージョン <input name="region" required></label></div>
           <div class="field"><label>Access key <input name="access_key_id" required></label></div>
           <div class="field"><label>Secret access key <input name="secret_access_key" type="password" required></label></div>
-          <label><input type="checkbox" name="force_path_style" checked> Use path-style signing</label>
-          <button type="submit" class="btn">Register bucket</button>
+          <label><input type="checkbox" name="force_path_style" checked> Path-style 署名を使用</label>
+          <button type="submit" class="btn">バケットを登録</button>
         </form>
       </details>
 
       <details class="dev-details">
-        <summary>Advanced settings</summary>
+        <summary>高度な設定（リレー・鍵ハッシュ）</summary>
         <div class="field">
-          <label for="settings-relay-url">Relay URL</label>
+          <label for="settings-relay-url">リレー URL</label>
           <input id="settings-relay-url" type="url" value="https://send.sorane.dev">
         </div>
         <div class="field">
-          <label for="settings-keyhash">Key hash</label>
+          <label for="settings-keyhash">鍵ハッシュ</label>
           <input id="settings-keyhash" type="text" readonly>
         </div>
-        <button type="button" id="btn-republish-manifest" class="btn">Republish manifest</button>
+        <button type="button" id="btn-republish-manifest" class="btn">マニフェストを再公開</button>
       </details>
     </div>
   </dialog>

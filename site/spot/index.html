@@ -19,22 +19,25 @@
     <p id="status" role="status">読み込んでいます…</p>
     <p id="offline-ready" class="hint" role="status" hidden></p>
     <section id="invitation-panel" hidden>
-      <h1>帳票を開く</h1>
+      <h1>フォームを開く</h1>
       <form id="invitation-form">
-        <label for="invitation">招待コード</label>
-        <textarea id="invitation" rows="3" required spellcheck="false" autocapitalize="off"></textarea>
+        <p id="organizer-fingerprint" class="hint" role="status" hidden></p>
         <div class="camera-actions">
           <button class="button secondary" id="btn-invite-camera" type="button">📷 カメラで招待 QR を読み取る</button>
           <button class="button secondary" id="btn-invite-camera-stop" type="button" hidden>カメラ停止</button>
         </div>
         <video id="invite-camera-video" class="camera-preview" muted playsinline hidden></video>
-        <label class="file-label" for="invite-image">招待 QR の画像を読み込む</label>
-        <input id="invite-image" type="file" accept="image/*">
-        <p id="organizer-fingerprint" class="hint" role="status" hidden></p>
-        <label for="recipient">主催者の宛先 DID</label>
-        <input id="recipient" type="text" required spellcheck="false" autocapitalize="off" autocomplete="off">
-        <p class="hint">招待 QR を読み取ると自動入力されます。表示される確認コードを主催者の案内と照合してください。</p>
-        <button class="button" type="submit">帳票を開く</button>
+        <details id="invitation-manual-details" open>
+          <summary>招待コード・主催者 DID の詳細入力 / 画像から読取</summary>
+          <label for="invitation">招待コード</label>
+          <textarea id="invitation" rows="3" required spellcheck="false" autocapitalize="off"></textarea>
+          <label class="file-label" for="invite-image">招待 QR の画像を読み込む</label>
+          <input id="invite-image" type="file" accept="image/*">
+          <label for="recipient">主催者の宛先 DID</label>
+          <input id="recipient" type="text" required spellcheck="false" autocapitalize="off" autocomplete="off">
+          <p class="hint">招待 QR またはリンクから自動入力されます。表示される確認コードを主催者の案内と照合してください。</p>
+        </details>
+        <button class="button" type="submit">このフォームを開く</button>
       </form>
     </section>
     <section id="response-panel" hidden>
@@ -91,6 +94,10 @@
       <section id="queued-panel" hidden>
         <h2 id="queue-title">送信待ち</h2>
         <p id="queue-details"></p>
+        <div id="connect-organizer-box" class="hint" hidden>
+          <p>補正のやり取りや主催者からのお知らせを暗号化チャットで受け取る場合は、アプリで主催者とつながることができます。</p>
+          <a class="button" id="connect-organizer-app" href="../app/">💬 主催者と暗号化チャットでつながる</a>
+        </div>
         <button class="button" id="retry" type="button">送信を再試行</button>
         <button class="button secondary" id="show-qr" type="button">回答 QR を表示</button>
         <a class="button secondary" id="download" download="spot-response.txt">暗号化済み回答を保存</a>
