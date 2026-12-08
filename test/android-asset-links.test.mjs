@@ -9,7 +9,10 @@ test('the site build publishes the Android passkey association', async () => {
   assert.equal(statements.length, 1);
 
   const [{ relation, target }] = statements;
-  assert.deepEqual(relation, ['delegate_permission/common.get_login_creds']);
+  assert.deepEqual(relation, [
+    'delegate_permission/common.handle_all_urls',
+    'delegate_permission/common.get_login_creds',
+  ]);
   assert.equal(target.namespace, 'android_app');
   assert.equal(target.package_name, 'dev.sorane.send');
   assert.ok(target.sha256_cert_fingerprints.length > 0);
