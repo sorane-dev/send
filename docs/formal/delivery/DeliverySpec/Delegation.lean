@@ -453,4 +453,62 @@ theorem oid4vp_session_one_time_holder_bound (sess : Oid4vpSessionState) (actual
   · have hbeq : (actualSenderDid == sess.expectedHolderDid) = false := beq_false_of_ne hdiff
     simp [hbeq]
 
+/-- 9. MCP HTTP (OAuth) × Profile E Delegation Double-Attenuation. -/
+def authorizeMcpHttpAction (oauthScopes delegationScopes : List String)
+    (requiredScope : String) : Bool :=
+  oauthScopes.contains requiredScope && delegationScopes.contains requiredScope
+
+/-- Theorem 11: MCP HTTP execution requires the scope in BOTH the OAuth token and
+    the Profile E AgentDelegationCredential (no privilege escalation from either layer alone). -/
+theorem mcp_http_double_attenuation (oauthScopes delegationScopes : List String)
+    (requiredScope : String)
+    (hmissing : oauthScopes.contains requiredScope = false ∨
+                delegationScopes.contains requiredScope = false) :
+    authorizeMcpHttpAction oauthScopes delegationScopes requiredScope = false := by
+  unfold authorizeMcpHttpAction
+  rcases hmissing with ho | hd
+  · rw [ho]; rfl
+  · rw [hd]; simp
+
+/-- 10. A2A Extension (send-cose-a2a-v1) Task ID & Encrypted Receipt Binding. -/
+structure A2aTaskEnvelope where
+  boundTaskId : String
+  envelopeId : String
+  coseSigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyA2aTaskEnvelope (expectedTaskId : String) (env : A2aTaskEnvelope) : Bool :=
+  env.coseSigValid && (env.boundTaskId == expectedTaskId)
+
+/-- Theorem 12: Replaying or substituting a COSE envelope from a different A2A task is always rejected. -/
+theorem a2a_rejects_cross_task_envelope_replay (expectedTaskId : String) (env : A2aTaskEnvelope)
+    (hne : env.boundTaskId ≠ expectedTaskId) :
+    verifyA2aTaskEnvelope expectedTaskId env = false := by
+  unfold verifyA2aTaskEnvelope
+  have hbeq : (env.boundTaskId == expectedTaskId) = false := beq_false_of_ne hne
+  simp [hbeq]
+
+structure A2aEncryptedReceipt where
+  receiptTaskId : String
+  receiptEnvelopeId : String
+  receiptSigValid : Bool
+  deriving DecidableEq, Repr
+
+def verifyA2aReceipt (expectedTaskId expectedEnvelopeId : String)
+    (rcpt : A2aEncryptedReceipt) : Bool :=
+  rcpt.receiptSigValid &&
+  (rcpt.receiptTaskId == expectedTaskId) &&
+  (rcpt.receiptEnvelopeId == expectedEnvelopeId)
+
+/-- Theorem 13: Verified A2A encrypted receipts strictly bind both taskId and envelopeId. -/
+theorem a2a_receipt_binds_task_and_envelope (expectedTaskId expectedEnvelopeId : String)
+    (rcpt : A2aEncryptedReceipt)
+    (hok : verifyA2aReceipt expectedTaskId expectedEnvelopeId rcpt = true) :
+    rcpt.receiptSigValid = true ∧
+    rcpt.receiptTaskId = expectedTaskId ∧
+    rcpt.receiptEnvelopeId = expectedEnvelopeId := by
+  unfold verifyA2aReceipt at hok
+  simp only [Bool.and_eq_true, beq_iff_eq] at hok
+  exact ⟨hok.1.1, hok.1.2, hok.2⟩
+
 end DeliverySpec.Delegation

@@ -69,13 +69,13 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
 | **Web PWA** | [`site/app/`](../site/app/index.html), [`site/spot/`](../site/spot/index.html) | `dist/app/`・`dist/spot/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル、名簿/避難所運用 UI：カメラ QR スキャン・代理受付・DV 保護同意・物資配給・本部報告・VC 発行/自動失効・S3 同期、APPI/GDPR・E2EE 通報 UI） |
 | **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー（`send_*` 13 種＋`roster_*` 6 種、OAuth 保護 HTTP 転送対応）、委任管理 CLI、7 種の運用 Skill |
-| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 15 モジュール（`SocialGraph.lean` の 25 定理、`KvsStateless.lean`、`CryptoAgility.lean`、`Roster.lean` の 16 定理を含む zero-`sorry` / zero-`axiom` 証明） |
+| **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 17 モジュール（`SocialGraph.lean` の 25 定理、`KvsStateless.lean`、`CryptoAgility.lean`、`Roster.lean`、`Compliance.lean`、`ProcedureTemplate.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
 
 ---
 
 ## 検証済みの範囲
 
-- Lean 4 により **15 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` のアルゴリズムライフサイクルと Fire Drill・`Roster.lean` の列隔離/CRDT 抹消優先/VC 自動失効/HITL コミット境界）をモデル上で機械検証しています。
+- Lean 4 により **17 モジュール**で主要プロトコル不変条件（アルゴリズム選択・HNDL 排他性・宛先バインド・ディレクトリー非干渉・BCP 生存性・並行インターリーブ＆分割フェーズ TOCTOU 解析・Dolev-Yao 攻撃者耐性・時刻付きスレッド Lattice・任意位置チャンク AEAD 順序検証・OID4VP 認可・Profile E 委任/MCP HTTP/A2A と監査チェーン・利用者別 S3・`SocialGraph.lean` の 25 定理・`KvsStateless.lean` の 5 クラウド KVS/Claim Check/TEE 結合・`CryptoAgility.lean` の CNSA 2.0/Fire Drill/Vault 再暗号化・`Roster.lean` の列隔離/CRDT/HITL・`Compliance.lean` の Legal Hold/Write-Only 封緘/通報束縛・`ProcedureTemplate.lean` のポリシー保存と審査分離）をモデル上で機械検証しています。
 - 模擬 S3 では TypeScript・Go・Rust 間の 6 MiB マルチパート転送を照合し、各 SDK（TS / Rust / Go / Android / iOS）の単体テストおよび Social Graph テストを確認しています。
 - ローカル OIDF の HAIP 1.0 試験で、OpenID4VCI の mdoc Wallet は Wallet 起点と発行者起点の各オファー形式で全23件が `PASSED`。OpenID4VP は同じ mdoc の提示と、mdoc・SD-JWT VC の Verifier を検証しました。画面確認を要する項目はスクリーンショット添付済みの `REVIEW` です。[試験結果と範囲](conformance/openid4vc.md)。
 - 実ストレージでの 5 GB・10 GB 転送、実機での送受信、実負荷での障害復旧・鍵ローテーション、独立したセキュリティーレビューは今後の検証対象です。詳細は [英語 README の検証範囲・開発手順](../README.md#validation-status) を参照してください。

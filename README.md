@@ -108,27 +108,31 @@ optional profiles independently:
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
 | **Web PWA** | [`site/app/`](site/app/index.html), [`site/spot/`](site/spot/index.html) | Static browser client built to `dist/app/` and `dist/spot/` with Passkey PRF vault, S3 bucket management, HITL delegation modal, Roster & shelter ops UI (camera QR scan, proxy intake, DV safety consent, supply rounds, HQ reports, VC issuance/auto-revocation, S3 sync), and APPI/GDPR & E2EE abuse report UI |
 | **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server (`send_*` 13 tools + `roster_*` 6 tools, OAuth-protected HTTP transport), principal/agent/delegation CLI, 7 operational Agent Skills |
-| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 15 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
+| **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 17 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
 
 ---
 
 ## Validation status
 
-- Lean 4 checks selected protocol invariants in explicit models across **15
+- Lean 4 checks selected protocol invariants in explicit models across **17
   modules**, including algorithm selection and HNDL exclusivity, recipient
   binding, directory non-interference, BCP survivability, atomic-step
   interleaving & split-phase TOCTOU analysis, Dolev-Yao adversary bounds,
   timestamped thread status semilattice, generalized mid-stream chunked AEAD
-  framing, OID4VP authorization, Profile E delegation and audit chains, custom
-  S3 storage, **25 zero-`sorry` theorems** in
+  framing, OID4VP authorization, Profile E delegation (including MCP HTTP OAuth
+  double-attenuation & A2A task/receipt binding) and audit chains, custom S3
+  storage, **25 zero-`sorry` theorems** in
   [`DeliverySpec/SocialGraph.lean`](docs/formal/delivery/DeliverySpec/SocialGraph.lean),
   5-cloud stateless KVS / Claim Check / delimiter-aware TEE attestation binding
   in [`DeliverySpec/KvsStateless.lean`](docs/formal/delivery/DeliverySpec/KvsStateless.lean),
-  algorithm lifecycle and Fire Drill invariants in
+  CNSA 2.0 quantum-floor / Fire Drill / Vault rekey invariants in
   [`DeliverySpec/CryptoAgility.lean`](docs/formal/delivery/DeliverySpec/CryptoAgility.lean),
-  and **16 zero-`sorry` theorems** covering roster column isolation, CRDT
-  removal dominance, VC auto-revocation, and HITL-gated commits in
-  [`DeliverySpec/Roster.lean`](docs/formal/delivery/DeliverySpec/Roster.lean).
+  **16 zero-`sorry` theorems** in
+  [`DeliverySpec/Roster.lean`](docs/formal/delivery/DeliverySpec/Roster.lean),
+  Legal Hold / Write-Only sealing / abuse-report invariants in
+  [`DeliverySpec/Compliance.lean`](docs/formal/delivery/DeliverySpec/Compliance.lean),
+  and procedure-template policy preservation / review-separation invariants in
+  [`DeliverySpec/ProcedureTemplate.lean`](docs/formal/delivery/DeliverySpec/ProcedureTemplate.lean).
 - Cross-language and adapter tests exercise the TypeScript, Rust, Go, Android,
   and Swift implementations, including the Social Graph state machine and
   delegation guards.

@@ -85,26 +85,48 @@ theorem LifecycleState.min_canMint_false_right (a b : LifecycleState) (h : b.can
 /-- Hash algorithms participating in protocol-level hash agility. -/
 inductive HashAlg where
   | sha256
+  | sha384
+  | sha512
   | sha3_256
   | blake3
   deriving DecidableEq, Repr
 
 def HashAlg.families : HashAlg → List CryptoFamily
   | .sha256 => [.sha2]
+  | .sha384 => [.sha2]
+  | .sha512 => [.sha2]
   | .sha3_256 => [.sha3]
   | .blake3 => [.blake3]
+
+def HashAlg.quantumLevel : HashAlg → Nat
+  | .sha256 => 2
+  | .sha384 => 5
+  | .sha512 => 5
+  | .sha3_256 => 2
+  | .blake3 => 2
 
 /-- KDF algorithms participating in KEK and vault key derivation agility. -/
 inductive KdfAlg where
   | hkdfSha256
+  | hkdfSha384
+  | hkdfSha512
   | hkdfSha3_256
   | kmac256
   deriving DecidableEq, Repr
 
 def KdfAlg.families : KdfAlg → List CryptoFamily
   | .hkdfSha256 => [.sha2]
+  | .hkdfSha384 => [.sha2]
+  | .hkdfSha512 => [.sha2]
   | .hkdfSha3_256 => [.sha3]
   | .kmac256 => [.sha3]
+
+def KdfAlg.quantumLevel : KdfAlg → Nat
+  | .hkdfSha256 => 2
+  | .hkdfSha384 => 5
+  | .hkdfSha512 => 5
+  | .hkdfSha3_256 => 2
+  | .kmac256 => 3
 
 /-- AEAD algorithms providing structural diversity (SPN, Feistel, ARX, Hybrid Cascade). -/
 inductive AeadAlg where
@@ -118,12 +140,36 @@ def AeadAlg.families : AeadAlg → List CryptoFamily
   | .aes256Gcm => [.aes]
   | .camellia256Gcm => [.camellia]
   | .chacha20Poly1305 => [.chacha20]
-  | .aesCamelliaCascade => [.aes, .camellia]
+  | .aesCamelliaCascade => [.aes, .camellia, .sha3]
+
+def AeadAlg.quantumLevel : AeadAlg → Nat
+  | .aes256Gcm => 5
+  | .camellia256Gcm => 5
+  | .chacha20Poly1305 => 5
+  | .aesCamelliaCascade => 5
+
+/-- KEM algorithms with explicit transitive family dependencies and NIST PQC levels. -/
+inductive AgileKemAlg where
+  | ecdhEsP256
+  | xWing
+  | mlKem1024
+  deriving DecidableEq, Repr
+
+def AgileKemAlg.families : AgileKemAlg → List CryptoFamily
+  | .ecdhEsP256 => [.ecdhP256, .sha2]
+  | .xWing => [.mlKem, .x25519, .sha3]
+  | .mlKem1024 => [.mlKem, .sha3]
+
+def AgileKemAlg.quantumLevel : AgileKemAlg → Nat
+  | .ecdhEsP256 => 0
+  | .xWing => 3
+  | .mlKem1024 => 5
 
 /-- Signature algorithms with explicit hash-family dependencies. -/
 inductive AgileSigningAlg where
   | es256
   | mlDsa65
+  | mlDsa87
   | fnDsa512
   | slhDsaSha2_128f
   | slhDsaShake128f
@@ -132,44 +178,90 @@ inductive AgileSigningAlg where
 def AgileSigningAlg.families : AgileSigningAlg → List CryptoFamily
   | .es256 => [.ecdsaP256, .sha2]
   | .mlDsa65 => [.mlDsa, .sha3]
+  | .mlDsa87 => [.mlDsa, .sha3]
   | .fnDsa512 => [.fnDsa, .sha3]
   | .slhDsaSha2_128f => [.slhDsa, .sha2]
   | .slhDsaShake128f => [.slhDsa, .sha3]
 
-/-- Policy assigning a lifecycle state to every cryptographic family. -/
+def AgileSigningAlg.quantumLevel : AgileSigningAlg → Nat
+  | .es256 => 0
+  | .mlDsa65 => 3
+  | .mlDsa87 => 5
+  | .fnDsa512 => 1
+  | .slhDsaSha2_128f => 1
+  | .slhDsaShake128f => 1
+
+/-- Policy assigning a lifecycle state to every cryptographic family plus an optional quantum floor. -/
 structure AgilityPolicy where
   familyState : CryptoFamily → LifecycleState
+  minQuantumSecurityLevel : Nat := 0
 
-/-- Effective lifecycle state of an algorithm is the meet of all its dependency families. -/
+/-- Helper folding a non-empty list of dependency families via LifecycleState.min. -/
+def effectiveStateNonEmpty (policy : AgilityPolicy) : CryptoFamily → List CryptoFamily → LifecycleState
+  | f, [] => policy.familyState f
+  | f, g :: gs => LifecycleState.min (policy.familyState f) (effectiveStateNonEmpty policy g gs)
+
+/-- Effective lifecycle state of an algorithm is the meet of all its dependency families.
+    Empty family lists fail closed to `denied`. -/
 def effectiveState (policy : AgilityPolicy) : List CryptoFamily → LifecycleState
-  | [] => .preferred
-  | f :: fs => LifecycleState.min (policy.familyState f) (effectiveState policy fs)
+  | [] => .denied
+  | f :: fs => effectiveStateNonEmpty policy f fs
+
+/-- Unified algorithm evaluation combining transitive family meet with minQuantumSecurityLevel. -/
+def effectiveAlgorithmState (policy : AgilityPolicy) (fams : List CryptoFamily) (qLevel : Nat) :
+    LifecycleState :=
+  if qLevel < policy.minQuantumSecurityLevel then
+    .denied
+  else
+    effectiveState policy fams
+
+/-- Theorem 0: Empty dependency family lists fail closed to `denied`. -/
+theorem effectiveState_empty_fail_closed (policy : AgilityPolicy) :
+    effectiveState policy [] = .denied := rfl
+
+private theorem effectiveStateNonEmpty_mem_denied (policy : AgilityPolicy)
+    (hd : CryptoFamily) (tl : List CryptoFamily)
+    (f : CryptoFamily) (hmem : f ∈ hd :: tl) (hden : policy.familyState f = .denied) :
+    effectiveStateNonEmpty policy hd tl = .denied := by
+  induction tl generalizing hd with
+  | nil =>
+    cases hmem with
+    | head => exact hden
+    | tail _ h => cases h
+  | cons g gs ih =>
+    simp only [effectiveStateNonEmpty]
+    cases hmem with
+    | head => rw [hden, LifecycleState.min_denied_left]
+    | tail _ htl => rw [ih g htl, LifecycleState.min_denied_right]
 
 theorem effectiveState_mem_denied (policy : AgilityPolicy) (fams : List CryptoFamily)
     (f : CryptoFamily) (hmem : f ∈ fams) (hden : policy.familyState f = .denied) :
     effectiveState policy fams = .denied := by
-  induction fams with
+  cases fams with
   | nil => cases hmem
-  | cons hd tl ih =>
-    simp only [effectiveState]
+  | cons hd tl => exact effectiveStateNonEmpty_mem_denied policy hd tl f hmem hden
+
+private theorem effectiveStateNonEmpty_mem_no_mint (policy : AgilityPolicy)
+    (hd : CryptoFamily) (tl : List CryptoFamily)
+    (f : CryptoFamily) (hmem : f ∈ hd :: tl) (hno : (policy.familyState f).canMint = false) :
+    (effectiveStateNonEmpty policy hd tl).canMint = false := by
+  induction tl generalizing hd with
+  | nil =>
     cases hmem with
-    | head =>
-      rw [hden, LifecycleState.min_denied_left]
-    | tail _ htl =>
-      rw [ih htl, LifecycleState.min_denied_right]
+    | head => exact hno
+    | tail _ h => cases h
+  | cons g gs ih =>
+    simp only [effectiveStateNonEmpty]
+    cases hmem with
+    | head => exact LifecycleState.min_canMint_false_left _ _ hno
+    | tail _ htl => exact LifecycleState.min_canMint_false_right _ _ (ih g htl)
 
 theorem effectiveState_mem_no_mint (policy : AgilityPolicy) (fams : List CryptoFamily)
     (f : CryptoFamily) (hmem : f ∈ fams) (hno : (policy.familyState f).canMint = false) :
     (effectiveState policy fams).canMint = false := by
-  induction fams with
+  cases fams with
   | nil => cases hmem
-  | cons hd tl ih =>
-    simp only [effectiveState]
-    cases hmem with
-    | head =>
-      exact LifecycleState.min_canMint_false_left _ _ hno
-    | tail _ htl =>
-      exact LifecycleState.min_canMint_false_right _ _ (ih htl)
+  | cons hd tl => exact effectiveStateNonEmpty_mem_no_mint policy hd tl f hmem hno
 
 /-- Select the highest-ranked mintable candidate (preferred before allowed; never verifyOnly/denied). -/
 def selectBestByPolicy {α : Type} (policy : AgilityPolicy) (famsOf : α → List CryptoFamily)
@@ -255,7 +347,7 @@ theorem aes_kill_switch_selects_camellia (policy : AgilityPolicy)
     (hcam : policy.familyState .camellia = .preferred) :
     selectBestByPolicy policy AeadAlg.families [.aes256Gcm, .camellia256Gcm] = some .camellia256Gcm := by
   unfold selectBestByPolicy
-  simp [AeadAlg.families, effectiveState, LifecycleState.min, haes, hcam]
+  simp [AeadAlg.families, effectiveState, effectiveStateNonEmpty, haes, hcam]
 
 /-- Theorem 5: Hybrid AES × Camellia cascade retains at least one intact family under any single-family break. -/
 theorem cascade_survives_single_family_break (policy : AgilityPolicy)
@@ -281,10 +373,10 @@ theorem es256_verify_only_fire_drill (policy : AgilityPolicy)
     selectBestByPolicy policy AgileSigningAlg.families [.es256, .mlDsa65] = some .mlDsa65 ∧
     canVerifySuccession policy .es256 .mlDsa65 = true := by
   refine ⟨?_, ?_, ?_⟩
-  · simp [AgileSigningAlg.families, effectiveState, LifecycleState.min, hecdsa, hsha2, LifecycleState.canMint]
+  · simp [AgileSigningAlg.families, effectiveState, effectiveStateNonEmpty, LifecycleState.min, hecdsa, hsha2, LifecycleState.canMint]
   · unfold selectBestByPolicy
-    simp [AgileSigningAlg.families, effectiveState, LifecycleState.min, hecdsa, hsha2, hmldsa, hsha3]
-  · simp [canVerifySuccession, AgileSigningAlg.families, effectiveState, LifecycleState.min,
+    simp [AgileSigningAlg.families, effectiveState, effectiveStateNonEmpty, LifecycleState.min, hecdsa, hsha2, hmldsa, hsha3]
+  · simp [canVerifySuccession, AgileSigningAlg.families, effectiveState, effectiveStateNonEmpty, LifecycleState.min,
       hecdsa, hsha2, hmldsa, hsha3, LifecycleState.canVerify, LifecycleState.canMint]
 
 /-- Self-describing digest carrying its hash algorithm tag. -/
@@ -334,7 +426,7 @@ theorem audit_chain_epoch_transition_valid (policy : AgilityPolicy)
     verifyAuditTransitionLink policy prevEntry nextEntry = true := by
   unfold verifyAuditTransitionLink verifyTaggedDigest
   simp [hseq, hlink, hprevAlg, hnextAlg, HashAlg.families, effectiveState,
-    LifecycleState.min, LifecycleState.canVerify, hsha2, hsha3]
+    effectiveStateNonEmpty, LifecycleState.canVerify, hsha2, hsha3]
 
 /-- Theorem 9: Tampering with either the hash value or algorithm tag across an epoch boundary is always detected. -/
 theorem audit_chain_epoch_transition_tamper_evident (policy : AgilityPolicy)
@@ -354,5 +446,129 @@ theorem audit_chain_epoch_transition_tamper_evident (policy : AgilityPolicy)
       have h1 : npAlg = peAlg := beq_iff_eq.mp halg
       have h2 : npHex = peHex := beq_iff_eq.mp hval
       subst h1; subst h2; rfl
+
+/-- Theorem 10: Transitive SHA-2 kill switch also denies ECDH-ES+HKDF-256 (P-256 KEM). -/
+theorem sha2_kill_switch_excludes_ecdh_p256 (policy : AgilityPolicy)
+    (hsha2 : policy.familyState .sha2 = .denied) :
+    effectiveState policy AgileKemAlg.ecdhEsP256.families = .denied := by
+  exact effectiveState_mem_denied policy _ .sha2 (by simp [AgileKemAlg.families]) hsha2
+
+/-- Theorem 11: Any algorithm below policy.minQuantumSecurityLevel is strictly denied,
+    preventing CNSA 2.0 bypasses regardless of family lifecycle states. -/
+theorem effectiveAlgorithmState_below_quantum_floor_denied (policy : AgilityPolicy)
+    (fams : List CryptoFamily) (qLevel : Nat)
+    (hbelow : qLevel < policy.minQuantumSecurityLevel) :
+    effectiveAlgorithmState policy fams qLevel = .denied := by
+  simp [effectiveAlgorithmState, hbelow]
+
+/-- Canonical CNSA 2.0 strict policy (NIST Category 5 floor). -/
+def cnsa2StrictPolicy : AgilityPolicy :=
+  { familyState := fun f =>
+      match f with
+      | .aes | .mlKem | .mlDsa | .sha2 => .preferred
+      | .sha3 => .allowed
+      | _ => .denied
+    minQuantumSecurityLevel := 5 }
+
+/-- Theorem 12: CNSA 2.0 strict policy denies X-Wing (Cat. 3), ML-DSA-65 (Cat. 3),
+    SHA-256 (Cat. 2), KMAC256 (Cat. 3), and ES256 (Cat. 0). -/
+theorem cnsa2_strict_blocks_non_cat5 :
+    effectiveAlgorithmState cnsa2StrictPolicy AgileKemAlg.xWing.families AgileKemAlg.xWing.quantumLevel = .denied ∧
+    effectiveAlgorithmState cnsa2StrictPolicy AgileSigningAlg.mlDsa65.families AgileSigningAlg.mlDsa65.quantumLevel = .denied ∧
+    effectiveAlgorithmState cnsa2StrictPolicy HashAlg.sha256.families HashAlg.sha256.quantumLevel = .denied ∧
+    effectiveAlgorithmState cnsa2StrictPolicy KdfAlg.kmac256.families KdfAlg.kmac256.quantumLevel = .denied ∧
+    effectiveAlgorithmState cnsa2StrictPolicy AgileSigningAlg.es256.families AgileSigningAlg.es256.quantumLevel = .denied := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- Theorem 13: CNSA 2.0 strict policy permits minting with the Category 5 suite
+    (ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-384, HKDF-SHA384). -/
+theorem cnsa2_strict_allows_cat5_suite :
+    (effectiveAlgorithmState cnsa2StrictPolicy AgileKemAlg.mlKem1024.families AgileKemAlg.mlKem1024.quantumLevel).canMint = true ∧
+    (effectiveAlgorithmState cnsa2StrictPolicy AgileSigningAlg.mlDsa87.families AgileSigningAlg.mlDsa87.quantumLevel).canMint = true ∧
+    (effectiveAlgorithmState cnsa2StrictPolicy AeadAlg.aes256Gcm.families AeadAlg.aes256Gcm.quantumLevel).canMint = true ∧
+    (effectiveAlgorithmState cnsa2StrictPolicy HashAlg.sha384.families HashAlg.sha384.quantumLevel).canMint = true ∧
+    (effectiveAlgorithmState cnsa2StrictPolicy KdfAlg.hkdfSha384.families KdfAlg.hkdfSha384.quantumLevel).canMint = true := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide
+
+/-- Strict CNSA 2.0 manifest readiness check: every active KEM, signing alg, and capability must be Cat. 5. -/
+structure ManifestCryptoProfile where
+  signingAlg : AgileSigningAlg
+  activeKems : List AgileKemAlg
+  aeadCaps : List AeadAlg
+  hashCaps : List HashAlg
+  kdfCaps : List KdfAlg
+  deriving DecidableEq, Repr
+
+def isCnsa2CompliantManifest (m : ManifestCryptoProfile) : Bool :=
+  (m.signingAlg.quantumLevel ≥ 5) &&
+  !m.activeKems.isEmpty &&
+  m.activeKems.all (fun k => k.quantumLevel ≥ 5) &&
+  !m.aeadCaps.isEmpty &&
+  m.aeadCaps.all (fun a => a.quantumLevel ≥ 5) &&
+  !m.hashCaps.isEmpty &&
+  m.hashCaps.all (fun h => h.quantumLevel ≥ 5) &&
+  !m.kdfCaps.isEmpty &&
+  m.kdfCaps.all (fun k => k.quantumLevel ≥ 5)
+
+/-- Theorem 14: A manifest retaining any active non-Cat. 5 KEM (such as X-Wing) is NOT CNSA 2.0 compliant. -/
+theorem assessCnsa2Readiness_rejects_active_non_cat5_kem (m : ManifestCryptoProfile)
+    (k : AgileKemAlg) (hmem : k ∈ m.activeKems) (hlow : k.quantumLevel < 5) :
+    isCnsa2CompliantManifest m = false := by
+  unfold isCnsa2CompliantManifest
+  have hall : m.activeKems.all (fun x => decide (x.quantumLevel ≥ 5)) = false := by
+    cases hres : m.activeKems.all (fun x => decide (x.quantumLevel ≥ 5))
+    · rfl
+    · have hk : decide (k.quantumLevel ≥ 5) = true := (List.all_eq_true.mp hres) k hmem
+      have hge : k.quantumLevel ≥ 5 := of_decide_eq_true hk
+      omega
+  simp [hall]
+
+/-- Data-at-rest Vault envelope model for agile re-encryption (`rekey_vault_bytes`). -/
+structure VaultEnvelope where
+  kdf : KdfAlg
+  aead : AeadAlg
+  payload : String
+  deriving DecidableEq, Repr
+
+def rekeyVault (policy : AgilityPolicy) (env : VaultEnvelope)
+    (newKdf : KdfAlg) (newAead : AeadAlg) : Option VaultEnvelope :=
+  let oldOk :=
+    (effectiveAlgorithmState policy env.kdf.families env.kdf.quantumLevel).canVerify &&
+    (effectiveAlgorithmState policy env.aead.families env.aead.quantumLevel).canVerify
+  let newOk :=
+    (effectiveAlgorithmState policy newKdf.families newKdf.quantumLevel).canMint &&
+    (effectiveAlgorithmState policy newAead.families newAead.quantumLevel).canMint
+  if oldOk && newOk then
+    some { kdf := newKdf, aead := newAead, payload := env.payload }
+  else
+    none
+
+/-- Theorem 15: Vault rekeying NEVER mints with a verifyOnly or denied KDF/AEAD and preserves payload identity. -/
+theorem rekey_vault_never_mints_restricted_and_preserves_payload (policy : AgilityPolicy)
+    (env out : VaultEnvelope) (newKdf : KdfAlg) (newAead : AeadAlg)
+    (h : rekeyVault policy env newKdf newAead = some out) :
+    (effectiveAlgorithmState policy newKdf.families newKdf.quantumLevel).canMint = true ∧
+    (effectiveAlgorithmState policy newAead.families newAead.quantumLevel).canMint = true ∧
+    out.payload = env.payload := by
+  unfold rekeyVault at h
+  dsimp only at h
+  split at h
+  · rename_i hcond
+    injection h with hEq
+    subst hEq
+    simp only [Bool.and_eq_true] at hcond
+    exact ⟨hcond.2.1, hcond.2.2, rfl⟩
+  · cases h
+
+/-- Theorem 16: Vault rekeying rejects decrypting from a denied legacy algorithm. -/
+theorem rekey_vault_rejects_denied_old (policy : AgilityPolicy)
+    (env : VaultEnvelope) (newKdf : KdfAlg) (newAead : AeadAlg)
+    (hden : effectiveAlgorithmState policy env.kdf.families env.kdf.quantumLevel = .denied ∨
+            effectiveAlgorithmState policy env.aead.families env.aead.quantumLevel = .denied) :
+    rekeyVault policy env newKdf newAead = none := by
+  unfold rekeyVault
+  rcases hden with hk | ha
+  · simp [hk, LifecycleState.canVerify]
+  · simp [ha, LifecycleState.canVerify]
 
 end DeliverySpec.CryptoAgility

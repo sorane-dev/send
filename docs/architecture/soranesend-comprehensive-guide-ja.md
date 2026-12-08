@@ -310,16 +310,17 @@ soraneSend リレーは **TypeScript（Node.js / Cloudflare Workers）** と **R
 
 ## 10. Lean 4 形式検証と soraneDocs 連携ワークフロー
 
-### 10.1 Lean 4 形式検証スイート（15 モジュール・zero-`sorry`）
+### 10.1 Lean 4 形式検証スイート（17 モジュール・zero-`sorry`）
 
 [`docs/formal/delivery/`](../formal/delivery/README-ja.md) にて、以下の主要プロトコル不変条件を Lean 4 で機械検証しています：
 
 | 対象領域 | 主なモジュール | 検証済み不変条件の例 |
 | :--- | :--- | :--- |
-| **暗号・アルゴリズム選択** | `CryptoAgility.lean`, `Protocol.lean` | HNDL 排他性、`verify-only`/`denied` 新規選択禁止、`sha2` キルスイッチ連鎖排除、`AES→Camellia` フェイルオーバー、`TaggedDigest` 混同拒否、監査エポック遷移 |
-| **並行性・攻撃者モデル** | `Atomic.lean`, `DolevYao.lean` | 分割フェーズ TOCTOU 耐性、Dolev-Yao 攻撃者下での機密性・認証性 |
-| **Social Graph & 名簿** | `SocialGraph.lean`（25 定理）, `Roster.lean`（16 定理） | 5 状態 Join-Semilattice 失効優先、紹介の信頼格上げ禁止、名簿列隔離、CRDT 抹消優先、VC 自動失効、HITL コミット境界 |
-| **データプレーン・KVS・委任** | `ChunkedAead.lean`, `KvsStateless.lean`, `Delegation.lean`, `CustomS3.lean`, `Oid4vp.lean` | 任意位置チャンク順序検証、5 クラウド Claim Check・TEE アテステーション結合、委任スコープ縮小・`seq++` 失効 |
+| **暗号・アルゴリズム選択・Vault** | `CryptoAgility.lean`, `Protocol.lean` (`Crypto.lean`) | HNDL 排他性、空ファミリー fail-closed、CNSA 2.0 `minQuantumSecurityLevel` 貫通防止、`sha2` キルスイッチ連鎖排除、`AES→Camellia` フェイルオーバー、`TaggedDigest` 混同拒否、監査エポック遷移、Vault 再暗号化非ダウングレード |
+| **並行性・攻撃者モデル** | `Concurrency.lean`, `Adversary.lean` | 分割フェーズ TOCTOU 耐性、Dolev-Yao 攻撃者下での機密性・認証性 |
+| **Social Graph・名簿・手続き** | `SocialGraph.lean`（25 定理）, `Roster.lean`（16 定理）, `ProcedureTemplate.lean`（6 定理） | 5 状態 Join-Semilattice 失効優先、紹介の信頼格上げ禁止、名簿列隔離、CRDT 抹消優先、テンプレート限定閲覧/OID4VP 保存、自己申告と審査確定の分離、HITL コミット境界 |
+| **データプレーン・KVS・委任・A2A** | `DataPlaneAndAuthz.lean`, `KvsStateless.lean`, `Delegation.lean`, `CustomStorage.lean` | 任意位置チャンク順序検証、5 クラウド Claim Check・TEE アテステーション結合、委任スコープ縮小・MCP HTTP OAuth 二重縮小・A2A タスク/レシート束縛 |
+| **法令対応・安全性** | `Compliance.lean`（10 定理） | Legal Hold の削除優位性（ACK/TTL/APPI `DELETE /self` → `423`）、Write-Only 公開鍵封緘と非平文 IP 保存、HTTP 451 / CSAM 自動保全 / DMCA `dispute_hold`、E2EE 通報三者束縛 |
 
 ### 10.2 soraneDocs を駆使した文書出力・ナレッジ運用レシピ
 
