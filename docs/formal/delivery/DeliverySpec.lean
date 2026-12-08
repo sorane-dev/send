@@ -13,3 +13,5 @@ import DeliverySpec.SocialGraph
 import DeliverySpec.CryptoAgility
 import DeliverySpec.KvsStateless
 import DeliverySpec.Roster
+import DeliverySpec.Compliance
+import DeliverySpec.ProcedureTemplate

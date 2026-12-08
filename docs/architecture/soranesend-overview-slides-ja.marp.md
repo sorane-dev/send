@@ -174,7 +174,7 @@ flowchart LR
 
 ## 11. 形式検証（Lean 4）と soraneDocs 変換コマンド
 
-- **Lean 4 形式検証**: 15 モジュール・zero-`sorry` / zero-`axiom`（`CryptoAgility.lean`, `SocialGraph.lean` 25 定理, `Roster.lean` 16 定理, `KvsStateless.lean`, `DolevYao.lean` 等）
+- **Lean 4 形式検証**: 17 モジュール・zero-`sorry` / zero-`axiom`（`CryptoAgility.lean`, `SocialGraph.lean` 25 定理, `Roster.lean` 16 定理, `Compliance.lean` 10 定理, `ProcedureTemplate.lean` 6 定理, `KvsStateless.lean`, `Delegation.lean` 等）
 - **soraneDocs での変換・監査ワークブック出力**:
 
 ```sh
