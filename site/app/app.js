@@ -2601,6 +2601,32 @@ function updateAddCardFieldVisibility() {
 }
 
 function openAddCardModal() {
+  state.pendingReturnToDisclosure = null;
+  updateAddCardFieldVisibility();
+  $('modal-add-card').showModal();
+}
+
+function openAddCardForDisclosure({ preferredKind = CARD_KINDS.MY_NUMBER_CARD, requireMyNumber = false } = {}) {
+  state.pendingReturnToDisclosure = {
+    requestMsg: state.disclosureContext?.requestMsg || null,
+    preferredKind,
+  };
+  const discDialog = $('modal-disclosure');
+  if (discDialog?.open) discDialog.close();
+  const kindEl = $('card-kind');
+  if (kindEl) kindEl.value = preferredKind;
+  const existing = state.walletCards?.[preferredKind];
+  if (existing) {
+    if ($('card-name')) $('card-name').value = existing.name || '';
+    if ($('card-dob')) $('card-dob').value = existing.dateOfBirth || '';
+    if ($('card-address')) $('card-address').value = existing.address || '';
+    if ($('card-sex') && existing.sex) $('card-sex').value = existing.sex;
+    if ($('card-expiry')) $('card-expiry').value = existing.expiryDate || '';
+    if ($('card-nationality') && existing.nationality) $('card-nationality').value = existing.nationality;
+  }
+  if (requireMyNumber && preferredKind === CARD_KINDS.MY_NUMBER_CARD && $('card-include-mynumber')) {
+    $('card-include-mynumber').checked = true;
+  }
   updateAddCardFieldVisibility();
   $('modal-add-card').showModal();
 }
@@ -2663,9 +2689,16 @@ async function saveWalletCard(e) {
   };
 
   const pass = $('card-vault-passphrase').value;
+  const returnCtx = state.pendingReturnToDisclosure;
+  state.pendingReturnToDisclosure = null;
   await persistWalletCards(baseCards, pass);
   $('card-mynumber').value = '';
   $('modal-add-card').close();
+  if (returnCtx && state.activePeer && state.contacts[state.activePeer]) {
+    toast(`${cardKindTitle(kind)}を暗号化保存しました。提示画面に戻ります`);
+    await openSelectiveDisclosureModal(returnCtx.requestMsg, kind);
+    return;
+  }
   setWorkspaceMode('wallet');
   toast(`${cardKindTitle(kind)}を暗号化保存しました`);
 }
@@ -2686,6 +2719,14 @@ function setDisclosureSource(source) {
   $('btn-disc-src-dcapi').classList.toggle('primary', isDc);
   $('disclosure-local-body').classList.toggle('hidden', isDc);
   $('disclosure-dcapi-body').classList.toggle('hidden', !isDc);
+  const dcStatus = $('disclosure-dcapi-status');
+  if (dcStatus && isDc) {
+    const supported = isDigitalCredentialsSupported();
+    dcStatus.classList.toggle('warn', !supported);
+    dcStatus.textContent = supported
+      ? '✅ このブラウザは Digital Credentials API に対応しています。スマホのマイナンバーカード（Apple Wallet / Google ウォレット等）から署名付きで提示できます。'
+      : 'ℹ️ このブラウザは Digital Credentials API に未対応です（Chrome / Safari の最新版などで順次対応）。端末内ウォレットタブから選択的開示をご利用ください。';
+  }
   $('btn-submit-disclosure').textContent = isDc
     ? 'OS / ブラウザウォレットから提示'
     : '選択した項目をE2EE送信';
@@ -2714,20 +2755,56 @@ function renderDisclosureCardClaims() {
   list.replaceChildren();
   warn.classList.add('hidden');
 
-  const kind = $('disclosure-card-select').value;
-  const card = state.walletCards?.[kind];
-  if (!card) {
-    const p = document.createElement('p');
-    p.className = 'muted small';
-    p.textContent = 'ウォレットに証明書がありません。ウォレットタブから追加してください。';
-    list.appendChild(p);
-    return;
-  }
-
   const reqParsed = state.disclosureContext?.requestMsg
     ? parseOid4vpRequestPayload(state.disclosureContext.requestMsg.rawPayload || state.disclosureContext.requestMsg.text)
     : null;
   const requestedKeys = new Set((reqParsed?.claims || []).map((c) => c.key.toLowerCase()));
+  const requestedMyNumber = requestedKeys.has('individual_number');
+  const requestedDt = (reqParsed?.docType || '').toLowerCase();
+  const preferredKind = requestedDt.includes('18013')
+    ? CARD_KINDS.DRIVING_LICENCE
+    : CARD_KINDS.MY_NUMBER_CARD;
+
+  const kind = $('disclosure-card-select').value;
+  const card = state.walletCards?.[kind];
+  if (!card) {
+    const box = document.createElement('div');
+    box.className = 'disclosure-empty-box';
+    const p = document.createElement('p');
+    p.className = 'muted small';
+    p.textContent = 'ウォレットに証明書がまだ登録されていません。下のボタンから証明書を暗号化保存すると、そのままこの提示画面に戻れます。';
+    const cta = document.createElement('button');
+    cta.type = 'button';
+    cta.className = 'btn primary small-btn';
+    cta.textContent = '＋ 証明書を今すぐ登録して提示へ進む';
+    cta.addEventListener('click', () => {
+      openAddCardForDisclosure({ preferredKind, requireMyNumber: requestedMyNumber });
+    });
+    box.append(p, cta);
+    list.appendChild(box);
+    return;
+  }
+
+  if (requestedMyNumber) {
+    const hint = document.createElement('div');
+    if (card.individualNumber) {
+      hint.className = 'disclosure-hint-box';
+      hint.textContent = '相手から「個人番号（12桁）」の提示が求められています。安全のため初期状態ではオフになっています。提出する場合は下の「個人番号（12桁）」にチェックを入れてください。';
+    } else {
+      hint.className = 'disclosure-hint-box warn';
+      const msg = document.createElement('div');
+      msg.textContent = '相手から「個人番号（12桁）」が求められていますが、このカードには個人番号がまだ登録されていません。';
+      const addNumBtn = document.createElement('button');
+      addNumBtn.type = 'button';
+      addNumBtn.className = 'btn small-btn mt-xs';
+      addNumBtn.textContent = '＋ 個人番号を登録して提示へ戻る';
+      addNumBtn.addEventListener('click', () => {
+        openAddCardForDisclosure({ preferredKind: CARD_KINDS.MY_NUMBER_CARD, requireMyNumber: true });
+      });
+      hint.append(msg, addNumBtn);
+    }
+    list.appendChild(hint);
+  }
 
   const updateWarning = () => {
     const checkedSensitive = Array.from(list.querySelectorAll('input[type="checkbox"]:checked'))
@@ -2901,10 +2978,44 @@ async function submitSelectiveDisclosure(e) {
   toast(usesDcApi ? 'Digital Credentials API で提示しました' : '選択した項目をE2EE送信しました');
 }
 
+function syncOid4vpClaimChecksFromInput() {
+  const claimNames = new Set(
+    ($('req-claims')?.value || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+  );
+  const picker = $('req-claims-picker');
+  const docType = ($('req-doctype')?.value || '').toLowerCase();
+  if (picker) {
+    picker.classList.toggle('hidden', docType !== '' && !docType.includes('mynumber'));
+  }
+  for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
+    const key = cb.dataset?.reqClaim;
+    if (key) cb.checked = claimNames.has(key);
+  }
+}
+
+function syncOid4vpInputFromClaimChecks() {
+  const knownKeys = new Set();
+  const checkedKeys = [];
+  for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
+    const key = cb.dataset?.reqClaim;
+    if (!key) continue;
+    knownKeys.add(key);
+    if (cb.checked) checkedKeys.push(key);
+  }
+  const existing = ($('req-claims')?.value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && !knownKeys.has(s.toLowerCase()));
+  const merged = [...checkedKeys, ...existing];
+  if ($('req-claims')) $('req-claims').value = merged.join(', ');
+  updateReqStatutoryVisibility();
+}
+
 function updateReqStatutoryVisibility() {
   const claimNames = $('req-claims').value.split(',').map((s) => s.trim()).filter(Boolean);
   const needsStatutory = claimNames.some((c) => isSensitiveClaimKey(c));
   $('req-statutory-wrap').classList.toggle('hidden', !needsStatutory);
+  syncOid4vpClaimChecksFromInput();
 }
 
 function applyOid4vpPreset(preset) {
@@ -2915,6 +3026,10 @@ function applyOid4vpPreset(preset) {
     $('req-law-name').value = '行政手続における特定の個人を識別するための番号の利用等に関する法律';
     $('req-provision').value = '第14条第1項';
     $('req-purpose').value = '法定調書・社会保険手続き';
+  } else if (preset === 'id-basic') {
+    $('req-doctype').value = 'jp.go.digital.mynumber.1';
+    $('req-namespace').value = 'jp.go.digital.mynumber.1';
+    $('req-claims').value = 'name, date_of_birth, address';
   } else if (preset === 'mdl') {
     $('req-doctype').value = 'org.iso.18013.5.1.mDL';
     $('req-namespace').value = 'org.iso.18013.5.1';
@@ -3052,6 +3167,7 @@ function init() {
   $('modal-add-card')?.addEventListener('close', () => {
     $('card-vault-passphrase').value = '';
     $('card-mynumber').value = '';
+    state.pendingReturnToDisclosure = null;
   });
   $('form-add-card')?.addEventListener('submit', (e) => saveWalletCard(e).catch((err) => toast(err.message, 'err')));
 
@@ -3075,9 +3191,14 @@ function init() {
     $('modal-oid4vp-request').showModal();
   });
   $('preset-req-mynumber')?.addEventListener('click', () => applyOid4vpPreset('mynumber'));
+  $('preset-req-id-basic')?.addEventListener('click', () => applyOid4vpPreset('id-basic'));
   $('preset-req-mdl')?.addEventListener('click', () => applyOid4vpPreset('mdl'));
   $('preset-req-pid')?.addEventListener('click', () => applyOid4vpPreset('pid'));
   $('req-claims')?.addEventListener('input', updateReqStatutoryVisibility);
+  $('req-doctype')?.addEventListener('input', syncOid4vpClaimChecksFromInput);
+  for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
+    cb.addEventListener('change', syncOid4vpInputFromClaimChecks);
+  }
   $('form-oid4vp-request')?.addEventListener('submit', (e) => submitOid4vpRequest(e).catch((err) => toast(err.message, 'err')));
 
   // Auto-lock decrypted Wallet cards when tab goes into the background
@@ -3214,6 +3335,18 @@ function init() {
     shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
   });
   $('btn-home-open-forms')?.addEventListener('click', () => setWorkspaceMode('roster'));
+  $('btn-home-request-id')?.addEventListener('click', () => {
+    const keys = Object.keys(state.contacts);
+    if (keys.length > 0) {
+      openChat(keys[0]);
+      updateReqStatutoryVisibility();
+      $('modal-oid4vp-request')?.showModal();
+    } else {
+      openNewChat();
+      toast('まず依頼先の相手を連絡先に追加してください');
+    }
+  });
+  $('btn-home-open-wallet-card')?.addEventListener('click', () => setWorkspaceMode('wallet'));
   $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-home-sync')?.addEventListener('click', () => checkInbox());
   $('btn-home-open-settings')?.addEventListener('click', openSettingsModal);

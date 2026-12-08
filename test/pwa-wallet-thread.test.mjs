@@ -233,6 +233,11 @@ test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and
   assert.match(html, /id="modal-add-card"/);
   assert.match(html, /id="modal-disclosure"/);
   assert.match(html, /id="modal-oid4vp-request"/);
+  assert.match(html, /id="btn-home-request-id"/);
+  assert.match(html, /id="preset-req-id-basic"/);
+  assert.match(html, /id="req-claims-picker"/);
+  assert.match(html, /id="disclosure-dcapi-status"/);
+  assert.match(html, /id="btn-builder-preset-onboarding"/);
 
   assert.match(css, /\.id-card-mynumber/);
   assert.match(css, /\.id-card-licence/);
@@ -243,6 +248,8 @@ test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and
   assert.match(js, /visibilitychange/);
   assert.match(js, /encodeSelectiveDisclosure/);
   assert.match(js, /buildOid4vpRequestEnvelopePayload/);
+  assert.match(js, /openAddCardForDisclosure/);
+  assert.match(js, /syncOid4vpClaimChecksFromInput/);
 
   assert.match(sw, /\.\/wallet-codec\.js/);
 });
