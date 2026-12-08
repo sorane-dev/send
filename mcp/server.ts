@@ -527,8 +527,13 @@ export interface SendMcpOptions {
   nowMs?: () => number;
 }
 
+export interface SendMcpCallOptions {
+  /** Optional outer transport scope ceiling (e.g. OAuth token scopes) intersected with Profile E delegation scopes. */
+  allowedScopes?: readonly string[];
+}
+
 export interface SendMcpHandler {
-  handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null>;
+  handleMessage(req: JsonRpcRequest, callOptions?: SendMcpCallOptions): Promise<JsonRpcResponse | null>;
 }
 
 const MAX_INBOX_CACHE_ENTRIES = 500;
@@ -675,7 +680,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
     return { keyHash, verifiedAliases, trustLevel: bestTrust };
   };
 
-  const loadContext = async (): Promise<{
+  const loadContext = async (outerAllowedScopes?: readonly string[]): Promise<{
     profile: AgentProfileData;
     delegationVc?: AgentDelegationCredential;
     delegationDigest?: string;
@@ -706,11 +711,15 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
         delegationError: verified.reason ?? 'invalid_delegation',
       };
     }
+    const outerSet = outerAllowedScopes ? new Set(outerAllowedScopes) : null;
+    const effectiveScopes = outerSet
+      ? verified.scopes.filter((s) => outerSet.has(s))
+      : verified.scopes;
     return {
       profile,
       delegationVc: profile.delegationVc,
       delegationDigest: verified.digest,
-      activeScopes: new Set(verified.scopes),
+      activeScopes: new Set(effectiveScopes),
       constraints: verified.constraints,
       validUntil: profile.delegationVc.validUntil,
     };
@@ -806,7 +815,10 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
     };
   };
 
-  const handleMessageInner = async (req: JsonRpcRequest): Promise<JsonRpcResponse | null> => {
+  const handleMessageInner = async (
+    req: JsonRpcRequest,
+    outerAllowedScopes?: readonly string[],
+  ): Promise<JsonRpcResponse | null> => {
       const id = req.id ?? null;
       // Notifications (no id) do not receive a JSON-RPC response.
       if (req.id === undefined && req.method.startsWith('notifications/')) {
@@ -850,7 +862,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
         }
 
         if (req.method === 'tools/list') {
-          const ctx = await loadContext();
+          const ctx = await loadContext(outerAllowedScopes);
           const exposed = ALL_TOOLS.filter(
             (t) => !t.requiredScope || ctx.activeScopes.has(t.requiredScope),
           ).map(({ requiredScope: _s, ...tool }) => tool);
@@ -863,7 +875,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
 
         if (req.method === 'resources/read') {
           const uri = String(req.params?.uri ?? '');
-          const ctx = await loadContext();
+          const ctx = await loadContext(outerAllowedScopes);
           if (uri === 'send://identity/delegation') {
             const payload = {
               profile: ctx.profile.name,
@@ -1003,7 +1015,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
           if (!toolDef) {
             return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${toolName}` } };
           }
-          const ctx = await loadContext();
+          const ctx = await loadContext(outerAllowedScopes);
 
           if (toolDef.requiredScope && !ctx.activeScopes.has(toolDef.requiredScope)) {
             await appendAuditEntry(
@@ -3037,7 +3049,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
   };
 
   return {
-    handleMessage(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    handleMessage(req: JsonRpcRequest, callOptions?: SendMcpCallOptions): Promise<JsonRpcResponse | null> {
       if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string') {
         return Promise.resolve({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } });
       }
@@ -3053,7 +3065,7 @@ export function createSendMcpHandler(options: SendMcpOptions): SendMcpHandler {
         });
       }
       const next = executionQueue.then(async () => {
-        const response = await handleMessageInner(req);
+        const response = await handleMessageInner(req, callOptions?.allowedScopes);
         if (response?.result && (version === MCP_PROTOCOL_VERSION || req.method === 'server/discover')) {
           return { ...response, result: { ...response.result, resultType: 'complete' } };
         }

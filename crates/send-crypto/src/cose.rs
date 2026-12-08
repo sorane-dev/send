@@ -2344,6 +2344,280 @@ pub fn verify_contact_card(card: &SignedContactCard) -> Result<(), CoseError> {
     Ok(())
 }
 
+const ACCESS_LOG_INFO_ECIES_P256: &[u8] = b"sorane.access-log.ecies-p256.v1";
+const ACCESS_LOG_INFO_XWING: &[u8] = b"sorane.access-log.xwing.v1";
+const ACCESS_LOG_INFO_MLKEM1024: &[u8] = b"sorane.access-log.mlkem1024.v1";
+
+/// Write-only public-key sealing wire-compatible with TS `sealAccessNetworkInfoWithPublicJwk`:
+/// - `ML-KEM-1024` -> `mlkem1024v1:<b64u(ct)>.<b64u(iv)>.<b64u(aead_ct)>` (HKDF-SHA384 + AES-256-GCM)
+/// - `X-Wing`      -> `xwing1:<b64u(ct)>.<b64u(iv)>.<b64u(aead_ct)>` (HKDF-SHA256 + AES-256-GCM)
+/// - `P-256`       -> `eciesp256v1:<b64u(epk_raw)>.<b64u(iv)>.<b64u(aead_ct)>` (HKDF-SHA256 + AES-256-GCM)
+pub fn seal_write_only_public_jwk(
+    plaintext: &[u8],
+    pub_jwk: &PublicJwk,
+    policy: &crate::agility::AgilityPolicy,
+) -> Result<String, CoseError> {
+    use crate::agility::{AeadAlg, KdfAlg};
+    if !policy.effective_algorithm_state("AES-256-GCM").can_mint() {
+        return Err(CoseError::CryptoFailed);
+    }
+    match pub_jwk {
+        PublicJwk::Akp { alg, pub_key, .. } if alg == "ML-KEM-1024" => {
+            if !policy.effective_algorithm_state("ML-KEM-1024").can_mint()
+                || !policy.effective_algorithm_state("hkdf-sha384").can_mint()
+            {
+                return Err(CoseError::CryptoFailed);
+            }
+            let raw =
+                Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
+            let ek_arr: ml_kem::Key<ml_kem_1024::EncapsulationKey> = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek =
+                ml_kem_1024::EncapsulationKey::new(&ek_arr).map_err(|_| CoseError::CryptoFailed)?;
+            let (ct_m, ss_m) = ek.encapsulate();
+            let kem_ct = ct_m.as_slice();
+            let key = KdfAlg::HkdfSha384
+                .derive_32(ss_m.as_slice(), kem_ct, ACCESS_LOG_INFO_MLKEM1024)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let mut iv = [0u8; 12];
+            getrandom::fill(&mut iv).map_err(|_| CoseError::CryptoFailed)?;
+            let ct = AeadAlg::Aes256Gcm
+                .encrypt(&key, &iv, plaintext, kem_ct)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            Ok(format!(
+                "mlkem1024v1:{}.{}.{}",
+                Base64UrlUnpadded::encode_string(kem_ct),
+                Base64UrlUnpadded::encode_string(&iv),
+                Base64UrlUnpadded::encode_string(&ct),
+            ))
+        }
+        PublicJwk::Akp { alg, pub_key, .. } if alg == "X-Wing" => {
+            if !policy.effective_algorithm_state("X-Wing").can_mint()
+                || !policy.effective_algorithm_state("hkdf-sha256").can_mint()
+            {
+                return Err(CoseError::CryptoFailed);
+            }
+            let raw =
+                Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::CryptoFailed)?;
+            if raw.len() != XWING_EK_MLKEM_LEN + 32 {
+                return Err(CoseError::Malformed(
+                    "invalid X-Wing public key length".into(),
+                ));
+            }
+            let ek_arr: ml_kem::Key<ml_kem_768::EncapsulationKey> = raw[..XWING_EK_MLKEM_LEN]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ek =
+                ml_kem_768::EncapsulationKey::new(&ek_arr).map_err(|_| CoseError::CryptoFailed)?;
+            let (ct_m, ss_m) = ek.encapsulate();
+            let pk_x_bytes: [u8; 32] = raw[XWING_EK_MLKEM_LEN..]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let pk_x = X25519PublicKey::from(pk_x_bytes);
+            let eph_x = X25519StaticSecret::random();
+            let ct_x = X25519PublicKey::from(&eph_x);
+            let ss_x = eph_x.diffie_hellman(&pk_x);
+            let ss = xwing_combine(
+                ss_m.as_slice(),
+                ss_x.as_bytes(),
+                ct_x.as_bytes(),
+                &pk_x_bytes,
+            );
+            let mut kem_ct = Vec::with_capacity(XWING_CT_MLKEM_LEN + 32);
+            kem_ct.extend_from_slice(ct_m.as_slice());
+            kem_ct.extend_from_slice(ct_x.as_bytes());
+            let key = KdfAlg::HkdfSha256
+                .derive_32(&ss, &kem_ct, ACCESS_LOG_INFO_XWING)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let mut iv = [0u8; 12];
+            getrandom::fill(&mut iv).map_err(|_| CoseError::CryptoFailed)?;
+            let ct = AeadAlg::Aes256Gcm
+                .encrypt(&key, &iv, plaintext, &kem_ct)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            Ok(format!(
+                "xwing1:{}.{}.{}",
+                Base64UrlUnpadded::encode_string(&kem_ct),
+                Base64UrlUnpadded::encode_string(&iv),
+                Base64UrlUnpadded::encode_string(&ct),
+            ))
+        }
+        PublicJwk::Ec { crv, x, y, .. } if crv == "P-256" => {
+            if !policy
+                .effective_algorithm_state("ECDH-ES+HKDF-256")
+                .can_mint()
+                || !policy.effective_algorithm_state("hkdf-sha256").can_mint()
+            {
+                return Err(CoseError::CryptoFailed);
+            }
+            let xb = Base64UrlUnpadded::decode_vec(x).map_err(|_| CoseError::CryptoFailed)?;
+            let yb = Base64UrlUnpadded::decode_vec(y).map_err(|_| CoseError::CryptoFailed)?;
+            if xb.len() != 32 || yb.len() != 32 {
+                return Err(CoseError::CryptoFailed);
+            }
+            let mut uncompressed = [0u8; 65];
+            uncompressed[0] = 0x04;
+            uncompressed[1..33].copy_from_slice(&xb);
+            uncompressed[33..65].copy_from_slice(&yb);
+            let point = Sec1Point::from_bytes(uncompressed).map_err(|_| CoseError::CryptoFailed)?;
+            let recip_pk = P256PublicKey::from_sec1_point(&point)
+                .into_option()
+                .ok_or(CoseError::CryptoFailed)?;
+            let eph = EphemeralSecret::generate();
+            let eph_pk = P256PublicKey::from(&eph);
+            let shared = eph.diffie_hellman(&recip_pk);
+            let epk_raw = eph_pk.to_sec1_point(false);
+            let epk_bytes = epk_raw.as_bytes();
+            let key = KdfAlg::HkdfSha256
+                .derive_32(
+                    shared.raw_secret_bytes().as_slice(),
+                    epk_bytes,
+                    ACCESS_LOG_INFO_ECIES_P256,
+                )
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let mut iv = [0u8; 12];
+            getrandom::fill(&mut iv).map_err(|_| CoseError::CryptoFailed)?;
+            let ct = AeadAlg::Aes256Gcm
+                .encrypt(&key, &iv, plaintext, epk_bytes)
+                .map_err(|_| CoseError::CryptoFailed)?;
+            Ok(format!(
+                "eciesp256v1:{}.{}.{}",
+                Base64UrlUnpadded::encode_string(epk_bytes),
+                Base64UrlUnpadded::encode_string(&iv),
+                Base64UrlUnpadded::encode_string(&ct),
+            ))
+        }
+        _ => Err(CoseError::Malformed(
+            "unsupported audit public key (expected P-256, X-Wing, or ML-KEM-1024)".into(),
+        )),
+    }
+}
+
+/// Opens a write-only public-key sealed entry (`mlkem1024v1:`, `xwing1:`, or `eciesp256v1:`).
+pub fn open_write_only_private_key(
+    sealed: &str,
+    priv_key: &EncryptionPrivateKey,
+    policy: &crate::agility::AgilityPolicy,
+) -> Result<Vec<u8>, CoseError> {
+    use crate::agility::{AeadAlg, KdfAlg};
+    if !policy.effective_algorithm_state("AES-256-GCM").can_verify() {
+        return Err(CoseError::CryptoFailed);
+    }
+    let (prefix, kem_name, kdf_name, kdf_alg, info_label) = if sealed.starts_with("mlkem1024v1:") {
+        (
+            "mlkem1024v1:",
+            "ML-KEM-1024",
+            "hkdf-sha384",
+            KdfAlg::HkdfSha384,
+            ACCESS_LOG_INFO_MLKEM1024,
+        )
+    } else if sealed.starts_with("xwing1:") {
+        (
+            "xwing1:",
+            "X-Wing",
+            "hkdf-sha256",
+            KdfAlg::HkdfSha256,
+            ACCESS_LOG_INFO_XWING,
+        )
+    } else if sealed.starts_with("eciesp256v1:") {
+        (
+            "eciesp256v1:",
+            "ECDH-ES+HKDF-256",
+            "hkdf-sha256",
+            KdfAlg::HkdfSha256,
+            ACCESS_LOG_INFO_ECIES_P256,
+        )
+    } else {
+        return Err(CoseError::Malformed(
+            "unknown write-only sealing prefix".into(),
+        ));
+    };
+    if !policy.effective_algorithm_state(kem_name).can_verify()
+        || !policy.effective_algorithm_state(kdf_name).can_verify()
+    {
+        return Err(CoseError::CryptoFailed);
+    }
+    let body = &sealed[prefix.len()..];
+    let mut parts = body.split('.');
+    let kem_ct_b64 = parts.next().ok_or(CoseError::CryptoFailed)?;
+    let iv_b64 = parts.next().ok_or(CoseError::CryptoFailed)?;
+    let ct_b64 = parts.next().ok_or(CoseError::CryptoFailed)?;
+    if parts.next().is_some() {
+        return Err(CoseError::CryptoFailed);
+    }
+    let kem_ct = Base64UrlUnpadded::decode_vec(kem_ct_b64).map_err(|_| CoseError::CryptoFailed)?;
+    let iv_vec = Base64UrlUnpadded::decode_vec(iv_b64).map_err(|_| CoseError::CryptoFailed)?;
+    let iv: [u8; 12] = iv_vec.try_into().map_err(|_| CoseError::CryptoFailed)?;
+    let ct = Base64UrlUnpadded::decode_vec(ct_b64).map_err(|_| CoseError::CryptoFailed)?;
+
+    let shared_secret: [u8; 32] = match (prefix, priv_key) {
+        ("mlkem1024v1:", EncryptionPrivateKey::MlKem1024 { dk_mlkem, .. }) => {
+            let seed: ml_kem::Seed = dk_mlkem
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let dk = ml_kem_1024::DecapsulationKey::from_seed(seed);
+            let ct_arr: ml_kem_1024::Ciphertext = kem_ct
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ss = dk.decapsulate(&ct_arr);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ss.as_slice());
+            out
+        }
+        (
+            "xwing1:",
+            EncryptionPrivateKey::XWing {
+                dk_mlkem,
+                sk_x25519,
+                pk_x25519,
+                ..
+            },
+        ) => {
+            if kem_ct.len() != XWING_CT_MLKEM_LEN + 32 {
+                return Err(CoseError::CryptoFailed);
+            }
+            let seed: ml_kem::Seed = dk_mlkem
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let dk = ml_kem_768::DecapsulationKey::from_seed(seed);
+            let ct_arr: ml_kem_768::Ciphertext = kem_ct[..XWING_CT_MLKEM_LEN]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let ss_m = dk.decapsulate(&ct_arr);
+            let ct_x_bytes: [u8; 32] = kem_ct[XWING_CT_MLKEM_LEN..]
+                .try_into()
+                .map_err(|_| CoseError::CryptoFailed)?;
+            let sk_x = X25519StaticSecret::from(*sk_x25519);
+            let ss_x = sk_x.diffie_hellman(&X25519PublicKey::from(ct_x_bytes));
+            xwing_combine(ss_m.as_slice(), ss_x.as_bytes(), &ct_x_bytes, pk_x25519)
+        }
+        ("eciesp256v1:", EncryptionPrivateKey::EcdhP256 { secret_bytes, .. }) => {
+            let point = Sec1Point::from_bytes(&kem_ct).map_err(|_| CoseError::CryptoFailed)?;
+            let eph_pk = P256PublicKey::from_sec1_point(&point)
+                .into_option()
+                .ok_or(CoseError::CryptoFailed)?;
+            let sk =
+                P256SecretKey::from_slice(secret_bytes).map_err(|_| CoseError::CryptoFailed)?;
+            let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), eph_pk.as_affine());
+            let mut out = [0u8; 32];
+            out.copy_from_slice(shared.raw_secret_bytes().as_slice());
+            out
+        }
+        _ => return Err(CoseError::CryptoFailed),
+    };
+
+    let key = kdf_alg
+        .derive_32(&shared_secret, &kem_ct, info_label)
+        .map_err(|_| CoseError::CryptoFailed)?;
+    AeadAlg::Aes256Gcm
+        .decrypt(&key, &iv, &ct, &kem_ct)
+        .map_err(|_| CoseError::CryptoFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
