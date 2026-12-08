@@ -635,6 +635,11 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const rec = currentRecord();
     $('roster-empty')?.classList.toggle('hidden', !!rec);
     $('roster-workspace')?.classList.toggle('hidden', !rec);
+    $('btn-roster-delete')?.classList.toggle('hidden', !rec);
+    const builderDetails = $('procedure-builder-details');
+    const createDetails = $('roster-create-details');
+    if (builderDetails) builderDetails.open = !rec;
+    if (createDetails) createDetails.open = !rec;
     if (!rec) return;
 
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
@@ -1194,12 +1199,75 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       rosters[record.roster.roster_id] = record;
       activeRosterId = record.roster.roster_id;
       pendingDuplicates = [];
+      let autoInvited = false;
+      try {
+        const formDef = intakeDefinition(record, identity);
+        record.invitation = await createSpotInvitationV2(formDef, identity.signing);
+        await ensureManifest(identity, formDef.relay).catch(() => {});
+        autoInvited = true;
+      } catch {
+        // Keep the created form even if offline or custom relay prevents immediate invite generation
+      }
       await saveState();
       renderRosterView();
-      toast(`フォーム「${title}」を作成しました。「招待 URL・QR を生成」から共有できます`);
+      toast(autoInvited
+        ? `フォーム「${title}」を作成し、回答用 URL・QR を発行しました`
+        : `フォーム「${title}」を作成しました。「招待 URL・QR を生成」から共有できます`);
     } catch (err) {
       toast(err.message || 'フォームの作成に失敗しました', 'err');
     }
+  });
+
+  // Delete active form/roster
+  $('btn-roster-delete')?.addEventListener('click', async () => {
+    const rec = currentRecord();
+    if (!rec) return;
+    if (typeof window.confirm === 'function'
+      && !window.confirm(`「${rec.roster.title}」と回収済みデータをこの端末から削除しますか？`)) {
+      return;
+    }
+    const rosters = ensureStore();
+    delete rosters[rec.roster.roster_id];
+    const remaining = Object.keys(rosters);
+    activeRosterId = remaining[0] || null;
+    pendingDuplicates = [];
+    await saveState();
+    renderRosterView();
+    toast(`「${rec.roster.title}」を削除しました`);
+  });
+
+  // Web Share API for form URL (mobile OS share sheet)
+  const shareUrlBtn = $('btn-roster-share-url');
+  if (shareUrlBtn && typeof navigator?.share === 'function') {
+    shareUrlBtn.classList.remove('hidden');
+    shareUrlBtn.addEventListener('click', async () => {
+      const url = $('roster-invite-url')?.value;
+      const rec = currentRecord();
+      if (!url) return;
+      try {
+        await navigator.share({
+          title: rec?.roster?.title || 'soraneSend 回答フォーム',
+          text: '暗号化フォームの回答用リンクです。',
+          url,
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError') toast(err.message || '共有できませんでした', 'err');
+      }
+    });
+  }
+
+  // Printable QR poster view
+  $('btn-roster-print-qr')?.addEventListener('click', () => {
+    const rec = currentRecord();
+    if (!rec?.invitation) {
+      toast('先に「招待 URL・QR を生成」を実行してください', 'err');
+      return;
+    }
+    const cleanup = () => document.body?.classList?.remove('printing-roster-qr');
+    document.body?.classList?.add('printing-roster-qr');
+    window.addEventListener?.('afterprint', cleanup, { once: true });
+    window.print?.();
+    setTimeout(cleanup, 1500);
   });
 
   $('btn-roster-collect-online')?.addEventListener('click', async () => {

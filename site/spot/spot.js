@@ -8,8 +8,8 @@ import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
 import {
-  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, renderAnswerSummary,
-  renderApplicantGuidance, renderFieldControl, renderV2Options,
+  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, readLocalPublicAccount,
+  renderAnswerSummary, renderApplicantGuidance, renderFieldControl, renderV2Options,
 } from './form-view.js';
 
 const element = (id) => document.getElementById(id);
@@ -82,7 +82,12 @@ function openReview(answers) {
 }
 
 function resetDraft() {
-  draft = { values: Object.create(null), options: {} };
+  const form = state?.openForm?.form;
+  const localAccount = form?.allowReplyChannel !== false ? readLocalPublicAccount() : null;
+  draft = {
+    values: Object.create(null),
+    options: localAccount ? { replyTarget: { did: localAccount.did } } : {},
+  };
   reviewed = null;
   inputMode = 'chat';
   questionIndex = 0;
@@ -92,7 +97,6 @@ function resetDraft() {
   element('chat-field').replaceChildren();
   element('chat-help').reset();
   element('applicant-guidance').replaceChildren();
-  const form = state?.openForm.form;
   const guidance = renderApplicantGuidance(form?.procedure?.guidance);
   if (guidance) element('applicant-guidance').append(guidance);
 }
@@ -109,6 +113,11 @@ function focusChatField() {
 function renderChatQuestion(form) {
   const field = form.fields[questionIndex];
   element('chat-progress').textContent = `${questionIndex + 1} / ${form.fields.length} 項目`;
+  const progressBar = element('chat-progress-bar');
+  if (progressBar) {
+    progressBar.max = Math.max(1, form.fields.length);
+    progressBar.value = questionIndex + 1;
+  }
   const requirement = field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
   element('chat-prompt').textContent = `「${field.label}」を教えてください。${requirement}`;
   element('chat-field').replaceChildren(renderFieldControl(field, true, {

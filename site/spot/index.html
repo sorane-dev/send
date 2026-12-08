@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>帳票に回答する | soraneSpot</title>
   <link rel="icon" href="/assets/sorane-send.svg" type="image/svg+xml">
@@ -52,6 +52,7 @@
         <ol id="chat-log" class="intake-chat-log" aria-label="チャット履歴" aria-live="polite" aria-relevant="additions"></ol>
         <form id="chat-answer" autocomplete="off" novalidate>
           <p id="chat-progress" class="hint"></p>
+          <progress id="chat-progress-bar" class="chat-progress-bar" max="1" value="0" aria-hidden="true"></progress>
           <p id="chat-prompt" class="chat-message"></p>
           <div id="chat-field"></div>
           <div class="response-actions">
