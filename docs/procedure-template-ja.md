@@ -22,12 +22,12 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 | `intake_fields` | 申請者が記入する項目のリスト。1件以上。Web は最大24件かつ署名済み招待が QR コード1枚に収まる範囲。 |
 | `review_fields` | 審査担当の項目のリスト。省略時は空。申請者の Spot 帳票から除外します。 |
 | `category`、`legal_basis`、`issuer_role` | 任意の分類、根拠、発行担当のメタデータ。 |
-| `applicant_guide` | Spot の招待に含める公開案内。`overview`、`documents`、`deadline`、`contact` を任意で指定。各項目240文字まで。 |
+| `applicant_guide` | Spot の招待に含める公開案内。`overview`、`purpose`、`documents`、`deadline`、`contact` を任意で指定。各項目240文字まで。 |
 | `identity_verification`、`workflow`、`credential` | 本人確認、手順、証明書を定義する拡張設定。下記参照。 |
 
 設定を読み込めることと、その設定で Web 招待を発行できることは別の判定です。本人確認や限定閲覧の受付条件を含む手続きは、現在の Web では定義の登録と確認まで利用できます。Web から届いた回答の初期状態は自己申告・審査待ちです。
 
-`applicant_guide` は署名付き招待の公開情報です。申請者全員に示す案内を記入してください。Spot のチャットはこの案内から該当する節を選び、記載がない事項は主催者への確認を案内します。チャットの回答・質問はページ内で扱います。Markdown 本文は登録者側の申請案内と AI Hub で使います。
+`applicant_guide` は署名付き招待の公開情報です。申請者全員に示す案内を記入してください。`purpose` には申請者の回答を何に使うかを書きます。たとえば「給与所得の源泉徴収票を作成するため」です。送信前の確認画面に宛先と一緒に表示されます。Spot のチャットはこの案内から該当する節を選び、記載がない事項は主催者への確認を案内します。チャットの回答・質問はページ内で扱います。Markdown 本文は登録者側の申請案内と AI Hub で使います。
 
 `applicant_guide.documents` と `applicant_guide.deadline` は申請者への案内文です。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。
 

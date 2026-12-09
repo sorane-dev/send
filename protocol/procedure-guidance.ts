@@ -4,6 +4,7 @@ import type { RosterField } from './roster.js';
 
 export const PROCEDURE_GUIDANCE_HEADINGS = {
   overview: '対象・申請方法',
+  purpose: '目的摘要',
   documents: '必要書類',
   deadline: '締切',
   contact: '問い合わせ先',
@@ -35,6 +36,7 @@ export function validateProcedureGuidance(raw: unknown): ProcedureGuidance {
 }
 
 const topics = {
+  purpose: /利用目的|目的摘要|何に使|何のため|purpose/i,
   documents: /添付|書類|写真|証拠|持ち物|document|attach/i,
   deadline: /締切|期限|期日|いつまで|deadline|due date/i,
   contact: /問(?:い)?合(?:わ)?せ|連絡先|窓口|contact/i,
@@ -66,5 +68,5 @@ export function answerProcedureQuestion(question: string, guide: ProcedureGuidan
       instructions[field.type],
     ].filter(Boolean).join('\n');
   }
-  return 'この招待の案内からは回答できません。対象・必要書類・締切・問い合わせ先を尋ねるか、主催者に確認してください。';
+  return 'この招待の案内からは回答できません。利用目的・対象・必要書類・締切・問い合わせ先を尋ねるか、主催者に確認してください。';
 }

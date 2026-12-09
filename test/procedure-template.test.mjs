@@ -47,6 +47,8 @@ schema: sorane.procedure.template.v1
 id: site-entry
 version: "1.0.0"
 title: "入構申請: \"研修\""
+applicant_guide:
+  purpose: 入構研修の修了状況を確認するため
 intake_fields:
   # 原本 "B4"
   - id: person_full_name
@@ -84,6 +86,9 @@ workflow:
   assert.deepEqual(signed.form.fields.map(({ id }) => id), ['person_full_name', 'course']);
   assert.deepEqual(signed.form.fields[1].options, ['A: 入構, 基礎', 'B: 更新']);
   assert.equal(signed.form.allowOid4vp, false);
+  assert.equal(signed.form.procedure.guidance.purpose, '入構研修の修了状況を確認するため');
+  assert.match(answerProcedureQuestion('何に使いますか？', signed.form.procedure.guidance),
+    /目的摘要\n入構研修の修了状況を確認するため/);
   const context = { procedureGuide: compiled.aiGuide };
   assert.throws(() => buildGuardedMessages({ userQuery: '申請方法', trustZone: 'external_cloud', context }),
     CloudContextConsentRequiredError);
