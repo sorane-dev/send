@@ -769,7 +769,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const start = () => getEl('wallet-oidc-form').dispatch('submit');
     const callback = async (status, alias) => {
       globalThis.location.hash = `#${new URLSearchParams({ oidc_registration: status, alias })}`;
-      await getEl('btn-onboard-passkey').dispatch('click');
+      await getEl('form-onboard-unlock').dispatch('submit');
       assert.equal(globalThis.location.hash, '');
       assert.equal(session.has(pendingRegistration), false);
     };
