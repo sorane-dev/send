@@ -15,7 +15,7 @@
   <!-- Toast notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- 1. Onboarding Screen (shown only before identity is created) -->
+  <!-- 1. Account entry (new, locked, or restoring) -->
   <section id="onboarding" class="onboarding hidden">
     <div class="onboard-card">
       <img class="onboard-logo" src="../assets/sorane-send.svg" alt="" width="56" height="56">
@@ -23,24 +23,33 @@
       <p class="muted">暗号化ファイル転送・フォーム収集・チャット</p>
       <p class="small muted">評価プロトタイプです。テスト用のデータ・鍵でご利用ください。</p>
       <p id="onboard-contact-note" class="onboard-context-note hidden"></p>
-      <div class="field">
-        <label for="onboard-name">あなたの表示名</label>
-        <input id="onboard-name" type="text" placeholder="例: 山田 太郎" value="Sorane User" autocomplete="name">
-      </div>
-      <details class="field onboard-advanced">
-        <summary>詳細設定（パスフレーズ・接続先リレー）</summary>
-        <div class="field mt-sm">
-          <label for="onboard-vault-passphrase">暗号化パスフレーズ（任意・パスキー利用時は不要）</label>
-          <input id="onboard-vault-passphrase" type="password" autocomplete="current-password" placeholder="未入力のまま開始できます">
-        </div>
+      <div id="onboard-create">
         <div class="field">
-          <label for="onboard-relay-url">接続先リレー URL</label>
-          <input id="onboard-relay-url" type="url" placeholder="https://send.sorane.dev" autocomplete="off">
+          <label for="onboard-name">あなたの表示名</label>
+          <input id="onboard-name" type="text" placeholder="例: 山田 太郎" value="Sorane User" autocomplete="name">
         </div>
-      </details>
-      <button type="button" id="btn-start" class="btn primary full">はじめる</button>
+        <details class="field onboard-advanced">
+          <summary>詳細設定（パスフレーズ・接続先リレー）</summary>
+          <div class="field mt-sm">
+            <label for="onboard-vault-passphrase">暗号化パスフレーズ（任意・パスキー利用時は不要）</label>
+            <input id="onboard-vault-passphrase" type="password" autocomplete="current-password" placeholder="未入力のまま開始できます">
+          </div>
+          <div class="field">
+            <label for="onboard-relay-url">接続先リレー URL</label>
+            <input id="onboard-relay-url" type="url" placeholder="https://send.sorane.dev" autocomplete="off">
+          </div>
+        </details>
+        <button type="button" id="btn-start" class="btn primary full">はじめる</button>
+      </div>
+      <form id="form-onboard-unlock" class="hidden">
+        <div id="onboard-unlock-passphrase-field" class="field hidden">
+          <label for="onboard-unlock-passphrase">暗号化パスフレーズ</label>
+          <input id="onboard-unlock-passphrase" type="password" autocomplete="current-password" disabled>
+        </div>
+        <button type="submit" id="btn-onboard-passkey" class="btn primary full">パスキーでロックを解除</button>
+        <p id="onboard-unlock-status" class="muted small" role="status"></p>
+      </form>
       <div class="onboard-links">
-        <button type="button" id="btn-onboard-passkey" class="link-btn">パスキーでアカウントを復元</button>
         <label class="link-btn">
           バックアップファイルから復元
           <input id="input-onboard-import" type="file" accept="application/json" hidden>

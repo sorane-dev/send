@@ -192,6 +192,7 @@ function toast(msg, kind = 'ok') {
 
 let vaultSession = null;
 let vaultWrites = Promise.resolve();
+let onboardingBusy = false;
 
 function snapshot() {
   return {
@@ -203,10 +204,13 @@ function snapshot() {
   };
 }
 
-function writeVault(payload, session) {
+function writeVault(payload, session, expectedVault) {
   const serialized = JSON.stringify(payload);
   const write = vaultWrites.catch(() => {}).then(async () => {
     const sealed = await session.seal(serialized);
+    if (expectedVault !== undefined && localStorage.getItem(STORAGE_VAULT) !== expectedVault) {
+      throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
+    }
     localStorage.setItem(STORAGE_VAULT, JSON.stringify(sealed));
     localStorage.removeItem(STORAGE_STATE);
   });
@@ -227,6 +231,15 @@ function readLegacyState() {
   if (!raw) return null;
   const parsed = JSON.parse(raw);
   return parsed?.identity?.did ? parsed : null;
+}
+
+function parseLocalVault(raw) {
+  try {
+    const envelope = JSON.parse(raw);
+    return envelope?.schema === 'sorane.send.wrapped-vault.v1' ? envelope : null;
+  } catch {
+    return null;
+  }
 }
 
 function applySnapshot(parsed) {
@@ -310,16 +323,24 @@ async function fetchManifest(relays, keyHash) {
 
 function renderShell() {
   if (!state.identity) {
+    const storedVault = localStorage.getItem(STORAGE_VAULT);
+    const locked = storedVault !== null;
+    const usesPassphrase = parseLocalVault(storedVault)?.kdf === 'pbkdf2-sha256';
     const pending = state.pendingContactLink;
-    $('onboard-contact-note').textContent = pending ? `「${pending.name}」さんとのやり取りを始めるために鍵を作成します。` : '';
+    const contactNote = locked ? 'やり取りを開くにはロックを解除してください。' : 'やり取りを始めるために鍵を作成します。';
+    $('onboard-contact-note').textContent = pending ? `「${pending.name}」さんとの${contactNote}` : '';
     $('onboard-contact-note').classList.toggle('hidden', !pending);
     $('btn-start').textContent = pending ? '鍵を作成してチャットを開く' : 'はじめる';
+    if (!locked && localStorage.getItem(STORAGE_STATE)) $('btn-start').textContent = '既存アカウントを暗号化保護して移行';
+    $('onboard-create').classList.toggle('hidden', locked);
+    $('form-onboard-unlock').classList.toggle('hidden', !locked);
+    $('onboard-unlock-passphrase-field').classList.toggle('hidden', !usesPassphrase);
+    $('onboard-unlock-passphrase').disabled = !usesPassphrase;
+    $('onboard-unlock-passphrase').required = usesPassphrase;
+    $('btn-onboard-passkey').textContent = usesPassphrase ? 'ロックを解除' : 'パスキーでロックを解除';
     $('onboarding').classList.remove('hidden');
     $('app-shell').classList.add('hidden');
-    const storedVault = localStorage.getItem(STORAGE_VAULT);
-    $('btn-start').disabled = Boolean(storedVault);
-    $('btn-onboard-passkey').textContent = storedVault ? 'ローカルアカウントのロックを解除' : 'パスキーでアカウントを復元';
-    if (!storedVault && localStorage.getItem(STORAGE_STATE)) $('btn-start').textContent = '既存アカウントを暗号化保護して移行';
+    $('btn-start').disabled = locked || onboardingBusy;
     return;
   }
   $('onboarding').classList.add('hidden');
@@ -707,7 +728,7 @@ function openChat(keyHash) {
 }
 
 async function startNewAccount() {
-  if (localStorage.getItem(STORAGE_VAULT)) throw new Error('Unlock the existing account.');
+  if (localStorage.getItem(STORAGE_VAULT) !== null) throw new Error('Unlock the existing account.');
   const legacy = readLegacyState();
   if (legacy) {
     await initializeVault(legacy);
@@ -1969,11 +1990,11 @@ async function unlockEnvelope(envelope, passphrase) {
   }
 }
 
-async function restoreWithPasskey() {
+async function unlockLocalAccount(passphrase) {
   const raw = localStorage.getItem(STORAGE_VAULT);
-  if (!raw) throw new Error('No encrypted vault was found. Import a backup to restore an account.');
-  const envelope = JSON.parse(raw);
-  const passphrase = $('onboard-vault-passphrase').value || $('settings-passphrase').value;
+  if (raw === null) throw new Error('No encrypted vault was found. Import a backup to restore an account.');
+  const envelope = parseLocalVault(raw);
+  if (!envelope) throw new Error('ローカルアカウントを読み込めません。バックアップから復元してください。');
   const session = await unlockEnvelope(envelope, passphrase);
   const parsed = JSON.parse(await session.open());
   if (!parsed?.identity?.did || !parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
@@ -1988,16 +2009,56 @@ async function restoreWithPasskey() {
     identity: { ...parsed.identity, ...legacy.identity, signing: parsed.identity.signing, encryption: parsed.identity.encryption },
   } : parsed;
   payload.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
-  await writeVault(payload, session);
+  if (legacy) {
+    await writeVault(payload, session, raw);
+  } else if (localStorage.getItem(STORAGE_VAULT) !== raw) {
+    throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
+  }
   vaultSession = session;
   applySnapshot(payload);
   $('onboard-vault-passphrase').value = '';
+  $('onboard-unlock-passphrase').value = '';
   renderShell();
   $('modal-settings').close();
   toast('Local account unlocked');
   showPendingContact();
   await handleGitHubOAuthCallbackIfPresent();
   await handleOidcRegistrationResult().catch((error) => toast(error.message, 'err'));
+}
+
+async function runOnboardingAction(action, { automatic = false } = {}) {
+  if (onboardingBusy) return;
+  onboardingBusy = true;
+  const createButton = $('btn-start');
+  const unlockButton = $('btn-onboard-passkey');
+  const backupInput = $('input-onboard-import');
+  const status = $('onboard-unlock-status');
+  createButton.disabled = unlockButton.disabled = backupInput.disabled = true;
+  status.textContent = automatic ? 'パスキーの確認を待っています…' : '';
+  try {
+    await action();
+  } catch (error) {
+    if (automatic) status.textContent = '認証を完了できませんでした。ボタンから再試行できます。';
+    else toast(error.message, 'err');
+  } finally {
+    onboardingBusy = false;
+    createButton.disabled = localStorage.getItem(STORAGE_VAULT) !== null;
+    unlockButton.disabled = backupInput.disabled = false;
+  }
+}
+
+function tryAutomaticLocalUnlock() {
+  if (document.visibilityState === 'hidden') return;
+  document.removeEventListener?.('visibilitychange', tryAutomaticLocalUnlock);
+  if (state.identity || !isWebAuthnSupported()) return;
+  const envelope = parseLocalVault(localStorage.getItem(STORAGE_VAULT));
+  if (
+    envelope?.kdf !== 'webauthn-prf-hkdf-sha256'
+    || typeof envelope.credentialId !== 'string'
+    || !envelope.credentialId
+    || (envelope.rpId && envelope.rpId !== location.hostname)
+  ) return;
+  return runOnboardingAction(() => unlockLocalAccount(), { automatic: true });
 }
 
 async function exportBackup() {
@@ -3133,22 +3194,15 @@ function init() {
     ? `WebAuthn is available (RP ID: ${location.hostname || 'localhost'}). Use a synced passkey to restore your keys.`
     : 'WebAuthn is unavailable. Use the backup option below.';
 
-  $('btn-start').addEventListener('click', async () => {
-    const button = $('btn-start');
-    if (button.disabled) return;
-    button.disabled = true;
-    try {
-      await startNewAccount();
-    } catch (error) {
-      toast(error.message, 'err');
-    } finally {
-      button.disabled = Boolean(localStorage.getItem(STORAGE_VAULT));
-    }
+  $('btn-start').addEventListener('click', () => runOnboardingAction(startNewAccount));
+  $('form-onboard-unlock').addEventListener('submit', (event) => {
+    event.preventDefault();
+    return runOnboardingAction(() => unlockLocalAccount($('onboard-unlock-passphrase').value));
   });
-  $('btn-onboard-passkey').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
   $('input-onboard-import').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
-    if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
+    e.target.value = '';
+    if (f) return runOnboardingAction(() => importBackupFile(f));
   });
 
   // Wallet controls
@@ -3419,7 +3473,7 @@ function init() {
     toast('共有アドレスをコピーしました');
   });
   $('btn-passkey-protect').addEventListener('click', () => protectWithPasskey().catch((e) => toast(e.message, 'err')));
-  $('btn-passkey-restore').addEventListener('click', () => restoreWithPasskey().catch((e) => toast(e.message, 'err')));
+  $('btn-passkey-restore').addEventListener('click', () => unlockLocalAccount($('settings-passphrase').value).catch((e) => toast(e.message, 'err')));
   $('btn-export-backup').addEventListener('click', () => exportBackup().catch((e) => toast(e.message, 'err')));
   $('btn-export-relay-data')?.addEventListener('click', () => exportRelayData().catch((e) => toast(e.message, 'err')));
   $('btn-delete-relay-data')?.addEventListener('click', () => deleteRelayData().catch((e) => toast(e.message, 'err')));
@@ -3444,6 +3498,8 @@ function init() {
   });
   document.addEventListener?.('visibilitychange', checkForFirstMessage);
   window.setInterval?.(checkForFirstMessage, FIRST_CONTACT_POLL_MS);
+  document.addEventListener?.('visibilitychange', tryAutomaticLocalUnlock);
+  tryAutomaticLocalUnlock();
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});

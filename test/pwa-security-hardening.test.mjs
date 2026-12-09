@@ -210,6 +210,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   URL.revokeObjectURL = (u) => { revokedUrls.push(u); };
 
   let digitalCredentialCalls = 0;
+  const passkeyRequests = [];
+  let passkeyError;
   const prfSecret = new Uint8Array(32).fill(7);
   const mockPublicKeyCredential = function PublicKeyCredential() {};
 
@@ -332,6 +334,10 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
         },
         async get(options) {
           if (options?.digital) digitalCredentialCalls += 1;
+          if (options?.publicKey) {
+            passkeyRequests.push(options.publicKey);
+            if (passkeyError) throw passkeyError;
+          }
           return {
             rawId: new Uint8Array([1, 2, 3, 4]).buffer,
             getClientExtensionResults: () => ({ prf: { results: { first: prfSecret.slice().buffer } } }),
@@ -350,6 +356,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
   try {
     // Import built app.js (calls init() automatically)
     await import(`${distAppPath.href}?t=${Date.now()}`);
+    assert.equal(passkeyRequests.length, 0, 'A first visit does not prompt for a passkey');
+    assert.equal(getEl('form-onboard-unlock').classList.contains('hidden'), true);
 
     // 1. Start a new account
     getEl('onboard-name').value = 'Alice';
@@ -769,7 +777,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const start = () => getEl('wallet-oidc-form').dispatch('submit');
     const callback = async (status, alias) => {
       globalThis.location.hash = `#${new URLSearchParams({ oidc_registration: status, alias })}`;
-      await getEl('btn-onboard-passkey').dispatch('click');
+      await getEl('form-onboard-unlock').dispatch('submit');
       assert.equal(globalThis.location.hash, '');
       assert.equal(session.has(pendingRegistration), false);
     };
@@ -839,6 +847,47 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     directoryBindings.set(bobAlias, { ...bobBinding, manifest: bobManifestV1 });
     await openAlias(bobAlias);
     assert.match(getEl('toast').textContent, /rollback/i);
+
+    // Reload the app with the existing encrypted account and keep its vault byte-for-byte.
+    const localVaultKey = 'sorane_send_wrapped_vault_v1';
+    const currentVault = mockLocalStorage.getItem(localVaultKey);
+    passkeyRequests.length = 0;
+    elements.clear();
+    await import(`${distAppPath.href}?reload=passkey`);
+    assert.equal(getEl('onboard-create').classList.contains('hidden'), true);
+    assert.equal(passkeyRequests.length, 1);
+    assert.equal(passkeyRequests[0].userVerification, 'required');
+    assert.deepEqual(new Uint8Array(passkeyRequests[0].allowCredentials[0].id), new Uint8Array([1, 2, 3, 4]));
+    await waitFor(() => getEl('settings-keyhash').value === aliceKeyHash, 'Startup should unlock the existing identity');
+    assert.equal(mockLocalStorage.getItem(localVaultKey), currentVault);
+
+    // Cancelling the prompt leaves the account locked and allows manual retry.
+    passkeyError = new DOMException('Cancelled', 'NotAllowedError');
+    elements.clear();
+    await import(`${distAppPath.href}?reload=cancelled`);
+    await waitFor(() => !getEl('btn-onboard-passkey').disabled, 'Unlock button is available again');
+    assert.equal(getEl('app-shell').classList.contains('hidden'), true);
+    assert.match(getEl('onboard-unlock-status').textContent, /再試行/);
+    assert.equal(getEl('input-onboard-import').disabled, false);
+    assert.equal(mockLocalStorage.getItem(localVaultKey), currentVault);
+    passkeyError = undefined;
+    await getEl('form-onboard-unlock').dispatch('submit');
+    assert.equal(getEl('settings-keyhash').value, aliceKeyHash);
+    assert.equal(passkeyRequests.length, 3);
+
+    // A passphrase-protected account offers its own unlock field without calling WebAuthn.
+    const localPassphrase = 'test-local-passphrase';
+    const passphraseVault = await wrapVaultWithPassphrase(localPassphrase, JSON.stringify(afterBinding));
+    mockLocalStorage.setItem(localVaultKey, JSON.stringify(passphraseVault));
+    elements.clear();
+    await import(`${distAppPath.href}?reload=passphrase`);
+    assert.equal(getEl('onboard-create').classList.contains('hidden'), true);
+    assert.equal(getEl('onboard-unlock-passphrase-field').classList.contains('hidden'), false);
+    assert.equal(passkeyRequests.length, 3);
+    getEl('onboard-unlock-passphrase').value = localPassphrase;
+    await getEl('form-onboard-unlock').dispatch('submit');
+    assert.equal(getEl('settings-keyhash').value, aliceKeyHash);
+    assert.equal(passkeyRequests.length, 3);
   } finally {
     URL.createObjectURL = origURLCreate;
     URL.revokeObjectURL = origURLRevoke;
