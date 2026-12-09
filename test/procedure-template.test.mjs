@@ -385,7 +385,6 @@ test('Spot form-view.js renders and reads all field types, v2 options, summary, 
     formatApplicantAnswer,
     readFieldControl,
     renderAnswerSummary,
-    renderApplicantGuidance,
     renderApplicantPreview,
     renderFieldControl,
     renderV2Options,
@@ -424,6 +423,7 @@ test('Spot form-view.js renders and reads all field types, v2 options, summary, 
       appendChild(it) { this.append(it); return it; },
       addEventListener(type, fn) { listeners.set(type, fn); },
       click() { listeners.get('click')?.(); },
+      dispatch(type) { return listeners.get(type)?.(); },
       querySelector(sel) {
         return this.querySelectorAll(sel)[0] ?? null;
       },
@@ -534,24 +534,36 @@ test('Spot form-view.js renders and reads all field types, v2 options, summary, 
     firstBtn?.click();
     assert.equal(editedId, 'full_name');
 
-    const guideNode = renderApplicantGuidance({
-      title: '申請ガイド',
-      summary: '罹災証明の申請手順です。',
-      steps: ['本人確認を行う', '被害写真を添付する'],
-      warnings: ['虚偽申請は不可'],
-    });
-    assert.ok(guideNode.children.length > 0);
-
+    const purpose = '入構研修の修了状況を確認するため';
     const preview = renderApplicantPreview({
-      version: 2,
-      title: '罹災証明書申請',
-      description: 'オンライン申請フォーム',
+      title: '入構申請',
       fields,
-      allowProxy: true,
-      allowReplyChannel: true,
-      guidance: { title: '案内', summary: '概要', steps: ['手順1'] },
+      procedure: { guidance: { purpose } },
     });
-    assert.ok(preview.children.length > 0);
+    assert.equal(preview.querySelector('dt').textContent, '目的摘要');
+    assert.equal(preview.querySelector('dd').textContent, purpose);
+    assert.equal(preview.querySelectorAll('input').some((input) => input.name === 'purpose'), false);
+
+    const certificate = {
+      id: 'certificate', label: '修了証', type: 'file', required: true,
+      accept: ['application/pdf'], max_file_bytes: 1024, input_help: 'PDFの修了証を選んでください。',
+    };
+    const attachmentRow = renderFieldControl(certificate, true);
+    const upload = attachmentRow.querySelector('input');
+    const pdf = new File(['%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n'], 'course.pdf', { type: 'application/pdf' });
+    assert.equal(upload.getAttribute('aria-describedby'), 'answer-certificate-help');
+    upload.files = [pdf];
+    await upload.dispatch('change');
+    const answer = readFieldControl(attachmentRow, certificate);
+    assert.equal(answer.name, 'course.pdf');
+    assert.equal(answer.size, pdf.size);
+    assert.equal(upload.required, false);
+    assert.match(formatApplicantAnswer(answer), /course\.pdf/);
+
+    upload.files = [new File(['invalid for this field'], 'notes.txt', { type: 'text/plain' })];
+    await upload.dispatch('change');
+    assert.equal(readFieldControl(attachmentRow, certificate), undefined);
+    assert.throws(() => checkedFieldAnswer(certificate, undefined), /修了証.*ファイルを選択してください/);
   } finally {
     globalThis.document = origDoc;
   }
