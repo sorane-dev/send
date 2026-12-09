@@ -1076,7 +1076,8 @@ async fn get_admin_audit_log(
 /// for NSA / OMB M-26-15 PQC readiness and sunsetting validation.
 #[derive(Default)]
 pub struct CryptoAlgorithmTelemetry {
-    counts: Mutex<std::collections::BTreeMap<&'static str, std::collections::BTreeMap<String, u64>>>,
+    counts:
+        Mutex<std::collections::BTreeMap<&'static str, std::collections::BTreeMap<String, u64>>>,
 }
 
 impl CryptoAlgorithmTelemetry {
@@ -1088,9 +1089,7 @@ impl CryptoAlgorithmTelemetry {
     }
 
     pub fn snapshot_json(&self, policy: &send_crypto::agility::AgilityPolicy) -> serde_json::Value {
-        use send_crypto::agility::{
-            CryptoFamily, LifecycleState, algorithm_families_and_level,
-        };
+        use send_crypto::agility::{CryptoFamily, LifecycleState, algorithm_families_and_level};
         let categories = ["kem", "signing", "aead", "kdf", "hash"];
         let guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         let mut total: u64 = 0;
@@ -1189,7 +1188,9 @@ async fn get_admin_crypto_readiness(
     }
     let p = &opts.agility_policy;
     let snap = telemetry.snapshot_json(p);
-    let qv = snap["quantum_vulnerable_observations"].as_u64().unwrap_or(0);
+    let qv = snap["quantum_vulnerable_observations"]
+        .as_u64()
+        .unwrap_or(0);
     Json(serde_json::json!({
         "ok": true,
         "active_policy": {

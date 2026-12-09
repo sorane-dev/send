@@ -1551,19 +1551,31 @@ mod tests {
         assert_eq!(kp_sha2.secret_key.len(), 128);
         let sig_sha2 = kp_sha2.sign(msg).unwrap();
         assert!(SlhDsaSha2_256fKeyPair::verify(&kp_sha2.public_key, msg, &sig_sha2).unwrap());
-        assert!(!SlhDsaSha2_256fKeyPair::verify(&kp_sha2.public_key, b"tampered", &sig_sha2).unwrap());
+        assert!(
+            !SlhDsaSha2_256fKeyPair::verify(&kp_sha2.public_key, b"tampered", &sig_sha2).unwrap()
+        );
 
         let kp_shake = SlhDsaShake256fKeyPair::generate();
         assert_eq!(kp_shake.public_key.len(), 64);
         assert_eq!(kp_shake.secret_key.len(), 128);
         let sig_shake = kp_shake.sign(msg).unwrap();
         assert!(SlhDsaShake256fKeyPair::verify(&kp_shake.public_key, msg, &sig_shake).unwrap());
-        assert!(!SlhDsaShake256fKeyPair::verify(&kp_shake.public_key, b"tampered", &sig_shake).unwrap());
+        assert!(
+            !SlhDsaShake256fKeyPair::verify(&kp_shake.public_key, b"tampered", &sig_shake).unwrap()
+        );
 
-        let mut cat5 = AgilityPolicy::default();
-        cat5.min_quantum_security_level = 5;
-        assert!(cat5.effective_algorithm_state("SLH-DSA-SHA2-256f").can_mint());
-        assert!(cat5.effective_algorithm_state("SLH-DSA-SHAKE-256f").can_mint());
+        let cat5 = AgilityPolicy {
+            min_quantum_security_level: 5,
+            ..Default::default()
+        };
+        assert!(
+            cat5.effective_algorithm_state("SLH-DSA-SHA2-256f")
+                .can_mint()
+        );
+        assert!(
+            cat5.effective_algorithm_state("SLH-DSA-SHAKE-256f")
+                .can_mint()
+        );
         assert_eq!(
             cat5.effective_algorithm_state("SLH-DSA-SHA2-128f"),
             LifecycleState::Denied

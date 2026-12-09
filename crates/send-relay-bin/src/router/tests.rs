@@ -6810,7 +6810,9 @@ async fn admin_crypto_readiness_tracks_live_manifest_telemetry_and_external_deps
             .method("PUT")
             .uri(format!("/api/delivery/v1/manifests/{classical_kh}"))
             .header("content-type", "application/json")
-            .body(Body::from(serde_json::to_string(&classical_manifest).unwrap()))
+            .body(Body::from(
+                serde_json::to_string(&classical_manifest).unwrap(),
+            ))
             .unwrap(),
     )
     .await;
