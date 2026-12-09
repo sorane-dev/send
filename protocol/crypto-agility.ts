@@ -350,6 +350,8 @@ export function algorithmQuantumSecurityLevel(alg: string): number {
     case 'AES256GCM+Camellia256GCM':
     case 'ML-KEM-1024':
     case 'ML-DSA-87':
+    case 'SLH-DSA-SHA2-256f':
+    case 'SLH-DSA-SHAKE-256f':
     case 'sha-384':
     case 'sha-512':
     case 'hkdf-sha384':
@@ -379,8 +381,10 @@ export function signingAlgFamilies(alg: string): readonly CryptoFamily[] {
     case 'ES256':
       return ['ecdsaP256', 'sha2'];
     case 'SLH-DSA-SHA2-128f':
+    case 'SLH-DSA-SHA2-256f':
       return ['slhDsa', 'sha2'];
     case 'SLH-DSA-SHAKE-128f':
+    case 'SLH-DSA-SHAKE-256f':
       return ['slhDsa', 'sha3'];
     case 'FN-DSA-512':
       return ['fnDsa', 'sha3'];
@@ -508,8 +512,40 @@ export interface CryptoTelemetrySnapshot {
   by_category: Record<CryptoTelemetryCategory, Record<string, number>>;
   verify_only_observations: number;
   denied_observations: number;
+  quantum_vulnerable_observations: number;
   sunset_ready_families: CryptoFamily[];
 }
+
+export interface ExternalStandardDependency {
+  id: string;
+  component: string;
+  algorithm: string;
+  status: 'external-standard-fixed';
+  mitigation: string;
+}
+
+/**
+ * External-standard-fixed cryptographic dependencies tracked for NSA / OMB M-26-15
+ * PQC readiness reporting (cannot be unilaterally swapped until upstream standards update).
+ */
+export const DEFAULT_EXTERNAL_STANDARD_DEPENDENCIES: readonly ExternalStandardDependency[] = [
+  {
+    id: 'webauthn-passkey-p256',
+    component: 'WebAuthn / FIDO2 Passkey Assertion & PRF',
+    algorithm: 'ES256 (ECDSA P-256)',
+    status: 'external-standard-fixed',
+    mitigation:
+      'Client-side Vault wrapping uses 256-bit symmetric AES-256-GCM/Camellia-256-GCM with optional PQC recovery key; track FIDO2/WebAuthn PQC authenticator rollout.',
+  },
+  {
+    id: 'tls-server-certificate-chain',
+    component: 'Edge / Transport PKI Certificates',
+    algorithm: 'TLS 1.3 + X25519MLKEM768 hybrid KEX (classical leaf/CA certs until WebPKI PQC)',
+    status: 'external-standard-fixed',
+    mitigation:
+      'End-to-end COSE envelopes use ML-KEM-1024 / X-Wing + ML-DSA-87 / SLH-DSA-256f independently of transport PKI.',
+  },
+];
 
 /**
  * Lightweight in-memory observer tracking cryptographic algorithm usage so operators
@@ -551,6 +587,7 @@ export class CryptoAlgorithmTelemetry {
     let total = 0;
     let verifyOnly = 0;
     let denied = 0;
+    let quantumVulnerable = 0;
     const byCategory: Record<CryptoTelemetryCategory, Record<string, number>> = {
       kem: {},
       signing: {},
@@ -565,6 +602,9 @@ export class CryptoAlgorithmTelemetry {
         const st = effectiveAlgorithmState(policy, alg);
         if (st === 'verify-only') verifyOnly += count;
         else if (st === 'denied') denied += count;
+        if (algorithmQuantumSecurityLevel(alg) === 0) {
+          quantumVulnerable += count;
+        }
       }
     }
     const sunsetReady = ALL_CRYPTO_FAMILIES.filter((f) => this.canSunsetFamily(f, policy));
@@ -573,6 +613,7 @@ export class CryptoAlgorithmTelemetry {
       by_category: byCategory,
       verify_only_observations: verifyOnly,
       denied_observations: denied,
+      quantum_vulnerable_observations: quantumVulnerable,
       sunset_ready_families: sunsetReady,
     };
   }

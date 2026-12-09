@@ -27,6 +27,9 @@ import {
   COSE_ALG_FN_DSA_512,
   COSE_ALG_ML_KEM_1024,
   COSE_ALG_SLH_DSA_SHA2_128F,
+  COSE_ALG_SLH_DSA_SHA2_256F,
+  COSE_ALG_SLH_DSA_SHAKE_128F,
+  COSE_ALG_SLH_DSA_SHAKE_256F,
   COSE_ALG_XWING,
   ENCRYPTION_ALG_ECDH_P256,
   ENCRYPTION_ALG_ML_KEM_1024,
@@ -37,6 +40,10 @@ import {
   SIGNING_ALG_ES256,
   SIGNING_ALG_FN_DSA_512,
   SIGNING_ALG_SLH_DSA_SHA2_128F,
+  SIGNING_ALG_SLH_DSA_SHA2_256F,
+  SIGNING_ALG_SLH_DSA_SHAKE_128F,
+  SIGNING_ALG_SLH_DSA_SHAKE_256F,
+  SLH_DSA_256F_SECRET_KEY_BYTES,
   SLH_DSA_SHA2_128F_SECRET_KEY_BYTES,
   XWING_CIPHERTEXT_BYTES,
   XWING_SECRET_KEY_BYTES,
@@ -51,6 +58,7 @@ import {
   canonicalSuccessionPayloadBytes,
   didJwkFromPublicJwk,
   extractCoseSign1Kid,
+  isSlhDsaSigningAlg,
   keyHashFromDid,
   publicJwkFromDidJwk,
   verifyCoseSign1,
@@ -66,6 +74,7 @@ import {
   type P256PublicJwk,
   type RelayEndpoint,
   type SlhDsaPublicJwk,
+  type SlhDsaSigningAlg,
   type SubmissionPolicy,
   type XWingPublicJwk,
 } from './delivery-verify.js';
@@ -130,6 +139,9 @@ export {
   COSE_ALG_FN_DSA_512,
   COSE_ALG_ML_KEM_1024,
   COSE_ALG_SLH_DSA_SHA2_128F,
+  COSE_ALG_SLH_DSA_SHA2_256F,
+  COSE_ALG_SLH_DSA_SHAKE_128F,
+  COSE_ALG_SLH_DSA_SHAKE_256F,
   COSE_ALG_XWING,
   ENCRYPTION_ALG_ECDH_P256,
   ENCRYPTION_ALG_ML_KEM_1024,
@@ -137,6 +149,9 @@ export {
   SIGNING_ALG_ES256,
   SIGNING_ALG_FN_DSA_512,
   SIGNING_ALG_SLH_DSA_SHA2_128F,
+  SIGNING_ALG_SLH_DSA_SHA2_256F,
+  SIGNING_ALG_SLH_DSA_SHAKE_128F,
+  SIGNING_ALG_SLH_DSA_SHAKE_256F,
   canonicalSuccessionPayloadBytes,
   didJwkFromPublicJwk,
   keyHashFromDid,
@@ -157,6 +172,7 @@ export type {
   P256PublicJwk,
   RelayEndpoint,
   SlhDsaPublicJwk,
+  SlhDsaSigningAlg,
   SubmissionPolicy,
   VerifiedActor,
   XWingPublicJwk,
@@ -189,7 +205,7 @@ export interface MlKem1024Jwk {
 
 export interface SlhDsaJwk {
   kty: 'AKP';
-  alg: 'SLH-DSA-SHA2-128f';
+  alg: SlhDsaSigningAlg;
   pub: string;
   priv?: string;
   kid?: string;
@@ -212,7 +228,7 @@ export type DeliveryEncryptionAlg =
   | typeof ENCRYPTION_ALG_ECDH_P256;
 export type DeliverySigningAlg =
   | typeof SIGNING_ALG_ES256
-  | typeof SIGNING_ALG_SLH_DSA_SHA2_128F
+  | SlhDsaSigningAlg
   | typeof SIGNING_ALG_FN_DSA_512
   | typeof SIGNING_ALG_ML_DSA_65
   | typeof SIGNING_ALG_ML_DSA_87;
@@ -280,15 +296,20 @@ export async function generateSigningKeyPair(
       privateJwk,
     };
   }
-  if (alg === SIGNING_ALG_SLH_DSA_SHA2_128F) {
-    const { slh_dsa_sha2_128f } = await import('./vendor/slh-dsa.mjs');
-    const pair = slh_dsa_sha2_128f.keygen();
+  if (isSlhDsaSigningAlg(alg)) {
+    const slh = await import('./vendor/slh-dsa.mjs');
+    const impl =
+      alg === SIGNING_ALG_SLH_DSA_SHA2_128F ? slh.slh_dsa_sha2_128f :
+      alg === SIGNING_ALG_SLH_DSA_SHAKE_128F ? slh.slh_dsa_shake_128f :
+      alg === SIGNING_ALG_SLH_DSA_SHA2_256F ? slh.slh_dsa_sha2_256f :
+      slh.slh_dsa_shake_256f;
+    const pair = impl.keygen();
     const pub = base64UrlEncode(pair.publicKey);
     const priv = base64UrlEncode(pair.secretKey);
-    const publicJwk: SlhDsaPublicJwk = canonicalPublicSlhDsaJwk({ kty: 'AKP', alg: SIGNING_ALG_SLH_DSA_SHA2_128F, pub });
+    const publicJwk: SlhDsaPublicJwk = canonicalPublicSlhDsaJwk({ kty: 'AKP', alg, pub });
     return {
       did: didJwkFromPublicJwk(publicJwk),
-      alg: SIGNING_ALG_SLH_DSA_SHA2_128F,
+      alg,
       publicJwk,
       privateJwk: { ...publicJwk, priv },
     };
@@ -409,6 +430,51 @@ const COSE_SIGN1_SIGNERS: CoseSign1Signer[] = [
       }
       const { slh_dsa_sha2_128f } = await import('./vendor/slh-dsa.mjs');
       return slh_dsa_sha2_128f.sign(toBeSigned, privBytes);
+    },
+  },
+  {
+    coseAlgId: COSE_ALG_SLH_DSA_SHAKE_128F,
+    matchesPrivateKey(jwk): jwk is SlhDsaJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHAKE_128F && typeof jwk.priv === 'string' && jwk.priv.length > 0;
+    },
+    async sign(signingPrivateJwk, toBeSigned) {
+      const jwk = signingPrivateJwk as SlhDsaJwk;
+      const privBytes = base64UrlDecode(jwk.priv ?? '');
+      if (privBytes.length !== SLH_DSA_SHA2_128F_SECRET_KEY_BYTES) {
+        throw new Error('Invalid SLH-DSA-SHAKE-128f private key length');
+      }
+      const { slh_dsa_shake_128f } = await import('./vendor/slh-dsa.mjs');
+      return slh_dsa_shake_128f.sign(toBeSigned, privBytes);
+    },
+  },
+  {
+    coseAlgId: COSE_ALG_SLH_DSA_SHA2_256F,
+    matchesPrivateKey(jwk): jwk is SlhDsaJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHA2_256F && typeof jwk.priv === 'string' && jwk.priv.length > 0;
+    },
+    async sign(signingPrivateJwk, toBeSigned) {
+      const jwk = signingPrivateJwk as SlhDsaJwk;
+      const privBytes = base64UrlDecode(jwk.priv ?? '');
+      if (privBytes.length !== SLH_DSA_256F_SECRET_KEY_BYTES) {
+        throw new Error('Invalid SLH-DSA-SHA2-256f private key length');
+      }
+      const { slh_dsa_sha2_256f } = await import('./vendor/slh-dsa.mjs');
+      return slh_dsa_sha2_256f.sign(toBeSigned, privBytes);
+    },
+  },
+  {
+    coseAlgId: COSE_ALG_SLH_DSA_SHAKE_256F,
+    matchesPrivateKey(jwk): jwk is SlhDsaJwk {
+      return jwk.kty === 'AKP' && jwk.alg === SIGNING_ALG_SLH_DSA_SHAKE_256F && typeof jwk.priv === 'string' && jwk.priv.length > 0;
+    },
+    async sign(signingPrivateJwk, toBeSigned) {
+      const jwk = signingPrivateJwk as SlhDsaJwk;
+      const privBytes = base64UrlDecode(jwk.priv ?? '');
+      if (privBytes.length !== SLH_DSA_256F_SECRET_KEY_BYTES) {
+        throw new Error('Invalid SLH-DSA-SHAKE-256f private key length');
+      }
+      const { slh_dsa_shake_256f } = await import('./vendor/slh-dsa.mjs');
+      return slh_dsa_shake_256f.sign(toBeSigned, privBytes);
     },
   },
   {

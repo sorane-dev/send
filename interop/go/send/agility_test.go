@@ -188,3 +188,100 @@ func TestGoAgilityMatchesTypeScriptAndRustVectors(t *testing.T) {
 		t.Fatalf("expected error when opening ChaCha20 envelope under chacha20=denied")
 	}
 }
+
+func TestGoCNSA2MLKEM1024AndSHA384512Roundtrip(t *testing.T) {
+	senderRoot, err := GenerateES256SigningKey()
+	if err != nil {
+		t.Fatalf("GenerateES256SigningKey sender: %v", err)
+	}
+	recipRoot, err := GenerateES256SigningKey()
+	if err != nil {
+		t.Fatalf("GenerateES256SigningKey recip: %v", err)
+	}
+	recipEnc, err := GenerateMLKEM1024EncryptionKey("#enc-mlkem1024")
+	if err != nil {
+		t.Fatalf("GenerateMLKEM1024EncryptionKey: %v", err)
+	}
+	// Verify JWK roundtrip for ML-KEM-1024
+	restoredEnc, err := EncryptionKeyFromJWK(recipEnc.PrivateJWKMap())
+	if err != nil {
+		t.Fatalf("EncryptionKeyFromJWK ML-KEM-1024: %v", err)
+	}
+	if restoredEnc.PublicJWK.Pub != recipEnc.PublicJWK.Pub {
+		t.Fatalf("ML-KEM-1024 public key mismatch after JWK roundtrip")
+	}
+	mlkemEntry, err := recipEnc.ManifestEntry()
+	if err != nil {
+		t.Fatalf("ManifestEntry ML-KEM-1024: %v", err)
+	}
+
+	now := int64(1_770_000_000)
+	requirePQC := true
+	manifest, err := SignManifest(EndpointManifest{
+		Schema:         ManifestSchemaV2,
+		SubjectDID:     recipRoot.DID,
+		Seq:            1,
+		UpdatedAt:      now,
+		ExpiresAt:      now + 3600,
+		EncryptionKeys: []ManifestEncryptionKey{mlkemEntry},
+		SubmissionPolicy: &SubmissionPolicy{
+			RequirePQCEncryption: &requirePQC,
+		},
+		CryptoCapabilities: &CryptoCapabilities{
+			AEAD: []string{"AES-256-GCM"},
+			KDF:  []string{"hkdf-sha384", "hkdf-sha512"},
+			Hash: []string{"sha-384", "sha-512"},
+		},
+		Relays: []RelayEndpoint{{Priority: 1, URL: "https://relay.example.test", Provider: "custom"}},
+	}, recipRoot)
+	if err != nil {
+		t.Fatalf("SignManifest ML-KEM-1024: %v", err)
+	}
+
+	sealed, err := SealDeliveryEnvelope(SealEnvelopeRequest{
+		Sender:            senderRoot,
+		RecipientManifest: manifest,
+		DocID:             "doc-go-cnsa2",
+		ContentType:       "application/json",
+		Payload:           map[string]any{"suite": "ml-kem-1024+hkdf-sha384"},
+		NowSec:            now,
+	})
+	if err != nil {
+		t.Fatalf("SealDeliveryEnvelope ML-KEM-1024: %v", err)
+	}
+
+	opened, err := OpenDeliveryEnvelope(sealed.Bytes, OpenEnvelopeOptions{
+		RecipientKeys: []*EncryptionKey{restoredEnc},
+		RecipientDID:  recipRoot.DID,
+		NowSec:        now,
+	})
+	if err != nil {
+		t.Fatalf("OpenDeliveryEnvelope ML-KEM-1024: %v", err)
+	}
+	if !bytes.Contains(opened.PayloadRaw, []byte("ml-kem-1024+hkdf-sha384")) {
+		t.Fatalf("unexpected opened payload: %s", string(opened.PayloadRaw))
+	}
+
+	// Verify SHA-384 / SHA-512 ComputeHash lengths
+	h384, err := ComputeHash("sha-384", []byte("cnsa2"))
+	if err != nil || len(h384) != 48 {
+		t.Fatalf("ComputeHash sha-384 failed: len=%d err=%v", len(h384), err)
+	}
+	h512, err := ComputeHash("sha-512", []byte("cnsa2"))
+	if err != nil || len(h512) != 64 {
+		t.Fatalf("ComputeHash sha-512 failed: len=%d err=%v", len(h512), err)
+	}
+
+	// Verify Cat. 5 SLH-DSA variants pass Level 5 policy floor
+	level5Policy := DefaultAgilityPolicy()
+	level5Policy.MinQuantumSecurityLevel = 5
+	if got := level5Policy.EffectiveAlgorithmState("SLH-DSA-SHA2-256f"); !got.CanMint() {
+		t.Fatalf("expected SLH-DSA-SHA2-256f to pass Level 5 floor, got %s", got)
+	}
+	if got := level5Policy.EffectiveAlgorithmState("SLH-DSA-SHAKE-256f"); !got.CanMint() {
+		t.Fatalf("expected SLH-DSA-SHAKE-256f to pass Level 5 floor, got %s", got)
+	}
+	if got := level5Policy.EffectiveAlgorithmState("SLH-DSA-SHA2-128f"); got != StateDenied {
+		t.Fatalf("expected SLH-DSA-SHA2-128f (Level 1) to be denied under Level 5 floor, got %s", got)
+	}
+}

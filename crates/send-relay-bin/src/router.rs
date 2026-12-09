@@ -1072,6 +1072,167 @@ async fn get_admin_audit_log(
     .into_response()
 }
 
+/// Live in-memory observer tracking cryptographic algorithm usage across relay traffic
+/// for NSA / OMB M-26-15 PQC readiness and sunsetting validation.
+#[derive(Default)]
+pub struct CryptoAlgorithmTelemetry {
+    counts:
+        Mutex<std::collections::BTreeMap<&'static str, std::collections::BTreeMap<String, u64>>>,
+}
+
+impl CryptoAlgorithmTelemetry {
+    pub fn record(&self, category: &'static str, alg: &str) {
+        if let Ok(mut guard) = self.counts.lock() {
+            let entry = guard.entry(category).or_default();
+            *entry.entry(alg.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn snapshot_json(&self, policy: &send_crypto::agility::AgilityPolicy) -> serde_json::Value {
+        use send_crypto::agility::{CryptoFamily, LifecycleState, algorithm_families_and_level};
+        let categories = ["kem", "signing", "aead", "kdf", "hash"];
+        let guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total: u64 = 0;
+        let mut verify_only: u64 = 0;
+        let mut denied: u64 = 0;
+        let mut quantum_vulnerable: u64 = 0;
+        let mut by_category = serde_json::Map::new();
+        for cat in categories {
+            let mut cat_map = serde_json::Map::new();
+            if let Some(algs) = guard.get(cat) {
+                for (alg, &count) in algs {
+                    cat_map.insert(alg.clone(), serde_json::json!(count));
+                    total += count;
+                    let (_, level) = algorithm_families_and_level(alg);
+                    if level == 0 {
+                        quantum_vulnerable += count;
+                    }
+                    match policy.effective_algorithm_state(alg) {
+                        LifecycleState::VerifyOnly => verify_only += count,
+                        LifecycleState::Denied => denied += count,
+                        _ => {}
+                    }
+                }
+            }
+            by_category.insert(cat.to_string(), serde_json::Value::Object(cat_map));
+        }
+
+        let all_families = [
+            (CryptoFamily::Sha2, "sha2"),
+            (CryptoFamily::Sha3, "sha3"),
+            (CryptoFamily::Blake3, "blake3"),
+            (CryptoFamily::Aes, "aes"),
+            (CryptoFamily::Camellia, "camellia"),
+            (CryptoFamily::ChaCha20, "chacha20"),
+            (CryptoFamily::EcdsaP256, "ecdsaP256"),
+            (CryptoFamily::EcdhP256, "ecdhP256"),
+            (CryptoFamily::X25519, "x25519"),
+            (CryptoFamily::MlKem, "mlKem"),
+            (CryptoFamily::MlDsa, "mlDsa"),
+            (CryptoFamily::FnDsa, "fnDsa"),
+            (CryptoFamily::SlhDsa, "slhDsa"),
+        ];
+        let mut sunset_ready: Vec<&str> = Vec::new();
+        for (fam, name) in all_families {
+            if policy.family_state(fam) == LifecycleState::VerifyOnly {
+                let mut seen = false;
+                for algs in guard.values() {
+                    for (alg, &count) in algs {
+                        if count > 0 {
+                            let (fams, _) = algorithm_families_and_level(alg);
+                            if fams.contains(&fam) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                    }
+                    if seen {
+                        break;
+                    }
+                }
+                if !seen {
+                    sunset_ready.push(name);
+                }
+            }
+        }
+
+        serde_json::json!({
+            "total_observations": total,
+            "by_category": by_category,
+            "verify_only_observations": verify_only,
+            "denied_observations": denied,
+            "quantum_vulnerable_observations": quantum_vulnerable,
+            "sunset_ready_families": sunset_ready,
+        })
+    }
+}
+
+fn lifecycle_state_str(st: send_crypto::agility::LifecycleState) -> &'static str {
+    use send_crypto::agility::LifecycleState;
+    match st {
+        LifecycleState::Preferred => "preferred",
+        LifecycleState::Allowed => "allowed",
+        LifecycleState::VerifyOnly => "verify-only",
+        LifecycleState::Denied => "denied",
+    }
+}
+
+async fn get_admin_crypto_readiness(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(telemetry): Extension<Arc<CryptoAlgorithmTelemetry>>,
+    headers: HeaderMap,
+) -> Response {
+    use send_crypto::agility::CryptoFamily;
+    if let Err(resp) = require_admin_auth(&opts, &headers) {
+        return resp;
+    }
+    let p = &opts.agility_policy;
+    let snap = telemetry.snapshot_json(p);
+    let qv = snap["quantum_vulnerable_observations"]
+        .as_u64()
+        .unwrap_or(0);
+    Json(serde_json::json!({
+        "ok": true,
+        "active_policy": {
+            "families": {
+                "sha2": lifecycle_state_str(p.family_state(CryptoFamily::Sha2)),
+                "sha3": lifecycle_state_str(p.family_state(CryptoFamily::Sha3)),
+                "blake3": lifecycle_state_str(p.family_state(CryptoFamily::Blake3)),
+                "aes": lifecycle_state_str(p.family_state(CryptoFamily::Aes)),
+                "camellia": lifecycle_state_str(p.family_state(CryptoFamily::Camellia)),
+                "chacha20": lifecycle_state_str(p.family_state(CryptoFamily::ChaCha20)),
+                "ecdsaP256": lifecycle_state_str(p.family_state(CryptoFamily::EcdsaP256)),
+                "ecdhP256": lifecycle_state_str(p.family_state(CryptoFamily::EcdhP256)),
+                "x25519": lifecycle_state_str(p.family_state(CryptoFamily::X25519)),
+                "mlKem": lifecycle_state_str(p.family_state(CryptoFamily::MlKem)),
+                "mlDsa": lifecycle_state_str(p.family_state(CryptoFamily::MlDsa)),
+                "fnDsa": lifecycle_state_str(p.family_state(CryptoFamily::FnDsa)),
+                "slhDsa": lifecycle_state_str(p.family_state(CryptoFamily::SlhDsa)),
+            },
+            "minQuantumSecurityLevel": p.min_quantum_security_level,
+        },
+        "telemetry": snap,
+        "quantum_vulnerable_observations": qv,
+        "external_standard_dependencies": [
+            {
+                "id": "webauthn-passkey-p256",
+                "component": "WebAuthn / FIDO2 Passkey Assertion & PRF",
+                "algorithm": "ES256 (ECDSA P-256)",
+                "status": "external-standard-fixed",
+                "mitigation": "Client-side Vault wrapping uses 256-bit symmetric AES-256-GCM/Camellia-256-GCM with optional PQC recovery key; track FIDO2/WebAuthn PQC authenticator rollout."
+            },
+            {
+                "id": "tls-server-certificate-chain",
+                "component": "Edge / Transport PKI Certificates",
+                "algorithm": "TLS 1.3 + X25519MLKEM768 hybrid KEX (classical leaf/CA certs until WebPKI PQC)",
+                "status": "external-standard-fixed",
+                "mitigation": "End-to-end COSE envelopes use ML-KEM-1024 / X-Wing + ML-DSA-87 / SLH-DSA-256f independently of transport PKI."
+            }
+        ],
+    }))
+    .into_response()
+}
+
 #[derive(Clone)]
 pub struct RateLimiter {
     max_requests: u32,
@@ -1333,6 +1494,7 @@ async fn post_auth_session(
 async fn put_manifest(
     State(state): State<AppState>,
     Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(telemetry): Extension<Arc<CryptoAlgorithmTelemetry>>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(key_hash): Path<KeyHash>,
@@ -1356,6 +1518,45 @@ async fn put_manifest(
     }
     if let Err(resp) = store_manifest_checked(&state, &key_hash, &manifest).await {
         return resp;
+    }
+    // Record live manifest crypto algorithms for NSA / OMB M-26-15 readiness reporting.
+    if let Ok(root_jwk) = manifest.subject_did.decode_public_jwk() {
+        let root_alg = match root_jwk {
+            PublicJwk::Ec { crv, .. } if crv == "P-256" => "ES256".to_string(),
+            PublicJwk::Akp { alg, .. } => alg,
+            _ => "unknown".to_string(),
+        };
+        telemetry.record("signing", &root_alg);
+    }
+    for ek in &manifest.encryption_keys {
+        if ek.status != Some(send_types::EncryptionKeyStatus::Retiring) {
+            telemetry.record("kem", &ek.alg);
+        }
+    }
+    let caps = manifest.crypto_capabilities.as_ref();
+    let aeads = caps.and_then(|c| c.aead.as_deref()).unwrap_or(&[]);
+    if aeads.is_empty() {
+        telemetry.record("aead", "AES-256-GCM");
+    } else {
+        for a in aeads {
+            telemetry.record("aead", a);
+        }
+    }
+    let kdfs = caps.and_then(|c| c.kdf.as_deref()).unwrap_or(&[]);
+    if kdfs.is_empty() {
+        telemetry.record("kdf", "hkdf-sha256");
+    } else {
+        for k in kdfs {
+            telemetry.record("kdf", k);
+        }
+    }
+    let hashes = caps.and_then(|c| c.hash.as_deref()).unwrap_or(&[]);
+    if hashes.is_empty() {
+        telemetry.record("hash", "sha-256");
+    } else {
+        for h in hashes {
+            telemetry.record("hash", h);
+        }
     }
     record_access_audit_rust(
         &opts,
@@ -5911,6 +6112,10 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             post(post_admin_disclosure_export),
         )
         .route("/internal/admin/audit-log", get(get_admin_audit_log))
+        .route(
+            "/internal/admin/crypto-readiness",
+            get(get_admin_crypto_readiness),
+        )
         .route("/api/delivery/v1/self/export", get(get_self_export))
         .route("/api/delivery/v1/self", axum::routing::delete(delete_self))
         .route("/api/delivery/v1/receipt-issuer", get(get_receipt_issuer))
@@ -6008,6 +6213,7 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         .layer(middleware::from_fn(cors_and_security_headers))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
+        .layer(Extension(Arc::new(CryptoAlgorithmTelemetry::default())))
         .layer(Extension(options))
         .with_state(state)
 }

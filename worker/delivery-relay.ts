@@ -4,9 +4,11 @@
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
 import {
+  CryptoAlgorithmTelemetry,
+  DEFAULT_AGILITY_POLICY,
+  DEFAULT_EXTERNAL_STANDARD_DEPENDENCIES,
   parseAgilityPolicy,
   type AgilityPolicy,
-  type CryptoAlgorithmTelemetry,
 } from '../protocol/crypto-agility.js';
 import { hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
 import {
@@ -1525,13 +1527,34 @@ export async function dispatchDeliveryRelay(
   };
 
   if (isAdminRoute) {
-    if (!options.adminAuthToken || !complianceStore) {
+    if (!options.adminAuthToken) {
       return jsonResponse({ error: 'admin_compliance_not_configured' }, 503);
     }
     const authHeader = request.headers.get('authorization') ?? '';
     const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!provided || !constantTimeStringEq(provided, options.adminAuthToken)) {
       return jsonResponse({ error: 'unauthorized' }, 401);
+    }
+
+    if (url.pathname === '/internal/admin/crypto-readiness' && request.method === 'GET') {
+      const policy = activeAgilityPolicy ?? DEFAULT_AGILITY_POLICY;
+      const telemetry = options.cryptoTelemetry
+        ? options.cryptoTelemetry.snapshot(policy)
+        : new CryptoAlgorithmTelemetry().snapshot(policy);
+      return jsonResponse(
+        {
+          ok: true,
+          active_policy: policy,
+          telemetry,
+          quantum_vulnerable_observations: telemetry.quantum_vulnerable_observations,
+          external_standard_dependencies: DEFAULT_EXTERNAL_STANDARD_DEPENDENCIES,
+        },
+        200,
+      );
+    }
+
+    if (!complianceStore) {
+      return jsonResponse({ error: 'admin_compliance_not_configured' }, 503);
     }
     const adminActor = (request.headers.get('x-admin-actor') ?? 'admin').trim().slice(0, 128) || 'admin';
 

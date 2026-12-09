@@ -44,6 +44,8 @@ const PQC_SIGNING_ALGS = new Set<string>([
   'FN-DSA-512',
   'SLH-DSA-SHA2-128f',
   'SLH-DSA-SHAKE-128f',
+  'SLH-DSA-SHA2-256f',
+  'SLH-DSA-SHAKE-256f',
 ]);
 
 const PQC_ENCRYPTION_ALGS = new Set<string>([
