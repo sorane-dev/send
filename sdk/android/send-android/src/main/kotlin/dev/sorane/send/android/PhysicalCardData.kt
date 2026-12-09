@@ -319,7 +319,8 @@ private fun ByteArray.extractPortrait(photoTag: Int, maxSize: Int): ByteArray? {
     var end = 0
     var found = false
     try {
-        readTlv(this, 0, size, berTags = true) { tag, from, to ->
+        val fields = if (photoTag == 0xdf27) myNumberFileValue(0x20) else indices
+        readTlv(this, fields.first, fields.last + 1, berTags = true) { tag, from, to ->
             if (tag == photoTag) {
                 if (found || to - from > maxSize) invalidCardData()
                 found = true
@@ -373,27 +374,52 @@ private fun decode(data: ByteArray, from: Int, to: Int, charset: Charset): Strin
         .decode(ByteBuffer.wrap(data, from, to - from))
         .toString().trim()
 
+// My Number files can contain FF/00 filler after their outer BER-TLV object.
+private fun ByteArray.myNumberFileValue(tag: Int): IntRange {
+    if (size < 2 || unsigned(0) != 0xff || unsigned(1) != tag) return indices
+    if (size < 3) invalidCardData()
+
+    var start = 3
+    var length = unsigned(2)
+    if (length >= 0x80) {
+        val lengthBytes = length and 0x7f
+        if (lengthBytes !in 1..2 || start + lengthBytes > size) invalidCardData()
+        length = 0
+        repeat(lengthBytes) { length = (length shl 8) or unsigned(start++) }
+    }
+    val end = start + length
+    if (end > size || (end until size).any { unsigned(it) != 0 && unsigned(it) != 0xff }) {
+        invalidCardData()
+    }
+    return start until end
+}
+
 internal fun parseMyNumberIndividualNumber(data: ByteArray): String {
+    val value = data.myNumberFileValue(0x10)
+    if (value.count() == 12 && value.all { data[it].toInt() in '0'.code..'9'.code }) {
+        return String(data, value.first, 12, Charsets.US_ASCII)
+    }
     var digits: String? = null
-    readTlv(data, 0, data.size, berTags = true) { tag, from, to ->
+    fun accept(from: Int, to: Int) {
+        if (to - from != 12) return
+        if (digits != null || (from until to).any { data[it].toInt() !in '0'.code..'9'.code }) {
+            invalidCardData()
+        }
+        digits = String(data, from, 12, Charsets.US_ASCII)
+    }
+    readTlv(data, value.first, value.last + 1, berTags = true) { tag, from, to ->
         when (tag) {
-            0x10 -> {
-                if (to - from == 12) {
-                    digits = decode(data, from, to, Charsets.US_ASCII)
-                } else {
-                    readTlv(data, from, to, berTags = true, depth = 1) { innerTag, innerFrom, innerTo ->
-                        if (innerTag == 0x01 && innerTo - innerFrom == 12) {
-                            digits = decode(data, innerFrom, innerTo, Charsets.US_ASCII)
-                        }
-                    }
+            0x10 -> if (to - from == 12) {
+                accept(from, to)
+            } else {
+                readTlv(data, from, to, berTags = true, depth = 1) { innerTag, innerFrom, innerTo ->
+                    if (innerTag == 0x01 || innerTag == 0xdf11) accept(innerFrom, innerTo)
                 }
             }
-            0x01 -> if (to - from == 12) {
-                digits = decode(data, from, to, Charsets.US_ASCII)
-            }
+            0x01, 0xdf11 -> accept(from, to)
         }
     }
-    return digits?.takeIf { it.length == 12 && it.all { ch -> ch in '0'..'9' } } ?: invalidCardData()
+    return digits ?: invalidCardData()
 }
 
 internal fun parseMyNumberAttributes(
@@ -405,7 +431,8 @@ internal fun parseMyNumberAttributes(
     var birth: String? = null
     var address: String? = null
     var sex: String? = null
-    readTlv(data, 0, data.size, berTags = true) { tag, from, to ->
+    val fields = data.myNumberFileValue(0x20)
+    readTlv(data, fields.first, fields.last + 1, berTags = true) { tag, from, to ->
         when (tag) {
             0xdf22 -> name = decode(data, from, to, Charsets.UTF_8)
             0xdf23 -> address = decode(data, from, to, Charsets.UTF_8).ifBlank { null }

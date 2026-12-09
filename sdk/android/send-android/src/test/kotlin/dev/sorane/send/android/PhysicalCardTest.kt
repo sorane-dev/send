@@ -272,7 +272,7 @@ class PhysicalCardTest {
             0xff20,
             tlv(0xdf22, "空音 太郎".encodeToByteArray()) + tlv(0xdf24, "19920514".encodeToByteArray()),
         )
-        val ef0001 = tlv(0x10, tlv(0x01, "123456789012".encodeToByteArray()))
+        val ef0001 = tlv(0xff10, "123456789012".encodeToByteArray()) + apdu(0xff, 0)
         val card = ScriptedCard(
             myNumberSelect to success(),
             selectFile(0x11) to success(),

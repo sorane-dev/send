@@ -259,7 +259,7 @@ final class PhysicalCardTests: XCTestCase {
             0xFF20,
             tlv(0xDF22, Data("空音 太郎".utf8)) + tlv(0xDF24, Data("19920514".utf8))
         )
-        let ef0001 = tlv(0x10, tlv(0x01, Data("123456789012".utf8)))
+        let ef0001 = tlv(0xFF10, Data("123456789012".utf8)) + Data([0xFF, 0x00])
         let card = ScriptedCard(
             (myNumberSelect, success()),
             (selectFile(0x11), success()),

@@ -447,7 +447,8 @@ private func readLicencePortrait(card: CardTransport, pin2: String) throws -> Da
 
 private func extractPortrait(from data: Data, photoTag: Int, maxSize: Int) throws -> Data? {
     var result: Data?
-    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+    let fields = try photoTag == 0xDF27 ? myNumberFileValue(data, tag: 0x20) : 0..<data.count
+    try readTlv(data, start: fields.lowerBound, end: fields.upperBound, berTags: true) { tag, from, to in
         if tag == photoTag {
             if result != nil || (to - from) > maxSize {
                 throw PhysicalCardReadError(reason: .invalidCardData)
@@ -527,33 +528,66 @@ func readTlv(
     }
 }
 
+// My Number files can contain FF/00 filler after their outer BER-TLV object.
+private func myNumberFileValue(_ data: Data, tag: UInt8) throws -> Range<Int> {
+    guard data.count >= 2, data[0] == 0xFF, data[1] == tag else { return 0..<data.count }
+    guard data.count >= 3 else { throw PhysicalCardReadError(reason: .invalidCardData) }
+
+    var start = 3
+    var length = Int(data[2])
+    if length >= 0x80 {
+        let lengthBytes = length & 0x7F
+        guard (1...2).contains(lengthBytes), start + lengthBytes <= data.count else {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+        length = 0
+        for _ in 0..<lengthBytes {
+            length = (length << 8) | Int(data[start])
+            start += 1
+        }
+    }
+    let end = start + length
+    guard end <= data.count, data[end...].allSatisfy({ $0 == 0 || $0 == 0xFF }) else {
+        throw PhysicalCardReadError(reason: .invalidCardData)
+    }
+    return start..<end
+}
+
 func parseMyNumberIndividualNumber(_ rawData: Data) throws -> String {
     let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+    let value = try myNumberFileValue(data, tag: 0x10)
+    if value.count == 12 && data[value].allSatisfy({ (0x30...0x39).contains($0) }) {
+        return String(decoding: data[value], as: UTF8.self)
+    }
     var digits: String?
-    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+    func accept(_ from: Int, _ to: Int) throws {
+        guard to - from == 12 else { return }
+        let field = data[from..<to]
+        guard digits == nil, field.allSatisfy({ (0x30...0x39).contains($0) }) else {
+            throw PhysicalCardReadError(reason: .invalidCardData)
+        }
+        digits = String(decoding: field, as: UTF8.self)
+    }
+    try readTlv(data, start: value.lowerBound, end: value.upperBound, berTags: true) { tag, from, to in
         switch tag {
         case 0x10:
             if to - from == 12 {
-                digits = String(data: data.subdata(in: from..<to), encoding: .ascii)
+                try accept(from, to)
             } else {
                 try readTlv(data, start: from, end: to, berTags: true, depth: 1) { innerTag, innerFrom, innerTo in
-                    if innerTag == 0x01 && innerTo - innerFrom == 12 {
-                        digits = String(data: data.subdata(in: innerFrom..<innerTo), encoding: .ascii)
+                    if innerTag == 0x01 || innerTag == 0xDF11 {
+                        try accept(innerFrom, innerTo)
                     }
                 }
             }
-        case 0x01:
-            if to - from == 12 {
-                digits = String(data: data.subdata(in: from..<to), encoding: .ascii)
-            }
+        case 0x01, 0xDF11:
+            try accept(from, to)
         default:
             break
         }
     }
-    guard let valid = digits, valid.count == 12, valid.allSatisfy({ $0 >= "0" && $0 <= "9" }) else {
-        throw PhysicalCardReadError(reason: .invalidCardData)
-    }
-    return valid
+    guard let digits else { throw PhysicalCardReadError(reason: .invalidCardData) }
+    return digits
 }
 
 func parseMyNumberAttributes(
@@ -567,7 +601,8 @@ func parseMyNumberAttributes(
     var address: String?
     var sex: String?
 
-    try readTlv(data, start: 0, end: data.count, berTags: true) { tag, from, to in
+    let fields = try myNumberFileValue(data, tag: 0x20)
+    try readTlv(data, start: fields.lowerBound, end: fields.upperBound, berTags: true) { tag, from, to in
         switch tag {
         case 0xDF22:
             guard let s = String(data: data.subdata(in: from..<to), encoding: .utf8) else {
