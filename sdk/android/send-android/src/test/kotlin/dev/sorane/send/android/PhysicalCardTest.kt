@@ -272,7 +272,7 @@ class PhysicalCardTest {
             0xff20,
             tlv(0xdf22, "空音 太郎".encodeToByteArray()) + tlv(0xdf24, "19920514".encodeToByteArray()),
         )
-        val ef0001 = tlv(0x10, tlv(0x01, "123456789012".encodeToByteArray()))
+        val ef0001 = tlv(0xff10, "123456789012".encodeToByteArray()) + apdu(0xff, 0)
         val card = ScriptedCard(
             myNumberSelect to success(),
             selectFile(0x11) to success(),
@@ -328,6 +328,34 @@ class PhysicalCardTest {
         )
         assertEquals("123456789012", result.attributes.individualNumber)
         assertArrayEquals(photo, result.portrait)
+        card.assertComplete()
+    }
+
+    @Test
+    fun myNumberWalletReadsNumberAndPortraitWithOnlyTheInputSupportPin() {
+        val number = "123456789012"
+        val attributes = tlv(0xff20, tlv(0xdf22, "空音 太郎".encodeToByteArray()) +
+            tlv(0xdf24, "19920514".encodeToByteArray())) + apdu(0xff, 0)
+        val portrait = apdu(0xff, 0x4f, 0xff, 0x51)
+        val card = ScriptedCard(
+            myNumberSelect to success(),
+            selectFile(0x11) to success(),
+            verify("1234") to success(),
+            apdu(0, 0xb0, 0x82, 0, 0) to success(attributes),
+            apdu(0, 0xb0, 0x81, 0, 0) to success(tlv(0xff10, number.encodeToByteArray()) + apdu(0xff, 0)),
+            myNumberFrontSelect to success(),
+            selectFile(0x13) to success(),
+            verify(number) to success(),
+            selectFile(2) to success(),
+            readBinary to success(tlv(0xff20, tlv(0xdf27, portrait)) + apdu(0xff, 0)),
+        )
+        val result = readJapaneseCard(
+            PhysicalCardKind.MY_NUMBER_CARD, "1234", card,
+            includePortrait = true, licencePin2 = null, includeIndividualNumber = true, forPersonalWallet = true,
+        )
+        assertEquals(number, result.attributes.individualNumber)
+        assertEquals(true, result.attributes.isPersonalWalletCopy)
+        assertArrayEquals(portrait, result.portrait)
         card.assertComplete()
     }
 

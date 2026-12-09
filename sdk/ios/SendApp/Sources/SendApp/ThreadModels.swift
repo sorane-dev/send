@@ -101,6 +101,7 @@ public struct RequestedClaimSpec: Equatable, Identifiable, Sendable {
     public let key: String
     public let label: String
     public let sensitive: Bool
+    public let namespace: String?
 }
 
 public struct ParsedCredentialRequest: Equatable, Sendable {
@@ -161,7 +162,8 @@ public enum CredentialPayloadCodec {
                             RequestedClaimSpec(
                                 key: key,
                                 label: friendlyClaimLabel(key),
-                                sensitive: isSensitiveClaimKey(key)
+                                sensitive: isSensitiveClaimKey(key),
+                                namespace: (c["path"] as? [String]).flatMap { $0.count == 2 ? $0.first : nil }
                             )
                         )
                     }
@@ -171,7 +173,12 @@ public enum CredentialPayloadCodec {
         return ParsedCredentialRequest(
             docType: docType,
             claims: specs,
-            requestsIndividualNumber: specs.contains(where: \.sensitive),
+            requestsIndividualNumber: (dcqlObj["credentials"] as? [[String: Any]] ?? []).contains { credential in
+                (credential["claims"] as? [[String: Any]] ?? []).contains { claim in
+                    isSensitiveClaimKey(claim["claim_name"] as? String ?? "") ||
+                        (claim["path"] as? [String] ?? []).dropFirst().contains(where: isSensitiveClaimKey)
+                }
+            },
             statutoryLawName: lawName,
             statutoryPurpose: purpose
         )
@@ -227,9 +234,25 @@ public enum CredentialPayloadCodec {
         }
     }
 
+    static let ordinaryClaimKeys: Set<String> = ["name", "date_of_birth", "address", "sex", "nationality", "expiry_date"]
+    static let myNumberDocType = "jp.go.digital.mynumber.1"
+
+    static func myNumberDisclosureKeys(_ request: ParsedCredentialRequest) -> Set<String> {
+        guard request.docType == myNumberDocType, !request.requestsIndividualNumber else { return [] }
+        return Set(request.claims.filter { $0.namespace == myNumberDocType }.compactMap { claim in
+            switch claim.key.lowercased() {
+            case "name", "full_name": return "name"
+            case "date_of_birth", "birth_date": return "date_of_birth"
+            case "address", "resident_address": return "address"
+            case "sex", "gender": return "sex"
+            default: return nil
+            }
+        })
+    }
+
     public static func isSensitiveClaimKey(_ key: String) -> Bool {
-        let lower = key.lowercased()
-        return lower == "individual_number" || lower == "my_number" || lower == "personal_number"
+        let compact = key.lowercased().filter { $0.isLetter || $0.isNumber }
+        return ["individualnumber", "mynumber", "personalnumber", "kojinbango"].contains { compact.hasSuffix($0) }
     }
 }
 

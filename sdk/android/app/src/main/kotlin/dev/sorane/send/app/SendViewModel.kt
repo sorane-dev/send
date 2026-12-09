@@ -26,6 +26,7 @@ import dev.sorane.send.TofuEntry
 import dev.sorane.send.TofuVault
 import dev.sorane.send.TrustLevel
 import dev.sorane.send.X5ChainVerifier
+import dev.sorane.send.android.PhysicalCardKind
 import dev.sorane.send.android.AndroidSendStorage
 import dev.sorane.send.android.DigitalCredentialPresenter
 import dev.sorane.send.android.PasskeyPortraitStore
@@ -440,14 +441,15 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
                     val msg = when {
                         item.payload.kind == CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE && body is DeliveryBody.Text -> {
                             val (source, claims) = CredentialPayloadCodec.decodeSelectiveDisclosure(body.text)
+                            val includesNumber = claims.keys.any(CredentialPayloadCodec::isSensitiveClaimKey)
                             ThreadMessage(
                                 id = item.envelopeId,
                                 peerId = peerKeyHash,
                                 direction = "in",
                                 kind = CredentialPayloadCodec.KIND_SELECTIVE_DISCLOSURE,
-                                rawPayloadJson = body.text,
-                                disclosedClaims = claims,
-                                disclosureSource = source,
+                                rawPayloadJson = body.text.takeUnless { includesNumber },
+                                disclosedClaims = if (includesNumber) emptyMap() else claims,
+                                disclosureSource = if (includesNumber) "個人番号の提出記録" else source,
                                 timestampMs = normalizeTimestampMs(item.receivedAt),
                             )
                         }
@@ -637,6 +639,9 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
         runAction("OS Walletから証明書を提示しました") {
             val req = Json { ignoreUnknownKeys = true }
                 .decodeFromString<Oid4vpRequestPayload>(requestJsonText)
+            require(!CredentialPayloadCodec.parseOid4vpRequest(requestJsonText).requestsIndividualNumber) {
+                "個人番号を受領できる法定手続の確認が必要です。"
+            }
             val presenter = DigitalCredentialPresenter(getApplication())
             val response = presenter.presentCredential(activityContext, req)
             val recipientKeyHash = SendIdentity.keyHashFromDid(senderDid)
@@ -664,6 +669,25 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         if (selectedClaims.isEmpty()) return
         runAction("選択した証明書項目をE2EE送信しました") {
+            val request = requestEnvelopeId?.let { id ->
+                messagesList.firstOrNull {
+                    it.id == id && it.peerId == peerId && it.direction == "in" &&
+                        it.kind == "oid4vp.request" && !it.fulfilled
+                } ?: error("この相手からの有効な提示依頼が見つかりません。")
+            }
+            val parsedRequest = CredentialPayloadCodec.parseOid4vpRequest(request?.rawPayloadJson)
+            require(!parsedRequest.requestsIndividualNumber &&
+                selectedClaims.keys.none(CredentialPayloadCodec::isSensitiveClaimKey)) {
+                "個人番号を受領できる法定手続の確認が必要です。"
+            }
+            val permitted = if (documentKind == PhysicalCardKind.MY_NUMBER_CARD.name ||
+                parsedRequest.docType == "jp.go.digital.mynumber.1") {
+                check(documentKind == PhysicalCardKind.MY_NUMBER_CARD.name) { "依頼された書類を選択してください。" }
+                CredentialPayloadCodec.myNumberDisclosureKeys(parsedRequest)
+            } else {
+                CredentialPayloadCodec.ordinaryClaimKeys
+            }
+            require(permitted.containsAll(selectedClaims.keys)) { "提示依頼で許可された項目を選択してください。" }
             val encoded = CredentialPayloadCodec.encodeSelectiveDisclosure(
                 source = sourceLabel,
                 documentKind = documentKind,

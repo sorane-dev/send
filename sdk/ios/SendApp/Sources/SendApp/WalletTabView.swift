@@ -44,7 +44,7 @@ struct WalletTabView: View {
                                 .font(.subheadline.bold())
                             Text(
                                 deviceSupport == .mayBeSupported
-                                    ? "Apple Wallet（カード代替電磁的記録）に対応。番号提出用や他の証明書は下で暗号化管理できます。"
+                                    ? "属性証明にはApple Walletのカード代替電磁的記録を利用できます。自分のカードの控えはこのウォレットに保存できます。"
                                     : "カード代替電磁的記録の非対応機種・OSです。端末内暗号化保護でマイナンバーカード等を管理できます。"
                             )
                             .font(.caption)

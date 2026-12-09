@@ -9,23 +9,20 @@ struct PhysicalCardSheet: View {
 
     @State private var selectedKind: PhysicalCardKind
     @State private var accessCode: String = ""
-    @State private var myNumberPinForEf01: String = ""
     @State private var licencePin2: String = ""
-    @State private var includePortrait: Bool = true
-    @State private var includeIndividualNumber: Bool = false
+    @State private var includePortrait: Bool
     @State private var collectPassportEvidence: Bool = true
-    @State private var myNumberAttestedUnavailable: Bool = false
     @State private var isReading: Bool = false
+    @State private var discardReadResult = false
     @State private var cardData: PhysicalCardData?
     @State private var errorMessage: String?
 
     private let reader = PhysicalCardReader()
-    private let deviceSupport = PhysicalCardImportPolicy.detectCurrentDeviceSupport()
 
     init(viewModel: SendViewModel, initialKind: PhysicalCardKind = .myNumberCard) {
         self.viewModel = viewModel
         _selectedKind = State(initialValue: initialKind)
-        _includePortrait = State(initialValue: initialKind != .passport)
+        _includePortrait = State(initialValue: initialKind == .drivingLicence)
     }
 
     var body: some View {
@@ -39,35 +36,22 @@ struct PhysicalCardSheet: View {
                     }
                     .onChange(of: selectedKind) { next in
                         wipeSensitiveState()
-                        includePortrait = next != .passport
-                        includeIndividualNumber = false
-                        myNumberAttestedUnavailable = false
+                        includePortrait = next == .drivingLicence
                         errorMessage = nil
                     }
 
                     if selectedKind == .myNumberCard {
-                        Text(preScanMyNumberPolicyNote)
+                        Text("4桁の暗証番号で読み取り、顔写真・個人番号・基本情報をこの端末に暗号化保存します。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
+                .disabled(isReading || cardData != nil)
 
                 Section("アクセス情報・読取オプション") {
                     switch selectedKind {
                     case .myNumberCard:
-                        Toggle("顔写真を読み取る（照合番号B）", isOn: $includePortrait)
-                            .onChange(of: includePortrait) { _ in
-                                accessCode = ""
-                                myNumberPinForEf01 = ""
-                            }
-                        Toggle("個人番号（12桁）も読み取って暗号化保存する（提出用・任意）", isOn: $includeIndividualNumber)
-                            .onChange(of: includeIndividualNumber) { _ in
-                                myNumberPinForEf01 = ""
-                            }
-                        SecureField(includePortrait ? "照合番号B（14桁）" : "券面事項入力補助用PIN（4桁）", text: $accessCode)
-                        if includePortrait && includeIndividualNumber {
-                            SecureField("券面事項入力補助用PIN（4桁・個人番号読取用）", text: $myNumberPinForEf01)
-                        }
+                        SecureField("券面事項入力補助用PIN（4桁）", text: $accessCode)
                     case .drivingLicence:
                         SecureField("暗証番号1（4桁・未設定カードは空欄）", text: $accessCode)
                         Toggle("顔写真を読み取る（暗証番号2）", isOn: $includePortrait)
@@ -81,11 +65,13 @@ struct PhysicalCardSheet: View {
                     }
                 }
 
+                .disabled(isReading || cardData != nil)
+
                 Section {
                     Button(isReading ? "NFC読み取り中…" : "NFCスキャンを開始") {
                         Task { await startRead() }
                     }
-                    .disabled(isReading || !canStart)
+                    .disabled(isReading || cardData != nil || !canStart)
                 }
 
                 if let data = cardData {
@@ -111,45 +97,28 @@ struct PhysicalCardSheet: View {
                         .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
                     }
 
-                    let decision = PhysicalCardImportPolicy.evaluate(
-                        kind: data.kind,
-                        deviceSupport: deviceSupport,
-                        cardData: data,
-                        userAttestedUnavailable: myNumberAttestedUnavailable,
-                        forIndividualNumberSubmission: includeIndividualNumber
-                    )
                     Section("ウォレット保存") {
-                        if data.kind == .myNumberCard {
-                            Text(postScanMyNumberPolicyNote(for: decision))
+                        if data.kind == .myNumberCard && data.individualNumber != nil {
+                            Text("個人番号（12桁）もこの端末に暗号化保存します。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                            if decision.requiresUserAttestation || decision.reason == .userAttestedUnavailable {
-                                Toggle(
-                                    "カード代替電磁的記録を利用できない端末・カードであることを確認しました",
-                                    isOn: $myNumberAttestedUnavailable
-                                )
-                            }
                         } else if data.kind == .passport {
                             Text("発行国の署名は未検証です。この読み取り結果は端末内の控えとして扱われます。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                        } else {
+                        } else if data.kind == .drivingLicence {
                             Text("運転免許証は端末で暗号化保存できます。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                         Button("暗号化してウォレットに保存") {
                             Task {
-                                await viewModel.saveScannedCard(
-                                    data,
-                                    userAttestedUnavailable: myNumberAttestedUnavailable,
-                                    forIndividualNumberSubmission: includeIndividualNumber
-                                )
+                                await viewModel.saveScannedCard(data)
                                 wipeSensitiveState()
                                 dismiss()
                             }
                         }
-                        .disabled(!decision.allowed || viewModel.isBusy)
+                        .disabled(viewModel.isBusy)
                     }
                 }
 
@@ -172,8 +141,10 @@ struct PhysicalCardSheet: View {
                 if newPhase != .active {
                     wipeSensitiveState()
                 }
+                if newPhase == .background { discardReadResult = true }
             }
             .onDisappear {
+                discardReadResult = true
                 wipeSensitiveState()
             }
         }
@@ -181,84 +152,59 @@ struct PhysicalCardSheet: View {
 
     private func wipeSensitiveState() {
         accessCode = ""
-        myNumberPinForEf01 = ""
         licencePin2 = ""
         cardData?.clearSensitiveData()
         cardData = nil
     }
 
-    private var preScanMyNumberPolicyNote: String {
-        if deviceSupport == .unsupported {
-            return "この端末は iPhone マイナンバーカード（カード代替電磁的記録）非対応のため、ローカル暗号化保存が有効です。"
-        }
-        return "通常の本人確認は Apple Wallet（カード代替電磁的記録）を推奨します。番号提出シナリオや非対応カード（15歳未満・顔認証カード等）向けに端末内暗号化保存が可能です。"
-    }
-
-    private func postScanMyNumberPolicyNote(for decision: CardImportDecision) -> String {
-        switch decision.reason {
-        case .deviceUnsupported:
-            return "非対応端末のためローカル暗号化保存が有効です。"
-        case .cardHolderUnder15:
-            return "15歳未満のカードのためローカル暗号化保存が有効です。"
-        case .faceAuthOrPinDisabledCard:
-            return "顔認証カード・PIN無効カードのためローカル暗号化保存が有効です。"
-        case .individualNumberSubmissionOptIn:
-            return "番号提出シナリオの選択的開示用として暗号化保存が許可されました。"
-        case .requiresAttestation, .userAttestedUnavailable:
-            return "この端末は Apple Wallet（カード代替電磁的記録）に対応している可能性があります。非対応またはローカル控えが必要な場合のみ確認をオンにしてください。"
-        case .alwaysAllowedDocument:
-            return "暗号化保存が可能です。"
-        }
-    }
-
     private var canStart: Bool {
-        let pin1 = accessCode.isEmpty ? nil : accessCode
-        let pin2 = licencePin2.isEmpty ? nil : licencePin2
-        let ef01Pin = (selectedKind == .myNumberCard && includePortrait && includeIndividualNumber)
-            ? (myNumberPinForEf01.isEmpty ? nil : myNumberPinForEf01)
-            : nil
-        let readPortrait = selectedKind == .passport ? false : includePortrait
-        let readIndividual = selectedKind == .myNumberCard && includeIndividualNumber
+        let input = accessCode.isEmpty ? nil : accessCode
+        if selectedKind == .myNumberCard {
+            return selectedKind.acceptsAccessCode(input)
+        }
         return selectedKind.acceptsAccessCode(
-            pin1,
-            includePortrait: readPortrait,
-            licencePin2: pin2,
-            includeIndividualNumber: readIndividual,
-            myNumberInputPin: ef01Pin
+            input,
+            includePortrait: includePortrait,
+            licencePin2: licencePin2.isEmpty ? nil : licencePin2
         )
     }
 
     @MainActor
     private func startRead() async {
+        guard !isReading, canStart else { return }
         isReading = true
+        discardReadResult = false
         errorMessage = nil
-        myNumberAttestedUnavailable = false
         defer { isReading = false }
-        let pin1 = accessCode.isEmpty ? nil : accessCode
+        let input = accessCode.isEmpty ? nil : accessCode
         let pin2 = licencePin2.isEmpty ? nil : licencePin2
-        let ef01Pin = (selectedKind == .myNumberCard && includePortrait && includeIndividualNumber)
-            ? (myNumberPinForEf01.isEmpty ? nil : myNumberPinForEf01)
-            : nil
-        let readPortrait = selectedKind == .passport ? false : includePortrait
-        let readIndividual = selectedKind == .myNumberCard && includeIndividualNumber
+        let kind = selectedKind
+        let readPortrait = includePortrait
+        wipeSensitiveState()
         do {
-            cardData?.clearSensitiveData()
-            if selectedKind == .passport && collectPassportEvidence, let mrz = pin1 {
-                cardData = try await reader.readPassportForStorage(mrzLine: mrz)
-            } else {
-                cardData = try await reader.read(
-                    kind: selectedKind,
-                    accessCode: pin1,
-                    includePortrait: readPortrait,
-                    licencePin2: pin2,
-                    includeIndividualNumber: readIndividual,
-                    myNumberInputPin: ef01Pin
+            let result: PhysicalCardData
+            switch kind {
+            case .myNumberCard:
+                guard let input else { return }
+                result = try await reader.readMyNumberForWallet(inputPin: input)
+            case .passport where collectPassportEvidence:
+                guard let input else { return }
+                result = try await reader.readPassportForStorage(mrzLine: input)
+            default:
+                result = try await reader.read(
+                    kind: kind, accessCode: input, includePortrait: readPortrait, licencePin2: pin2
                 )
             }
-            // Clear PIN/MRZ inputs immediately after reading so secrets do not linger in UI state.
-            accessCode = ""
-            licencePin2 = ""
+            guard !discardReadResult else {
+                result.clearSensitiveData()
+                return
+            }
+            cardData = result
+        } catch let error as PhysicalCardReadError where kind == .myNumberCard && error.reason == .pinBlocked {
+            guard !discardReadResult else { return }
+            errorMessage = "券面事項入力補助用PINが使えないカードです。暗証番号の設定・ロック状態は市区町村の窓口で確認できます。"
         } catch {
+            guard !discardReadResult else { return }
             errorMessage = error.localizedDescription
         }
     }

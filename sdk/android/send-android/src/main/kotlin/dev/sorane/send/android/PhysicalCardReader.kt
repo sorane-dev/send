@@ -44,11 +44,24 @@ class PhysicalCardReader(private val activity: Activity) {
         licencePin2 = licencePin2,
         includeIndividualNumber = includeIndividualNumber,
         myNumberInputPin = myNumberInputPin,
+        forPersonalWallet = false,
+        collectPassportEvidence = false,
+    )
+
+    /** Reads a personal wallet copy using the four-digit input-support PIN. */
+    suspend fun readMyNumberForWallet(inputPin: String): PhysicalCardData = read(
+        kind = PhysicalCardKind.MY_NUMBER_CARD,
+        accessCode = inputPin,
+        includePortrait = true,
+        licencePin2 = null,
+        includeIndividualNumber = true,
+        myNumberInputPin = null,
+        forPersonalWallet = true,
         collectPassportEvidence = false,
     )
 
     suspend fun readPassportForStorage(mrzLine: String): PhysicalCardData =
-        read(PhysicalCardKind.PASSPORT, mrzLine, false, null, false, null, true)
+        read(PhysicalCardKind.PASSPORT, mrzLine, false, null, false, null, false, true)
 
     private suspend fun read(
         kind: PhysicalCardKind,
@@ -57,10 +70,11 @@ class PhysicalCardReader(private val activity: Activity) {
         licencePin2: String?,
         includeIndividualNumber: Boolean,
         myNumberInputPin: String?,
+        forPersonalWallet: Boolean,
         collectPassportEvidence: Boolean,
     ): PhysicalCardData =
         withContext(Dispatchers.Main.immediate) {
-            if (!kind.acceptsAccessCode(accessCode, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin)) {
+            if (!kind.acceptsAccessCode(accessCode, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin, forPersonalWallet)) {
                 throw PhysicalCardReadException(Reason.INVALID_ACCESS_CODE)
             }
             availability?.let { throw PhysicalCardReadException(it) }
@@ -76,6 +90,7 @@ class PhysicalCardReader(private val activity: Activity) {
                         licencePin2,
                         includeIndividualNumber,
                         myNumberInputPin,
+                        forPersonalWallet,
                         collectPassportEvidence,
                     )
                 }
@@ -93,6 +108,7 @@ class PhysicalCardReader(private val activity: Activity) {
         licencePin2: String?,
         includeIndividualNumber: Boolean,
         myNumberInputPin: String?,
+        forPersonalWallet: Boolean,
         collectPassportEvidence: Boolean,
     ): PhysicalCardData {
         val claimed = AtomicBoolean()
@@ -130,6 +146,7 @@ class PhysicalCardReader(private val activity: Activity) {
                                 licencePin2 = licencePin2,
                                 includeIndividualNumber = includeIndividualNumber,
                                 myNumberInputPin = myNumberInputPin,
+                                forPersonalWallet = forPersonalWallet,
                             )
                             active.getAndSet(null)?.let { runCatching { it.close() } }
                             data.portrait?.let { bytes ->
@@ -139,6 +156,7 @@ class PhysicalCardReader(private val activity: Activity) {
                                     bytes.fill(0)
                                 }
                             }
+                            if (forPersonalWallet && data.attributes.portrait == null) invalidCardData()
                             data.attributes
                         }
                     }.recoverCatching { error ->

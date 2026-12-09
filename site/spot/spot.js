@@ -66,6 +66,9 @@ function openReview(answers) {
   draft = answers;
   reviewed = { invitation: state.invitation, ...structuredClone(draft) };
   element('review-procedure').textContent = `${form.title} · 版 ${form.procedure.version}`;
+  const purpose = form.procedure.guidance?.purpose;
+  element('review-purpose-text').textContent = purpose ?? '';
+  element('review-purpose').hidden = !purpose;
   element('review-recipient').textContent = form.receiverDid;
   element('review-answers').replaceChildren(renderAnswerSummary(form.fields, reviewed.values, reviewed.options, (fieldId) => {
     questionIndex = form.fields.findIndex((field) => field.id === fieldId);

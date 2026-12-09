@@ -180,7 +180,7 @@ fun WalletTab(
                     )
                     Text(
                         text = if (deviceSupport == CardSubstituteDeviceSupport.MAY_BE_SUPPORTED) {
-                            "OS標準の属性証明（カード代替電磁的記録）に対応。番号提出用や他の証明書は下でPasskey保護管理できます。"
+                            "属性証明にはOS標準のカード代替電磁的記録を利用できます。自分のカードの控えはこのウォレットに保存できます。"
                         } else {
                             "カード代替電磁的記録の非対応端末です。ローカルPasskey保護でマイナンバーカード等を管理できます。"
                         },
@@ -550,7 +550,7 @@ fun WalletTab(
                     }
                 }
             },
-            onSaveCard = { cardData, attestedUnavailable, forIndividualNumber ->
+            onSaveCard = { cardData ->
                 scanOpen = false
                 rescanKind = null
                 busy = true
@@ -560,8 +560,6 @@ fun WalletTab(
                         store.saveCard(
                             activity = activity,
                             cardData = cardData,
-                            userAttestedCardSubstituteUnavailable = attestedUnavailable,
-                            forIndividualNumberSubmission = forIndividualNumber,
                         )
                         unlockedCards = null
                         onRefreshIndex()

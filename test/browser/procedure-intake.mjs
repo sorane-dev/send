@@ -77,7 +77,8 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('#btn-start').click();
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
-    const source = await readFile(sample, 'utf8');
+    const purpose = '入構研修の修了状況を確認するため';
+    const source = (await readFile(sample, 'utf8')).replace('applicant_guide:', `applicant_guide:\n  purpose: ${purpose}`);
     const upload = (markdown) => uploadControl.setInputFiles({
       name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown),
     });
@@ -136,6 +137,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
     assert.equal(await applicant.locator('[name="staff_note"]').count(), 0);
     await applicant.locator('#response-next').click();
     const review = applicant.locator('#review-panel');
+    await review.locator('#review-purpose').getByText(purpose, { exact: true }).waitFor();
     await review.locator('dd').filter({ hasText: '試験 花子' }).waitFor();
     assert.equal(await review.locator('#review-organizer-code').textContent(), code);
     assert.equal(await review.locator('#review-organizer-code').isVisible(), true);

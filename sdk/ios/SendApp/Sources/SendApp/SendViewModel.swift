@@ -414,14 +414,15 @@ public final class SendViewModel: ObservableObject {
                 case let .text(text):
                     if item.payload.kind == CredentialPayloadCodec.kindSelectiveDisclosure {
                         let decoded = CredentialPayloadCodec.decodeSelectiveDisclosure(text)
+                        let includesNumber = decoded.claims.keys.contains(where: CredentialPayloadCodec.isSensitiveClaimKey)
                         msg = ThreadMessage(
                             id: item.envelopeId,
                             peerId: peerKeyHash,
                             direction: "in",
                             kind: CredentialPayloadCodec.kindSelectiveDisclosure,
-                            rawPayloadJson: text,
-                            disclosedClaims: decoded.claims,
-                            disclosureSource: decoded.source,
+                            rawPayloadJson: includesNumber ? nil : text,
+                            disclosedClaims: includesNumber ? [:] : decoded.claims,
+                            disclosureSource: includesNumber ? "個人番号の提出記録" : decoded.source,
                             timestampMs: tsMs
                         )
                     } else {
@@ -576,6 +577,11 @@ public final class SendViewModel: ObservableObject {
             return
         }
         await runTask("OS Wallet から証明書を提示中…") {
+            let encodedRequest = try JSONEncoder().encode(request)
+            guard !CredentialPayloadCodec.parseOid4vpRequest(String(decoding: encodedRequest, as: UTF8.self))
+                .requestsIndividualNumber else {
+                throw SendClientError.encodingError("個人番号を受領できる法定手続の確認が必要です。")
+            }
             let response = try await self.credentialPresenter.presentCredential(request: request)
             let senderKeyHash = try keyHashFromDidStr(did: replyToSenderDid)
             let res = try await self.makeClient().sendOid4vpResponse(
@@ -606,6 +612,32 @@ public final class SendViewModel: ObservableObject {
     ) async {
         guard let identity, !selectedClaims.isEmpty else { return }
         await runTask("選択項目をE2EE送信中…") {
+            let request: ThreadMessage?
+            if let requestEnvelopeId {
+                guard let activeRequest = self.messagesList.first(where: {
+                    $0.id == requestEnvelopeId && $0.peerId == peerId && $0.direction == "in" &&
+                        $0.kind == "oid4vp.request" && !$0.fulfilled
+                }) else {
+                    throw SendClientError.encodingError("この相手からの有効な提示依頼が見つかりません。")
+                }
+                request = activeRequest
+            } else {
+                request = nil
+            }
+            let parsed = CredentialPayloadCodec.parseOid4vpRequest(request?.rawPayloadJson)
+            guard !parsed.requestsIndividualNumber,
+                  !selectedClaims.keys.contains(where: CredentialPayloadCodec.isSensitiveClaimKey) else {
+                throw SendClientError.encodingError("個人番号を受領できる法定手続の確認が必要です。")
+            }
+            let isMyNumber = documentKind == String(describing: PhysicalCardKind.myNumberCard)
+            if parsed.docType == CredentialPayloadCodec.myNumberDocType, !isMyNumber {
+                throw SendClientError.encodingError("依頼された書類を選択してください。")
+            }
+            let permitted = isMyNumber ? CredentialPayloadCodec.myNumberDisclosureKeys(parsed) :
+                CredentialPayloadCodec.ordinaryClaimKeys
+            guard permitted.isSuperset(of: selectedClaims.keys) else {
+                throw SendClientError.encodingError("提示依頼で許可された項目を選択してください。")
+            }
             let jsonText = try CredentialPayloadCodec.encodeSelectiveDisclosure(
                 source: sourceLabel,
                 documentKind: documentKind,
@@ -667,16 +699,10 @@ public final class SendViewModel: ObservableObject {
     }
 
     public func saveScannedCard(
-        _ cardData: PhysicalCardData,
-        userAttestedUnavailable: Bool,
-        forIndividualNumberSubmission: Bool
+        _ cardData: PhysicalCardData
     ) async {
         await runTask("証明書を暗号化保存中…") {
-            try await self.walletStore.saveCard(
-                cardData,
-                userAttestedCardSubstituteUnavailable: userAttestedUnavailable,
-                forIndividualNumberSubmission: forIndividualNumberSubmission
-            )
+            try await self.walletStore.saveCard(cardData)
             let loaded = try await self.walletStore.loadCards()
             self.unlockedProfiles = loaded.profiles
             self.persistNonPiiWalletIndex(from: loaded.profiles)

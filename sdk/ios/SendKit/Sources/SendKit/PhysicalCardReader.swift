@@ -36,6 +36,21 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             licencePin2: licencePin2,
             includeIndividualNumber: includeIndividualNumber,
             myNumberInputPin: myNumberInputPin,
+            forPersonalWallet: false,
+            collectPassportEvidence: false
+        )
+    }
+
+    /// Reads a personal wallet copy using the four-digit input-support PIN.
+    public func readMyNumberForWallet(inputPin: String) async throws -> PhysicalCardData {
+        try await readInternal(
+            kind: .myNumberCard,
+            accessCode: inputPin,
+            includePortrait: true,
+            licencePin2: nil,
+            includeIndividualNumber: true,
+            myNumberInputPin: nil,
+            forPersonalWallet: true,
             collectPassportEvidence: false
         )
     }
@@ -48,6 +63,7 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             licencePin2: nil,
             includeIndividualNumber: false,
             myNumberInputPin: nil,
+            forPersonalWallet: false,
             collectPassportEvidence: true
         )
     }
@@ -73,6 +89,7 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
         licencePin2: String?,
         includeIndividualNumber: Bool,
         myNumberInputPin: String?,
+        forPersonalWallet: Bool,
         collectPassportEvidence: Bool
     ) async throws -> PhysicalCardData {
         guard kind.acceptsAccessCode(
@@ -80,7 +97,8 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             includePortrait: includePortrait,
             licencePin2: licencePin2,
             includeIndividualNumber: includeIndividualNumber,
-            myNumberInputPin: myNumberInputPin
+            myNumberInputPin: myNumberInputPin,
+            forPersonalWallet: forPersonalWallet
         ) else {
             throw PhysicalCardReadError(reason: .invalidAccessCode)
         }
@@ -101,6 +119,7 @@ public final class PhysicalCardReader: NSObject, @unchecked Sendable {
             licencePin2: licencePin2,
             includeIndividualNumber: includeIndividualNumber,
             myNumberInputPin: myNumberInputPin,
+            forPersonalWallet: forPersonalWallet,
             collectPassportEvidence: collectPassportEvidence
         )
         return try await sessionBridge.run()
@@ -159,6 +178,7 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
     private let licencePin2: String?
     private let includeIndividualNumber: Bool
     private let myNumberInputPin: String?
+    private let forPersonalWallet: Bool
     private let collectPassportEvidence: Bool
 
     private let lock = NSLock()
@@ -174,6 +194,7 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
         licencePin2: String?,
         includeIndividualNumber: Bool,
         myNumberInputPin: String?,
+        forPersonalWallet: Bool,
         collectPassportEvidence: Bool
     ) {
         self.kind = kind
@@ -182,6 +203,7 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
         self.licencePin2 = licencePin2
         self.includeIndividualNumber = includeIndividualNumber
         self.myNumberInputPin = myNumberInputPin
+        self.forPersonalWallet = forPersonalWallet
         self.collectPassportEvidence = collectPassportEvidence
     }
 
@@ -264,8 +286,12 @@ private final class CoreNfcIso7816Session: NSObject, NFCTagReaderSessionDelegate
                             includePortrait: self.includePortrait,
                             licencePin2: self.licencePin2,
                             includeIndividualNumber: self.includeIndividualNumber,
-                            myNumberInputPin: self.myNumberInputPin
+                            myNumberInputPin: self.myNumberInputPin,
+                            forPersonalWallet: self.forPersonalWallet
                         ).attributes
+                    }
+                    if self.forPersonalWallet, result.portraitData?.isEmpty != false {
+                        throw PhysicalCardReadError(reason: .invalidCardData)
                     }
                     session.alertMessage = "Card read complete."
                     self.finish(with: .success(result))
