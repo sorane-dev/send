@@ -41,7 +41,11 @@ pub const COSE_ALG_ML_DSA_87: i64 = -50;
 pub const COSE_ALG_A256GCM: i64 = 3;
 pub const COSE_ALG_ECDH_ES_HKDF_256: i64 = -29;
 pub const COSE_ALG_XWING: i64 = -65537;
+pub const COSE_ALG_SLH_DSA_SHA2_128F: i64 = -65538;
 pub const COSE_ALG_ML_KEM_1024: i64 = -65542;
+pub const COSE_ALG_SLH_DSA_SHAKE_128F: i64 = -65543;
+pub const COSE_ALG_SLH_DSA_SHA2_256F: i64 = -65544;
+pub const COSE_ALG_SLH_DSA_SHAKE_256F: i64 = -65545;
 
 // IETF draft-connolly-cfrg-xwing-kem §5.2 domain separation label: `\.//^\` (0x5c2e2f2f5e5c)
 const XWING_LABEL: &[u8; 6] = b"\\.//^\\";
@@ -1137,7 +1141,10 @@ fn signing_alg_name_from_cose_alg(alg: i64) -> Option<&'static str> {
         COSE_ALG_ES256 => Some("ES256"),
         COSE_ALG_ML_DSA_65 => Some("ML-DSA-65"),
         COSE_ALG_ML_DSA_87 => Some("ML-DSA-87"),
-        -65538 => Some("SLH-DSA-SHA2-128f"),
+        COSE_ALG_SLH_DSA_SHA2_128F => Some("SLH-DSA-SHA2-128f"),
+        COSE_ALG_SLH_DSA_SHAKE_128F => Some("SLH-DSA-SHAKE-128f"),
+        COSE_ALG_SLH_DSA_SHA2_256F => Some("SLH-DSA-SHA2-256f"),
+        COSE_ALG_SLH_DSA_SHAKE_256F => Some("SLH-DSA-SHAKE-256f"),
         -65539 => Some("FN-DSA-512"),
         _ => None,
     }

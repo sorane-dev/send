@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:3f651e1b-d89e-5311-b189-ea0857b6f5ec",
+  "serialNumber": "urn:uuid:eed77cff-f45a-5a47-ae33-65c2161c0d49",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -1711,6 +1711,209 @@
     },
     {
       "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:slh-dsa-sha2-256f",
+      "name": "SLH-DSA-SHA2-256f",
+      "description": "NIST FIPS 205 Category 5 Stateless Hash-Based Digital Signature Algorithm (SHA-256/SHA-512, COSE alg -65544). Non-lattice Cat. 5 backup and release artifact signing.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.25",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "SHA2-256f",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_SLH_DSA_SHA2_256F"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_SLH_DSA_SHA2_256F"
+          },
+          {
+            "location": "protocol/vendor/slh-dsa.mjs",
+            "symbol": "slh_dsa_sha2_256f"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "SlhDsaSha2_256fKeyPair"
+          },
+          {
+            "location": "scripts/release-pqc-sign.mjs",
+            "symbol": "slh_dsa_sha2_256f"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65544"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-205"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:slh-dsa-shake-128f",
+      "name": "SLH-DSA-SHAKE-128f",
+      "description": "NIST FIPS 205 Stateless Hash-Based Digital Signature Algorithm (SHAKE256, SHA-2-free, COSE alg -65543).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.27",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "SHAKE-128f",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 1
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_SLH_DSA_SHAKE_128F"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_SLH_DSA_SHAKE_128F"
+          },
+          {
+            "location": "protocol/vendor/slh-dsa.mjs",
+            "symbol": "slh_dsa_shake_128f"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "SlhDsaShake128fKeyPair"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65543"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-205"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto:alg:slh-dsa-shake-256f",
+      "name": "SLH-DSA-SHAKE-256f",
+      "description": "NIST FIPS 205 Category 5 SHA-2-free Stateless Hash-Based Digital Signature Algorithm (SHAKE256, COSE alg -65545). Non-lattice Cat. 5 backup and release artifact signing.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "oid": "2.16.840.1.101.3.4.3.31",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "SHAKE-256f",
+          "executionEnvironment": "software-plain-ram",
+          "implementationPlatform": "generic",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "protocol/delivery-verify.ts",
+            "symbol": "SIGNING_ALG_SLH_DSA_SHAKE_256F"
+          },
+          {
+            "location": "protocol/delivery-envelope.ts",
+            "symbol": "COSE_ALG_SLH_DSA_SHAKE_256F"
+          },
+          {
+            "location": "protocol/vendor/slh-dsa.mjs",
+            "symbol": "slh_dsa_shake_256f"
+          },
+          {
+            "location": "crates/send-crypto/src/agility.rs",
+            "symbol": "SlhDsaShake256fKeyPair"
+          },
+          {
+            "location": "scripts/release-pqc-sign.mjs",
+            "symbol": "slh_dsa_shake_256f"
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "send:cose-alg",
+          "value": "-65545"
+        },
+        {
+          "name": "send:standard",
+          "value": "FIPS-205"
+        },
+        {
+          "name": "send:pqc-category",
+          "value": "pqc-signature"
+        },
+        {
+          "name": "send:agility-scope",
+          "value": "protocol-agile"
+        },
+        {
+          "name": "send:rust-parity",
+          "value": "primitive-verified"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
       "bom-ref": "crypto:alg:x-wing",
       "name": "X-Wing (ML-KEM-768 + X25519 + SHA3-256)",
       "description": "Post-quantum hybrid Key Encapsulation Mechanism combining ML-KEM-768 and X25519 via SHA3-256 combiner (COSE alg -65537). Exclusive recipient wrapping enforces Harvest-Now-Decrypt-Later (HNDL) protection.",
@@ -2679,7 +2882,7 @@
       "bom-ref": "vendor:noble-slh-dsa",
       "group": "noble",
       "name": "noble-post-quantum-slh-dsa-bundle",
-      "version": "vendored-sha256-6c431f863b4e",
+      "version": "vendored-sha256-01cd4dfc62ff",
       "description": "Vendored ESM bundle of @noble/post-quantum SLH-DSA-SHA2-128f (FIPS 205)",
       "author": "Paul Miller (paulmillr.com)",
       "scope": "required",
@@ -2691,7 +2894,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "6c431f863b4eb2c6073331eca2c533733351059d35243e29623d5edbba04b94a"
+          "content": "01cd4dfc62fff012eb7317d42401c6312d2bfde81cd7f1a84953c7c8aba6920f"
         }
       ],
       "externalReferences": [
@@ -2981,7 +3184,10 @@
     {
       "ref": "vendor:noble-slh-dsa",
       "provides": [
-        "crypto:alg:slh-dsa-sha2-128f"
+        "crypto:alg:slh-dsa-sha2-128f",
+        "crypto:alg:slh-dsa-sha2-256f",
+        "crypto:alg:slh-dsa-shake-128f",
+        "crypto:alg:slh-dsa-shake-256f"
       ]
     },
     {

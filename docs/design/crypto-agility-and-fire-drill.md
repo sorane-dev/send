@@ -119,7 +119,9 @@ To preserve full visibility into draft-standard vs. finalized-standard agility b
 | **ML-DSA-65** (`-49`) | FIPS 204 / RFC 9964 (Cat. 3) | Yes | Yes | — | **Byte-identical (TS ↔ Rust, 32B seed keygen, COSE, receipts, relay)** | `ml-dsa.test.mjs`, `cnsa2-pqc.test.mjs`, `cose.rs` |
 | **ML-DSA-87** (`-50`) | FIPS 204 / RFC 9964 / **CNSA 2.0** (Cat. 5) | Yes | Yes | — | **Byte-identical (TS ↔ Rust, 32B seed keygen, COSE, receipts, relay)** | `cnsa2-pqc.test.mjs`, `cose.rs`, `receipt.rs` |
 | **SLH-DSA-SHA2-128f** (`-65538`) | FIPS 205 (Final) | Yes | Yes | — | **Byte-identical (TS ↔ Rust)** | `agility.rs` (`slh_dsa_sha2_and_shake_sign_verify_and_match_ts_keygen`) |
-| **SLH-DSA-SHAKE-128f** | FIPS 205 (Final) | — | Yes | — | Verified in Rust | `agility.rs` |
+| **SLH-DSA-SHAKE-128f** (`-65543`) | FIPS 205 (Final) | Yes | Yes | — | Parity in TS & Rust | `delivery-verify.ts`, `agility.rs` |
+| **SLH-DSA-SHA2-256f** (`-65544`) | FIPS 205 (Final, Cat. 5) | Yes | Yes | Policy | Non-lattice Cat. 5 backup + release signing | `delivery-verify.ts`, `agility.rs`, `release-pqc-sign.mjs` |
+| **SLH-DSA-SHAKE-256f** (`-65545`) | FIPS 205 (Final, Cat. 5) | Yes | Yes | Policy | SHA-2-free non-lattice Cat. 5 backup + release signing | `delivery-verify.ts`, `agility.rs`, `release-pqc-sign.mjs` |
 | **FN-DSA-512** (`-65539`) | **FIPS 206 (Draft)** | Yes *(Round 3)* | Yes *(FIPS 206 draft)* | — | **Divergent (3 gaps measured below)** | `agility.rs` (`fn_dsa_512_rust_roundtrip_and_draft_interop_gap_diagnostic`) |
 
 ### Measured FN-DSA-512 Draft Divergences (TS Round 3 vs. Rust `fn-dsa 0.4.0`)
@@ -144,3 +146,13 @@ Once NIST finalizes FIPS 206 and upstream TS/Rust libraries converge, the regres
 - `es256_verify_only_fire_drill`: `ecdsaP256 = verify-only` blocks new ES256 minting, selects `ML-DSA-65`, and keeps `KeySuccessionCert` verification intact.
 - `tagged_digest_alg_confusion_rejected`: Mismatched `TaggedDigest` algorithm tags are rejected even under byte equality.
 - `audit_chain_epoch_transition_valid` / `audit_chain_epoch_transition_tamper_evident`: Cross-epoch audit transitions validate cleanly and detect tampering across algorithm boundaries.
+
+---
+
+## 8. ONCD / NSA / CISA PQC Readiness Alignment (Dec. 2026 / PP-26-4956 / EO 14412)
+
+- **Post-Quantum Release Artifact Signing**: `.github/workflows/release.yml` produces CNSA 2.0 `SHA384SUMS.txt` and `SHA512SUMS.txt` alongside `SHA256SUMS.txt`, and `scripts/release-pqc-sign.mjs` signs and verifies detached PQC release bundles using `ML-DSA-87`, `SLH-DSA-SHA2-256f`, or `SLH-DSA-SHAKE-256f` when `RELEASE_PQC_SIGNING_KEY_JWK` is configured.
+- **Live Traffic Inventory & Readiness API**: Both Worker/TS (`worker/delivery-relay.ts`) and Rust (`crates/send-relay-bin/src/router.rs`) record live manifest cryptographic usage and expose `GET /internal/admin/crypto-readiness` (Bearer admin auth), reporting `active_policy`, `telemetry`, `quantum_vulnerable_observations`, and `external_standard_dependencies` (WebAuthn Passkey P-256 and WebPKI transport certificates).
+- **TLS 1.3 + Hybrid PQC Key Exchange**: `send-relay-bin` enables `rustls` `prefer-post-quantum` (`X25519MLKEM768` highest priority) and enforces TLS 1.3-only for Valkey TLS connections.
+- **Non-Lattice Category 5 Backup**: Full TS/Rust support for `SLH-DSA-SHA2-256f` (`-65544`) and SHA-2-free `SLH-DSA-SHAKE-256f` (`-65545`) ensures a Category 5 hash-based fallback if structured-lattice assumptions ever weaken.
+- **Go SDK CNSA 2.0 Parity**: `interop/go/send` supports Go 1.24 stdlib `ML-KEM-1024` (`-65542`), `hkdf-sha384` / `hkdf-sha512`, and `SHA-384` / `SHA-512` (`ComputeHash`).

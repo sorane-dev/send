@@ -6761,3 +6761,82 @@ async fn delegated_live_scope_reintersection_auth_session_and_threads_errors() {
 
     ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
 }
+
+#[tokio::test]
+async fn admin_crypto_readiness_tracks_live_manifest_telemetry_and_external_deps() {
+    let dir = std::env::temp_dir().join(format!(
+        "send-crypto-readiness-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = Arc::new(SqliteRelayStore::open(&dir).unwrap());
+    let state = AppState {
+        store,
+        stream_hub: StreamHub::new(),
+        relay_key: Arc::new(SigningKeyPair::generate_es256().unwrap()),
+        s3_presign: None,
+        max_blob_bytes_per_key: 16 * 1024 * 1024,
+        relay_public_url: "https://relay.example.test".into(),
+        blind_read_token: None,
+        notification_hosts: HashSet::new(),
+    };
+    let opts = RouterOptions {
+        admin_auth_token: Some("rust-admin-secret".into()),
+        ..Default::default()
+    };
+    let app = build_router_with_options(state, opts);
+
+    // 1. Unauthorized without bearer token
+    let (st_unauth, _) = call_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/internal/admin/crypto-readiness")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // 2. Publish a classical ES256 + X-Wing manifest
+    let classical_root = Es256SigningKeyPair::generate().unwrap();
+    let classical_manifest = make_signed_manifest(&classical_root, 1, vec![], None, None);
+    let classical_kh = key_hash_from_did(&classical_root.did).unwrap();
+    let (st_put, _) = call_json(
+        &app,
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/delivery/v1/manifests/{classical_kh}"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&classical_manifest).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_put, StatusCode::OK);
+
+    // 3. Query /internal/admin/crypto-readiness
+    let (st_ok, body) = call_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/internal/admin/crypto-readiness")
+            .header("authorization", "Bearer rust-admin-secret")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["telemetry"]["by_category"]["signing"]["ES256"], 1);
+    assert_eq!(body["quantum_vulnerable_observations"], 1);
+    assert!(
+        body["external_standard_dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "webauthn-passkey-p256")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -18,6 +18,7 @@ const (
 	AuditSchemaV1        = "sorane.delivery.audit.v1"
 	VCContextV2          = "https://www.w3.org/ns/credentials/v2"
 	ProofTypeCOSESign1   = "CoseSign1Proof2024"
+	AlgMLKEM1024         = "ML-KEM-1024"
 	AlgXWing             = "X-Wing"
 	AlgECDHESHKDF256     = "ECDH-ES+HKDF-256"
 	AlgES256             = "ES256"
@@ -28,6 +29,7 @@ const (
 	COSEAlgA256GCM       = 3
 	COSEAlgECDHESHKDF256 = -29
 	COSEAlgXWing         = -65537
+	COSEAlgMLKEM1024     = -65542
 )
 
 var (
@@ -97,6 +99,24 @@ func (j PublicJWK) CanonicalJSON() ([]byte, error) {
 			Kty: "EC",
 			X:   j.X,
 			Y:   j.Y,
+		})
+	case j.Kty == "AKP" && j.Alg == AlgMLKEM1024:
+		if j.Pub == "" {
+			return nil, fmt.Errorf("%w: ML-KEM-1024 missing pub", ErrInvalidJWK)
+		}
+		pubBytes, err := b64url.DecodeString(j.Pub)
+		if err != nil || len(pubBytes) != 1568 {
+			return nil, fmt.Errorf("%w: ML-KEM-1024 pub must be 1568 bytes", ErrInvalidJWK)
+		}
+		type canonicalAKP struct {
+			Alg string `json:"alg"`
+			Kty string `json:"kty"`
+			Pub string `json:"pub"`
+		}
+		return marshalJSONNoEscape(canonicalAKP{
+			Alg: AlgMLKEM1024,
+			Kty: "AKP",
+			Pub: j.Pub,
 		})
 	case j.Kty == "AKP" && j.Alg == AlgXWing:
 		if j.Pub == "" {
@@ -296,7 +316,7 @@ func CanonicalManifestPayloadBytes(m *EndpointManifest) ([]byte, error) {
 			return nil, fmt.Errorf("send: manifest encryption key %q missing publicKeyJwk", k.ID)
 		}
 		var jwkBytes json.RawMessage
-		if k.Alg == AlgXWing || k.Alg == AlgECDHESHKDF256 {
+		if k.Alg == AlgMLKEM1024 || k.Alg == AlgXWing || k.Alg == AlgECDHESHKDF256 {
 			var parsed PublicJWK
 			if err := json.Unmarshal(k.PublicKeyJWK, &parsed); err != nil {
 				return nil, fmt.Errorf("send: invalid publicKeyJwk for %q: %w", k.ID, err)

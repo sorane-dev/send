@@ -153,13 +153,16 @@ export async function grantAgentDelegationInManifest(params: {
   } else if (
     agentPubJwk.kty === 'AKP'
     && (rawAlg === 'ML-DSA-65'
+      || rawAlg === 'ML-DSA-87'
       || rawAlg === 'FN-DSA-512'
       || rawAlg === 'SLH-DSA-SHA2-128f'
-      || rawAlg === 'SLH-DSA-SHAKE-128f')
+      || rawAlg === 'SLH-DSA-SHAKE-128f'
+      || rawAlg === 'SLH-DSA-SHA2-256f'
+      || rawAlg === 'SLH-DSA-SHAKE-256f')
   ) {
     agentAlg = rawAlg;
   } else {
-    throw new Error('未対応の署名鍵アルゴリズムのエージェント DID です (ES256 / ML-DSA-65 / FN-DSA-512 / SLH-DSA に対応)');
+    throw new Error('未対応の署名鍵アルゴリズムのエージェント DID です (ES256 / ML-DSA-65 / ML-DSA-87 / FN-DSA-512 / SLH-DSA に対応)');
   }
 
   const nowMs = params.nowMs ?? Date.now();

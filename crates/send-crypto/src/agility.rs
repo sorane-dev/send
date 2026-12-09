@@ -23,8 +23,8 @@ use hkdf::Hkdf;
 use sha2::{Digest as Sha2Digest, Sha256, Sha384, Sha512};
 use sha3::Sha3_256;
 use slh_dsa::{
-    Sha2_128f, Shake128f, Signature as SlhSignature, SigningKey as SlhSigningKey,
-    VerifyingKey as SlhVerifyingKey,
+    Sha2_128f, Sha2_256f, Shake128f, Shake256f, Signature as SlhSignature,
+    SigningKey as SlhSigningKey, VerifyingKey as SlhVerifyingKey,
     signature::{Keypair, Signer, Verifier},
 };
 use thiserror::Error;
@@ -324,6 +324,8 @@ pub fn algorithm_families_and_level(alg: &str) -> (&'static [CryptoFamily], u8) 
         "FN-DSA-512" => (&[CryptoFamily::FnDsa, CryptoFamily::Sha3], 1),
         "SLH-DSA-SHA2-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha2], 1),
         "SLH-DSA-SHAKE-128f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha3], 1),
+        "SLH-DSA-SHA2-256f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha2], 5),
+        "SLH-DSA-SHAKE-256f" => (&[CryptoFamily::SlhDsa, CryptoFamily::Sha3], 5),
         "ML-KEM-1024" => (&[CryptoFamily::MlKem, CryptoFamily::Sha3], 5),
         "X-Wing" => (
             &[
@@ -1243,6 +1245,118 @@ impl SlhDsaShake128fKeyPair {
     }
 }
 
+/// FIPS 205 SLH-DSA-SHA2-256f (NIST Category 5 non-lattice hash-based backup, COSE alg -65544).
+pub struct SlhDsaSha2_256fKeyPair {
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+impl SlhDsaSha2_256fKeyPair {
+    pub fn from_seed_bytes(sk_bytes: &[u8]) -> Result<Self, AgilityError> {
+        let sk = SlhSigningKey::<Sha2_256f>::try_from(sk_bytes).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHA2-256f sk: {e}"))
+        })?;
+        let vk = sk.verifying_key();
+        Ok(Self {
+            public_key: vk.to_bytes().to_vec(),
+            secret_key: sk.to_bytes().to_vec(),
+        })
+    }
+
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 96];
+        getrandom::fill(&mut seed).expect("OS randomness unavailable");
+        let sk = SlhSigningKey::<Sha2_256f>::slh_keygen_internal(
+            &seed[0..32],
+            &seed[32..64],
+            &seed[64..96],
+        );
+        let vk = sk.verifying_key();
+        Self {
+            public_key: vk.to_bytes().to_vec(),
+            secret_key: sk.to_bytes().to_vec(),
+        }
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, AgilityError> {
+        let sk = SlhSigningKey::<Sha2_256f>::try_from(self.secret_key.as_slice()).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHA2-256f sk: {e}"))
+        })?;
+        let sig: SlhSignature<Sha2_256f> = sk.sign(message);
+        Ok(sig.to_bytes().to_vec())
+    }
+
+    pub fn verify(
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, AgilityError> {
+        let vk = SlhVerifyingKey::<Sha2_256f>::try_from(public_key).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHA2-256f pk: {e}"))
+        })?;
+        let sig = SlhSignature::<Sha2_256f>::try_from(signature).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHA2-256f sig: {e}"))
+        })?;
+        Ok(vk.verify(message, &sig).is_ok())
+    }
+}
+
+/// FIPS 205 SLH-DSA-SHAKE-256f (NIST Category 5 SHA-2-free non-lattice backup, COSE alg -65545).
+pub struct SlhDsaShake256fKeyPair {
+    pub public_key: Vec<u8>,
+    pub secret_key: Vec<u8>,
+}
+
+impl SlhDsaShake256fKeyPair {
+    pub fn from_seed_bytes(sk_bytes: &[u8]) -> Result<Self, AgilityError> {
+        let sk = SlhSigningKey::<Shake256f>::try_from(sk_bytes).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHAKE-256f sk: {e}"))
+        })?;
+        let vk = sk.verifying_key();
+        Ok(Self {
+            public_key: vk.to_bytes().to_vec(),
+            secret_key: sk.to_bytes().to_vec(),
+        })
+    }
+
+    pub fn generate() -> Self {
+        let mut seed = [0u8; 96];
+        getrandom::fill(&mut seed).expect("OS randomness unavailable");
+        let sk = SlhSigningKey::<Shake256f>::slh_keygen_internal(
+            &seed[0..32],
+            &seed[32..64],
+            &seed[64..96],
+        );
+        let vk = sk.verifying_key();
+        Self {
+            public_key: vk.to_bytes().to_vec(),
+            secret_key: sk.to_bytes().to_vec(),
+        }
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, AgilityError> {
+        let sk = SlhSigningKey::<Shake256f>::try_from(self.secret_key.as_slice()).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHAKE-256f sk: {e}"))
+        })?;
+        let sig: SlhSignature<Shake256f> = sk.sign(message);
+        Ok(sig.to_bytes().to_vec())
+    }
+
+    pub fn verify(
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<bool, AgilityError> {
+        let vk = SlhVerifyingKey::<Shake256f>::try_from(public_key).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHAKE-256f pk: {e}"))
+        })?;
+        let sig = SlhSignature::<Shake256f>::try_from(signature).map_err(|e| {
+            AgilityError::SignatureFailed(format!("invalid SLH-DSA-SHAKE-256f sig: {e}"))
+        })?;
+        Ok(vk.verify(message, &sig).is_ok())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,5 +1541,32 @@ mod tests {
         assert_ne!(k384, k512);
         assert_eq!(KdfAlg::from_cose_kdf_id(4), Some(KdfAlg::HkdfSha384));
         assert_eq!(KdfAlg::from_cose_kdf_id(5), Some(KdfAlg::HkdfSha512));
+    }
+
+    #[test]
+    fn slh_dsa_cat5_sha2_and_shake_roundtrip_and_policy_floor() {
+        let msg = b"sorane-nsa-non-lattice-cat5-backup";
+        let kp_sha2 = SlhDsaSha2_256fKeyPair::generate();
+        assert_eq!(kp_sha2.public_key.len(), 64);
+        assert_eq!(kp_sha2.secret_key.len(), 128);
+        let sig_sha2 = kp_sha2.sign(msg).unwrap();
+        assert!(SlhDsaSha2_256fKeyPair::verify(&kp_sha2.public_key, msg, &sig_sha2).unwrap());
+        assert!(!SlhDsaSha2_256fKeyPair::verify(&kp_sha2.public_key, b"tampered", &sig_sha2).unwrap());
+
+        let kp_shake = SlhDsaShake256fKeyPair::generate();
+        assert_eq!(kp_shake.public_key.len(), 64);
+        assert_eq!(kp_shake.secret_key.len(), 128);
+        let sig_shake = kp_shake.sign(msg).unwrap();
+        assert!(SlhDsaShake256fKeyPair::verify(&kp_shake.public_key, msg, &sig_shake).unwrap());
+        assert!(!SlhDsaShake256fKeyPair::verify(&kp_shake.public_key, b"tampered", &sig_shake).unwrap());
+
+        let mut cat5 = AgilityPolicy::default();
+        cat5.min_quantum_security_level = 5;
+        assert!(cat5.effective_algorithm_state("SLH-DSA-SHA2-256f").can_mint());
+        assert!(cat5.effective_algorithm_state("SLH-DSA-SHAKE-256f").can_mint());
+        assert_eq!(
+            cat5.effective_algorithm_state("SLH-DSA-SHA2-128f"),
+            LifecycleState::Denied
+        );
     }
 }

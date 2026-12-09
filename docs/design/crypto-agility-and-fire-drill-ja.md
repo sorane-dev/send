@@ -161,3 +161,13 @@ NIST FIPS 206 の最終標準化および `@noble/post-quantum`・`fn-dsa` の�
 - **`es256_verify_only_fire_drill`**: `ecdsaP256 = verify-only` 時に新規 ES256 署名を遮断しつつ、`ML-DSA-65` への切替と `KeySuccessionCert` 検証を両立する。
 - **`tagged_digest_alg_confusion_rejected`**: `TaggedDigest` のアルゴリズムタグ不一致はバイト列一致時でも拒否される。
 - **`audit_chain_epoch_transition_valid` / `audit_chain_epoch_transition_tamper_evident`**: ハッシュエポック遷移リンクの成立性と改ざん検知を保証する。
+
+---
+
+## 8. ONCD / NSA / CISA PQC 推奨事項への対応（2026年12月・PP-26-4956・EO 14412）
+
+- **リリース配布物の耐量子署名**: `.github/workflows/release.yml` で CNSA 2.0 準拠の `SHA384SUMS.txt`・`SHA512SUMS.txt` を生成し、`RELEASE_PQC_SIGNING_KEY_JWK` 設定時に `scripts/release-pqc-sign.mjs` が `ML-DSA-87` / `SLH-DSA-SHA2-256f` / `SLH-DSA-SHAKE-256f` によるデタッチド PQC 署名を生成・検証する。
+- **実トラフィック観測とレディネス API**: Worker/TS（`worker/delivery-relay.ts`）と Rust（`crates/send-relay-bin/src/router.rs`）の双方で実マニフェストの暗号利用を観測し、`GET /internal/admin/crypto-readiness`（Bearer 管理者認証）から `active_policy`・`telemetry`・`quantum_vulnerable_observations`・`external_standard_dependencies`（WebAuthn Passkey P-256 / WebPKI 証明書）を取得できる。
+- **TLS 1.3 ＋ 耐量子ハイブリッド鍵交換**: `send-relay-bin` で `rustls` の `prefer-post-quantum` を有効化して `X25519MLKEM768` を最優先とし、Valkey TLS 接続を TLS 1.3-only に強制する。
+- **非格子 Category 5 バックアップ**: `SLH-DSA-SHA2-256f`（`-65544`）および SHA-2 非依存の `SLH-DSA-SHAKE-256f`（`-65545`）を TS / Rust 双方に実装し、格子暗号の仮定が弱体化した場合も Cat. 5 強度を維持したままフェイルオーバー可能とした。
+- **Go SDK の CNSA 2.0 パリティ**: `interop/go/send` に Go 1.24 標準ライブラリ `crypto/mlkem` ベースの `ML-KEM-1024`（`-65542`）、`hkdf-sha384` / `hkdf-sha512`、`SHA-384` / `SHA-512`（`ComputeHash`）を追加した。

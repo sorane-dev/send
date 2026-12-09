@@ -10,6 +10,7 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/sha3"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
@@ -123,6 +124,10 @@ func AlgorithmFamiliesAndLevel(alg string) ([]CryptoFamily, int) {
 		return []CryptoFamily{FamilySLHDSA, FamilySHA2}, 1
 	case "SLH-DSA-SHAKE-128f":
 		return []CryptoFamily{FamilySLHDSA, FamilySHA3}, 1
+	case "SLH-DSA-SHA2-256f":
+		return []CryptoFamily{FamilySLHDSA, FamilySHA2}, 5
+	case "SLH-DSA-SHAKE-256f":
+		return []CryptoFamily{FamilySLHDSA, FamilySHA3}, 5
 	case "ML-KEM-1024":
 		return []CryptoFamily{FamilyMLKEM, FamilySHA3}, 5
 	case "X-Wing":
@@ -225,7 +230,7 @@ func KMAC256(key, data []byte, outLen int, customization []byte) []byte {
 	return out
 }
 
-// DeriveKEKWithKDF derives a 32-byte KEK using hkdf-sha256, hkdf-sha3-256, or kmac256.
+// DeriveKEKWithKDF derives a 32-byte KEK using hkdf-sha256, hkdf-sha384, hkdf-sha512, hkdf-sha3-256, or kmac256.
 func DeriveKEKWithKDF(kdfAlg string, ikm, salt, info []byte) ([]byte, error) {
 	switch kdfAlg {
 	case "hkdf-sha256":
@@ -233,6 +238,16 @@ func DeriveKEKWithKDF(kdfAlg string, ikm, salt, info []byte) ([]byte, error) {
 			salt = make([]byte, 32)
 		}
 		return hkdf.Key(sha256.New, ikm, salt, string(info), 32)
+	case "hkdf-sha384":
+		if len(salt) == 0 {
+			salt = make([]byte, 32)
+		}
+		return hkdf.Key(sha512.New384, ikm, salt, string(info), 32)
+	case "hkdf-sha512":
+		if len(salt) == 0 {
+			salt = make([]byte, 32)
+		}
+		return hkdf.Key(sha512.New, ikm, salt, string(info), 32)
 	case "hkdf-sha3-256":
 		if len(salt) == 0 {
 			salt = make([]byte, 32)
@@ -245,6 +260,26 @@ func DeriveKEKWithKDF(kdfAlg string, ikm, salt, info []byte) ([]byte, error) {
 		return KMAC256(ikm, buf, 32, []byte("sorane.delivery.kdf.v3")), nil
 	default:
 		return nil, fmt.Errorf("unsupported KDF algorithm: %s", kdfAlg)
+	}
+}
+
+// ComputeHash computes a cryptographic digest using sha-256, sha-384, sha-512, or sha3-256.
+func ComputeHash(hashAlg string, data []byte) ([]byte, error) {
+	switch hashAlg {
+	case "sha-256":
+		sum := sha256.Sum256(data)
+		return sum[:], nil
+	case "sha-384":
+		sum := sha512.Sum384(data)
+		return sum[:], nil
+	case "sha-512":
+		sum := sha512.Sum512(data)
+		return sum[:], nil
+	case "sha3-256":
+		sum := sha3.Sum256(data)
+		return sum[:], nil
+	default:
+		return nil, fmt.Errorf("unsupported hash algorithm: %s", hashAlg)
 	}
 }
 

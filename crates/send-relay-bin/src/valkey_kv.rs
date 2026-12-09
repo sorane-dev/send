@@ -435,7 +435,7 @@ fn build_tls_connector(ca_cert_pem: Option<&str>) -> Result<TlsConnector, StoreE
     let cfg = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|e| StoreError::Internal(format!("Valkey TLS config error: {e}")))?
     .with_root_certificates(roots)
     .with_no_client_auth();
@@ -1324,5 +1324,19 @@ mod tests {
         let item = kv.get("tls", "_", 1000).await.unwrap().unwrap();
         assert_eq!(item.value, "encrypted");
         assert_eq!(item.rev, 1);
+    }
+
+    #[test]
+    fn rustls_prefers_x25519_mlkem768_hybrid_kx() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert!(
+            !provider.kx_groups.is_empty(),
+            "rustls provider must have key exchange groups"
+        );
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "X25519MLKEM768 hybrid PQC key exchange must be the highest-priority TLS 1.3 group"
+        );
     }
 }

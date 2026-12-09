@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -204,13 +205,59 @@ func VerifyES256(pub PublicJWK, msg, sig []byte) error {
 	return nil
 }
 
-// EncryptionKey holds a recipient encryption private key (X-Wing or ECDH-ES+HKDF-256 P-256).
+// EncryptionKey holds a recipient encryption private key (ML-KEM-1024, X-Wing, or ECDH-ES+HKDF-256 P-256).
 type EncryptionKey struct {
-	ID        string
-	Alg       string
-	PublicJWK PublicJWK
-	xwing     *XWingPrivateKey
-	p256      *ecdh.PrivateKey
+	ID            string
+	Alg           string
+	PublicJWK     PublicJWK
+	mlkem1024     *mlkem.DecapsulationKey1024
+	mlkem1024Seed [mlkem.SeedSize]byte
+	xwing         *XWingPrivateKey
+	p256          *ecdh.PrivateKey
+}
+
+// GenerateMLKEM1024EncryptionKey generates a fresh FIPS 203 ML-KEM-1024 (CNSA 2.0 Cat. 5) recipient encryption key.
+func GenerateMLKEM1024EncryptionKey(id string) (*EncryptionKey, error) {
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, fmt.Errorf("send: generate ML-KEM-1024 key: %w", err)
+	}
+	var seed [mlkem.SeedSize]byte
+	copy(seed[:], dk.Bytes())
+	return &EncryptionKey{
+		ID:  id,
+		Alg: AlgMLKEM1024,
+		PublicJWK: PublicJWK{
+			Kty: "AKP",
+			Alg: AlgMLKEM1024,
+			Pub: b64url.EncodeToString(dk.EncapsulationKey().Bytes()),
+			Kid: id,
+		},
+		mlkem1024:     dk,
+		mlkem1024Seed: seed,
+	}, nil
+}
+
+// MLKEM1024EncryptionKeyFromSeed restores an ML-KEM-1024 recipient encryption key from a 64-byte FIPS 203 seed (d || z).
+func MLKEM1024EncryptionKeyFromSeed(id string, seed []byte) (*EncryptionKey, error) {
+	dk, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		return nil, fmt.Errorf("send: invalid ML-KEM-1024 seed: %w", err)
+	}
+	var seedArr [mlkem.SeedSize]byte
+	copy(seedArr[:], seed)
+	return &EncryptionKey{
+		ID:  id,
+		Alg: AlgMLKEM1024,
+		PublicJWK: PublicJWK{
+			Kty: "AKP",
+			Alg: AlgMLKEM1024,
+			Pub: b64url.EncodeToString(dk.EncapsulationKey().Bytes()),
+			Kid: id,
+		},
+		mlkem1024:     dk,
+		mlkem1024Seed: seedArr,
+	}, nil
 }
 
 // GenerateXWingEncryptionKey generates a fresh X-Wing recipient encryption key.
@@ -282,6 +329,14 @@ func p256EncryptionKeyFromECDH(id string, priv *ecdh.PrivateKey) (*EncryptionKey
 // PrivateJWKMap returns the private JWK representation compatible with protocol/delivery-envelope.ts.
 func (k *EncryptionKey) PrivateJWKMap() map[string]any {
 	switch k.Alg {
+	case AlgMLKEM1024:
+		return map[string]any{
+			"kty":  "AKP",
+			"alg":  AlgMLKEM1024,
+			"pub":  k.PublicJWK.Pub,
+			"priv": b64url.EncodeToString(k.mlkem1024Seed[:]),
+			"kid":  k.ID,
+		}
 	case AlgXWing:
 		return map[string]any{
 			"kty":  "AKP",
@@ -304,7 +359,7 @@ func (k *EncryptionKey) PrivateJWKMap() map[string]any {
 	}
 }
 
-// EncryptionKeyFromJWK loads an X-Wing or P-256 encryption private key from a JWK map.
+// EncryptionKeyFromJWK loads an ML-KEM-1024, X-Wing, or P-256 encryption private key from a JWK map.
 func EncryptionKeyFromJWK(jwk map[string]any) (*EncryptionKey, error) {
 	kty, _ := jwk["kty"].(string)
 	kid, _ := jwk["kid"].(string)
@@ -315,14 +370,21 @@ func EncryptionKeyFromJWK(jwk map[string]any) (*EncryptionKey, error) {
 	case "AKP":
 		alg, _ := jwk["alg"].(string)
 		privStr, _ := jwk["priv"].(string)
-		if alg != AlgXWing || privStr == "" {
+		if privStr == "" {
 			return nil, ErrInvalidJWK
 		}
 		seed, err := b64url.DecodeString(privStr)
 		if err != nil {
 			return nil, ErrInvalidJWK
 		}
-		return XWingEncryptionKeyFromSeed(kid, seed)
+		switch alg {
+		case AlgMLKEM1024:
+			return MLKEM1024EncryptionKeyFromSeed(kid, seed)
+		case AlgXWing:
+			return XWingEncryptionKeyFromSeed(kid, seed)
+		default:
+			return nil, ErrInvalidJWK
+		}
 	case "EC":
 		crv, _ := jwk["crv"].(string)
 		dStr, _ := jwk["d"].(string)
@@ -742,6 +804,18 @@ func encapsulateForManifestKey(mk ManifestEncryptionKey) (algID int64, unprotect
 		return 0, nil, nil, fmt.Errorf("%w: %v", ErrInvalidJWK, err)
 	}
 	switch {
+	case mk.Alg == AlgMLKEM1024 && pub.Kty == "AKP" && pub.Alg == AlgMLKEM1024:
+		rawPub, err := b64url.DecodeString(pub.Pub)
+		if err != nil {
+			return 0, nil, nil, ErrInvalidJWK
+		}
+		ek, err := mlkem.NewEncapsulationKey1024(rawPub)
+		if err != nil {
+			return 0, nil, nil, fmt.Errorf("%w: mlkem1024: %v", ErrInvalidJWK, err)
+		}
+		ss, ct := ek.Encapsulate()
+		return COSEAlgMLKEM1024, ct, ss, nil
+
 	case mk.Alg == AlgXWing && pub.Kty == "AKP" && pub.Alg == AlgXWing:
 		rawPub, err := b64url.DecodeString(pub.Pub)
 		if err != nil {
@@ -794,6 +868,13 @@ func encapsulateForManifestKey(mk ManifestEncryptionKey) (algID int64, unprotect
 
 func decapsulateWithKey(priv *EncryptionKey, algID int64, keyHeader any) ([]byte, error) {
 	switch {
+	case priv.Alg == AlgMLKEM1024 && algID == COSEAlgMLKEM1024:
+		ct, ok := cborAsBytes(keyHeader)
+		if !ok || priv.mlkem1024 == nil {
+			return nil, ErrCryptoFailed
+		}
+		return priv.mlkem1024.Decapsulate(ct)
+
 	case priv.Alg == AlgXWing && algID == COSEAlgXWing:
 		ct, ok := cborAsBytes(keyHeader)
 		if !ok {
@@ -906,6 +987,10 @@ func kdfNameFromCOSEID(id int64) (string, bool) {
 		return "hkdf-sha3-256", true
 	case 3:
 		return "kmac256", true
+	case 4:
+		return "hkdf-sha384", true
+	case 5:
+		return "hkdf-sha512", true
 	default:
 		return "", false
 	}
@@ -919,6 +1004,10 @@ func coseIDFromKDFName(name string) (int64, bool) {
 		return 2, true
 	case "kmac256":
 		return 3, true
+	case "hkdf-sha384":
+		return 4, true
+	case "hkdf-sha512":
+		return 5, true
 	default:
 		return 0, false
 	}
@@ -1082,7 +1171,7 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 
 	// Select only the strongest supported algorithm among active (non-retiring) keys.
 	// Never co-wrap classical P-256 alongside X-Wing (HNDL protection).
-	var xwingKeys, p256Keys []ManifestEncryptionKey
+	var mlkem1024Keys, xwingKeys, p256Keys []ManifestEncryptionKey
 	for _, k := range req.RecipientManifest.EncryptionKeys {
 		if k.Status == "retiring" {
 			continue
@@ -1091,13 +1180,15 @@ func SealDeliveryEnvelope(req SealEnvelopeRequest) (*SealedEnvelope, error) {
 			continue
 		}
 		switch k.Alg {
+		case AlgMLKEM1024:
+			mlkem1024Keys = append(mlkem1024Keys, k)
 		case AlgXWing:
 			xwingKeys = append(xwingKeys, k)
 		case AlgECDHESHKDF256:
 			p256Keys = append(p256Keys, k)
 		}
 	}
-	targetKeys := xwingKeys
+	targetKeys := append(mlkem1024Keys, xwingKeys...)
 	if len(targetKeys) == 0 {
 		if p := req.RecipientManifest.SubmissionPolicy; p != nil && p.RequirePQCEncryption != nil && *p.RequirePQCEncryption {
 			return nil, fmt.Errorf("%w: pqc_encryption_required", ErrUnsupportedAlg)
@@ -1279,7 +1370,7 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 			header, _ := cborAsMap(value)
 			algorithm, _ := cborMapGetInt(header, 1)
 			algID, _ := cborAsInt64(algorithm)
-			if algID != COSEAlgXWing {
+			if algID != COSEAlgXWing && algID != COSEAlgMLKEM1024 {
 				return nil, fmt.Errorf("%w: pqc_encryption_required", ErrUnsupportedAlg)
 			}
 		}
@@ -1406,6 +1497,8 @@ func OpenDeliveryEnvelope(coseBytes []byte, opts OpenEnvelopeOptions) (*OpenedEn
 		if opts.AgilityPolicy != nil {
 			kemName := ""
 			switch rAlg {
+			case COSEAlgMLKEM1024:
+				kemName = AlgMLKEM1024
 			case COSEAlgXWing:
 				kemName = AlgXWing
 			case COSEAlgECDHESHKDF256:

@@ -11,3 +11,6 @@ export interface SignerAlgorithm {
 }
 
 export declare const slh_dsa_sha2_128f: SignerAlgorithm;
+export declare const slh_dsa_shake_128f: SignerAlgorithm;
+export declare const slh_dsa_sha2_256f: SignerAlgorithm;
+export declare const slh_dsa_shake_256f: SignerAlgorithm;
