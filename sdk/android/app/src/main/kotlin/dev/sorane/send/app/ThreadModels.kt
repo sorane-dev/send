@@ -48,6 +48,7 @@ data class RequestedClaimSpec(
     val key: String,
     val label: String,
     val sensitive: Boolean,
+    val namespace: String? = null,
 )
 
 data class ParsedCredentialRequest(
@@ -94,6 +95,7 @@ object CredentialPayloadCodec {
                                     key = key,
                                     label = friendlyClaimLabel(key),
                                     sensitive = isSensitiveClaimKey(key),
+                                    namespace = path?.takeIf { it.length() == 2 }?.optString(0),
                                 ),
                             )
                         }
@@ -103,7 +105,15 @@ object CredentialPayloadCodec {
             ParsedCredentialRequest(
                 docType = docType,
                 claims = specs,
-                requestsIndividualNumber = specs.any { it.sensitive },
+                requestsIndividualNumber = (0 until (creds?.length() ?: 0)).any { index ->
+                    val claims = creds?.optJSONObject(index)?.optJSONArray("claims") ?: return@any false
+                    (0 until claims.length()).any claimContainsNumber@{ claimIndex ->
+                        val claim = claims.optJSONObject(claimIndex) ?: return@claimContainsNumber false
+                        val path = claim.optJSONArray("path")
+                        isSensitiveClaimKey(claim.optString("claim_name")) ||
+                            (1 until (path?.length() ?: 0)).any { isSensitiveClaimKey(path?.optString(it).orEmpty()) }
+                    }
+                },
                 statutoryLawName = lawName,
                 statutoryPurpose = purpose,
             )
@@ -159,8 +169,26 @@ object CredentialPayloadCodec {
         else -> key
     }
 
-    fun isSensitiveClaimKey(key: String): Boolean =
-        key.lowercase() in setOf("individual_number", "my_number", "personal_number")
+    internal val ordinaryClaimKeys = setOf("name", "date_of_birth", "address", "sex", "nationality", "expiry_date")
+    private const val MY_NUMBER_DOCTYPE = "jp.go.digital.mynumber.1"
+
+    internal fun myNumberDisclosureKeys(request: ParsedCredentialRequest): Set<String> {
+        if (request.docType != MY_NUMBER_DOCTYPE || request.requestsIndividualNumber) return emptySet()
+        return request.claims.filter { it.namespace == MY_NUMBER_DOCTYPE }.mapNotNull { claim ->
+            when (claim.key.lowercase()) {
+                "name", "full_name" -> "name"
+                "date_of_birth", "birth_date" -> "date_of_birth"
+                "address", "resident_address" -> "address"
+                "sex", "gender" -> "sex"
+                else -> null
+            }
+        }.toSet()
+    }
+
+    fun isSensitiveClaimKey(key: String): Boolean {
+        val compact = key.trim().lowercase().filter { it.isLetterOrDigit() }
+        return listOf("individualnumber", "mynumber", "personalnumber", "kojinbango").any { compact.endsWith(it) }
+    }
 }
 
 /**

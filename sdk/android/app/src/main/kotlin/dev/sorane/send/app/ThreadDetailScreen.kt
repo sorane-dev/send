@@ -921,9 +921,9 @@ private fun SelectiveDisclosureDialog(
         if (!profile.sex.isNullOrBlank()) checkedClaims["sex"] = defaultChecked("sex", "gender")
         if (!profile.nationality.isNullOrBlank()) checkedClaims["nationality"] = defaultChecked("nationality")
         if (!profile.expiryDate.isNullOrBlank()) checkedClaims["expiry_date"] = defaultChecked("expiry_date")
-        if (!profile.individualNumber.isNullOrBlank()) {
-            // Individual Number is only pre-checked when explicitly requested.
-            checkedClaims["individual_number"] = defaultChecked("individual_number", "my_number", "personal_number")
+        if (selectedCardKind == PhysicalCardKind.MY_NUMBER_CARD) {
+            val permitted = CredentialPayloadCodec.myNumberDisclosureKeys(parsedReq)
+            checkedClaims.keys.toList().forEach { key -> checkedClaims[key] = key in permitted }
         }
     }
 
@@ -959,7 +959,11 @@ private fun SelectiveDisclosureDialog(
     }
 
     val activeProfile = unlockedCards?.profiles?.get(selectedCardKind)
-    val individualNumberChecked = checkedClaims["individual_number"] == true
+    val allowedLocalKeys = if (selectedCardKind == PhysicalCardKind.MY_NUMBER_CARD) {
+        CredentialPayloadCodec.myNumberDisclosureKeys(parsedReq)
+    } else {
+        CredentialPayloadCodec.ordinaryClaimKeys
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -984,7 +988,7 @@ private fun SelectiveDisclosureDialog(
                     }
                 }
 
-                if (requestMessage != null && peerDid != null) {
+                if (requestMessage != null && peerDid != null && !parsedReq.requestsIndividualNumber) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = source == DisclosureSource.OS_WALLET,
@@ -999,7 +1003,9 @@ private fun SelectiveDisclosureDialog(
                     }
                 }
 
-                if (source == DisclosureSource.OS_WALLET && requestMessage != null) {
+                if (parsedReq.requestsIndividualNumber) {
+                    Text("個人番号を受領できる法定手続の確認が必要です。")
+                } else if (source == DisclosureSource.OS_WALLET && requestMessage != null) {
                     Text(
                         text = "AndroidのDigital Credentials API（カード代替電磁的記録 / Multipaz 等）を呼び出して署名付きmdocレスポンスを送信します。",
                         style = MaterialTheme.typography.bodySmall,
@@ -1046,37 +1052,27 @@ private fun SelectiveDisclosureDialog(
 
                         Text("開示する項目を選択（チェックした項目のみ送信）", style = MaterialTheme.typography.labelMedium)
 
-                        val rows = buildList<Triple<String, String, Boolean>> {
-                            activeProfile.name?.let { add(Triple("name", it, false)) }
-                            activeProfile.dateOfBirth?.let { add(Triple("date_of_birth", it, false)) }
-                            activeProfile.address?.let { add(Triple("address", it, false)) }
-                            activeProfile.sex?.let { add(Triple("sex", formatSexLabel(it), false)) }
-                            activeProfile.nationality?.let { add(Triple("nationality", it, false)) }
-                            activeProfile.expiryDate?.let { add(Triple("expiry_date", it, false)) }
-                            activeProfile.individualNumber?.let { add(Triple("individual_number", it, true)) }
-                        }
+                        val rows = buildList<Pair<String, String>> {
+                            activeProfile.name?.let { add(Pair("name", it)) }
+                            activeProfile.dateOfBirth?.let { add(Pair("date_of_birth", it)) }
+                            activeProfile.address?.let { add(Pair("address", it)) }
+                            activeProfile.sex?.let { add(Pair("sex", formatSexLabel(it))) }
+                            activeProfile.nationality?.let { add(Pair("nationality", it)) }
+                            activeProfile.expiryDate?.let { add(Pair("expiry_date", it)) }
+                        }.filter { it.first in allowedLocalKeys }
 
                         if (rows.isEmpty()) {
                             Text(
-                                text = "このカードには属性データが保存されていません（顔写真のみ）。ウォレットから再スキャンすると属性を保存できます。",
+                                text = "この依頼に提示できる項目がありません。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
                         } else {
-                            rows.forEach { (key, value, sensitive) ->
+                            rows.forEach { (key, value) ->
                                 val isChecked = checkedClaims[key] == true
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = if (sensitive && isChecked) {
-                                        SoraneSensitiveRose.copy(alpha = 0.1f)
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                    },
-                                    border = if (sensitive && isChecked) {
-                                        BorderStroke(1.dp, SoraneSensitiveRose.copy(alpha = 0.5f))
-                                    } else {
-                                        null
-                                    },
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable { checkedClaims[key] = !isChecked },
@@ -1091,14 +1087,13 @@ private fun SelectiveDisclosureDialog(
                                         )
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = CredentialPayloadCodec.friendlyClaimLabel(key) +
-                                                    if (sensitive) " 【特定個人情報】" else "",
+                                                text = CredentialPayloadCodec.friendlyClaimLabel(key),
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (sensitive) SoraneSensitiveRose else MaterialTheme.colorScheme.onSurface,
+                                                color = MaterialTheme.colorScheme.onSurface,
                                             )
                                             Text(
-                                                text = if (sensitive) "•••• •••• ${value.takeLast(4)}" else value,
+                                                text = value,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 2,
@@ -1106,31 +1101,6 @@ private fun SelectiveDisclosureDialog(
                                             )
                                         }
                                     }
-                                }
-                            }
-                        }
-
-                        if (individualNumberChecked) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = SoraneWarningAmber.copy(alpha = 0.14f),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.Top,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Warning,
-                                        contentDescription = null,
-                                        tint = SoraneWarningAmber,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = "個人番号（12桁）の開示が含まれています。法定利用目的と提示先を確認のうえ送信してください。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
                                 }
                             }
                         }
@@ -1143,11 +1113,11 @@ private fun SelectiveDisclosureDialog(
             }
         },
         confirmButton = {
-            if (source == DisclosureSource.OS_WALLET && requestMessage != null) {
+            if (!parsedReq.requestsIndividualNumber && source == DisclosureSource.OS_WALLET && requestMessage != null) {
                 Button(onClick = { onPresentViaOsWallet(requestMessage) }) {
                     Text("OS Wallet で提示")
                 }
-            } else if (activeProfile != null) {
+            } else if (!parsedReq.requestsIndividualNumber && activeProfile != null) {
                 val chosenMap = linkedMapOf<String, String>()
                 if (checkedClaims["name"] == true) activeProfile.name?.let { chosenMap["name"] = it }
                 if (checkedClaims["date_of_birth"] == true) activeProfile.dateOfBirth?.let { chosenMap["date_of_birth"] = it }
@@ -1155,7 +1125,7 @@ private fun SelectiveDisclosureDialog(
                 if (checkedClaims["sex"] == true) activeProfile.sex?.let { chosenMap["sex"] = it }
                 if (checkedClaims["nationality"] == true) activeProfile.nationality?.let { chosenMap["nationality"] = it }
                 if (checkedClaims["expiry_date"] == true) activeProfile.expiryDate?.let { chosenMap["expiry_date"] = it }
-                if (checkedClaims["individual_number"] == true) activeProfile.individualNumber?.let { chosenMap["individual_number"] = it }
+                chosenMap.keys.retainAll(allowedLocalKeys)
 
                 Button(
                     enabled = chosenMap.isNotEmpty() && !busy,

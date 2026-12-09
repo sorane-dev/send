@@ -407,6 +407,11 @@ private struct SelectiveDisclosureSheet: View {
         viewModel.unlockedProfiles?[selectedKind]
     }
 
+    private var allowedLocalKeys: Set<String> {
+        selectedKind == .myNumberCard ? CredentialPayloadCodec.myNumberDisclosureKeys(parsedReq) :
+            CredentialPayloadCodec.ordinaryClaimKeys
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -414,7 +419,7 @@ private struct SelectiveDisclosureSheet: View {
                     LabeledContent("相手", value: peer.displayName)
                 }
 
-                if requestMessage != nil, peer.did != nil {
+                if requestMessage != nil, peer.did != nil, !parsedReq.requestsIndividualNumber {
                     Section("提示元のカード") {
                         Picker("提示元", selection: $source) {
                             ForEach(DisclosureSourceChoice.allCases) { opt in
@@ -425,7 +430,9 @@ private struct SelectiveDisclosureSheet: View {
                     }
                 }
 
-                if source == .osWallet, let reqMsg = requestMessage, let rawJson = reqMsg.rawPayloadJson,
+                if parsedReq.requestsIndividualNumber {
+                    Text("個人番号を受領できる法定手続の確認が必要です。")
+                } else if source == .osWallet, let reqMsg = requestMessage, let rawJson = reqMsg.rawPayloadJson,
                    let data = rawJson.data(using: .utf8),
                    let decodedReq = try? JSONDecoder().decode(Oid4vpRequestPayload.self, from: data),
                    let peerDid = peer.did {
@@ -471,26 +478,17 @@ private struct SelectiveDisclosureSheet: View {
                                 }
                             }
                             if let profile = activeProfile {
-                                claimToggleRow("name", profile.name, sensitive: false)
-                                claimToggleRow("date_of_birth", profile.dateOfBirth, sensitive: false)
-                                claimToggleRow("address", profile.address, sensitive: false)
-                                claimToggleRow("sex", profile.sex.map { formatSexLabel($0) }, sensitive: false)
-                                claimToggleRow("nationality", profile.nationality, sensitive: false)
-                                claimToggleRow("expiry_date", profile.expiryDate, sensitive: false)
-                                claimToggleRow("individual_number", profile.individualNumber, sensitive: true)
+                                claimToggleRow("name", profile.name)
+                                claimToggleRow("date_of_birth", profile.dateOfBirth)
+                                claimToggleRow("address", profile.address)
+                                claimToggleRow("sex", profile.sex.map { formatSexLabel($0) })
+                                claimToggleRow("nationality", profile.nationality)
+                                claimToggleRow("expiry_date", profile.expiryDate)
                             }
                         } else {
                             Text("保存済みの証明書がありません。ウォレットタブからNFC取り込みを行ってください。")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if checkedClaims["individual_number"] == true {
-                        Section {
-                            Text("個人番号（12桁）の開示が含まれています。法定利用目的と提示先を確認のうえ送信してください。")
-                                .font(.footnote)
-                                .foregroundColor(soraneWarningAmber)
                         }
                     }
 
@@ -529,8 +527,8 @@ private struct SelectiveDisclosureSheet: View {
     }
 
     @ViewBuilder
-    private func claimToggleRow(_ key: String, _ value: String?, sensitive: Bool) -> some View {
-        if let value, !value.isEmpty {
+    private func claimToggleRow(_ key: String, _ value: String?) -> some View {
+        if allowedLocalKeys.contains(key), let value, !value.isEmpty {
             Toggle(
                 isOn: Binding(
                     get: { checkedClaims[key] ?? false },
@@ -538,10 +536,9 @@ private struct SelectiveDisclosureSheet: View {
                 )
             ) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(CredentialPayloadCodec.friendlyClaimLabel(key) + (sensitive ? " 【特定個人情報】" : ""))
+                    Text(CredentialPayloadCodec.friendlyClaimLabel(key))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundColor(sensitive ? soraneSensitiveRose : .primary)
-                    Text(sensitive ? "•••• •••• \(value.suffix(4))" : value)
+                    Text(value)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -573,8 +570,8 @@ private struct SelectiveDisclosureSheet: View {
         if !(profile.sex ?? "").isEmpty { checkedClaims["sex"] = def("sex", "gender") }
         if !(profile.nationality ?? "").isEmpty { checkedClaims["nationality"] = def("nationality") }
         if !(profile.expiryDate ?? "").isEmpty { checkedClaims["expiry_date"] = def("expiry_date") }
-        if !(profile.individualNumber ?? "").isEmpty {
-            checkedClaims["individual_number"] = def("individual_number", "my_number", "personal_number")
+        if selectedKind == .myNumberCard {
+            for key in checkedClaims.keys { checkedClaims[key] = allowedLocalKeys.contains(key) }
         }
     }
 
@@ -587,8 +584,7 @@ private struct SelectiveDisclosureSheet: View {
         if checkedClaims["sex"] == true, let v = p.sex { out["sex"] = v }
         if checkedClaims["nationality"] == true, let v = p.nationality { out["nationality"] = v }
         if checkedClaims["expiry_date"] == true, let v = p.expiryDate { out["expiry_date"] = v }
-        if checkedClaims["individual_number"] == true, let v = p.individualNumber { out["individual_number"] = v }
-        return out
+        return out.filter { allowedLocalKeys.contains($0.key) }
     }
 }
 
