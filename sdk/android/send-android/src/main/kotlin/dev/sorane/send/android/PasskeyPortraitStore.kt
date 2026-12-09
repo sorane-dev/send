@@ -45,6 +45,7 @@ class PasskeyPortraitStore(
         require(rpId.isNotBlank()) { "Passkey RP ID must not be blank" }
     }
 
+    class IncompleteMyNumberCardException : Exception()
     class PrfUnavailableException : Exception()
     class PromptCancelledException : Exception()
     class ImportNotEligibleException(val decision: CardImportDecision) : Exception(decision.reason.name)
@@ -119,6 +120,11 @@ class PasskeyPortraitStore(
         forIndividualNumberSubmission: Boolean = false,
     ) {
         require(kind != PhysicalCardKind.PASSPORT)
+        if (kind == PhysicalCardKind.MY_NUMBER_CARD) {
+            if (cardData?.kind != kind || cardData.portrait !== portrait) throw IncompleteMyNumberCardException()
+            saveCard(activity, cardData)
+            return
+        }
         val decision = checkImportEligibility(
             kind = kind,
             cardData = cardData,
@@ -151,9 +157,9 @@ class PasskeyPortraitStore(
     }
 
     /**
-     * Encrypts and saves a My Number Card or Driving Licence (attributes, optional portrait,
-     * and optional Individual Number) into the Passkey PRF-protected vault (`SPV3`).
+     * Saves a complete PIN-read My Number Card or a driving licence into the Passkey PRF vault.
      */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun saveCard(
         activity: Activity,
         cardData: PhysicalCardData,
@@ -164,17 +170,14 @@ class PasskeyPortraitStore(
             savePassport(activity, cardData)
             return
         }
-        val decision = checkImportEligibility(
-            kind = cardData.kind,
-            cardData = cardData,
-            userAttestedCardSubstituteUnavailable = userAttestedCardSubstituteUnavailable,
-            forIndividualNumberSubmission = forIndividualNumberSubmission,
-        )
-        if (!decision.allowed) {
-            throw ImportNotEligibleException(decision)
+        val portrait = cardData.portrait
+        if (cardData.kind == PhysicalCardKind.MY_NUMBER_CARD &&
+            (!cardData.isPersonalWalletCopy || cardData.individualNumber == null || portrait == null)
+        ) {
+            throw IncompleteMyNumberCardException()
         }
+        val metadata = cardDataToJson(cardData)
         accessVaultPayload(activity, create = true) { credential, prf, payload ->
-            val portrait = cardData.portrait
             if (portrait != null) {
                 val encoded = PortraitBuffer()
                 try {
@@ -185,7 +188,7 @@ class PasskeyPortraitStore(
                 }
             }
             val metaMap = decodeMetadataMap(payload.metadataJson)
-            metaMap[cardData.kind] = cardDataToJson(cardData)
+            metaMap[cardData.kind] = metadata
             val newMetaBytes = encodeMetadataMap(metaMap)
             try {
                 writeVault(PortraitVaultCipher.sealPayload(credential, prf, payload.records, newMetaBytes))

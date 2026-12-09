@@ -280,4 +280,38 @@ final class PhysicalCardTests: XCTestCase {
         XCTAssertEqual(result.attributes.individualNumber, "123456789012")
         card.assertComplete()
     }
+
+    func testMyNumberWalletReadsWithPinAndReopensCompleteEncryptedCopy() async throws {
+        let number = "123456789012"
+        let portrait = Data([0xFF, 0x4F, 0xFF, 0x51])
+        let attributes = tlv(0xFF20, tlv(0xDF22, Data("空音 太郎".utf8)) +
+            tlv(0xDF24, Data("19920514".utf8))) + Data([0xFF, 0x00])
+        let card = ScriptedCard(
+            (myNumberSelect, success()),
+            (selectFile(0x11), success()),
+            (verify("1234"), success()),
+            (Data([0, 0xB0, 0x82, 0, 0]), success(attributes)),
+            (Data([0, 0xB0, 0x81, 0, 0]), success(tlv(0xFF10, Data(number.utf8)) + Data([0xFF, 0]))),
+            (myNumberFrontSelect, success()),
+            (selectFile(0x13), success()),
+            (verify(number), success()),
+            (selectFile(2), success()),
+            (Data([0, 0xB0, 0, 0, 0]), success(tlv(0xFF20, tlv(0xDF27, portrait)) + Data([0xFF, 0])))
+        )
+        let result = try readJapaneseCard(
+            kind: .myNumberCard, pin: "1234", card: card, includePortrait: true,
+            includeIndividualNumber: true, forPersonalWallet: true
+        )
+        card.assertComplete()
+
+        let vaultURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: vaultURL) }
+        let provider = StaticPrfProvider(credentialId: "Y2FyZC1waG90by12YXVsdA", prf: Data(repeating: 1, count: 32))
+        let store = PhysicalCardVaultStore(fileURL: vaultURL, prfProvider: provider)
+        try await store.saveCard(result.attributes)
+        let reopened = PhysicalCardVaultStore(fileURL: vaultURL, prfProvider: provider)
+        let loaded = try await reopened.loadCards()
+        XCTAssertEqual(loaded.profiles[.myNumberCard]?.individualNumber, number)
+        XCTAssertEqual(loaded.portraits[.myNumberCard], portrait)
+    }
 }

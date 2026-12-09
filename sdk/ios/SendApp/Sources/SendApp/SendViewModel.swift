@@ -699,16 +699,10 @@ public final class SendViewModel: ObservableObject {
     }
 
     public func saveScannedCard(
-        _ cardData: PhysicalCardData,
-        userAttestedUnavailable: Bool,
-        forIndividualNumberSubmission: Bool
+        _ cardData: PhysicalCardData
     ) async {
         await runTask("証明書を暗号化保存中…") {
-            try await self.walletStore.saveCard(
-                cardData,
-                userAttestedCardSubstituteUnavailable: userAttestedUnavailable,
-                forIndividualNumberSubmission: forIndividualNumberSubmission
-            )
+            try await self.walletStore.saveCard(cardData)
             let loaded = try await self.walletStore.loadCards()
             self.unlockedProfiles = loaded.profiles
             self.persistNonPiiWalletIndex(from: loaded.profiles)

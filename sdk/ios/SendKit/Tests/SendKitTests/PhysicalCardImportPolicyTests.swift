@@ -2,7 +2,7 @@
 import XCTest
 @testable import SendKit
 
-private struct StaticPrfProvider: PortraitVaultPrfProvider {
+struct StaticPrfProvider: PortraitVaultPrfProvider {
     let credentialId: String
     let prf: Data
 
@@ -128,67 +128,34 @@ final class PhysicalCardImportPolicyTests: XCTestCase {
         XCTAssertEqual(decision.reason, .faceAuthOrPinDisabledCard)
     }
 
-    func testMyNumberCardHybridAttestationAndVaultEnforcement() async throws {
-        let today = date(2026, 12, 3)
+    func testAnAttestationCannotSaveAnIncompleteMyNumberCard() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: tempDir) }
-        let vaultURL = tempDir.appendingPathComponent("physical-card-portraits.v1")
         let provider = StaticPrfProvider(
             credentialId: "Y2FyZC1waG90by12YXVsdA",
             prf: Data((0..<32).map { UInt8($0) })
         )
         let store = PhysicalCardVaultStore(
-            fileURL: vaultURL,
+            fileURL: tempDir.appendingPathComponent("physical-card-portraits.v1"),
             prfProvider: provider,
-            deviceSupportProvider: { .mayBeSupported },
-            nowProvider: { today }
+            deviceSupportProvider: { .mayBeSupported }
         )
-
-        // Driving licence is always allowed without attestation
         let licencePhoto = Data([0x89, 0x50, 0x4E, 0x47, 0x01])
         try await store.savePortrait(kind: .drivingLicence, portraitData: licencePhoto)
-
-        // Standard adult My Number Card without attestation is blocked before passkey/storage write
-        let adultCard = myNumberCard(dob: "1985-01-15", inputPinAvailable: true)
-        let myNumberPhoto = Data([0x89, 0x50, 0x4E, 0x47, 0x02])
         do {
             try await store.savePortrait(
                 kind: .myNumberCard,
-                portraitData: myNumberPhoto,
-                cardData: adultCard,
-                userAttestedCardSubstituteUnavailable: false
+                portraitData: Data([0x89, 0x50, 0x4E, 0x47, 0x02]),
+                cardData: myNumberCard(dob: "1985-01-15", inputPinAvailable: true),
+                userAttestedCardSubstituteUnavailable: true
             )
-            XCTFail("Expected importNotEligible error")
+            XCTFail("Expected incompleteMyNumberCard error")
         } catch let error as PhysicalCardVaultError {
-            XCTAssertEqual(
-                error,
-                .importNotEligible(
-                    CardImportDecision(
-                        allowed: false,
-                        reason: .requiresAttestation,
-                        requiresUserAttestation: true
-                    )
-                )
-            )
+            XCTAssertEqual(error, .incompleteMyNumberCard)
         }
-
-        // With explicit hybrid attestation, My Number Card portrait save succeeds
-        try await store.savePortrait(
-            kind: .myNumberCard,
-            portraitData: myNumberPhoto,
-            cardData: adultCard,
-            userAttestedCardSubstituteUnavailable: true
-        )
-
         let loaded = try await store.loadCards()
         XCTAssertEqual(loaded.portraits[.drivingLicence], licencePhoto)
-        XCTAssertEqual(loaded.portraits[.myNumberCard], myNumberPhoto)
-
-        // Deletion remains unrestricted
-        try await store.delete(kind: .myNumberCard)
-        let afterDelete = try await store.loadCards()
-        XCTAssertNil(afterDelete.portraits[.myNumberCard])
-        XCTAssertEqual(afterDelete.portraits[.drivingLicence], licencePhoto)
+        XCTAssertNil(loaded.portraits[.myNumberCard])
     }
 
     func testMalformedDateOfBirthFailsClosedForUnder15Check() {
@@ -197,7 +164,7 @@ final class PhysicalCardImportPolicyTests: XCTestCase {
         XCTAssertFalse(PhysicalCardImportPolicy.isUnder15(dateOfBirthIso: "2025-02-31", today: today, calendar: calendar))
     }
 
-    func testIndividualNumberSubmissionOptInAndSpv3CardSave() async throws {
+    func testLegacyNumberOptInCannotSaveAnUnverifiedWalletCopy() async throws {
         let today = date(2026, 12, 3)
         let cardWithNumber = PhysicalCardData(
             kind: .myNumberCard,
@@ -235,10 +202,12 @@ final class PhysicalCardImportPolicyTests: XCTestCase {
             deviceSupportProvider: { .mayBeSupported },
             nowProvider: { today }
         )
-        try await store.saveCard(cardWithNumber, forIndividualNumberSubmission: true)
-        let loaded = try await store.loadCards()
-        XCTAssertEqual(loaded.profiles[.myNumberCard]?.name, "空音 太郎")
-        XCTAssertEqual(loaded.profiles[.myNumberCard]?.individualNumber, "123456789012")
-        XCTAssertEqual(loaded.portraits[.myNumberCard], Data([0x89, 0x50, 0x4E, 0x47]))
+        do {
+            try await store.saveCard(cardWithNumber, forIndividualNumberSubmission: true)
+            XCTFail("Expected incompleteMyNumberCard error")
+        } catch let error as PhysicalCardVaultError {
+            XCTAssertEqual(error, .incompleteMyNumberCard)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile.path))
     }
 }

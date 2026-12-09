@@ -18,18 +18,27 @@ enum class PhysicalCardKind {
         licencePin2: String? = null,
         includeIndividualNumber: Boolean = false,
         myNumberInputPin: String? = null,
+    ): Boolean = acceptsAccessCode(input, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin, false)
+
+    internal fun acceptsAccessCode(
+        input: String?,
+        includePortrait: Boolean,
+        licencePin2: String?,
+        includeIndividualNumber: Boolean,
+        myNumberInputPin: String?,
+        forPersonalWallet: Boolean,
     ): Boolean = when (this) {
         MY_NUMBER_CARD -> licencePin2 == null &&
-            input.isDigits(if (includePortrait) 14 else 4) &&
-            if (includePortrait && includeIndividualNumber) {
+            input.isDigits(if (includePortrait && !forPersonalWallet) 14 else 4) &&
+            if (includePortrait && !forPersonalWallet && includeIndividualNumber) {
                 myNumberInputPin.isDigits(4)
             } else {
                 myNumberInputPin == null
             }
-        DRIVING_LICENCE -> !includeIndividualNumber && myNumberInputPin == null &&
+        DRIVING_LICENCE -> !forPersonalWallet && !includeIndividualNumber && myNumberInputPin == null &&
             (input == null || input.isDigits(4)) &&
             if (includePortrait && input != null) licencePin2.isDigits(4) else licencePin2 == null
-        PASSPORT -> !includePortrait && !includeIndividualNumber && myNumberInputPin == null &&
+        PASSPORT -> !forPersonalWallet && !includePortrait && !includeIndividualNumber && myNumberInputPin == null &&
             licencePin2 == null && input != null && parsePassportAccessKey(input) != null
     }
 }
@@ -51,10 +60,10 @@ class PhysicalCardData internal constructor(
      */
     val myNumberInputPinAvailable: Boolean? = null,
     /**
-     * Optional 12-digit Individual Number (個人番号, EF0001) read only when the user explicitly
-     * opts in for statutory number submission workflows.
+     * Optional 12-digit Individual Number (個人番号, EF0001), retained only on explicit opt-in.
      */
     val individualNumber: String? = null,
+    internal val isPersonalWalletCopy: Boolean = false,
 ) {
     /** Locally decoded face image when a portrait was requested and present. */
     var portrait: Bitmap? = null
@@ -178,16 +187,18 @@ internal fun readJapaneseCard(
     licencePin2: String?,
     includeIndividualNumber: Boolean = false,
     myNumberInputPin: String? = null,
+    forPersonalWallet: Boolean = false,
 ): JapaneseCardRead {
-    if (!kind.acceptsAccessCode(pin, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin)) {
+    if (!kind.acceptsAccessCode(pin, includePortrait, licencePin2, includeIndividualNumber, myNumberInputPin, forPersonalWallet)) {
         throw PhysicalCardReadException(PhysicalCardReadException.Reason.INVALID_ACCESS_CODE)
     }
     var myNumberInputPinAvailable: Boolean? = null
-    var individualNumberBytes: ByteArray? = null
+    var individualNumber: String? = null
+    val useCodeB = includePortrait && !forPersonalWallet
     val bytes = when (kind) {
         PhysicalCardKind.MY_NUMBER_CARD -> with(card) {
             selectApplication(apdu(0xd3, 0x92, 0x10, 0x00, 0x31, 0x00, 0x01, 0x01, 0x04, 0x08))
-            if (includePortrait) {
+            if (useCodeB) {
                 verifyPin(checkNotNull(pin), reference = 0x95)
             } else {
                 selectFile(0x0011)
@@ -196,19 +207,27 @@ internal fun readJapaneseCard(
             }
             // EF0002 contains the basic 4 attributes.
             val basicAttributes = readBinary(shortFileId = 2)
-            if (includeIndividualNumber) {
-                if (includePortrait) {
-                    selectFile(0x0011)
-                    verifyPin(checkNotNull(myNumberInputPin))
-                    myNumberInputPinAvailable = true
+            try {
+                if (includeIndividualNumber || (forPersonalWallet && includePortrait)) {
+                    if (useCodeB) {
+                        selectFile(0x0011)
+                        verifyPin(checkNotNull(myNumberInputPin))
+                        myNumberInputPinAvailable = true
+                    }
+                    val numberFile = readBinary(shortFileId = 1, maxLength = 256)
+                    try {
+                        individualNumber = parseMyNumberIndividualNumber(numberFile)
+                    } finally {
+                        numberFile.fill(0)
+                    }
+                } else if (useCodeB) {
+                    myNumberInputPinAvailable = probeMyNumberInputPinAvailability()
                 }
-                // EF0001 contains the 12-digit Individual Number; read only on explicit opt-in.
-                individualNumberBytes = readBinary(shortFileId = 1, maxLength = 256)
-            } else if (includePortrait) {
-                // Non-fatal read-only retry-counter check on EF0011 to detect face-auth / PIN-disabled cards.
-                myNumberInputPinAvailable = probeMyNumberInputPinAvailability()
+                basicAttributes
+            } catch (error: Exception) {
+                basicAttributes.fill(0)
+                throw error
             }
-            basicAttributes
         }
         PhysicalCardKind.DRIVING_LICENCE -> with(card) {
             val df1 = licenceAid(1)
@@ -230,19 +249,13 @@ internal fun readJapaneseCard(
         }
         PhysicalCardKind.PASSPORT -> error("Expected a Japanese IC card")
     }
-    val individualNumber = individualNumberBytes?.let { raw ->
-        try {
-            parseMyNumberIndividualNumber(raw)
-        } finally {
-            raw.fill(0)
-        }
-    }
     val attributes = try {
         when (kind) {
             PhysicalCardKind.MY_NUMBER_CARD -> parseMyNumberAttributes(
                 bytes,
                 myNumberInputPinAvailable = myNumberInputPinAvailable,
-                individualNumber = individualNumber,
+                individualNumber = if (includeIndividualNumber) individualNumber else null,
+                isPersonalWalletCopy = forPersonalWallet,
             )
             else -> parseDrivingLicenceAttributes(bytes)
         }
@@ -250,7 +263,11 @@ internal fun readJapaneseCard(
         bytes.fill(0)
     }
     val portrait = if (!includePortrait) null else when (kind) {
-        PhysicalCardKind.MY_NUMBER_CARD -> card.readMyNumberPortrait(checkNotNull(pin))
+        PhysicalCardKind.MY_NUMBER_CARD -> if (forPersonalWallet) {
+            card.readMyNumberPortrait(checkNotNull(individualNumber), useCodeA = true)
+        } else {
+            card.readMyNumberPortrait(checkNotNull(pin))
+        }
         PhysicalCardKind.DRIVING_LICENCE -> card.readLicencePortrait(licencePin2 ?: "****")
         PhysicalCardKind.PASSPORT -> error("Expected a Japanese IC card")
     }
@@ -295,11 +312,19 @@ private fun CardTransport.selectLicenceMasterFile() {
     if (exchange(apdu(0, 0xa4, 0, 0)).statusWord() != OK) invalidCardData()
 }
 
-private fun CardTransport.readMyNumberPortrait(codeB: String): ByteArray? {
-    // The card-front application has its own Code B key. Read only its front file.
+private fun CardTransport.readMyNumberPortrait(code: String, useCodeA: Boolean = false): ByteArray? {
+    // EF0013 is the Code A credential for the front and back. Request only the front.
     selectApplication(apdu(0xd3, 0x92, 0x10, 0, 0x31, 0, 1, 1, 4, 2))
-    selectFile(0x0012)
-    verifyPin(codeB)
+    selectFile(if (useCodeA) 0x0013 else 0x0012)
+    try {
+        verifyPin(code)
+    } catch (error: PhysicalCardReadException) {
+        if (useCodeA && (error.reason == PhysicalCardReadException.Reason.INCORRECT_PIN ||
+                error.reason == PhysicalCardReadException.Reason.PIN_BLOCKED)) {
+            invalidCardData()
+        }
+        throw error
+    }
     selectFile(2)
     return readBinary(maxLength = 16_384).extractPortrait(0xdf27, maxSize = 12_288)
 }
@@ -426,6 +451,7 @@ internal fun parseMyNumberAttributes(
     data: ByteArray,
     myNumberInputPinAvailable: Boolean? = null,
     individualNumber: String? = null,
+    isPersonalWalletCopy: Boolean = false,
 ): PhysicalCardData {
     var name: String? = null
     var birth: String? = null
@@ -457,6 +483,7 @@ internal fun parseMyNumberAttributes(
         sex = sex,
         myNumberInputPinAvailable = myNumberInputPinAvailable,
         individualNumber = individualNumber,
+        isPersonalWalletCopy = isPersonalWalletCopy,
     )
 }
 

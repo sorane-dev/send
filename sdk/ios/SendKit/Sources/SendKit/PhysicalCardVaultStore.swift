@@ -13,6 +13,7 @@ public enum PhysicalCardVaultError: Error, Equatable, LocalizedError {
     case prfUnavailable
     case promptCancelled
     case importNotEligible(CardImportDecision)
+    case incompleteMyNumberCard
     case missingPassportEvidence
     case invalidDocumentKind
     case ioFailed(String)
@@ -25,6 +26,8 @@ public enum PhysicalCardVaultError: Error, Equatable, LocalizedError {
             return "Cancelled the passkey operation."
         case .importNotEligible:
             return "Local My Number Card saving is only for users whose device or card does not support カード代替電磁的記録."
+        case .incompleteMyNumberCard:
+            return "4桁の暗証番号で、顔写真と個人番号を含むカード情報を再度読み取ってください。"
         case .missingPassportEvidence:
             return "Passport chip evidence is required to save passport data."
         case .invalidDocumentKind:
@@ -168,6 +171,13 @@ public actor PhysicalCardVaultStore {
         guard kind != .passport else {
             throw PhysicalCardVaultError.invalidDocumentKind
         }
+        if kind == .myNumberCard {
+            guard let cardData, cardData.kind == kind, cardData.portraitData == portraitData else {
+                throw PhysicalCardVaultError.incompleteMyNumberCard
+            }
+            try await saveCard(cardData)
+            return
+        }
         let decision = checkImportEligibility(
             kind: kind,
             cardData: cardData,
@@ -206,21 +216,19 @@ public actor PhysicalCardVaultStore {
             try await savePassport(cardData)
             return
         }
-        let decision = checkImportEligibility(
-            kind: cardData.kind,
-            cardData: cardData,
-            userAttestedCardSubstituteUnavailable: userAttestedCardSubstituteUnavailable,
-            forIndividualNumberSubmission: forIndividualNumberSubmission
-        )
-        guard decision.allowed else {
-            throw PhysicalCardVaultError.importNotEligible(decision)
+        let portrait = cardData.portraitData
+        if cardData.kind == .myNumberCard {
+            guard cardData.isPersonalWalletCopy, cardData.individualNumber != nil, portrait?.isEmpty == false else {
+                throw PhysicalCardVaultError.incompleteMyNumberCard
+            }
         }
+        let metadata = makeMetaEntry(cardData)
         _ = try await accessVaultPayload(create: true) { credentialId, prf, payload in
-            if let portrait = cardData.portraitData {
+            if let portrait {
                 payload.records[cardData.kind] = portrait
             }
             var metaMap = decodeMetadataMap(payload.metadataJson)
-            metaMap[kindKey(cardData.kind)] = makeMetaEntry(cardData)
+            metaMap[kindKey(cardData.kind)] = metadata
             var newMeta = encodeMetadataMap(metaMap)
             defer {
                 if var m = newMeta, !m.isEmpty { m.resetBytes(in: 0..<m.count) }
