@@ -151,25 +151,27 @@ $$
 
 | アルゴリズム | COSE Alg | 標準 / 位置づけ | TS | Rust | Go | クロス SDK 相互運用性 |
 | :--- | ---: | :--- | :---: | :---: | :---: | :--- |
-| `ML-KEM-1024` | `-65542` | FIPS 203 / **CNSA 2.0 (Cat. 5)** | ○ | ○ | — | バイト完全一致（TS ↔ Rust, 64B seed） |
+| `ML-KEM-1024` | `-65542` | FIPS 203 / **CNSA 2.0 (Cat. 5)** | ○ | ○ | ○ | バイト完全一致（TS ↔ Rust ↔ Go 1.24 stdlib `crypto/mlkem`, 64B seed） |
 | `X-Wing` (`ML-KEM-768` + `X25519`) | `-65537` | IETF draft（既定ハイブリッド KEM） | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `ECDH-ES+HKDF-256` | `-29` | RFC 9053（古典フォールバック） | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `AES-256-GCM` | `3` | FIPS 197 / **CNSA 2.0**（既定 AEAD） | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `ChaCha20-Poly1305` | `24` | RFC 8439（定数時間代替 AEAD） | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `Camellia-256-GCM` / Cascade | `-65540` / `-65541` | RFC 3713 / 実験ハイブリッド | ○ | ○ | ○ | バイト完全一致（3 言語・既定 `denied` / オプトイン） |
-| `SHA-384` / `SHA-512` / `HKDF-384/512` | — | FIPS 180-4 / **CNSA 2.0** | ○ | ○ | — | バイト完全一致（TS ↔ Rust） |
+| `SHA-384` / `SHA-512` / `HKDF-384/512` | — | FIPS 180-4 / **CNSA 2.0** | ○ | ○ | ○ | バイト完全一致（3 言語、COSE KDF ID 4 / 5） |
 | `SHA-256` / `SHA3-256` / `KMAC256` | — | FIPS 180-4 / 202 / SP 800-185 | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `ML-DSA-87` | `-50` | FIPS 204 / RFC 9964 / **CNSA 2.0 (Cat. 5)** | ○ | ○ | — | バイト完全一致（TS ↔ Rust） |
 | `ML-DSA-65` | `-49` | FIPS 204 / RFC 9964（Cat. 3） | ○ | ○ | — | バイト完全一致（TS ↔ Rust） |
-| `SLH-DSA-SHA2-128f` / `SHAKE-128f` | `-65538` | FIPS 205（ハッシュベース PQC） | ○ / — | ○ / ○ | — | `SHA2-128f` は TS ↔ Rust 一致、`SHAKE-128f` は Rust 単体 |
+| `SLH-DSA-SHA2-128f` / `SHAKE-128f` | `-65538` / `-65543` | FIPS 205（Cat. 1 非格子ハッシュベース） | ○ | ○ | — | TS ↔ Rust パリティ（SHA-2 / SHAKE256 両対応） |
+| `SLH-DSA-SHA2-256f` / `SHAKE-256f` | `-65544` / `-65545` | FIPS 205（**Cat. 5 非格子バックアップ**） | ○ | ○ | Policy | TS ↔ Rust パリティ・リリース耐量子署名対応 |
 | `ES256` (`ECDSA P-256`) | `-7` | RFC 9053（ライフサイクル管理対象） | ○ | ○ | ○ | バイト完全一致（3 言語） |
 | `FN-DSA-512` | `-65539` | **FIPS 206 ドラフト**（既定 `denied`） | ○ *(R3)* | ○ *(draft)* | — | 意図的に非互換を回帰観測（3 差異を記録済み） |
 
-### 2.4 PQC 移行・CNSA 2.0 準備度監査・テレメトリ
+### 2.4 PQC 移行・CNSA 2.0 準備度監査・実トラフィックテレメトリ
 
 - **ワンクリック PQC 移行（[`protocol/pqc-migration.ts`](../../protocol/pqc-migration.ts)）**: 既存の古典鍵から新 PQC 鍵（`standard`: `ML-DSA-65` + `X-Wing`、または `cnsa-2.0`: `ML-DSA-87` + `ML-KEM-1024`）へ双方向署名の `KeySuccessionCert` を発行し、`POST /manifests/{old_key_hash}/succeed` で無停止切替します。
 - **厳格 CNSA 2.0 監査（`assessManifestPqcReadiness`）**: `crypto_capabilities` の全要素が Cat. 5 基準を満たすか（`.every()`）および非 Cat. 5 のアクティブ PQC 鍵（例: `X-Wing`）の残存を厳格に検出します。
-- **観測テレメトリ（`CryptoAlgorithmTelemetry`）**: リレーの Manifest PUT 経路で署名・KEM・能力宣言のアルゴリズム利用分布を記録し、移行進捗を定量把握できます。
+- **実トラフィック観測とレディネス API（`GET /internal/admin/crypto-readiness`）**: Worker/TS と Rust リレーの双方で Manifest PUT の暗号利用をリアルタイム観測し、管理者 Bearer 認証付き API から `active_policy`・`telemetry`・`quantum_vulnerable_observations`（量子脆弱観測数）・`external_standard_dependencies`（WebAuthn Passkey P-256 や WebPKI 証明書等の外部標準固定依存）を取得できます。
+- **TLS 1.3 ＋ 耐量子ハイブリッド鍵交換**: Rust リレー（`crates/send-relay-bin`）は `rustls` の `prefer-post-quantum` を有効化して `X25519MLKEM768` を最優先とし、Valkey TLS 接続を TLS 1.3-only に強制します。
 - **保存データ再暗号化（`rekey_vault_bytes`）**: Rust [`crates/send-crypto/src/vault.rs`](../../crates/send-crypto/src/vault.rs) は `PBKDF2-HMAC-SHA256/512/SHA3-256` と `AeadAlg` のアジリティ対応および保存済み Vault のオンライン再暗号化を備えます。
 
 ---
@@ -297,14 +299,14 @@ soraneSend リレーは **TypeScript（Node.js / Cloudflare Workers）** と **R
 
 - **Write-Only 公開鍵封緘アクセス証跡**: リレーには公開鍵（`DELIVERY_AUDIT_PUBLIC_KEY_JWK`）のみを配置し、CGNAT/MAP-E 対応の **IP アドレス＋TCP 送信元ポート＋UTC ミリ秒時刻** を **`P-256` ECIES（`p256v1:`）、`X-Wing`（`xwing1:`）、または `ML-KEM-1024`（`mlkem1024v1:`）** で追記専用暗号化します。復号は開示請求時のみオフライン CLI（[`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs)）で行います。
 - **エポック遷移対応の管理者監査チェーン**: すべての管理操作（テイクダウン `451`、凍結 `403`、Legal Hold、開示エクスポート）をハッシュチェーン（`sha-256` / `sha-384` / `sha-512` / `sha3-256` エポック遷移対応）へ記録し、改ざんを即時検知します。
-- **APPI / GDPR / 情プラ法 / DMCA / EU DSA / CRA**: 本人データ出力・完全消去（`/self/export`, `DELETE /self`）、E2EE 暗号学的証拠付き通報（`sorane.delivery.abuse_report.v1`）、DMCA `dispute_hold` / 3-strike、EU DSA 理由書・Trusted Flagger、EU CRA CycloneDX 1.6 VEX（`vex.cdx.json`）を TS / Rust 両リレーでパリティ実装しています。
+- **APPI / GDPR / 情プラ法 / DMCA / EU DSA / CRA**: 本人データ出力・完全消去（`/self/export`, `DELETE /self`）、E2EE 暗号学的証拠付き通報（`sorane.delivery.abuse_report.v1`）、DMCA `dispute_hold` / `restore_after_ms` 10〜14 営業日待機ガード / 3-strike、EU DSA 理由書・Trusted Flagger、EU CRA CycloneDX 1.6 VEX（`vex.cdx.json`）を TS / Rust 両リレーでパリティ実装しています。
 - **クライアント側マルウェア多層防御（[`protocol/file-safety.ts`](../../protocol/file-safety.ts), [`crates/send-client/src/file_safety.rs`](../../crates/send-client/src/file_safety.rs)）**: Unicode BiDi RLO 除去、危険/二重拡張子検知、Magic Bytes 実種別検査、Push 添付検疫、`onBeforeSaveScan` AV フック、Windows MOTW（`:Zone.Identifier`）付与。
 
-### 9.2 サプライチェーン保証（CycloneDX 1.6 & SLSA Build Level 3）
+### 9.2 サプライチェーン保証（CycloneDX 1.6 & SLSA Build Level 3 & PQC リリース署名）
 
-- **決定論的 SBOM / CBOM / VEX 生成（[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs)）**: npm・Cargo・ベンダー同梱 PQC バンドル・`@sha256:` 固定コンテナイメージから CycloneDX 1.6 準拠の 4 ファイル（`sbom.cdx.json`, `cbom.cdx.json`, `vex.cdx.json`, `bom.cdx.json`）を生成します（最新 CBOM: **35 アルゴリズム、8 プロトコル、5 鍵マテリアル**）。
+- **決定論的 SBOM / CBOM / VEX 生成（[`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs)）**: npm・Cargo・ベンダー同梱 PQC バンドル・`@sha256:` 固定コンテナイメージから CycloneDX 1.6 準拠の 4 ファイル（`sbom.cdx.json`, `cbom.cdx.json`, `vex.cdx.json`, `bom.cdx.json`）を生成します（最新 CBOM: **38 アルゴリズム、8 プロトコル、5 鍵マテリアル**）。
 - **CI 自動ガード（`npm run bom:check`）**: CBOM ゼロドリフト検査、**第一者暗号ソース網羅ドリフト検知（`checkCbomSourceCoverage`）**、弱暗号（MD5 / SHA-1 / RC4 / DES / 3DES / AES-ECB）混入スキャン、GitHub Actions 40 桁 SHA 固定・最小権限検査を自動実行します。
-- **SLSA Build Level 3**: リリースワークフロー（[`.github/workflows/release.yml`](../../.github/workflows/release.yml)）が GitHub Artifact Attestations と独立オブザーバ（`slsa-framework/actions`）の二重来歴署名を付与します。
+- **SLSA Build Level 3 ＋ PQC リリース署名**: リリースワークフロー（[`.github/workflows/release.yml`](../../.github/workflows/release.yml)）が GitHub Artifact Attestations・独立オブザーバ（`slsa-framework/actions`）に加え、CNSA 2.0 `SHA384SUMS.txt` / `SHA512SUMS.txt` および [`scripts/release-pqc-sign.mjs`](../../scripts/release-pqc-sign.mjs) による `ML-DSA-87` / `SLH-DSA-SHA2-256f` デタッチド PQC 署名を付与します。
 
 ---
 

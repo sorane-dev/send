@@ -214,14 +214,27 @@ node scripts/generate-bom.mjs --out-dir bom-out
 # bom-out/sbom.cdx.json, cbom.cdx.json, bom.cdx.json, vex.cdx.json をリリース成果物に添付
 ```
 
+### 5.4 PQC レディネス・実トラフィック暗号観測（NSA PP-26-4956 / OMB M-26-15 対応）
+
+TS（Worker）および Rust（`send-relay-bin`）の双方で、`GET /internal/admin/crypto-readiness` から稼働中トラフィックの暗号利用分布・量子脆弱観測数（`quantum_vulnerable_observations`）・外部標準固定依存（`external_standard_dependencies`: WebAuthn Passkey P-256 / WebPKI 証明書）を取得できます。
+
+```bash
+curl -sS "${RELAY_URL}/internal/admin/crypto-readiness" \
+  -H "Authorization: Bearer ${ADMIN_AUTH_TOKEN}" | jq .
+```
+
+- `telemetry.sunset_ready_families` に現れた `verify-only` ファミリーは、実トラフィック観測ゼロが確認できたため `denied` への移行候補となります。
+- DMCA 異議申立復元（`POST /internal/admin/dispute-restore`）では、`restore_after_ms`（10〜14 営業日の待機期間）経過前の復元要求は TS / Rust 双方で `409 Conflict` (`dispute_waiting_period_active`) により自動拒否されます。
+
 ---
 
 ## 6. 外部手続き・ローンチ前チェックリスト
 
-- [ ] **鍵投入**: 本番リレーへ `ADMIN_AUTH_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ）を設定し、秘密鍵をオフライン隔離保管
+- [ ] **鍵投入**: 本番リレーへ `ADMIN_AUTH_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ：`P-256` / `X-Wing` / `ML-KEM-1024`）を設定し、秘密鍵をオフライン隔離保管
+- [ ] **リリース PQC 署名鍵**: 必要に応じて `node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87` で鍵を生成し、`RELEASE_PQC_SIGNING_KEY_JWK` シークレットへ登録
 - [ ] **窓口開通**: 日英の法務フォームから合成データを送信し、担当者による復号・保存・ACK を確認。セキュリティ窓口は別途確認
 - [ ] **法務レビュー**: 弁護士による `/legal/terms/`・`/legal/privacy/`・`/legal/abuse/` ドラフトおよび開示請求フローの最終承認
 - [ ] **DMCA Designated Agent 登録**: 米国著作権局（US Copyright Office DMCA Directory）への登録（米国向け運用時、3年更新）
 - [ ] **NCMEC CyberTipline ESP 登録**: 米国向け運用時の報告アカウント登録
 - [ ] **EU 法定代理人**: EU 域内ユーザー向け本格展開時の DSA Art. 13 / GDPR Art. 27 代理人選定
-- [ ] **定期ジョブ設定**: 週次の `verify-chain` 実行と四半期ごとの `transparency-report` 公開
+- [ ] **定期ジョブ設定**: 週次の `verify-chain` 実行、`GET /internal/admin/crypto-readiness` 監視、および四半期ごとの `transparency-report` 公開

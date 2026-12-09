@@ -166,8 +166,9 @@ flowchart LR
   - **Write-Only 公開鍵封緘**: `P-256` / `X-Wing` / `ML-KEM-1024` で IP＋TCP ポートを追記専用暗号化（リレーに秘密鍵なし）
   - **エポック遷移監査チェーン**: `sha-256` / `sha-384` / `sha-512` / `sha3-256` で管理操作を連続検証
   - **クライアント多層防御**: BiDi RLO 除去・危険拡張子・Magic Bytes・AV フック・MOTW
-- **CycloneDX 1.6 SBOM / CBOM / VEX & SLSA Build Level 3**:
-  - CBOM（35 アルゴリズム）のゼロドリフト＆**ソース網羅ドリフト自動検知（`checkCbomSourceCoverage`）**
+- **CycloneDX 1.6 SBOM / CBOM / VEX & SLSA Build Level 3 & PQC リリース署名**:
+  - CBOM（38 アルゴリズム・非格子 Cat. 5 `SLH-DSA-256f` 含む）のゼロドリフト＆**ソース網羅ドリフト自動検知（`checkCbomSourceCoverage`）**
+  - `SHA384SUMS/SHA512SUMS`＋`ML-DSA-87`/`SLH-DSA-256f` デタッチド署名（`scripts/release-pqc-sign.mjs`）、実トラフィック観測 API（`GET /internal/admin/crypto-readiness`）
   - `slsa-framework/actions` 独立オブザーバ＋GitHub Artifact Attestations
 
 ---

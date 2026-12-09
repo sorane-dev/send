@@ -62,13 +62,27 @@ flowchart LR
 | 生成ファイル | 用途 | 収録範囲 |
 | :--- | :--- | :--- |
 | `bom-out/sbom.cdx.json` | ソフトウェア依存関係台帳 | npm 全解決パッケージ（`SHA-512` SRI→hex 変換、SPDX ライセンス、`runtime`/`dev`/`optional` スコープ、依存グラフ）、Rust 6 ワークスペース crate（`send-types`, `send-crypto`, `send-crypto-ffi`, `send-relay-core`, `send-relay-bin`, `send-client`）+ 全推移的 crate（`Cargo.lock` `SHA-256`、依存グラフ）、ベンダー同梱 PQC バンドル 3 点（ライブ `SHA-256`）、Dockerfile ベースイメージ 3 点（`@sha256:` ダイジェスト） |
-| `docs/security/cbom.cdx.json` | 暗号資産台帳（Git 管理） | 暗号アルゴリズム 35 件（プロトコル暗号 28 件＋ICAO 9303 旅券互換 7 件）、暗号プロトコル 8 件、鍵・秘密マテリアル分類 5 件、第一者暗号実装モジュール（TS/Rust/Go 含む）、ベンダー同梱 PQC バンドル 3 件、`dependsOn` / `provides` 関係グラフ |
+| `docs/security/cbom.cdx.json` | 暗号資産台帳（Git 管理） | 暗号アルゴリズム 38 件（プロトコル暗号 31 件＋ICAO 9303 旅券互換 7 件）、暗号プロトコル 8 件、鍵・秘密マテリアル分類 5 件、第一者暗号実装モジュール（TS/Rust/Go 含む）、ベンダー同梱 PQC バンドル 4 点、`dependsOn` / `provides` 関係グラフ |
 | `bom-out/bom.cdx.json` | 統合 BOM（Attestation 用） | SBOM と CBOM を重複なしに統合した単一 CycloneDX 1.6 ドキュメント。`actions/attest` の `sbom-path` としてリリース成果物およびコンテナに署名紐付けされる |
 
 ### 2.2 ベンダー同梱 PQC コードの可視化
-`protocol/vendor/xwing.mjs` / `slh-dsa.mjs` / `fn-dsa.mjs` は `package-lock.json` に現れないため、一般的な npm SBOM スキャナでは欠落する。本ジェネレータはこれらを明示的な `library` コンポーネント（`vendor:noble-*`）として抽出し、各ファイルのライブ `SHA-256` ハッシュ、MIT ライセンス、上流パッケージ情報（`@noble/post-quantum`, `@noble/curves`, `@noble/ciphers`）、および暗号アルゴリズムへの `provides` 関係を記録する。
+`protocol/vendor/xwing.mjs` / `ml-dsa.mjs` / `slh-dsa.mjs` / `fn-dsa.mjs` は `package-lock.json` に現れないため、一般的な npm SBOM スキャナでは欠落する。本ジェネレータはこれらを明示的な `library` コンポーネント（`vendor:noble-*`）として抽出し、各ファイルのライブ `SHA-256` ハッシュ、MIT ライセンス、上流パッケージ情報（`@noble/post-quantum`, `@noble/curves`, `@noble/ciphers`）、および暗号アルゴリズムへの `provides` 関係を記録する。
 
-### 2.3 ローカル実行コマンド
+### 2.3 リリース配布物の耐量子署名（CNSA 2.0 / NSA PP-26-4956 対応）
+[`.github/workflows/release.yml`](../../.github/workflows/release.yml) は古典的な Sigstore/OIDC ベースの SLSA L3 Attestation に加え、CNSA 2.0 準拠の `SHA384SUMS.txt` / `SHA512SUMS.txt` を生成し、GitHub Actions Secret `RELEASE_PQC_SIGNING_KEY_JWK` が設定されている場合は [`scripts/release-pqc-sign.mjs`](../../scripts/release-pqc-sign.mjs) により **`ML-DSA-87`、`SLH-DSA-SHA2-256f`、または `SLH-DSA-SHAKE-256f`** でデタッチド PQC 署名（`*.pqc.sig.json`）を生成・検証する。
+
+```sh
+# リリース用 PQC 署名鍵の生成（ML-DSA-87 または非格子 Cat. 5 SLH-DSA-SHA2-256f）
+node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87
+
+# 検証例
+node scripts/release-pqc-sign.mjs verify \
+  --in release-dist/SHA384SUMS.txt \
+  --sig release-dist/SHA384SUMS.txt.pqc.sig.json \
+  --pubkey-file release-pqc-public.jwk.json
+```
+
+### 2.4 ローカル実行コマンド
 
 ```sh
 # SBOM / CBOM / 統合 BOM を bom-out/ に生成
@@ -93,8 +107,9 @@ npm run bom:check
 
 | アルゴリズム | Primitive | COSE alg / OID | NIST PQC Level | 実装ランタイム | 用途・方針 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
-| **ML-KEM-1024** (FIPS 203) | `kem` | `-65542` / `2.16.840.1.101.3.4.4.3` | **5** | TS / Rust | CNSA 2.0 厳格プロファイル用 KEM・Write-Only PQC アクセス証跡封緘 |
-| **ML-DSA-87** (FIPS 204 / RFC 9964) | `signature` | `-50` / `2.16.840.1.101.3.4.3.19` | **5** | TS / Rust | CNSA 2.0 厳格プロファイル用署名（COSE・Manifest・レシート・リレー） |
+| **ML-KEM-1024** (FIPS 203) | `kem` | `-65542` / `2.16.840.1.101.3.4.4.3` | **5** | TS / Rust / Go | CNSA 2.0 厳格プロファイル用 KEM・Write-Only PQC アクセス証跡封緘 |
+| **ML-DSA-87** (FIPS 204 / RFC 9964) | `signature` | `-50` / `2.16.840.1.101.3.4.3.19` | **5** | TS / Rust | CNSA 2.0 厳格プロファイル用署名・リリース配布物 PQC 署名 |
+| **SLH-DSA-SHA2-256f / SHAKE-256f** (FIPS 205) | `signature` | `-65544` / `-65545` | **5** | TS / Rust | 非格子ハッシュベース Cat. 5 バックアップ・リリース配布物 PQC 署名 |
 | **X-Wing** (`ML-KEM-768` + `X25519` + `SHA3-256`) | `combiner` | `-65537` | **3** | TS / Rust / Go | 既定のハイブリッド PQC KEM。宛先 Manifest に PQC 鍵がある場合は排他的に使用し HNDL を防止 |
 | **ML-KEM-768** (FIPS 203) | `kem` | `2.16.840.1.101.3.4.4.2` | **3** | TS / Rust / Go | X-Wing 内部の耐量子 KEM 要素 |
 | **ML-DSA-65** (FIPS 204 / RFC 9964) | `signature` | `-49` / `2.16.840.1.101.3.4.3.18` | **3** | TS / Rust | 推奨 PQC 署名（COSE・Manifest・レシート・リレー・OID4VP JAR・SD-JWT KB-JWT・エージェント DID） |
