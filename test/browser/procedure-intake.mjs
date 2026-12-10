@@ -81,7 +81,28 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
     return page;
   }
 
-  return { browser, origin, openPage, pageErrors, submissions, blobUploads };
+  async function enroll(name, path = '/app/', options) {
+    const page = await openPage(options);
+    await page.goto(origin + path);
+    await page.locator('#onboard-name').fill(name);
+    await page.locator('.onboard-advanced summary').click();
+    await page.locator('#onboard-vault-passphrase').fill('local synthetic test vault');
+    await page.locator('#btn-start').click();
+    await page.locator('#app-shell').waitFor();
+    return page;
+  }
+
+  async function openSpot(account, invite) {
+    const spot = await account.context().newPage();
+    spot.setDefaultTimeout(12_000);
+    spot.on('pageerror', (error) => pageErrors.push(error.message));
+    await spot.goto(new URL(invite, origin).href);
+    await spot.locator('#invitation-form button[type=submit]').click();
+    await spot.locator('#mode-form').click();
+    return spot;
+  }
+
+  return { browser, origin, openPage, enroll, openSpot, pageErrors, submissions, blobUploads };
 }
 
 test('a mobile applicant can revise and approve a response before it reaches the roster', { timeout: 90_000 }, async (t) => {
@@ -198,22 +219,13 @@ test('a mobile applicant can revise and approve a response before it reaches the
   }
 });
 
-test('employee onboarding sample supports PDF intake and a correction with ordinary attachments', { timeout: 90_000 }, async (t) => {
-  const { browser, origin, openPage, pageErrors, submissions, blobUploads } = await procedureBrowser(t, { firstSubmissionFault: 'after-commit' });
-  const passphrase = 'local onboarding test vault';
-  const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
-  try {
-    async function enroll(name, path = '/app/', options) {
-      const page = await openPage(options);
-      await page.goto(origin + path);
-      await page.locator('#onboard-name').fill(name);
-      await page.locator('.onboard-advanced summary').click();
-      await page.locator('#onboard-vault-passphrase').fill(passphrase);
-      await page.locator('#btn-start').click();
-      await page.locator('#app-shell').waitFor();
-      return page;
-    }
+const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 
+test('employee onboarding accepts and reviews structured commute details', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openSpot, pageErrors, submissions, blobUploads } = await procedureBrowser(t, {
+    firstSubmissionFault: 'after-commit',
+  });
+  try {
     const owner = await enroll('試験 人事', '/app/#procedure-template');
     await owner.locator('#btn-preview-onboarding-sample').click();
     await owner.locator('#procedure-preview').getByRole('heading', { name: '入社時届出（試用サンプル）' }).waitFor();
@@ -223,51 +235,99 @@ test('employee onboarding sample supports PDF intake and a correction with ordin
     const invite = owner.locator('#link-roster-spot-open');
     await invite.waitFor();
 
-    const inbox = await enroll('試験 太郎', '/app/', mobile);
-    const spot = await inbox.context().newPage();
-    spot.setDefaultTimeout(12_000);
-    spot.on('pageerror', (error) => pageErrors.push(error.message));
-    await spot.goto(new URL(await invite.getAttribute('href'), owner.url()).href);
-    await spot.locator('#invitation-form button[type=submit]').click();
-    await spot.locator('#mode-form').click();
-    await spot.locator('#answer-employee_name').fill('試験 太郎');
+    const applicant = await enroll('試験 太郎', '/app/', mobile);
+    const spot = await openSpot(applicant, await invite.getAttribute('href'));
+    await spot.locator('#answer-full_name').fill('試験 太郎');
     await spot.locator('#answer-start_date').fill('2027-01-07');
     await spot.locator('#answer-contact_email').fill('synthetic@example.org');
     await spot.locator('#answer-commute').selectOption('申請する');
-    const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
-    await spot.locator('#answer-commute_document').setInputFiles({
-      name: 'commute.pdf', mimeType: 'application/pdf', buffer: pdf,
-    });
-    await spot.getByText('暗号化送信の準備完了', { exact: false }).waitFor();
+    await spot.locator('#answer-commute_route').fill('試験中央駅 → 試験北駅');
+    await spot.locator('#answer-commute_fare_yen').fill('230');
+    assert.equal(await spot.locator('#response-form input[type=file]').count(), 0);
     await spot.locator('#response-next').click();
+
     const review = spot.locator('#review-panel');
     await review.locator('#review-purpose').getByText('入社準備と、必要な追加手続きの案内に使います。').waitFor();
     await review.getByText('返信先 DID', { exact: true }).waitFor();
+    await review.getByRole('button', { name: '片道運賃（円）を修正' }).click();
+    await spot.locator('#chat-answer-commute_fare_yen').fill('240');
+    await spot.locator('#chat-next').click();
+    await review.locator('dd').getByText('240', { exact: false }).waitFor();
+    await review.locator('dd').getByText('試験中央駅 → 試験北駅', { exact: false }).waitFor();
     assert.equal(submissions.length, 0);
+
     await spot.locator('#review-approve').click();
     await spot.locator('#status').getByText('送信できませんでした。', { exact: false }).waitFor();
     await spot.reload();
     await spot.locator('#queue-title').getByText('送信済み').waitFor();
     assert.equal(submissions.length, 2);
     assert.deepEqual(submissions[0], submissions[1]);
+    assert.doesNotMatch(submissions[0].toString(), /試験中央駅|synthetic@example.org/);
+    assert.equal(blobUploads.length, 0);
 
     await owner.bringToFront();
     await owner.locator('#btn-roster-collect-online').click();
     const records = owner.locator('#roster-entries-tbody');
-    await records.getByText('試験 太郎', { exact: false }).waitFor();
+    await records.getByText('通勤経路 試験中央駅 → 試験北駅', { exact: false }).waitFor();
+    await records.getByText('片道運賃（円） 240', { exact: false }).waitFor();
     assert.equal(await records.locator('tr').count(), 1);
+
+    const downloading = owner.waitForEvent('download');
+    await owner.locator('#btn-roster-export-csv').click();
+    const csv = await readFile(await (await downloading).path(), 'utf8');
+    const [header, row] = csv.trimEnd().split('\r\n');
+    const columns = header.split(',');
+    const values = row.split(',');
+    assert.equal(values[columns.indexOf('"通勤経路"')], '"試験中央駅 → 試験北駅"');
+    assert.equal(values[columns.indexOf('"片道運賃（円）"')], '"240"');
+    assert.doesNotMatch(csv, /入社前の連絡用メール|synthetic@example.org/);
+
     assert.equal(await records.locator('select').first().inputValue(), 'pending');
+    await records.locator('select').first().selectOption({ label: '審査済み' });
+    await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
+    assert.deepEqual(pageErrors, []);
+  } catch (error) {
+    if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a document submission form accepts PDFs and supports ordinary file transfer', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openSpot, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    await owner.locator('#btn-builder-preset-submission').click();
+    await owner.locator('#btn-builder-create').click();
+    const invite = owner.locator('#link-roster-spot-open');
+    await invite.waitFor();
+
+    const inbox = await enroll('試験 太郎', '/app/', mobile);
+    const spot = await openSpot(inbox, await invite.getAttribute('href'));
+    await spot.locator('#answer-q_1').fill('試験 太郎');
+    await spot.locator('#answer-q_2').selectOption('新規提出');
+    const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
+    await spot.locator('#answer-q_3').setInputFiles({
+      name: 'document.pdf', mimeType: 'application/pdf', buffer: pdf,
+    });
+    await spot.getByText('暗号化送信の準備完了', { exact: false }).waitFor();
+    await spot.locator('#response-next').click();
+    await spot.locator('#review-approve').click();
+    await spot.locator('#queue-title').getByText('送信済み').waitFor();
+
+    await owner.bringToFront();
+    await owner.locator('#btn-roster-collect-online').click();
+    const records = owner.locator('#roster-entries-tbody');
     const pdfDownload = owner.waitForEvent('download');
-    await records.getByRole('button', { name: 'commute.pdf', exact: false }).click();
+    await records.getByRole('button', { name: 'document.pdf', exact: false }).click();
     assert.deepEqual(await readFile(await (await pdfDownload).path()), pdf);
 
     await records.getByRole('button', { name: '補正・連絡', exact: false }).click();
-    await owner.locator('#composer-input').fill('通勤経路の資料だけ差し替えてください。');
+    const followUp = '別の資料も送ってください。';
+    await owner.locator('#composer-input').fill(followUp);
     await owner.locator('#btn-send').click();
-    await owner.locator('#messages .msg.out').getByText('通勤経路の資料だけ差し替えてください。').waitFor().catch(async (error) => {
-      t.diagnostic(`Correction attempt: ${await owner.locator('#toast').textContent()}; submit calls: ${submissions.length}`);
-      throw error;
-    });
+    await owner.locator('#messages .msg.out').getByText(followUp).waitFor();
     await inbox.bringToFront();
     if (await inbox.locator('#btn-check-first-inbox').isVisible()) {
       await inbox.locator('#btn-check-first-inbox').click();
@@ -278,14 +338,14 @@ test('employee onboarding sample supports PDF intake and a correction with ordin
     await recipients.waitFor();
     assert.equal(await inbox.locator('#active-chat').isVisible(), false);
     await recipients.getByRole('button', { name: /[a-f0-9]{10}$/ }).click();
-    await inbox.locator('#messages .msg.in').getByText('通勤経路の資料だけ差し替えてください。').waitFor();
+    await inbox.locator('#messages .msg.in').getByText(followUp).waitFor();
 
     // The DOM download fallback is used when a native Save As picker is unavailable.
     await owner.evaluate(() => {
       Object.defineProperty(window, 'showSaveFilePicker', { value: undefined });
     });
     for (const [name, bytes] of [
-      ['commute-corrected.pdf', pdf],
+      ['document-copy.pdf', pdf],
       ['attachment.pdf', Buffer.concat([pdf, Buffer.alloc(1024 * 1024, 0x41)])],
     ]) {
       const before = submissions.length;

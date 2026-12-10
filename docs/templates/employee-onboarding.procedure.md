@@ -1,16 +1,14 @@
 ---
 schema: sorane.procedure.template.v1
 id: sample-employee-onboarding
-version: "1.0.0"
+version: "2.0.0"
 title: 入社時届出（試用サンプル）
 applicant_guide:
-  overview: 入社手続きの試用サンプルです。架空の情報を入力してください。
+  overview: 架空の情報で入社届を試せます。
   purpose: 入社準備と、必要な追加手続きの案内に使います。
-  documents: 指定された場合に、通勤経路の合成PDFを添付してください。
-  deadline: 勤務先の案内に従ってください。
   contact: 補正連絡には同じブラウザのSendアカウントが必要です。
 intake_fields:
-  - id: employee_name
+  - id: full_name
     label: 氏名
     required: true
   - id: name_kana
@@ -28,13 +26,13 @@ intake_fields:
     type: select
     required: true
     options: [申請する, 申請しない, 未定]
-  - id: commute_document
-    label: 通勤経路の資料
-    type: file
-    accept: [application/pdf]
-    max_file_bytes: 262144
-    export_mask: omit
-    input_help: 通勤費を申請し、資料を指定された場合に添付してください。
+  - id: commute_route
+    label: 通勤経路
+    input_help: 申請する方は、出発駅・乗換駅・到着駅を順に入力してください。
+  - id: commute_fare_yen
+    label: 片道運賃（円）
+    type: number
+    input_help: 申請する方は、片道分を円で入力してください。
   - id: benefits_guidance
     label: 扶養の手続きの案内
     type: select
@@ -43,7 +41,7 @@ intake_fields:
 
 ## 入社前に確認すること
 
-氏名、入社予定日、入社前の連絡先を確認します。勤務先の案内に従い、通勤費を申請する方だけが指定された資料を提出します。扶養の手続きは案内希望だけを確認します。
+氏名、入社予定日、入社前の連絡先を確認します。通勤費を申請する方は経路と片道運賃を入力します。扶養の手続きは案内希望だけを確認します。
 
 現住所、緊急連絡先、給与振込先、扶養親族の詳細、身分証明書、個人番号は、勤務先が用途に応じて指定する手続きで扱います。
 

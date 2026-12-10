@@ -2,7 +2,7 @@
 
 [入構申請の試用サンプル](templates/site-entry.procedure.md) を使うと、ファイルの読み込みから Spot での暗号化送信、台帳への回収まで試せます。合成データと試験用の鍵を使ってください。
 
-[入社時届出サンプル](templates/employee-onboarding.procedure.md) は、氏名、入社予定日、連絡先、通勤費の申請予定、扶養手続きの案内希望を確認する例です。フォーム画面で「入社時届出サンプルを確認」を選んで台帳に登録できます。通勤経路の資料には合成PDFを使用できます。補正まで試すときは、申請者が同じブラウザで Send アカウントを作成してから招待を開き、台帳の「補正・連絡」からやり取りします。
+[入社時届出サンプル](templates/employee-onboarding.procedure.md) は、氏名、入社予定日、連絡先、通勤費の申請予定、通勤経路、片道運賃、扶養手続きの案内希望を申請データとして受け付ける例です。フォーム画面で「入社時届出サンプルを確認」を選んで台帳に登録できます。確認画面から項目ごとに回答を修正でき、担当者は回収した値を台帳で確認し、通勤経路と運賃をCSVの列として出力できます。提出後に連絡する場合は、申請者が同じブラウザで Send アカウントを作成してから招待を開き、担当者は台帳の「補正・連絡」を使います。
 
 ## 原本から受付を作る
 
@@ -59,4 +59,4 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 
 ## ブラウザでの回帰確認
 
-リポジトリのルートで `npm ci --ignore-scripts`、`npx playwright-core install --only-shell chromium`、`npm run test:procedure-browser` を実行します。テストは合成データで、入構申請の入力・修正・承認と、入社時届出のPDF提出・補正連絡・差し替え資料の受領を確認します。WebKit で再確認する場合は `npx playwright-core install webkit` の後に `SEND_TEST_BROWSER=webkit npm run test:procedure-browser` を実行します。
+リポジトリのルートで `npm ci --ignore-scripts`、`npx playwright-core install --only-shell chromium`、`npm run test:procedure-browser` を実行します。テストは合成データで、入構申請の入力・修正・承認と、入社時届出の項目別修正と台帳回収を確認します。PDFの受付と暗号化ファイル転送は、書類提出用フォームを使う別のテストで確認します。WebKit で再確認する場合は `npx playwright-core install webkit` の後に `SEND_TEST_BROWSER=webkit npm run test:procedure-browser` を実行します。
