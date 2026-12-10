@@ -392,6 +392,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     // 5. Contact resolution rejects unsafe web: hostnames and manifest seq rollback, and updates #peer-trust
     await getEl('btn-open-new-chat').dispatch('click');
+    await getEl('btn-new-action-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:localhost';
     await getEl('form-new-chat').dispatch('submit');
     assert.match(getEl('toast').textContent, /unsafe hostname/i);
@@ -435,6 +436,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     // Attempt manifest seq rollback (seq 1 < seq 2)
     manifests.set(bobKh, bobManifestV1);
     await getEl('btn-open-new-chat').dispatch('click');
+    await getEl('btn-new-action-chat').dispatch('click');
     getEl('new-peer-query').value = 'web:bob.example.org';
     await getEl('form-new-chat').dispatch('submit');
     assert.match(getEl('toast').textContent, /rollback/i);
@@ -731,6 +733,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const descriptor = { did: bobSign.did, key_hash: bobKh, manifest: bobWithAgent.manifest };
     wellKnownResponses.set(descriptorUrl, () => Response.json(descriptor));
     await getEl('btn-open-new-chat').dispatch('click');
+    await getEl('btn-new-action-chat').dispatch('click');
     getEl('new-peer-query').value = account;
     getEl('new-peer-label').value = 'Bob over WebFinger';
     await getEl('form-new-chat').dispatch('submit');
@@ -739,6 +742,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     wellKnownResponses.set(descriptorUrl, () => Response.json({ ...descriptor, manifest: currentIdentity.manifest }));
     await getEl('btn-open-new-chat').dispatch('click');
+    await getEl('btn-new-action-chat').dispatch('click');
     getEl('new-peer-query').value = account;
     await getEl('form-new-chat').dispatch('submit');
     assert.match(getEl('toast').textContent, /manifest subject_did mismatch/);
@@ -821,6 +825,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const bobAlias = 'google:email:bob@identity.example';
     const openAlias = async (alias) => {
       await getEl('btn-open-new-chat').dispatch('click');
+      await getEl('btn-new-action-chat').dispatch('click');
       getEl('new-peer-query').value = alias;
       await getEl('form-new-chat').dispatch('submit');
     };

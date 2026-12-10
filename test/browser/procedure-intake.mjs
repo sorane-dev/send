@@ -72,11 +72,19 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
   const pageErrors = [];
   async function openPage(options) {
     const context = await browser.newContext(options);
-    await context.route('https://**/*', async (route) => {
-      const { origin: target, pathname, search } = new URL(route.request().url());
-      if (target !== publicOrigin || !pathname.startsWith('/api/delivery/v1/')) return route.abort();
-      await route.fulfill({ response: await route.fetch({ url: origin + pathname + search }) });
-    });
+    // Redirect before a service worker can handle the fetch after a page reload.
+    await context.addInitScript((relayOrigin) => {
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const target = new URL(input instanceof Request ? input.url : input, location.href);
+        if (target.origin !== relayOrigin || !target.pathname.startsWith('/api/delivery/v1/')) {
+          return nativeFetch(input, init);
+        }
+        const local = new URL(target.pathname + target.search, location.origin);
+        return nativeFetch(input instanceof Request ? new Request(local, input) : local, init);
+      };
+    }, publicOrigin);
+    await context.route('https://**/*', (route) => route.abort());
     const page = await context.newPage();
     page.on('pageerror', (error) => pageErrors.push(error.message));
     page.setDefaultTimeout(12_000);
@@ -99,11 +107,34 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
     spot.setDefaultTimeout(12_000);
     spot.on('pageerror', (error) => pageErrors.push(error.message));
     await spot.goto(new URL(invite, origin).href);
-    await spot.locator('#mode-form').click();
+    try {
+      await spot.locator('#mode-form').click();
+    } catch (error) {
+      throw new Error(`回答ページを開けませんでした（${await spot.locator('#status').textContent()}）`, { cause: error });
+    }
     return spot;
   }
 
   return { browser, origin, openPage, enroll, openForm, pageErrors, submissions, blobUploads };
+}
+
+async function prepareEvent(page, template, name, { fromTalk = false } = {}) {
+  if (fromTalk) {
+    await page.locator('#btn-open-new-chat').click();
+    await page.locator('#btn-new-action-event').click();
+  } else {
+    await page.locator('#btn-roster-new').click();
+  }
+  await page.locator('#event-template-choices').getByText(template, { exact: true }).click();
+  await page.locator('#event-title').fill(name);
+}
+
+async function publishEvent(page) {
+  await page.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+  await page.locator('#btn-event-publish').click();
+  const invite = page.locator('#link-roster-spot-open');
+  await invite.waitFor();
+  return invite.getAttribute('href');
 }
 
 test('a mobile applicant can revise and approve a response before it reaches the roster', { timeout: 90_000 }, async (t) => {
@@ -115,6 +146,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('.onboard-advanced summary').click();
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
     await owner.locator('#btn-start').click();
+    await owner.locator('#btn-roster-templates').click();
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
     const purpose = '入構研修の修了状況を確認するため';
@@ -128,7 +160,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await importStatus.getByText('Unknown procedure setting', { exact: false }).waitFor();
     assert.equal(await preview.isVisible(), false);
     await upload(source);
-    await preview.getByText('添付を受け取るにはファイル項目を設定', { exact: false }).waitFor();
+    await preview.getByText('入力項目と案内を確認してください。', { exact: false }).waitFor();
     await preview.locator('summary').filter({ hasText: '申請者として試す' }).click();
     await preview.getByText('修了記録に記載されている氏名', { exact: false }).waitFor();
     await preview.getByRole('button', { name: '確認画面を試す' }).click();
@@ -140,19 +172,26 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await preview.locator('.answer-summary').getByText('テスト 入力者').waitFor();
     assert.equal(submissions.length, 0);
     await owner.locator('#btn-procedure-install').click();
-    await importStatus.getByText('申請台帳に登録しました', { exact: false }).waitFor();
+    await importStatus.getByText('をテンプレートに保存しました。', { exact: false }).waitFor();
+    await owner.locator('#btn-roster-back').click();
+    await prepareEvent(owner, '入構申請（試用サンプル）', '入構テスト');
+    const issuedLink = await publishEvent(owner);
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-settings-panel').click();
     await owner.locator('#btn-procedure-ask-ai').click();
     await owner.locator('#ai-provider-select').selectOption('local-search');
     await owner.locator('#ai-input').fill('申請方法は？');
     await owner.locator('#ai-input').press('Enter');
     await owner.locator('#ai-messages').getByText('入構研修を修了した人が使う架空の申請です。', { exact: false }).waitFor();
     await owner.locator('#btn-mode-roster').click();
-    await owner.locator('#btn-roster-gen-qr').click();
+    await owner.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    await owner.locator('#btn-roster-share-panel').click();
     const publishedCode = owner.locator('#roster-organizer-code');
     await publishedCode.waitFor();
     const code = await publishedCode.textContent();
     assert.match(code, /^[A-Z0-9_-]{8}-[A-Z0-9_-]{8}$/);
     const link = await owner.locator('#link-roster-spot-open').getAttribute('href');
+    assert.equal(link, issuedLink);
 
     const applicant = await openPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await applicant.goto(new URL(link, owner.url()).href);
@@ -166,9 +205,8 @@ test('a mobile applicant can revise and approve a response before it reaches the
     assert.equal(decoded, new URL(link, owner.url()).href);
     assert.equal(await owner.locator('#roster-invite-offline-details').isVisible(), false);
     await owner.bringToFront();
-    await owner.locator('#btn-roster-gen-qr').click();
-    await owner.locator('#btn-roster-gen-qr:not([disabled])').waitFor();
-    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
+    await owner.locator('#btn-roster-back-responses').click();
+    assert.equal(await owner.locator('#roster-share').isVisible(), false);
     await applicant.bringToFront();
     await applicant.getByRole('link', { name: 'soraneSend' }).waitFor();
     await applicant.getByRole('button', { name: '必要書類', exact: true }).click();
@@ -215,16 +253,16 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('#btn-roster-collect-online').click();
     const entries = owner.locator('#roster-entries-tbody');
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
-    await entries.getByText('自己申告').waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    await owner.locator('#btn-roster-back').click();
+    await owner.locator('#btn-roster-templates').click();
     await upload(source);
     await preview.waitFor();
-    await owner.locator('#btn-procedure-install').click();
-    await importStatus.getByText('このテンプレートは登録済みです。').waitFor();
+    assert.equal(await owner.locator('#btn-procedure-install').isVisible(), false);
     await upload(source.replace('入構申請（試用サンプル）', '内容が変更された申請'));
     await preview.getByText('内容が変更された申請', { exact: false }).waitFor();
     await owner.locator('#btn-procedure-install').click();
-    await importStatus.getByText('内容を変更した場合は version を更新してください', { exact: false }).waitFor();
+    await importStatus.getByText('変更したファイルは版を更新してください', { exact: false }).waitFor();
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
@@ -236,6 +274,74 @@ test('a mobile applicant can revise and approve a response before it reaches the
 
 const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 
+test('an organizer can resume a draft and manage two events from one template in the mobile talk list', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openPage, openForm, submissions, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者', '/app/', mobile);
+    await prepareEvent(owner, '勉強会の参加登録', '第1回 勉強会', { fromTalk: true });
+    await owner.locator('#event-when').fill('1月16日 19時（日本時間）');
+    await owner.locator('#event-where').fill('試験会場 A室');
+    await owner.locator('#event-question-editor summary').click();
+    await owner.locator('#btn-event-add-question').click();
+    await owner.getByRole('textbox', { name: '質問 4 の名前' }).fill('聞きたいテーマ');
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#event-review-content').getByText('聞きたいテーマ', { exact: true }).waitFor();
+    await owner.locator('#btn-event-save-draft').click();
+    await owner.locator('#roster-event-status').getByText('下書き', { exact: false }).waitFor();
+    assert.equal(submissions.length, 0);
+
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    const talkEvents = owner.locator('#chat-event-list');
+    const first = talkEvents.getByText('第1回 勉強会', { exact: true });
+    await first.click();
+    await owner.locator('#btn-roster-edit-draft').click();
+    assert.equal(await owner.locator('#event-where').inputValue(), '試験会場 A室');
+    const firstLink = await publishEvent(owner);
+    await owner.locator('#roster-invite-qr').waitFor();
+    assert.equal(await owner.locator('#roster-invite-url').inputValue(), new URL(firstLink, owner.url()).href);
+    await owner.locator('#btn-roster-back').click();
+
+    await prepareEvent(owner, '勉強会の参加登録', '第2回 勉強会');
+    const secondLink = await publishEvent(owner);
+    assert.notEqual(secondLink, firstLink);
+
+    const applicant = await openPage(mobile);
+    for (const [link, name] of [[firstLink, '第1回への回答'], [secondLink, '第2回への回答']]) {
+      const form = await openForm(applicant, link);
+      if (link === firstLink) {
+        assert.equal(await form.locator('#response-form').getByText('聞きたいテーマ', { exact: true }).count(), 1);
+        await form.locator('#applicant-guidance summary').click();
+        await form.locator('#applicant-guidance').getByText('試験会場 A室', { exact: false }).waitFor();
+      } else {
+        assert.equal(await form.locator('#response-form').getByText('聞きたいテーマ', { exact: true }).count(), 0);
+      }
+      await form.locator('#answer-full_name').fill(name);
+      await form.locator('#response-next').click();
+      await form.locator('#review-approve').click();
+      await form.locator('#queue-title').getByText('送信済み').waitFor();
+      await form.close();
+    }
+
+    const entries = owner.locator('#roster-entries-tbody');
+    for (const round of ['第1回', '第2回']) {
+      await owner.locator('#btn-mode-chat').click();
+      await talkEvents.getByText(`${round} 勉強会`, { exact: true }).click();
+      await entries.getByText(`${round}への回答`, { exact: true }).waitFor();
+      assert.equal(await entries.locator('tr').count(), 1);
+      assert.match(await entries.locator('select option:checked').textContent(), /^受付済み$/);
+      assert.equal(await owner.locator('#roster-search').isVisible(), false);
+      assert.equal(await owner.locator('#roster-share').isVisible(), false);
+      assert.equal(await owner.locator('#event-question-editor').isVisible(), false);
+      assert.equal(await owner.locator('#toast.err').isVisible(), false);
+    }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('registration samples accept name-only responses and omit optional phone numbers from CSV', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openPage, openForm, pageErrors, submissions } = await procedureBrowser(t);
   try {
@@ -246,14 +352,10 @@ test('registration samples accept name-only responses and omit optional phone nu
       ['social-gathering', '飲み会の参加登録'],
       ['shelter-registration', '避難所登録'],
     ]) {
-      await owner.locator(`[data-procedure-sample="${sampleId}"]`).click();
-      await owner.locator('#procedure-preview').getByRole('heading', { name: title, exact: true }).waitFor();
-      await owner.locator('#btn-procedure-install').click();
-      await owner.locator('#procedure-import-status').getByText('申請台帳に登録しました', { exact: false }).waitFor();
-      await owner.locator('#btn-roster-gen-qr').click();
-      const link = owner.locator('#link-roster-spot-open');
-      await link.waitFor();
-      const form = await openForm(applicant, await link.getAttribute('href'));
+      await prepareEvent(owner, title, `試験 ${title}`);
+      const link = await publishEvent(owner);
+      await owner.locator('#btn-roster-back-responses').click();
+      const form = await openForm(applicant, link);
       await form.locator('#applicant-guidance summary').click();
       await form.getByText('電話番号は必須ですか？', { exact: true }).waitFor();
       const tel = form.locator('#answer-contact_phone');
@@ -276,12 +378,14 @@ test('registration samples accept name-only responses and omit optional phone nu
       await owner.locator('#roster-entries-tbody').getByText(name, { exact: true }).waitFor();
       if (providesPhone) {
         await owner.locator('#roster-entries-tbody').getByText('0120-000-000', { exact: false }).waitFor();
+        await owner.locator('#btn-roster-settings-panel').click();
         const downloading = owner.waitForEvent('download');
         await owner.locator('#btn-roster-export-csv').click();
         const csv = await readFile(await (await downloading).path(), 'utf8');
         assert.doesNotMatch(csv, /0120-000-000|連絡先電話番号/);
       }
       await form.close();
+      await owner.locator('#btn-roster-back').click();
     }
     assert.deepEqual(pageErrors, []);
   } finally {
@@ -295,16 +399,11 @@ test('employee onboarding accepts and reviews structured commute details', { tim
   });
   try {
     const owner = await enroll('試験 人事', '/app/#procedure-template');
-    await owner.locator('#btn-preview-onboarding-sample').click();
-    await owner.locator('#procedure-preview').getByRole('heading', { name: '入社時届出（試用サンプル）' }).waitFor();
-    await owner.locator('#btn-procedure-install').click();
-    await owner.locator('#procedure-import-status').getByText('申請台帳に登録しました', { exact: false }).waitFor();
-    await owner.locator('#btn-roster-gen-qr').click();
-    const invite = owner.locator('#link-roster-spot-open');
-    await invite.waitFor();
-
+    await prepareEvent(owner, '入社時届出', '試験 入社時届出');
+    const link = await publishEvent(owner);
+    await owner.locator('#btn-roster-back-responses').click();
     const applicant = await enroll('試験 太郎', '/app/', mobile);
-    const spot = await openForm(applicant, await invite.getAttribute('href'));
+    const spot = await openForm(applicant, link);
     await spot.locator('#answer-full_name').fill('試験 太郎');
     await spot.locator('#answer-start_date').fill('2027-01-07');
     await spot.locator('#answer-contact_email').fill('synthetic@example.org');
@@ -340,6 +439,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await records.getByText('片道運賃（円） 240', { exact: false }).waitFor();
     assert.equal(await records.locator('tr').count(), 1);
 
+    await owner.locator('#btn-roster-settings-panel').click();
     const downloading = owner.waitForEvent('download');
     await owner.locator('#btn-roster-export-csv').click();
     const csv = await readFile(await (await downloading).path(), 'utf8');
@@ -350,6 +450,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     assert.equal(values[columns.indexOf('"片道運賃（円）"')], '"240"');
     assert.doesNotMatch(csv, /入社前の連絡用メール|synthetic@example.org/);
 
+    await owner.locator('#btn-roster-back-responses').click();
     assert.equal(await records.locator('select').first().inputValue(), 'pending');
     await records.locator('select').first().selectOption({ label: '審査済み' });
     await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
@@ -366,13 +467,23 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
     const owner = await enroll('試験 受付', '/app/#procedure-template');
+    await owner.locator('.roster-tools summary').filter({ hasText: 'その他の作成方法' }).click();
+    await owner.locator('#btn-roster-builder').click();
     await owner.locator('#btn-builder-preset-submission').click();
     await owner.locator('#btn-builder-create').click();
     const invite = owner.locator('#link-roster-spot-open');
     await invite.waitFor();
+    const href = await invite.getAttribute('href');
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
+    await owner.locator('#btn-roster-share-panel').click();
+    assert.equal(await invite.getAttribute('href'), href);
+    await owner.locator('#btn-roster-back-responses').click();
 
     const inbox = await enroll('試験 太郎');
-    const spot = await openForm(inbox, await invite.getAttribute('href'));
+    const spot = await openForm(inbox, href);
     await spot.locator('#answer-q_1').fill('試験 太郎');
     await spot.locator('#answer-q_2').selectOption('新規提出');
     const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
@@ -392,7 +503,7 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     assert.deepEqual(await readFile(await (await pdfDownload).path()), pdf);
 
     await records.getByRole('button', { name: '補正・連絡', exact: false }).click();
-    const formLink = new URL(await invite.getAttribute('href'), owner.url()).href;
+    const formLink = new URL(href, owner.url()).href;
     await owner.locator('#composer-input').fill(formLink);
     await owner.locator('#btn-send').click();
     await owner.locator('#messages .msg.out').getByRole('link', { name: 'フォームに回答' }).waitFor();
@@ -441,6 +552,7 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     assert.equal(blobUploads.length, 1);
     assert.ok(blobUploads[0].byteLength > 1024 * 1024);
     await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
     await records.locator('select').first().selectOption({ label: '審査済み' });
     await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
     assert.equal(await records.locator('select').first().inputValue(), 'active');

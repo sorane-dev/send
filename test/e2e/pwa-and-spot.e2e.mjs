@@ -256,11 +256,12 @@ test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW
     await cdp.evaluate(`document.getElementById('modal-settings').close(); document.getElementById('btn-mode-roster').click();`);
     await cdp.waitFor(`!document.getElementById('roster-pane').classList.contains('hidden')`);
     await cdp.evaluate(`
+      document.getElementById('btn-roster-legacy').click();
       document.getElementById('roster-create-title').value = 'E2E 避難所名簿';
       document.getElementById('roster-template-kind').value = 'evacuee';
       document.getElementById('roster-create-form').requestSubmit();
     `);
-    await cdp.waitFor(`document.getElementById('roster-select')?.options?.length >= 1`);
+    await cdp.waitFor(`document.getElementById('roster-event-list')?.textContent.includes('E2E 避難所名簿')`);
 
     // Exercise AI and Wallet workspace mode switches
     await cdp.evaluate(`document.getElementById('btn-mode-ai').click();`);

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   createSignedManifest,
+  didJwkFromPublicJwk,
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
@@ -37,6 +38,7 @@ import {
   validateSpotResponseV2Values,
 } from '../protocol/spot-intake.js';
 import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
+import { createMemoryOnlineFormStore, ONLINE_FORM_TTL_MS } from '../worker/online-forms.js';
 import { verifySdJwtCredential } from '../worker/vc-verifier.js';
 import { buildGuardedMessages, CloudContextConsentRequiredError } from '../protocol/ai-assistant.js';
 import { answerProcedureQuestion } from '../protocol/procedure-guidance.js';
@@ -569,11 +571,11 @@ test('Spot form-view.js renders and reads all field types, v2 options, summary, 
   }
 });
 
-test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and renders roster views', async () => {
+test('the organizer can separate templates and drafts, retry publication, and recover from a failed response save', async () => {
   const { readFile } = await import('node:fs/promises');
   const { initRosterUi } = await import('../dist/app/roster-ui.js');
-  const { generateEncryptionKeyPair, createSignedManifest, didJwkFromPublicJwk, keyHashFromDid } = await import('../protocol/delivery-envelope.js');
   const siteEntryMd = await readFile(new URL('../docs/templates/site-entry.procedure.md', import.meta.url), 'utf8');
+  const studySessionMd = await readFile(new URL('../docs/templates/study-session.procedure.md', import.meta.url), 'utf8');
 
   const elements = new Map();
   function makeEl(id = '', tag = 'DIV') {
@@ -590,6 +592,7 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
       className: '',
       textContent: '',
       innerHTML: '',
+      parentElement: {},
       dataset: {},
       children: [],
       options: [],
@@ -621,6 +624,7 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
     };
   }
   const $ = (id) => {
+    if (id === 'roster-invite-qr') return null;
     if (!elements.has(id)) {
       const el = makeEl(id);
       if (id === 'roster-filter-status') {
@@ -633,14 +637,6 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
       elements.set(id, el);
     }
     return elements.get(id);
-  };
-
-  const origDoc = globalThis.document;
-  const origUrl = globalThis.URL;
-  globalThis.document = {
-    createElement: (tag) => makeEl('', tag),
-    createTextNode: (t) => ({ textContent: String(t) }),
-    body: makeEl('body', 'BODY'),
   };
 
   const signing = await generateSigningKeyPair('ES256');
@@ -662,23 +658,46 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
   };
   const toasts = [];
   let saved = 0;
-  let attachedGuide = null;
+  let failVaultSave = false;
+  let publishRequestCount = 0;
+  let now = Date.now();
+  const relay = createMemoryDeliveryRelayStore();
+  await relay.putManifest(keyHash, manifest);
+  const onlineForms = createMemoryOnlineFormStore();
+  const relayFetch = async (url, init) => {
+    if (url === './study-session.procedure.md') return new Response(studySessionMd);
+    if (init?.method === 'PUT' && url.startsWith(`${relayUrl}/api/delivery/v1/forms/`)) {
+      publishRequestCount += 1;
+      if (publishRequestCount === 1) return new Response(null, { status: 503 });
+    }
+    return dispatchDeliveryRelay(new Request(url, init), relay, { onlineForms, nowMs: () => now });
+  };
+
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  globalThis.document = {
+    createElement: (tag) => makeEl('', tag),
+    createTextNode: (t) => ({ textContent: String(t) }),
+    body: makeEl('body', 'BODY'),
+  };
+  globalThis.fetch = relayFetch;
 
   try {
-    const { renderRosterView } = initRosterUi({
+    const { renderRosterView, renderEventList } = initRosterUi({
       state,
-      saveState: () => { saved += 1; },
+      saveState: async () => {
+        if (failVaultSave) throw new Error('Vault write failed');
+        saved += 1;
+      },
       toast: (msg, kind) => toasts.push({ msg, kind }),
       $,
-      attachProcedureGuide: (g) => { attachedGuide = g; },
+      attachProcedureGuide: () => {},
       getRelayApiBase: (u) => `${(u || relayUrl).replace(/\/+$/, '')}/api/delivery/v1`,
       ensureManifest: async () => manifest,
     });
 
-    // 1. Empty state render
     renderRosterView();
 
-    // 2. Import site-entry.procedure.md and install as procedure ledger
     $('procedure-file').files = [{
       name: 'site-entry.procedure.md',
       size: Buffer.byteLength(siteEntryMd),
@@ -686,28 +705,105 @@ test('PWA roster-ui.js imports site-entry.procedure.md, creates ledgers, and ren
     }];
     await $('procedure-file').trigger('change');
     await $('btn-procedure-install').trigger('click');
-    assert.ok(Object.keys(state.rosters).length >= 1, `Procedure ledger should be installed (status=${$('procedure-import-status').textContent})`);
+    assert.equal(Object.keys(state.rosters).length, 0);
+    assert.equal(state.procedureTemplates.length, 1);
+    assert.equal(state.procedureTemplates[0].source, siteEntryMd);
     assert.ok(saved >= 1);
 
-    // 3. Attach guide to AI & render view
-    await $('btn-procedure-ask-ai').trigger('click');
-    assert.ok(attachedGuide !== null);
+    await $('btn-roster-new').trigger('click');
+    await $('btn-event-templates').trigger('click');
+    assert.equal($('roster-template-list').children.length, 1);
+    await $('btn-roster-back').trigger('click');
+    await $('event-template-choices').children[0].children[0].trigger('click');
+    await $('event-details-step').trigger('submit');
+    assert.match($('event-details-error').textContent, /受付名を入力/);
+    $('event-title').value = '検証用の勉強会';
+    $('event-overview').value = '案'.repeat(240);
+    $('event-where').value = 'A室';
+    await $('event-details-step').trigger('submit');
+    assert.match($('event-details-error').textContent, /240文字/);
+    $('event-overview').value = '参加者向けの案内';
+    await $('btn-event-add-question').trigger('click');
+    const [question, required, remove] = $('event-questions').children.at(-1).children;
+    question.value = '知りたいテーマ';
+    await question.trigger('input');
+    required.children[0].checked = true;
+    await required.children[0].trigger('change');
+    await $('event-details-step').trigger('submit');
+    assert.equal($('event-review-step').classList.contains('hidden'), false);
+    await $('btn-event-edit').trigger('click');
+    await remove.trigger('click');
+    assert.equal($('event-questions').children.length, 3);
+    await $('event-details-step').trigger('submit');
+    failVaultSave = true;
+    await $('btn-event-save-draft').trigger('click');
+    assert.equal(Object.keys(state.rosters).length, 0);
+    assert.match($('event-review-error').textContent, /Vault write failed/);
+    failVaultSave = false;
+    await $('btn-event-save-draft').trigger('click');
+    const [event] = Object.values(state.rosters);
+    assert.equal(event.invitation, undefined);
+    assert.equal(event.eventInfo.where, 'A室');
+    assert.equal(publishRequestCount, 0);
+    assert.equal(renderEventList(makeEl(), { search: '検証用' }), 1);
+    assert.equal(renderEventList(makeEl(), { search: '別の受付' }), 0);
 
-    // 4. Create an evacuee roster and enable medical role
+    await $('btn-roster-edit-draft').trigger('click');
+    assert.equal($('event-title').value, '検証用の勉強会');
+    await $('event-details-step').trigger('submit');
+    await $('btn-event-publish').trigger('click');
+    const [retryDraft] = Object.values(state.rosters);
+    assert.equal(retryDraft.invitation, undefined);
+    assert.equal($('roster-invite-box').classList.contains('hidden'), true);
+    assert.match($('roster-share-status').textContent, /503/);
+    await Promise.all([
+      $('btn-roster-gen-qr').trigger('click'),
+      $('btn-roster-gen-qr').trigger('click'),
+    ]);
+    assert.equal(publishRequestCount, 2);
+    assert.equal(retryDraft.invitation.mode, 'online');
+    assert.ok($('link-roster-spot-open').href.endsWith(retryDraft.invitation.id));
+
+    const opened = { ...retryDraft.invitation, manifest };
+    const answer = await prepareSpotResponseV2(opened, { full_name: '検証用 太郎', note: 'よろしくお願いします' });
+    await submitSpotResponseV2(opened, answer.envelope, relayFetch);
+    await $('btn-roster-back-responses').trigger('click');
+    failVaultSave = true;
+    await $('btn-roster-collect-online').trigger('click');
+    assert.equal(retryDraft.events.length, 0);
+    assert.match($('roster-refresh-status').textContent, /Vault write failed/);
+    failVaultSave = false;
+    await $('btn-roster-collect-online').trigger('click');
+    assert.equal($('roster-entries-tbody').children[0].children[0].children[0].textContent, '検証用 太郎');
+    await $('btn-roster-collect-online').trigger('click');
+    assert.equal(retryDraft.events.length, 1);
+    assert.match($('roster-entries-heading').textContent, /回答 1 件/);
+    await $('btn-roster-settings-panel').trigger('click');
+    assert.equal($('roster-settings').classList.contains('hidden'), false);
+
+    const originalLink = retryDraft.invitation.id;
+    const formUrl = `${relayUrl}/api/delivery/v1/forms/${originalLink}`;
+    now += ONLINE_FORM_TTL_MS;
+    assert.equal((await relayFetch(formUrl)).status, 404);
+    await $('btn-roster-share-panel').trigger('click');
+    await $('btn-roster-renew-link').trigger('click');
+    assert.equal(retryDraft.invitation.id, originalLink);
+    assert.equal((await relayFetch(formUrl)).status, 200);
+    assert.equal(retryDraft.events.length, 1);
+
     $('roster-create-title').value = '第一避難所名簿';
     $('roster-template-kind').value = 'evacuee';
     await $('roster-create-form').trigger('submit');
     assert.equal(Object.keys(state.rosters).length, 2);
     await $('btn-roster-enable-medical').trigger('click');
 
-    // 5. Render view and trigger status/search filters
     $('roster-filter-status').value = 'all';
     $('roster-search').value = '';
     renderRosterView();
     assert.ok(toasts.length > 0);
   } finally {
     globalThis.document = origDoc;
-    globalThis.URL = origUrl;
+    globalThis.fetch = origFetch;
   }
 });
 
