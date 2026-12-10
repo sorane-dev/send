@@ -267,14 +267,16 @@ test('GitHub App PKCE helpers enforce HTTPS and produce S256 authorize URL', asy
   assert.equal(isGitHubTokenExpired(session), false);
 });
 
-test('PWA HTML, JS, and SW expose Chat / AI / Wallet 3-mode UI without inline styles', async () => {
+test('PWA exposes Home, Intake, and Wallet tabs with the guide in conversations', async () => {
   const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
   const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
   const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
 
   assert.match(html, /id="btn-mode-chat"/);
-  assert.match(html, /id="btn-mode-ai"/);
+  assert.match(html, /id="btn-mode-roster"/);
   assert.match(html, /id="btn-mode-wallet"/);
+  assert.doesNotMatch(html, /id="btn-mode-ai"/);
+  assert.match(appJs, /guideButton\.id = 'btn-guide-thread'/);
   assert.match(html, /id="ai-pane"/);
   assert.match(html, /id="wallet-pane"/);
   assert.match(html, /id="ai-trust-badge"/);

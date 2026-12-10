@@ -45,6 +45,7 @@ html, body {
 }
 .toast.ok { border-color: var(--ok); color: var(--ok); }
 .toast.err { border-color: var(--danger); color: var(--danger); }
+body:has(.shell:not(.hidden)) .toast { top: calc(4rem + env(safe-area-inset-top)); }
 
 /* Buttons & Inputs */
 .btn {
@@ -148,7 +149,8 @@ input[type="search"] {
 /* 2-Pane Signal Shell */
 .shell {
   display: grid;
-  grid-template-columns: 320px 1fr;
+  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   height: 100vh;
   height: 100dvh;
 }
@@ -169,7 +171,6 @@ input[type="search"] {
   border-bottom: 1px solid var(--border);
   min-height: 3.5rem;
 }
-.pane-title { font-weight: 700; font-size: 1.05rem; margin-right: auto; }
 .icon-actions { display: flex; gap: 0.25rem; }
 
 .me-badge {
@@ -367,8 +368,6 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.65); }
   font-size: 0.85rem;
 }
 .dev-details summary { cursor: pointer; color: var(--muted); margin-bottom: 0.6rem; }
-
-.mobile-only { display: none; }
 
 /* AI Agent Delegation & HITL Approval */
 dialog.modal.modal-wide { max-width: 560px; }
@@ -843,24 +842,32 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 .inline-reveal { display: inline-flex; align-items: center; gap: 0.35rem; }
 .id-card-mynumber-top { display: flex; justify-content: space-between; align-items: center; }
 
-/* 3-Mode Navigation (Chat — AI — Wallet) */
-.mode-nav {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 0.35rem;
-  padding: 0.55rem 0.65rem;
-  border-top: 1px solid var(--border);
+/* Workspace header */
+.workspace-header {
+  grid-column: 1 / -1;
+  gap: 0.5rem;
+  padding: max(0.35rem, env(safe-area-inset-top)) 0.75rem 0.35rem;
   background: var(--sidebar);
 }
+.workspace-header .icon-actions { flex: none; }
+.mode-nav {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex: 0 1 16rem;
+  min-width: 0;
+  margin-inline-end: auto;
+  gap: 0.2rem;
+}
 .mode-btn {
-  padding: 0.5rem 0.4rem;
+  padding: 0.45rem 0.125rem;
   border-radius: 0.55rem;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   font-weight: 600;
-  font-size: 0.84rem;
+  font-size: 0.875rem;
+  white-space: nowrap;
 }
 .mode-btn:hover { background: var(--surface); color: var(--text); }
 .mode-btn.active {
@@ -1017,12 +1024,18 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 }
 
 @media (max-width: 720px) {
-  .shell { grid-template-columns: 1fr; }
-  .shell.chat-open .sidebar { display: none; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .shell:is(.chat-open, .mode-roster, .mode-ai, .mode-wallet) .sidebar { display: none; }
   .shell.mode-chat:not(.chat-open) {
     display: flex;
     flex-direction: column;
     overflow-y: auto;
+  }
+  .shell.mode-chat:not(.chat-open) .workspace-header {
+    flex: none;
+    position: sticky;
+    top: 0;
+    z-index: 20;
   }
   .shell.mode-chat:not(.chat-open) .sidebar {
     order: 2;
@@ -1041,33 +1054,12 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
     border-bottom: 1px solid var(--border);
   }
   .shell.has-managed-events.mode-chat:not(.chat-open) .chat-pane { order: 2; flex: none; }
-  .shell.mode-chat:not(.chat-open) .mode-nav {
-    position: sticky;
-    bottom: 0;
-    z-index: 20;
-  }
-  .shell.has-managed-events.mode-chat:not(.chat-open) .mode-nav { position: static; }
-  .mode-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .mode-btn { padding-inline: .15rem; font-size: .75rem; }
-  .desktop-mode-label { display: none; }
-  .shell.mode-roster { grid-template-rows: auto minmax(0, 1fr); }
-  .shell.mode-roster .sidebar,
-  .shell.mode-ai .sidebar,
-  .shell.mode-wallet .sidebar { height: auto; border-right: none; border-bottom: 1px solid var(--border); }
-  .shell.mode-roster .search-wrap,
-  .shell.mode-roster .chat-list,
-  .shell.mode-roster .first-contact,
-  .shell.mode-roster .chat-events,
-  .shell.mode-ai .search-wrap,
-  .shell.mode-ai .chat-list,
-  .shell.mode-ai .chat-events,
-  .shell.mode-wallet .search-wrap,
-  .shell.mode-wallet .chat-list,
-  .shell.mode-wallet .chat-events { display: none; }
   .ai-github-grid { grid-template-columns: 1fr; }
-  .mobile-only { display: inline-grid; }
 }
 
+@media (max-width: 375px) {
+  .workspace-header .me-badge { display: none; }
+}
 
 /* ============================================================================
  * Organizer Roster Mode (#roster-pane)
@@ -1421,6 +1413,16 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 .chat-item.system-item:hover {
   background: rgba(44, 107, 237, 0.14);
 }
+button.chat-item.system-item {
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+.chat-item.system-item.active {
+  border-color: var(--signal-blue);
+  background: var(--surface);
+}
 .avatar.guide-avatar {
   background: #1d4ed8;
 }
@@ -1577,6 +1579,7 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
     background: #fff;
     color: #111;
   }
+  body.printing-roster-qr .workspace-header,
   body.printing-roster-qr .sidebar,
   body.printing-roster-qr .roster-header,
   body.printing-roster-qr #procedure-builder-card,
@@ -1621,9 +1624,6 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 }
 
 /* Mobile UX Polish: Safe-area, Touch Targets, Bottom-Sheet Modals, Card Table & Anti-Zoom */
-.pane-header {
-  padding-top: max(0.75rem, env(safe-area-inset-top));
-}
 .chat-header .chat-peer-info {
   min-width: 0;
   flex: 1;
@@ -1633,9 +1633,6 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.mode-nav {
-  padding-bottom: max(0.35rem, env(safe-area-inset-bottom));
 }
 .composer {
   padding-bottom: max(0.65rem, env(safe-area-inset-bottom));

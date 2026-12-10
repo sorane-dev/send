@@ -183,6 +183,8 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('#ai-input').fill('申請方法は？');
     await owner.locator('#ai-input').press('Enter');
     await owner.locator('#ai-messages').getByText('入構研修を修了した人が使う架空の申請です。', { exact: false }).waitFor();
+    await owner.locator('#btn-back-guide').click();
+    await owner.locator('#roster-settings').waitFor();
     await owner.locator('#btn-mode-roster').click();
     await owner.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
     await owner.locator('#btn-roster-share-panel').click();
@@ -273,6 +275,46 @@ test('a mobile applicant can revise and approve a response before it reaches the
 });
 
 const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+
+test('the header tabs stay on one row and the guide opens as a Home thread', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    for (const width of [320, 1280]) {
+      const options = width === 320 ? { ...mobile, viewport: { width, height: 720 } } : { viewport: { width, height: 800 } };
+      const owner = await enroll('試験 利用者', '/app/', options);
+      const header = owner.locator('.workspace-header');
+      const tabs = header.locator('#mode-nav').getByRole('button');
+      const toast = owner.locator('#toast');
+      await toast.waitFor();
+      assert.ok((await toast.boundingBox()).y >= (await header.boundingBox()).height);
+      assert.deepEqual(await tabs.allInnerTexts(), ['ホーム', '受付', '証明書']);
+      const layout = await tabs.evaluateAll((elements) => elements.map((element) => ({
+        top: element.getBoundingClientRect().top,
+        textFits: element.scrollWidth <= element.clientWidth,
+      })));
+      assert.equal(new Set(layout.map(({ top }) => top)).size, 1);
+      assert.ok(layout.every(({ textFits }) => textFits));
+      assert.ok(await header.evaluate((element) => element.scrollWidth <= element.clientWidth));
+
+      await header.getByRole('button', { name: '受付', exact: true }).click();
+      await owner.locator('#roster-overview').waitFor();
+      await header.getByRole('button', { name: '証明書', exact: true }).click();
+      await owner.locator('#wallet-pane').waitFor();
+      await header.getByRole('button', { name: 'ホーム', exact: true }).click();
+      await owner.locator('#btn-guide-thread').press('Enter');
+      await owner.locator('#guide-title').waitFor();
+      assert.equal(await owner.locator('#btn-mode-chat').getAttribute('aria-pressed'), 'true');
+      assert.ok(await header.isVisible());
+      await owner.locator('#btn-back-guide').click();
+      await owner.locator('#empty-chat').waitFor();
+      await owner.locator('#btn-guide-thread').waitFor();
+      await owner.close();
+    }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('an organizer can resume a draft and manage two events from one template in the mobile talk list', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openPage, openForm, submissions, pageErrors } = await procedureBrowser(t);

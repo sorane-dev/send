@@ -412,8 +412,12 @@ function renderChatList() {
 
     if (!q || '使い方ガイド'.includes(q) || 'guide'.includes(q) || 'サポート'.includes(q)) {
       const guideLi = document.createElement('li');
-      guideLi.className = `chat-item system-item${state.activeMode === 'ai' ? ' active' : ''}`;
-      guideLi.addEventListener('click', () => setWorkspaceMode('ai'));
+      const guideButton = document.createElement('button');
+      guideButton.id = 'btn-guide-thread';
+      guideButton.type = 'button';
+      guideButton.className = `chat-item system-item${state.activeMode === 'ai' ? ' active' : ''}`;
+      guideButton.setAttribute?.('aria-current', state.activeMode === 'ai' ? 'true' : 'false');
+      guideButton.addEventListener('click', () => openGuide());
       const gAv = document.createElement('div');
       gAv.className = 'avatar guide-avatar';
       gAv.textContent = '🛡';
@@ -426,7 +430,8 @@ function renderChatList() {
       gPrev.className = 'chat-preview';
       gPrev.textContent = 'ファイル送信や暗号化の仕組みを質問できます';
       gMeta.append(gName, gPrev);
-      guideLi.append(gAv, gMeta);
+      guideButton.append(gAv, gMeta);
+      guideLi.appendChild(guideButton);
       list.appendChild(guideLi);
     }
 
@@ -479,7 +484,7 @@ function renderChatList() {
     const display = c.label || c.alias;
 
     const li = document.createElement('li');
-    li.className = `chat-item${state.activePeer === c.keyHash ? ' active' : ''}`;
+    li.className = `chat-item${state.activeMode === 'chat' && state.activePeer === c.keyHash ? ' active' : ''}`;
     li.addEventListener('click', () => openChat(c.keyHash));
 
     const avatar = document.createElement('div');
@@ -763,6 +768,12 @@ function openChat(keyHash) {
     delete state.unreadCounts[keyHash];
     updateUnreadBadge();
   }
+  setWorkspaceMode('chat');
+}
+
+function openHome() {
+  state.activePeer = null;
+  clearStagedFile();
   setWorkspaceMode('chat');
 }
 
@@ -3341,12 +3352,7 @@ function init() {
   });
 
   $('chat-search').addEventListener('input', renderChatList);
-  $('btn-back-list').addEventListener('click', () => {
-    state.activePeer = null;
-    clearStagedFile();
-    renderChatList();
-    renderActiveChat();
-  });
+  $('btn-back-list').addEventListener('click', openHome);
 
   $('btn-open-agents').addEventListener('click', () => {
     renderAgentManagement();
@@ -3469,7 +3475,7 @@ function init() {
     shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
   });
   $('btn-home-open-forms').addEventListener('click', openEventOverview);
-  $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
+  $('btn-home-open-guide')?.addEventListener('click', () => openGuide());
   $('btn-home-sync')?.addEventListener('click', () => checkInbox());
   $('btn-home-open-settings')?.addEventListener('click', openSettingsModal);
   $('btn-home-open-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
@@ -3594,6 +3600,13 @@ function getSafeSessionStorage() {
 
 let rosterUi = null;
 let procedureGuide = null;
+let guideBackMode = 'home';
+
+function openGuide(backMode = 'home') {
+  guideBackMode = backMode;
+  setWorkspaceMode('ai');
+  $('guide-title')?.focus?.();
+}
 
 function renderManagedEvents() {
   const list = $('chat-event-list');
@@ -3632,21 +3645,17 @@ function setWorkspaceMode(mode) {
   const modeButtons = [
     ['chat', $('btn-mode-chat')],
     ['roster', $('btn-mode-roster')],
-    ['ai', $('btn-mode-ai')],
     ['wallet', $('btn-mode-wallet')],
   ];
+  const activeTab = next === 'ai' ? 'chat' : next;
   for (const [key, btn] of modeButtons) {
     if (!btn) continue;
-    const isActive = key === next;
+    const isActive = key === activeTab;
     btn.classList.toggle('active', isActive);
     btn.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
   }
 
-  const titleEl = $('sidebar-title');
-  if (titleEl) {
-    titleEl.textContent = next === 'roster' ? 'イベント・受付' : next === 'ai' ? '使い方ガイド' : next === 'wallet' ? '証明書ウォレット' : 'ホーム・トーク';
-  }
-
+  if (state.identity) renderChatList();
   if (next === 'roster') {
     rosterUi?.renderRosterView();
   } else if (next === 'wallet') {
@@ -3655,7 +3664,6 @@ function setWorkspaceMode(mode) {
     renderAiMessages();
     updateAiTrustUi().catch(() => {});
   } else if (state.identity) {
-    renderChatList();
     renderActiveChat();
   }
 }
@@ -4071,23 +4079,26 @@ function initAiAndWalletModes() {
       $('ai-cloud-consent').checked = false;
       $('ai-procedure-title').textContent = `申請案内（${guide.title}）`;
       $('ai-procedure-context').classList.remove('hidden');
-      setWorkspaceMode('ai');
+      openGuide('roster');
       $('ai-input').focus();
     },
   });
   if (state.identity && location.hash === '#procedure-template') setWorkspaceMode('roster');
-  $('btn-mode-chat')?.addEventListener('click', () => setWorkspaceMode('chat'));
+  $('btn-mode-chat')?.addEventListener('click', openHome);
   $('btn-mode-roster')?.addEventListener('click', openEventOverview);
-  $('btn-mode-ai')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
+  $('btn-back-guide')?.addEventListener('click', () => {
+    if (guideBackMode === 'home') openHome();
+    else setWorkspaceMode(guideBackMode);
+  });
 
   $('btn-ask-ai-chat')?.addEventListener('click', () => {
     if ($('ai-attach-chat')) $('ai-attach-chat').checked = true;
-    setWorkspaceMode('ai');
+    openGuide('chat');
   });
   $('btn-wallet-ask-ai')?.addEventListener('click', () => {
     if ($('ai-attach-wallet')) $('ai-attach-wallet').checked = true;
-    setWorkspaceMode('ai');
+    openGuide('wallet');
   });
   $('btn-ai-open-agents')?.addEventListener('click', () => {
     renderAgentManagement();

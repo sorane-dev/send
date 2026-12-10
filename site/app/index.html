@@ -59,18 +59,21 @@
   </section>
 
   <!-- 2. Main Workspace Shell -->
-  <div id="app-shell" class="shell hidden">
-    <!-- Left Pane: Chat & Support List + Mode Navigation -->
+  <div id="app-shell" class="shell mode-chat hidden">
+    <header class="pane-header workspace-header">
+      <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
+      <nav id="mode-nav" class="mode-nav" aria-label="表示切替">
+        <button type="button" id="btn-mode-chat" class="mode-btn active badge-host" aria-pressed="true" aria-controls="chat-pane ai-pane">ホーム<span id="chat-unread-badge" class="badge hidden">0</span></button>
+        <button type="button" id="btn-mode-roster" class="mode-btn" aria-pressed="false" aria-controls="roster-pane">受付</button>
+        <button type="button" id="btn-mode-wallet" class="mode-btn" aria-pressed="false" aria-controls="wallet-pane">証明書</button>
+      </nav>
+      <div class="icon-actions">
+        <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AIエージェント委任と承認" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
+        <button type="button" id="btn-open-new-chat" class="icon-btn" title="新規作成" aria-label="新規作成">＋</button>
+        <button type="button" id="btn-open-settings" class="icon-btn" title="設定と共有リンク" aria-label="Settings">⚙</button>
+      </div>
+    </header>
     <aside id="sidebar" class="sidebar">
-      <header class="pane-header">
-        <div class="me-badge" id="me-avatar" title="設定を開く">S</div>
-        <span class="pane-title" id="sidebar-title">ホーム・トーク</span>
-        <div class="icon-actions">
-          <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AIエージェント委任と承認" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
-          <button type="button" id="btn-open-new-chat" class="icon-btn" title="新規作成" aria-label="新規作成">＋</button>
-          <button type="button" id="btn-open-settings" class="icon-btn" title="設定と共有リンク" aria-label="Settings">⚙</button>
-        </div>
-      </header>
       <div class="search-wrap">
         <input id="chat-search" type="search" placeholder="トーク・イベントを検索">
       </div>
@@ -86,14 +89,6 @@
         <button type="button" id="btn-add-contact-link" class="btn full">相手のリンクを登録</button>
         <button type="button" id="btn-check-first-inbox" class="link-btn">新着を確認</button>
       </section>
-      <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
-        <button type="button" id="btn-mode-chat" class="mode-btn active badge-host" data-mode="chat" aria-pressed="true">🏠 ホーム<span id="chat-unread-badge" class="badge hidden">0</span></button>
-        <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-label="イベント・受付" aria-pressed="false">
-          <span class="desktop-mode-label">イベント・受付</span><span class="mobile-only">受付</span>
-        </button>
-        <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">🛡 ガイド</button>
-        <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 証明書</button>
-      </nav>
     </aside>
 
     <!-- Right Pane: Purpose-Driven Home & Active Conversation -->
@@ -149,11 +144,12 @@
       </div>
     </main>
 
-    <!-- Right Pane: AI Assistant & Profile E Hub (AI Mode) -->
-    <section id="ai-pane" class="mode-pane hidden" aria-label="AI Assistant">
+    <!-- Guide thread -->
+    <section id="ai-pane" class="mode-pane hidden" aria-labelledby="guide-title">
       <header class="pane-header ai-header">
         <div class="ai-header-title">
-          <strong>✨ AI Assistant</strong>
+          <button type="button" id="btn-back-guide" class="icon-btn" title="前の画面に戻る" aria-label="前の画面に戻る">←</button>
+          <strong id="guide-title" tabindex="-1">使い方ガイド</strong>
           <span id="ai-trust-badge" class="trust-badge local">🔒 On-device (Offline)</span>
         </div>
         <div class="ai-header-controls">

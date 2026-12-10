@@ -263,8 +263,8 @@ test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW
     `);
     await cdp.waitFor(`document.getElementById('roster-event-list')?.textContent.includes('E2E 避難所名簿')`);
 
-    // Exercise AI and Wallet workspace mode switches
-    await cdp.evaluate(`document.getElementById('btn-mode-ai').click();`);
+    // Open the guide thread from Home, then switch to Wallet.
+    await cdp.evaluate(`document.getElementById('btn-mode-chat').click(); document.getElementById('btn-guide-thread').click();`);
     await cdp.waitFor(`!document.getElementById('ai-pane').classList.contains('hidden')`);
     await cdp.evaluate(`document.getElementById('btn-mode-wallet').click();`);
     await cdp.waitFor(`!document.getElementById('wallet-pane').classList.contains('hidden')`);
