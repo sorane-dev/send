@@ -761,7 +761,10 @@ export async function collectSpotRosterV2(
         recipientPrivateJwk: keys.encryption,
         recipientDid: form.receiverDid,
       });
+      if (relayId !== undefined && opened.contentType !== CONTENT_TYPE_V2) return;
       const payload = object(opened.payload);
+      // A recipient inbox can contain several forms in addition to ordinary messages.
+      if (relayId !== undefined && typeof payload.roster_id === 'string' && payload.roster_id !== form.rosterId) return;
       const submittedAt = payload.submitted_at;
       if (opened.contentType !== CONTENT_TYPE_V2
         || payload.form_sha256 !== formSha256

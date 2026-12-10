@@ -136,6 +136,7 @@ const state = {
   identity: null, // { displayName, relayUrl, signing, encryption, did, keyHash, manifest, passkeyProtected? }
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
   rosters: {},    // roster_id -> { roster, events, invitation? }
+  procedureTemplates: [],
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
   unreadCounts: {}, // peerKeyHash -> unread count
   stagedFile: null, // File staged before send
@@ -203,6 +204,7 @@ function snapshot() {
     identity: state.identity,
     contacts: state.contacts,
     rosters: state.rosters,
+    procedureTemplates: state.procedureTemplates,
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
   };
@@ -250,6 +252,18 @@ function applySnapshot(parsed) {
   state.identity = parsed.identity;
   state.contacts = parsed.contacts || {};
   state.rosters = parsed.rosters && typeof parsed.rosters === 'object' ? parsed.rosters : {};
+  if (Array.isArray(parsed.procedureTemplates)) {
+    state.procedureTemplates = parsed.procedureTemplates;
+  } else {
+    const templates = new Map();
+    for (const record of Object.values(state.rosters)) {
+      const procedure = record?.procedure;
+      if (!procedure?.template || typeof procedure.source !== 'string') continue;
+      const { id, title, version } = procedure.template;
+      templates.set(JSON.stringify([id, version]), { id, title, version, source: procedure.source });
+    }
+    state.procedureTemplates = [...templates.values()];
+  }
   state.messages = parsed.messages || {};
   state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   state.activePeer = null;
@@ -382,6 +396,7 @@ function renderShell() {
 }
 
 function renderChatList() {
+  renderManagedEvents();
   const list = $('chat-list');
   const firstContact = Object.keys(state.contacts).length === 0;
   $('first-contact').classList.toggle('hidden', !firstContact);
@@ -3337,7 +3352,16 @@ function init() {
     renderAgentManagement();
     $('modal-agents').showModal();
   });
-  $('btn-open-new-chat').addEventListener('click', () => openNewChat());
+  $('btn-open-new-chat').addEventListener('click', () => $('modal-new-action').showModal());
+  $('btn-new-action-chat')?.addEventListener('click', () => {
+    $('modal-new-action').close();
+    openNewChat();
+  });
+  $('btn-new-action-event')?.addEventListener('click', () => {
+    $('modal-new-action').close();
+    setWorkspaceMode('roster');
+    rosterUi?.showNewEvent();
+  });
   $('btn-add-contact-link').addEventListener('click', () => openNewChat());
   $('btn-check-first-inbox').addEventListener('click', () => checkInbox());
   for (const id of ['btn-invite-first-contact', 'btn-invite-from-settings']) {
@@ -3444,7 +3468,7 @@ function init() {
   $('btn-home-invite').addEventListener('click', (event) => {
     shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
   });
-  $('btn-home-open-forms').addEventListener('click', () => setWorkspaceMode('roster'));
+  $('btn-home-open-forms').addEventListener('click', openEventOverview);
   $('btn-home-open-wallet-card')?.addEventListener('click', () => setWorkspaceMode('wallet'));
   $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-home-sync')?.addEventListener('click', () => checkInbox());
@@ -3572,6 +3596,25 @@ function getSafeSessionStorage() {
 let rosterUi = null;
 let procedureGuide = null;
 
+function renderManagedEvents() {
+  const list = $('chat-event-list');
+  const count = state.identity && rosterUi?.renderEventList(list, {
+    search: ($('chat-search')?.value || '').trim().toLocaleLowerCase(),
+    onOpen(id) {
+      setWorkspaceMode('roster');
+      rosterUi?.openRecord(id);
+    },
+  });
+  $('app-shell')?.classList.toggle('has-managed-events', Boolean(state.identity && Object.keys(state.rosters).length));
+  $('chat-events')?.classList.toggle('hidden', !count);
+  if (!state.identity) list?.replaceChildren();
+}
+
+function openEventOverview() {
+  setWorkspaceMode('roster');
+  rosterUi?.showOverview();
+}
+
 function setWorkspaceMode(mode) {
   const next = mode === 'ai' || mode === 'wallet' || mode === 'roster' ? mode : 'chat';
   state.activeMode = next;
@@ -3602,7 +3645,7 @@ function setWorkspaceMode(mode) {
 
   const titleEl = $('sidebar-title');
   if (titleEl) {
-    titleEl.textContent = next === 'roster' ? 'フォーム・名簿' : next === 'ai' ? '使い方ガイド' : next === 'wallet' ? '証明書ウォレット' : 'ホーム・トーク';
+    titleEl.textContent = next === 'roster' ? 'イベント・受付' : next === 'ai' ? '使い方ガイド' : next === 'wallet' ? '証明書ウォレット' : 'ホーム・トーク';
   }
 
   if (next === 'roster') {
@@ -3996,7 +4039,7 @@ async function handleGitHubOAuthCallbackIfPresent() {
 
 function initAiAndWalletModes() {
   rosterUi = initRosterUi({
-    state, saveState, toast, $, getRelayApiBase,
+    state, saveState, toast, $, getRelayApiBase, onRecordsChanged: renderManagedEvents,
     async ensureManifest(identity, relay) {
       const published = await fetchManifest(relay, identity.keyHash);
       if (!published || published.seq < identity.manifest.seq) await publishManifest(identity);
@@ -4035,7 +4078,7 @@ function initAiAndWalletModes() {
   });
   if (state.identity && location.hash === '#procedure-template') setWorkspaceMode('roster');
   $('btn-mode-chat')?.addEventListener('click', () => setWorkspaceMode('chat'));
-  $('btn-mode-roster')?.addEventListener('click', () => setWorkspaceMode('roster'));
+  $('btn-mode-roster')?.addEventListener('click', openEventOverview);
   $('btn-mode-ai')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));
 

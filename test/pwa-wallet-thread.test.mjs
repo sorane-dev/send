@@ -237,7 +237,8 @@ test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and
   assert.match(html, /id="preset-req-id-basic"/);
   assert.match(html, /id="req-claims-picker"/);
   assert.match(html, /id="disclosure-dcapi-status"/);
-  assert.match(html, /id="btn-preview-onboarding-sample"/);
+  assert.match(html, /id="event-template-choices"/);
+  assert.match(html, /id="chat-event-list"/);
 
   assert.match(css, /\.id-card-mynumber/);
   assert.match(css, /\.id-card-licence/);

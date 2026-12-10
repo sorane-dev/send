@@ -67,13 +67,17 @@
         <span class="pane-title" id="sidebar-title">ホーム・トーク</span>
         <div class="icon-actions">
           <button type="button" id="btn-open-agents" class="icon-btn badge-host" title="AIエージェント委任と承認" aria-label="AI agents">🤖<span id="approval-badge" class="badge hidden">0</span></button>
-          <button type="button" id="btn-open-new-chat" class="icon-btn" title="連絡先を追加" aria-label="New chat">＋</button>
+          <button type="button" id="btn-open-new-chat" class="icon-btn" title="新規作成" aria-label="新規作成">＋</button>
           <button type="button" id="btn-open-settings" class="icon-btn" title="設定と共有リンク" aria-label="Settings">⚙</button>
         </div>
       </header>
       <div class="search-wrap">
-        <input id="chat-search" type="search" placeholder="相手名・エイリアスで検索...">
+        <input id="chat-search" type="search" placeholder="トーク・イベントを検索">
       </div>
+      <section id="chat-events" class="chat-events hidden" aria-labelledby="chat-events-title">
+        <h2 id="chat-events-title" class="chat-section-label">管理中のイベント・受付</h2>
+        <ul id="chat-event-list" class="event-list"></ul>
+      </section>
       <ul id="chat-list" class="chat-list" aria-label="トークとサポート一覧"></ul>
       <section id="first-contact" class="first-contact hidden" aria-labelledby="first-contact-title">
         <h2 id="first-contact-title">最初の相手を追加</h2>
@@ -84,7 +88,9 @@
       </section>
       <nav id="mode-nav" class="mode-nav" aria-label="Workspace modes">
         <button type="button" id="btn-mode-chat" class="mode-btn active badge-host" data-mode="chat" aria-pressed="true">🏠 ホーム<span id="chat-unread-badge" class="badge hidden">0</span></button>
-        <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-pressed="false">📋 フォーム</button>
+        <button type="button" id="btn-mode-roster" class="mode-btn" data-mode="roster" aria-label="イベント・受付" aria-pressed="false">
+          <span class="desktop-mode-label">イベント・受付</span><span class="mobile-only">受付</span>
+        </button>
         <button type="button" id="btn-mode-ai" class="mode-btn" data-mode="ai" aria-pressed="false">🛡 ガイド</button>
         <button type="button" id="btn-mode-wallet" class="mode-btn" data-mode="wallet" aria-pressed="false">🪪 証明書</button>
       </nav>
@@ -111,7 +117,7 @@
             <h3>📋 アンケート・提出を集める</h3>
             <p class="muted small">フォームを作成し、回答リンクを共有して台帳に回収します。</p>
             <div class="btn-row">
-              <button type="button" id="btn-home-open-forms" class="btn primary small-btn">フォーム・名簿を開く</button>
+              <button type="button" id="btn-home-open-forms" class="btn primary small-btn">イベント・受付を開く</button>
             </div>
           </article>
           <article class="home-card">
@@ -325,21 +331,119 @@
     </section>
 
     <!-- Right Pane: Forms, Surveys & Organizer Roster Management (Roster Mode) -->
-    <section id="roster-pane" class="mode-pane hidden" aria-label="フォーム・名簿管理">
+    <section id="roster-pane" class="mode-pane hidden" aria-label="イベント・受付">
       <header class="pane-header roster-header">
-        <div class="roster-header-title">
-          <strong>📋 フォーム・アンケート収集</strong>
-          <span class="trust-badge local">🔒 E2EE 台帳</span>
-        </div>
-        <div class="roster-header-controls">
-          <select id="roster-select" class="ai-select" aria-label="対象フォーム・名簿を選択">
-            <option value="">フォーム・名簿を選択...</option>
-          </select>
-          <button type="button" id="btn-roster-delete" class="btn small-btn hidden" title="選択中のフォーム・名簿を削除">🗑 削除</button>
-        </div>
+        <h2 id="roster-screen-title" tabindex="-1">イベント・受付</h2>
+        <button type="button" id="btn-roster-back" class="btn small-btn hidden">一覧へ</button>
       </header>
+      <div id="roster-body" class="roster-body">
+        <section id="roster-overview" class="roster-screen">
+          <div class="btn-row">
+            <button type="button" id="btn-roster-new" class="btn primary">イベント・受付を作る</button>
+            <button type="button" id="btn-roster-templates" class="btn">テンプレートを管理</button>
+          </div>
+          <p id="roster-empty" class="roster-empty muted">管理中のイベント・受付はありません。</p>
+          <ul id="roster-event-list" class="event-list"></ul>
+          <details class="roster-tools">
+            <summary>その他の作成方法</summary>
+            <div class="btn-row mt-sm">
+              <button type="button" id="btn-roster-builder" class="btn small-btn">質問を一から作る</button>
+              <button type="button" id="btn-roster-legacy" class="btn small-btn">従来の名簿を作る</button>
+            </div>
+          </details>
+        </section>
 
-      <div class="roster-body">
+        <section id="roster-new" class="roster-screen hidden">
+          <div id="event-template-step" class="roster-screen">
+            <h3>テンプレートを選ぶ</h3>
+            <ul id="event-template-choices" class="event-list"></ul>
+            <div class="btn-row">
+              <button type="button" id="btn-event-templates" class="btn small-btn">テンプレートを追加・管理</button>
+              <button type="button" id="btn-event-builder" class="btn small-btn">質問を一から作る</button>
+            </div>
+          </div>
+          <form id="event-details-step" class="roster-screen hidden">
+            <p id="event-template-name" class="small muted"></p>
+            <div class="field">
+              <label for="event-title">イベント・受付名</label>
+              <input id="event-title" type="text" placeholder="例: 1月の勉強会" maxlength="120" required>
+            </div>
+            <div class="builder-meta-grid">
+              <div class="field">
+                <label for="event-when">日時（任意）</label>
+                <input id="event-when" type="text" placeholder="例: 1月16日 19時（日本時間）" maxlength="80">
+              </div>
+              <div class="field">
+                <label for="event-where">場所（任意）</label>
+                <input id="event-where" type="text" placeholder="例: 市民会館 A室" maxlength="80">
+              </div>
+            </div>
+            <details id="event-question-editor" class="roster-card">
+              <summary>入力項目を編集</summary>
+              <div class="field mt-sm">
+                <label for="event-overview">参加者への案内（任意）</label>
+                <textarea id="event-overview" maxlength="240" rows="2"></textarea>
+              </div>
+              <ul id="event-questions" class="event-questions"></ul>
+              <button type="button" id="btn-event-add-question" class="btn small-btn">質問を追加</button>
+            </details>
+            <p id="event-details-error" class="small" role="alert" hidden></p>
+            <div class="btn-row">
+              <button type="submit" class="btn primary">内容を確認</button>
+              <button type="button" id="btn-event-change-template" class="btn">テンプレートを選び直す</button>
+            </div>
+          </form>
+          <section id="event-review-step" class="roster-screen hidden" aria-labelledby="event-review-title">
+            <h3 id="event-review-title" tabindex="-1">受付内容を確認</h3>
+            <div id="event-review-content" class="roster-card"></div>
+            <p id="event-review-error" class="small" role="alert" hidden></p>
+            <div class="btn-row">
+              <button type="button" id="btn-event-publish" class="btn primary">受付を開始</button>
+              <button type="button" id="btn-event-save-draft" class="btn">下書きに保存</button>
+              <button type="button" id="btn-event-edit" class="btn">入力に戻る</button>
+            </div>
+          </section>
+        </section>
+
+        <section id="roster-templates" class="roster-screen hidden">
+          <p id="roster-template-empty" class="small muted">保存したテンプレートはありません。</p>
+          <ul id="roster-template-list" class="event-list"></ul>
+        <article class="roster-card" id="procedure-import">
+          <details id="procedure-import-details" open>
+            <summary class="roster-summary-head">📄 ファイルから追加</summary>
+            <div class="mt-sm">
+              <label for="procedure-file" class="small">soraneDocs 等で保存した .procedure.md</label>
+              <input id="procedure-file" type="file" accept=".md,text/markdown">
+              <p id="procedure-import-status" class="small" role="status"></p>
+              <div id="procedure-preview" class="hidden">
+                <div id="procedure-preview-content"></div>
+                <p class="small">入力項目と案内を確認してください。</p>
+                <button type="button" id="btn-procedure-install" class="btn primary small-btn">テンプレートを保存</button>
+              </div>
+            </div>
+          </details>
+        </article>
+
+        </section>
+        <section id="roster-legacy" class="roster-screen hidden">
+        <!-- Create Roster Bar (Evacuee / Attendee / Employee presets) -->
+        <article class="roster-card">
+          <details id="roster-create-details" open>
+            <summary class="roster-summary-head">🏥 名簿テンプレートから作成（避難所・イベント・社員）</summary>
+            <form id="roster-create-form" class="roster-create-row mt-sm">
+              <select id="roster-template-kind" class="ai-select" aria-label="名簿テンプレート">
+                <option value="evacuee">避難者名簿（要配慮・世帯・配給対応）</option>
+                <option value="attendee">イベント参加者名簿</option>
+                <option value="employee">社員名簿（社員証 mdoc 対応）</option>
+              </select>
+              <input id="roster-create-title" type="text" placeholder="例: 第一小学校 避難所名簿" required maxlength="100">
+              <button type="submit" class="btn primary small-btn">名簿を作成</button>
+            </form>
+          </details>
+        </article>
+
+        </section>
+        <section id="roster-builder" class="roster-screen hidden">
         <!-- Easy Procedure Form Builder (compiles to sorane.procedure.template.v1) -->
         <article class="roster-card" id="procedure-builder-card">
           <details id="procedure-builder-details" open>
@@ -382,60 +486,23 @@
           </details>
         </article>
 
-        <article class="roster-card" id="procedure-import">
-          <details id="procedure-import-details" open>
-            <summary class="roster-summary-head">📄 申請テンプレート（<code>.procedure.md</code>）を読み込む</summary>
-            <div class="mt-sm">
-              <label for="procedure-file" class="small">soraneDocs 等で保存した .procedure.md</label>
-              <input id="procedure-file" type="file" accept=".md,text/markdown">
-              <div class="btn-row mt-sm">
-                <button type="button" class="btn small-btn" data-procedure-sample="study-session">勉強会の参加登録</button>
-                <button type="button" class="btn small-btn" data-procedure-sample="social-gathering">飲み会の参加登録</button>
-                <button type="button" class="btn small-btn" data-procedure-sample="shelter-registration">避難所登録</button>
-                <button type="button" id="btn-preview-onboarding-sample" class="btn small-btn" data-procedure-sample="employee-onboarding">入社時届出サンプルを確認</button>
-              </div>
-              <p class="small"><a href="./employee-onboarding.procedure.md" download>入社時届出サンプルを保存</a> · <a href="./site-entry.procedure.md" download>入構申請のサンプルを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
-              <p id="procedure-import-status" class="small" role="status"></p>
-              <div id="procedure-preview" class="hidden">
-                <div id="procedure-preview-content"></div>
-                <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付を受け取るにはファイル項目を設定してください。締切の案内文を表示しても受付は自動停止しません。</p>
-                <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
-              </div>
-            </div>
-          </details>
-        </article>
+        </section>
 
-        <!-- Create Roster Bar (Evacuee / Attendee / Employee presets) -->
-        <article class="roster-card">
-          <details id="roster-create-details" open>
-            <summary class="roster-summary-head">🏥 名簿テンプレートから作成（避難所・イベント・社員）</summary>
-            <form id="roster-create-form" class="roster-create-row mt-sm">
-              <select id="roster-template-kind" class="ai-select" aria-label="名簿テンプレート">
-                <option value="evacuee">避難者名簿（要配慮・世帯・配給対応）</option>
-                <option value="attendee">イベント参加者名簿</option>
-                <option value="employee">社員名簿（社員証 mdoc 対応）</option>
-              </select>
-              <input id="roster-create-title" type="text" placeholder="例: 第一小学校 避難所名簿" required maxlength="100">
-              <button type="submit" class="btn primary small-btn">名簿を作成</button>
-            </form>
-          </details>
-        </article>
-
-        <!-- Active Roster Workspace -->
-        <div id="roster-empty" class="roster-empty muted small">
-          上のフォーム作成またはテンプレートから台帳を作成すると、回答用 URL・QR コードの発行と回収ができます。
-        </div>
-
-        <div id="roster-workspace" class="hidden">
-          <article class="roster-card hidden" id="procedure-active">
-            <div id="procedure-active-content"></div>
+        <div id="roster-workspace" class="roster-screen hidden">
+          <div id="roster-detail-controls" class="roster-detail-controls">
+            <p id="roster-event-status" class="muted small"></p>
             <div class="btn-row">
-              <button type="button" id="btn-procedure-export" class="btn small-btn">テンプレートを保存 (.procedure.md)</button>
-              <button type="button" id="btn-procedure-ask-ai" class="btn small-btn">申請案内をガイドに添付</button>
+              <button type="button" id="btn-roster-share-panel" class="btn primary">共有</button>
+              <button type="button" id="btn-roster-edit-draft" class="btn hidden">下書きを編集</button>
+              <button type="button" id="btn-roster-settings-panel" class="btn">受付設定</button>
             </div>
-            <p id="procedure-intake-status" class="small" role="status"></p>
-          </article>
-          <!-- KPI Summary (PII-free) -->
+          </div>
+          <button type="button" id="btn-roster-back-responses" class="btn small-btn hidden">回答一覧へ</button>
+          <section id="roster-responses" class="roster-screen">
+            <div class="btn-row">
+              <button type="button" id="btn-roster-collect-online" class="btn small-btn">更新</button>
+              <p id="roster-refresh-status" class="small muted" role="status"></p>
+            </div>
           <div id="roster-summary-grid" class="roster-kpi-grid" aria-live="polite"></div>
 
           <!-- Duplicate Alert Banner (with one-click merge actions) -->
@@ -445,60 +512,6 @@
           <div id="roster-decrypted-box" class="roster-decrypted hidden" role="region" aria-label="復号済み要配慮情報"></div>
 
           <!-- QR Intake & Collection -->
-          <article class="roster-card" id="roster-invite-card">
-            <div class="roster-card-head">
-              <h3 id="roster-invite-heading">回答リンクと回収</h3>
-              <div class="btn-row">
-                <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 URL・QR を生成</button>
-                <button type="button" id="btn-roster-collect-online" class="btn small-btn">↻ オンライン回収</button>
-                <button type="button" id="btn-roster-enable-medical" class="btn small-btn">🩺 救護班鍵を有効化</button>
-              </div>
-            </div>
-            <div id="roster-invite-box" class="roster-invite-box hidden">
-              <div id="roster-invite-qr-wrap" class="roster-qr-wrap">
-                <canvas id="roster-invite-qr" aria-label="招待 QR コード"></canvas>
-                <p id="roster-qr-caption" class="small muted">スマホの標準カメラで読み取って回答できます</p>
-              </div>
-              <div class="roster-invite-meta">
-                <p class="small" hidden>主催者確認コード <strong id="roster-organizer-code"></strong>。招待とあわせて申請者に案内してください。</p>
-                <label class="small muted" for="roster-invite-url">回答用 URL（メールやチャットでそのまま共有できます）</label>
-                <div class="copy-row">
-                  <input id="roster-invite-url" type="url" readonly>
-                  <button type="button" id="btn-roster-copy-url" class="btn primary small-btn">🔗 URL をコピー</button>
-                  <button type="button" id="btn-roster-share-url" class="btn small-btn hidden">📤 共有</button>
-                </div>
-                <div class="btn-row">
-                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
-                  <button type="button" id="btn-roster-print-qr" class="btn small-btn">🖨 掲示用 QR を印刷</button>
-                </div>
-                <details id="roster-invite-offline-details" class="dev-details">
-                  <summary>詳細（オフライン招待コード・主催者 DID）</summary>
-                  <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で直接貼付用）</label>
-                  <textarea id="roster-invite-token" rows="2" readonly></textarea>
-                  <div class="btn-row mt-sm">
-                    <button type="button" id="btn-roster-copy-invite" class="btn small-btn">招待コードをコピー</button>
-                    <button type="button" id="btn-roster-copy-did" class="btn small-btn">主催者 DID をコピー</button>
-                  </div>
-                </details>
-              </div>
-            </div>
-
-            <div id="roster-offline-intake" class="roster-offline-intake">
-              <label class="small muted" for="roster-offline-input">オフライン受付（カメラ連続スキャン / <code>SPOT1:</code> 貼付 / QR 画像読取）</label>
-              <div class="roster-create-row">
-                <button type="button" id="btn-roster-cam-scan" class="btn primary small-btn">📷 カメラ連続スキャン</button>
-                <button type="button" id="btn-roster-cam-stop" class="btn small-btn hidden">カメラ停止</button>
-                <input id="roster-offline-input" type="text" placeholder="SPOT1:... または sdd1:..." spellcheck="false">
-                <button type="button" id="btn-roster-ingest-text" class="btn small-btn">復号して登載</button>
-                <label class="btn small-btn">
-                  QR 画像読取
-                  <input id="input-roster-qr-image" type="file" accept="image/*" hidden>
-                </label>
-              </div>
-              <video id="roster-cam-video" class="roster-cam-video hidden" muted playsinline></video>
-            </div>
-          </article>
-
           <!-- Staff Proxy / Household Direct Registration (No-Smartphone Evacuees) -->
           <article class="roster-card" id="roster-manual-card">
             <details id="roster-manual-details">
@@ -534,21 +547,24 @@
           </article>
 
           <!-- Entries Table & Supply Distribution Round -->
-          <article class="roster-card">
+          <article class="roster-card" id="roster-entries-card">
             <div class="roster-card-head">
-              <h3>名簿一覧・物資配給打刻</h3>
-              <div class="roster-filter-row">
-                <input id="roster-supply-round" type="text" value="supply:配給1回目" aria-label="配給ラウンドID" placeholder="配給ラウンドID">
-                <select id="roster-filter-status" class="ai-select" aria-label="ステータス絞り込み">
-                  <option value="all">すべて（抹消除く）</option>
-                  <option value="pending">受付待ち (pending)</option>
-                  <option value="active">在籍・入所中 (active)</option>
-                  <option value="temporarily_away">一時外出 (temporarily_away)</option>
-                  <option value="checked_out">退所・退職 (checked_out)</option>
-                  <option value="removed">抹消済み (removed)</option>
-                </select>
-                <input id="roster-search" type="search" placeholder="氏名・世帯ID等で検索...">
-              </div>
+              <h3 id="roster-entries-heading">回答一覧</h3>
+              <details id="roster-filters" class="roster-tools small">
+                <summary>検索・絞り込み</summary>
+                <div class="roster-filter-row">
+                  <input id="roster-supply-round" type="text" value="supply:配給1回目" aria-label="配給ラウンドID" placeholder="配給ラウンドID">
+                  <select id="roster-filter-status" class="ai-select" aria-label="ステータス絞り込み">
+                    <option value="all">すべて（抹消除く）</option>
+                    <option value="pending">受付待ち (pending)</option>
+                    <option value="active">在籍・入所中 (active)</option>
+                    <option value="temporarily_away">一時外出 (temporarily_away)</option>
+                    <option value="checked_out">退所・退職 (checked_out)</option>
+                    <option value="removed">抹消済み (removed)</option>
+                  </select>
+                  <input id="roster-search" type="search" aria-label="回答の検索" placeholder="回答を検索">
+                </div>
+              </details>
             </div>
             <div class="roster-table-wrap">
               <table class="roster-table">
@@ -556,8 +572,8 @@
                   <tr>
                     <th>主要項目</th>
                     <th>ステータス</th>
-                    <th>本人確認 / 安否公開</th>
-                    <th>世帯 / 機微</th>
+                    <th class="roster-verification-column">本人確認 / 安否公開</th>
+                    <th class="roster-sensitive-column">世帯 / 機微</th>
                     <th id="roster-checkin-heading">打刻</th>
                     <th id="roster-actions-heading">操作</th>
                   </tr>
@@ -568,6 +584,84 @@
           </article>
 
           <!-- VC Issuance & Revocation (mdoc / SD-JWT VC) -->
+          </section>
+          <section id="roster-share" class="roster-screen hidden" aria-label="回答リンクの共有">
+          <article class="roster-card" id="roster-invite-card">
+            <div class="roster-card-head">
+              <h3 id="roster-invite-heading">回答リンクと回収</h3>
+              <div class="btn-row">
+                <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 URL・QR を生成</button>
+              </div>
+            </div>
+            <p id="roster-share-status" class="small muted" role="status"></p>
+            <div id="roster-invite-box" class="roster-invite-box hidden">
+              <div id="roster-invite-qr-wrap" class="roster-qr-wrap">
+                <canvas id="roster-invite-qr" aria-label="招待 QR コード"></canvas>
+                <p id="roster-qr-caption" class="small muted">スマホの標準カメラで読み取って回答できます</p>
+              </div>
+              <div class="roster-invite-meta">
+                <p class="small" hidden>主催者確認コード <strong id="roster-organizer-code"></strong>。招待とあわせて申請者に案内してください。</p>
+                <label class="small muted" for="roster-invite-url">回答用 URL（メールやチャットでそのまま共有できます）</label>
+                <div class="copy-row">
+                  <input id="roster-invite-url" type="url" readonly>
+                  <button type="button" id="btn-roster-copy-url" class="btn primary small-btn">🔗 URL をコピー</button>
+                  <button type="button" id="btn-roster-share-url" class="btn small-btn hidden">📤 共有</button>
+                </div>
+                <div class="btn-row">
+                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
+                  <button type="button" id="btn-roster-print-qr" class="btn small-btn">🖨 掲示用 QR を印刷</button>
+                </div>
+                <details id="roster-invite-renew" class="roster-tools small" hidden>
+                  <summary>回答リンクを再発行</summary>
+                  <p class="muted">期限切れでリンクを開けなくなったときは、同じURLで再発行できます。</p>
+                  <button type="button" id="btn-roster-renew-link" class="btn small-btn">同じURLで再発行</button>
+                </details>
+                <details id="roster-invite-offline-details" class="dev-details">
+                  <summary>詳細（オフライン招待コード・主催者 DID）</summary>
+                  <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で直接貼付用）</label>
+                  <textarea id="roster-invite-token" rows="2" readonly></textarea>
+                  <div class="btn-row mt-sm">
+                    <button type="button" id="btn-roster-copy-invite" class="btn small-btn">招待コードをコピー</button>
+                    <button type="button" id="btn-roster-copy-did" class="btn small-btn">主催者 DID をコピー</button>
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            <div id="roster-offline-intake" class="roster-offline-intake">
+              <label class="small muted" for="roster-offline-input">オフライン受付（カメラ連続スキャン / <code>SPOT1:</code> 貼付 / QR 画像読取）</label>
+              <div class="roster-create-row">
+                <button type="button" id="btn-roster-cam-scan" class="btn primary small-btn">📷 カメラ連続スキャン</button>
+                <button type="button" id="btn-roster-cam-stop" class="btn small-btn hidden">カメラ停止</button>
+                <input id="roster-offline-input" type="text" placeholder="SPOT1:... または sdd1:..." spellcheck="false">
+                <button type="button" id="btn-roster-ingest-text" class="btn small-btn">復号して登載</button>
+                <label class="btn small-btn">
+                  QR 画像読取
+                  <input id="input-roster-qr-image" type="file" accept="image/*" hidden>
+                </label>
+              </div>
+              <video id="roster-cam-video" class="roster-cam-video hidden" muted playsinline></video>
+            </div>
+          </article>
+
+          </section>
+          <section id="roster-settings" class="roster-screen hidden" aria-label="受付設定">
+            <div class="btn-row">
+              <button type="button" id="btn-roster-export-csv" class="btn">CSVを出力</button>
+              <button type="button" id="btn-roster-delete" class="btn small-btn">この端末から削除</button>
+              <button type="button" id="btn-roster-enable-medical" class="btn small-btn">救護班鍵を有効化</button>
+            </div>
+          <article class="roster-card hidden" id="procedure-active">
+            <div id="procedure-active-content"></div>
+            <div class="btn-row">
+              <button type="button" id="btn-procedure-export" class="btn small-btn">テンプレートを保存 (.procedure.md)</button>
+              <button type="button" id="btn-procedure-ask-ai" class="btn small-btn">申請案内をガイドに添付</button>
+            </div>
+            <p id="procedure-intake-status" class="small" role="status"></p>
+          </article>
+          <!-- KPI Summary (PII-free) -->
+            <details class="roster-tools">
+              <summary>詳細設定</summary>
           <article class="roster-card" id="roster-vc-card">
             <div class="roster-card-head">
               <h3>🪪 資格証明（社員証 / 避難者証 / 参加証 VC）発行・失効</h3>
@@ -614,7 +708,6 @@
               <div class="btn-row">
                 <button type="button" id="btn-roster-relay-sync" class="btn primary small-btn">☁ リレー同期 (Push/Pull)</button>
                 <button type="button" id="btn-roster-s3-sync" class="btn small-btn">🗄 S3 スナップショット同期</button>
-                <button type="button" id="btn-roster-export-csv" class="btn small-btn">マスク済 CSV 出力</button>
                 <button type="button" id="btn-roster-export-bundle" class="btn small-btn">オフラインバンドル書出</button>
                 <label class="btn small-btn">
                   オフラインバンドル取込
@@ -623,6 +716,8 @@
               </div>
             </div>
           </article>
+            </details>
+          </section>
         </div>
       </div>
     </section>
@@ -811,6 +906,17 @@
         <button type="button" class="icon-btn close-modal" data-close="modal-home-recipient" aria-label="閉じる">✕</button>
       </header>
       <div id="home-recipient-list" class="home-recipient-list"></div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-new-action" class="modal">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2>新規作成</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-new-action" aria-label="閉じる">✕</button>
+      </header>
+      <button type="button" id="btn-new-action-chat" class="btn">トークを始める</button>
+      <button type="button" id="btn-new-action-event" class="btn primary">イベント・受付を作る</button>
     </div>
   </dialog>
 
