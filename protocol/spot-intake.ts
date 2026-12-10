@@ -9,7 +9,7 @@ import {
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
   type EndpointManifest,
 } from './delivery-envelope.js';
-import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance } from './procedure-guidance.js';
+import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance, type ProcedureInputHint } from './procedure-guidance.js';
 import {
   computeDedupDigests, createSignedRosterEvent, isRosterFileValue, sealRestrictedRosterFields,
   validateRosterFieldDefinition, validateRosterValues,
@@ -325,7 +325,7 @@ export interface SpotFormV2 {
   title: string;
   receiverDid: string;
   relay: string;
-  fields: Array<RosterField & { input_help?: string }>;
+  fields: Array<RosterField & { input_help?: string; input_hint?: ProcedureInputHint }>;
   procedure?: { id: string; version: string; guidance?: ProcedureGuidance };
   allowReplyChannel?: boolean;
   allowProxy?: boolean;
@@ -398,7 +398,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   const ids = new Set<string>();
   const parsedFields = fields.map((f) => {
     const rawField = object(f);
-    const { input_help: inputHelp, ...rosterField } = rawField;
+    const { input_help: inputHelp, input_hint: inputHint, ...rosterField } = rawField;
     const normalizedInput: RosterField = {
       ...(rosterField as unknown as RosterField),
       required: typeof rawField.required === 'boolean' ? rawField.required : false,
@@ -407,11 +407,18 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     const validated = validateRosterFieldDefinition(normalizedInput);
     if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
     ids.add(validated.id);
-    if (inputHelp !== undefined && procedure !== undefined) {
-      if (!isProcedureFieldHelp(inputHelp)) throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
-      return { ...validated, input_help: inputHelp.trim() };
+    if (procedure === undefined) return validated;
+    if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
+      throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
     }
-    return validated;
+    if (inputHint !== undefined && (validated.type !== 'text' || (inputHint !== 'name' && inputHint !== 'tel'))) {
+      throw new Error(`Invalid Spot v2 field input hint: ${validated.id}`);
+    }
+    return {
+      ...validated,
+      ...(isProcedureFieldHelp(inputHelp) ? { input_help: inputHelp.trim() } : {}),
+      ...(inputHint === 'name' || inputHint === 'tel' ? { input_hint: inputHint } : {}),
+    };
   });
   let procedureInfo: SpotFormV2['procedure'];
   if (procedure !== undefined) {
@@ -452,6 +459,7 @@ function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
       ...(f.required ? { required: true } : {}),
       ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
       ...(f.input_help ? { input_help: f.input_help } : {}),
+      ...(f.input_hint ? { input_hint: f.input_hint } : {}),
     })),
   };
 }

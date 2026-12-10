@@ -274,7 +274,8 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
     input.maxLength = 2048;
   } else {
     input = document.createElement('input');
-    input.type = type === 'number' ? 'number' : type === 'date' ? 'date' : 'text';
+    input.type = type === 'number' ? 'number' : type === 'date' ? 'date' : field.input_hint === 'tel' ? 'tel' : 'text';
+    if (field.input_hint) input.autocomplete = field.input_hint;
     if (type === 'text') input.maxLength = 2048;
     if (type === 'number') input.step = 'any';
   }
@@ -466,6 +467,13 @@ export function renderApplicantGuidance(guidance) {
     term.textContent = title;
     const item = document.createElement('dd');
     item.textContent = guidance[key];
+    list.append(term, item);
+  }
+  for (const { question, answer } of guidance.faq ?? []) {
+    const term = document.createElement('dt');
+    term.textContent = question;
+    const item = document.createElement('dd');
+    item.textContent = answer;
     list.append(term, item);
   }
   details.append(heading, list);

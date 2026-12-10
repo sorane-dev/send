@@ -804,6 +804,10 @@ await Promise.all([
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
   output('app/employee-onboarding.procedure.md', (target) => copyFile(new URL('docs/templates/employee-onboarding.procedure.md', root), target)),
+  ...['study-session', 'social-gathering', 'shelter-registration'].map((id) => output(
+    `app/${id}.procedure.md`,
+    (target) => copyFile(new URL(`docs/templates/${id}.procedure.md`, root), target),
+  )),
   output('app/form/index.html', (target) => writeFile(target, onlineFormHtml)),
   ...spotFiles.map((f) => output('spot/' + f, (target) => copyFile(new URL('site/spot/' + f, root), target))),
   ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),

@@ -99,6 +99,7 @@ import dev.sorane.send.StatutoryBasisDto
 import dev.sorane.send.StorageBuckets
 import dev.sorane.send.android.PasskeyPortraitStore
 import dev.sorane.send.android.PhysicalCardKind
+import dev.sorane.send.onlineProcedureId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -122,6 +123,7 @@ fun ThreadDetailScreen(
     onPresentOsWalletOid4vp: (String, String, String) -> Unit,
     onSendSelectiveDisclosure: (String?, String, String, Map<String, String>) -> Unit,
     onVerifyOid4vp: (String, String, String) -> Unit,
+    onOpenProcedure: (String) -> Unit,
 ) {
     var messageInput by rememberSaveable(thread.peer.peerId) { mutableStateOf("") }
     var showActionTray by rememberSaveable(thread.peer.peerId) { mutableStateOf(false) }
@@ -402,6 +404,7 @@ fun ThreadDetailScreen(
                                 onVerifyOid4vp(msg.id, senderDid, raw)
                             }
                         },
+                        onOpenProcedure = onOpenProcedure,
                     )
                 }
 
@@ -461,6 +464,7 @@ private fun ThreadMessageBubble(
     onAck: () -> Unit,
     onOpenSelectiveDisclosure: () -> Unit,
     onVerifyOid4vp: () -> Unit,
+    onOpenProcedure: (String) -> Unit,
 ) {
     val isOut = message.direction == "out"
     val alignment = if (isOut) Alignment.End else Alignment.Start
@@ -809,6 +813,10 @@ private fun ThreadMessageBubble(
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (isOut) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                         )
+                        val formId = message.text?.let(::onlineProcedureId)
+                        if (formId != null) {
+                            Button(onClick = { onOpenProcedure(formId) }) { Text("フォームに回答") }
+                        }
                         Spacer(Modifier.height(4.dp))
                         BubbleFooter(
                             message = message,

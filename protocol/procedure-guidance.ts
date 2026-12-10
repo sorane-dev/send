@@ -5,12 +5,18 @@ import type { RosterField } from './roster.js';
 export const PROCEDURE_GUIDANCE_HEADINGS = {
   overview: '対象・申請方法',
   purpose: '目的摘要',
+  instructions: '入力要領',
   documents: '必要書類',
   deadline: '締切',
   contact: '問い合わせ先',
 } as const;
 
-export type ProcedureGuidance = Partial<Record<keyof typeof PROCEDURE_GUIDANCE_HEADINGS, string>>;
+type GuidanceSection = keyof typeof PROCEDURE_GUIDANCE_HEADINGS;
+export type ProcedureGuidance = Partial<Record<GuidanceSection, string>> & {
+  faq?: Array<{ question: string; answer: string }>;
+};
+export const PROCEDURE_GUIDANCE_KEYS = [...Object.keys(PROCEDURE_GUIDANCE_HEADINGS), 'faq'];
+export type ProcedureInputHint = 'name' | 'tel';
 export const PROCEDURE_FIELD_HELP_LIMIT = 160;
 
 export function isProcedureFieldHelp(value: unknown): value is string {
@@ -21,7 +27,8 @@ export function validateProcedureGuidance(raw: unknown): ProcedureGuidance {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('applicant_guide must be a mapping');
   }
-  const entries = Object.entries(raw);
+  const { faq, ...sections } = raw as Record<string, unknown>;
+  const entries = Object.entries(sections);
   for (const [key, value] of entries) {
     if (!Object.hasOwn(PROCEDURE_GUIDANCE_HEADINGS, key) || typeof value !== 'string'
       || !value.trim() || value.length > 240) {
@@ -29,10 +36,34 @@ export function validateProcedureGuidance(raw: unknown): ProcedureGuidance {
     }
   }
   // Canonical section order keeps the signed form digest stable after loading.
-  return Object.fromEntries(Object.keys(PROCEDURE_GUIDANCE_HEADINGS).flatMap((key) => {
-    const value = (raw as Record<string, string>)[key];
+  const result: ProcedureGuidance = Object.fromEntries(Object.keys(PROCEDURE_GUIDANCE_HEADINGS).flatMap((key) => {
+    const value = sections[key] as string | undefined;
     return value === undefined ? [] : [[key, value.trim()]];
   }));
+  if (faq !== undefined) {
+    if (!Array.isArray(faq) || faq.length === 0 || faq.length > 8) {
+      throw new Error('applicant_guide.faq must contain 1 to 8 entries');
+    }
+    const questions = new Set<string>();
+    result.faq = faq.map((entry) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+        || Object.keys(entry).some((key) => key !== 'question' && key !== 'answer')
+        || typeof entry.question !== 'string' || !entry.question.trim() || entry.question.length > 120
+        || typeof entry.answer !== 'string' || !entry.answer.trim() || entry.answer.length > 400) {
+        throw new Error('Each FAQ entry requires a question (1 to 120 characters) and an answer (1 to 400 characters)');
+      }
+      const question = entry.question.trim();
+      const key = faqQuestionKey(question);
+      if (!key || questions.has(key)) throw new Error('FAQ questions must be distinct');
+      questions.add(key);
+      return { question, answer: entry.answer.trim() };
+    });
+  }
+  return result;
+}
+
+function faqQuestionKey(question: string): string {
+  return question.normalize('NFKC').toLowerCase().replace(/[\s?。!]+/g, '');
 }
 
 const topics = {
@@ -41,10 +72,14 @@ const topics = {
   deadline: /締切|期限|期日|いつまで|deadline|due date/i,
   contact: /問(?:い)?合(?:わ)?せ|連絡先|窓口|contact/i,
   overview: /対象|申請方法|申請でき|誰が|どうやって|eligible|how to apply/i,
+  instructions: /入力要領|記入要領|instructions/i,
 } as const;
 
 export function answerProcedureQuestion(question: string, guide: ProcedureGuidance = {}, field?: RosterField & { input_help?: string }): string {
-  const keys = (Object.keys(topics) as Array<keyof ProcedureGuidance>).filter((key) => topics[key].test(question));
+  const questionKey = faqQuestionKey(question);
+  const faq = guide.faq?.find((entry) => faqQuestionKey(entry.question) === questionKey);
+  if (faq) return faq.answer;
+  const keys = (Object.keys(topics) as GuidanceSection[]).filter((key) => topics[key].test(question));
   if (keys.length) {
     return keys.map((key) => {
       const heading = PROCEDURE_GUIDANCE_HEADINGS[key];

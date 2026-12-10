@@ -229,6 +229,59 @@ test('a mobile applicant can revise and approve a response before it reaches the
 
 const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 
+test('registration samples accept name-only responses and omit optional phone numbers from CSV', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openPage, openForm, pageErrors, submissions } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    const applicant = await openPage(mobile);
+    for (const [sampleId, title] of [
+      ['study-session', '勉強会の参加登録'],
+      ['social-gathering', '飲み会の参加登録'],
+      ['shelter-registration', '避難所登録'],
+    ]) {
+      await owner.locator(`[data-procedure-sample="${sampleId}"]`).click();
+      await owner.locator('#procedure-preview').getByRole('heading', { name: title, exact: true }).waitFor();
+      await owner.locator('#btn-procedure-install').click();
+      await owner.locator('#procedure-import-status').getByText('申請台帳に登録しました', { exact: false }).waitFor();
+      await owner.locator('#btn-roster-gen-qr').click();
+      const link = owner.locator('#link-roster-spot-open');
+      await link.waitFor();
+      const form = await openForm(applicant, await link.getAttribute('href'));
+      await form.locator('#applicant-guidance summary').click();
+      await form.getByText('電話番号は必須ですか？', { exact: true }).waitFor();
+      const tel = form.locator('#answer-contact_phone');
+      assert.equal(await tel.getAttribute('type'), 'tel');
+      assert.equal(await tel.getAttribute('required'), null);
+      const name = `試験参加者 ${sampleId}`;
+      await form.locator('#answer-full_name').fill(name);
+      const providesPhone = sampleId === 'social-gathering';
+      if (providesPhone) await tel.fill('0120-000-000');
+      const beforeApproval = submissions.length;
+      await form.locator('#response-next').click();
+      await form.locator('#review-answers dd').filter({ hasText: name }).waitFor();
+      assert.equal(await form.locator('#review-answers dd').filter({ hasText: '0120-000-000' }).count(), providesPhone ? 1 : 0);
+      assert.equal(submissions.length, beforeApproval);
+      await form.locator('#review-approve').click();
+      await form.locator('#queue-title').getByText('送信済み').waitFor();
+      assert.equal(submissions.length, beforeApproval + 1);
+      assert.doesNotMatch(submissions.at(-1).toString(), /0120-000-000|試験参加者/);
+      await owner.locator('#btn-roster-collect-online').click();
+      await owner.locator('#roster-entries-tbody').getByText(name, { exact: true }).waitFor();
+      if (providesPhone) {
+        await owner.locator('#roster-entries-tbody').getByText('0120-000-000', { exact: false }).waitFor();
+        const downloading = owner.waitForEvent('download');
+        await owner.locator('#btn-roster-export-csv').click();
+        const csv = await readFile(await (await downloading).path(), 'utf8');
+        assert.doesNotMatch(csv, /0120-000-000|連絡先電話番号/);
+      }
+      await form.close();
+    }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('employee onboarding accepts and reviews structured commute details', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t, {
     firstSubmissionFault: 'after-commit',

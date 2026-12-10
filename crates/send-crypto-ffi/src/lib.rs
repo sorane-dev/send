@@ -9,7 +9,7 @@ use send_crypto::chunked::{ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
     COSE_SIGN1_TAG, EncryptionPrivateKey, Es256SigningKeyPair, OpenEnvelopeOptions,
     key_hash_from_did, open_delivery_envelope, open_delivery_envelope_with_manifest,
-    seal_delivery_envelope, sign_cose_sign1, sign_manifest, verify_contact_card,
+    seal_delivery_envelope, sign_cose_sign1, sign_manifest, verify_contact_card, verify_cose_sign1,
     verify_key_succession, verify_matrix_binding, verify_signed_manifest,
     verify_well_known_descriptor,
 };
@@ -185,6 +185,53 @@ pub fn key_hash_from_did_str(did: &str) -> Result<String, CryptoFfiError> {
     let parsed: DidJwk = did.parse()?;
     let hash = key_hash_from_did(&parsed)?;
     Ok(hash.to_string())
+}
+
+#[uniffi::export]
+pub fn verify_procedure_form(token: &str, receiver_did: &str) -> Result<String, CryptoFfiError> {
+    let invalid = || CryptoFfiError::InvalidInput {
+        msg: "Invalid signed procedure form".into(),
+    };
+    if token.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    let encoded = token.strip_prefix("sorane-spot:").ok_or_else(invalid)?;
+    let bytes = Base64UrlUnpadded::decode_vec(encoded).map_err(|_| invalid())?;
+    let did: DidJwk = receiver_did.parse()?;
+    let signed = verify_cose_sign1(&bytes, &did.decode_public_jwk()?, &[])?;
+    if signed.kid.as_deref() != Some(&format!("{receiver_did}#root")) {
+        return Err(invalid());
+    }
+    String::from_utf8(signed.payload).map_err(|_| invalid())
+}
+
+#[uniffi::export]
+pub fn seal_procedure_response(
+    recipient_manifest_json: &str,
+    form_sha256: &str,
+    roster_id: &str,
+    entry_id: &str,
+    answers_json: &str,
+    now_sec: u64,
+) -> Result<SealedEnvelope, CryptoFfiError> {
+    let manifest: EndpointManifest = serde_json::from_str(recipient_manifest_json)?;
+    let answers: serde_json::Map<String, serde_json::Value> = serde_json::from_str(answers_json)?;
+    let sender = Es256SigningKeyPair::generate()?;
+    let payload = serde_json::json!({
+        "form_sha256": form_sha256,
+        "roster_id": roster_id,
+        "entry_id": entry_id,
+        "submitted_at": now_sec,
+        "general_values": answers,
+        "restricted_envelopes": {},
+    });
+    let (eid, cose_bytes) = send_crypto::cose::seal_procedure_response(
+        &sender, &manifest, entry_id, &payload, now_sec,
+    )?;
+    Ok(SealedEnvelope {
+        envelope_id: eid.to_string(),
+        cose_bytes,
+    })
 }
 
 #[uniffi::export]

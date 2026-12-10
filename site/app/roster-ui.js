@@ -833,11 +833,13 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }));
   });
 
-  $('btn-preview-onboarding-sample').addEventListener('click', () => {
+  $('procedure-import').addEventListener('click', (event) => {
+    const sample = event.target.closest('[data-procedure-sample]')?.dataset.procedureSample;
+    if (!['study-session', 'social-gathering', 'shelter-registration', 'employee-onboarding'].includes(sample)) return;
     $('procedure-file').value = '';
     return previewProcedure(async () => {
-      const response = await fetch('./employee-onboarding.procedure.md');
-      if (!response.ok) throw new Error('入社時届出サンプルを読み込めませんでした。');
+      const response = await fetch(`./${sample}.procedure.md`);
+      if (!response.ok) throw new Error('サンプルを読み込めませんでした。');
       return response.text();
     });
   });

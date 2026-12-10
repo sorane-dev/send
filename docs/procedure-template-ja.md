@@ -1,5 +1,7 @@
 # 申請テンプレートの作り方と書式
 
+フォーム画面のサンプルから、[勉強会の参加登録](templates/study-session.procedure.md)、[飲み会の参加登録](templates/social-gathering.procedure.md)、[避難所登録](templates/shelter-registration.procedure.md)を試せます。氏名のみで提出でき、備考と連絡先電話番号は任意です。電話番号は受付台帳で確認でき、標準のCSVでは省略します。
+
 [入構申請の試用サンプル](templates/site-entry.procedure.md) を使うと、ファイルの読み込みから soraneSend の対話入力、暗号化送信、台帳への回収まで試せます。合成データと試験用の鍵を使ってください。
 
 [入社時届出サンプル](templates/employee-onboarding.procedure.md) は、氏名、入社予定日、連絡先、通勤費の申請予定、通勤経路、片道運賃、扶養手続きの案内希望を申請データとして受け付ける例です。フォーム画面で「入社時届出サンプルを確認」を選んで台帳に登録できます。確認画面から項目ごとに回答を修正でき、担当者は回収した値を台帳で確認し、通勤経路と運賃をCSVの列として出力できます。提出後に連絡する場合は、申請者が同じブラウザで Send アカウントを作成してから招待を開き、担当者は台帳の「補正・連絡」を使います。
@@ -26,7 +28,7 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 | `intake_fields` | 申請者が記入する項目のリスト。1件以上。Web は最大24件。 |
 | `review_fields` | 審査担当の項目のリスト。省略時は空。申請者には受付項目と公開案内を表示します。 |
 | `category`、`legal_basis`、`issuer_role` | 任意の分類、根拠、発行担当のメタデータ。 |
-| `applicant_guide` | 回答ページに含める公開案内。`overview`、`purpose`、`documents`、`deadline`、`contact` を任意で指定。各項目240文字まで。 |
+| `applicant_guide` | 回答ページに含める公開案内。`overview`、`purpose`、`instructions`、`documents`、`deadline`、`contact` は各240文字まで。`faq` は質問と回答の一覧。いずれも任意。 |
 | `identity_verification`、`workflow`、`credential` | 本人確認、手順、証明書を定義する拡張設定。下記参照。 |
 
 設定を読み込めることと、その設定で Web の回答リンクを発行できることは別の判定です。本人確認や限定閲覧の受付条件を含む手続きは、現在の Web では定義の登録と確認まで利用できます。Web から届いた回答の初期状態は自己申告・審査待ちです。
@@ -34,6 +36,8 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 `applicant_guide` は署名付きフォーム定義の公開情報です。申請者全員に示す案内を記入してください。`purpose` には申請者の回答を何に使うかを書きます。たとえば「給与所得の源泉徴収票を作成するため」です。送信前の確認画面に宛先と一緒に表示されます。回答ページのチャットはこの案内から該当する節を選び、記載がない事項は主催者への確認を案内します。チャットの回答・質問はページ内で扱います。Markdown 本文は登録者側の申請案内と AI Hub で使います。
 
 `applicant_guide.documents` と `applicant_guide.deadline` は申請者への案内文です。添付を受け取るにはファイル項目を設定します。受付を所定の締切に停止するには、その機能のある受付方法を用意してください。
+
+`applicant_guide.instructions` に短い入力要領を書けます。`applicant_guide.faq` はそれぞれに `question` と `answer` を持つ最大8件の一覧です。案内とFAQは同じ署名付きフォーム定義に含まれ、申請者が確認できます。
 
 ### 項目の設定
 
@@ -45,6 +49,7 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 | `accept`、`max_file_bytes` | ファイル項目の許可 MIME タイプと容量。上限は1ファイル256 KiB。 |
 | `required` | `true` または `false`。省略時は `false`。 |
 | `input_help` | 受付項目だけに指定できる公開の補足。160文字まで。チャットとフォームの入力欄に表示し、チャットで書き方を尋ねたときにも使います。 |
+| `input_hint` | 受付のテキスト項目に `name`（氏名）または `tel`（電話番号）を指定できます。Android版では氏名欄でWalletを、電話番号欄で端末の番号選択を本人が開けます。 |
 | `sensitivity`、`allowed_roles` | `general`（既定）または `restricted`。限定閲覧の項目にはロール名の一覧が必要です。 |
 | `export_mask` | マスク付き CSV で `none` はそのまま出力、`partial` は部分マスク、`omit` は列を省略。 |
 | `dedup_key`、`from_id_claim` | 重複照合の対象かを示す真偽値と、本人確認の `claims` に定義した ID への参照。 |

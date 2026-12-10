@@ -20,8 +20,8 @@ import {
 } from './roster.js';
 import type { SpotFormV2 } from './spot-intake.js';
 import {
-  isProcedureFieldHelp, PROCEDURE_FIELD_HELP_LIMIT, PROCEDURE_GUIDANCE_HEADINGS, validateProcedureGuidance,
-  type ProcedureGuidance,
+  isProcedureFieldHelp, PROCEDURE_FIELD_HELP_LIMIT, PROCEDURE_GUIDANCE_KEYS, validateProcedureGuidance,
+  type ProcedureGuidance, type ProcedureInputHint,
 } from './procedure-guidance.js';
 
 export const PROCEDURE_TEMPLATE_SCHEMA = 'sorane.procedure.template.v1';
@@ -59,6 +59,7 @@ export interface ProcedureFieldSpec {
   export_mask?: RosterExportMask;
   from_id_claim?: string;
   input_help?: string;
+  input_hint?: ProcedureInputHint;
 }
 
 export interface ProcedureWorkflowSpec {
@@ -348,7 +349,7 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
 function normalizeFieldSpec(input: unknown, path: string, applicant = false): ProcedureFieldSpec {
   const raw = procedureMapping(input, path, [
     'id', 'label', 'type', 'options', 'accept', 'max_file_bytes', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
-    ...(applicant ? ['input_help'] : []),
+    ...(applicant ? ['input_help', 'input_hint'] : []),
   ]);
   if (typeof raw.id !== 'string' || typeof raw.label !== 'string') {
     throw new Error('Each procedure field needs an id, a label, and valid field settings');
@@ -390,6 +391,10 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     throw new Error(`Invalid from_id_claim in field ${raw.id}`);
   }
   const inputHelp = raw.input_help;
+  const inputHint = raw.input_hint;
+  if (inputHint !== undefined && ((inputHint !== 'name' && inputHint !== 'tel') || (raw.type ?? 'text') !== 'text')) {
+    invalidSetting(raw, 'input_hint', `${path}.input_hint must be name or tel on a text field`);
+  }
   if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
     invalidSetting(raw, 'input_help', `${path}.input_help must have 1 to ${PROCEDURE_FIELD_HELP_LIMIT} characters`);
   }
@@ -407,6 +412,7 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     ...(mask !== undefined ? { export_mask: mask } : {}),
     ...(typeof raw.from_id_claim === 'string' ? { from_id_claim: raw.from_id_claim } : {}),
     ...(inputHelp !== undefined ? { input_help: inputHelp.trim() } : {}),
+    ...(inputHint === 'name' || inputHint === 'tel' ? { input_hint: inputHint } : {}),
   };
   validateRosterFieldDefinition(spec);
   return spec;
@@ -575,7 +581,7 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
 
   const idVer = parseIdentityVerification(fm.identity_verification);
   const guidance = fm.applicant_guide === undefined ? undefined : validateProcedureGuidance(
-    procedureMapping(fm.applicant_guide, 'applicant_guide', Object.keys(PROCEDURE_GUIDANCE_HEADINGS)),
+    procedureMapping(fm.applicant_guide, 'applicant_guide', PROCEDURE_GUIDANCE_KEYS),
   );
   for (const field of [...intakeFields, ...reviewFields]) {
     if (field.from_id_claim && !idVer?.claims.some((claim) => claim.id === field.from_id_claim)) {
@@ -782,6 +788,7 @@ export function compileProcedureTemplate(
       ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
       ...(f.input_help ? { input_help: f.input_help } : {}),
+      ...(f.input_hint ? { input_hint: f.input_hint } : {}),
     })),
     allowReplyChannel: true,
     allowProxy: true,

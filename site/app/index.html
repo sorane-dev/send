@@ -388,7 +388,12 @@
             <div class="mt-sm">
               <label for="procedure-file" class="small">soraneDocs 等で保存した .procedure.md</label>
               <input id="procedure-file" type="file" accept=".md,text/markdown">
-              <button type="button" id="btn-preview-onboarding-sample" class="btn small-btn">入社時届出サンプルを確認</button>
+              <div class="btn-row mt-sm">
+                <button type="button" class="btn small-btn" data-procedure-sample="study-session">勉強会の参加登録</button>
+                <button type="button" class="btn small-btn" data-procedure-sample="social-gathering">飲み会の参加登録</button>
+                <button type="button" class="btn small-btn" data-procedure-sample="shelter-registration">避難所登録</button>
+                <button type="button" id="btn-preview-onboarding-sample" class="btn small-btn" data-procedure-sample="employee-onboarding">入社時届出サンプルを確認</button>
+              </div>
               <p class="small"><a href="./employee-onboarding.procedure.md" download>入社時届出サンプルを保存</a> · <a href="./site-entry.procedure.md" download>入構申請のサンプルを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
               <p id="procedure-import-status" class="small" role="status"></p>
               <div id="procedure-preview" class="hidden">
