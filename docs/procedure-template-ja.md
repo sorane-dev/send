@@ -2,6 +2,8 @@
 
 [入構申請の試用サンプル](templates/site-entry.procedure.md) を使うと、ファイルの読み込みから Spot での暗号化送信、台帳への回収まで試せます。合成データと試験用の鍵を使ってください。
 
+[入社時届出サンプル](templates/employee-onboarding.procedure.md) は、氏名、入社予定日、連絡先、通勤費の申請予定、扶養手続きの案内希望を確認する例です。フォーム画面で「入社時届出サンプルを確認」を選んで台帳に登録できます。通勤経路の資料には合成PDFを使用できます。補正まで試すときは、申請者が同じブラウザで Send アカウントを作成してから招待を開き、台帳の「補正・連絡」からやり取りします。
+
 ## 原本から受付を作る
 
 1. soraneDocs で対象シートを開き、「フォーム入力支援」の「申請テンプレートの下書きを作成」を選びます。
@@ -29,15 +31,16 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 
 `applicant_guide` は署名付き招待の公開情報です。申請者全員に示す案内を記入してください。`purpose` には申請者の回答を何に使うかを書きます。たとえば「給与所得の源泉徴収票を作成するため」です。送信前の確認画面に宛先と一緒に表示されます。Spot のチャットはこの案内から該当する節を選び、記載がない事項は主催者への確認を案内します。チャットの回答・質問はページ内で扱います。Markdown 本文は登録者側の申請案内と AI Hub で使います。
 
-`applicant_guide.documents` と `applicant_guide.deadline` は申請者への案内文です。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。
+`applicant_guide.documents` と `applicant_guide.deadline` は申請者への案内文です。添付を受け取るにはファイル項目を設定します。受付を所定の締切に停止するには、その機能のある受付方法を用意してください。
 
 ### 項目の設定
 
 | 設定 | 内容 |
 | --- | --- |
 | `id`、`label` | 必須。`id` は小文字英字で始まる半角小文字・数字・`_` の1〜32文字。受付項目と審査項目で重複できません。`label` は64文字まで。 |
-| `type` | `text`（既定）、`textarea`、`select`、`multiselect`、`boolean`、`number`、`date`。日付は `YYYY-MM-DD`。 |
+| `type` | `text`（既定）、`textarea`、`select`、`multiselect`、`boolean`、`number`、`date`。日付は `YYYY-MM-DD`。添付は `file` を指定します。 |
 | `options` | `select` と `multiselect` の選択肢。空欄や重複を含まない文字列の一覧。 |
+| `accept`、`max_file_bytes` | ファイル項目の許可 MIME タイプと容量。上限は1ファイル256 KiB。 |
 | `required` | `true` または `false`。省略時は `false`。 |
 | `input_help` | 受付項目だけに指定できる公開の補足。160文字まで。チャットとフォームの入力欄に表示し、チャットで書き方を尋ねたときにも使います。 |
 | `sensitivity`、`allowed_roles` | `general`（既定）または `restricted`。限定閲覧の項目にはロール名の一覧が必要です。 |
@@ -56,4 +59,4 @@ UTF-8 の Markdown ファイルの冒頭を、`---` で囲んだ YAML の設定�
 
 ## ブラウザでの回帰確認
 
-リポジトリのルートで `npm ci --ignore-scripts`、`npx playwright-core install --only-shell chromium`、`npm run test:procedure-browser` を実行します。テストは合成の入構申請を用いて、スマートフォン幅での入力・修正・承認、宛先コードの照合、ローカルリレーへの再送と回収を確認します。
+リポジトリのルートで `npm ci --ignore-scripts`、`npx playwright-core install --only-shell chromium`、`npm run test:procedure-browser` を実行します。テストは合成データで、入構申請の入力・修正・承認と、入社時届出のPDF提出・補正連絡・差し替え資料の受領を確認します。WebKit で再確認する場合は `npx playwright-core install webkit` の後に `SEND_TEST_BROWSER=webkit npm run test:procedure-browser` を実行します。

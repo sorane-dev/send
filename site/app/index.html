@@ -348,7 +348,6 @@
               <div class="btn-row mb-md">
                 <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
                 <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
-                <button type="button" id="btn-builder-preset-onboarding" class="btn small-btn">入社・本人確認例</button>
               </div>
               <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成し、そのまま招待 URL・QR を発行します。</p>
               <form id="procedure-builder-form" class="builder-form">
@@ -389,11 +388,12 @@
             <div class="mt-sm">
               <label for="procedure-file" class="small">soraneDocs 等で保存した .procedure.md</label>
               <input id="procedure-file" type="file" accept=".md,text/markdown">
-              <p class="small"><a href="./site-entry.procedure.md" download>入構申請の試用テンプレートを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
+              <button type="button" id="btn-preview-onboarding-sample" class="btn small-btn">入社時届出サンプルを確認</button>
+              <p class="small"><a href="./employee-onboarding.procedure.md" download>入社時届出サンプルを保存</a> · <a href="./site-entry.procedure.md" download>入構申請のサンプルを保存</a> · <a href="https://github.com/sorane-dev/send/blob/main/docs/procedure-template-ja.md" target="_blank" rel="noopener noreferrer">作り方と書式</a></p>
               <p id="procedure-import-status" class="small" role="status"></p>
               <div id="procedure-preview" class="hidden">
                 <div id="procedure-preview-content"></div>
-                <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付の受け取りや締切による受付停止が必須の手続きには、対応する受付方法を用意してください。</p>
+                <p class="small">登録前に原本と照合してください。必要書類と締切は申請者への案内に表示できます。添付を受け取るにはファイル項目を設定してください。締切の案内文を表示しても受付は自動停止しません。</p>
                 <button type="button" id="btn-procedure-install" class="btn primary small-btn">申請台帳に登録</button>
               </div>
             </div>
@@ -732,6 +732,7 @@
         <h2>証明書提示をリクエスト</h2>
         <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
       </header>
+      <p class="small muted" id="oid4vp-request-peer"></p>
       <p class="muted small">相手に求める項目を選んでリクエストを送ります。相手は自分の端末で内容を確認したうえで選択的開示します。</p>
       <div class="field">
         <label>プリセット</label>
@@ -796,6 +797,16 @@
         <button type="submit" class="btn primary full">リクエストを送信</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="modal-home-recipient" class="modal" aria-labelledby="home-recipient-title">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="home-recipient-title">相手を選択</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-home-recipient" aria-label="閉じる">✕</button>
+      </header>
+      <div id="home-recipient-list" class="home-recipient-list"></div>
+    </div>
   </dialog>
 
   <!-- Modal: New Chat -->

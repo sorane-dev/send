@@ -767,21 +767,18 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
   }
 
-  // Event bindings
-  $('procedure-file').addEventListener('change', async (event) => {
+  async function previewProcedure(loadSource) {
     const revision = ++procedureReading;
-    const [file] = event.target.files;
     const identity = state.identity;
     const preview = $('procedure-preview');
     const status = $('procedure-import-status');
     procedureDraft = null;
     preview.classList.add('hidden');
     status.textContent = '';
-    if (!file || !identity?.signing) return;
+    if (!loadSource || !identity?.signing) return;
     const manifest = identity.manifest;
     try {
-      if (file.size > 128 * 1024) throw new Error('申請テンプレートは 128 KB までです。');
-      const source = await file.text();
+      const source = await loadSource();
       if (revision !== procedureReading) return;
       const template = parseProcedureTemplateMarkdown(source);
       if (template.intake_fields.length > SPOT_V2_MAX_FIELDS || template.title.length > 120) {
@@ -811,6 +808,23 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
           : error.message;
       }
     }
+  }
+
+  $('procedure-file').addEventListener('change', (event) => {
+    const [file] = event.target.files;
+    return previewProcedure(file && (() => {
+      if (file.size > 128 * 1024) throw new Error('申請テンプレートは 128 KB までです。');
+      return file.text();
+    }));
+  });
+
+  $('btn-preview-onboarding-sample').addEventListener('click', () => {
+    $('procedure-file').value = '';
+    return previewProcedure(async () => {
+      const response = await fetch('./employee-onboarding.procedure.md');
+      if (!response.ok) throw new Error('入社時届出サンプルを読み込めませんでした。');
+      return response.text();
+    });
   });
 
   $('btn-procedure-install').addEventListener('click', async (event) => {
@@ -1074,16 +1088,6 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       addBuilderFieldRow({ label: '区分', type: 'select', required: true, options: ['新規提出', '変更・補正', '再提出'] });
       addBuilderFieldRow({ label: '提出書類（PDF・画像）', type: 'file', required: true, accept_hint: 'pdf, jpg, png' });
       addBuilderFieldRow({ label: '補足メモ・連絡事項', type: 'textarea', required: false, input_help: '担当者への連絡事項があれば記入してください' });
-    } else if (kind === 'onboarding') {
-      if ($('builder-title')) $('builder-title').value = '入社手続き・本人確認フォーム';
-      if ($('builder-overview')) $('builder-overview').value = '入社手続きに必要な基本情報と本人確認書類を暗号化提出してください。マイナンバーは提出後の暗号化チャットで安全にリクエストします。';
-      if ($('builder-deadline')) $('builder-deadline').value = '入社日の5営業日前まで';
-      if ($('builder-documents')) $('builder-documents').value = '本人確認書類の画像またはPDF（256KB以内・画像は自動圧縮されます）をご用意ください。マイナンバーはこのフォームには記入せず、提出後の暗号化チャットでご提示ください。';
-      addBuilderFieldRow({ label: '氏名', type: 'text', required: true, input_help: '戸籍・住民票どおりのフルネームをご入力ください' });
-      addBuilderFieldRow({ label: '入社予定日', type: 'date', required: true });
-      addBuilderFieldRow({ label: '雇用区分', type: 'select', required: true, options: ['正社員', '契約社員', '業務委託', 'アルバイト・パート'] });
-      addBuilderFieldRow({ label: '本人確認書類（運転免許証・パスポート等）', type: 'file', required: true, accept_hint: 'pdf, jpg, png' });
-      addBuilderFieldRow({ label: '連絡事項・確認したいこと', type: 'textarea', required: false, input_help: 'マイナンバー提示の都合や質問があればご記入ください' });
     } else {
       if ($('builder-title')) $('builder-title').value = 'アンケート';
       if ($('builder-overview')) $('builder-overview').value = '回答内容は主催者の鍵で暗号化され、第三者からは閲覧できません。';
@@ -1100,7 +1104,6 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   }
   $('btn-builder-preset-survey')?.addEventListener('click', () => applyBuilderPreset('survey'));
   $('btn-builder-preset-submission')?.addEventListener('click', () => applyBuilderPreset('submission'));
-  $('btn-builder-preset-onboarding')?.addEventListener('click', () => applyBuilderPreset('onboarding'));
   $('btn-builder-add-field')?.addEventListener('click', () => {
     if (builderList && builderList.children.length >= SPOT_V2_MAX_FIELDS) {
       toast(`質問項目は最大 ${SPOT_V2_MAX_FIELDS} 件までです`, 'err');

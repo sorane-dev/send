@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v16`;
+const CACHE_NAME = `${CACHE_PREFIX}v17`;
 const ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   './pqc-ui.js',
   './roster-ui.js',
   './site-entry.procedure.md',
+  './employee-onboarding.procedure.md',
   './wallet-codec.js',
   './manifest.webmanifest',
   '../assets/sorane-send.svg',

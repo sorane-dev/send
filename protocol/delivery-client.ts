@@ -256,6 +256,12 @@ type StorageBucketResponse<T> = T extends { method: 'GET' }
   ? { buckets: StorageBucketProfile[]; default_id: string | null }
   : T extends { method: 'POST' } ? { bucket: StorageBucketProfile } : { ok: true };
 
+export class StorageBucketRequestError extends Error {
+  constructor(readonly status: number) {
+    super(`Storage bucket request failed: ${status}`);
+  }
+}
+
 export async function requestStorageBuckets<T extends StorageBucketRequest>(
   relay: RelayEndpoint,
   request: T,
@@ -272,7 +278,7 @@ export async function requestStorageBuckets<T extends StorageBucketRequest>(
     headers: { ...auth, ...('body' in request ? { 'content-type': 'application/json' } : {}) },
     ...('body' in request ? { body: JSON.stringify(request.body) } : {}),
   });
-  if (!response.ok) throw new Error(`Storage bucket request failed: ${response.status}`);
+  if (!response.ok) throw new StorageBucketRequestError(response.status);
   return response.json() as Promise<StorageBucketResponse<T>>;
 }
 

@@ -1686,3 +1686,10 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 
 
 
+
+.home-recipient-list {
+  display: grid;
+  gap: 8px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
