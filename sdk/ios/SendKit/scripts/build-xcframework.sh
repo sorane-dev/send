@@ -15,7 +15,7 @@ cargo build --release -p send-crypto-ffi --target aarch64-apple-ios-sim --manife
 cargo build --release -p send-crypto-ffi --target aarch64-apple-darwin --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "Generating Swift bindings via uniffi-bindgen..."
-cargo run -p send-crypto-ffi --bin uniffi-bindgen --manifest-path "$ROOT_DIR/Cargo.toml" -- \
+cargo run -p send-crypto-ffi --features bindgen-cli --bin uniffi-bindgen --manifest-path "$ROOT_DIR/Cargo.toml" -- \
     generate \
     --library "$ROOT_DIR/target/aarch64-apple-darwin/release/libsend_crypto_ffi.dylib" \
     --language swift \

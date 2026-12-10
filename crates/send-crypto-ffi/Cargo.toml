@@ -11,11 +11,15 @@ name = "send_crypto_ffi"
 [[bin]]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 send-types = { version = "0.1.0", path = "../send-types" }
 send-crypto = { version = "0.1.0", path = "../send-crypto" }
-uniffi = { version = "0.33", features = ["cli"] }
+uniffi = "0.33"
 ciborium = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
