@@ -2,8 +2,8 @@
 import createQr from './vendor/qrcode.mjs';
 import './vendor/jsQR.js';
 
-export function drawQrCode(canvas, value, mode = 'Byte') {
-  const qr = createQr(0, 'L');
+export function drawQrCode(canvas, value, mode = 'Byte', errorCorrection = 'L') {
+  const qr = createQr(0, errorCorrection);
   qr.addData(value, mode);
   qr.make();
   const modules = qr.getModuleCount();

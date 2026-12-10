@@ -3,6 +3,8 @@
 // Uses only Web Standard APIs (Request/Response/crypto.subtle) so it runs identically
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
+import { ONLINE_FORM_API, ONLINE_FORM_TOKEN_MAX_BYTES, onlineFormDigest, parseOnlineFormId } from '../protocol/online-form-link.js';
+import { ONLINE_FORM_TTL_MS, type OnlineFormStore } from './online-forms.js';
 import {
   CryptoAlgorithmTelemetry,
   DEFAULT_AGILITY_POLICY,
@@ -1114,6 +1116,7 @@ export interface DeliveryRelayOptions {
   fetchImpl?: FetchLike;
   nowMs?: () => number;
   blobStore?: DeliveryBlobStore;
+  onlineForms?: OnlineFormStore;
   customStorage?: CustomStorage;
   /** Per-key blob byte cap (defaults to MAX_BLOB_BYTES_PER_KEY). */
   maxBlobBytesPerKey?: number;
@@ -1302,6 +1305,7 @@ export function deliveryRelayOptionsFromEnv(
   extra: Pick<
     DeliveryRelayOptions,
     | 'blobStore'
+    | 'onlineForms'
     | 'threadStore'
     | 'notificationStore'
     | 'receiptStore'
@@ -1385,6 +1389,7 @@ export function deliveryRelayOptionsFromEnv(
     ...(extra.onWebSocketUpgrade ? { onWebSocketUpgrade: extra.onWebSocketUpgrade } : {}),
     ...(extra.onEphemeralCose ? { onEphemeralCose: extra.onEphemeralCose } : {}),
     ...(s3Presign ? { s3Presign } : {}),
+    onlineForms: extra.onlineForms,
     customStorage: configureCustomStorage(env, extra.storageRecords),
     maxBlobBytesPerKey: positiveIntegerEnv(env.BLOB_MAX_BYTES_PER_KEY),
     maxDirectBlobBytes: positiveIntegerEnv(env.BLOB_MAX_DIRECT_BYTES),
@@ -1499,6 +1504,61 @@ export async function dispatchDeliveryRelay(
       403,
     );
   };
+
+  if (url.pathname.startsWith(ONLINE_FORM_API) && ['GET', 'PUT'].includes(request.method)) {
+    const forms = options.onlineForms;
+    const target = parseOnlineFormId(url.pathname.slice(ONLINE_FORM_API.length));
+    if (!target) return jsonResponse({ error: 'not_found' }, 404);
+    if (!forms) return jsonResponse({ error: 'online_forms_not_configured' }, 501);
+
+    const denied = await checkSuspended('key_hash', target.owner);
+    if (denied) return denied;
+    if (request.method === 'GET') {
+      const published = await forms.get(target.owner, target.digest, nowMs);
+      if (!published) return jsonResponse({ error: 'not_found' }, 404);
+      return jsonResponse({ did: published.did, token: published.token });
+    }
+
+    const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);
+    if (!auth.ok) return auth.response;
+    const rootErr = requireRootAuth(auth);
+    if (rootErr) return rootErr;
+    if (auth.bucket !== target.owner) return jsonResponse({ error: 'wrong_form_owner' }, 403);
+    let token: string;
+    let expiresAt: number;
+    try {
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+      token = decoder.decode(await readBody(request, ONLINE_FORM_TOKEN_MAX_BYTES));
+      if (await onlineFormDigest(token) !== target.digest) return jsonResponse({ error: 'form_digest_mismatch' }, 400);
+      const prefix = 'sorane-spot:';
+      if (!token.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(token.slice(prefix.length))) {
+        return jsonResponse({ error: 'invalid_signed_form' }, 400);
+      }
+      const signed = await verifyCoseSign1(base64UrlDecodeBytes(token.slice(prefix.length)),
+        publicJwkFromDidJwk(auth.did), undefined, activeAgilityPolicy);
+      const form = JSON.parse(decoder.decode(signed.payload));
+      const manifest = await store.getManifest(target.owner);
+      if (signed.kid !== `${auth.did}#root` || form?.schema !== 'sorane.spot.form.v2' || form.receiverDid !== auth.did
+        || !form.procedure || manifest?.subject_did !== auth.did || manifest.relays.length !== 1
+        || manifest.relays[0]?.url !== form.relay || !['cloudflare', 'custom'].includes(manifest.relays[0].provider)) {
+        return jsonResponse({ error: 'invalid_form_recipient' }, 400);
+      }
+      const expires = form.expiresAt;
+      if (expires !== undefined && (!Number.isSafeInteger(expires) || expires <= nowSec)) {
+        return jsonResponse({ error: 'expired_form' }, 400);
+      }
+      expiresAt = Math.min(nowMs + ONLINE_FORM_TTL_MS, (expires ?? Infinity) * 1000);
+      if (expiresAt <= nowMs) return jsonResponse({ error: 'expired_form' }, 400);
+    } catch (error) {
+      return error instanceof BodyTooLargeError
+        ? jsonResponse({ error: 'payload_too_large' }, 413)
+        : jsonResponse({ error: 'invalid_signed_form' }, 400);
+    }
+    const stored = await forms.put(target.owner, target.digest, { did: auth.did, token, expiresAt }, nowMs);
+    return stored
+      ? new Response(null, { status: 204, headers: CORS_HEADERS })
+      : jsonResponse({ error: 'form_quota_exceeded' }, 429);
+  }
 
   const recordAccessAudit = async (
     eventType: AccessAuditEventType,

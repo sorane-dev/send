@@ -1,5 +1,6 @@
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
+import { ONLINE_FORM_PAGE, parseOnlineFormId } from './protocol/online-form-link.js';
 import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
   createSignedManifest,
@@ -18,6 +19,7 @@ import {
   downloadBlobToWritable,
   requestStorageBuckets,
   sealAndDeliverDocumentAuto,
+  StorageBucketRequestError,
   validateSafeHttpsUrl,
 } from './protocol/delivery-client.js';
 import {
@@ -86,6 +88,7 @@ const STORAGE_WALLET_INDEX = 'sorane_send_wallet_index_v1';
 const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
 const STORAGE_ADMIN_CONTACT = 'sorane_send_admin_contact_v1';
 const FIRST_CONTACT_POLL_MS = 10_000;
+const MAX_BUFFERED_ATTACHMENT_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
 const PUBLIC_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -193,6 +196,7 @@ function toast(msg, kind = 'ok') {
 let vaultSession = null;
 let vaultWrites = Promise.resolve();
 let onboardingBusy = false;
+let composerSendInFlight = false;
 
 function snapshot() {
   return {
@@ -299,10 +303,11 @@ async function publishManifest(identity) {
 async function fetchManifest(relays, keyHash) {
   const normalizedKeyHash = String(keyHash || '').trim().toLowerCase();
   if (!HEX_SHA256_RE.test(normalizedKeyHash)) return null;
-  const relayList = Array.isArray(relays) ? relays : [{ url: relays }];
-  for (const r of relayList) {
-    if (!r?.url) continue;
-    const apiBase = getRelayApiBase(r.url);
+  const relayList = Array.isArray(relays) ? relays : [relays];
+  for (const relay of relayList) {
+    const url = typeof relay === 'string' ? relay : relay?.url;
+    if (!url) continue;
+    const apiBase = getRelayApiBase(url);
     try {
       const res = await fetch(`${apiBase}/manifests/${normalizedKeyHash}`, { redirect: 'error' });
       if (res.ok) {
@@ -515,6 +520,14 @@ function formatPeerTrustBadge(peer) {
   return { text: '⚠ Unverified key (manifest pending)', className: 'trust-pill trust-warn' };
 }
 
+function onlineFormLink(text) {
+  const url = typeof text === 'string' ? URL.parse(text.trim()) : null;
+  if (!url || ![location.origin, DEFAULT_PUBLIC_RELAY_URL].includes(url.origin)
+    || url.pathname !== ONLINE_FORM_PAGE || url.search || url.username || url.password
+    || !parseOnlineFormId(url.hash.slice(1))) return null;
+  return url.href;
+}
+
 function renderActiveChat() {
   const peer = state.activePeer ? state.contacts[state.activePeer] : null;
   if (!peer) {
@@ -660,14 +673,25 @@ function renderActiveChat() {
       }
       const badge = document.createElement('span');
       badge.className = `attachment-badge ${safety.risk === 'high' ? 'risk-high' : 'risk-safe'}`;
-      badge.textContent = safety.risk === 'high' ? '⚠ 要注意ファイル' : '🔒 E2EE・安全性確認済み';
+      badge.textContent = safety.risk === 'high' ? '⚠ 要注意ファイル' : '🔒 E2EE';
       meta.appendChild(badge);
       card.appendChild(meta);
       bubble.appendChild(card);
     } else {
-      const body = document.createElement('div');
-      body.textContent = m.text;
-      bubble.appendChild(body);
+      const formUrl = onlineFormLink(m.text);
+      if (formUrl) {
+        const link = document.createElement('a');
+        link.className = 'btn small-btn';
+        link.href = formUrl;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'フォームに回答';
+        bubble.appendChild(link);
+      } else {
+        const body = document.createElement('div');
+        body.textContent = m.text;
+        bubble.appendChild(body);
+      }
     }
 
     const time = document.createElement('div');
@@ -1136,10 +1160,17 @@ async function refreshStorageBuckets() {
   if ([...chooser.options].some((option) => option.value === selected)) chooser.value = selected;
 }
 
-async function sendAttachment(file) {
-  const identity = state.identity;
-  const peer = state.contacts[state.activePeer];
-  if (!identity || !peer) return;
+async function defaultAttachmentStorage(relay, auth) {
+  try {
+    const { default_id } = await requestStorageBuckets(relay, { method: 'GET' }, { auth });
+    return default_id ?? undefined;
+  } catch (error) {
+    if (error instanceof StorageBucketRequestError && [404, 501].includes(error.status)) return undefined;
+    throw error;
+  }
+}
+
+async function sendAttachment(file, identity, peer, manifest, storageBucketId) {
   const statusEl = $('upload-status');
   const sizeLabel = formatFileSize(file.size);
   if (statusEl) {
@@ -1147,24 +1178,23 @@ async function sendAttachment(file) {
     statusEl.classList.remove('hidden');
   }
   try {
-    if (!peer.manifest) peer.manifest = await fetchManifest(peer.relays, peer.keyHash);
-    if (!peer.manifest) throw new Error('Recipient public key not found');
     const { relay, auth } = storageContext(identity);
-    const primary = [...peer.manifest.relays].sort((a, b) => a.priority - b.priority)[0];
+    const primary = [...manifest.relays].sort((a, b) => a.priority - b.priority)[0];
     if (!primary || getRelayApiBase(primary.url) !== relay.url) {
       throw new Error('Choose the recipient’s relay before sending an attachment');
     }
     const { result } = await sealAndDeliverDocumentAuto({
       senderPrivateJwk: auth.rootPrivateJwk,
       senderPublicJwk: auth.rootPublicJwk,
-      recipientManifest: peer.manifest,
+      recipientManifest: manifest,
       docId: crypto.randomUUID(),
       source: file,
       filename: file.name,
       mimeType: file.type || 'application/octet-stream',
-      storageBucketId: $('composer-storage').value || 'default',
+      storageBucketId: storageBucketId ?? await defaultAttachmentStorage(relay, auth),
     });
     if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+    if (state.identity !== identity) return;
     (state.messages[peer.keyHash] ||= []).push({
       id: result.envelopeId,
       dir: 'out',
@@ -1210,7 +1240,7 @@ async function saveAttachment(attachment) {
     filename: attachment.name || 'attachment.bin',
     declaredMimeType: attachment.ref?.mime_type,
   });
-  if (!confirmRiskyAttachment(preAssessment)) return;
+  if (!confirmRiskyAttachment(preAssessment)) throw new DOMException('Cancelled by user', 'AbortError');
   const filename = preAssessment.sanitizedFilename;
   let highRiskConfirmed = preAssessment.risk === 'high';
   const write = async (output) => {
@@ -1236,8 +1266,7 @@ async function saveAttachment(attachment) {
         headBytes: data.subarray(0, Math.min(data.length, 512)),
       });
       if (postAssessment.risk === 'high' && !highRiskConfirmed && !confirmRiskyAttachment(postAssessment)) {
-        await writer.abort(new Error('Cancelled by user')).catch(() => {});
-        return;
+        throw new DOMException('Cancelled by user', 'AbortError');
       }
       await writer.write(data);
       await writer.close();
@@ -1253,7 +1282,7 @@ async function saveAttachment(attachment) {
     await write(await selected.createWritable());
     return;
   }
-  if (!attachment.ref) {
+  if (!attachment.ref || attachment.ref.size <= MAX_BUFFERED_ATTACHMENT_DOWNLOAD_BYTES) {
     const chunks = [];
     await write(new WritableStream({ write(chunk) { chunks.push(chunk); } }));
     downloadFile(new Blob(chunks, { type: 'application/octet-stream' }), filename);
@@ -1293,55 +1322,58 @@ function downloadFile(file, filename, cleanup) {
 
 async function sendMessage(e) {
   e.preventDefault();
-  if (!state.identity || !state.activePeer) return;
-  ensureUnlockedPrivateKeys();
-  const text = $('composer-input').value.trim();
-  const staged = state.stagedFile;
-  if (!text && !staged) return;
-
+  const identity = state.identity;
   const peer = state.contacts[state.activePeer];
-  if (!peer.manifest) {
-    const fetched = await fetchManifest(peer.relays, peer.keyHash);
-    if (!fetched) {
-      throw new Error('Recipient manifest not found at the relay');
+  if (composerSendInFlight || !identity || !peer) return;
+  ensureUnlockedPrivateKeys();
+  const composer = $('composer-input');
+  const draft = composer.value;
+  const message = draft.trim();
+  const staged = state.stagedFile;
+  if (!message && !staged) return;
+  const storageBucketId = $('composer-storage').value || undefined;
+
+  composerSendInFlight = true;
+  $('btn-send').disabled = true;
+  try {
+    const manifest = await ensurePeerManifest(peer);
+    if (state.identity !== identity || state.activePeer !== peer.keyHash) return;
+    if (message) {
+      const sealed = await sealDeliveryEnvelope({
+        senderPrivateJwk: identity.signing.privateJwk,
+        senderPublicJwk: identity.signing.publicJwk,
+        senderDid: identity.did,
+        recipientManifest: manifest,
+        docId: crypto.randomUUID(),
+        contentType: 'application/json',
+        payload: { kind: 'text', body: { type: 'text', text: message } },
+      });
+      if (state.identity !== identity || state.activePeer !== peer.keyHash) return;
+      const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
+      if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+      if (state.identity !== identity) return;
+      (state.messages[peer.keyHash] ||= []).push({ id: result.envelopeId, dir: 'out', text: message, ts: Date.now() });
+      await saveState();
+      if (state.activePeer === peer.keyHash && composer.value === draft) composer.value = '';
+      renderChatList();
+      renderActiveChat();
     }
-    pinContact({ ...peer, manifest: fetched });
-  }
 
-  if (text) {
-    const ts = Date.now();
-    const sealed = await sealDeliveryEnvelope({
-      senderPrivateJwk: state.identity.signing.privateJwk,
-      senderPublicJwk: state.identity.signing.publicJwk,
-      senderDid: state.identity.did,
-      recipientManifest: state.contacts[state.activePeer].manifest,
-      docId: crypto.randomUUID(),
-      contentType: 'application/json',
-      payload: { kind: 'text', body: { type: 'text', text } },
-    });
-
-    const result = await deliverEnvelopeToRelays(state.contacts[state.activePeer].manifest, sealed, { mode: 'fallback' });
-    if (result.succeeded.length === 0) {
-      throw new Error(result.failed[0]?.error || 'Delivery failed');
+    if (staged && state.identity === identity && state.activePeer === peer.keyHash && state.stagedFile === staged) {
+      $('btn-attach').disabled = true;
+      $('btn-clear-staged-file').disabled = true;
+      try {
+        await sendAttachment(staged, identity, peer, manifest, storageBucketId);
+        if (state.stagedFile === staged) clearStagedFile();
+        if (state.identity === identity) toast('ファイルを暗号化送信しました');
+      } finally {
+        $('btn-attach').disabled = false;
+        $('btn-clear-staged-file').disabled = false;
+      }
     }
-
-    state.messages[peer.keyHash] = state.messages[peer.keyHash] || [];
-    state.messages[peer.keyHash].push({ id: result.envelopeId, dir: 'out', text, ts });
-    saveState();
-    $('composer-input').value = '';
-    renderChatList();
-    renderActiveChat();
-  }
-
-  if (staged) {
-    $('btn-attach').disabled = true;
-    try {
-      await sendAttachment(staged);
-      clearStagedFile();
-      toast('ファイルを暗号化送信しました');
-    } finally {
-      $('btn-attach').disabled = false;
-    }
+  } finally {
+    composerSendInFlight = false;
+    $('btn-send').disabled = false;
   }
 }
 
@@ -3103,6 +3135,40 @@ function applyOid4vpPreset(preset) {
   updateReqStatutoryVisibility();
 }
 
+function openOid4vpRequest() {
+  const peer = state.contacts[state.activePeer];
+  if (!peer) return;
+  $('oid4vp-request-peer').textContent = `依頼先: ${peer.label || peer.alias}`;
+  updateReqStatutoryVisibility();
+  $('modal-oid4vp-request').showModal();
+}
+
+function chooseHomeRecipient(requestCredential) {
+  const peers = Object.values(state.contacts);
+  if (!peers.length) {
+    openNewChat();
+    return;
+  }
+  const identity = state.identity;
+  const dialog = $('modal-home-recipient');
+  const list = $('home-recipient-list');
+  list.replaceChildren(...peers.map((peer) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn full';
+    button.textContent = `${peer.label || peer.alias} · ${peer.keyHash.slice(0, 10)}`;
+    button.addEventListener('click', () => {
+      dialog.close();
+      if (state.identity !== identity || !state.contacts[peer.keyHash]) return;
+      openChat(peer.keyHash);
+      if (requestCredential) openOid4vpRequest();
+      else $('btn-attach').focus();
+    });
+    return button;
+  }));
+  dialog.showModal();
+}
+
 async function submitOid4vpRequest(e) {
   e.preventDefault();
   if (!state.identity || !state.activePeer) return;
@@ -3240,10 +3306,7 @@ function init() {
   });
   $('form-disclosure')?.addEventListener('submit', (e) => submitSelectiveDisclosure(e).catch((err) => toast(err.message, 'err')));
 
-  $('btn-open-oid4vp-req')?.addEventListener('click', () => {
-    updateReqStatutoryVisibility();
-    $('modal-oid4vp-request').showModal();
-  });
+  $('btn-open-oid4vp-req')?.addEventListener('click', openOid4vpRequest);
   $('preset-req-mynumber')?.addEventListener('click', () => applyOid4vpPreset('mynumber'));
   $('preset-req-id-basic')?.addEventListener('click', () => applyOid4vpPreset('id-basic'));
   $('preset-req-mdl')?.addEventListener('click', () => applyOid4vpPreset('mdl'));
@@ -3265,6 +3328,7 @@ function init() {
   $('chat-search').addEventListener('input', renderChatList);
   $('btn-back-list').addEventListener('click', () => {
     state.activePeer = null;
+    clearStagedFile();
     renderChatList();
     renderActiveChat();
   });
@@ -3375,31 +3439,12 @@ function init() {
     });
   }
 
-  // Purpose-driven home launcher actions
-  $('btn-home-send-file')?.addEventListener('click', () => {
-    const keys = Object.keys(state.contacts);
-    if (keys.length > 0) {
-      openChat(keys[0]);
-      toast('相手を選択しました。「📎 添付」またはドラッグ＆ドロップで送信できます');
-    } else {
-      openNewChat();
-    }
-  });
-  $('btn-home-invite')?.addEventListener('click', (event) => {
+  $('btn-home-send-file').addEventListener('click', () => chooseHomeRecipient(false));
+  $('btn-home-request-id').addEventListener('click', () => chooseHomeRecipient(true));
+  $('btn-home-invite').addEventListener('click', (event) => {
     shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
   });
-  $('btn-home-open-forms')?.addEventListener('click', () => setWorkspaceMode('roster'));
-  $('btn-home-request-id')?.addEventListener('click', () => {
-    const keys = Object.keys(state.contacts);
-    if (keys.length > 0) {
-      openChat(keys[0]);
-      updateReqStatutoryVisibility();
-      $('modal-oid4vp-request')?.showModal();
-    } else {
-      openNewChat();
-      toast('まず依頼先の相手を連絡先に追加してください');
-    }
-  });
+  $('btn-home-open-forms').addEventListener('click', () => setWorkspaceMode('roster'));
   $('btn-home-open-wallet-card')?.addEventListener('click', () => setWorkspaceMode('wallet'));
   $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-home-sync')?.addEventListener('click', () => checkInbox());
@@ -3957,16 +4002,19 @@ function initAiAndWalletModes() {
       if (!published || published.seq < identity.manifest.seq) await publishManifest(identity);
     },
     async openChatWithDid(did, label = '') {
-      if (!state.identity) throw new Error('先にアカウントを作成してください');
+      const identity = state.identity;
+      if (!identity) throw new Error('先にアカウントを作成してください');
       const keyHash = await keyHashFromDid(did);
-      const relay = state.identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
-      const manifest = await fetchManifest([relay], keyHash).catch(() => null);
+      const relay = identity.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
+      const manifest = await fetchManifest(relay, keyHash);
+      if (state.identity !== identity) return;
+      if (!manifest) throw new Error('申請者の公開鍵を取得できませんでした。接続を確認してもう一度お試しください。');
       pinContact({
         keyHash,
         did,
         alias: label || `did:${keyHash.slice(0, 8)}`,
-        label: label || '',
-        relays: [relay],
+        label,
+        relays: manifest.relays,
         manifest,
         trustLevel: 'self_asserted',
       });

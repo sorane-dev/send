@@ -2578,6 +2578,19 @@ public func sealEnvelope(senderIdentityJson: String, recipientManifestJson: Stri
     )
 })
 }
+public func sealProcedureResponse(recipientManifestJson: String, formSha256: String, rosterId: String, entryId: String, answersJson: String, nowSec: UInt64)throws  -> SealedEnvelope  {
+    return try  FfiConverterTypeSealedEnvelope_lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_seal_procedure_response(
+        FfiConverterString.lower(recipientManifestJson),
+        FfiConverterString.lower(formSha256),
+        FfiConverterString.lower(rosterId),
+        FfiConverterString.lower(entryId),
+        FfiConverterString.lower(answersJson),
+        FfiConverterUInt64.lower(nowSec),uniffiCallStatus
+    )
+})
+}
 public func signChallenge(identityJson: String, nonce: String, bucket: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
@@ -2740,6 +2753,15 @@ public func verifyOid4vpVerifierSessionResponseWithEncryption(sessionJson: Strin
     )
 })
 }
+public func verifyProcedureForm(token: String, receiverDid: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_send_crypto_ffi_fn_func_verify_procedure_form(
+        FfiConverterString.lower(token),
+        FfiConverterString.lower(receiverDid),uniffiCallStatus
+    )
+})
+}
 public func verifyWellKnownDescriptorJson(descJson: String)throws   {try rustCallWithError(FfiConverterTypeCryptoFfiError_lift) {
         uniffiCallStatus in
     uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(
@@ -2866,6 +2888,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_send_crypto_ffi_checksum_func_seal_envelope() != 43648) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_send_crypto_ffi_checksum_func_seal_procedure_response() != 1551) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_send_crypto_ffi_checksum_func_sign_challenge() != 42156) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2909,6 +2934,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption() != 49574) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_send_crypto_ffi_checksum_func_verify_procedure_form() != 33221) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() != 22770) {

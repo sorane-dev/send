@@ -795,6 +795,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_seal_envelope(
     ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_seal_procedure_response(
+    ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_sign_challenge(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_sign_oid4vp_request_jwt_ffi(
@@ -824,6 +826,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption(
+    ): Int
+    external fun uniffi_send_crypto_ffi_checksum_func_verify_procedure_form(
     ): Int
     external fun uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json(
     ): Int
@@ -933,6 +937,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_seal_envelope(`senderIdentityJson`: RustBuffer.ByValue,`recipientManifestJson`: RustBuffer.ByValue,`docId`: RustBuffer.ByValue,`contentType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`docSha256`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_seal_procedure_response(`recipientManifestJson`: RustBuffer.ByValue,`formSha256`: RustBuffer.ByValue,`rosterId`: RustBuffer.ByValue,`entryId`: RustBuffer.ByValue,`answersJson`: RustBuffer.ByValue,`nowSec`: Long,uniffi_out_err: Pointer,
+    ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_sign_challenge(`identityJson`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`bucket`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_sign_oid4vp_request_jwt_ffi(`identityJson`: RustBuffer.ByValue,`clientId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`dcqlQueryJson`: RustBuffer.ByValue,`ephemeralPublicJwkJson`: RustBuffer.ByValue,`statutoryBasis`: RustBuffer.ByValue,`iat`: Long,`exp`: Long,uniffi_out_err: Pointer, 
@@ -962,6 +968,8 @@ internal object UniffiLib {
     external fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_oid4vp_verifier_session_response_with_encryption(`sessionJson`: RustBuffer.ByValue,`actualSenderDid`: RustBuffer.ByValue,`deviceResponseCbor`: RustBuffer.ByValue,`issuerPublicJwkJson`: RustBuffer.ByValue,`nowSec`: Long,`nowRfc3339`: RustBuffer.ByValue,`isJweEncrypted`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_send_crypto_ffi_fn_func_verify_procedure_form(`token`: RustBuffer.ByValue,`receiverDid`: RustBuffer.ByValue,uniffi_out_err: Pointer,
     ): RustBuffer.ByValue
     external fun uniffi_send_crypto_ffi_fn_func_verify_well_known_descriptor_json(`descJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1152,6 +1160,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_send_crypto_ffi_checksum_func_seal_envelope() and 0xFFFF) != 43648) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_seal_procedure_response() and 0xFFFF) != 1551) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_sign_challenge() and 0xFFFF) != 42156) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1195,6 +1206,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_oid4vp_verifier_session_response_with_encryption() and 0xFFFF) != 49574) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_procedure_form() and 0xFFFF) != 33221) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_send_crypto_ffi_checksum_func_verify_well_known_descriptor_json() and 0xFFFF) != 22770) {
@@ -3708,6 +3722,23 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(CryptoFfiException::class) fun `sealProcedureResponse`(`recipientManifestJson`: kotlin.String, `formSha256`: kotlin.String, `rosterId`: kotlin.String, `entryId`: kotlin.String, `answersJson`: kotlin.String, `nowSec`: kotlin.ULong): SealedEnvelope {
+            return FfiConverterTypeSealedEnvelope.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_seal_procedure_response(
+
+
+        FfiConverterString.lower(`recipientManifestJson`),
+        FfiConverterString.lower(`formSha256`),
+        FfiConverterString.lower(`rosterId`),
+        FfiConverterString.lower(`entryId`),
+        FfiConverterString.lower(`answersJson`),
+        FfiConverterULong.lower(`nowSec`),_status)
+}
+    )
+    }
+
+
     @Throws(CryptoFfiException::class) fun `signChallenge`(`identityJson`: kotlin.String, `nonce`: kotlin.String, `bucket`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(CryptoFfiException) { _status ->
@@ -3929,6 +3960,19 @@ public object FfiConverterSequenceSequenceByteArray: FfiConverterRustBuffer<List
     )
     }
     
+
+    @Throws(CryptoFfiException::class) fun `verifyProcedureForm`(`token`: kotlin.String, `receiverDid`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(CryptoFfiException) { _status ->
+    UniffiLib.uniffi_send_crypto_ffi_fn_func_verify_procedure_form(
+
+
+        FfiConverterString.lower(`token`),
+        FfiConverterString.lower(`receiverDid`),_status)
+}
+    )
+    }
+
 
     @Throws(CryptoFfiException::class) fun `verifyWellKnownDescriptorJson`(`descJson`: kotlin.String)
         = 

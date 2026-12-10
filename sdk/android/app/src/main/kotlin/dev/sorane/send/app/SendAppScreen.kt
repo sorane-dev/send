@@ -74,7 +74,7 @@ private const val GUIDE_TAB = 2
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
+fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity, onOpenProcedure: (String) -> Unit) {
     val state by viewModel.uiState.collectAsState()
     var selectedTab by rememberSaveable { mutableIntStateOf(CHATS_TAB) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -151,6 +151,7 @@ fun SendAppScreen(viewModel: SendViewModel, activity: ComponentActivity) {
             onVerifyOid4vp = { envId, senderDid, respJson ->
                 viewModel.verifyOid4vpResponse(envId, senderDid, respJson)
             },
+            onOpenProcedure = onOpenProcedure,
         )
         return
     }

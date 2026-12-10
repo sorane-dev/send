@@ -88,7 +88,7 @@ and a wallet device key binding. [APTITUDE DTC profile](https://aptitude-consort
 
 ```bash
 cargo build -p send-crypto-ffi
-cargo run -p send-crypto-ffi --bin uniffi-bindgen generate \
+cargo run -p send-crypto-ffi --features bindgen-cli --bin uniffi-bindgen generate \
   --library target/debug/libsend_crypto_ffi.so \
   --language kotlin \
   --out-dir sdk/android/send-core/src/main/kotlin

@@ -1241,6 +1241,28 @@ pub fn seal_delivery_envelope<S: CoseSigner + ?Sized>(
     )
 }
 
+pub fn seal_procedure_response<S: CoseSigner + ?Sized>(
+    sender: &S,
+    recipient_manifest: &EndpointManifest,
+    entry_id: &str,
+    payload: &serde_json::Value,
+    now_sec: u64,
+) -> Result<(EnvelopeId, Vec<u8>), CoseError> {
+    seal_delivery_envelope_inner(
+        sender.did(),
+        sender,
+        &format!("{}#root", sender.did()),
+        recipient_manifest,
+        entry_id,
+        "application/vnd.sorane.spot-v2+json",
+        payload,
+        None,
+        None,
+        now_sec,
+        None,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
     sender_did: &DidJwk,
@@ -1249,7 +1271,7 @@ fn seal_delivery_envelope_inner<S: CoseSigner + ?Sized>(
     recipient_manifest: &EndpointManifest,
     doc_id: &str,
     content_type: &str,
-    payload: &DeliveryPayload,
+    payload: &impl Serialize,
     doc_sha256: Option<&str>,
     call_id: Option<&str>,
     now_sec: u64,
