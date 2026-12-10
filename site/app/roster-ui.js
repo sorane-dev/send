@@ -605,9 +605,11 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
     box.classList.remove('hidden');
     const online = rec.invitation.mode === 'online';
-    $('roster-invite-qr-wrap').classList.toggle('hidden', online);
+    const qrWrap = $('roster-invite-qr-wrap');
+    const printQr = $('btn-roster-print-qr');
+    qrWrap.classList.add('hidden');
+    printQr.classList.add('hidden');
     $('roster-invite-offline-details').hidden = online;
-    $('btn-roster-print-qr').classList.toggle('hidden', online);
     tokenEl.value = rec.invitation.invitation || '';
     const organizerCode = $('roster-organizer-code');
     const organizerNote = organizerCode.parentElement;
@@ -635,19 +637,23 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
     const urlInput = $('roster-invite-url');
     if (urlInput) urlInput.value = shareUrl;
-    if (online) return;
     const invitation = rec.invitation;
     const caption = $('roster-qr-caption');
     import('../spot/qr.js').then(({ drawQrCode }) => {
       const canvas = $('roster-invite-qr');
       if (!canvas || currentRecord()?.invitation !== invitation) return;
       try {
-        drawQrCode(canvas, shareUrl, 'Byte');
-        if (caption) caption.textContent = 'スマホの標準カメラで読み取ってそのまま回答できます';
+        drawQrCode(canvas, shareUrl, 'Byte', online ? 'M' : 'L');
+        if (caption) caption.textContent = online
+          ? 'スマホのカメラで回答ページを開けます（通信が必要です）'
+          : 'スマホの標準カメラで読み取ってそのまま回答できます';
       } catch {
-        drawQrCode(canvas, rec.invitation.invitation, 'Byte');
+        if (online) return;
+        drawQrCode(canvas, invitation.invitation, 'Byte');
         if (caption) caption.textContent = '/spot/ のカメラ読取でスキャンできます';
       }
+      qrWrap.classList.remove('hidden');
+      printQr.classList.remove('hidden');
     }).catch(() => {});
   }
 

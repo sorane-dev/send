@@ -13,7 +13,12 @@ const evaluationNotice = `<p class="evaluation">公開評価サービスです�
 const noticeEn = `<p class="evaluation">This public evaluation service is for synthetic data and test keys. <a href="${validationStatus}">Validation status</a></p>`;
 const openapi = JSON.parse(await readFile(new URL(schemas + 'delivery-relay-v1.openapi.json', root), 'utf8'));
 const base = openapi.servers[0].url;
-const siteOrigin = 'https://send.sorane.dev';
+const productionOrigin = 'https://send.sorane.dev';
+const siteOrigin = process.env.SEND_SITE_ORIGIN || productionOrigin;
+const configuredOrigin = new URL(siteOrigin);
+if (configuredOrigin.protocol !== 'https:' || configuredOrigin.origin !== siteOrigin) {
+  throw new Error('SEND_SITE_ORIGIN must be an HTTPS origin without a trailing slash');
+}
 const evaluationBase = siteOrigin + base;
 const localBase = 'http://localhost:8080' + base;
 const legalIntake = process.env.SEND_LEGAL_INTAKE
@@ -799,7 +804,7 @@ await Promise.all([
       '/app/*\n' +
       "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/spot/*\n' +
-      "  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https://send.sorane.dev; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n",
+      `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${siteOrigin}; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n`,
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
@@ -810,7 +815,15 @@ await Promise.all([
   )),
   output('app/form/index.html', (target) => writeFile(target, onlineFormHtml)),
   ...spotFiles.map((f) => output('spot/' + f, (target) => copyFile(new URL('site/spot/' + f, root), target))),
-  ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),
+  ...protocolFiles.map((f) => output('app/protocol/' + f, async (target) => {
+    const source = new URL('protocol/' + f, root);
+    if (f !== 'findability.js' || siteOrigin === productionOrigin) return copyFile(source, target);
+    const code = await readFile(source, 'utf8');
+    const deployment = code.replace(/^export const DEFAULT_PUBLIC_RELAY_URL = .*;$/m,
+      `export const DEFAULT_PUBLIC_RELAY_URL = ${JSON.stringify(siteOrigin)};`);
+    if (code === deployment) throw new Error('Default relay origin could not be set for this deployment');
+    return writeFile(target, deployment);
+  })),
   ...vendorFiles.map((f) => output('app/protocol/vendor/' + f, (target) => copyFile(new URL('protocol/vendor/' + f, root), target))),
   output('assets/sorane-send.svg', (target) => copyFile(new URL('sdk/android/branding/sorane-send.svg', root), target)),
   output('assets/sorane-send-512.png', (target) => copyFile(new URL('sdk/android/branding/sorane-send-512.png', root), target)),

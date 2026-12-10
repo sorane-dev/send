@@ -157,7 +157,14 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const applicant = await openPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await applicant.goto(new URL(link, owner.url()).href);
     assert.match(link, /^\/app\/form\/#[A-Za-z0-9_-]{86}$/);
-    assert.equal(await owner.locator('#roster-invite-qr').isVisible(), false);
+    const qr = owner.locator('#roster-invite-qr');
+    await qr.waitFor();
+    const decoded = await qr.evaluate((canvas) => {
+      const image = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+      return globalThis.jsQR(image.data, image.width, image.height)?.data;
+    });
+    assert.equal(decoded, new URL(link, owner.url()).href);
+    assert.equal(await owner.locator('#roster-invite-offline-details').isVisible(), false);
     await owner.bringToFront();
     await owner.locator('#btn-roster-gen-qr').click();
     await owner.locator('#btn-roster-gen-qr:not([disabled])').waitFor();
