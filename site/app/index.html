@@ -99,47 +99,17 @@
     <!-- Right Pane: Purpose-Driven Home & Active Conversation -->
     <main id="chat-pane" class="chat-pane">
       <div id="empty-chat" class="empty-chat home-launcher">
-        <div class="home-hero">
-          <div class="empty-icon" aria-hidden="true">🔒</div>
-          <h2>何をしますか？</h2>
-          <p class="muted small">本文・添付ファイル・回答内容は端末間でエンドツーエンド暗号化され、サーバーからは読めません。</p>
-        </div>
-        <div class="home-grid">
-          <article class="home-card">
-            <h3>📤 ファイルを安全に送る</h3>
-            <p class="muted small">相手を選んでファイルを暗号化送信します。まだつながっていない相手には招待リンクを共有できます。</p>
-            <div class="btn-row">
-              <button type="button" id="btn-home-send-file" class="btn primary small-btn">相手を選んで送る</button>
-              <button type="button" id="btn-home-invite" class="btn small-btn">招待リンクを共有</button>
-            </div>
-          </article>
-          <article class="home-card">
-            <h3>📋 アンケート・提出を集める</h3>
-            <p class="muted small">フォームを作成し、回答リンクを共有して台帳に回収します。</p>
-            <div class="btn-row">
-              <button type="button" id="btn-home-open-forms" class="btn primary small-btn">イベント・受付を開く</button>
-            </div>
-          </article>
-          <article class="home-card">
-            <h3>🪪 本人確認・マイナンバー</h3>
-            <p class="muted small">相手に必要な証明書項目（氏名・住所・個人番号など）を安全にリクエストしたり、ウォレットから選択的開示できます。</p>
-            <div class="btn-row">
-              <button type="button" id="btn-home-request-id" class="btn primary small-btn">提出を依頼する</button>
-              <button type="button" id="btn-home-open-wallet-card" class="btn small-btn">ウォレットを開く</button>
-            </div>
-          </article>
-          <article class="home-card">
-            <h3>💬 質問する・受信箱を確認</h3>
-            <p class="muted small">使い方に迷ったらオフラインガイドに質問できます。チャットは必要な相手とのやり取りに使えます。</p>
-            <div class="btn-row">
-              <button type="button" id="btn-home-open-guide" class="btn small-btn">🛡 使い方ガイド</button>
-              <button type="button" id="btn-home-sync" class="btn small-btn">↻ 受信箱を確認</button>
-            </div>
-          </article>
+        <div class="home-grid" role="group" aria-label="ホームの操作">
+          <button type="button" id="btn-home-send-file" class="btn home-action">ファイルの共有</button>
+          <button type="button" id="btn-home-open-forms" class="btn home-action">質問票</button>
+          <button type="button" id="btn-home-request-id" class="btn home-action">本人確認</button>
+          <button type="button" id="btn-home-open-guide" class="btn home-action">質問する</button>
         </div>
         <div class="home-footer-links">
-          <button type="button" id="btn-home-open-settings" class="link-btn">⚙ 設定・バックアップ・パスキー保護</button>
-          <button type="button" id="btn-home-open-wallet" class="link-btn">🪪 証明書ウォレット</button>
+          <button type="button" id="btn-home-invite" class="link-btn">招待リンクを共有</button>
+          <button type="button" id="btn-home-sync" class="link-btn">受信箱を確認</button>
+          <button type="button" id="btn-home-open-wallet" class="link-btn">ウォレット</button>
+          <button type="button" id="btn-home-open-settings" class="link-btn">設定</button>
         </div>
       </div>
 

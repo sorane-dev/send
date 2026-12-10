@@ -248,8 +248,6 @@ input[type="search"] {
   padding: 2rem;
   max-width: 340px;
 }
-.empty-icon { font-size: 2.4rem; margin-bottom: 0.5rem; }
-
 .active-chat {
   display: flex;
   flex-direction: column;
@@ -1389,36 +1387,16 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   flex-direction: column;
   gap: 1.25rem;
 }
-.home-hero {
-  text-align: center;
-  padding: 0.5rem 0;
-}
-.home-hero h2 {
-  margin: 0.25rem 0 0.4rem;
-  font-size: 1.35rem;
-}
 .home-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.9rem;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 0.75rem;
 }
-.home-card {
-  background: var(--sidebar);
-  border: 1px solid var(--border);
-  border-radius: 0.85rem;
-  padding: 1.1rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
+.home-action {
+  min-height: 3.25rem;
+  padding-inline: 0.5rem;
 }
-.home-card h3 {
-  margin: 0;
-  font-size: 1rem;
-}
-.home-card p {
-  margin: 0;
-  flex: 1;
-}
+.home-action:hover { border-color: var(--signal-blue); }
 .home-footer-links {
   display: flex;
   flex-wrap: wrap;
