@@ -488,6 +488,42 @@
         }
       }
     },
+    "/forms/{id}": {
+      "get": {
+        "summary": "Read the signed definition behind an online form link",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" },
+            "description": "Base64url of the publisher key hash followed by the SHA-256 digest of the signed form token." }
+        ],
+        "responses": {
+          "200": { "description": "Verified on the client using the link digest and publisher DID.", "content": { "application/json": {
+            "schema": { "type": "object", "required": ["did", "token"], "properties": { "did": { "type": "string" }, "token": { "type": "string" } } }
+          } } },
+          "404": { "description": "Unknown or expired form link" },
+          "501": { "description": "Online form storage is unavailable on this relay" }
+        }
+      },
+      "put": {
+        "summary": "Publish a signed form definition",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" },
+            "description": "Base64url of the publisher key hash followed by the SHA-256 digest of the signed form token." }
+        ],
+        "security": [{ "DeliveryKeyChallenge": [] }, { "DeliverySessionAuth": [] }],
+        "requestBody": { "required": true, "content": { "text/plain": {
+          "schema": { "type": "string", "maxLength": 65536 },
+          "description": "Signed form definition from the publisher's root key. Contains the form fields and applicant guidance."
+        } } },
+        "responses": {
+          "204": { "description": "Published or already present. Links expire within 30 days." },
+          "400": { "description": "Invalid signature, digest, delivery route, or expiry" },
+          "403": { "description": "The authenticated key cannot publish this form" },
+          "413": { "description": "The signed definition exceeds the publishing limit" },
+          "429": { "description": "Publishing or relay rate limit exceeded" },
+          "501": { "description": "Online form storage is unavailable on this relay" }
+        }
+      }
+    },
     "/blobs/presign-upload": {
       "post": {
         "summary": "Issue S3-compatible Presigned PUT URL for direct client-to-storage encrypted blob upload (worker-bypassing)",

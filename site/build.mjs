@@ -706,6 +706,14 @@ async function output(path, write) {
 
 const appFiles = await readdir(new URL('site/app/', root));
 const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => file !== 'sw.js');
+const onlineFormHtml = (await readFile(new URL('site/spot/index.html', root), 'utf8'))
+  .replace('帳票に回答する | soraneSpot', 'フォームに回答する | soraneSend')
+  .replace('</title>', '</title>\n  <meta name="robots" content="noindex">')
+  .replace('href="./spot.css"', 'href="/spot/spot.css"')
+  .replace('src="./spot.js"', 'src="/spot/spot.js"')
+  .replace('class="brand" href="./"', 'class="brand" href="/app/"')
+  .replace('> soraneSpot</a>', '> soraneSend</a>');
+
 const protocolFiles = (await readdir(new URL('protocol/', root))).filter((f) => f.endsWith('.js'));
 if (protocolFiles.length === 0) {
   throw new Error('Compiled protocol/*.js files not found. Run `npm run build` before `site/build.mjs`.');
@@ -796,6 +804,7 @@ await Promise.all([
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
   output('app/employee-onboarding.procedure.md', (target) => copyFile(new URL('docs/templates/employee-onboarding.procedure.md', root), target)),
+  output('app/form/index.html', (target) => writeFile(target, onlineFormHtml)),
   ...spotFiles.map((f) => output('spot/' + f, (target) => copyFile(new URL('site/spot/' + f, root), target))),
   ...protocolFiles.map((f) => output('app/protocol/' + f, (target) => copyFile(new URL('protocol/' + f, root), target))),
   ...vendorFiles.map((f) => output('app/protocol/vendor/' + f, (target) => copyFile(new URL('protocol/vendor/' + f, root), target))),

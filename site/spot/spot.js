@@ -3,6 +3,7 @@ import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
   prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
+import { loadOnlineForm, ONLINE_FORM_PAGE, parseOnlineFormId } from '../app/protocol/online-form.js';
 import { DEFAULT_PUBLIC_RELAY_URL, formatSendUri } from '../app/protocol/findability.js';
 import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
@@ -20,6 +21,9 @@ const fields = element('fields');
 const responseForm = element('response-form');
 const qrPanel = element('qr-panel');
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const online = location.pathname === ONLINE_FORM_PAGE;
+const onlineId = online ? location.hash.slice(1) : '';
+const readIntakeState = (change) => spotState(db, change, online ? onlineId : 'active');
 let db;
 let state;
 let actionInProgress = false;
@@ -184,7 +188,7 @@ function proceedFromChat(skip = false) {
 }
 
 function render() {
-  invitationPanel.hidden = !!state;
+  invitationPanel.hidden = online || !!state;
   responsePanel.hidden = !state;
   if (!state) return;
 
@@ -204,16 +208,18 @@ function render() {
   element('response-next').textContent = form.procedure ? '入力内容を確認' : '回答を暗号化して送信';
   element('review-panel').hidden = !editing || !reviewed;
   element('queued-panel').hidden = !state.pending && !state.sent;
-  element('switch').hidden = !!state.pending;
+  element('switch').hidden = online || !!state.pending;
   element('queue-title').textContent = state.sent ? '送信済み' : '送信待ち';
-  const fitsQr = !!state.pending && state.pending.length <= SPOT_QR_MAX_BYTES;
+  const fitsQr = !online && !!state.pending && state.pending.length <= SPOT_QR_MAX_BYTES;
   element('queue-details').textContent = state.sent
     ? '暗号化した回答をリレーが受け付けました。'
-    : fitsQr
-      ? '暗号化した回答をこの端末に保存しました。接続が戻ると再送でき、回答 QR の提示にも対応しています。'
-      : '暗号化した回答をこの端末に保存しました（機微項目または耐量子複数鍵を含むため、オンライン送信または暗号化ファイル保存で提出してください）。';
+    : online
+      ? '暗号化した回答をこの端末に保存しました。接続が戻ると再送できます。'
+      : fitsQr
+        ? '暗号化した回答をこの端末に保存しました。接続が戻ると再送でき、回答 QR の提示にも対応しています。'
+        : '暗号化した回答をこの端末に保存しました。オンライン送信または暗号化ファイル保存で提出してください。';
   element('retry').hidden = !state.pending;
-  element('download').hidden = !state.pending;
+  element('download').hidden = online || !state.pending;
   element('show-qr').hidden = !fitsQr;
   const connectBox = element('connect-organizer-box');
   const connectLink = element('connect-organizer-app');
@@ -229,7 +235,7 @@ function render() {
           relays: [targetRelay],
           displayName: form.title || '主催者',
         });
-        connectLink.href = `../app/#${new URLSearchParams({ contact: uri }).toString()}`;
+        connectLink.href = `/app/#${new URLSearchParams({ contact: uri }).toString()}`;
       }).catch(() => {
         connectBox.hidden = true;
       });
@@ -238,8 +244,10 @@ function render() {
 
   if (downloadUrl) URL.revokeObjectURL(downloadUrl);
   if (state.pending) {
-    downloadUrl = URL.createObjectURL(new Blob([state.pending], { type: 'text/plain;charset=utf-8' }));
-    element('download').href = downloadUrl;
+    if (!online) {
+      downloadUrl = URL.createObjectURL(new Blob([state.pending], { type: 'text/plain;charset=utf-8' }));
+      element('download').href = downloadUrl;
+    }
   } else {
     downloadUrl = undefined;
     element('download').removeAttribute('href');
@@ -264,7 +272,7 @@ async function sendPending() {
     status.textContent = 'オフラインです。暗号化済みの回答をこの端末に保存しています。';
     return;
   }
-  state = await spotState(db);
+  state = await readIntakeState();
   const pending = state?.pending;
   if (!pending) { render(); return; }
   status.textContent = '送信しています…';
@@ -277,7 +285,7 @@ async function sendPending() {
     status.textContent = '送信できませんでした。回答は保存されています。接続を確認して再試行できます。';
     return;
   }
-  state = await spotState(db, (current) => current?.pending === pending
+  state = await readIntakeState((current) => current?.pending === pending
     ? { ...current, pending: null, sent: true }
     : current);
   render();
@@ -315,7 +323,7 @@ element('invitation-form').addEventListener('submit', (event) => {
     const invitation = element('invitation').value.trim();
     const recipient = element('recipient').value.trim();
     const openForm = await openInvitation(invitation, recipient);
-    state = await spotState(db, (current) => {
+    state = await readIntakeState((current) => {
       if (current?.pending) throw new Error('Pending response');
       return { invitation, openForm, pending: null, sent: false };
     });
@@ -427,7 +435,7 @@ async function encryptAndSend(answers, invitation = state.invitation) {
   const pending = isV2Form(state.openForm)
     ? (await prepareSpotResponseV2(state.openForm, answers.values, answers.options)).envelope
     : await prepareSpotResponse(state.openForm, answers);
-  state = await spotState(db, (current) => {
+  state = await readIntakeState((current) => {
     if (current?.invitation !== invitation || current.pending || current.sent) {
       throw new Error('Intake state changed');
     }
@@ -535,7 +543,7 @@ element('show-qr').addEventListener('click', () => {
 
 element('switch').addEventListener('click', () => {
   void act(async () => {
-    state = await spotState(db, (current) => {
+    state = await readIntakeState((current) => {
       if (current?.pending) throw new Error('Pending response');
       return null;
     });
@@ -550,14 +558,38 @@ const retry = () => (state?.pending ? act(sendPending, '送信できませんで
 element('retry').addEventListener('click', retry);
 window.addEventListener('online', retry);
 
-try {
-  db = await openSpotStorage();
-  state = await spotState(db);
+async function initialize() {
+  if (online && !parseOnlineFormId(onlineId)) {
+    status.textContent = '依頼者から受け取った回答リンクを開いてください。';
+    return;
+  }
+  try {
+    db = await openSpotStorage(online ? 'sorane-send-forms' : undefined);
+    state = await readIntakeState();
+  } catch {
+    status.textContent = '端末の保存領域を開けませんでした。ブラウザーの設定を確認してください。';
+    return;
+  }
+
+  if (online && !state?.pending && !state?.sent) {
+    try {
+      const openForm = await loadOnlineForm(`${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`, onlineId, relayFetch);
+      state = await readIntakeState((current) => current ?? {
+        invitation: onlineId, openForm, pending: null, sent: false,
+      });
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+  }
+
   resetDraft();
   await showReviewOrganizerCode(state?.openForm);
   render();
-  status.textContent = state ? '保存済みの帳票を開きました。' : '主催者から受け取った招待を入力してください。';
-  if ('serviceWorker' in navigator) {
+  status.textContent = online && !state?.pending && !state?.sent
+    ? ''
+    : state ? '保存済みの帳票を開きました。' : '主催者から受け取った招待を入力してください。';
+  if (!online && 'serviceWorker' in navigator) {
     const offlineReady = element('offline-ready');
     function showOfflineReady() {
       if (!navigator.serviceWorker.controller) return;
@@ -572,6 +604,6 @@ try {
     });
   }
   await retry();
-} catch {
-  status.textContent = '端末の保存領域を開けませんでした。ブラウザーの設定を確認してください。';
 }
+
+await initialize();

@@ -497,16 +497,10 @@ export function spotFormV2FromRoster(
   };
 }
 
-/**
- * Creates a signed Spot v2 invitation using the hybrid QR strategy:
- * - Self-contained `sorane-spot:` token when within `SPOT_QR_MAX_BYTES`
- * - Signed hash-pinned `sorane-spot-ref:` token when `forceReference` is set or inline exceeds QR capacity
- */
-export async function createSpotInvitationV2(
+export async function createSignedSpotFormV2(
   definition: Omit<SpotFormV2, 'schema' | 'receiverDid'>,
   signing: SpotReceiverKeys['signing'],
-  options: { formUrl?: string; forceReference?: boolean } = {},
-): Promise<SpotInvitationV2Result> {
+): Promise<Pick<SpotInvitationV2Result, 'form' | 'formSha256' | 'signedFormToken'>> {
   const receiverDid = didJwkFromPublicJwk(signing.publicJwk);
   const form = parseFormV2({ ...definition, schema: INVITE_V2_SCHEMA, receiverDid });
   const formSha256 = await formV2Digest(form);
@@ -515,7 +509,19 @@ export async function createSpotInvitationV2(
     signing.privateJwk,
     { kid: `${receiverDid}#root` },
   );
-  const signedFormToken = `${INVITE_PREFIX}${base64UrlEncode(signedFormBytes)}`;
+  return { form, formSha256, signedFormToken: `${INVITE_PREFIX}${base64UrlEncode(signedFormBytes)}` };
+}
+
+/**
+ * Creates an inline invitation for QR, or a signed reference pinning an externally hosted form.
+ */
+export async function createSpotInvitationV2(
+  definition: Omit<SpotFormV2, 'schema' | 'receiverDid'>,
+  signing: SpotReceiverKeys['signing'],
+  options: { formUrl?: string; forceReference?: boolean } = {},
+): Promise<SpotInvitationV2Result> {
+  const { form, formSha256, signedFormToken } = await createSignedSpotFormV2(definition, signing);
+  const { receiverDid } = form;
 
   if (!options.forceReference && signedFormToken.length <= SPOT_QR_MAX_BYTES) {
     return { mode: 'inline', form, formSha256, invitation: signedFormToken, signedFormToken };
@@ -572,6 +578,14 @@ export async function loadSpotFormV2(
     signedFormToken = qrValue(invitation, INVITE_PREFIX);
   }
 
+  return openSignedSpotFormV2(signedFormToken, trustedReceiverDid, fetchImpl, nowSec, pinnedHash);
+}
+
+export async function verifySignedSpotFormV2(
+  signedFormToken: string,
+  trustedReceiverDid: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<Omit<OpenSpotFormV2, 'manifest'>> {
   if (!signedFormToken.startsWith(INVITE_PREFIX) || !/^[A-Za-z0-9_-]+$/.test(signedFormToken.slice(INVITE_PREFIX.length))) {
     throw new Error('Invalid Spot v2 signed form token');
   }
@@ -586,7 +600,17 @@ export async function loadSpotFormV2(
   if (form.expiresAt !== undefined && nowSec > form.expiresAt) {
     throw new Error('Spot v2 form has expired');
   }
-  const formSha256 = await formV2Digest(form);
+  return { form, formSha256: await formV2Digest(form) };
+}
+
+export async function openSignedSpotFormV2(
+  signedFormToken: string,
+  trustedReceiverDid: string,
+  fetchImpl: FetchLike = fetch,
+  nowSec = Math.floor(Date.now() / 1000),
+  pinnedHash?: string,
+): Promise<OpenSpotFormV2> {
+  const { form, formSha256 } = await verifySignedSpotFormV2(signedFormToken, trustedReceiverDid, nowSec);
   if (pinnedHash !== undefined && formSha256 !== pinnedHash) {
     throw new Error('Referenced Spot v2 form digest mismatch');
   }

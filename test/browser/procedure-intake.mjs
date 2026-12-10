@@ -7,6 +7,7 @@ import { extname } from 'node:path';
 import { test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
 import { createMemoryBlobStore, createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+import { createMemoryOnlineFormStore } from '../../worker/online-forms.js';
 
 const publicOrigin = 'https://send.sorane.dev';
 const dist = new URL('../../dist/', import.meta.url);
@@ -19,6 +20,7 @@ const types = {
 async function procedureBrowser(t, { firstSubmissionFault } = {}) {
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
+  const onlineForms = createMemoryOnlineFormStore();
   const submissions = [];
   const blobUploads = [];
 
@@ -39,7 +41,7 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
         const relayRequest = new Request(new URL(request.url, publicOrigin), {
           method: request.method, headers: request.headers, body,
         });
-        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore });
+        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore, onlineForms });
         if (firstSubmission && firstSubmissionFault === 'after-commit' && result.ok) {
           await result.body?.cancel();
           response.writeHead(503).end();
@@ -92,17 +94,16 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
     return page;
   }
 
-  async function openSpot(account, invite) {
+  async function openForm(account, invite) {
     const spot = await account.context().newPage();
     spot.setDefaultTimeout(12_000);
     spot.on('pageerror', (error) => pageErrors.push(error.message));
     await spot.goto(new URL(invite, origin).href);
-    await spot.locator('#invitation-form button[type=submit]').click();
     await spot.locator('#mode-form').click();
     return spot;
   }
 
-  return { browser, origin, openPage, enroll, openSpot, pageErrors, submissions, blobUploads };
+  return { browser, origin, openPage, enroll, openForm, pageErrors, submissions, blobUploads };
 }
 
 test('a mobile applicant can revise and approve a response before it reaches the roster', { timeout: 90_000 }, async (t) => {
@@ -155,9 +156,16 @@ test('a mobile applicant can revise and approve a response before it reaches the
 
     const applicant = await openPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await applicant.goto(new URL(link, owner.url()).href);
-    await applicant.locator('#organizer-fingerprint').getByText(code, { exact: false }).waitFor();
-    await applicant.locator('#invitation-form button[type=submit]').click();
+    assert.match(link, /^\/app\/form\/#[A-Za-z0-9_-]{86}$/);
+    assert.equal(await owner.locator('#roster-invite-qr').isVisible(), false);
+    await owner.bringToFront();
+    await owner.locator('#btn-roster-gen-qr').click();
+    await owner.locator('#btn-roster-gen-qr:not([disabled])').waitFor();
+    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
+    await applicant.bringToFront();
+    await applicant.getByRole('link', { name: 'soraneSend' }).waitFor();
     await applicant.getByRole('button', { name: '必要書類', exact: true }).click();
+    assert.equal(await applicant.locator('#invitation-panel').isVisible(), false);
     await applicant.locator('#chat-log').getByText('お手元の修了記録で', { exact: false }).waitFor();
     await applicant.getByRole('button', { name: 'この項目の書き方' }).click();
     await applicant.locator('#chat-log').getByText('修了記録に記載されている氏名', { exact: false }).waitFor();
@@ -222,7 +230,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
 const mobile = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 
 test('employee onboarding accepts and reviews structured commute details', { timeout: 90_000 }, async (t) => {
-  const { browser, enroll, openSpot, pageErrors, submissions, blobUploads } = await procedureBrowser(t, {
+  const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t, {
     firstSubmissionFault: 'after-commit',
   });
   try {
@@ -236,7 +244,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await invite.waitFor();
 
     const applicant = await enroll('試験 太郎', '/app/', mobile);
-    const spot = await openSpot(applicant, await invite.getAttribute('href'));
+    const spot = await openForm(applicant, await invite.getAttribute('href'));
     await spot.locator('#answer-full_name').fill('試験 太郎');
     await spot.locator('#answer-start_date').fill('2027-01-07');
     await spot.locator('#answer-contact_email').fill('synthetic@example.org');
@@ -295,7 +303,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
 });
 
 test('a document submission form accepts PDFs and supports ordinary file transfer', { timeout: 90_000 }, async (t) => {
-  const { browser, enroll, openSpot, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
+  const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
     const owner = await enroll('試験 受付', '/app/#procedure-template');
     await owner.locator('#btn-builder-preset-submission').click();
@@ -303,8 +311,8 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     const invite = owner.locator('#link-roster-spot-open');
     await invite.waitFor();
 
-    const inbox = await enroll('試験 太郎', '/app/', mobile);
-    const spot = await openSpot(inbox, await invite.getAttribute('href'));
+    const inbox = await enroll('試験 太郎');
+    const spot = await openForm(inbox, await invite.getAttribute('href'));
     await spot.locator('#answer-q_1').fill('試験 太郎');
     await spot.locator('#answer-q_2').selectOption('新規提出');
     const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n');
@@ -324,10 +332,10 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     assert.deepEqual(await readFile(await (await pdfDownload).path()), pdf);
 
     await records.getByRole('button', { name: '補正・連絡', exact: false }).click();
-    const followUp = '別の資料も送ってください。';
-    await owner.locator('#composer-input').fill(followUp);
+    const formLink = new URL(await invite.getAttribute('href'), owner.url()).href;
+    await owner.locator('#composer-input').fill(formLink);
     await owner.locator('#btn-send').click();
-    await owner.locator('#messages .msg.out').getByText(followUp).waitFor();
+    await owner.locator('#messages .msg.out').getByRole('link', { name: 'フォームに回答' }).waitFor();
     await inbox.bringToFront();
     if (await inbox.locator('#btn-check-first-inbox').isVisible()) {
       await inbox.locator('#btn-check-first-inbox').click();
@@ -338,7 +346,9 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await recipients.waitFor();
     assert.equal(await inbox.locator('#active-chat').isVisible(), false);
     await recipients.getByRole('button', { name: /[a-f0-9]{10}$/ }).click();
-    await inbox.locator('#messages .msg.in').getByText(followUp).waitFor();
+    const formCard = inbox.locator('#messages .msg.in').getByRole('link', { name: 'フォームに回答' });
+    await formCard.waitFor();
+    assert.equal(await formCard.getAttribute('href'), formLink);
 
     // The DOM download fallback is used when a native Save As picker is unavailable.
     await owner.evaluate(() => {

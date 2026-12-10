@@ -109,7 +109,7 @@
           </article>
           <article class="home-card">
             <h3>📋 アンケート・提出を集める</h3>
-            <p class="muted small">暗号化フォームや申請テンプレートを作成し、QR・URLで安全に回答を回収します。</p>
+            <p class="muted small">フォームを作成し、回答リンクを共有して台帳に回収します。</p>
             <div class="btn-row">
               <button type="button" id="btn-home-open-forms" class="btn primary small-btn">フォーム・名簿を開く</button>
             </div>
@@ -349,7 +349,7 @@
                 <button type="button" id="btn-builder-preset-survey" class="btn small-btn">アンケート例</button>
                 <button type="button" id="btn-builder-preset-submission" class="btn small-btn">提出・申請例</button>
               </div>
-              <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成し、そのまま招待 URL・QR を発行します。</p>
+              <p class="muted small">質問と記入ガイドを設定すると、チャット形式で回答できる暗号化フォーム（<code>.procedure.md</code> 形式）を自動生成し、そのまま回答リンクを発行します。</p>
               <form id="procedure-builder-form" class="builder-form">
                 <div class="field">
                   <label for="builder-title">フォーム名（必須）</label>
@@ -375,7 +375,7 @@
                 </div>
                 <div id="builder-fields-list" class="builder-fields-list"></div>
                 <div class="btn-row mt-sm">
-                  <button type="submit" id="btn-builder-create" class="btn primary small-btn">フォームを作成して URL・QR を発行</button>
+                  <button type="submit" id="btn-builder-create" class="btn primary small-btn">フォームを作成して回答リンクを発行</button>
                 </div>
               </form>
             </div>
@@ -442,7 +442,7 @@
           <!-- QR Intake & Collection -->
           <article class="roster-card" id="roster-invite-card">
             <div class="roster-card-head">
-              <h3>回答の招待・回収（soraneSpot v2）</h3>
+              <h3 id="roster-invite-heading">回答リンクと回収</h3>
               <div class="btn-row">
                 <button type="button" id="btn-roster-gen-qr" class="btn primary small-btn">招待 URL・QR を生成</button>
                 <button type="button" id="btn-roster-collect-online" class="btn small-btn">↻ オンライン回収</button>
@@ -450,7 +450,7 @@
               </div>
             </div>
             <div id="roster-invite-box" class="roster-invite-box hidden">
-              <div class="roster-qr-wrap">
+              <div id="roster-invite-qr-wrap" class="roster-qr-wrap">
                 <canvas id="roster-invite-qr" aria-label="招待 QR コード"></canvas>
                 <p id="roster-qr-caption" class="small muted">スマホの標準カメラで読み取って回答できます</p>
               </div>
@@ -463,10 +463,10 @@
                   <button type="button" id="btn-roster-share-url" class="btn small-btn hidden">📤 共有</button>
                 </div>
                 <div class="btn-row">
-                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページをプレビュー ↗</a>
+                  <a id="link-roster-spot-open" class="btn small-btn" href="../spot/" target="_blank" rel="noopener">回答ページを開く ↗</a>
                   <button type="button" id="btn-roster-print-qr" class="btn small-btn">🖨 掲示用 QR を印刷</button>
                 </div>
-                <details class="dev-details">
+                <details id="roster-invite-offline-details" class="dev-details">
                   <summary>詳細（オフライン招待コード・主催者 DID）</summary>
                   <label class="small muted" for="roster-invite-token">招待コード（<code>/spot/</code> で直接貼付用）</label>
                   <textarea id="roster-invite-token" rows="2" readonly></textarea>
@@ -478,7 +478,7 @@
               </div>
             </div>
 
-            <div class="roster-offline-intake">
+            <div id="roster-offline-intake" class="roster-offline-intake">
               <label class="small muted" for="roster-offline-input">オフライン受付（カメラ連続スキャン / <code>SPOT1:</code> 貼付 / QR 画像読取）</label>
               <div class="roster-create-row">
                 <button type="button" id="btn-roster-cam-scan" class="btn primary small-btn">📷 カメラ連続スキャン</button>

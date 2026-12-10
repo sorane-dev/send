@@ -1,5 +1,6 @@
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
+import { ONLINE_FORM_PAGE, parseOnlineFormId } from './protocol/online-form-link.js';
 import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
   createSignedManifest,
@@ -519,6 +520,14 @@ function formatPeerTrustBadge(peer) {
   return { text: '⚠ Unverified key (manifest pending)', className: 'trust-pill trust-warn' };
 }
 
+function onlineFormLink(text) {
+  const url = typeof text === 'string' ? URL.parse(text.trim()) : null;
+  if (!url || ![location.origin, DEFAULT_PUBLIC_RELAY_URL].includes(url.origin)
+    || url.pathname !== ONLINE_FORM_PAGE || url.search || url.username || url.password
+    || !parseOnlineFormId(url.hash.slice(1))) return null;
+  return url.href;
+}
+
 function renderActiveChat() {
   const peer = state.activePeer ? state.contacts[state.activePeer] : null;
   if (!peer) {
@@ -669,9 +678,20 @@ function renderActiveChat() {
       card.appendChild(meta);
       bubble.appendChild(card);
     } else {
-      const body = document.createElement('div');
-      body.textContent = m.text;
-      bubble.appendChild(body);
+      const formUrl = onlineFormLink(m.text);
+      if (formUrl) {
+        const link = document.createElement('a');
+        link.className = 'btn small-btn';
+        link.href = formUrl;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'フォームに回答';
+        bubble.appendChild(link);
+      } else {
+        const body = document.createElement('div');
+        body.textContent = m.text;
+        bubble.appendChild(body);
+      }
     }
 
     const time = document.createElement('div');

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { DurableObject } from 'cloudflare:workers';
+import { ONLINE_FORMS_PER_PUBLISHER, type OnlineFormStore, type PublishedOnlineForm } from './online-forms';
 import { deliveryApiRateLimitScope } from './api-rate-limit';
 import { accountSignalTakesPrecedence, type OidcAccountSignal } from './shared-signals';
 import { configureCustomStorage, maintainCustomUpload, storageMaintenanceAt, type StorageRecordStore } from './custom-storage';
@@ -361,7 +362,42 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
   }
 
+  async publishOnlineForm(digest: string, form: PublishedOnlineForm, now: number): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    if (!this.ctx.storage.kv.get<boolean>('onlineFormPublisher')) {
+      sql.exec('CREATE TABLE IF NOT EXISTS online_forms (digest TEXT PRIMARY KEY, did TEXT NOT NULL, token TEXT NOT NULL, expires_at INTEGER NOT NULL)');
+      this.ctx.storage.kv.put('onlineFormPublisher', true);
+    }
+    sql.exec('DELETE FROM online_forms WHERE expires_at <= ?1', now);
+    const saved = this.getOnlineForm(digest, now);
+    if (saved) {
+      await this.scheduleExpiry(saved.expiresAt);
+      return true;
+    }
+    if (sql.exec<{ count: number }>('SELECT count(*) AS count FROM online_forms').one().count >= ONLINE_FORMS_PER_PUBLISHER) return false;
+    sql.exec('INSERT INTO online_forms (digest, did, token, expires_at) VALUES (?1, ?2, ?3, ?4)',
+      digest, form.did, form.token, form.expiresAt);
+    await this.scheduleExpiry(form.expiresAt);
+    return true;
+  }
+
+  getOnlineForm(digest: string, now: number): PublishedOnlineForm | null {
+    if (!this.ctx.storage.kv.get<boolean>('onlineFormPublisher')) return null;
+    return this.ctx.storage.sql.exec<{ did: string; token: string; expiresAt: number }>(
+      'SELECT did, token, expires_at AS expiresAt FROM online_forms WHERE digest = ?1 AND expires_at > ?2',
+      digest, now,
+    ).toArray()[0] ?? null;
+  }
+
   override async alarm(): Promise<void> {
+    if (this.ctx.storage.kv.get<boolean>('onlineFormPublisher')) {
+      const sql = this.ctx.storage.sql;
+      sql.exec('DELETE FROM online_forms WHERE expires_at <= ?1', Date.now());
+      const next = sql.exec<{ expiresAt: number | null }>('SELECT min(expires_at) AS expiresAt FROM online_forms').one().expiresAt;
+      if (next !== null) await this.scheduleExpiry(next);
+      return;
+    }
+
     const scope = this.ctx.storage.kv.get<string>('storageRecordScope');
     if (scope) {
       const remote = createDurableStorageRecords(this.env.DELIVERY_RELAY);
@@ -1508,6 +1544,14 @@ function createDurableStorageRecords(namespace: DurableObjectNamespace<DeliveryR
   };
 }
 
+function createDurableOnlineFormStore(namespace: DurableObjectNamespace<DeliveryRelay>): OnlineFormStore {
+  const publisher = (owner: string) => namespace.getByName(`online-forms:${owner}`);
+  return {
+    put: (owner, digest, form, now) => publisher(owner).publishOnlineForm(digest, form, now),
+    get: (owner, digest, now) => publisher(owner).getOnlineForm(digest, now),
+  };
+}
+
 export function createDurableDeliveryStore(namespace: DurableObjectNamespace<DeliveryRelay>): DeliveryRelayStore {
   const bucketStub = (keyHash: string) => namespace.get(namespace.idFromName(`delivery:${keyHash}`));
   const accountStub = (subject: string) => namespace.get(namespace.idFromName(`account:${subject}`));
@@ -1845,6 +1889,7 @@ export default {
     const wsHubStub = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName('ws-hub'));
     const options = deliveryRelayOptionsFromEnv({ ...env }, {
       blobStore: createR2BlobStore(env.DELIVERY_BLOBS),
+      onlineForms: createDurableOnlineFormStore(env.DELIVERY_RELAY),
       storageRecords: createDurableStorageRecords(env.DELIVERY_RELAY),
       threadStore: createDurableDeliveryThreadStore(env.DELIVERY_RELAY),
       notificationStore: createDurableNotificationStore(env.DELIVERY_RELAY),
