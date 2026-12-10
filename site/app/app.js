@@ -3469,7 +3469,6 @@ function init() {
     shareContactLink(event.currentTarget).catch((err) => toast(err.message, 'err'));
   });
   $('btn-home-open-forms').addEventListener('click', openEventOverview);
-  $('btn-home-open-wallet-card')?.addEventListener('click', () => setWorkspaceMode('wallet'));
   $('btn-home-open-guide')?.addEventListener('click', () => setWorkspaceMode('ai'));
   $('btn-home-sync')?.addEventListener('click', () => checkInbox());
   $('btn-home-open-settings')?.addEventListener('click', openSettingsModal);
