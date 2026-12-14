@@ -887,6 +887,32 @@
     </div>
   </dialog>
 
+  <dialog id="modal-correction" class="modal" aria-labelledby="correction-title">
+    <form id="form-correction" class="modal-card">
+      <header class="modal-head">
+        <h2 id="correction-title">回答の差戻し</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-correction" aria-label="閉じる">✕</button>
+      </header>
+      <p id="correction-entry" class="small"></p>
+      <div class="field">
+        <label for="correction-reason">差戻し理由（審査履歴に保存）</label>
+        <textarea id="correction-reason" rows="3" required maxlength="500"></textarea>
+      </div>
+      <p class="muted small">回答を保留にして、再提出用のリンクを作ります。理由とリンクは自動送信されません。相手を確認してから個別にお知らせください。</p>
+      <div id="correction-share" hidden>
+        <div class="field">
+          <label for="correction-url">再提出用リンク（元の回答リンクと同じ有効期限）</label>
+          <input type="text" id="correction-url" readonly>
+        </div>
+        <button type="button" id="btn-copy-correction" class="btn full">リンクをコピー</button>
+      </div>
+      <div class="small" id="correction-status" role="status"></div>
+      <div class="modal-actions">
+        <button type="submit" id="btn-save-correction" class="btn primary full">差戻しを記録</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Modal: New Chat -->
   <dialog id="modal-new-chat" class="modal">
     <form method="dialog" class="modal-card" id="form-new-chat">

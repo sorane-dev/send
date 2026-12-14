@@ -6,7 +6,7 @@ import {
   createSignedManifest, generateEncryptionKeyPair, generateSigningKeyPair, keyHashFromDid,
 } from '../protocol/delivery-envelope.js';
 import { getOnlineFormLinkStatus, loadOnlineForm, publishOnlineForm } from '../protocol/online-form.js';
-import { parseOnlineFormId } from '../protocol/online-form-link.js';
+import { parseOnlineFormFragment, parseOnlineFormId } from '../protocol/online-form-link.js';
 import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from '../protocol/procedure-template.js';
 import { createSignedSpotFormV2, createSpotInvitationV2, loadSpotFormV2, SPOT_QR_MAX_BYTES } from '../protocol/spot-intake.js';
 import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../worker/delivery-relay.js';
@@ -40,6 +40,13 @@ test('an online form link opens the signed definition and expires independently 
   const id = await publishOnlineForm(relay, signed.signedFormToken, signing, owner, localFetch);
   assert.equal(id.length, 86);
   assert.equal(parseOnlineFormId(id)?.owner, owner);
+  const request = 'rev_0123456789ABCDEF';
+  assert.equal(parseOnlineFormFragment(id).id, id);
+  assert.deepEqual(parseOnlineFormFragment(`${id}~${request}`), { id, correctionRequestId: request });
+  assert.equal(parseOnlineFormId(`${id}~${request}`), null);
+  for (const suffix of ['~', '~rev_wrong', '~' + request + '~extra', '~' + request + '/']) {
+    assert.equal(parseOnlineFormFragment(id + suffix), null);
+  }
   const originalExpiry = now + ONLINE_FORM_TTL_MS;
   assert.deepEqual(await getOnlineFormLinkStatus(relay, id, localFetch), { status: 'available', expiresAt: originalExpiry });
   now += 60_000;

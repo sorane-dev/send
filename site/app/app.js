@@ -2,7 +2,7 @@ import { SPOT_RESPONSE_CONTENT_TYPE, SPOT_RESPONSE_CONTENT_TYPE_V2 } from './pro
 import { ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE, ROSTER_SNAPSHOT_MIME_TYPE } from './protocol/roster.js';
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
-import { ONLINE_FORM_PAGE, parseOnlineFormId } from './protocol/online-form-link.js';
+import { ONLINE_FORM_PAGE, parseOnlineFormFragment } from './protocol/online-form-link.js';
 import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
   createSignedManifest,
@@ -559,7 +559,7 @@ function onlineFormLink(text) {
   const url = typeof text === 'string' ? URL.parse(text.trim()) : null;
   if (!url || ![location.origin, DEFAULT_PUBLIC_RELAY_URL].includes(url.origin)
     || url.pathname !== ONLINE_FORM_PAGE || url.search || url.username || url.password
-    || !parseOnlineFormId(url.hash.slice(1))) return null;
+    || !parseOnlineFormFragment(url.hash.slice(1))) return null;
   return url.href;
 }
 

@@ -1255,6 +1255,19 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 .roster-status-select {
   max-width: 10rem;
 }
+.review-history, #correction-entry {
+  overflow-wrap: anywhere;
+}
+.review-history {
+  margin-top: 0.4rem;
+}
+.review-history summary {
+  cursor: pointer;
+}
+.review-history p {
+  white-space: pre-wrap;
+  margin: 0.35rem 0;
+}
 .roster-pill {
   display: inline-block;
   font-size: 0.74rem;

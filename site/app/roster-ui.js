@@ -5,6 +5,7 @@ import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
 import { ackInboxEnvelopes, deliverEnvelopeToRelays } from './protocol/delivery-client.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
 import { getOnlineFormLinkStatus, ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
+import { isCorrectionRequestId } from './protocol/online-form-link.js';
 import {
   createSignedManifest,
   generateEncryptionKeyPair,
@@ -71,7 +72,7 @@ const PROCEDURE_STATUS_OPTIONS = [
   ['pending', '審査待ち'],
   ['active', '審査済み'],
   ['temporarily_away', '保留'],
-  ['checked_out', '手続き完了'],
+  ['checked_out', '受理・手続き完了'],
   ['removed', '取り消し済み'],
 ];
 
@@ -105,6 +106,43 @@ function getStatusOptions(rec) {
   const id = rec.procedure.template.id;
   return ['sample-study-session', 'sample-social-gathering', 'sample-shelter-registration'].includes(id)
     ? REGISTRATION_STATUS_OPTIONS : PROCEDURE_STATUS_OPTIONS;
+}
+
+// Only the latest review decision can leave a correction request open.
+// An incoming reference never changes an existing answer by itself.
+function reviewIndex(rec, entries) {
+  const reviews = new Map(entries.map(entry => [entry.entry_id, { entry, history: [] }]));
+  const requests = new Map();
+  for (const ev of rec.events || []) {
+    const review = reviews.get(ev.entry_id);
+    if (!review || ev.roster_id !== rec.roster.roster_id) continue;
+    if (ev.body.kind === 'entry.created') {
+      review.reference = ev.body.correction_request_id;
+    } else if (['entry.status_changed', 'entry.removed'].includes(ev.body.kind)) {
+      review.history.push(ev);
+      if (ev.body.correction_requested && ev.body.status === 'temporarily_away'
+        && ev.actor_did === rec.roster.owner_anchor_did && isCorrectionRequestId(ev.event_id)) {
+        requests.set(ev.event_id, review);
+      }
+    }
+  }
+  for (const review of reviews.values()) {
+    const last = review.history.at(-1);
+    if (review.entry.status === 'temporarily_away' && last && requests.get(last.event_id) === review) {
+      review.request = last;
+    }
+    if (review.reference) {
+      const original = requests.get(review.reference);
+      if (original && original !== review) review.original = original;
+    }
+  }
+  return reviews;
+}
+
+function entryLabel(entry) {
+  const values = entry.general_values;
+  const name = values.full_name || values.name || values.q_1;
+  return typeof name === 'string' && name ? `${name}（${entry.entry_id}）` : entry.entry_id;
 }
 
 function downloadText(filename, content, mimeType) {
@@ -651,6 +689,135 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     banner.replaceChildren(title, list);
   }
 
+  async function recordDecision(rec, entry, body, replace = null) {
+    const identity = state.identity;
+    return withRosterWrite(rec, async () => {
+      const entries = materializeRosterEntries(rec.roster, rec.events);
+      const current = entries.find(e => e.entry_id === entry.entry_id);
+      if (!identity?.signing || currentRecord() !== rec || !current || current.status === 'removed'
+        || current.updated_at !== entry.updated_at || current.status !== entry.status) {
+        throw new Error('回答が更新されました。一覧から確認し直してください。');
+      }
+      const sign = (target, decision) => createSignedRosterEvent({
+        rosterId: rec.roster.roster_id, entryId: target.entry_id, actorSigning: identity.signing,
+        hlc: Math.max(Date.now(), target.updated_at + 1), body: decision,
+      });
+      const events = [];
+      if (replace) {
+        const review = reviewIndex(rec, entries).get(entry.entry_id);
+        const original = review.original;
+        if (!original?.request || original.request.event_id !== review.reference
+          || original.entry.entry_id !== replace.entry_id || original.entry.updated_at !== replace.updated_at) {
+          throw new Error('差戻しの状態が変わりました。元の回答を確認してください。');
+        }
+        events.push(await sign(original.entry, {
+          kind: 'entry.removed', reason: '再提出を受理して差し替え', replaced_by_entry_id: entry.entry_id,
+        }));
+        body = { ...body, replaces_entry_id: original.entry.entry_id };
+      }
+      const event = await sign(current, body);
+      // The previous answer must remain active if persisting the acceptance fails.
+      await appendRosterEvents(rec, identity, [...events, event]);
+      return event;
+    });
+  }
+
+  let correction = null;
+  function showCorrection(rec, entry, request) {
+    const modal = $('modal-correction');
+    correction = { rec, entry, request };
+    $('correction-entry').textContent = entryLabel(entry);
+    $('correction-reason').value = request?.body.reason || '';
+    $('correction-reason').readOnly = Boolean(request);
+    $('correction-share').hidden = !request;
+    $('correction-url').value = request
+      ? new URL(`${ONLINE_FORM_PAGE}#${rec.invitation.id}~${request.event_id}`, location.href).href : '';
+    $('btn-save-correction').hidden = Boolean(request);
+    $('btn-save-correction').disabled = false;
+    $('correction-status').textContent = '';
+    if (!modal.open) modal.showModal();
+  }
+
+  $('modal-correction')?.addEventListener('close', () => {
+    correction = null;
+    $('form-correction').reset();
+    $('correction-entry').textContent = '';
+  });
+  $('form-correction')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const target = correction;
+    const button = $('btn-save-correction');
+    if (!target || target.request || button.disabled) return;
+    const reason = $('correction-reason').value.trim();
+    if (!reason) {
+      $('correction-status').textContent = '差戻し理由を入力してください。';
+      return;
+    }
+    button.disabled = true;
+    try {
+      const request = await recordDecision(target.rec, target.entry, {
+        kind: 'entry.status_changed', status: 'temporarily_away', correction_requested: true, reason,
+      });
+      if (correction === target) showCorrection(target.rec, target.entry, request);
+    } catch (error) {
+      if (correction === target) {
+        $('correction-status').textContent = error.message;
+        button.disabled = false;
+      }
+    } finally {
+      renderRosterView();
+    }
+  });
+  $('btn-copy-correction')?.addEventListener('click', async () => {
+    const url = $('correction-url');
+    try {
+      await navigator.clipboard.writeText(url.value);
+      $('correction-status').textContent = '再提出用リンクをコピーしました。';
+    } catch {
+      url.select();
+      $('correction-status').textContent = '選択したリンクをコピーしてください。';
+    }
+  });
+
+  function renderReview(review, main, actions, rec) {
+    const { entry, history, reference, original, request } = review;
+    const open = reference && original?.request?.event_id === reference;
+    const accepted = entry.status === 'checked_out' && history.some(ev => ev.body.replaces_entry_id);
+    if (request || reference) {
+      const note = document.createElement('div');
+      note.className = 'small';
+      note.textContent = request ? '差戻し中' : accepted ? '再提出を受理済み'
+        : open ? `再提出候補 · 元の回答 ${entryLabel(original.entry)} と照合してください`
+        : '再提出用リンクからの回答 · 対応する差戻しが終了または不明です。個別に照合してください。';
+      main.append(note);
+    }
+    const details = document.createElement('details');
+    details.className = 'review-history small';
+    const summary = document.createElement('summary');
+    summary.textContent = '審査履歴';
+    details.append(summary);
+    const line = (time, text) => {
+      const item = document.createElement('p');
+      item.textContent = `${new Date(time).toLocaleString('ja-JP')}　${text}`;
+      details.append(item);
+    };
+    line(entry.created_at, `提出　${entry.entry_id}`);
+    for (const { hlc, body } of history) {
+      const status = body.kind === 'entry.removed' ? 'removed' : body.status;
+      const label = body.correction_requested ? '差戻し' : new Map(PROCEDURE_STATUS_OPTIONS).get(status);
+      const related = body.replaces_entry_id || body.replaced_by_entry_id;
+      line(hlc, [label, body.reason, related].filter(Boolean).join('　'));
+    }
+    main.append(details);
+    if (['removed', 'checked_out'].includes(entry.status) || open) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn small-btn';
+    button.textContent = request ? '再提出用リンク' : '差戻し';
+    button.addEventListener('click', () => showCorrection(rec, entry, request));
+    actions.append(button);
+  }
+
   function renderEntries(rec, entries) {
     const tbody = $('roster-entries-tbody');
     if (!tbody) return;
@@ -685,7 +852,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       return;
     }
 
+    const reviews = getStatusOptions(rec) === PROCEDURE_STATUS_OPTIONS && rec.invitation?.mode === 'online'
+      ? reviewIndex(rec, entries) : null;
     const rows = visible.map((entry) => {
+      const review = reviews?.get(entry.entry_id);
       const tr = document.createElement('tr');
 
       // Primary fields cell
@@ -733,19 +903,16 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         if (!identity?.signing) return;
         statusSel.disabled = true;
         try {
-          await withRosterWrite(rec, async () => {
-            const ev = await createSignedRosterEvent({
-              rosterId: rec.roster.roster_id,
-              entryId: entry.entry_id,
-              actorSigning: identity.signing,
-              hlc: Math.max(Date.now(), entry.updated_at + 1),
-              body: nextStatus === 'removed'
-                ? { kind: 'entry.removed', reason: '管理者による抹消' }
-                : { kind: 'entry.status_changed', status: nextStatus },
-            });
-            await appendRosterEvents(rec, identity, [ev]);
-          });
-          toast(`ステータスを ${nextStatus} に更新しました`);
+          const replace = nextStatus === 'checked_out' && review?.original?.request
+            && review.original.request.event_id === review.reference ? review.original.entry : null;
+          if (replace && !window.confirm(
+            `再提出者と元の回答を照合しましたか？リンクだけでは本人確認できません。\n元の回答　${entryLabel(replace)}\n再提出　${entryLabel(entry)}\n再提出を受理し、元の回答を取り消します。取り消しは元に戻せません。履歴は残ります。`
+          )) return;
+          await recordDecision(rec, entry, nextStatus === 'removed'
+            ? { kind: 'entry.removed', reason: '管理者による抹消' }
+            : { kind: 'entry.status_changed', status: nextStatus }, replace);
+          const label = new Map(getStatusOptions(rec)).get(nextStatus);
+          toast(`ステータスを「${label}」に更新しました`);
         } catch (error) {
           toast(error.message, 'err');
         } finally {
@@ -797,6 +964,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const tdAct = document.createElement('td');
       const actWrap = document.createElement('div');
       actWrap.className = 'btn-row';
+      if (review) renderReview(review, tdMain, actWrap, rec);
 
       if (!rec.procedure) {
         const btnSupply = document.createElement('button');
@@ -1255,7 +1423,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       entryIds.add(row.entryId);
       existingEnvelopeIds.add(row.envelopeId);
       const dups = findDuplicateCandidates(existingEntries, ev.body.dedup_digests || []);
-      if (dups.length > 0) {
+      if (dups.length > 0 && !row.correctionRequestId) {
         duplicates.push({
           sourceEntryId: ev.entry_id,
           targetEntryId: dups[0].entry.entry_id,

@@ -540,7 +540,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await owner.locator('#btn-roster-back-responses').click();
     assert.equal(await records.locator('select').first().inputValue(), 'pending');
     await records.locator('select').first().selectOption({ label: '審査済み' });
-    await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
+    await owner.locator('#toast').getByText('ステータスを「審査済み」に更新しました').waitFor();
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
@@ -550,7 +550,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
   }
 });
 
-test('a document submission form accepts PDFs and supports ordinary file transfer', { timeout: 90_000 }, async (t) => {
+test('a document submission form accepts a corrected PDF after explicit review and supports ordinary file transfer', { timeout: 120_000 }, async (t) => {
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
     const owner = await enroll('試験 受付');
@@ -591,8 +591,22 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await records.getByRole('button', { name: 'document.pdf', exact: false }).click();
     assert.deepEqual(await readFile(await (await pdfDownload).path()), pdf);
 
+    await records.getByRole('button', { name: '差戻し', exact: true }).click();
+    const correction = owner.locator('#modal-correction');
+    const reason = '2ページ目も含めてください。';
+    await correction.locator('#correction-reason').fill(reason);
+    await correction.locator('#btn-save-correction').click();
+    await correction.locator('#correction-url').waitFor();
+    const formLink = await correction.locator('#correction-url').inputValue();
+    assert.equal(formLink.split('~')[0], new URL(href, owner.url()).href);
+    assert.match(formLink.split('~')[1], /^rev_[A-Za-z0-9_-]{16}$/);
+    assert.equal(submissions.length, 1, 'the request is not automatically sent to a self-asserted address');
+    await correction.getByRole('button', { name: '閉じる' }).click();
+    assert.equal(await records.locator('select').inputValue(), 'temporarily_away');
+    await records.getByRole('button', { name: '再提出用リンク' }).click();
+    assert.equal(await correction.locator('#correction-url').inputValue(), formLink);
+    await correction.getByRole('button', { name: '閉じる' }).click();
     await records.getByRole('button', { name: '補正・連絡', exact: false }).click();
-    const formLink = new URL(href, owner.url()).href;
     await owner.locator('#composer-input').fill(formLink);
     await owner.locator('#btn-send').click();
     await owner.locator('#messages .msg.out').getByRole('link', { name: 'フォームに回答' }).waitFor();
@@ -609,6 +623,23 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     const formCard = inbox.locator('#messages .msg.in').getByRole('link', { name: 'フォームに回答' });
     await formCard.waitFor();
     assert.equal(await formCard.getAttribute('href'), formLink);
+
+    const revised = await openForm(inbox, formLink);
+    await revised.locator('#resubmission-note').waitFor();
+    assert.equal(await revised.locator('#answer-q_1').inputValue(), '');
+    await revised.locator('#answer-q_1').fill('試験 太郎');
+    await revised.locator('#answer-q_2').selectOption('再提出');
+    const newPdf = Buffer.from('%PDF-1.7\n% second submission\n%%EOF\n');
+    await revised.locator('#answer-q_3').setInputFiles({
+      name: 'revised.pdf', mimeType: 'application/pdf', buffer: newPdf,
+    });
+    await revised.getByText('暗号化送信の準備完了', { exact: false }).waitFor();
+    await revised.locator('#response-next').click();
+    await revised.locator('#review-approve').click();
+    await revised.locator('#queue-title').getByText('送信済み').waitFor();
+    assert.ok(!submissions.at(-1).includes(Buffer.from(formLink.split('~')[1])));
+    await spot.reload();
+    await spot.locator('#queue-title').getByText('送信済み').waitFor();
 
     // The DOM download fallback is used when a native Save As picker is unavailable.
     await owner.evaluate(() => {
@@ -642,9 +673,59 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     assert.ok(blobUploads[0].byteLength > 1024 * 1024);
     await owner.locator('#btn-mode-roster').click();
     await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
-    await records.locator('select').first().selectOption({ label: '審査済み' });
-    await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
-    assert.equal(await records.locator('select').first().inputValue(), 'active');
+    const original = records.locator('tr').filter({ hasText: 'document.pdf' });
+    const candidate = records.locator('tr').filter({ hasText: 'revised.pdf' });
+    await candidate.getByText('再提出候補', { exact: false }).waitFor();
+    assert.equal(await candidate.locator('select').inputValue(), 'pending');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    await candidate.locator('select').selectOption({ label: '審査済み' });
+    await owner.locator('#toast').getByText('ステータスを「審査済み」に更新しました').waitFor();
+    owner.once('dialog', (dialog) => dialog.dismiss());
+    await candidate.locator('select').selectOption('checked_out');
+    assert.equal(await candidate.locator('select').inputValue(), 'active');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    await owner.evaluate(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'sorane_send_wrapped_vault_v1') {
+          Storage.prototype.setItem = setItem;
+          throw new Error('Test storage full');
+        }
+        return setItem.call(this, key, value);
+      };
+    });
+    owner.once('dialog', (dialog) => dialog.accept());
+    await candidate.locator('select').selectOption('checked_out');
+    await owner.locator('#toast').getByText('Test storage full').waitFor();
+    assert.equal(await candidate.locator('select').inputValue(), 'active');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    owner.once('dialog', (dialog) => dialog.accept());
+    await candidate.locator('select').selectOption('checked_out');
+    await candidate.getByText('再提出を受理済み', { exact: true }).waitFor();
+    assert.equal(await original.count(), 0);
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
+    assert.equal(await candidate.locator('select').inputValue(), 'checked_out');
+    await candidate.locator('.review-history summary').click();
+    await candidate.locator('.review-history').getByText('受理・手続き完了', { exact: false }).waitFor();
+    const correctedDownload = owner.waitForEvent('download');
+    await candidate.getByRole('button', { name: /revised.pdf/ }).click();
+    assert.deepEqual(await readFile(await (await correctedDownload).path()), newPdf);
+    await owner.locator('#btn-roster-settings-panel').click();
+    const downloadingCsv = owner.waitForEvent('download');
+    await owner.locator('#btn-roster-export-csv').click();
+    const csv = await readFile(await (await downloadingCsv).path(), 'utf8');
+    assert.match(csv, /revised\.pdf/);
+    assert.doesNotMatch(csv, /document\.pdf|2ページ目|rev_/);
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#roster-filters summary').click();
+    await owner.locator('#roster-filter-status').selectOption('removed');
+    await original.locator('.review-history summary').click();
+    await original.locator('.review-history').getByText(reason, { exact: false }).waitFor();
+    await original.locator('.review-history').getByText('再提出を受理して差し替え', { exact: false }).waitFor();
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));

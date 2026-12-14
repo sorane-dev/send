@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { base64UrlDecode, base64UrlEncode, sha256Hex, toArrayBuffer } from './cose-envelope.js';
+import { isCorrectionRequestId } from './online-form-link.js';
 import {
   collectInboxFromRelays, deliverEnvelopeToRelays, validateSafeHttpsUrl, type FetchLike,
 } from './delivery-client.js';
@@ -357,6 +358,7 @@ export interface OpenSpotFormV2 {
 }
 
 export interface SpotResponseV2Options {
+  correctionRequestId?: string;
   replyTarget?: ReplyTarget;
   householdId?: string;
   proxyBy?: ProxyRegistrationMeta;
@@ -365,6 +367,7 @@ export interface SpotResponseV2Options {
 }
 
 export interface SpotRosterRowV2 {
+  correctionRequestId?: string;
   envelopeId: string;
   entryId: string;
   generalValues: Record<string, RosterFieldValue>;
@@ -666,6 +669,9 @@ export async function prepareSpotResponseV2(
     throw new Error('Spot v2 manifest does not match the form');
   }
   const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values);
+  if (options.correctionRequestId !== undefined && (!form.procedure || !isCorrectionRequestId(options.correctionRequestId))) {
+    throw new Error('Invalid correction request reference');
+  }
   if (options.replyTarget && form.allowReplyChannel === false) {
     throw new Error('Reply channel is not enabled for this Spot v2 form');
   }
@@ -702,6 +708,7 @@ export async function prepareSpotResponseV2(
       form_sha256: formSha256,
       roster_id: form.rosterId,
       entry_id: entryId,
+      ...(options.correctionRequestId ? { correction_request_id: options.correctionRequestId } : {}),
       submitted_at: Math.floor(Date.now() / 1000),
       general_values: general,
       restricted_envelopes: restrictedEnvelopes,
@@ -751,6 +758,7 @@ export function readSpotRosterRowV2(
     || payload.form_sha256 !== formSha256
     || payload.roster_id !== form.rosterId
     || typeof payload.entry_id !== 'string' || !payload.entry_id
+    || (payload.correction_request_id !== undefined && (!form.procedure || !isCorrectionRequestId(payload.correction_request_id)))
     || typeof submittedAt !== 'number' || !Number.isSafeInteger(submittedAt) || submittedAt <= 0
     || (relayId !== undefined && opened.envelopeId !== relayId)) {
     throw new Error('Spot v2 response does not match this form');
@@ -771,6 +779,7 @@ export function readSpotRosterRowV2(
   return {
     envelopeId: opened.envelopeId,
     entryId: payload.entry_id,
+    ...(isCorrectionRequestId(payload.correction_request_id) ? { correctionRequestId: payload.correction_request_id } : {}),
     generalValues: general,
     restrictedEnvelopes,
     replyTarget: payload.reply_target as ReplyTarget | undefined,
@@ -841,6 +850,7 @@ export async function spotRowV2ToRosterCreatedEvent(
     hlc: options.hlc ?? row.submittedAt * 1000,
     body: {
       kind: 'entry.created',
+      ...(row.correctionRequestId ? { correction_request_id: row.correctionRequestId } : {}),
       trust_level: row.trustLevel,
       status: options.initialStatus ?? 'pending',
       reply_target: row.replyTarget,

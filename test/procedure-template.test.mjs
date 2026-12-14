@@ -788,6 +788,8 @@ test('the organizer can separate templates and drafts, retry publication, and re
     assert.equal(await polled({ relayId: '0'.repeat(64) }), 0);
     assert.equal(await polled({ opened: { ...response, payload: { ...response.payload, form_sha256: '0'.repeat(64) } } }), 0);
     assert.equal(await polled({ opened: { ...response, payload: { ...response.payload, roster_id: 'another' } } }), 0);
+    assert.equal(await polled({ opened: { ...response, payload: { ...response.payload, correction_request_id: 'bad' } } }), 0);
+    await assert.rejects(prepareSpotResponseV2(opened, { full_name: '試験' }, { correctionRequestId: 'bad' }), /correction/);
     assert.deepEqual(ackAttempts, []);
     assert.equal(await polled(), 1);
     assert.equal(await relay.hasEnvelope(keyHash, relayId), true, 'first ACK failed');
