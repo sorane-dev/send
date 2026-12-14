@@ -1,11 +1,12 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v28`;
+const CACHE_NAME = `${CACHE_PREFIX}v29`;
 const ASSETS = [
   './',
   './index.html',
   './form/',
   './app.css',
   './app.js',
+  './vault-store.js',
   './pqc-ui.js',
   './roster-ui.js',
   './site-entry.procedure.md',
@@ -15,6 +16,7 @@ const ASSETS = [
   './shelter-registration.procedure.md',
   './wallet-codec.js',
   './manifest.webmanifest',
+  '../assets/site.css',
   '../assets/sorane-send.svg',
   '../assets/sorane-send-512.png',
   '../spot/form-view.js',

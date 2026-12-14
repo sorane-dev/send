@@ -167,6 +167,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   const linkChecks = new WeakMap();
   const refreshes = new Map();
   const rosterWrites = new WeakMap();
+  const storageWarnings = new WeakMap();
   let cameraScanner = null;
   let pendingDuplicates = []; // [{ sourceEntryId, targetEntryId, label }]
   let procedureDraft = null;
@@ -326,7 +327,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     container.replaceChildren(...visible.map((rec) => {
       const count = materializeRosterEntries(rec.roster, rec.events || [])
         .filter((entry) => entry.status !== 'removed').length;
-      const detail = [rec.eventInfo?.when, eventStatus(rec), `回答 ${count} 件`].filter(Boolean).join(' · ');
+      const detail = [rec.eventInfo?.when, eventStatus(rec), `回答 ${count} 件`, storageWarnings.get(rec)].filter(Boolean).join(' · ');
       return listButton(rec.roster.title, detail, () => onOpen(rec.roster.roster_id));
     }));
     return visible.length;
@@ -1392,7 +1393,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const merged = mergeRosterEvents(previous || [], events);
     rec.events = merged;
     try {
-      await saveState();
+      await saveState({ reportError: false });
     } catch (error) {
       if (rec.events === merged) rec.events = previous;
       throw error;
@@ -1409,6 +1410,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const existingEntries = materializeRosterEntries(rec.roster, rec.events || []);
     const entryIds = new Set(existingEntries.map((e) => e.entry_id));
     const existingEnvelopeIds = new Set(existingEntries.map((e) => e.source_envelope_id).filter(Boolean));
+    const savedIds = collected.relayEnvelopeIds.filter(id => existingEnvelopeIds.has(id));
     const newEvents = [];
     const duplicates = [];
 
@@ -1433,17 +1435,53 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       newEvents.push(ev);
     }
 
-    if (newEvents.length > 0) await appendRosterEvents(rec, identity, newEvents);
-    if (!stillCurrent()) return 0;
-    // Retry an interrupted ACK even when all rows were saved on an earlier pass.
-    const ids = collected.relayEnvelopeIds.filter((id) => existingEnvelopeIds.has(id));
-    for (let offset = 0; offset < ids.length; offset += 50) {
+    // Advance the ACK boundary only after the matching transaction commits.
+    // On quota pressure, shrink the batch to salvage the prefix that still fits.
+    const relayIds = new Set(collected.relayEnvelopeIds);
+    async function acknowledge(ids) {
+      const pending = ids.filter(id => relayIds.has(id));
+      for (let offset = 0; offset < pending.length && stillCurrent(); offset += 50) {
+        await ackInboxEnvelopes(identity.manifest.relays, identity.signing.privateJwk,
+          identity.signing.publicJwk, pending.slice(offset, offset + 50));
+      }
+    }
+    // Retry an interrupted ACK independently of new answers that may not fit.
+    await acknowledge(savedIds);
+    let saved = 0;
+    let size = 8;
+    while (saved < newEvents.length && stillCurrent()) {
+      const batch = newEvents.slice(saved, saved + size);
+      try {
+        await appendRosterEvents(rec, identity, batch);
+      } catch (error) {
+        if (error.name !== 'QuotaExceededError') {
+          if (saved) renderRosterView();
+          throw error;
+        }
+        if (batch.length > 1) {
+          size = Math.floor(batch.length / 2);
+          continue;
+        }
+        const warning = `端末の空き容量が不足しています。未保存の回答は ${newEvents.length - saved} 件です。空き容量を増やして再試行してください。`;
+        storageWarnings.set(rec, warning);
+        if (currentRecord() === rec) $('roster-refresh-status').textContent = warning;
+        renderRosterView();
+        toast(warning, 'err');
+        throw new Error(warning, { cause: error });
+      }
+      saved += batch.length;
       if (!stillCurrent()) return 0;
-      await ackInboxEnvelopes(identity.manifest.relays, identity.signing.privateJwk,
-        identity.signing.publicJwk, ids.slice(offset, offset + 50));
+      if (currentRecord() === rec) {
+        const ids = new Set(batch.map(ev => ev.entry_id));
+        pendingDuplicates.push(...duplicates.filter(dup => ids.has(dup.sourceEntryId)));
+      }
+      await acknowledge(batch.map(ev => ev.body.source_envelope_id));
     }
     if (!stillCurrent()) return 0;
-    if (currentRecord() === rec) pendingDuplicates.push(...duplicates);
+    if (currentRecord() === rec && $('roster-refresh-status').textContent === storageWarnings.get(rec)) {
+      $('roster-refresh-status').textContent = '';
+    }
+    storageWarnings.delete(rec);
     renderRosterView();
     if (newEvents.length > 0 && !quiet) {
       toast(`${newEvents.length} 件の名簿レコードを登載しました`);

@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { test } from 'node:test';
+import { inspectVault } from '../fixtures/vault.mjs';
 import { chromium } from 'playwright-core';
 
 const appUrl = new URL('http://localhost/app/');
 const dist = new URL('../../dist/', import.meta.url);
-const vaultKey = 'sorane_send_wrapped_vault_v1';
 const mimeTypes = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
   '.css': 'text/css', '.svg': 'image/svg+xml',
@@ -64,7 +64,7 @@ test('a local account opens with its registered passkey and supports manual unlo
   const start = page.getByRole('button', { name: 'はじめる' });
   const shell = page.locator('#app-shell');
   const keyHash = page.locator('#settings-keyhash');
-  const getVault = () => page.evaluate((key) => localStorage.getItem(key), vaultKey);
+  const getVault = () => page.evaluate(inspectVault);
   const getPasskeyRequests = () => page.evaluate(() => window.passkeyRequests);
   await page.goto(appUrl.href);
   await start.waitFor();
@@ -98,7 +98,7 @@ test('a local account opens with its registered passkey and supports manual unlo
   await shell.waitFor();
   assert.equal(await keyHash.inputValue(), originalIdentity);
 
-  await page.evaluate((key) => localStorage.removeItem(key), vaultKey);
+  await page.evaluate(inspectVault, { action: 'clear' });
   await page.reload();
   await page.locator('.onboard-advanced summary').click();
   const passphrase = 'synthetic vault passphrase';
