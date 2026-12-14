@@ -490,14 +490,18 @@
     },
     "/forms/{id}": {
       "get": {
-        "summary": "Read the signed definition behind an online form link",
+        "summary": "Read the signed definition and expiry of an online form link",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" },
             "description": "Base64url of the publisher key hash followed by the SHA-256 digest of the signed form token." }
         ],
         "responses": {
-          "200": { "description": "Verified on the client using the link digest and publisher DID.", "content": { "application/json": {
-            "schema": { "type": "object", "required": ["did", "token"], "properties": { "did": { "type": "string" }, "token": { "type": "string" } } }
+          "200": { "description": "The client verifies the form token using the link digest and publisher DID. Expiry is relay metadata.", "content": { "application/json": {
+            "schema": { "type": "object", "required": ["did", "token", "expires_at"], "properties": {
+              "did": { "type": "string" },
+              "token": { "type": "string" },
+              "expires_at": { "type": "integer", "format": "int64", "description": "Stored link expiry in milliseconds since the Unix epoch." }
+            } }
           } } },
           "404": { "description": "Unknown or expired form link" },
           "501": { "description": "Online form storage is unavailable on this relay" }

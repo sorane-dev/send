@@ -407,7 +407,7 @@ function renderShell() {
   renderActiveChat();
   renderWallet();
   renderAgentManagement();
-  if (location.hash === '#procedure-template') setWorkspaceMode('roster');
+  if (state.activeMode !== 'roster') openProcedureTemplatesFromLink();
 }
 
 function renderChatList() {
@@ -3607,7 +3607,7 @@ function init() {
   window.addEventListener?.('hashchange', () => {
     try {
       readPendingContact();
-      if (location.hash === '#procedure-template') setWorkspaceMode('roster');
+      openProcedureTemplatesFromLink();
       if (state.identity) showPendingContact();
       else renderShell();
     } catch (error) {
@@ -3669,6 +3669,12 @@ function renderManagedEvents() {
 function openEventOverview() {
   setWorkspaceMode('roster');
   rosterUi?.showOverview();
+}
+
+function openProcedureTemplatesFromLink() {
+  if (location.hash !== '#procedure-template' || !state.identity || !rosterUi) return;
+  setWorkspaceMode('roster');
+  rosterUi.showTemplates();
 }
 
 function setWorkspaceMode(mode) {
@@ -4127,7 +4133,7 @@ function initAiAndWalletModes() {
       $('ai-input').focus();
     },
   });
-  if (state.identity && location.hash === '#procedure-template') setWorkspaceMode('roster');
+  openProcedureTemplatesFromLink();
   $('btn-mode-chat')?.addEventListener('click', openHome);
   $('btn-mode-roster')?.addEventListener('click', openEventOverview);
   $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));

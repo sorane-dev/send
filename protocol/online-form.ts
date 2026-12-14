@@ -27,6 +27,21 @@ export async function publishOnlineForm(
   return id;
 }
 
+export async function getOnlineFormLinkStatus(base: string, id: string, fetchImpl: FetchLike = fetch) {
+  if (!parseOnlineFormId(id)) throw new Error('回答リンクの形式が正しくありません。');
+  const response = await fetchImpl(`${base}/forms/${id}`, { redirect: 'error' });
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 404) return { status: 'missing' } as const;
+    throw new Error(`回答リンクを確認できませんでした（HTTP ${response.status}）。`);
+  }
+  const { expires_at } = await response.json() as { expires_at?: unknown };
+  // Older relays return the form without expiration metadata.
+  const expiresAt = typeof expires_at === 'number' && Number.isSafeInteger(expires_at)
+    && expires_at > 0 && Number.isFinite(new Date(expires_at).getTime()) ? expires_at : null;
+  return { status: 'available', expiresAt } as const;
+}
+
 export async function loadOnlineForm(base: string, id: string, fetchImpl: FetchLike = fetch) {
   const target = parseOnlineFormId(id);
   if (!target) throw new Error('回答リンクの形式が正しくありません。');

@@ -833,6 +833,24 @@ test('the organizer can separate templates and drafts, retry publication, and re
     assert.equal(Object.keys(state.rosters).length, 2);
     await $('btn-roster-enable-medical').trigger('click');
 
+    await $('btn-roster-builder').trigger('click');
+    const requestsBeforeBuilder = publishRequestCount;
+    failVaultSave = true;
+    await $('procedure-builder-form').trigger('submit');
+    assert.equal(Object.keys(state.rosters).length, 2);
+    assert.equal(publishRequestCount, requestsBeforeBuilder);
+    assert.match(toasts.at(-1).msg, /Vault write failed/);
+    failVaultSave = false;
+    await Promise.all([
+      $('procedure-builder-form').trigger('submit'),
+      $('procedure-builder-form').trigger('submit'),
+    ]);
+    const records = Object.values(state.rosters);
+    assert.equal(records.length, 3);
+    assert.equal(publishRequestCount, requestsBeforeBuilder + 1);
+    assert.equal(records.at(-1).invitation.mode, 'online');
+    assert.equal(records.at(-1).procedure.guide.title, records.at(-1).roster.title);
+
     $('roster-filter-status').value = 'all';
     $('roster-search').value = '';
     renderRosterView();

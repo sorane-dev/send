@@ -4,7 +4,7 @@
 import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
 import { ackInboxEnvelopes, deliverEnvelopeToRelays } from './protocol/delivery-client.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
-import { ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
+import { getOnlineFormLinkStatus, ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
 import {
   createSignedManifest,
   generateEncryptionKeyPair,
@@ -83,6 +83,10 @@ const REGISTRATION_STATUS_OPTIONS = [
   ['removed', '取り消し済み'],
 ];
 
+const LINK_EXPIRY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
+  year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
+});
+
 const TRUST_LABEL = {
   vc_attested: '🪪 VC確認済',
   staff_verified: '✓ スタッフ確認',
@@ -120,8 +124,9 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   let eventDraft = null;
   let eventReading = 0;
   let templatesReturnToEvent = false;
-  let eventSaving = false;
+  let procedureSaving = false;
   const publications = new Map();
+  const linkChecks = new WeakMap();
   const refreshes = new Map();
   const rosterWrites = new WeakMap();
   let cameraScanner = null;
@@ -212,6 +217,30 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     return activeRosterId ? ensureStore()[activeRosterId] || null : null;
   }
 
+  function createProcedureRecord(source, template, identity, rosterId = `rst_${crypto.randomUUID()}`) {
+    const { roster, spotFormV2, aiGuide } = compileProcedureTemplate(template, {
+      ownerAnchorDid: identity.did, relayUrl: getRelayApiBase(identity.relayUrl), rosterId,
+    });
+    return { roster, events: [], procedure: { source, template, form: spotFormV2, guide: aiGuide } };
+  }
+
+  async function saveProcedureRecord(record) {
+    const rosters = ensureStore();
+    const id = record.roster.roster_id;
+    const previous = rosters[id];
+    if (previous?.invitation) throw new Error('既に発行済みの受付です。一覧から開き直してください。');
+    if (publications.has(previous)) throw new Error('リンクを発行中です。少し待ってから一覧で確認してください。');
+    if (previous?.events?.length) throw new Error('回答がある受付の入力項目は編集できません。');
+    rosters[id] = record;
+    try {
+      await saveState();
+    } catch (error) {
+      if (previous) rosters[id] = previous;
+      else delete rosters[id];
+      throw error;
+    }
+  }
+
   function stopCameraScanner() {
     if (cameraScanner) {
       cameraScanner.stop();
@@ -223,6 +252,12 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
   function eventStatus(rec) {
     if (!rec.invitation) return rec.procedure ? '下書き' : '名簿';
+    if (rec.invitation.mode === 'online') {
+      const check = linkChecks.get(rec.invitation);
+      const pastExpiry = (rec.invitation.linkExpiresAt ?? Infinity) <= Date.now();
+      if (check === 'missing') return pastExpiry ? '期限切れ' : 'リンクが見つかりません';
+      if (pastExpiry) return 'リンクの期限を要確認';
+    }
     const expiry = rec.invitation.form.expiresAt;
     return expiry !== undefined && expiry * 1000 <= Date.now() ? '期限切れ' : 'リンク発行済み';
   }
@@ -277,6 +312,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (!rec) return showOverview();
     detailPanel = panel;
     showScreen('workspace', rec.roster.title);
+    if (panel === 'share') return refreshOnlineLinkStatus(rec);
   }
 
   function openRecord(id) {
@@ -437,12 +473,8 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       return copy;
     });
     const template = { ...draft.template, title, intake_fields: fields, applicant_guide: validateProcedureGuidance(guidance) };
-    const { roster, spotFormV2, aiGuide } = compileProcedureTemplate(template, {
-      ownerAnchorDid: state.identity.did, relayUrl: getRelayApiBase(state.identity.relayUrl), rosterId: draft.rosterId,
-    });
     return {
-      roster, events: [],
-      procedure: { source: draft.source, template, form: spotFormV2, guide: aiGuide },
+      ...createProcedureRecord(draft.source, template, draft.identity, draft.rosterId),
       eventInfo: { when, where, overview, templateTitle: $('event-template-name').textContent },
     };
   }
@@ -467,26 +499,14 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   });
 
   async function saveEvent(publish) {
-    if (eventSaving) return;
-    eventSaving = true;
+    if (procedureSaving) return;
+    procedureSaving = true;
     const draft = eventDraft;
     for (const button of ['btn-event-publish', 'btn-event-save-draft', 'btn-event-edit']) $(button).disabled = true;
     showEventError('review');
     try {
       const record = readEventDetails();
-      const rosters = ensureStore();
-      const previous = rosters[record.roster.roster_id];
-      if (previous?.invitation) throw new Error('既に発行済みの受付です。一覧から開き直してください。');
-      if (publications.has(previous)) throw new Error('リンクを発行中です。少し待ってから一覧で確認してください。');
-      if (previous?.events?.length) throw new Error('回答がある受付の入力項目は編集できません。');
-      rosters[record.roster.roster_id] = record;
-      try {
-        await saveState();
-      } catch (error) {
-        if (previous) rosters[record.roster.roster_id] = previous;
-        else delete rosters[record.roster.roster_id];
-        throw error;
-      }
+      await saveProcedureRecord(record);
       if (state.identity !== draft.identity) return;
       if (screen === 'new' && eventDraft === draft) {
         activeRosterId = record.roster.roster_id;
@@ -503,7 +523,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       if (screen === 'new' && eventDraft === draft) showEventError('review', error.message);
       else if (state.identity === draft?.identity) toast(error.message, 'err');
     } finally {
-      eventSaving = false;
+      procedureSaving = false;
       for (const button of ['btn-event-publish', 'btn-event-save-draft', 'btn-event-edit']) $(button).disabled = false;
     }
   }
@@ -978,6 +998,57 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }).catch(() => {});
   }
 
+  function renderOnlineLinkStatus(rec) {
+    const status = $('roster-link-status');
+    const invitation = rec.invitation;
+    status.hidden = invitation?.mode !== 'online';
+    if (status.hidden) return;
+    switch (linkChecks.get(invitation)) {
+      case 'checking':
+        status.textContent = 'リンクの有効期限を確認中…';
+        break;
+      case 'available':
+        status.textContent = `リンク有効期限 ${LINK_EXPIRY_FORMAT.format(invitation.linkExpiresAt)}`;
+        break;
+      case 'missing':
+        status.textContent = (invitation.linkExpiresAt ?? Infinity) <= Date.now()
+          ? 'リンクの有効期限が切れています。' : '回答リンクがリレーに見つかりません。';
+        break;
+      default:
+        status.textContent = 'リンクの有効期限を確認できません。';
+    }
+  }
+
+  function renderEventStatus(rec) {
+    $('roster-event-status').textContent = [eventStatus(rec), rec.eventInfo?.when, rec.eventInfo?.where].filter(Boolean).join(' · ');
+  }
+
+  async function refreshOnlineLinkStatus(rec) {
+    const invitation = rec.invitation;
+    if (invitation?.mode !== 'online' || linkChecks.get(invitation) === 'checking') return;
+    const identity = state.identity;
+    linkChecks.set(invitation, 'checking');
+    if (screen === 'workspace' && currentRecord() === rec && detailPanel === 'share') renderOnlineLinkStatus(rec);
+    const result = await getOnlineFormLinkStatus(invitation.form.relay, invitation.id)
+      .catch(() => ({ status: 'unknown' }));
+    if (state.identity !== identity || ensureStore()[rec.roster.roster_id] !== rec || rec.invitation !== invitation) return;
+    if (result.status === 'available' && result.expiresAt !== null) {
+      linkChecks.set(invitation, 'available');
+      if (invitation.linkExpiresAt !== result.expiresAt) {
+        invitation.linkExpiresAt = result.expiresAt;
+        await saveState().catch(() => {});
+      }
+    } else {
+      linkChecks.set(invitation, result.status === 'missing' ? 'missing' : 'unknown');
+    }
+    if (state.identity !== identity || currentRecord()?.invitation !== invitation || screen !== 'workspace') return;
+    renderEventStatus(rec);
+    if (detailPanel === 'share') {
+      if (result.status === 'missing') $('roster-invite-renew').open = true;
+      renderOnlineLinkStatus(rec);
+    }
+  }
+
   function renderRosterView() {
     for (const part of ['overview', 'new', 'templates', 'builder', 'legacy', 'workspace']) {
       $(`roster-${part}`).classList.toggle('hidden', screen !== part);
@@ -998,7 +1069,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     $('btn-roster-back-responses').classList.toggle('hidden', detailPanel === 'responses');
     $('btn-roster-share-panel').textContent = rec.invitation ? '共有' : '受付の準備';
     $('btn-roster-edit-draft').classList.toggle('hidden', !rec.eventInfo || Boolean(rec.invitation || rec.events?.length) || publications.has(rec));
-    $('roster-event-status').textContent = [eventStatus(rec), rec.eventInfo?.when, rec.eventInfo?.where].filter(Boolean).join(' · ');
+    renderEventStatus(rec);
 
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
     const summary = summarizeRoster(rec.roster, entries);
@@ -1044,7 +1115,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     $('roster-invite-heading').textContent = procedure ? '回答リンクとQR' : '回答の招待・回収（soraneSpot v2）';
     $('btn-roster-gen-qr').textContent = rec?.procedure ? '回答リンクを発行' : '招待 URL・QR を生成';
     $('roster-offline-intake').classList.toggle('hidden', Boolean(rec?.procedure && rec.invitation?.mode !== 'inline' && rec.invitation?.mode !== 'reference'));
-    if (detailPanel === 'share') renderInviteBox(rec);
+    if (detailPanel === 'share') {
+      renderInviteBox(rec);
+      renderOnlineLinkStatus(rec);
+    }
     renderEntries(rec, entries);
     if (isEvacuee) renderHqReport(rec.roster, entries);
 
@@ -1318,7 +1392,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   $('btn-event-builder')?.addEventListener('click', () => showScreen('builder', '質問を一から作る'));
   $('btn-roster-legacy')?.addEventListener('click', () => showScreen('legacy', '従来の名簿を作る'));
   $('btn-roster-back')?.addEventListener('click', () => {
-    if (eventSaving) return;
+    if (procedureSaving) return;
     if (screen === 'templates' && templatesReturnToEvent) showNewEvent();
     else showOverview();
   });
@@ -1399,6 +1473,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         $('roster-share-status').textContent = '';
         toast(rec.procedure ? '回答リンクを発行しました' : 'Spot v2 招待 QR を生成しました');
       }
+      if (state.identity === identity) void refreshOnlineLinkStatus(rec);
     } catch (error) {
       if (state.identity === identity && currentRecord() === rec) {
         $('roster-share-status').textContent = error.message || '招待の発行に失敗しました。';
@@ -1576,6 +1651,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
   $('procedure-builder-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (procedureSaving) return;
     const identity = state.identity;
     if (!identity?.signing) {
       toast('先にアカウントを作成してください', 'err');
@@ -1618,7 +1694,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       }
     }
 
-    const formId = `form-${Date.now().toString(36)}`;
+    const formId = `form-${crypto.randomUUID()}`;
     const lines = [
       '---',
       'schema: sorane.procedure.template.v1',
@@ -1653,42 +1729,29 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     lines.push('---', '', `## ${title}`, '', overview || '回答内容は暗号化して送信されます。', '');
     const source = lines.join('\n');
 
+    const button = $('btn-builder-create');
+    procedureSaving = true;
+    button.disabled = true;
     try {
       const template = parseProcedureTemplateMarkdown(source);
-      const compiled = compileProcedureTemplate(template, {
-        ownerAnchorDid: identity.did,
-        relayUrl: getRelayApiBase(identity.relayUrl),
-      });
-      const record = {
-        roster: compiled.roster,
-        events: [],
-        invitation: null,
-        medicalKey: null,
-        procedure: {
-          source,
-          template,
-          form: compiled.spotFormV2,
-          guide: compiled.aiGuide,
-        },
-      };
-      const rosters = ensureStore();
-      rosters[record.roster.roster_id] = record;
-      activeRosterId = record.roster.roster_id;
-      pendingDuplicates = [];
-      let autoInvited = false;
-      try {
-        record.invitation = await createRosterInvitation(record, identity);
-        autoInvited = true;
-      } catch {
-        // Keep the created form even if offline or custom relay prevents immediate invite generation
+      const record = createProcedureRecord(source, template, identity);
+      await saveProcedureRecord(record);
+      if (state.identity !== identity) return;
+      if (screen === 'builder') {
+        activeRosterId = record.roster.roster_id;
+        pendingDuplicates = [];
+        $('roster-refresh-status').textContent = '';
+        $('roster-share-status').textContent = '';
+        showDetail('share');
+      } else {
+        renderRosterView();
       }
-      await saveState();
-      showDetail(autoInvited ? 'share' : 'responses');
-      toast(autoInvited
-        ? `フォーム「${title}」を作成し、回答リンクを発行しました`
-        : `フォーム「${title}」を作成しました。「回答リンクを発行」から共有できます`);
+      await publishRecord(record);
     } catch (err) {
-      toast(err.message || 'フォームの作成に失敗しました', 'err');
+      if (state.identity === identity) toast(err.message || 'フォームの作成に失敗しました', 'err');
+    } finally {
+      procedureSaving = false;
+      button.disabled = false;
     }
   });
 
@@ -2207,5 +2270,5 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
   });
 
-  return { renderRosterView, renderEventList, openRecord, showNewEvent, showOverview, ingestInboxResponses };
+  return { renderRosterView, renderEventList, openRecord, showNewEvent, showOverview, showTemplates, ingestInboxResponses };
 }

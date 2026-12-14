@@ -7,7 +7,7 @@ import { extname } from 'node:path';
 import { test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
 import { createMemoryBlobStore, createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
-import { createMemoryOnlineFormStore } from '../../worker/online-forms.js';
+import { createMemoryOnlineFormStore, ONLINE_FORM_TTL_MS } from '../../worker/online-forms.js';
 
 const publicOrigin = 'https://send.sorane.dev';
 const dist = new URL('../../dist/', import.meta.url);
@@ -17,7 +17,7 @@ const types = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm',
 };
 
-async function procedureBrowser(t, { firstSubmissionFault } = {}) {
+async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormReadFault } = {}) {
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const onlineForms = createMemoryOnlineFormStore();
@@ -28,6 +28,10 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
     try {
       const { pathname } = new URL(request.url, publicOrigin);
       if (pathname.startsWith('/api/delivery/v1/')) {
+        if (request.method === 'GET' && pathname.startsWith('/api/delivery/v1/forms/') && onlineFormReadFault?.()) {
+          response.writeHead(503).end();
+          return;
+        }
         const chunks = [];
         for await (const chunk of request) chunks.push(chunk);
         const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -41,7 +45,7 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
         const relayRequest = new Request(new URL(request.url, publicOrigin), {
           method: request.method, headers: request.headers, body,
         });
-        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore, onlineForms });
+        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore, onlineForms, nowMs });
         if (firstSubmission && firstSubmissionFault === 'after-commit' && result.ok) {
           await result.body?.cancel();
           response.writeHead(503).end();
@@ -146,7 +150,6 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('.onboard-advanced summary').click();
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
     await owner.locator('#btn-start').click();
-    await owner.locator('#btn-roster-templates').click();
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
     const purpose = '入構研修の修了状況を確認するため';
@@ -256,8 +259,9 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const entries = owner.locator('#roster-entries-tbody');
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
-    await owner.locator('#btn-roster-back').click();
-    await owner.locator('#btn-roster-templates').click();
+    await owner.goto(origin + '/app/#');
+    await owner.goto(origin + '/app/#procedure-template');
+    await uploadControl.waitFor();
     await upload(source);
     await preview.waitFor();
     assert.equal(await owner.locator('#btn-procedure-install').isVisible(), false);
@@ -310,6 +314,45 @@ test('the header tabs stay on one row and the guide opens as a Home thread', { t
       await owner.locator('#btn-guide-thread').waitFor();
       await owner.close();
     }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('the organizer can check a link expiry and renew the same URL after it expires', { timeout: 90_000 }, async (t) => {
+  let now = Date.now();
+  let readFault = true;
+  const { browser, enroll, pageErrors } = await procedureBrowser(t, {
+    nowMs: () => now, onlineFormReadFault: () => readFault,
+  });
+  try {
+    const owner = await enroll('試験 主催者', '/app/', mobile);
+    await prepareEvent(owner, '勉強会の参加登録', '有効期限の試験', { fromTalk: true });
+    const link = await publishEvent(owner);
+    const status = owner.locator('#roster-link-status');
+    await status.getByText('リンクの有効期限を確認できません。', { exact: true }).waitFor();
+
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#chat-event-list').getByText('有効期限の試験', { exact: true }).click();
+    readFault = false;
+    const openShare = () => owner.locator('#btn-roster-share-panel').click();
+    await openShare();
+    await status.getByText('リンク有効期限', { exact: false }).waitFor();
+    const originalExpiry = await status.textContent();
+    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
+
+    now += ONLINE_FORM_TTL_MS;
+    await owner.clock.setFixedTime(now);
+    await owner.locator('#btn-roster-back-responses').click();
+    await openShare();
+    await status.getByText('リンクの有効期限が切れています。', { exact: true }).waitFor();
+    await owner.locator('#btn-roster-renew-link').click();
+    await status.getByText('リンク有効期限', { exact: false }).waitFor();
+    assert.notEqual(await status.textContent(), originalExpiry);
+    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();
@@ -387,7 +430,8 @@ test('an organizer can resume a draft and manage two events from one template in
 test('registration samples accept name-only responses and omit optional phone numbers from CSV', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openPage, openForm, pageErrors, submissions } = await procedureBrowser(t);
   try {
-    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    const owner = await enroll('試験 受付');
+    await owner.locator('#btn-mode-roster').click();
     const applicant = await openPage(mobile);
     for (const [sampleId, title] of [
       ['study-session', '勉強会の参加登録'],
@@ -440,7 +484,8 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     firstSubmissionFault: 'after-commit',
   });
   try {
-    const owner = await enroll('試験 人事', '/app/#procedure-template');
+    const owner = await enroll('試験 人事');
+    await owner.locator('#btn-mode-roster').click();
     await prepareEvent(owner, '入社時届出', '試験 入社時届出');
     const link = await publishEvent(owner);
     await owner.locator('#btn-roster-back-responses').click();
@@ -508,7 +553,8 @@ test('employee onboarding accepts and reviews structured commute details', { tim
 test('a document submission form accepts PDFs and supports ordinary file transfer', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
-    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    const owner = await enroll('試験 受付');
+    await owner.locator('#btn-mode-roster').click();
     await owner.locator('.roster-tools summary').filter({ hasText: 'その他の作成方法' }).click();
     await owner.locator('#btn-roster-builder').click();
     await owner.locator('#btn-builder-preset-submission').click();
@@ -519,6 +565,7 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await owner.reload();
     await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
     await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
     await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
     await owner.locator('#btn-roster-share-panel').click();
     assert.equal(await invite.getAttribute('href'), href);
