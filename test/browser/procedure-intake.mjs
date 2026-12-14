@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { extname } from 'node:path';
+import { extname, join } from 'node:path';
+import { generateTestIacaAndDsCerts, presentTestMdoc } from '../fixtures/mdoc.mjs';
 import { test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
 import { createMemoryBlobStore, createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
@@ -726,6 +728,73 @@ test('a document submission form accepts a corrected PDF after explicit review a
     await original.locator('.review-history summary').click();
     await original.locator('.review-history').getByText(reason, { exact: false }).waitFor();
     await original.locator('.review-history').getByText('再提出を受理して差し替え', { exact: false }).waitFor();
+    assert.deepEqual(pageErrors, []);
+  } catch (error) {
+    if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a signed chat request verifies a synthetic OS wallet mdoc after the verifier reloads', { timeout: 90_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'send-pwa-mdoc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pki = generateTestIacaAndDsCerts(dir);
+  const { browser, enroll, origin, pageErrors, submissions } = await procedureBrowser(t);
+  try {
+    const verifier = await enroll('検証担当');
+    const holder = await enroll('試験利用者');
+    let presentations = 0;
+    await holder.exposeFunction('presentTestMdoc', async (jwt) => {
+      presentations++;
+      return presentTestMdoc(jwt, origin, pki, { family_name: 'Synthetic', given_name: 'Test', birth_date: '1999-01-02' });
+    });
+    await holder.evaluate(() => {
+      window.DigitalCredential ??= class {};
+      Object.defineProperty(navigator, 'credentials', { value: {
+        get: ({ digital }) => window.presentTestMdoc(digital.requests[0].data.request),
+      } });
+    });
+    await holder.locator('#btn-home-invite').click();
+    await holder.locator('#modal-invite-contact').waitFor();
+    const link = await holder.locator('#invite-contact-url').inputValue();
+    await holder.locator('#modal-invite-contact .close-modal').click();
+    await verifier.bringToFront();
+    await verifier.locator('#btn-home-invite').click();
+    await verifier.locator('#modal-invite-contact .close-modal').click();
+    await verifier.locator('#btn-home-request-id').click();
+    // The fixture uses HTTP loopback. Paste the embedded Send URI.
+    await verifier.locator('#new-peer-query').fill(new URLSearchParams(new URL(link).hash.slice(1)).get('contact'));
+    await verifier.locator('#btn-confirm-new-chat').click();
+    await verifier.locator('#btn-open-oid4vp-req').click();
+    await verifier.locator('#preset-req-mdl').click();
+    await verifier.locator('#req-iaca-root').setInputFiles({
+      name: 'test.der', mimeType: 'application/octet-stream', buffer: Buffer.from(pki.rootCertDer),
+    });
+    await verifier.locator('#btn-send-oid4vp').click();
+    await verifier.locator('#messages .msg.out .cred-bubble-card').getByText('署名検証あり', { exact: false }).waitFor();
+    assert.equal(submissions.length, 1);
+    await verifier.reload();
+    await verifier.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await verifier.locator('#btn-onboard-passkey').click();
+    await verifier.locator('#chat-list .chat-item:not(.system-item)').first().click();
+    await holder.bringToFront();
+    await holder.locator('#btn-home-sync').click();
+    await holder.locator('#chat-list .chat-item:not(.system-item)').first().click();
+    await holder.getByRole('button', { name: 'ウォレットから選択して提示' }).click();
+    await holder.locator('#disclosure-peer-summary').getByText('署名を確認済み', { exact: false }).waitFor();
+    assert.equal(await holder.locator('#btn-disc-src-local').isDisabled(), true);
+    assert.equal(presentations, 0);
+    await holder.locator('#btn-submit-disclosure').click();
+    await holder.locator('#messages .msg.out').waitFor();
+    assert.equal(presentations, 1);
+    assert.equal(submissions.length, 2);
+    await verifier.bringToFront();
+    await verifier.locator('#btn-sync-inbox').click();
+    const reply = verifier.locator('#messages .msg.in .cred-bubble-card');
+    await reply.getByText('mdoc の発行者署名と端末署名を検証済み').waitFor();
+    assert.match(await reply.textContent(), /Synthetic/);
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));

@@ -288,7 +288,7 @@
           <h3>Delegated AI Agents &amp; Credentials</h3>
           <div class="wallet-kv"><span>Active delegated agents</span><strong id="wallet-agent-count">0</strong></div>
           <div class="wallet-kv"><span>Pending HITL approvals</span><strong id="wallet-approval-count">0</strong></div>
-          <div class="wallet-kv"><span>OID4VP / SD-JWT VC</span><strong id="wallet-oid4vp-status">Ready (Protocol Profile D)</strong></div>
+          <div class="wallet-kv"><span>OID4VP / mdoc</span><strong id="wallet-oid4vp-status">検証には IACA の指定が必要です</strong></div>
           <div class="btn-row mt-sm">
             <button type="button" id="btn-wallet-open-agents" class="btn small-btn">Manage Agents &amp; Approvals</button>
           </div>
@@ -768,8 +768,8 @@
       <div class="field">
         <label>提示元</label>
         <div class="btn-row">
-          <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット</button>
-          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">📱 スマホのマイナンバーカード (DC API)</button>
+          <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット（自己申告）</button>
+          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">OS ウォレット (DC API)</button>
         </div>
       </div>
       <div id="disclosure-local-body">
@@ -800,11 +800,10 @@
         <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
       </header>
       <p class="small muted" id="oid4vp-request-peer"></p>
-      <p class="muted small">相手に求める項目を選んでリクエストを送ります。相手は自分の端末で内容を確認したうえで選択的開示します。</p>
+      <p class="muted small">Web 版では個人番号を除く項目を依頼できます。端末内ウォレットからの回答は自己申告です。</p>
       <div class="field">
         <label>プリセット</label>
         <div class="btn-row">
-          <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
           <button type="button" id="preset-req-id-basic" class="btn small-btn">本人確認のみ（基本3情報）</button>
           <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
           <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
@@ -825,26 +824,14 @@
             <input type="checkbox" class="req-claim-cb" data-req-claim="address" checked>
             <span>住所</span>
           </label>
-          <label class="req-claim-chip sensitive">
-            <input type="checkbox" class="req-claim-cb" data-req-claim="individual_number" checked>
-            <span>⚠ 個人番号（12桁）</span>
-          </label>
         </div>
       </div>
-      <div id="req-statutory-wrap" class="sensitive-box">
-        <div class="field">
-          <label for="req-law-name">根拠法令（個人番号要求時は必須）</label>
-          <input id="req-law-name" type="text" value="行政手続における特定の個人を識別するための番号の利用等に関する法律">
-        </div>
-        <div class="field">
-          <label for="req-provision">根拠条項</label>
-          <input id="req-provision" type="text" value="第14条第1項">
-        </div>
-        <div class="field">
-          <label for="req-purpose">法定利用目的</label>
-          <input id="req-purpose" type="text" value="法定調書・社会保険手続き">
-        </div>
+      <div class="field">
+        <label for="req-iaca-root">mdoc 検証用の IACA ルート証明書（任意・DER）</label>
+        <input type="file" id="req-iaca-root" accept=".der,.cer">
+        <p class="muted small">信頼できる発行元から別途入手した試験用証明書を指定すると、10分間有効な署名付き要求を送ります。未指定の場合は応答の署名を検証しません。</p>
       </div>
+      <p id="req-error" class="small" role="alert"></p>
       <details class="dev-details mt-xs" id="req-advanced-details">
         <summary>詳細設定（OID4VP: docType / namespace / 要求項目）</summary>
         <div class="field">
@@ -857,11 +844,11 @@
         </div>
         <div class="field">
           <label for="req-claims">要求項目（カンマ区切り）</label>
-          <input id="req-claims" type="text" value="name, date_of_birth, address, individual_number" required>
+          <input id="req-claims" type="text" value="name, date_of_birth, address" required>
         </div>
       </details>
       <div class="modal-actions">
-        <button type="submit" class="btn primary full">リクエストを送信</button>
+        <button id="btn-send-oid4vp" type="submit" class="btn primary full">リクエストを送信</button>
       </div>
     </form>
   </dialog>

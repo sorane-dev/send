@@ -53,6 +53,8 @@ export interface VerifiedMdocDocument {
 }
 
 export interface Oid4vpVerifierSession {
+  /** Omitted for previously issued sessions using the original Send handover. */
+  handover?: 'dc_api';
   session_id: string;
   verifier_did: string;
   expected_holder_did: string;
@@ -796,6 +798,13 @@ async function verifyX509Signature(child: ParsedX509Cert, parent: ParsedX509Cert
   );
 }
 
+export function validateIacaRoot(der: Uint8Array, nowSec = Math.floor(Date.now() / 1000)): void {
+  const cert = parseX509Der(der);
+  if (!cert.isCa || cert.keyCertSign === false || nowSec < cert.notBeforeUnix || nowSec > cert.notAfterUnix) {
+    throw new Error('Invalid or expired IACA trust anchor');
+  }
+}
+
 export async function verifyX5chainAndExtractLeafP256Jwk(
   certChainDer: Uint8Array[],
   trustedIacaRootsDer: Uint8Array[],
@@ -1262,6 +1271,7 @@ export async function extractDeviceResponseCbor(
   credentialJson: string,
   ephemeralPrivateJwk: JsonWebKey | null,
   queryId = 'mdl',
+  requireSingleToken = false,
 ): Promise<Uint8Array> {
   const root = JSON.parse(credentialJson) as {
     protocol?: string;
@@ -1274,10 +1284,15 @@ export async function extractDeviceResponseCbor(
     if (text.trimStart().startsWith('{')) {
       const inner = JSON.parse(text) as { vp_token?: Record<string, string | string[]> };
       const entry = inner.vp_token?.[queryId];
+      if (requireSingleToken && (Object.keys(inner.vp_token ?? {}).length !== 1
+        || (Array.isArray(entry) && entry.length !== 1))) {
+        throw new Error('Expected exactly one mdoc presentation');
+      }
       const b64 = Array.isArray(entry) ? entry[0] : entry;
       if (typeof b64 !== 'string') throw new Error(`Decrypted JWE missing vp_token['${queryId}']`);
       return base64UrlDecode(b64);
     }
+    if (requireSingleToken) throw new Error('Missing encrypted vp_token');
     return decrypted;
   }
   const entry = root.data.vp_token?.[queryId];
@@ -1330,6 +1345,7 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
     params.credentialJson,
     session.ephemeral_jwe_key.privateJwk,
     params.queryId ?? 'mdl',
+    session.handover === 'dc_api',
   );
   const chains = extractX5chainFromDeviceResponse(cbor);
   if (chains.length === 0 || chains[0].length === 0) {
@@ -1341,15 +1357,11 @@ export async function verifyAndConsumeOid4vpSessionWithIacaRoots(
     nowSec,
     'mdoc-document',
   );
-  const jwkThumbprint = isJweEncrypted
-    ? await jwkThumbprintSha256(session.ephemeral_jwe_key.publicJwk)
-    : null;
-  const transcript = await buildOid4vpSessionTranscript(
-    session.client_id,
-    session.bound_nonce,
-    jwkThumbprint,
-    session.expected_origin,
-  );
+  const key = isJweEncrypted ? session.ephemeral_jwe_key.publicJwk : null;
+  const transcript = session.handover === 'dc_api'
+    ? await buildOid4vpDcApiTranscript(session.expected_origin, session.bound_nonce, key)
+    : await buildOid4vpSessionTranscript(session.client_id, session.bound_nonce,
+      key ? await jwkThumbprintSha256(key) : null, session.expected_origin);
   return verifyMdocDeviceResponseStrict(cbor, transcript, leafJwk, {
     nowRfc3339: nowIso,
     allowedClaims: session.allowed_claims,

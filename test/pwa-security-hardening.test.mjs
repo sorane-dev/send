@@ -597,10 +597,8 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     const presentButton = renderedButtons.find((element) => element.textContent === 'ウォレットから選択して提示');
     assert.ok(presentButton, 'The native-format request must render a presentation button');
     await presentButton.dispatch('click');
-    assert.equal(getEl('modal-disclosure').open, true);
-    await getEl('btn-disc-src-dcapi').dispatch('click');
-    await getEl('form-disclosure').dispatch('submit');
-    assert.match(getEl('toast').textContent, /unsigned OID4VP/);
+    assert.equal(getEl('modal-disclosure').open, false, 'block before either wallet is opened');
+    assert.match(getEl('toast').textContent, /個人番号/);
     assert.equal(digitalCredentialCalls, 0);
 
     const vaultKey = 'sorane_send_wallet_vault_v1';
@@ -663,6 +661,11 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     // An outbound request uses the same flat text representation.
     await getEl('btn-open-oid4vp-req').dispatch('click');
+    assert.equal(getEl('req-claims').value, 'name, date_of_birth, address');
+    getEl('req-claims').value = 'personalNumber';
+    await getEl('form-oid4vp-request').dispatch('submit');
+    assert.equal(submittedEnvelopes.length, 1);
+    assert.match(getEl('req-error').textContent, /個人番号/);
     await getEl('preset-req-mdl').dispatch('click');
     await getEl('form-oid4vp-request').dispatch('submit');
     assert.equal(submittedEnvelopes.length, 2);
