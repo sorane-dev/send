@@ -1,5 +1,6 @@
 import { SPOT_RESPONSE_CONTENT_TYPE, SPOT_RESPONSE_CONTENT_TYPE_V2 } from './protocol/spot-intake.js';
 import { ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE, ROSTER_SNAPSHOT_MIME_TYPE } from './protocol/roster.js';
+import { captureVault, commitVault, readVault, restoreVaultRecords, VAULT_CONFLICT } from './vault-store.js';
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
 import { ONLINE_FORM_PAGE, parseOnlineFormFragment } from './protocol/online-form-link.js';
@@ -85,7 +86,6 @@ import {
 } from './wallet-codec.js';
 
 const STORAGE_STATE = 'sorane_send_signal_v1';
-const STORAGE_VAULT = 'sorane_send_wrapped_vault_v1';
 const STORAGE_WALLET_VAULT = 'sorane_send_wallet_vault_v1';
 const STORAGE_WALLET_INDEX = 'sorane_send_wallet_index_v1';
 const STORAGE_GH_OAUTH_PENDING = 'sorane_send_gh_pkce_pending_v1';
@@ -202,7 +202,7 @@ let vaultSession = null;
 // The exact ciphertext read on unlock (or written by this tab) is our revision.
 // The timestamp alone cannot distinguish two writes in the same second.
 let vaultRevision = null;
-const VAULT_CONFLICT = '別のタブでデータが更新されました。変更は保存されていません。ページを再読み込みしてからやり直してください。';
+let storedVault = null;
 let vaultWrites = Promise.resolve();
 let onboardingBusy = false;
 let composerSendInFlight = false;
@@ -227,33 +227,24 @@ function liveMdocSessions(sessions) {
 }
 
 function writeVault(payload, session, expectedVault) {
-  const serialized = JSON.stringify(payload);
+  const captured = captureVault(payload, session);
   const write = vaultWrites.catch(() => {}).then(async () => {
-    const sealed = JSON.stringify(await session.seal(serialized));
-    const commit = () => {
-      const ordinaryWrite = expectedVault === undefined;
-      const expected = ordinaryWrite ? vaultRevision : expectedVault;
-      if ((ordinaryWrite && session !== vaultSession) || localStorage.getItem(STORAGE_VAULT) !== expected) {
-        throw new Error(VAULT_CONFLICT);
-      }
-      localStorage.setItem(STORAGE_VAULT, sealed);
-      vaultRevision = sealed;
-      vaultSession = session;
-      localStorage.removeItem(STORAGE_STATE);
-    };
-    // Serialize compare-and-write across same-origin tabs where Web Locks is available.
-    if (navigator.locks?.request) await navigator.locks.request(STORAGE_VAULT, commit);
-    else commit();
+    const ordinaryWrite = expectedVault === undefined;
+    if (ordinaryWrite && session !== vaultSession) throw new Error(VAULT_CONFLICT);
+    const expected = ordinaryWrite ? vaultRevision : expectedVault;
+    vaultRevision = await commitVault(captured, session, expected);
+    storedVault = vaultRevision;
+    vaultSession = session;
   });
   vaultWrites = write;
   return write;
 }
 
-function saveState() {
+function saveState({ reportError = true } = {}) {
   const write = vaultSession
     ? writeVault(snapshot(), vaultSession)
     : Promise.reject(new Error('Unlock the local vault to save changes.'));
-  write.catch((error) => toast(error.message, 'err'));
+  if (reportError) write.catch((error) => toast(error.message, 'err'));
   return write;
 }
 
@@ -368,7 +359,6 @@ async function fetchManifest(relays, keyHash) {
 
 function renderShell() {
   if (!state.identity) {
-    const storedVault = localStorage.getItem(STORAGE_VAULT);
     const locked = storedVault !== null;
     const usesPassphrase = parseLocalVault(storedVault)?.kdf === 'pbkdf2-sha256';
     const pending = state.pendingContactLink;
@@ -826,7 +816,7 @@ function openHome() {
 }
 
 async function startNewAccount() {
-  if (localStorage.getItem(STORAGE_VAULT) !== null) throw new Error('Unlock the existing account.');
+  if ((await readVault()).raw !== null) throw new Error('Unlock the existing account.');
   const legacy = readLegacyState();
   if (legacy) {
     await initializeVault(legacy);
@@ -909,7 +899,7 @@ function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }
     trustLevel: trustLevel || existing?.trustLevel || 'self_asserted',
     tofuPinned: Boolean(existing),
   };
-  if (persist) saveState();
+  if (persist) return saveState();
 }
 
 function validateSafePublicHostname(rawDomain) {
@@ -1175,9 +1165,9 @@ async function addContactForChat(query, label, requireManifest = false, stillCon
   if (!stillConfirming() || state.identity?.did !== identity?.did) return;
   const existing = state.contacts[contact.keyHash];
   if (requireManifest && existing) {
-    pinContact({ ...contact, alias: existing.alias, label: label || existing.label || contact.label, trustLevel: existing.trustLevel });
+    await pinContact({ ...contact, alias: existing.alias, label: label || existing.label || contact.label, trustLevel: existing.trustLevel });
   } else {
-    pinContact(contact);
+    await pinContact(contact);
   }
   if (state.pendingContactLink?.uri === query) clearPendingContact();
   $('new-peer-query').value = '';
@@ -1781,7 +1771,7 @@ async function syncInbox(quiet = false) {
 
 async function verifyPrincipalPresenceIfPasskeyProtected() {
   const isProtected = Boolean(state.identity?.passkeyProtected);
-  const raw = localStorage.getItem(STORAGE_VAULT);
+  const { raw } = await readVault();
   if (isProtected) {
     if (!raw) {
       throw new Error('Passkey vault is missing while passkey protection is enabled');
@@ -2091,11 +2081,11 @@ async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase'
     throw new Error('The account is missing private keys. Restore an encrypted backup.');
   }
   const payload = { ...parsed, identity: { ...parsed.identity, passkeyProtected: !passphrase } };
-  const serialized = JSON.stringify(payload);
+  // Only derive the new protection key here. commitVault seals the actual snapshot.
   let envelope;
   let session;
   if (passphrase) {
-    envelope = await wrapVaultWithPassphrase(passphrase, serialized);
+    envelope = await wrapVaultWithPassphrase(passphrase, '{}');
     session = await unlockVaultSession(envelope, passphrase);
   } else {
     const credential = await createPasskeyWithPrf(payload.identity.displayName);
@@ -2103,7 +2093,7 @@ async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase'
       throw new Error('Passkey PRF is unavailable. Enter a vault passphrase and try again.');
     }
     try {
-      envelope = await wrapVaultWithPrfSecret(credential.prfSecret, serialized, {
+      envelope = await wrapVaultWithPrfSecret(credential.prfSecret, '{}', {
         credentialId: credential.credentialId, rpId: location.hostname,
       });
       session = await unlockVaultSession(envelope, credential.prfSecret);
@@ -2137,7 +2127,7 @@ async function unlockEnvelope(envelope, passphrase) {
 }
 
 async function unlockLocalAccount(passphrase) {
-  const raw = localStorage.getItem(STORAGE_VAULT);
+  const { raw, legacy: fromLocalStorage } = await readVault();
   if (raw === null) throw new Error('No encrypted vault was found. Import a backup to restore an account.');
   const envelope = parseLocalVault(raw);
   if (!envelope) throw new Error('ローカルアカウントを読み込めません。バックアップから復元してください。');
@@ -2146,7 +2136,8 @@ async function unlockLocalAccount(passphrase) {
   if (!parsed?.identity?.did || !parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
     throw new Error('Decrypted vault is missing required key material');
   }
-  const legacy = readLegacyState();
+  if (!fromLocalStorage) await restoreVaultRecords(parsed, session, raw);
+  const legacy = fromLocalStorage ? readLegacyState() : null;
   if (legacy && legacy.identity.did !== parsed.identity.did) {
     throw new Error('The old local account differs from the vault. Restore its backup before migrating.');
   }
@@ -2155,10 +2146,10 @@ async function unlockLocalAccount(passphrase) {
     identity: { ...parsed.identity, ...legacy.identity, signing: parsed.identity.signing, encryption: parsed.identity.encryption },
   } : parsed;
   payload.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
-  if (legacy) {
+  if (fromLocalStorage) {
     await writeVault(payload, session, raw);
   } else {
-    if (localStorage.getItem(STORAGE_VAULT) !== raw) throw new Error(VAULT_CONFLICT);
+    if ((await readVault()).raw !== raw) throw new Error(VAULT_CONFLICT);
     vaultRevision = raw;
     vaultSession = session;
   }
@@ -2189,7 +2180,7 @@ async function runOnboardingAction(action, { automatic = false } = {}) {
     else toast(error.message, 'err');
   } finally {
     onboardingBusy = false;
-    createButton.disabled = localStorage.getItem(STORAGE_VAULT) !== null;
+    createButton.disabled = storedVault !== null;
     unlockButton.disabled = backupInput.disabled = false;
   }
 }
@@ -2198,7 +2189,7 @@ function tryAutomaticLocalUnlock() {
   if (document.visibilityState === 'hidden') return;
   document.removeEventListener?.('visibilitychange', tryAutomaticLocalUnlock);
   if (state.identity || !isWebAuthnSupported()) return;
-  const envelope = parseLocalVault(localStorage.getItem(STORAGE_VAULT));
+  const envelope = parseLocalVault(storedVault);
   if (
     envelope?.kdf !== 'webauthn-prf-hkdf-sha256'
     || typeof envelope.credentialId !== 'string'
@@ -2213,8 +2204,8 @@ async function exportBackup() {
   ensureUnlockedPrivateKeys();
   const pass = $('settings-passphrase').value;
   if (!pass) throw new Error('Enter your backup passphrase');
-  await vaultWrites;
-  if (localStorage.getItem(STORAGE_VAULT) !== vaultRevision) throw new Error(VAULT_CONFLICT);
+  await vaultWrites.catch(() => {});
+  if ((await readVault()).raw !== vaultRevision) throw new Error(VAULT_CONFLICT);
   const payload = JSON.stringify(snapshot({ backup: true }));
   const envelope = await wrapVaultWithPassphrase(pass, payload);
   const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
@@ -2316,7 +2307,7 @@ async function reportMessage(msg, peer) {
 }
 
 async function importBackupFile(file) {
-  const expectedVault = localStorage.getItem(STORAGE_VAULT);
+  const { raw: expectedVault } = await readVault();
   const envelope = JSON.parse(await file.text());
   if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
     throw new Error('Invalid backup file format');
@@ -3392,7 +3383,18 @@ async function republishManifest() {
   toast(`Manifest republished (seq=${nextSeq})`);
 }
 
-function init() {
+async function init() {
+  try {
+    storedVault = (await readVault()).raw;
+  } catch {
+    // Never present a fresh account when the existing database is inaccessible.
+    $('onboarding').classList.remove('hidden');
+    $('onboard-create').classList.add('hidden');
+    $('onboard-contact-note').classList.remove('hidden');
+    $('onboard-contact-note').textContent = '端末の保存領域を開けません。ブラウザのサイトデータ設定を確認して再読み込みしてください。';
+    $('input-onboard-import').disabled = true;
+    return;
+  }
   loadState();
   try { readPendingContact(); } catch (error) { toast(error.message, 'err'); }
   updateDcApiStatus();
@@ -4195,7 +4197,7 @@ function initAiAndWalletModes() {
       const manifest = await fetchManifest(relay, keyHash);
       if (state.identity !== identity) return;
       if (!manifest) throw new Error('申請者の公開鍵を取得できませんでした。接続を確認してもう一度お試しください。');
-      pinContact({
+      await pinContact({
         keyHash,
         did,
         alias: label || `did:${keyHash.slice(0, 8)}`,
@@ -4310,5 +4312,5 @@ function initAiAndWalletModes() {
   if (state.identity) handleGitHubOAuthCallbackIfPresent().catch(() => {});
 }
 
-init();
+await init();
 

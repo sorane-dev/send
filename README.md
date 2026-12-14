@@ -200,6 +200,23 @@ authenticates its ephemeral key, so a name entered in the form is
 self-reported. Use short text fields for the QR path. The SDK checks the
 actual encoded size against the capacity of one byte-mode version 40-L QR.
 
+The organizer PWA at `/app/` migrates the previous localStorage vault at
+unlock. A single IndexedDB transaction commits the encrypted account and
+the encrypted COSE bytes of large signed roster events. The app verifies
+the embedded event on read and reuses the stored bytes across review
+updates. Portable backups still contain complete events and inline files.
+
+To exercise storage limits locally, run the following with a Playwright
+Chromium installation or set `SEND_TEST_CHROMIUM` to a Chrome executable.
+The test uses separate applicant contexts, a local in-memory relay and
+two collections of 50 responses with 256 KiB synthetic attachments.
+It reopens the vault, restores a backup and compares each downloaded file.
+
+```sh
+npm run build:site
+SEND_TEST_FORM_COUNT=100 node --test --test-name-pattern='capacity:' test/browser/procedure-intake.mjs
+```
+
 With the local relay running, the example writes synthetic invitation and
 response QR payloads and a UTF-8 roster CSV for opening in soraneDocs.
 

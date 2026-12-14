@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { inspectVault } from '../fixtures/vault.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
@@ -76,8 +78,12 @@ async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormRead
     ? await webkit.launch()
     : await chromium.launch({ executablePath: process.env.SEND_TEST_CHROMIUM });
   const pageErrors = [];
-  async function openPage(options) {
-    const context = await browser.newContext(options);
+  async function openPage(options, profile) {
+    const context = profile
+      ? await browser.browserType().launchPersistentContext(profile, {
+          executablePath: browser.browserType() === chromium ? process.env.SEND_TEST_CHROMIUM : undefined,
+        })
+      : await browser.newContext(options);
     // Redirect before a service worker can handle the fetch after a page reload.
     await context.addInitScript((relayOrigin) => {
       const nativeFetch = window.fetch.bind(window);
@@ -121,7 +127,7 @@ async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormRead
     return spot;
   }
 
-  return { browser, origin, openPage, enroll, openForm, pageErrors, submissions, blobUploads };
+  return { store, browser, origin, openPage, enroll, openForm, pageErrors, submissions, blobUploads };
 }
 
 async function prepareEvent(page, template, name, { fromTalk = false } = {}) {
@@ -155,7 +161,21 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
     const purpose = '入構研修の修了状況を確認するため';
-    const source = (await readFile(sample, 'utf8')).replace('applicant_guide:', `applicant_guide:\n  purpose: ${purpose}`);
+    const source = (await readFile(sample, 'utf8'))
+      .replace('applicant_guide:', `applicant_guide:\n  purpose: ${purpose}`)
+      .replace('label: 審査メモ', `label: 審査メモ
+    required: true
+  - id: called
+    label: 電話確認済み
+    type: boolean
+  - id: staff_document
+    label: 審査資料
+    type: file
+    accept: [text/plain]
+  - id: restricted_note
+    label: 限定審査メモ
+    sensitivity: restricted
+    allowed_roles: [review_supervisor]`);
     const upload = (markdown) => uploadControl.setInputFiles({
       name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown),
     });
@@ -261,6 +281,52 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const entries = owner.locator('#roster-entries-tbody');
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    assert.equal(await applicant.getByText('審査メモ', { exact: true }).count(), 0);
+    const editReview = page => page.locator('#roster-entries-tbody').getByRole('button', { name: '審査項目を編集' });
+    const dialog = page => page.locator('#modal-review-fields');
+    const memo = page => dialog(page).locator('#staff-review-staff_note');
+    await editReview(owner).click();
+    assert.equal(await dialog(owner).locator('#staff-review-restricted_note').count(), 0);
+    await dialog(owner).getByRole('button', { name: '審査項目を保存' }).click();
+    await dialog(owner).getByText('「審査メモ」を入力してください。').waitFor();
+    const privateMemo = '合成試験の内部審査メモ';
+    await memo(owner).fill(privateMemo);
+    await dialog(owner).locator('#staff-review-called').selectOption('false');
+    const staffFile = Buffer.from('合成試験用の審査資料');
+    await dialog(owner).locator('#staff-review-staff_document').setInputFiles({
+      name: 'review.txt', mimeType: 'text/plain', buffer: staffFile,
+    });
+    await dialog(owner).getByText(/準備完了/).waitFor();
+    await dialog(owner).getByRole('button', { name: '審査項目を保存' }).click();
+    await owner.locator('#toast').getByText('審査項目を保存しました').waitFor();
+    assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test passphrase');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    await editReview(owner).click();
+    assert.equal(await memo(owner).inputValue(), privateMemo);
+    assert.equal(await dialog(owner).locator('#staff-review-called').inputValue(), 'false');
+    await dialog(owner).getByRole('button', { name: '閉じる' }).click();
+    const backupPassphrase = 'local synthetic review backup';
+    const backup = await downloadBackup(owner, backupPassphrase);
+    await owner.locator('#modal-settings').press('Escape');
+    assert.doesNotMatch(await readFile(backup, 'utf8'), /合成試験の内部審査メモ/);
+    const restored = await openPage();
+    await restored.goto(origin + '/app/');
+    await restored.locator('.onboard-advanced summary').click();
+    await restored.locator('#onboard-vault-passphrase').fill(backupPassphrase);
+    await restored.locator('#input-onboard-import').setInputFiles(backup);
+    await restored.locator('#btn-mode-roster').click();
+    await restored.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    await editReview(restored).click();
+    assert.equal(await memo(restored).inputValue(), privateMemo);
+    const staffDownload = restored.waitForEvent('download');
+    await dialog(restored).getByRole('button', { name: /review.txt.*ダウンロード/ }).click();
+    assert.deepEqual(await readFile(await (await staffDownload).path()), staffFile);
+    assert.equal(await restored.locator('#roster-entries-tbody select').first().inputValue(), 'pending');
+    await restored.context().close();
     await owner.goto(origin + '/app/#');
     await owner.goto(origin + '/app/#procedure-template');
     await uploadControl.waitFor();
@@ -556,14 +622,8 @@ test('a document submission form accepts a corrected PDF after explicit review a
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
     const owner = await enroll('試験 受付');
-    await owner.locator('#btn-mode-roster').click();
-    await owner.locator('.roster-tools summary').filter({ hasText: 'その他の作成方法' }).click();
-    await owner.locator('#btn-roster-builder').click();
-    await owner.locator('#btn-builder-preset-submission').click();
-    await owner.locator('#btn-builder-create').click();
+    const href = await createSubmissionForm(owner);
     const invite = owner.locator('#link-roster-spot-open');
-    await invite.waitFor();
-    const href = await invite.getAttribute('href');
     await owner.reload();
     await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
     await owner.locator('#btn-onboard-passkey').click();
@@ -687,13 +747,13 @@ test('a document submission form accepts a corrected PDF after explicit review a
     assert.equal(await candidate.locator('select').inputValue(), 'active');
     assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
     await owner.evaluate(() => {
-      const setItem = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (key === 'sorane_send_wrapped_vault_v1') {
-          Storage.prototype.setItem = setItem;
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === 'vault' && key === 'account') {
+          IDBObjectStore.prototype.put = put;
           throw new Error('Test storage full');
         }
-        return setItem.call(this, key, value);
+        return put.call(this, value, key);
       };
     });
     owner.once('dialog', (dialog) => dialog.accept());
@@ -887,11 +947,7 @@ test('continuity: a backup restores the event and collected answer along with th
     const event = await owner.locator('#chat-event-list').textContent();
     assert.match(event, /復元テスト.*回答 1 件/);
     const passphrase = 'synthetic test backup phrase';
-    await owner.locator('#btn-open-settings').click();
-    await owner.locator('#settings-passphrase').fill(passphrase);
-    const download = owner.waitForEvent('download');
-    await owner.locator('#btn-export-backup').click();
-    const file = await (await download).path();
+    const file = await downloadBackup(owner, passphrase);
     const restored = await openPage();
     await restored.goto(origin + '/app/');
     await restored.locator('.onboard-advanced summary').click();
@@ -901,6 +957,285 @@ test('continuity: a backup restores the event and collected answer along with th
     assert.deepEqual(pageErrors, []);
     assert.equal(await restored.locator('#settings-keyhash').inputValue(), await owner.locator('#settings-keyhash').inputValue());
     assert.equal(await restored.locator('#chat-event-list').textContent(), event);
+  } finally {
+    await browser.close();
+  }
+});
+
+async function downloadBackup(owner, passphrase) {
+  await owner.locator('#btn-open-settings').click();
+  await owner.locator('#settings-passphrase').fill(passphrase);
+  const download = owner.waitForEvent('download');
+  await owner.locator('#btn-export-backup').click();
+  return (await download).path();
+}
+
+async function createSubmissionForm(owner) {
+  await owner.locator('#btn-mode-roster').click();
+  await owner.locator('.roster-tools summary').filter({ hasText: 'その他の作成方法' }).click();
+  await owner.locator('#btn-roster-builder').click();
+  await owner.locator('#btn-builder-preset-submission').click();
+  await owner.locator('#btn-builder-create').click();
+  const link = owner.locator('#link-roster-spot-open');
+  await link.waitFor();
+  return link.getAttribute('href');
+}
+
+function samplePdf(n) {
+  // Deterministic, distinct bytes that do not collapse to a few compressed blocks.
+  const pdf = createHash('shake256', { outputLength: 256 * 1024 }).update(String(n)).digest();
+  pdf.write('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n% ' + n);
+  pdf.write('\n%%EOF\n', pdf.length - 7);
+  return pdf;
+}
+
+async function submitPdf({ openPage, openForm }, href, n) {
+  const applicant = await openPage();
+  try {
+    const form = await openForm(applicant, href);
+    await form.locator('#answer-q_1').fill('合成試験' + n);
+    await form.locator('#answer-q_2').selectOption('新規提出');
+    await form.locator('#answer-q_3').setInputFiles({
+      name: 'sample-' + n + '.pdf', mimeType: 'application/pdf', buffer: samplePdf(n),
+    });
+    await form.getByText('暗号化送信の準備完了', { exact: false }).waitFor();
+    await form.locator('#response-next').click();
+    await form.locator('#review-approve').click();
+    await form.locator('#queue-title').getByText('送信済み').waitFor();
+  } finally {
+    await applicant.context().close();
+  }
+}
+
+async function openSubmissions(owner) {
+  await owner.locator('#btn-mode-roster').click();
+  await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
+  await owner.waitForFunction(() => !document.querySelector('#btn-roster-collect-online').disabled);
+}
+
+test('capacity: encrypted attachments survive collection, reopening, backup and continued review', { timeout: 360_000 }, async (t) => {
+  const harness = await procedureBrowser(t);
+  const { browser, store, origin, enroll, openPage, pageErrors } = harness;
+  const profile = await mkdtemp(join(tmpdir(), 'send-restored-vault-'));
+  let restored;
+  try {
+    let owner = await enroll('書類受付');
+    const href = await createSubmissionForm(owner);
+    const bucket = await owner.locator('#settings-keyhash').inputValue();
+    const count = Number(process.env.SEND_TEST_FORM_COUNT || 5);
+    assert.ok(Number.isInteger(count) && count >= 5);
+    const context = owner.context();
+    // Keep the organizer closed while applicants submit. The relay reserves
+    // most of the inbox for verified senders, so collect at most 50 at a time.
+    for (let first = 1; first <= count; first += 50) {
+      await owner.close();
+      const last = Math.min(count, first + 49);
+      for (let n = first; n <= last; n++) await submitPdf(harness, href, n);
+      assert.ok((await store.listInbox(bucket, 0)).length);
+      owner = await context.newPage();
+      owner.setDefaultTimeout(60_000);
+      owner.on('pageerror', error => pageErrors.push(error.message));
+      await owner.goto(origin + '/app/');
+      await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+      await owner.locator('#btn-onboard-passkey').click();
+      await openSubmissions(owner);
+      const status = await owner.locator('#roster-refresh-status').textContent();
+      assert.equal(await owner.locator('#roster-entries-tbody select').count(), last, status);
+      assert.equal((await store.listInbox(bucket, 0)).length, 0);
+      t.diagnostic(browser.version() + ' collected ' + last + ', relay empty');
+    }
+    const stats = await owner.evaluate(inspectVault, { action: 'stats' });
+    t.diagnostic('root chars ' + stats.rootSize + ', encrypted record bytes ' + stats.bytes);
+    assert.ok(stats.rootSize < 100_000);
+    assert.equal(stats.keys.length, count + 1);
+    assert.ok(stats.bytes > count * 256 * 1024 && stats.bytes < count * 400 * 1024);
+    assert.equal(await owner.evaluate(() => localStorage.getItem('sorane_send_wrapped_vault_v1')), null);
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await openSubmissions(owner);
+    assert.equal(await owner.locator('#roster-entries-tbody select').count(), count);
+    const firstRow = page => page.locator('#roster-entries-tbody tr').filter({ hasText: 'sample-1.pdf' });
+    await firstRow(owner).locator('select').selectOption('active');
+    await owner.locator('#toast').getByText(/ステータスを/).waitFor();
+    assert.deepEqual((await owner.evaluate(inspectVault, { action: 'stats' })).keys, stats.keys);
+
+    const passphrase = 'synthetic test backup phrase';
+    const file = await downloadBackup(owner, passphrase);
+    restored = await openPage(undefined, profile);
+    restored.setDefaultTimeout(60_000);
+    await restored.goto(origin + '/app/');
+    await restored.locator('.onboard-advanced summary').click();
+    await restored.locator('#onboard-vault-passphrase').fill(passphrase);
+    await restored.locator('#input-onboard-import').setInputFiles(file);
+    await restored.locator('#app-shell').waitFor();
+    // Close the browser process and reopen its on-disk profile, including IndexedDB.
+    await restored.context().close();
+    restored = await openPage(undefined, profile);
+    restored.setDefaultTimeout(60_000);
+    await restored.goto(origin + '/app/');
+    await restored.locator('#onboard-unlock-passphrase').fill(passphrase);
+    await restored.locator('#btn-onboard-passkey').click();
+    await openSubmissions(restored);
+    assert.equal(await restored.locator('#roster-entries-tbody select').count(), count);
+    assert.equal(await firstRow(restored).locator('select').inputValue(), 'active');
+    for (let n = 1; n <= count; n++) {
+      // Pace real clicks so Chromium does not drop a burst of downloads.
+      const downloading = restored.waitForEvent('download', { timeout: 12_000 });
+      await restored.locator('#roster-entries-tbody button').filter({ hasText: 'sample-' + n + '.pdf' }).click({ delay: 150 });
+      assert.deepEqual(await readFile(await (await downloading).path()), samplePdf(n));
+    }
+    await firstRow(restored).locator('select').selectOption('checked_out');
+    await restored.locator('#toast').getByText(/ステータスを/).waitFor();
+    await restored.locator('#btn-roster-settings-panel').click();
+    restored.once('dialog', dialog => dialog.accept());
+    await restored.locator('#btn-roster-delete').click();
+    await restored.locator('#toast').getByText(/削除しました/).waitFor();
+    assert.deepEqual((await restored.evaluate(inspectVault, { action: 'stats' })).keys, ['account']);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await restored?.context().close();
+    await browser.close();
+    await rm(profile, { recursive: true, force: true });
+  }
+});
+
+test('storage pressure: partial commit only ACKs saved files, retries safely and detects missing records', { timeout: 90_000 }, async (t) => {
+  const harness = await procedureBrowser(t);
+  const { browser, store, origin, enroll, pageErrors } = harness;
+  try {
+    const initial = await enroll('書類受付');
+    const href = await createSubmissionForm(initial);
+    const bucket = await initial.locator('#settings-keyhash').inputValue();
+    const context = initial.context();
+    await initial.close();
+    for (let n = 1; n <= 5; n++) await submitPdf(harness, href, n);
+    const owner = await context.newPage();
+    owner.on('pageerror', error => pageErrors.push(error.message));
+    await owner.goto(origin + '/app/');
+    const unlock = async () => {
+      await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+      await owner.locator('#btn-onboard-passkey').click();
+    };
+    await unlock();
+    await owner.locator('#app-shell').waitFor();
+    // Fail after the file writes have been queued but before committing the root.
+    await owner.evaluate(() => {
+      let remaining = 2;
+      const add = IDBObjectStore.prototype.add;
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.add = function (...args) {
+        if (this.name === 'vault') {
+          this.pending = (this.pending || 0) + 1;
+          this.transaction.addEventListener('complete', () => remaining--);
+        }
+        return add.apply(this, args);
+      };
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === 'vault' && this.pending > remaining) {
+          throw new DOMException('Synthetic quota', 'QuotaExceededError');
+        }
+        return put.apply(this, args);
+      };
+      window.clearStorageLimit = () => {
+        IDBObjectStore.prototype.add = add;
+        IDBObjectStore.prototype.put = put;
+      };
+    });
+    await openSubmissions(owner);
+    const status = owner.locator('#roster-refresh-status');
+    assert.match(await status.textContent(), /未保存の回答は 3 件/);
+    assert.match(await owner.locator('#chat-event-list').textContent(), /未保存の回答は 3 件/);
+    assert.equal(await owner.locator('#roster-entries-tbody select').count(), 2);
+    assert.equal((await store.listInbox(bucket, 0)).length, 3);
+    assert.equal((await owner.evaluate(inspectVault, { action: 'stats' })).keys.length, 3);
+    await owner.evaluate(() => window.clearStorageLimit());
+    await owner.locator('#btn-roster-collect-online').click();
+    await owner.waitForFunction(() => !document.querySelector('#btn-roster-collect-online').disabled);
+    assert.equal(await status.textContent(), '');
+    assert.equal(await owner.locator('#roster-entries-tbody select').count(), 5);
+    assert.equal((await store.listInbox(bucket, 0)).length, 0);
+    assert.equal((await owner.evaluate(inspectVault, { action: 'stats' })).keys.length, 6);
+    await owner.evaluate(inspectVault, { action: 'remove-record' });
+    await owner.reload();
+    await unlock();
+    await owner.locator('#toast').getByText(/受付データを読み込めません/).waitFor();
+    assert.equal(await owner.locator('#app-shell').isVisible(), false);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('migration: failed transaction preserves the old account until an unlock succeeds', { timeout: 60_000 }, async (t) => {
+  const harness = await procedureBrowser(t);
+  const { browser, enroll, pageErrors } = harness;
+  try {
+    const page = await enroll('移行試験');
+    const hash = await page.locator('#settings-keyhash').inputValue();
+    const href = await createSubmissionForm(page);
+    await submitPdf(harness, href, 1);
+    await page.bringToFront();
+    await page.locator('#btn-roster-back-responses').click();
+    await page.locator('#btn-roster-collect-online').click();
+    await page.locator('#roster-entries-tbody button').filter({ hasText: 'sample-1.pdf' }).waitFor();
+    // The legacy localStorage envelope, like the portable backup, has inline events.
+    const legacy = await readFile(await downloadBackup(page, 'local synthetic test vault'), 'utf8');
+    await page.evaluate(inspectVault, { action: 'clear' });
+    await page.evaluate(raw => localStorage.setItem('sorane_send_wrapped_vault_v1', raw), legacy);
+    await page.reload();
+    const unlock = async () => {
+      await page.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+      await page.locator('#btn-onboard-passkey').click();
+    };
+    await page.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (...args) {
+        if (this.name === 'vault') {
+          IDBObjectStore.prototype.put = put;
+          throw new Error('Migration interrupted');
+        }
+        return put.apply(this, args);
+      };
+    });
+    await unlock();
+    await page.locator('#toast').getByText('Migration interrupted').waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('sorane_send_wrapped_vault_v1')), legacy);
+    assert.equal(await page.evaluate(inspectVault), undefined);
+    await unlock();
+    await page.locator('#app-shell').waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('sorane_send_wrapped_vault_v1')), null);
+    await page.reload();
+    await unlock();
+    await openSubmissions(page);
+    assert.equal(await page.locator('#settings-keyhash').inputValue(), hash);
+    const downloading = page.waitForEvent('download');
+    await page.locator('#roster-entries-tbody button').filter({ hasText: 'sample-1.pdf' }).click();
+    assert.deepEqual(await readFile(await (await downloading).path()), samplePdf(1));
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('offline: an existing account unlocks and the answer page keeps its base stylesheet', { timeout: 45_000 }, async (t) => {
+  const { browser, origin, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    const page = await enroll('オフライン試験');
+    const hash = await page.locator('#settings-keyhash').inputValue();
+    await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await page.reload();
+    assert.ok(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)));
+    await page.context().setOffline(true);
+    await page.reload();
+    await page.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await page.locator('#btn-onboard-passkey').click();
+    await page.locator('#app-shell').waitFor();
+    assert.equal(await page.locator('#settings-keyhash').inputValue(), hash);
+    await page.goto(origin + '/app/form/');
+    assert.ok(await page.evaluate(() => Array.from(document.styleSheets).some(sheet =>
+      sheet.href?.endsWith('/assets/site.css') && sheet.cssRules.length > 0)));
+    assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();
   }

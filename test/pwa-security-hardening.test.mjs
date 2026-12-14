@@ -1,5 +1,7 @@
-import { unwrapVaultWithPrfSecret } from '../protocol/findability.js';
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import 'fake-indexeddb/auto';
+import { inspectVault } from './fixtures/vault.mjs';
+import { unwrapVaultWithPrfSecret } from '../protocol/findability.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -356,7 +358,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await getEl('btn-start').dispatch('click');
 
     assert.equal(mockLocalStorage.getItem('sorane_send_signal_v1'), null);
-    const savedVaultRaw = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
+    const savedVaultRaw = await inspectVault();
     assert.ok(savedVaultRaw, 'onboarding must provision a vault before publishing');
     assert.doesNotMatch(savedVaultRaw, /privateJwk/);
     const protectedState = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(savedVaultRaw)));
@@ -364,13 +366,13 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     assert.ok(protectedState.identity.signing.privateJwk);
 
     // 3. Deleting STORAGE_VAULT while passkeyProtected=true MUST fail closed on republish/protected operations!
-    mockLocalStorage.removeItem('sorane_send_wrapped_vault_v1');
+    await inspectVault({ action: 'clear' });
     await getEl('btn-republish-manifest').dispatch('click');
     assert.match(getEl('toast').textContent, /Passkey vault is missing/i);
     assert.equal(lastPublishedManifest.seq, 1, 'Manifest must NOT be republished when passkey vault is missing');
 
     // Restore STORAGE_VAULT -> Republish manifest increments seq+1, updates relays, and re-signs!
-    mockLocalStorage.setItem('sorane_send_wrapped_vault_v1', savedVaultRaw);
+    await inspectVault({ action: 'put', value: savedVaultRaw });
     getEl('settings-relay-url').value = 'https://relay2.example.jp';
     await getEl('btn-republish-manifest').dispatch('click');
     assert.equal(lastPublishedManifest.seq, 2);
@@ -386,9 +388,9 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await waitFor(() => revokedUrls.length >= 1, 'exportBackup must revoke created ObjectURL');
 
     const badFile = { async text() { return JSON.stringify({ schema: 'sorane.send.wrapped-vault.v1', kdf: 'pbkdf2-sha256', salt: 'AA', iv: 'AA', ciphertext: 'AA' }); } };
-    const vaultBeforeBadImport = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
+    const vaultBeforeBadImport = await inspectVault();
     await getEl('input-import-backup').dispatch('change', { target: { files: [badFile] } });
-    assert.equal(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'), vaultBeforeBadImport, 'Failed backup import must NOT clobber STORAGE_VAULT');
+    assert.equal(await inspectVault(), vaultBeforeBadImport, 'Failed backup import must NOT clobber STORAGE_VAULT');
 
     // 5. Contact resolution rejects unsafe web: hostnames and manifest seq rollback, and updates #peer-trust
     await getEl('btn-open-new-chat').dispatch('click');
@@ -551,7 +553,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     assert.equal(mockLocalStorage.getItem('sorane_send_signal_v1'), null);
     const afterSync = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
-      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
+      JSON.parse(await inspectVault())));
     // Subkey-signed delegated message was opened with fetched senderManifest, nested blob_ref extracted, and ts is in ms (NOT * 1000)
     const bobMsgs = afterSync.messages[bobKh] || [];
     assert.equal(bobMsgs.length, 1);
@@ -687,15 +689,17 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
 
     // A pre-upgrade protected account has an encrypted key vault and plaintext history.
     // Migrate the newer history without replacing the encrypted keys or exposing it at rest.
-    const legacy = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
-      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
+    const previousVault = await inspectVault({ action: 'clear' });
+    mockLocalStorage.setItem('sorane_send_wrapped_vault_v1', previousVault);
+    const legacy = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(previousVault)));
     delete legacy.identity.signing.privateJwk;
     delete legacy.identity.encryption.privateJwk;
     legacy.messages[bobKh].push({ id: 'legacy-entry', text: 'legacy confidential history' });
     mockLocalStorage.setItem('sorane_send_signal_v1', JSON.stringify(legacy));
     await getEl('btn-passkey-restore').dispatch('click');
     await waitFor(() => !mockLocalStorage.getItem('sorane_send_signal_v1'), 'Legacy plaintext is deleted after the new vault is saved');
-    const migratedRaw = mockLocalStorage.getItem('sorane_send_wrapped_vault_v1');
+    assert.equal(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'), null);
+    const migratedRaw = await inspectVault();
     assert.doesNotMatch(migratedRaw, /legacy confidential history/);
     const migrated = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret, JSON.parse(migratedRaw)));
     assert.ok(migrated.identity.signing.privateJwk);
@@ -820,7 +824,7 @@ test('PWA runtime security behaviors: passkey vault strips privateJwk & fails cl
     await callback('bound', ownAlias);
     assert.equal(getEl('wallet-oidc-status').textContent, ownAlias);
     const afterBinding = JSON.parse(await unwrapVaultWithPrfSecret(prfSecret,
-      JSON.parse(mockLocalStorage.getItem('sorane_send_wrapped_vault_v1'))));
+      JSON.parse(await inspectVault())));
     assert.equal(afterBinding.identity.oidcAlias, ownAlias);
 
     // Contact lookup uses the relay binding, and the existing pinned manifest prevents rollback.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Findability (WebFinger, DNS TXT, send:// URI) & Passkey (WebAuthn PRF) Vault helpers.
 
+import { base64UrlEncodeBytes as bytesToBase64Url, base64UrlDecodeBytes as base64UrlToBytes } from './base64url.js';
+
 export const DEFAULT_PUBLIC_RELAY_URL = 'https://send.sorane.dev';
 export const WEBFINGER_SEND_REL = 'https://sorane.dev/ns/send-endpoint';
 
@@ -38,25 +40,6 @@ export interface WrappedVaultEnvelope {
   iv: string;
   ciphertext: string;
   updatedAt: number;
-}
-
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
-  }
-  return btoa(bin).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
-}
-
-function base64UrlToBytes(b64u: string): Uint8Array {
-  const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
-  const b64 = (b64u + pad).replaceAll('-', '+').replaceAll('_', '/');
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
 }
 
 function toArrayBuffer(view: Uint8Array): ArrayBuffer {
@@ -338,6 +321,9 @@ export async function unlockVaultSession(envelope: WrappedVaultEnvelope, secret:
       ? await deriveAesKeyFromPassphrase(secret, salt)
       : null;
   if (!key) throw new Error('Vault unlock method does not match');
+  // Bind each binary record to the random id inside the authenticated vault.
+  // A record must not decrypt as the root envelope or under another id.
+  const recordAad = (id: string) => new TextEncoder().encode(`sorane.send.vault.record.v1:${id}`);
   return {
     async open() {
       const plaintext = await crypto.subtle.decrypt(
@@ -346,6 +332,19 @@ export async function unlockVaultSession(envelope: WrappedVaultEnvelope, secret:
         toArrayBuffer(base64UrlToBytes(envelope.ciphertext)),
       );
       return new TextDecoder().decode(plaintext);
+    },
+    async sealRecord(id: string, bytes: Uint8Array) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: recordAad(id) }, key, toArrayBuffer(bytes),
+      );
+      return { iv, ciphertext };
+    },
+    async openRecord(id: string, record: { iv: Uint8Array; ciphertext: ArrayBuffer }) {
+      const plaintext = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: toArrayBuffer(record.iv), additionalData: recordAad(id) }, key, record.ciphertext,
+      );
+      return new Uint8Array(plaintext);
     },
     async seal(plaintext: string): Promise<WrappedVaultEnvelope> {
       const iv = crypto.getRandomValues(new Uint8Array(12));
