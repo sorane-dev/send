@@ -123,8 +123,9 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
 
     input.addEventListener('change', async () => {
       const file = input.files?.[0];
+      input._fileValue = undefined;
+      input._fileNotReady = Boolean(file);
       if (!file) {
-        input._fileValue = undefined;
         statusNote.textContent = '';
         return;
       }
@@ -153,6 +154,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
             }
           }
         }
+        if (input.files?.[0] !== file) return;
         if (!bytes) {
           if (!acceptList.includes(mime)) {
             input._fileValue = undefined;
@@ -169,6 +171,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
           bytes = new Uint8Array(await file.arrayBuffer());
         }
 
+        if (input.files?.[0] !== file) return;
         const safety = assessAttachmentSafety({
           filename: fileName,
           declaredMimeType: mime,
@@ -181,6 +184,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
           return;
         }
         const sha256 = await sha256Hex(bytes);
+        if (input.files?.[0] !== file) return;
         input._fileValue = {
           name: safety.sanitizedFilename,
           mime_type: mime,
@@ -188,11 +192,13 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
           sha256,
           data_b64u: base64UrlEncode(bytes),
         };
+        input._fileNotReady = false;
         input.required = false;
         statusNote.textContent = compressedFrom
           ? `✓ 画像を自動最適化しました: ${safety.sanitizedFilename} (${formatFileLimit(compressedFrom)} → ${formatFileLimit(bytes.byteLength)})`
           : `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
       } catch {
+        if (input.files?.[0] !== file) return;
         input._fileValue = undefined;
         input.value = '';
         statusNote.textContent = '⚠ ファイルを読み込めませんでした。別のファイルを選び直してください。';

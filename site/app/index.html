@@ -874,6 +874,22 @@
     </div>
   </dialog>
 
+  <dialog id="modal-review-fields" class="modal" aria-labelledby="review-fields-title">
+    <form id="form-review-fields" class="modal-card" novalidate>
+      <header class="modal-head">
+        <h2 id="review-fields-title">審査項目</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-review-fields" aria-label="閉じる">✕</button>
+      </header>
+      <p id="review-fields-entry" class="small"></p>
+      <p class="muted small">入力内容は端末と暗号化バックアップに保存されます。</p>
+      <div id="review-fields-inputs" class="applicant-preview-fields"></div>
+      <p id="review-fields-status" class="small" role="status"></p>
+      <div class="modal-actions">
+        <button type="submit" id="btn-save-review-fields" class="btn primary full">審査項目を保存</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="modal-correction" class="modal" aria-labelledby="correction-title">
     <form id="form-correction" class="modal-card">
       <header class="modal-head">

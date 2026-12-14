@@ -17,7 +17,7 @@ import {
 import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
 import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from './protocol/procedure-template.js';
 import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
-import { renderApplicantPreview } from '../spot/form-view.js';
+import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
 import {
   computeDedupDigests,
@@ -723,6 +723,101 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     });
   }
 
+  const reviewDialog = $('modal-review-fields');
+  let reviewTarget = null;
+  reviewDialog?.addEventListener('close', () => {
+    if (reviewDialog.open) return;
+    reviewTarget = null;
+    $('review-fields-inputs').replaceChildren();
+    $('review-fields-entry').textContent = '';
+    $('review-fields-status').textContent = '';
+  });
+
+  function editableReviewFields(rec, identity) {
+    if (rec.roster.owner_anchor_did !== identity?.did) return [];
+    return (rec.procedure?.template.review_fields || []).filter(field =>
+      field.sensitivity !== 'restricted' || field.allowed_roles?.some(role =>
+        rec.roster.staff_roles?.[role]?.includes(identity.did)));
+  }
+
+  function showReviewFields(rec, entry) {
+    if (reviewDialog.open) return;
+    const fields = editableReviewFields(rec, state.identity);
+    const previous = Object.hasOwn(rec.reviewValues || {}, entry.entry_id)
+      ? rec.reviewValues[entry.entry_id] : undefined;
+    reviewTarget = { rec, entry, fields, previous, identity: state.identity };
+    const container = $('review-fields-inputs');
+    const render = (field, value) => {
+      const control = renderFieldControl(field, true, { prefix: 'staff-review-', value, explicitBoolean: true });
+      if (isRosterFileValue(value)) {
+        const download = document.createElement('button');
+        download.type = 'button';
+        download.className = 'btn small-btn';
+        download.textContent = `保存済みの「${value.name}」をダウンロード`;
+        download.addEventListener('click', () => downloadRosterAttachment(value).catch(error => toast(error.message, 'err')));
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'btn small-btn';
+        clear.textContent = '添付を取り消す';
+        clear.addEventListener('click', () => control.replaceWith(render(field)));
+        control.append(download, clear);
+      }
+      return control;
+    };
+    container.replaceChildren(...fields.map(field => render(field, Object.hasOwn(previous || {}, field.id) ? previous[field.id] : undefined)));
+    $('review-fields-entry').textContent = entryLabel(entry);
+    $('review-fields-status').textContent = '';
+    reviewDialog.showModal();
+  }
+
+  $('form-review-fields')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    const target = reviewTarget;
+    const button = $('btn-save-review-fields');
+    if (!target || button.disabled) return;
+    const { rec, entry, fields, previous, identity } = target;
+    const status = $('review-fields-status');
+    const container = $('review-fields-inputs');
+    button.disabled = true;
+    try {
+      const updated = new Map(Object.entries(previous || {}));
+      for (const field of fields) {
+        const input = container.querySelector(`#staff-review-${field.id}`);
+        const raw = readFieldControl(container, field, 'staff-review-');
+        if (field.type === 'file' && input?._fileNotReady) {
+          throw new Error(`「${field.label}」のファイルの状態を確認してください。`);
+        }
+        const value = checkedFieldAnswer(field, raw);
+        if (value === undefined) updated.delete(field.id);
+        else updated.set(field.id, value);
+      }
+      await withRosterWrite(rec, async () => {
+        const current = materializeRosterEntries(rec.roster, rec.events || []).find(e => e.entry_id === entry.entry_id);
+        if (state.identity !== identity || currentRecord() !== rec || !current || current.status === 'removed'
+          || current.updated_at !== entry.updated_at || (Object.hasOwn(rec.reviewValues || {}, entry.entry_id)
+            ? rec.reviewValues[entry.entry_id] : undefined) !== previous
+          || fields.some(field => !editableReviewFields(rec, identity).includes(field))) {
+          throw new Error('回答が更新されました。一覧から確認し直してください。');
+        }
+        const oldValues = rec.reviewValues;
+        rec.reviewValues = { ...oldValues, [entry.entry_id]: Object.fromEntries(updated) };
+        try {
+          await saveState({ reportError: false });
+        } catch (error) {
+          rec.reviewValues = oldValues;
+          throw error;
+        }
+      });
+      if (reviewTarget === target) reviewDialog.close();
+      renderRosterView();
+      toast('審査項目を保存しました');
+    } catch (error) {
+      if (reviewTarget === target) status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   let correction = null;
   function showCorrection(rec, entry, request) {
     const modal = $('modal-correction');
@@ -817,6 +912,30 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     button.textContent = request ? '再提出用リンク' : '差戻し';
     button.addEventListener('click', () => showCorrection(rec, entry, request));
     actions.append(button);
+  }
+
+  async function downloadRosterAttachment(value) {
+    const bytes = base64UrlDecode(value.data_b64u);
+    const actualHash = await sha256Hex(bytes);
+    if (actualHash !== value.sha256) {
+      throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
+    }
+    const safety = assessAttachmentSafety({
+      filename: value.name,
+      declaredMimeType: value.mime_type,
+      headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+    });
+    if (safety.risk === 'high') {
+      throw new Error(`高リスクファイルのため保存をブロックしました (${safety.reasons.join(', ')})`);
+    }
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safety.sanitizedFilename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`「${safety.sanitizedFilename}」を検証して保存しました`);
   }
 
   function renderEntries(rec, entries) {
@@ -966,6 +1085,14 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const actWrap = document.createElement('div');
       actWrap.className = 'btn-row';
       if (review) renderReview(review, tdMain, actWrap, rec);
+      if (entry.status !== 'removed' && editableReviewFields(rec, state.identity).length) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn small-btn';
+        button.textContent = '審査項目を編集';
+        button.addEventListener('click', () => showReviewFields(rec, entry));
+        actWrap.append(button);
+      }
 
       if (!rec.procedure) {
         const btnSupply = document.createElement('button');
@@ -1024,27 +1151,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         btnDl.title = 'SHA-256 と安全性を検証して保存';
         btnDl.addEventListener('click', async () => {
           try {
-            const bytes = base64UrlDecode(val.data_b64u);
-            const actualHash = await sha256Hex(bytes);
-            if (actualHash !== val.sha256) {
-              throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
-            }
-            const safety = assessAttachmentSafety({
-              filename: val.name,
-              declaredMimeType: val.mime_type,
-              headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
-            });
-            if (safety.risk === 'high') {
-              throw new Error(`高リスクファイルのため保存をブロックしました (${safety.reasons.join(', ')})`);
-            }
-            const blob = new Blob([bytes], { type: 'application/octet-stream' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = safety.sanitizedFilename;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            toast(`「${safety.sanitizedFilename}」を検証して保存しました`);
+            await downloadRosterAttachment(val);
           } catch (err) {
             toast(err.message || 'ファイルの保存に失敗しました', 'err');
           }

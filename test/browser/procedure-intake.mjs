@@ -161,7 +161,21 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
     const purpose = '入構研修の修了状況を確認するため';
-    const source = (await readFile(sample, 'utf8')).replace('applicant_guide:', `applicant_guide:\n  purpose: ${purpose}`);
+    const source = (await readFile(sample, 'utf8'))
+      .replace('applicant_guide:', `applicant_guide:\n  purpose: ${purpose}`)
+      .replace('label: 審査メモ', `label: 審査メモ
+    required: true
+  - id: called
+    label: 電話確認済み
+    type: boolean
+  - id: staff_document
+    label: 審査資料
+    type: file
+    accept: [text/plain]
+  - id: restricted_note
+    label: 限定審査メモ
+    sensitivity: restricted
+    allowed_roles: [review_supervisor]`);
     const upload = (markdown) => uploadControl.setInputFiles({
       name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown),
     });
@@ -267,6 +281,52 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const entries = owner.locator('#roster-entries-tbody');
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    assert.equal(await applicant.getByText('審査メモ', { exact: true }).count(), 0);
+    const editReview = page => page.locator('#roster-entries-tbody').getByRole('button', { name: '審査項目を編集' });
+    const dialog = page => page.locator('#modal-review-fields');
+    const memo = page => dialog(page).locator('#staff-review-staff_note');
+    await editReview(owner).click();
+    assert.equal(await dialog(owner).locator('#staff-review-restricted_note').count(), 0);
+    await dialog(owner).getByRole('button', { name: '審査項目を保存' }).click();
+    await dialog(owner).getByText('「審査メモ」を入力してください。').waitFor();
+    const privateMemo = '合成試験の内部審査メモ';
+    await memo(owner).fill(privateMemo);
+    await dialog(owner).locator('#staff-review-called').selectOption('false');
+    const staffFile = Buffer.from('合成試験用の審査資料');
+    await dialog(owner).locator('#staff-review-staff_document').setInputFiles({
+      name: 'review.txt', mimeType: 'text/plain', buffer: staffFile,
+    });
+    await dialog(owner).getByText(/準備完了/).waitFor();
+    await dialog(owner).getByRole('button', { name: '審査項目を保存' }).click();
+    await owner.locator('#toast').getByText('審査項目を保存しました').waitFor();
+    assert.equal(await entries.locator('select').first().inputValue(), 'pending');
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test passphrase');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    await editReview(owner).click();
+    assert.equal(await memo(owner).inputValue(), privateMemo);
+    assert.equal(await dialog(owner).locator('#staff-review-called').inputValue(), 'false');
+    await dialog(owner).getByRole('button', { name: '閉じる' }).click();
+    const backupPassphrase = 'local synthetic review backup';
+    const backup = await downloadBackup(owner, backupPassphrase);
+    await owner.locator('#modal-settings').press('Escape');
+    assert.doesNotMatch(await readFile(backup, 'utf8'), /合成試験の内部審査メモ/);
+    const restored = await openPage();
+    await restored.goto(origin + '/app/');
+    await restored.locator('.onboard-advanced summary').click();
+    await restored.locator('#onboard-vault-passphrase').fill(backupPassphrase);
+    await restored.locator('#input-onboard-import').setInputFiles(backup);
+    await restored.locator('#btn-mode-roster').click();
+    await restored.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    await editReview(restored).click();
+    assert.equal(await memo(restored).inputValue(), privateMemo);
+    const staffDownload = restored.waitForEvent('download');
+    await dialog(restored).getByRole('button', { name: /review.txt.*ダウンロード/ }).click();
+    assert.deepEqual(await readFile(await (await staffDownload).path()), staffFile);
+    assert.equal(await restored.locator('#roster-entries-tbody select').first().inputValue(), 'pending');
+    await restored.context().close();
     await owner.goto(origin + '/app/#');
     await owner.goto(origin + '/app/#procedure-template');
     await uploadControl.waitFor();
