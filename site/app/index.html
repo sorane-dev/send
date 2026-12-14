@@ -288,7 +288,7 @@
           <h3>Delegated AI Agents &amp; Credentials</h3>
           <div class="wallet-kv"><span>Active delegated agents</span><strong id="wallet-agent-count">0</strong></div>
           <div class="wallet-kv"><span>Pending HITL approvals</span><strong id="wallet-approval-count">0</strong></div>
-          <div class="wallet-kv"><span>OID4VP / SD-JWT VC</span><strong id="wallet-oid4vp-status">Ready (Protocol Profile D)</strong></div>
+          <div class="wallet-kv"><span>OID4VP / mdoc</span><strong id="wallet-oid4vp-status">検証には IACA の指定が必要です</strong></div>
           <div class="btn-row mt-sm">
             <button type="button" id="btn-wallet-open-agents" class="btn small-btn">Manage Agents &amp; Approvals</button>
           </div>
@@ -566,6 +566,7 @@
                 <p id="roster-qr-caption" class="small muted">スマホの標準カメラで読み取って回答できます</p>
               </div>
               <div class="roster-invite-meta">
+                <p id="roster-link-status" class="small" role="status" hidden></p>
                 <p class="small" hidden>主催者確認コード <strong id="roster-organizer-code"></strong>。招待とあわせて申請者に案内してください。</p>
                 <label class="small muted" for="roster-invite-url">回答用 URL（メールやチャットでそのまま共有できます）</label>
                 <div class="copy-row">
@@ -767,8 +768,8 @@
       <div class="field">
         <label>提示元</label>
         <div class="btn-row">
-          <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット</button>
-          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">📱 スマホのマイナンバーカード (DC API)</button>
+          <button type="button" id="btn-disc-src-local" class="btn primary small-btn">端末内ウォレット（自己申告）</button>
+          <button type="button" id="btn-disc-src-dcapi" class="btn small-btn">OS ウォレット (DC API)</button>
         </div>
       </div>
       <div id="disclosure-local-body">
@@ -799,11 +800,10 @@
         <button type="button" class="icon-btn close-modal" data-close="modal-oid4vp-request" aria-label="Close">✕</button>
       </header>
       <p class="small muted" id="oid4vp-request-peer"></p>
-      <p class="muted small">相手に求める項目を選んでリクエストを送ります。相手は自分の端末で内容を確認したうえで選択的開示します。</p>
+      <p class="muted small">Web 版では個人番号を除く項目を依頼できます。端末内ウォレットからの回答は自己申告です。</p>
       <div class="field">
         <label>プリセット</label>
         <div class="btn-row">
-          <button type="button" id="preset-req-mynumber" class="btn small-btn">マイナンバー提出</button>
           <button type="button" id="preset-req-id-basic" class="btn small-btn">本人確認のみ（基本3情報）</button>
           <button type="button" id="preset-req-mdl" class="btn small-btn">mDL</button>
           <button type="button" id="preset-req-pid" class="btn small-btn">EU PID</button>
@@ -824,26 +824,14 @@
             <input type="checkbox" class="req-claim-cb" data-req-claim="address" checked>
             <span>住所</span>
           </label>
-          <label class="req-claim-chip sensitive">
-            <input type="checkbox" class="req-claim-cb" data-req-claim="individual_number" checked>
-            <span>⚠ 個人番号（12桁）</span>
-          </label>
         </div>
       </div>
-      <div id="req-statutory-wrap" class="sensitive-box">
-        <div class="field">
-          <label for="req-law-name">根拠法令（個人番号要求時は必須）</label>
-          <input id="req-law-name" type="text" value="行政手続における特定の個人を識別するための番号の利用等に関する法律">
-        </div>
-        <div class="field">
-          <label for="req-provision">根拠条項</label>
-          <input id="req-provision" type="text" value="第14条第1項">
-        </div>
-        <div class="field">
-          <label for="req-purpose">法定利用目的</label>
-          <input id="req-purpose" type="text" value="法定調書・社会保険手続き">
-        </div>
+      <div class="field">
+        <label for="req-iaca-root">mdoc 検証用の IACA ルート証明書（任意・DER）</label>
+        <input type="file" id="req-iaca-root" accept=".der,.cer">
+        <p class="muted small">信頼できる発行元から別途入手した試験用証明書を指定すると、10分間有効な署名付き要求を送ります。未指定の場合は応答の署名を検証しません。</p>
       </div>
+      <p id="req-error" class="small" role="alert"></p>
       <details class="dev-details mt-xs" id="req-advanced-details">
         <summary>詳細設定（OID4VP: docType / namespace / 要求項目）</summary>
         <div class="field">
@@ -856,11 +844,11 @@
         </div>
         <div class="field">
           <label for="req-claims">要求項目（カンマ区切り）</label>
-          <input id="req-claims" type="text" value="name, date_of_birth, address, individual_number" required>
+          <input id="req-claims" type="text" value="name, date_of_birth, address" required>
         </div>
       </details>
       <div class="modal-actions">
-        <button type="submit" class="btn primary full">リクエストを送信</button>
+        <button id="btn-send-oid4vp" type="submit" class="btn primary full">リクエストを送信</button>
       </div>
     </form>
   </dialog>
@@ -884,6 +872,32 @@
       <button type="button" id="btn-new-action-chat" class="btn">トークを始める</button>
       <button type="button" id="btn-new-action-event" class="btn primary">イベント・受付を作る</button>
     </div>
+  </dialog>
+
+  <dialog id="modal-correction" class="modal" aria-labelledby="correction-title">
+    <form id="form-correction" class="modal-card">
+      <header class="modal-head">
+        <h2 id="correction-title">回答の差戻し</h2>
+        <button type="button" class="icon-btn close-modal" data-close="modal-correction" aria-label="閉じる">✕</button>
+      </header>
+      <p id="correction-entry" class="small"></p>
+      <div class="field">
+        <label for="correction-reason">差戻し理由（審査履歴に保存）</label>
+        <textarea id="correction-reason" rows="3" required maxlength="500"></textarea>
+      </div>
+      <p class="muted small">回答を保留にして、再提出用のリンクを作ります。理由とリンクは自動送信されません。相手を確認してから個別にお知らせください。</p>
+      <div id="correction-share" hidden>
+        <div class="field">
+          <label for="correction-url">再提出用リンク（元の回答リンクと同じ有効期限）</label>
+          <input type="text" id="correction-url" readonly>
+        </div>
+        <button type="button" id="btn-copy-correction" class="btn full">リンクをコピー</button>
+      </div>
+      <div class="small" id="correction-status" role="status"></div>
+      <div class="modal-actions">
+        <button type="submit" id="btn-save-correction" class="btn primary full">差戻しを記録</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- Modal: New Chat -->
@@ -947,16 +961,17 @@
       </div>
 
       <div class="setting-block">
-        <h3>パスキーで鍵を保護・他端末へ同期</h3>
+        <h3>この端末でのパスキー保護</h3>
         <p id="passkey-hint" class="muted small"></p>
         <div class="btn-row">
           <button type="button" id="btn-passkey-protect" class="btn primary">パスキーで保護する</button>
-          <button type="button" id="btn-passkey-restore" class="btn">パスキーから復元</button>
+          <button type="button" id="btn-passkey-restore" class="btn">ロックを解除</button>
         </div>
       </div>
 
       <div class="setting-block">
-        <h3>バックアップファイル（パスキー非対応端末向け）</h3>
+        <h3>バックアップと端末の移行</h3>
+        <p class="muted small">鍵・連絡先・トーク・保留中の承認・受付台帳（回答と審査履歴を含む）・テンプレートを暗号化して保存します。別に保管しているウォレットのカードと、リレー上の添付ファイル本体は含みません。</p>
         <div class="field">
           <input id="settings-passphrase" type="password" placeholder="バックアップ用パスフレーズ">
         </div>

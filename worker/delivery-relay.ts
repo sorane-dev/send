@@ -1516,7 +1516,7 @@ export async function dispatchDeliveryRelay(
     if (request.method === 'GET') {
       const published = await forms.get(target.owner, target.digest, nowMs);
       if (!published) return jsonResponse({ error: 'not_found' }, 404);
-      return jsonResponse({ did: published.did, token: published.token });
+      return jsonResponse({ did: published.did, token: published.token, expires_at: published.expiresAt });
     }
 
     const auth = await verifyKeyChallenge(request, store, nowMs, sessionStore);

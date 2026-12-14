@@ -5,6 +5,19 @@ export const ONLINE_FORM_API = '/api/delivery/v1/forms/';
 export const ONLINE_FORM_PAGE = '/app/form/';
 export const ONLINE_FORM_TOKEN_MAX_BYTES = 64 * 1024;
 
+// An opaque reference to a signed review event. It never authorizes a change.
+export function isCorrectionRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^rev_[A-Za-z0-9_-]{16}$/.test(value);
+}
+
+export function parseOnlineFormFragment(fragment: string) {
+  const parts = fragment.split('~');
+  const [id, correctionRequestId] = parts;
+  if (!id || !parseOnlineFormId(id) || parts.length > 2
+    || (parts.length === 2 && !isCorrectionRequestId(correctionRequestId))) return null;
+  return { id, correctionRequestId };
+}
+
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }

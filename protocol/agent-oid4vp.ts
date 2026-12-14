@@ -133,6 +133,7 @@ export async function signOid4vpRequestJwt(params: {
   nonce: string;
   dcqlQueryJson: string;
   ephemeralPublicJwk: JsonWebKey;
+  expectedOrigin?: string;
   statutoryBasis?: StatutoryBasis;
   iatSec?: number;
   expSec: number;
@@ -152,9 +153,11 @@ export async function signOid4vpRequestJwt(params: {
     nonce: params.nonce,
     response_type: 'vp_token',
     response_mode: 'dc_api.jwt',
+    ...(params.expectedOrigin ? { expected_origins: [params.expectedOrigin] } : {}),
     dcql_query: dcqlVal,
     client_metadata: {
       jwks: { keys: [params.ephemeralPublicJwk] },
+      ...(params.expectedOrigin ? { encrypted_response_enc_values_supported: ['A256GCM', 'A128GCM'] } : {}),
     },
     iat: params.iatSec ?? Math.floor(Date.now() / 1000),
     exp: params.expSec,

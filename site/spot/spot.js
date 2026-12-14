@@ -3,7 +3,8 @@ import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
   prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
 } from '../app/protocol/spot-intake.js';
-import { loadOnlineForm, ONLINE_FORM_PAGE, parseOnlineFormId } from '../app/protocol/online-form.js';
+import { loadOnlineForm, ONLINE_FORM_PAGE } from '../app/protocol/online-form.js';
+import { parseOnlineFormFragment } from '../app/protocol/online-form-link.js';
 import { DEFAULT_PUBLIC_RELAY_URL, formatSendUri } from '../app/protocol/findability.js';
 import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
@@ -22,8 +23,11 @@ const responseForm = element('response-form');
 const qrPanel = element('qr-panel');
 const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 const online = location.pathname === ONLINE_FORM_PAGE;
-const onlineId = online ? location.hash.slice(1) : '';
-const readIntakeState = (change) => spotState(db, change, online ? onlineId : 'active');
+const fragment = online ? location.hash.slice(1) : '';
+const onlineLink = online ? parseOnlineFormFragment(fragment) : null;
+// Each correction has an independent retry queue, even on the original browser.
+const readIntakeState = (change) => spotState(db, change, online ? fragment : 'active');
+if (online) window.addEventListener('hashchange', () => location.reload());
 let db;
 let state;
 let actionInProgress = false;
@@ -198,6 +202,7 @@ function render() {
   const guided = editing && !reviewed && Boolean(form.procedure);
   const chat = guided && inputMode === 'chat';
   element('form-title').textContent = form.title;
+  element('resubmission-note').hidden = !onlineLink?.correctionRequestId;
   element('applicant-guidance').hidden = !guided;
   element('input-modes').hidden = !guided;
   element('procedure-draft-note').hidden = !guided;
@@ -433,7 +438,9 @@ if (location.hash.startsWith('#invite=')) {
 
 async function encryptAndSend(answers, invitation = state.invitation) {
   const pending = isV2Form(state.openForm)
-    ? (await prepareSpotResponseV2(state.openForm, answers.values, answers.options)).envelope
+    ? (await prepareSpotResponseV2(state.openForm, answers.values, {
+      ...answers.options, correctionRequestId: onlineLink?.correctionRequestId,
+    })).envelope
     : await prepareSpotResponse(state.openForm, answers);
   state = await readIntakeState((current) => {
     if (current?.invitation !== invitation || current.pending || current.sent) {
@@ -559,7 +566,7 @@ element('retry').addEventListener('click', retry);
 window.addEventListener('online', retry);
 
 async function initialize() {
-  if (online && !parseOnlineFormId(onlineId)) {
+  if (online && !onlineLink) {
     status.textContent = '依頼者から受け取った回答リンクを開いてください。';
     return;
   }
@@ -573,9 +580,9 @@ async function initialize() {
 
   if (online && !state?.pending && !state?.sent) {
     try {
-      const openForm = await loadOnlineForm(`${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`, onlineId, relayFetch);
+      const openForm = await loadOnlineForm(`${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`, onlineLink.id, relayFetch);
       state = await readIntakeState((current) => current ?? {
-        invitation: onlineId, openForm, pending: null, sent: false,
+        invitation: fragment, openForm, pending: null, sent: false,
       });
     } catch (error) {
       status.textContent = error.message;

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { extname } from 'node:path';
+import { extname, join } from 'node:path';
+import { generateTestIacaAndDsCerts, presentTestMdoc } from '../fixtures/mdoc.mjs';
 import { test } from 'node:test';
 import { chromium, webkit } from 'playwright-core';
 import { createMemoryBlobStore, createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
-import { createMemoryOnlineFormStore } from '../../worker/online-forms.js';
+import { createMemoryOnlineFormStore, ONLINE_FORM_TTL_MS } from '../../worker/online-forms.js';
 
 const publicOrigin = 'https://send.sorane.dev';
 const dist = new URL('../../dist/', import.meta.url);
@@ -17,7 +19,7 @@ const types = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm',
 };
 
-async function procedureBrowser(t, { firstSubmissionFault } = {}) {
+async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormReadFault } = {}) {
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const onlineForms = createMemoryOnlineFormStore();
@@ -28,6 +30,10 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
     try {
       const { pathname } = new URL(request.url, publicOrigin);
       if (pathname.startsWith('/api/delivery/v1/')) {
+        if (request.method === 'GET' && pathname.startsWith('/api/delivery/v1/forms/') && onlineFormReadFault?.()) {
+          response.writeHead(503).end();
+          return;
+        }
         const chunks = [];
         for await (const chunk of request) chunks.push(chunk);
         const body = chunks.length ? Buffer.concat(chunks) : undefined;
@@ -41,7 +47,7 @@ async function procedureBrowser(t, { firstSubmissionFault } = {}) {
         const relayRequest = new Request(new URL(request.url, publicOrigin), {
           method: request.method, headers: request.headers, body,
         });
-        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore, onlineForms });
+        const result = await dispatchDeliveryRelay(relayRequest, store, { blobStore, onlineForms, nowMs });
         if (firstSubmission && firstSubmissionFault === 'after-commit' && result.ok) {
           await result.body?.cancel();
           response.writeHead(503).end();
@@ -146,7 +152,6 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await owner.locator('.onboard-advanced summary').click();
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
     await owner.locator('#btn-start').click();
-    await owner.locator('#btn-roster-templates').click();
     const uploadControl = owner.locator('#procedure-file');
     await uploadControl.waitFor();
     const purpose = '入構研修の修了状況を確認するため';
@@ -256,8 +261,9 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const entries = owner.locator('#roster-entries-tbody');
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
-    await owner.locator('#btn-roster-back').click();
-    await owner.locator('#btn-roster-templates').click();
+    await owner.goto(origin + '/app/#');
+    await owner.goto(origin + '/app/#procedure-template');
+    await uploadControl.waitFor();
     await upload(source);
     await preview.waitFor();
     assert.equal(await owner.locator('#btn-procedure-install').isVisible(), false);
@@ -310,6 +316,45 @@ test('the header tabs stay on one row and the guide opens as a Home thread', { t
       await owner.locator('#btn-guide-thread').waitFor();
       await owner.close();
     }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('the organizer can check a link expiry and renew the same URL after it expires', { timeout: 90_000 }, async (t) => {
+  let now = Date.now();
+  let readFault = true;
+  const { browser, enroll, pageErrors } = await procedureBrowser(t, {
+    nowMs: () => now, onlineFormReadFault: () => readFault,
+  });
+  try {
+    const owner = await enroll('試験 主催者', '/app/', mobile);
+    await prepareEvent(owner, '勉強会の参加登録', '有効期限の試験', { fromTalk: true });
+    const link = await publishEvent(owner);
+    const status = owner.locator('#roster-link-status');
+    await status.getByText('リンクの有効期限を確認できません。', { exact: true }).waitFor();
+
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#chat-event-list').getByText('有効期限の試験', { exact: true }).click();
+    readFault = false;
+    const openShare = () => owner.locator('#btn-roster-share-panel').click();
+    await openShare();
+    await status.getByText('リンク有効期限', { exact: false }).waitFor();
+    const originalExpiry = await status.textContent();
+    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
+
+    now += ONLINE_FORM_TTL_MS;
+    await owner.clock.setFixedTime(now);
+    await owner.locator('#btn-roster-back-responses').click();
+    await openShare();
+    await status.getByText('リンクの有効期限が切れています。', { exact: true }).waitFor();
+    await owner.locator('#btn-roster-renew-link').click();
+    await status.getByText('リンク有効期限', { exact: false }).waitFor();
+    assert.notEqual(await status.textContent(), originalExpiry);
+    assert.equal(await owner.locator('#link-roster-spot-open').getAttribute('href'), link);
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();
@@ -387,7 +432,8 @@ test('an organizer can resume a draft and manage two events from one template in
 test('registration samples accept name-only responses and omit optional phone numbers from CSV', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openPage, openForm, pageErrors, submissions } = await procedureBrowser(t);
   try {
-    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    const owner = await enroll('試験 受付');
+    await owner.locator('#btn-mode-roster').click();
     const applicant = await openPage(mobile);
     for (const [sampleId, title] of [
       ['study-session', '勉強会の参加登録'],
@@ -440,7 +486,8 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     firstSubmissionFault: 'after-commit',
   });
   try {
-    const owner = await enroll('試験 人事', '/app/#procedure-template');
+    const owner = await enroll('試験 人事');
+    await owner.locator('#btn-mode-roster').click();
     await prepareEvent(owner, '入社時届出', '試験 入社時届出');
     const link = await publishEvent(owner);
     await owner.locator('#btn-roster-back-responses').click();
@@ -495,7 +542,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await owner.locator('#btn-roster-back-responses').click();
     assert.equal(await records.locator('select').first().inputValue(), 'pending');
     await records.locator('select').first().selectOption({ label: '審査済み' });
-    await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
+    await owner.locator('#toast').getByText('ステータスを「審査済み」に更新しました').waitFor();
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
@@ -505,10 +552,11 @@ test('employee onboarding accepts and reviews structured commute details', { tim
   }
 });
 
-test('a document submission form accepts PDFs and supports ordinary file transfer', { timeout: 90_000 }, async (t) => {
+test('a document submission form accepts a corrected PDF after explicit review and supports ordinary file transfer', { timeout: 120_000 }, async (t) => {
   const { browser, enroll, openForm, pageErrors, submissions, blobUploads } = await procedureBrowser(t);
   try {
-    const owner = await enroll('試験 受付', '/app/#procedure-template');
+    const owner = await enroll('試験 受付');
+    await owner.locator('#btn-mode-roster').click();
     await owner.locator('.roster-tools summary').filter({ hasText: 'その他の作成方法' }).click();
     await owner.locator('#btn-roster-builder').click();
     await owner.locator('#btn-builder-preset-submission').click();
@@ -519,6 +567,7 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await owner.reload();
     await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
     await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
     await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
     await owner.locator('#btn-roster-share-panel').click();
     assert.equal(await invite.getAttribute('href'), href);
@@ -544,8 +593,22 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await records.getByRole('button', { name: 'document.pdf', exact: false }).click();
     assert.deepEqual(await readFile(await (await pdfDownload).path()), pdf);
 
+    await records.getByRole('button', { name: '差戻し', exact: true }).click();
+    const correction = owner.locator('#modal-correction');
+    const reason = '2ページ目も含めてください。';
+    await correction.locator('#correction-reason').fill(reason);
+    await correction.locator('#btn-save-correction').click();
+    await correction.locator('#correction-url').waitFor();
+    const formLink = await correction.locator('#correction-url').inputValue();
+    assert.equal(formLink.split('~')[0], new URL(href, owner.url()).href);
+    assert.match(formLink.split('~')[1], /^rev_[A-Za-z0-9_-]{16}$/);
+    assert.equal(submissions.length, 1, 'the request is not automatically sent to a self-asserted address');
+    await correction.getByRole('button', { name: '閉じる' }).click();
+    assert.equal(await records.locator('select').inputValue(), 'temporarily_away');
+    await records.getByRole('button', { name: '再提出用リンク' }).click();
+    assert.equal(await correction.locator('#correction-url').inputValue(), formLink);
+    await correction.getByRole('button', { name: '閉じる' }).click();
     await records.getByRole('button', { name: '補正・連絡', exact: false }).click();
-    const formLink = new URL(href, owner.url()).href;
     await owner.locator('#composer-input').fill(formLink);
     await owner.locator('#btn-send').click();
     await owner.locator('#messages .msg.out').getByRole('link', { name: 'フォームに回答' }).waitFor();
@@ -562,6 +625,23 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     const formCard = inbox.locator('#messages .msg.in').getByRole('link', { name: 'フォームに回答' });
     await formCard.waitFor();
     assert.equal(await formCard.getAttribute('href'), formLink);
+
+    const revised = await openForm(inbox, formLink);
+    await revised.locator('#resubmission-note').waitFor();
+    assert.equal(await revised.locator('#answer-q_1').inputValue(), '');
+    await revised.locator('#answer-q_1').fill('試験 太郎');
+    await revised.locator('#answer-q_2').selectOption('再提出');
+    const newPdf = Buffer.from('%PDF-1.7\n% second submission\n%%EOF\n');
+    await revised.locator('#answer-q_3').setInputFiles({
+      name: 'revised.pdf', mimeType: 'application/pdf', buffer: newPdf,
+    });
+    await revised.getByText('暗号化送信の準備完了', { exact: false }).waitFor();
+    await revised.locator('#response-next').click();
+    await revised.locator('#review-approve').click();
+    await revised.locator('#queue-title').getByText('送信済み').waitFor();
+    assert.ok(!submissions.at(-1).includes(Buffer.from(formLink.split('~')[1])));
+    await spot.reload();
+    await spot.locator('#queue-title').getByText('送信済み').waitFor();
 
     // The DOM download fallback is used when a native Save As picker is unavailable.
     await owner.evaluate(() => {
@@ -595,13 +675,232 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     assert.ok(blobUploads[0].byteLength > 1024 * 1024);
     await owner.locator('#btn-mode-roster').click();
     await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
-    await records.locator('select').first().selectOption({ label: '審査済み' });
-    await owner.locator('#toast').getByText('ステータスを active に更新しました').waitFor();
-    assert.equal(await records.locator('select').first().inputValue(), 'active');
+    const original = records.locator('tr').filter({ hasText: 'document.pdf' });
+    const candidate = records.locator('tr').filter({ hasText: 'revised.pdf' });
+    await candidate.getByText('再提出候補', { exact: false }).waitFor();
+    assert.equal(await candidate.locator('select').inputValue(), 'pending');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    await candidate.locator('select').selectOption({ label: '審査済み' });
+    await owner.locator('#toast').getByText('ステータスを「審査済み」に更新しました').waitFor();
+    owner.once('dialog', (dialog) => dialog.dismiss());
+    await candidate.locator('select').selectOption('checked_out');
+    assert.equal(await candidate.locator('select').inputValue(), 'active');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    await owner.evaluate(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key === 'sorane_send_wrapped_vault_v1') {
+          Storage.prototype.setItem = setItem;
+          throw new Error('Test storage full');
+        }
+        return setItem.call(this, key, value);
+      };
+    });
+    owner.once('dialog', (dialog) => dialog.accept());
+    await candidate.locator('select').selectOption('checked_out');
+    await owner.locator('#toast').getByText('Test storage full').waitFor();
+    assert.equal(await candidate.locator('select').inputValue(), 'active');
+    assert.equal(await original.locator('select').inputValue(), 'temporarily_away');
+    owner.once('dialog', (dialog) => dialog.accept());
+    await candidate.locator('select').selectOption('checked_out');
+    await candidate.getByText('再提出を受理済み', { exact: true }).waitFor();
+    assert.equal(await original.count(), 0);
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('事前情報・書類提出フォーム', { exact: true }).click();
+    assert.equal(await candidate.locator('select').inputValue(), 'checked_out');
+    await candidate.locator('.review-history summary').click();
+    await candidate.locator('.review-history').getByText('受理・手続き完了', { exact: false }).waitFor();
+    const correctedDownload = owner.waitForEvent('download');
+    await candidate.getByRole('button', { name: /revised.pdf/ }).click();
+    assert.deepEqual(await readFile(await (await correctedDownload).path()), newPdf);
+    await owner.locator('#btn-roster-settings-panel').click();
+    const downloadingCsv = owner.waitForEvent('download');
+    await owner.locator('#btn-roster-export-csv').click();
+    const csv = await readFile(await (await downloadingCsv).path(), 'utf8');
+    assert.match(csv, /revised\.pdf/);
+    assert.doesNotMatch(csv, /document\.pdf|2ページ目|rev_/);
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#roster-filters summary').click();
+    await owner.locator('#roster-filter-status').selectOption('removed');
+    await original.locator('.review-history summary').click();
+    await original.locator('.review-history').getByText(reason, { exact: false }).waitFor();
+    await original.locator('.review-history').getByText('再提出を受理して差し替え', { exact: false }).waitFor();
     assert.deepEqual(pageErrors, []);
   } catch (error) {
     if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
     throw error;
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a signed chat request verifies a synthetic OS wallet mdoc after the verifier reloads', { timeout: 90_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'send-pwa-mdoc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pki = generateTestIacaAndDsCerts(dir);
+  const { browser, enroll, origin, pageErrors, submissions } = await procedureBrowser(t);
+  try {
+    const verifier = await enroll('検証担当');
+    const holder = await enroll('試験利用者');
+    let presentations = 0;
+    await holder.exposeFunction('presentTestMdoc', async (jwt) => {
+      presentations++;
+      return presentTestMdoc(jwt, origin, pki, { family_name: 'Synthetic', given_name: 'Test', birth_date: '1999-01-02' });
+    });
+    await holder.evaluate(() => {
+      window.DigitalCredential ??= class {};
+      Object.defineProperty(navigator, 'credentials', { value: {
+        get: ({ digital }) => window.presentTestMdoc(digital.requests[0].data.request),
+      } });
+    });
+    await holder.locator('#btn-home-invite').click();
+    await holder.locator('#modal-invite-contact').waitFor();
+    const link = await holder.locator('#invite-contact-url').inputValue();
+    await holder.locator('#modal-invite-contact .close-modal').click();
+    await verifier.bringToFront();
+    await verifier.locator('#btn-home-invite').click();
+    await verifier.locator('#modal-invite-contact .close-modal').click();
+    await verifier.locator('#btn-home-request-id').click();
+    // The fixture uses HTTP loopback. Paste the embedded Send URI.
+    await verifier.locator('#new-peer-query').fill(new URLSearchParams(new URL(link).hash.slice(1)).get('contact'));
+    await verifier.locator('#btn-confirm-new-chat').click();
+    await verifier.locator('#btn-open-oid4vp-req').click();
+    await verifier.locator('#preset-req-mdl').click();
+    await verifier.locator('#req-iaca-root').setInputFiles({
+      name: 'test.der', mimeType: 'application/octet-stream', buffer: Buffer.from(pki.rootCertDer),
+    });
+    await verifier.locator('#btn-send-oid4vp').click();
+    await verifier.locator('#messages .msg.out .cred-bubble-card').getByText('署名検証あり', { exact: false }).waitFor();
+    assert.equal(submissions.length, 1);
+    await verifier.reload();
+    await verifier.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await verifier.locator('#btn-onboard-passkey').click();
+    await verifier.locator('#chat-list .chat-item:not(.system-item)').first().click();
+    await holder.bringToFront();
+    await holder.locator('#btn-home-sync').click();
+    await holder.locator('#chat-list .chat-item:not(.system-item)').first().click();
+    await holder.getByRole('button', { name: 'ウォレットから選択して提示' }).click();
+    await holder.locator('#disclosure-peer-summary').getByText('署名を確認済み', { exact: false }).waitFor();
+    assert.equal(await holder.locator('#btn-disc-src-local').isDisabled(), true);
+    assert.equal(presentations, 0);
+    await holder.locator('#btn-submit-disclosure').click();
+    await holder.locator('#messages .msg.out').waitFor();
+    assert.equal(presentations, 1);
+    assert.equal(submissions.length, 2);
+    await verifier.bringToFront();
+    await verifier.locator('#btn-sync-inbox').click();
+    const reply = verifier.locator('#messages .msg.in .cred-bubble-card');
+    await reply.getByText('mdoc の発行者署名と端末署名を検証済み').waitFor();
+    assert.match(await reply.textContent(), /Synthetic/);
+    assert.deepEqual(pageErrors, []);
+  } catch (error) {
+    if (pageErrors.length) t.diagnostic(pageErrors.join('\n'));
+    throw error;
+  } finally {
+    await browser.close();
+  }
+});
+
+async function openAnotherTab(owner, origin) {
+  const tab = await owner.context().newPage();
+  tab.setDefaultTimeout(12_000);
+  await tab.goto(origin + '/app/');
+  await tab.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+  await tab.locator('#btn-onboard-passkey').click();
+  await tab.locator('#app-shell').waitFor();
+  return tab;
+}
+
+async function submitRegistration(applicant, href, openForm) {
+  const form = await openForm(applicant, href);
+  await form.locator('#answer-full_name').fill('試験 参加者');
+  await form.locator('#response-next').click();
+  await form.locator('#review-approve').click();
+  await form.locator('#queue-title').getByText('送信済み').waitFor();
+  await form.close();
+}
+
+test('continuity: polling before collection preserves the answer in the correct roster', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openPage, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    await prepareEvent(owner, '勉強会の参加登録', '受付 A', { fromTalk: true });
+    const href = await publishEvent(owner);
+    await owner.locator('#btn-mode-chat').click();
+    await submitRegistration(await openPage(mobile), href, openForm);
+    await owner.bringToFront();
+    // The home count must change before opening the roster triggers manual collection.
+    await owner.locator('#chat-event-list').getByText(/回答 1 件/).waitFor({ timeout: 25_000 });
+    await owner.locator('#chat-event-list').getByText('受付 A', { exact: true }).click();
+    await owner.waitForFunction(() => !document.querySelector('#btn-roster-collect-online').disabled);
+    const entries = owner.locator('#roster-entries-tbody');
+    assert.deepEqual(pageErrors, []);
+    assert.equal(await entries.getByText('試験 参加者', { exact: true }).count(), 1, 'The original response should appear exactly once after polling');
+    assert.doesNotMatch(await owner.locator('#chat-list').textContent(), /general_values|roster_id/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('continuity: an empty inbox sync in an older tab preserves an already saved draft', { timeout: 90_000 }, async (t) => {
+  const { browser, origin, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    const older = await openAnotherTab(owner, origin);
+    await owner.bringToFront();
+    await prepareEvent(owner, '勉強会の参加登録', '試験下書き', { fromTalk: true });
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#btn-event-save-draft').click();
+    await owner.locator('#roster-event-status').getByText('下書き', { exact: false }).waitFor();
+    const check = await openAnotherTab(owner, origin);
+    assert.match(await check.locator('#chat-event-list').textContent(), /試験下書き/);
+    await check.close();
+    await older.bringToFront();
+    await older.locator('#btn-home-sync').click();
+    await older.locator('#toast').getByText('No new messages').waitFor();
+    await prepareEvent(older, '勉強会の参加登録', '旧タブの変更', { fromTalk: true });
+    await older.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await older.locator('#btn-event-save-draft').click();
+    await older.locator('#event-review-error').getByText(/別のタブでデータが更新されました/).waitFor();
+    const reopened = await openAnotherTab(owner, origin);
+    assert.deepEqual(pageErrors, []);
+    assert.match(await reopened.locator('#chat-event-list').textContent(), /試験下書き/);
+    assert.doesNotMatch(await reopened.locator('#chat-event-list').textContent(), /旧タブの変更/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('continuity: a backup restores the event and collected answer along with the account', { timeout: 90_000 }, async (t) => {
+  const { browser, origin, enroll, openPage, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    await prepareEvent(owner, '勉強会の参加登録', '復元テスト', { fromTalk: true });
+    const href = await publishEvent(owner);
+    await owner.locator('#btn-roster-back-responses').click();
+    await submitRegistration(await openPage(mobile), href, openForm);
+    await owner.locator('#btn-roster-collect-online').click();
+    await owner.locator('#roster-entries-tbody').getByText('試験 参加者', { exact: true }).waitFor();
+    const event = await owner.locator('#chat-event-list').textContent();
+    assert.match(event, /復元テスト.*回答 1 件/);
+    const passphrase = 'synthetic test backup phrase';
+    await owner.locator('#btn-open-settings').click();
+    await owner.locator('#settings-passphrase').fill(passphrase);
+    const download = owner.waitForEvent('download');
+    await owner.locator('#btn-export-backup').click();
+    const file = await (await download).path();
+    const restored = await openPage();
+    await restored.goto(origin + '/app/');
+    await restored.locator('.onboard-advanced summary').click();
+    await restored.locator('#onboard-vault-passphrase').fill(passphrase);
+    await restored.locator('#input-onboard-import').setInputFiles(file);
+    await restored.locator('#app-shell').waitFor();
+    assert.deepEqual(pageErrors, []);
+    assert.equal(await restored.locator('#settings-keyhash').inputValue(), await owner.locator('#settings-keyhash').inputValue());
+    assert.equal(await restored.locator('#chat-event-list').textContent(), event);
   } finally {
     await browser.close();
   }

@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v24`;
+const CACHE_NAME = `${CACHE_PREFIX}v28`;
 const ASSETS = [
   './',
   './index.html',
@@ -33,6 +33,7 @@ const ASSETS = [
   './protocol/alias-resolver.js',
   './protocol/alias-vault.js',
   './protocol/base64url.js',
+  './protocol/chat-oid4vp.js',
   './protocol/cose-envelope.js',
   './protocol/crypto-agility.js',
   './protocol/crypto-primitives-pure.js',

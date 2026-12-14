@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { base64UrlDecode, base64UrlEncode, sha256Hex, toArrayBuffer } from './cose-envelope.js';
+import { isCorrectionRequestId } from './online-form-link.js';
 import {
   collectInboxFromRelays, deliverEnvelopeToRelays, validateSafeHttpsUrl, type FetchLike,
 } from './delivery-client.js';
@@ -7,7 +8,7 @@ import {
   didJwkFromPublicJwk, generateSigningKeyPair, keyHashFromDid, openDeliveryEnvelope,
   publicJwkFromDidJwk, sealDeliveryEnvelope, signCoseSign1, verifyCoseSign1, verifySignedManifest,
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
-  type EndpointManifest,
+  type EndpointManifest, type OpenedDeliveryEnvelope,
 } from './delivery-envelope.js';
 import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance, type ProcedureInputHint } from './procedure-guidance.js';
 import {
@@ -23,7 +24,7 @@ const RESPONSE_QR_PREFIX = 'SPOT1:';
 const BASE45 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
 const MAX_ALPHANUMERIC_QR_LENGTH = 4296;
 const INVITE_SCHEMA = 'sorane.spot.form.v1';
-const CONTENT_TYPE = 'application/vnd.sorane.spot-v1+json';
+export const SPOT_RESPONSE_CONTENT_TYPE = 'application/vnd.sorane.spot-v1+json';
 // QR Code Model 2, version 40, level L, byte mode. All published tokens are ASCII.
 export const SPOT_QR_MAX_BYTES = 2953;
 const MAX_ANSWER_BYTES = 2048;
@@ -174,7 +175,7 @@ export async function prepareSpotResponse({ form, manifest }: OpenSpotForm, valu
     senderPublicJwk: sender.publicJwk,
     recipientManifest: manifest,
     docId: base64UrlEncode(crypto.getRandomValues(new Uint8Array(16))),
-    contentType: CONTENT_TYPE,
+    contentType: SPOT_RESPONSE_CONTENT_TYPE,
     payload: {
       form_sha256: await formDigest(form),
       submitted_at: Math.floor(Date.now() / 1000), answers,
@@ -260,7 +261,7 @@ export async function collectSpotRoster(
       });
       const payload = object(opened.payload);
       const submittedAt = payload.submitted_at;
-      if (opened.contentType !== CONTENT_TYPE || payload.form_sha256 !== digest
+      if (opened.contentType !== SPOT_RESPONSE_CONTENT_TYPE || payload.form_sha256 !== digest
           || typeof submittedAt !== 'number' || !Number.isSafeInteger(submittedAt) || submittedAt <= 0
           || (relayId !== undefined && opened.envelopeId !== relayId)) {
         throw new Error('Spot response does not match this form');
@@ -302,7 +303,7 @@ export function formatSpotRosterCsv(form: SpotForm, rows: readonly SpotRosterRow
 const INVITE_REF_PREFIX = 'sorane-spot-ref:';
 const INVITE_V2_SCHEMA = 'sorane.spot.form.v2';
 const INVITE_REF_V2_SCHEMA = 'sorane.spot.ref.v2';
-const CONTENT_TYPE_V2 = 'application/vnd.sorane.spot-v2+json';
+export const SPOT_RESPONSE_CONTENT_TYPE_V2 = 'application/vnd.sorane.spot-v2+json';
 export const SPOT_V2_MAX_FIELDS = 24;
 const MAX_V2_ANSWER_BYTES = 8192;
 
@@ -357,6 +358,7 @@ export interface OpenSpotFormV2 {
 }
 
 export interface SpotResponseV2Options {
+  correctionRequestId?: string;
   replyTarget?: ReplyTarget;
   householdId?: string;
   proxyBy?: ProxyRegistrationMeta;
@@ -365,6 +367,7 @@ export interface SpotResponseV2Options {
 }
 
 export interface SpotRosterRowV2 {
+  correctionRequestId?: string;
   envelopeId: string;
   entryId: string;
   generalValues: Record<string, RosterFieldValue>;
@@ -666,6 +669,9 @@ export async function prepareSpotResponseV2(
     throw new Error('Spot v2 manifest does not match the form');
   }
   const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values);
+  if (options.correctionRequestId !== undefined && (!form.procedure || !isCorrectionRequestId(options.correctionRequestId))) {
+    throw new Error('Invalid correction request reference');
+  }
   if (options.replyTarget && form.allowReplyChannel === false) {
     throw new Error('Reply channel is not enabled for this Spot v2 form');
   }
@@ -697,11 +703,12 @@ export async function prepareSpotResponseV2(
     senderPublicJwk: sender.publicJwk,
     recipientManifest: manifest,
     docId: entryId,
-    contentType: CONTENT_TYPE_V2,
+    contentType: SPOT_RESPONSE_CONTENT_TYPE_V2,
     payload: {
       form_sha256: formSha256,
       roster_id: form.rosterId,
       entry_id: entryId,
+      ...(options.correctionRequestId ? { correction_request_id: options.correctionRequestId } : {}),
       submitted_at: Math.floor(Date.now() / 1000),
       general_values: general,
       restricted_envelopes: restrictedEnvelopes,
@@ -735,6 +742,56 @@ export async function submitSpotResponseV2(
   return deliverEnvelopeToRelays(manifest, { envelope, envelopeId, bytes }, { binary: true, fetchImpl });
 }
 
+/** Validate a previously opened envelope using the same checks for polling, collection and QR import. */
+export function readSpotRosterRowV2(
+  { form, formSha256 }: Pick<OpenSpotFormV2, 'form' | 'formSha256'>,
+  opened: OpenedDeliveryEnvelope,
+  relayId?: string,
+): SpotRosterRowV2 | null {
+  if (relayId !== undefined && opened.contentType !== SPOT_RESPONSE_CONTENT_TYPE_V2) return null;
+  const payload = object(opened.payload);
+  // A recipient inbox can contain several forms in addition to ordinary messages.
+  if (relayId !== undefined && typeof payload.roster_id === 'string' && payload.roster_id !== form.rosterId) return null;
+  const submittedAt = payload.submitted_at;
+  if (opened.contentType !== SPOT_RESPONSE_CONTENT_TYPE_V2
+    || opened.recipientDid !== form.receiverDid
+    || payload.form_sha256 !== formSha256
+    || payload.roster_id !== form.rosterId
+    || typeof payload.entry_id !== 'string' || !payload.entry_id
+    || (payload.correction_request_id !== undefined && (!form.procedure || !isCorrectionRequestId(payload.correction_request_id)))
+    || typeof submittedAt !== 'number' || !Number.isSafeInteger(submittedAt) || submittedAt <= 0
+    || (relayId !== undefined && opened.envelopeId !== relayId)) {
+    throw new Error('Spot v2 response does not match this form');
+  }
+  const generalRaw = object(payload.general_values);
+  const generalFields = form.fields.filter((f) => f.sensitivity === 'general');
+  const { general } = validateRosterValues(generalFields, generalRaw);
+
+  const restrictedEnvelopes: Record<string, string> = {};
+  if (payload.restricted_envelopes && typeof payload.restricted_envelopes === 'object' && !Array.isArray(payload.restricted_envelopes)) {
+    for (const [k, v] of Object.entries(payload.restricted_envelopes as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.startsWith(ENVELOPE_PREFIX)) {
+        restrictedEnvelopes[k] = v;
+      }
+    }
+  }
+
+  return {
+    envelopeId: opened.envelopeId,
+    entryId: payload.entry_id,
+    ...(isCorrectionRequestId(payload.correction_request_id) ? { correctionRequestId: payload.correction_request_id } : {}),
+    generalValues: general,
+    restrictedEnvelopes,
+    replyTarget: payload.reply_target as ReplyTarget | undefined,
+    householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
+    proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
+    // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
+    trustLevel: 'self_asserted',
+    vcAttestedFields: [],
+    submittedAt,
+  };
+}
+
 export async function collectSpotRosterV2(
   { form, formSha256, manifest }: OpenSpotFormV2,
   keys: SpotReceiverKeys,
@@ -761,45 +818,9 @@ export async function collectSpotRosterV2(
         recipientPrivateJwk: keys.encryption,
         recipientDid: form.receiverDid,
       });
-      if (relayId !== undefined && opened.contentType !== CONTENT_TYPE_V2) return;
-      const payload = object(opened.payload);
-      // A recipient inbox can contain several forms in addition to ordinary messages.
-      if (relayId !== undefined && typeof payload.roster_id === 'string' && payload.roster_id !== form.rosterId) return;
-      const submittedAt = payload.submitted_at;
-      if (opened.contentType !== CONTENT_TYPE_V2
-        || payload.form_sha256 !== formSha256
-        || payload.roster_id !== form.rosterId
-        || typeof payload.entry_id !== 'string' || !payload.entry_id
-        || typeof submittedAt !== 'number' || !Number.isSafeInteger(submittedAt) || submittedAt <= 0
-        || (relayId !== undefined && opened.envelopeId !== relayId)) {
-        throw new Error('Spot v2 response does not match this form');
-      }
-      const generalRaw = object(payload.general_values);
-      const generalFields = form.fields.filter((f) => f.sensitivity === 'general');
-      const { general } = validateRosterValues(generalFields, generalRaw);
-
-      const restrictedEnvelopes: Record<string, string> = {};
-      if (payload.restricted_envelopes && typeof payload.restricted_envelopes === 'object' && !Array.isArray(payload.restricted_envelopes)) {
-        for (const [k, v] of Object.entries(payload.restricted_envelopes as Record<string, unknown>)) {
-          if (typeof v === 'string' && v.startsWith(ENVELOPE_PREFIX)) {
-            restrictedEnvelopes[k] = v;
-          }
-        }
-      }
-
-      rows.set(opened.envelopeId, {
-        envelopeId: opened.envelopeId,
-        entryId: payload.entry_id,
-        generalValues: general,
-        restrictedEnvelopes,
-        replyTarget: payload.reply_target as ReplyTarget | undefined,
-        householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
-        proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
-        // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
-        trustLevel: 'self_asserted',
-        vcAttestedFields: [],
-        submittedAt,
-      });
+      const row = readSpotRosterRowV2({ form, formSha256 }, opened, relayId);
+      if (!row) return;
+      rows.set(opened.envelopeId, row);
       if (relayId !== undefined) relayEnvelopeIds.add(relayId);
     } catch {
       rejected++;
@@ -829,6 +850,7 @@ export async function spotRowV2ToRosterCreatedEvent(
     hlc: options.hlc ?? row.submittedAt * 1000,
     body: {
       kind: 'entry.created',
+      ...(row.correctionRequestId ? { correction_request_id: row.correctionRequestId } : {}),
       trust_level: row.trustLevel,
       status: options.initialStatus ?? 'pending',
       reply_target: row.replyTarget,

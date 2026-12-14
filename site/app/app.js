@@ -1,6 +1,8 @@
+import { SPOT_RESPONSE_CONTENT_TYPE, SPOT_RESPONSE_CONTENT_TYPE_V2 } from './protocol/spot-intake.js';
+import { ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE, ROSTER_SNAPSHOT_MIME_TYPE } from './protocol/roster.js';
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
-import { ONLINE_FORM_PAGE, parseOnlineFormId } from './protocol/online-form-link.js';
+import { ONLINE_FORM_PAGE, parseOnlineFormFragment } from './protocol/online-form-link.js';
 import { createAliasVaultStore, normalizeQueryToAliasKey, resolveAliasWithVaultCache } from './protocol/alias-vault.js';
 import {
   createSignedManifest,
@@ -51,7 +53,8 @@ import {
   parseApprovalRequestPayload,
   revokeAgentDelegationInManifest,
 } from './protocol/agent-workflow.js';
-import { presentDigitalCredentialBrowser } from './protocol/oid4vp-mdoc.js';
+import { isIndividualNumberClaim, presentDigitalCredentialBrowser, validateDcqlPolicy } from './protocol/oid4vp-mdoc.js';
+import { checkChatMdocRequest, consumeChatMdocResponse, createChatMdocRequest } from './protocol/chat-oid4vp.js';
 import {
   DEFAULT_GITHUB_MODEL,
   GitHubModelsProvider,
@@ -137,6 +140,7 @@ const state = {
   contacts: {},   // keyHash -> { keyHash, alias, label, did, relays, manifest, manifestSeq?, trustLevel?, tofuPinned? }
   rosters: {},    // roster_id -> { roster, events, invitation? }
   procedureTemplates: [],
+  mdocSessions: {},
   messages: {},   // peerKeyHash -> [{ id, dir: 'in'|'out', kind?, text, ts, actorBadge?, rawPayload?, disclosedClaims?, disclosureSource?, fulfilled? }]
   unreadCounts: {}, // peerKeyHash -> unread count
   stagedFile: null, // File staged before send
@@ -195,30 +199,51 @@ function toast(msg, kind = 'ok') {
 }
 
 let vaultSession = null;
+// The exact ciphertext read on unlock (or written by this tab) is our revision.
+// The timestamp alone cannot distinguish two writes in the same second.
+let vaultRevision = null;
+const VAULT_CONFLICT = '別のタブでデータが更新されました。変更は保存されていません。ページを再読み込みしてからやり直してください。';
 let vaultWrites = Promise.resolve();
 let onboardingBusy = false;
 let composerSendInFlight = false;
 
-function snapshot() {
+function snapshot({ backup = false } = {}) {
   return {
     identity: state.identity,
     contacts: state.contacts,
     rosters: state.rosters,
     procedureTemplates: state.procedureTemplates,
+    // Keep verifier secrets out of chat logs and portable backups.
+    ...(!backup ? { mdocSessions: liveMdocSessions(state.mdocSessions) } : {}),
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
   };
 }
 
+function liveMdocSessions(sessions) {
+  const now = Date.now() / 1000;
+  return Object.fromEntries(Object.entries(sessions || {}).filter(([, session]) =>
+    session?.verifier?.expires_at > now && !session.verifier.consumed));
+}
+
 function writeVault(payload, session, expectedVault) {
   const serialized = JSON.stringify(payload);
   const write = vaultWrites.catch(() => {}).then(async () => {
-    const sealed = await session.seal(serialized);
-    if (expectedVault !== undefined && localStorage.getItem(STORAGE_VAULT) !== expectedVault) {
-      throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
-    }
-    localStorage.setItem(STORAGE_VAULT, JSON.stringify(sealed));
-    localStorage.removeItem(STORAGE_STATE);
+    const sealed = JSON.stringify(await session.seal(serialized));
+    const commit = () => {
+      const ordinaryWrite = expectedVault === undefined;
+      const expected = ordinaryWrite ? vaultRevision : expectedVault;
+      if ((ordinaryWrite && session !== vaultSession) || localStorage.getItem(STORAGE_VAULT) !== expected) {
+        throw new Error(VAULT_CONFLICT);
+      }
+      localStorage.setItem(STORAGE_VAULT, sealed);
+      vaultRevision = sealed;
+      vaultSession = session;
+      localStorage.removeItem(STORAGE_STATE);
+    };
+    // Serialize compare-and-write across same-origin tabs where Web Locks is available.
+    if (navigator.locks?.request) await navigator.locks.request(STORAGE_VAULT, commit);
+    else commit();
   });
   vaultWrites = write;
   return write;
@@ -265,6 +290,7 @@ function applySnapshot(parsed) {
     state.procedureTemplates = [...templates.values()];
   }
   state.messages = parsed.messages || {};
+  state.mdocSessions = liveMdocSessions(parsed.mdocSessions);
   state.pendingApprovals = Array.isArray(parsed.pendingApprovals) ? parsed.pendingApprovals : [];
   state.activePeer = null;
 }
@@ -392,7 +418,7 @@ function renderShell() {
   renderActiveChat();
   renderWallet();
   renderAgentManagement();
-  if (location.hash === '#procedure-template') setWorkspaceMode('roster');
+  if (state.activeMode !== 'roster') openProcedureTemplatesFromLink();
 }
 
 function renderChatList() {
@@ -502,9 +528,11 @@ function renderChatList() {
       prevEl.textContent = 'タップしてメッセージ・ファイルを送信';
     } else if (last.kind === 'oid4vp.request') {
       prevEl.textContent = last.fulfilled ? '✓ 証明書を提示しました' : '🪪 証明書提示リクエスト待機中';
+    } else if (last.kind === 'oid4vp.response' && last.dir === 'in') {
+      prevEl.textContent = verificationLabel(last);
     } else if (last.kind === KIND_SELECTIVE_DISCLOSURE) {
       const labels = Object.keys(last.disclosedClaims || {}).map(friendlyClaimLabel).join('・');
-      prevEl.textContent = `🪪 選択的開示（${labels}）`;
+      prevEl.textContent = `🪪 自己申告（${labels}）`;
     } else if (last.attachment || last.fileMeta) {
       prevEl.textContent = `📎 ${last.attachment?.name || last.fileMeta?.name || last.text}`;
     } else {
@@ -544,7 +572,7 @@ function onlineFormLink(text) {
   const url = typeof text === 'string' ? URL.parse(text.trim()) : null;
   if (!url || ![location.origin, DEFAULT_PUBLIC_RELAY_URL].includes(url.origin)
     || url.pathname !== ONLINE_FORM_PAGE || url.search || url.username || url.password
-    || !parseOnlineFormId(url.hash.slice(1))) return null;
+    || !parseOnlineFormFragment(url.hash.slice(1))) return null;
   return url.href;
 }
 
@@ -586,7 +614,9 @@ function renderActiveChat() {
       const wrap = document.createElement('div');
       wrap.className = 'cred-bubble-card';
       const title = document.createElement('strong');
-      title.textContent = m.dir === 'out' ? '📋 証明書提示をリクエストしました' : '🪪 証明書提示リクエスト';
+      title.textContent = m.dir === 'out'
+        ? (m.verificationRequested ? '📋 mdoc の提示を依頼しました（署名検証あり）' : '📋 証明書提示をリクエストしました')
+        : '🪪 証明書提示リクエスト';
       wrap.appendChild(title);
       if (parsed.docType) {
         const dt = document.createElement('div');
@@ -627,11 +657,29 @@ function renderActiveChat() {
         }
       }
       bubble.appendChild(wrap);
+    } else if (m.kind === 'oid4vp.response' && m.dir === 'in') {
+      const wrap = document.createElement('div');
+      wrap.className = 'cred-bubble-card';
+      const title = document.createElement('strong');
+      title.textContent = verificationLabel(m);
+      wrap.append(title);
+      if (m.verifiedMdoc) {
+        const detail = document.createElement('div');
+        detail.className = 'small muted';
+        detail.textContent = `${m.verifiedMdoc.docType} · 指定した IACA の SHA-256 ${m.verifiedMdoc.rootSha256} · 失効状態は未確認`;
+        wrap.append(detail);
+        for (const field of m.verifiedMdoc.fields) {
+          const line = document.createElement('div');
+          line.textContent = `${friendlyClaimLabel(field.name)}　${field.value}`;
+          wrap.append(line);
+        }
+      }
+      bubble.append(wrap);
     } else if (m.kind === KIND_SELECTIVE_DISCLOSURE) {
       const wrap = document.createElement('div');
       wrap.className = 'cred-bubble-card';
       const title = document.createElement('strong');
-      title.textContent = m.dir === 'out' ? '🪪 証明書を選択的開示しました' : '🪪 選択的開示を受信しました';
+      title.textContent = m.dir === 'out' ? '🪪 自己申告の項目を送信しました' : '🪪 自己申告を受信しました（発行者署名なし）';
       wrap.appendChild(title);
       if (m.disclosureSource) {
         const src = document.createElement('div');
@@ -643,7 +691,7 @@ function renderActiveChat() {
       const table = document.createElement('div');
       table.className = 'disclosure-table';
       for (const [k, v] of Object.entries(claims)) {
-        const sensitive = isSensitiveClaimKey(k);
+        const sensitive = isIndividualNumberClaim(k);
         const row = document.createElement('div');
         row.className = 'disclosure-row';
         const lbl = document.createElement('span');
@@ -835,7 +883,7 @@ async function startNewAccount() {
   }
 }
 
-function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }) {
+function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }, persist = true) {
   const existing = state.contacts[keyHash];
   if (existing && existing.did !== did) {
     throw new Error('The recipient key differs from the key you pinned');
@@ -861,7 +909,7 @@ function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }
     trustLevel: trustLevel || existing?.trustLevel || 'self_asserted',
     tofuPinned: Boolean(existing),
   };
-  saveState();
+  if (persist) saveState();
 }
 
 function validateSafePublicHostname(rawDomain) {
@@ -1520,6 +1568,29 @@ function checkForFirstMessage() {
   if (state.identity?.signing?.privateJwk && state.identity?.encryption?.privateJwk) checkInbox(true);
 }
 
+function verificationLabel(message) {
+  if (message.verifiedMdoc) return 'mdoc の発行者署名と端末署名を検証済み';
+  if (message.verificationFailed) return 'mdoc の検証に失敗しました';
+  return '証明書の応答を受信しました（未検証）';
+}
+
+async function checkMdocReply(rawPayload, senderDid, identity) {
+  let reply;
+  try { reply = JSON.parse(rawPayload); } catch { return {}; }
+  const id = reply?.in_reply_to;
+  if (typeof id !== 'string' || !Object.hasOwn(state.mdocSessions, id)) return {};
+  const session = state.mdocSessions[id];
+  if (session.verifier.expected_holder_did !== senderDid || session.verifier.verifier_did !== identity.did) return {};
+  // The verifier mutates its session. Concurrent vault snapshots must retain the
+  // key until the matching response is ready to be persisted alongside its removal.
+  try {
+    const verifiedMdoc = await consumeChatMdocResponse(structuredClone(session), senderDid, reply.credential_json);
+    return { id, result: { verifiedMdoc } };
+  } catch {
+    return { id, result: { verificationFailed: true } };
+  }
+}
+
 async function syncInbox(quiet = false) {
   const identity = state.identity;
   if (!identity) return;
@@ -1559,11 +1630,19 @@ async function syncInbox(quiet = false) {
   let added = 0;
   let approvalAdded = 0;
   const processedIds = [];
+  const responses = [];
   for (const item of allItems) {
     if (state.identity !== identity) return;
     try {
       const opened = await openEnvelopeWithManifestFallback(item.envelope);
       if (state.identity !== identity) return;
+      // Specialized inbox consumers own both persistence and ACK for these envelopes.
+      if (opened.contentType === SPOT_RESPONSE_CONTENT_TYPE_V2) {
+        responses.push({ opened, relayId: item.envelope_id });
+        continue;
+      }
+      if ([SPOT_RESPONSE_CONTENT_TYPE, ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE,
+        ROSTER_SNAPSHOT_MIME_TYPE].includes(opened.contentType)) continue;
       const approvalReq = parseApprovalRequestPayload(opened.payload, opened.senderDid);
       if (approvalReq) {
         if (!isActiveDelegatedAgentInManifest(opened.senderDid, opened.verifiedActor)) {
@@ -1590,7 +1669,7 @@ async function syncInbox(quiet = false) {
           relays: [{ priority: 1, url: state.identity.relayUrl, provider: 'cloudflare' }],
           manifest: null,
           trustLevel: 'self_asserted',
-        });
+        }, false);
       }
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
@@ -1636,12 +1715,17 @@ async function syncInbox(quiet = false) {
             ...(actorBadge ? { actorBadge } : {}),
           });
         } else if (payloadKind === 'oid4vp.response') {
+          const rawPayload = readCredentialMessageText(opened.payload);
+          const { id, result: verification = {} } = await checkMdocReply(rawPayload, opened.senderDid, identity);
+          if (state.identity !== identity) return;
+          if (id) delete state.mdocSessions[id];
           list.push({
             id: item.envelope_id,
             dir: 'in',
             kind: 'oid4vp.response',
-            text: '✓ OID4VP クレデンシャル応答を受信しました',
-            rawPayload: readCredentialMessageText(opened.payload),
+            text: verificationLabel(verification),
+            ...verification,
+            ...(!verification.verifiedMdoc ? { rawPayload } : {}),
             ts,
             ...(actorBadge ? { actorBadge } : {}),
           });
@@ -1671,19 +1755,24 @@ async function syncInbox(quiet = false) {
     }
   }
   if (state.identity !== identity) return;
-  await saveState();
-  if (state.identity !== identity) return;
   if (processedIds.length > 0) {
+    await saveState();
+    if (state.identity !== identity) return;
     try {
       await ackProcessedEnvelopes(apiBase, processedIds);
     } catch {
       // Best-effort ACK; already saved locally and deduplicated by envelope_id on retry
     }
   }
+  if (state.identity !== identity) return;
+  const collected = responses.length ? await rosterUi.ingestInboxResponses(identity, responses) : 0;
+  if (state.identity !== identity) return;
   renderChatList();
   renderActiveChat();
   renderAgentManagement();
-  if (approvalAdded > 0) {
+  if (collected > 0) {
+    toast(`新しい回答を ${collected} 件、受付に保存しました`);
+  } else if (approvalAdded > 0) {
     toast(`Received ${approvalAdded} approval requests and ${added} messages`);
   } else if (added > 0 || !quiet) {
     toast(added > 0 ? `Received ${added} messages` : 'No new messages');
@@ -1996,7 +2085,7 @@ function handleRejectRequest(requestId) {
   toast(`Rejected approval request ${requestId}`);
 }
 
-async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase').value) {
+async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase').value, expectedVault = null) {
   if (passphrase && passphrase.length < 12) throw new Error('Use a vault passphrase of at least 12 characters.');
   if (!parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
     throw new Error('The account is missing private keys. Restore an encrypted backup.');
@@ -2022,15 +2111,14 @@ async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase'
       credential.prfSecret.fill(0);
     }
   }
-  await writeVault(payload, session);
-  vaultSession = session;
+  await writeVault(payload, session, expectedVault);
   applySnapshot(payload);
   $('onboard-vault-passphrase').value = '';
 }
 
 async function protectWithPasskey() {
   ensureUnlockedPrivateKeys();
-  await initializeVault(snapshot(), '');
+  await initializeVault(snapshot(), '', vaultRevision);
   toast('Keys and history protected by your passkey');
 }
 
@@ -2069,10 +2157,11 @@ async function unlockLocalAccount(passphrase) {
   payload.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
   if (legacy) {
     await writeVault(payload, session, raw);
-  } else if (localStorage.getItem(STORAGE_VAULT) !== raw) {
-    throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
+  } else {
+    if (localStorage.getItem(STORAGE_VAULT) !== raw) throw new Error(VAULT_CONFLICT);
+    vaultRevision = raw;
+    vaultSession = session;
   }
-  vaultSession = session;
   applySnapshot(payload);
   $('onboard-vault-passphrase').value = '';
   $('onboard-unlock-passphrase').value = '';
@@ -2124,12 +2213,9 @@ async function exportBackup() {
   ensureUnlockedPrivateKeys();
   const pass = $('settings-passphrase').value;
   if (!pass) throw new Error('Enter your backup passphrase');
-  const payload = JSON.stringify({
-    identity: state.identity,
-    contacts: state.contacts,
-    messages: state.messages,
-    pendingApprovals: state.pendingApprovals,
-  });
+  await vaultWrites;
+  if (localStorage.getItem(STORAGE_VAULT) !== vaultRevision) throw new Error(VAULT_CONFLICT);
+  const payload = JSON.stringify(snapshot({ backup: true }));
   const envelope = await wrapVaultWithPassphrase(pass, payload);
   const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -2138,7 +2224,8 @@ async function exportBackup() {
   a.download = `sorane-send-backup-${state.identity.keyHash.slice(0, 8)}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('Backup saved');
+  $('settings-passphrase').value = '';
+  toast('暗号化バックアップを作成しました');
 }
 
 async function exportRelayData() {
@@ -2229,6 +2316,7 @@ async function reportMessage(msg, peer) {
 }
 
 async function importBackupFile(file) {
+  const expectedVault = localStorage.getItem(STORAGE_VAULT);
   const envelope = JSON.parse(await file.text());
   if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
     throw new Error('Invalid backup file format');
@@ -2251,9 +2339,26 @@ async function importBackupFile(file) {
   ) {
     throw new Error('Backup payload failed identity validation');
   }
+  if (parsed.rosters !== undefined && (!parsed.rosters || typeof parsed.rosters !== 'object'
+    || Array.isArray(parsed.rosters) || Object.entries(parsed.rosters).some(([id, rec]) =>
+      rec?.roster?.roster_id !== id || !Array.isArray(rec.events) || typeof rec.roster.title !== 'string'))) {
+    throw new Error('バックアップ内の受付データを読み込めません。');
+  }
+  if (parsed.procedureTemplates !== undefined && (!Array.isArray(parsed.procedureTemplates)
+    || parsed.procedureTemplates.some((entry) => typeof entry?.source !== 'string' || typeof entry.title !== 'string'))) {
+    throw new Error('バックアップ内のテンプレートを読み込めません。');
+  }
+  if (expectedVault !== null || localStorage.getItem(STORAGE_STATE) !== null) {
+    if (state.identity && expectedVault !== vaultRevision) throw new Error(VAULT_CONFLICT);
+    const summary = parsed.rosters === undefined
+      ? 'この旧形式のファイルには受付台帳が含まれていません。'
+      : `ファイル内の受付は ${Object.keys(parsed.rosters).length} 件です。`;
+    if (!window.confirm(`${summary}この端末のアカウント・トーク・受付台帳・テンプレートを置き換えます。復元しますか？`)) return;
+  }
   parsed.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
-  await writeVault(parsed, session);
-  vaultSession = session;
+  delete parsed.mdocSessions;
+  await writeVault(parsed, session, expectedVault);
+  $('settings-passphrase').value = '';
   applySnapshot(parsed);
   $('onboard-vault-passphrase').value = '';
   renderShell();
@@ -2725,7 +2830,7 @@ function openAddCardModal() {
   $('modal-add-card').showModal();
 }
 
-function openAddCardForDisclosure({ preferredKind = CARD_KINDS.MY_NUMBER_CARD, requireMyNumber = false } = {}) {
+function openAddCardForDisclosure({ preferredKind = CARD_KINDS.MY_NUMBER_CARD } = {}) {
   state.pendingReturnToDisclosure = {
     requestMsg: state.disclosureContext?.requestMsg || null,
     preferredKind,
@@ -2742,9 +2847,6 @@ function openAddCardForDisclosure({ preferredKind = CARD_KINDS.MY_NUMBER_CARD, r
     if ($('card-sex') && existing.sex) $('card-sex').value = existing.sex;
     if ($('card-expiry')) $('card-expiry').value = existing.expiryDate || '';
     if ($('card-nationality') && existing.nationality) $('card-nationality').value = existing.nationality;
-  }
-  if (requireMyNumber && preferredKind === CARD_KINDS.MY_NUMBER_CARD && $('card-include-mynumber')) {
-    $('card-include-mynumber').checked = true;
   }
   updateAddCardFieldVisibility();
   $('modal-add-card').showModal();
@@ -2832,6 +2934,7 @@ async function deleteWalletCard(kind) {
 
 function setDisclosureSource(source) {
   if (!state.disclosureContext) return;
+  if (state.disclosureContext.signed && source !== 'dcapi') return;
   state.disclosureContext.source = source === 'dcapi' ? 'dcapi' : 'local';
   const isDc = state.disclosureContext.source === 'dcapi';
   $('btn-disc-src-local').classList.toggle('primary', !isDc);
@@ -2843,8 +2946,8 @@ function setDisclosureSource(source) {
     const supported = isDigitalCredentialsSupported();
     dcStatus.classList.toggle('warn', !supported);
     dcStatus.textContent = supported
-      ? '✅ このブラウザは Digital Credentials API に対応しています。スマホのマイナンバーカード（Apple Wallet / Google ウォレット等）から署名付きで提示できます。'
-      : 'ℹ️ このブラウザは Digital Credentials API に未対応です（Chrome / Safari の最新版などで順次対応）。端末内ウォレットタブから選択的開示をご利用ください。';
+      ? 'OS ウォレットで提示先と項目を確認してください。'
+      : 'このブラウザでは Digital Credentials API を利用できません。';
   }
   $('btn-submit-disclosure').textContent = isDc
     ? 'OS / ブラウザウォレットから提示'
@@ -2878,7 +2981,6 @@ function renderDisclosureCardClaims() {
     ? parseOid4vpRequestPayload(state.disclosureContext.requestMsg.rawPayload || state.disclosureContext.requestMsg.text)
     : null;
   const requestedKeys = new Set((reqParsed?.claims || []).map((c) => c.key.toLowerCase()));
-  const requestedMyNumber = requestedKeys.has('individual_number');
   const requestedDt = (reqParsed?.docType || '').toLowerCase();
   const preferredKind = requestedDt.includes('18013')
     ? CARD_KINDS.DRIVING_LICENCE
@@ -2897,32 +2999,11 @@ function renderDisclosureCardClaims() {
     cta.className = 'btn primary small-btn';
     cta.textContent = '＋ 証明書を今すぐ登録して提示へ進む';
     cta.addEventListener('click', () => {
-      openAddCardForDisclosure({ preferredKind, requireMyNumber: requestedMyNumber });
+      openAddCardForDisclosure({ preferredKind });
     });
     box.append(p, cta);
     list.appendChild(box);
     return;
-  }
-
-  if (requestedMyNumber) {
-    const hint = document.createElement('div');
-    if (card.individualNumber) {
-      hint.className = 'disclosure-hint-box';
-      hint.textContent = '相手から「個人番号（12桁）」の提示が求められています。安全のため初期状態ではオフになっています。提出する場合は下の「個人番号（12桁）」にチェックを入れてください。';
-    } else {
-      hint.className = 'disclosure-hint-box warn';
-      const msg = document.createElement('div');
-      msg.textContent = '相手から「個人番号（12桁）」が求められていますが、このカードには個人番号がまだ登録されていません。';
-      const addNumBtn = document.createElement('button');
-      addNumBtn.type = 'button';
-      addNumBtn.className = 'btn small-btn mt-xs';
-      addNumBtn.textContent = '＋ 個人番号を登録して提示へ戻る';
-      addNumBtn.addEventListener('click', () => {
-        openAddCardForDisclosure({ preferredKind: CARD_KINDS.MY_NUMBER_CARD, requireMyNumber: true });
-      });
-      hint.append(msg, addNumBtn);
-    }
-    list.appendChild(hint);
   }
 
   const updateWarning = () => {
@@ -2933,6 +3014,7 @@ function renderDisclosureCardClaims() {
 
   for (const [key, value] of Object.entries(getDisclosureClaims(card))) {
     if (!value || !String(value).trim()) continue;
+    if (reqParsed && !requestedKeys.has(key)) continue;
     const sensitive = isSensitiveClaimKey(key);
     const label = document.createElement('label');
     label.className = `disclosure-claim-opt${sensitive ? ' sensitive' : ''}`;
@@ -2961,7 +3043,24 @@ function renderDisclosureCardClaims() {
     label.append(cb, textWrap);
     list.appendChild(label);
   }
+  if (reqParsed && !list.children.length) {
+    list.textContent = 'このカードに要求された項目がありません。提示元を確認してください。';
+  }
   updateWarning();
+}
+
+async function checkedDisclosureRequest(requestMsg, peer) {
+  const req = JSON.parse(requestMsg.rawPayload);
+  if (typeof req.dcql_query_json !== 'string' && req.dcql_query) req.dcql_query_json = JSON.stringify(req.dcql_query);
+  try {
+    validateDcqlPolicy(req.dcql_query_json, false);
+  } catch {
+    throw new Error('個人番号を含む要求や、提示項目を確認できない要求には対応していません。');
+  }
+  if (req.protocol !== 'openid4vp-v1-unsigned' || req.signed_request_jwt) {
+    await checkChatMdocRequest(req, peer.did, location.origin);
+  }
+  return req;
 }
 
 async function openSelectiveDisclosureModal(requestMsg = null, preferredKind = null) {
@@ -2969,15 +3068,25 @@ async function openSelectiveDisclosureModal(requestMsg = null, preferredKind = n
   const peer = state.contacts[state.activePeer];
   if (!peer) throw new Error('提示先のトークを選択してください');
   const identity = state.identity;
-  if (state.walletCards === null && localStorage.getItem(STORAGE_WALLET_VAULT)) {
+  const req = requestMsg ? await checkedDisclosureRequest(requestMsg, peer) : null;
+  const signed = req?.protocol === 'openid4vp-v1-signed';
+  if (!signed && state.walletCards === null && localStorage.getItem(STORAGE_WALLET_VAULT)) {
     await unlockWallet();
   }
 
   if (state.activePeer !== peer.keyHash || state.identity !== identity) {
     throw new Error('提示先を選び直してください');
   }
-  state.disclosureContext = { identity, peer, requestMsg, source: 'local' };
-  $('disclosure-peer-summary').textContent = `提示先: ${peer.label || peer.alias}`;
+  state.disclosureContext = { identity, peer, requestMsg, source: 'local', signed };
+  $('btn-disc-src-local').disabled = signed;
+  $('disclosure-peer-summary').textContent = `提示先　${peer.label || peer.alias}`;
+  if (signed) {
+    const fields = parseOid4vpRequestPayload(req).claims.map(c => c.label).join('、');
+    $('disclosure-peer-summary').textContent += `　依頼者の鍵で要求の署名を確認済み　${fields}`;
+    setDisclosureSource('dcapi');
+    $('modal-disclosure').showModal();
+    return;
+  }
   setDisclosureSource('local');
   const select = $('disclosure-card-select');
   select.replaceChildren();
@@ -3026,6 +3135,8 @@ async function submitSelectiveDisclosure(e) {
   requireSameDisclosure();
 
   const usesDcApi = source === 'dcapi';
+  const req = requestMsg ? await checkedDisclosureRequest(requestMsg, peer) : null;
+  requireSameDisclosure();
   let disclosedClaims;
   let disclosureSource;
   let rawPayload;
@@ -3055,10 +3166,6 @@ async function submitSelectiveDisclosure(e) {
     }
     if (!requestMsg?.rawPayload) {
       throw new Error('OS / ブラウザウォレットで提示するには、相手の証明書提示リクエストを開いてください');
-    }
-    const req = JSON.parse(requestMsg.rawPayload);
-    if (typeof req.dcql_query_json !== 'string' && req.dcql_query) {
-      req.dcql_query_json = JSON.stringify(req.dcql_query);
     }
     rawPayload = JSON.stringify({
       ...await presentDigitalCredentialBrowser(req),
@@ -3127,25 +3234,11 @@ function syncOid4vpInputFromClaimChecks() {
     .filter((s) => s && !knownKeys.has(s.toLowerCase()));
   const merged = [...checkedKeys, ...existing];
   if ($('req-claims')) $('req-claims').value = merged.join(', ');
-  updateReqStatutoryVisibility();
-}
-
-function updateReqStatutoryVisibility() {
-  const claimNames = $('req-claims').value.split(',').map((s) => s.trim()).filter(Boolean);
-  const needsStatutory = claimNames.some((c) => isSensitiveClaimKey(c));
-  $('req-statutory-wrap').classList.toggle('hidden', !needsStatutory);
   syncOid4vpClaimChecksFromInput();
 }
 
 function applyOid4vpPreset(preset) {
-  if (preset === 'mynumber') {
-    $('req-doctype').value = 'jp.go.digital.mynumber.1';
-    $('req-namespace').value = 'jp.go.digital.mynumber.1';
-    $('req-claims').value = 'name, date_of_birth, address, individual_number';
-    $('req-law-name').value = '行政手続における特定の個人を識別するための番号の利用等に関する法律';
-    $('req-provision').value = '第14条第1項';
-    $('req-purpose').value = '法定調書・社会保険手続き';
-  } else if (preset === 'id-basic') {
+  if (preset === 'id-basic') {
     $('req-doctype').value = 'jp.go.digital.mynumber.1';
     $('req-namespace').value = 'jp.go.digital.mynumber.1';
     $('req-claims').value = 'name, date_of_birth, address';
@@ -3158,14 +3251,16 @@ function applyOid4vpPreset(preset) {
     $('req-namespace').value = 'eu.europa.ec.eudi.pid.1';
     $('req-claims').value = 'family_name, given_name, birth_date';
   }
-  updateReqStatutoryVisibility();
+  syncOid4vpClaimChecksFromInput();
 }
 
 function openOid4vpRequest() {
   const peer = state.contacts[state.activePeer];
   if (!peer) return;
   $('oid4vp-request-peer').textContent = `依頼先: ${peer.label || peer.alias}`;
-  updateReqStatutoryVisibility();
+  $('req-error').textContent = '';
+  $('req-iaca-root').value = '';
+  applyOid4vpPreset('id-basic');
   $('modal-oid4vp-request').showModal();
 }
 
@@ -3195,49 +3290,70 @@ function chooseHomeRecipient(requestCredential) {
   dialog.showModal();
 }
 
-async function submitOid4vpRequest(e) {
-  e.preventDefault();
-  if (!state.identity || !state.activePeer) return;
+async function submitOid4vpRequest() {
+  const identity = state.identity;
   const peer = state.contacts[state.activePeer];
-  const manifest = await ensurePeerManifest(peer);
-
+  const dialog = $('modal-oid4vp-request');
+  const stillCurrent = () => dialog.open && state.identity === identity && state.activePeer === peer.keyHash;
+  if (!identity || !peer || !stillCurrent()) return;
   const claimNames = $('req-claims').value.split(',').map((s) => s.trim()).filter(Boolean);
-  const reqPayload = buildOid4vpRequestEnvelopePayload({
-    docType: $('req-doctype').value.trim(),
-    namespace: $('req-namespace').value.trim(),
-    claimNames,
-    clientId: location.origin && location.origin !== 'null' ? location.origin : 'https://send.sorane.dev',
-    statutoryBasis: {
-      law_name: $('req-law-name').value.trim(),
-      provision: $('req-provision').value.trim(),
-      purpose: $('req-purpose').value.trim(),
-    },
+  if (!claimNames.length) throw new Error('依頼する項目を選んでください。');
+  if (claimNames.some(isIndividualNumberClaim)) throw new Error('Web 版では個人番号を要求できません。');
+  let request = buildOid4vpRequestEnvelopePayload({
+    docType: $('req-doctype').value.trim(), namespace: $('req-namespace').value.trim(),
+    claimNames, clientId: location.origin,
   });
-
-  const rawPayload = JSON.stringify(reqPayload);
+  validateDcqlPolicy(request.dcql_query_json, false);
+  const file = $('req-iaca-root').files?.[0];
+  let session;
+  if (file) {
+    if (file.size > 65536) throw new Error('IACA 証明書は64 KiB以内の DER ファイルを指定してください。');
+    const signed = await createChatMdocRequest({
+      signing: identity.signing, verifierDid: identity.did, holderDid: peer.did, origin: location.origin,
+      dcql: request.dcql_query_json, iacaRoot: new Uint8Array(await file.arrayBuffer()),
+    });
+    request = signed.request;
+    session = signed.session;
+  }
+  const rawPayload = JSON.stringify(request);
+  const manifest = await ensurePeerManifest(peer);
   const sealed = await sealDeliveryEnvelope({
-    senderPrivateJwk: state.identity.signing.privateJwk,
-    senderPublicJwk: state.identity.signing.publicJwk,
-    senderDid: state.identity.did,
+    senderPrivateJwk: identity.signing.privateJwk,
+    senderPublicJwk: identity.signing.publicJwk,
+    senderDid: identity.did,
     recipientManifest: manifest,
     docId: crypto.randomUUID(),
     contentType: 'application/json',
     payload: { kind: 'oid4vp.request', text: rawPayload },
   });
+  if (!stillCurrent()) return;
+  if (session) {
+    // Commit the response key before the peer can receive this request.
+    state.mdocSessions = { ...liveMdocSessions(state.mdocSessions), [sealed.envelopeId]: session };
+    try {
+      await saveState();
+    } catch (error) {
+      if (state.identity === identity) delete state.mdocSessions[sealed.envelopeId];
+      throw error;
+    }
+    if (!stillCurrent()) return;
+  }
   const result = await deliverEnvelopeToRelays(manifest, sealed, { mode: 'fallback' });
   if (!result.succeeded.length) throw new Error(result.failed[0]?.error || 'Delivery failed');
+  if (state.identity !== identity) return;
 
   (state.messages[peer.keyHash] ||= []).push({
     id: result.envelopeId,
     dir: 'out',
     kind: 'oid4vp.request',
     text: '証明書提示リクエスト',
+    verificationRequested: Boolean(session),
     rawPayload,
     fulfilled: false,
     ts: Date.now(),
   });
-  saveState();
-  $('modal-oid4vp-request').close();
+  dialog.close();
+  await saveState();
   renderChatList();
   renderActiveChat();
   toast('証明書提示リクエストを送信しました');
@@ -3283,8 +3399,8 @@ function init() {
   renderShell();
 
   $('passkey-hint').textContent = isWebAuthnSupported()
-    ? `WebAuthn is available (RP ID: ${location.hostname || 'localhost'}). Use a synced passkey to restore your keys.`
-    : 'WebAuthn is unavailable. Use the backup option below.';
+    ? 'このブラウザに保存したデータをパスキーで保護します。他の端末に移すにはバックアップファイルが必要です。'
+    : 'このブラウザはパスキーを使えません。以下のバックアップをご利用ください。';
 
   $('btn-start').addEventListener('click', () => runOnboardingAction(startNewAccount));
   $('form-onboard-unlock').addEventListener('submit', (event) => {
@@ -3333,16 +3449,29 @@ function init() {
   $('form-disclosure')?.addEventListener('submit', (e) => submitSelectiveDisclosure(e).catch((err) => toast(err.message, 'err')));
 
   $('btn-open-oid4vp-req')?.addEventListener('click', openOid4vpRequest);
-  $('preset-req-mynumber')?.addEventListener('click', () => applyOid4vpPreset('mynumber'));
   $('preset-req-id-basic')?.addEventListener('click', () => applyOid4vpPreset('id-basic'));
   $('preset-req-mdl')?.addEventListener('click', () => applyOid4vpPreset('mdl'));
   $('preset-req-pid')?.addEventListener('click', () => applyOid4vpPreset('pid'));
-  $('req-claims')?.addEventListener('input', updateReqStatutoryVisibility);
+  $('req-claims')?.addEventListener('input', syncOid4vpClaimChecksFromInput);
   $('req-doctype')?.addEventListener('input', syncOid4vpClaimChecksFromInput);
   for (const cb of document.querySelectorAll('.req-claim-cb') || []) {
     cb.addEventListener('change', syncOid4vpInputFromClaimChecks);
   }
-  $('form-oid4vp-request')?.addEventListener('submit', (e) => submitOid4vpRequest(e).catch((err) => toast(err.message, 'err')));
+  $('form-oid4vp-request')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('btn-send-oid4vp');
+    if (button.disabled) return;
+    button.disabled = true;
+    $('req-error').textContent = '';
+    try {
+      await submitOid4vpRequest();
+    } catch (error) {
+      $('req-error').textContent = error.message;
+      toast(error.message, 'err');
+    } finally {
+      button.disabled = false;
+    }
+  });
 
   // Auto-lock decrypted Wallet cards when tab goes into the background
   document.addEventListener?.('visibilitychange', () => {
@@ -3553,6 +3682,7 @@ function init() {
   $('btn-delete-relay-data')?.addEventListener('click', () => deleteRelayData().catch((e) => toast(e.message, 'err')));
   $('input-import-backup').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
+    e.target.value = '';
     if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
   });
   $('btn-republish-manifest').addEventListener('click', () => republishManifest().catch((e) => toast(e.message, 'err')));
@@ -3563,7 +3693,7 @@ function init() {
   window.addEventListener?.('hashchange', () => {
     try {
       readPendingContact();
-      if (location.hash === '#procedure-template') setWorkspaceMode('roster');
+      openProcedureTemplatesFromLink();
       if (state.identity) showPendingContact();
       else renderShell();
     } catch (error) {
@@ -3625,6 +3755,12 @@ function renderManagedEvents() {
 function openEventOverview() {
   setWorkspaceMode('roster');
   rosterUi?.showOverview();
+}
+
+function openProcedureTemplatesFromLink() {
+  if (location.hash !== '#procedure-template' || !state.identity || !rosterUi) return;
+  setWorkspaceMode('roster');
+  rosterUi.showTemplates();
 }
 
 function setWorkspaceMode(mode) {
@@ -4083,7 +4219,7 @@ function initAiAndWalletModes() {
       $('ai-input').focus();
     },
   });
-  if (state.identity && location.hash === '#procedure-template') setWorkspaceMode('roster');
+  openProcedureTemplatesFromLink();
   $('btn-mode-chat')?.addEventListener('click', openHome);
   $('btn-mode-roster')?.addEventListener('click', openEventOverview);
   $('btn-mode-wallet')?.addEventListener('click', () => setWorkspaceMode('wallet'));

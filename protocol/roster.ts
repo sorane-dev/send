@@ -200,6 +200,8 @@ export interface RosterEntry {
 export type RosterEventBody =
   | {
       kind: 'entry.created';
+      /** Applicant-provided hint for manual review, never proof of identity. */
+      correction_request_id?: string;
       trust_level: RosterTrustLevel;
       status?: Exclude<RosterEntryStatus, 'removed'>;
       contact_id?: string;
@@ -229,6 +231,8 @@ export type RosterEventBody =
       kind: 'entry.status_changed';
       status: RosterEntryStatus;
       reason?: string;
+      correction_requested?: boolean;
+      replaces_entry_id?: string;
     }
   | {
       kind: 'entry.checkin';
@@ -250,6 +254,7 @@ export type RosterEventBody =
   | {
       kind: 'entry.removed';
       reason?: string;
+      replaced_by_entry_id?: string;
     };
 
 export interface SignedRosterEvent {
