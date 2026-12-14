@@ -8,6 +8,7 @@ import {
   generateEncryptionKeyPair,
   generateSigningKeyPair,
   keyHashFromDid,
+  openDeliveryEnvelope,
 } from '../protocol/delivery-envelope.js';
 import {
   compileProcedureTemplate,
@@ -659,6 +660,7 @@ test('the organizer can separate templates and drafts, retry publication, and re
   const toasts = [];
   let saved = 0;
   let failVaultSave = false;
+  const ackAttempts = [];
   let publishRequestCount = 0;
   let now = Date.now();
   const relay = createMemoryDeliveryRelayStore();
@@ -666,6 +668,10 @@ test('the organizer can separate templates and drafts, retry publication, and re
   const onlineForms = createMemoryOnlineFormStore();
   const relayFetch = async (url, init) => {
     if (url === './study-session.procedure.md') return new Response(studySessionMd);
+    if (init?.method === 'POST' && url.endsWith('/inbox/ack')) {
+      ackAttempts.push(JSON.parse(init.body).envelope_ids);
+      if (ackAttempts.length === 1) return new Response(null, { status: 503 });
+    }
     if (init?.method === 'PUT' && url.startsWith(`${relayUrl}/api/delivery/v1/forms/`)) {
       publishRequestCount += 1;
       if (publishRequestCount === 1) return new Response(null, { status: 503 });
@@ -683,7 +689,7 @@ test('the organizer can separate templates and drafts, retry publication, and re
   globalThis.fetch = relayFetch;
 
   try {
-    const { renderRosterView, renderEventList } = initRosterUi({
+    const { renderRosterView, renderEventList, ingestInboxResponses } = initRosterUi({
       state,
       saveState: async () => {
         if (failVaultSave) throw new Error('Vault write failed');
@@ -772,12 +778,42 @@ test('the organizer can separate templates and drafts, retry publication, and re
     await $('btn-roster-collect-online').trigger('click');
     assert.equal(retryDraft.events.length, 0);
     assert.match($('roster-refresh-status').textContent, /Vault write failed/);
+    assert.deepEqual(ackAttempts, [], 'never acknowledge answers after a failed vault write');
     failVaultSave = false;
+    const response = await openDeliveryEnvelope(answer.envelope, {
+      recipientDid: did, recipientPrivateJwk: encryption.privateJwk,
+    });
+    const relayId = response.envelopeId;
+    const polled = (overrides) => ingestInboxResponses(state.identity, [{ opened: response, relayId, ...overrides }]);
+    assert.equal(await polled({ relayId: '0'.repeat(64) }), 0);
+    assert.equal(await polled({ opened: { ...response, payload: { ...response.payload, form_sha256: '0'.repeat(64) } } }), 0);
+    assert.equal(await polled({ opened: { ...response, payload: { ...response.payload, roster_id: 'another' } } }), 0);
+    assert.deepEqual(ackAttempts, []);
+    assert.equal(await polled(), 1);
+    assert.equal(await relay.hasEnvelope(keyHash, relayId), true, 'first ACK failed');
     await $('btn-roster-collect-online').trigger('click');
-    assert.equal($('roster-entries-tbody').children[0].children[0].children[0].textContent, '検証用 太郎');
-    await $('btn-roster-collect-online').trigger('click');
+    assert.deepEqual(ackAttempts, [[relayId], [relayId]]);
+    assert.equal(await relay.hasEnvelope(keyHash, relayId), false, 'duplicate triggers an ACK retry');
     assert.equal(retryDraft.events.length, 1);
-    assert.match($('roster-entries-heading').textContent, /回答 1 件/);
+    const another = await prepareSpotResponseV2(opened, { full_name: '検証用 次郎' });
+    const next = await openDeliveryEnvelope(another.envelope, {
+      recipientDid: did, recipientPrivateJwk: encryption.privateJwk,
+    });
+    const pollAgain = () => polled({ opened: next, relayId: next.envelopeId });
+    assert.deepEqual(await Promise.all([pollAgain(), pollAgain()]), [1, 0]);
+    assert.equal(retryDraft.events.length, 2);
+    assert.equal(retryDraft.events.filter((ev) => ev.body.source_envelope_id === next.envelopeId).length, 1);
+    assert.ok($('roster-entries-tbody').children.some((row) => row.children[0].children[0].textContent === '検証用 太郎'));
+    await $('btn-roster-collect-online').trigger('click');
+    assert.equal(retryDraft.events.length, 2);
+    assert.match($('roster-entries-heading').textContent, /回答 2 件/);
+    const status = () => $('roster-entries-tbody').children[0].children[1].children[0];
+    failVaultSave = true;
+    status().value = 'active';
+    await status().trigger('change');
+    assert.equal(status().value, 'pending');
+    assert.deepEqual(toasts.at(-1), { msg: 'Vault write failed', kind: 'err' });
+    failVaultSave = false;
     await $('btn-roster-settings-panel').trigger('click');
     assert.equal($('roster-settings').classList.contains('hidden'), false);
 
@@ -789,7 +825,7 @@ test('the organizer can separate templates and drafts, retry publication, and re
     await $('btn-roster-renew-link').trigger('click');
     assert.equal(retryDraft.invitation.id, originalLink);
     assert.equal((await relayFetch(formUrl)).status, 200);
-    assert.equal(retryDraft.events.length, 1);
+    assert.equal(retryDraft.events.length, 2);
 
     $('roster-create-title').value = '第一避難所名簿';
     $('roster-template-kind').value = 'evacuee';

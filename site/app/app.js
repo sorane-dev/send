@@ -1,3 +1,5 @@
+import { SPOT_RESPONSE_CONTENT_TYPE, SPOT_RESPONSE_CONTENT_TYPE_V2 } from './protocol/spot-intake.js';
+import { ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE, ROSTER_SNAPSHOT_MIME_TYPE } from './protocol/roster.js';
 import { initPqcUi } from './pqc-ui.js';
 import { initRosterUi } from './roster-ui.js';
 import { ONLINE_FORM_PAGE, parseOnlineFormId } from './protocol/online-form-link.js';
@@ -195,6 +197,10 @@ function toast(msg, kind = 'ok') {
 }
 
 let vaultSession = null;
+// The exact ciphertext read on unlock (or written by this tab) is our revision.
+// The timestamp alone cannot distinguish two writes in the same second.
+let vaultRevision = null;
+const VAULT_CONFLICT = '別のタブでデータが更新されました。変更は保存されていません。ページを再読み込みしてからやり直してください。';
 let vaultWrites = Promise.resolve();
 let onboardingBusy = false;
 let composerSendInFlight = false;
@@ -213,12 +219,21 @@ function snapshot() {
 function writeVault(payload, session, expectedVault) {
   const serialized = JSON.stringify(payload);
   const write = vaultWrites.catch(() => {}).then(async () => {
-    const sealed = await session.seal(serialized);
-    if (expectedVault !== undefined && localStorage.getItem(STORAGE_VAULT) !== expectedVault) {
-      throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
-    }
-    localStorage.setItem(STORAGE_VAULT, JSON.stringify(sealed));
-    localStorage.removeItem(STORAGE_STATE);
+    const sealed = JSON.stringify(await session.seal(serialized));
+    const commit = () => {
+      const ordinaryWrite = expectedVault === undefined;
+      const expected = ordinaryWrite ? vaultRevision : expectedVault;
+      if ((ordinaryWrite && session !== vaultSession) || localStorage.getItem(STORAGE_VAULT) !== expected) {
+        throw new Error(VAULT_CONFLICT);
+      }
+      localStorage.setItem(STORAGE_VAULT, sealed);
+      vaultRevision = sealed;
+      vaultSession = session;
+      localStorage.removeItem(STORAGE_STATE);
+    };
+    // Serialize compare-and-write across same-origin tabs where Web Locks is available.
+    if (navigator.locks?.request) await navigator.locks.request(STORAGE_VAULT, commit);
+    else commit();
   });
   vaultWrites = write;
   return write;
@@ -835,7 +850,7 @@ async function startNewAccount() {
   }
 }
 
-function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }) {
+function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }, persist = true) {
   const existing = state.contacts[keyHash];
   if (existing && existing.did !== did) {
     throw new Error('The recipient key differs from the key you pinned');
@@ -861,7 +876,7 @@ function pinContact({ keyHash, did, alias, label, relays, manifest, trustLevel }
     trustLevel: trustLevel || existing?.trustLevel || 'self_asserted',
     tofuPinned: Boolean(existing),
   };
-  saveState();
+  if (persist) saveState();
 }
 
 function validateSafePublicHostname(rawDomain) {
@@ -1559,11 +1574,19 @@ async function syncInbox(quiet = false) {
   let added = 0;
   let approvalAdded = 0;
   const processedIds = [];
+  const responses = [];
   for (const item of allItems) {
     if (state.identity !== identity) return;
     try {
       const opened = await openEnvelopeWithManifestFallback(item.envelope);
       if (state.identity !== identity) return;
+      // Specialized inbox consumers own both persistence and ACK for these envelopes.
+      if (opened.contentType === SPOT_RESPONSE_CONTENT_TYPE_V2) {
+        responses.push({ opened, relayId: item.envelope_id });
+        continue;
+      }
+      if ([SPOT_RESPONSE_CONTENT_TYPE, ROSTER_EVENT_CONTENT_TYPE, ROSTER_RESTRICTED_CONTENT_TYPE,
+        ROSTER_SNAPSHOT_MIME_TYPE].includes(opened.contentType)) continue;
       const approvalReq = parseApprovalRequestPayload(opened.payload, opened.senderDid);
       if (approvalReq) {
         if (!isActiveDelegatedAgentInManifest(opened.senderDid, opened.verifiedActor)) {
@@ -1590,7 +1613,7 @@ async function syncInbox(quiet = false) {
           relays: [{ priority: 1, url: state.identity.relayUrl, provider: 'cloudflare' }],
           manifest: null,
           trustLevel: 'self_asserted',
-        });
+        }, false);
       }
       const list = (state.messages[senderKh] = state.messages[senderKh] || []);
       if (!list.some((m) => m.id === item.envelope_id)) {
@@ -1671,19 +1694,24 @@ async function syncInbox(quiet = false) {
     }
   }
   if (state.identity !== identity) return;
-  await saveState();
-  if (state.identity !== identity) return;
   if (processedIds.length > 0) {
+    await saveState();
+    if (state.identity !== identity) return;
     try {
       await ackProcessedEnvelopes(apiBase, processedIds);
     } catch {
       // Best-effort ACK; already saved locally and deduplicated by envelope_id on retry
     }
   }
+  if (state.identity !== identity) return;
+  const collected = responses.length ? await rosterUi.ingestInboxResponses(identity, responses) : 0;
+  if (state.identity !== identity) return;
   renderChatList();
   renderActiveChat();
   renderAgentManagement();
-  if (approvalAdded > 0) {
+  if (collected > 0) {
+    toast(`新しい回答を ${collected} 件、受付に保存しました`);
+  } else if (approvalAdded > 0) {
     toast(`Received ${approvalAdded} approval requests and ${added} messages`);
   } else if (added > 0 || !quiet) {
     toast(added > 0 ? `Received ${added} messages` : 'No new messages');
@@ -1996,7 +2024,7 @@ function handleRejectRequest(requestId) {
   toast(`Rejected approval request ${requestId}`);
 }
 
-async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase').value) {
+async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase').value, expectedVault = null) {
   if (passphrase && passphrase.length < 12) throw new Error('Use a vault passphrase of at least 12 characters.');
   if (!parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
     throw new Error('The account is missing private keys. Restore an encrypted backup.');
@@ -2022,15 +2050,14 @@ async function initializeVault(parsed, passphrase = $('onboard-vault-passphrase'
       credential.prfSecret.fill(0);
     }
   }
-  await writeVault(payload, session);
-  vaultSession = session;
+  await writeVault(payload, session, expectedVault);
   applySnapshot(payload);
   $('onboard-vault-passphrase').value = '';
 }
 
 async function protectWithPasskey() {
   ensureUnlockedPrivateKeys();
-  await initializeVault(snapshot(), '');
+  await initializeVault(snapshot(), '', vaultRevision);
   toast('Keys and history protected by your passkey');
 }
 
@@ -2069,10 +2096,11 @@ async function unlockLocalAccount(passphrase) {
   payload.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
   if (legacy) {
     await writeVault(payload, session, raw);
-  } else if (localStorage.getItem(STORAGE_VAULT) !== raw) {
-    throw new Error('ローカルアカウントが更新されました。もう一度ロックを解除してください。');
+  } else {
+    if (localStorage.getItem(STORAGE_VAULT) !== raw) throw new Error(VAULT_CONFLICT);
+    vaultRevision = raw;
+    vaultSession = session;
   }
-  vaultSession = session;
   applySnapshot(payload);
   $('onboard-vault-passphrase').value = '';
   $('onboard-unlock-passphrase').value = '';
@@ -2124,12 +2152,9 @@ async function exportBackup() {
   ensureUnlockedPrivateKeys();
   const pass = $('settings-passphrase').value;
   if (!pass) throw new Error('Enter your backup passphrase');
-  const payload = JSON.stringify({
-    identity: state.identity,
-    contacts: state.contacts,
-    messages: state.messages,
-    pendingApprovals: state.pendingApprovals,
-  });
+  await vaultWrites;
+  if (localStorage.getItem(STORAGE_VAULT) !== vaultRevision) throw new Error(VAULT_CONFLICT);
+  const payload = JSON.stringify(snapshot());
   const envelope = await wrapVaultWithPassphrase(pass, payload);
   const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -2138,7 +2163,8 @@ async function exportBackup() {
   a.download = `sorane-send-backup-${state.identity.keyHash.slice(0, 8)}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('Backup saved');
+  $('settings-passphrase').value = '';
+  toast('暗号化バックアップを作成しました');
 }
 
 async function exportRelayData() {
@@ -2229,6 +2255,7 @@ async function reportMessage(msg, peer) {
 }
 
 async function importBackupFile(file) {
+  const expectedVault = localStorage.getItem(STORAGE_VAULT);
   const envelope = JSON.parse(await file.text());
   if (!envelope || typeof envelope !== 'object' || envelope.schema !== 'sorane.send.wrapped-vault.v1') {
     throw new Error('Invalid backup file format');
@@ -2251,9 +2278,25 @@ async function importBackupFile(file) {
   ) {
     throw new Error('Backup payload failed identity validation');
   }
+  if (parsed.rosters !== undefined && (!parsed.rosters || typeof parsed.rosters !== 'object'
+    || Array.isArray(parsed.rosters) || Object.entries(parsed.rosters).some(([id, rec]) =>
+      rec?.roster?.roster_id !== id || !Array.isArray(rec.events) || typeof rec.roster.title !== 'string'))) {
+    throw new Error('バックアップ内の受付データを読み込めません。');
+  }
+  if (parsed.procedureTemplates !== undefined && (!Array.isArray(parsed.procedureTemplates)
+    || parsed.procedureTemplates.some((entry) => typeof entry?.source !== 'string' || typeof entry.title !== 'string'))) {
+    throw new Error('バックアップ内のテンプレートを読み込めません。');
+  }
+  if (expectedVault !== null || localStorage.getItem(STORAGE_STATE) !== null) {
+    if (state.identity && expectedVault !== vaultRevision) throw new Error(VAULT_CONFLICT);
+    const summary = parsed.rosters === undefined
+      ? 'この旧形式のファイルには受付台帳が含まれていません。'
+      : `ファイル内の受付は ${Object.keys(parsed.rosters).length} 件です。`;
+    if (!window.confirm(`${summary}この端末のアカウント・トーク・受付台帳・テンプレートを置き換えます。復元しますか？`)) return;
+  }
   parsed.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
-  await writeVault(parsed, session);
-  vaultSession = session;
+  await writeVault(parsed, session, expectedVault);
+  $('settings-passphrase').value = '';
   applySnapshot(parsed);
   $('onboard-vault-passphrase').value = '';
   renderShell();
@@ -3283,8 +3326,8 @@ function init() {
   renderShell();
 
   $('passkey-hint').textContent = isWebAuthnSupported()
-    ? `WebAuthn is available (RP ID: ${location.hostname || 'localhost'}). Use a synced passkey to restore your keys.`
-    : 'WebAuthn is unavailable. Use the backup option below.';
+    ? 'このブラウザに保存したデータをパスキーで保護します。他の端末に移すにはバックアップファイルが必要です。'
+    : 'このブラウザはパスキーを使えません。以下のバックアップをご利用ください。';
 
   $('btn-start').addEventListener('click', () => runOnboardingAction(startNewAccount));
   $('form-onboard-unlock').addEventListener('submit', (event) => {
@@ -3553,6 +3596,7 @@ function init() {
   $('btn-delete-relay-data')?.addEventListener('click', () => deleteRelayData().catch((e) => toast(e.message, 'err')));
   $('input-import-backup').addEventListener('change', (e) => {
     const f = e.target.files?.[0];
+    e.target.value = '';
     if (f) return importBackupFile(f).catch((err) => toast(err.message, 'err'));
   });
   $('btn-republish-manifest').addEventListener('click', () => republishManifest().catch((e) => toast(e.message, 'err')));

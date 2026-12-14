@@ -2,7 +2,7 @@
 // Organizer Roster UI controller for soraneSend Web PWA (Field-Ready Shelter Edition).
 
 import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
-import { deliverEnvelopeToRelays } from './protocol/delivery-client.js';
+import { ackInboxEnvelopes, deliverEnvelopeToRelays } from './protocol/delivery-client.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
 import { ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
 import {
@@ -50,6 +50,7 @@ import {
 } from './protocol/sdjwt-issuer.js';
 import {
   collectSpotRosterV2,
+  readSpotRosterRowV2,
   createSignedSpotFormV2,
   createSpotInvitationV2,
   SPOT_V2_MAX_FIELDS,
@@ -122,6 +123,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   let eventSaving = false;
   const publications = new Map();
   const refreshes = new Map();
+  const rosterWrites = new WeakMap();
   let cameraScanner = null;
   let pendingDuplicates = []; // [{ sourceEntryId, targetEntryId, label }]
   let procedureDraft = null;
@@ -707,19 +709,28 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       statusSel.value = entry.status;
       statusSel.addEventListener('change', async () => {
         const nextStatus = statusSel.value;
-        if (!state.identity?.signing) return;
-        const ev = await createSignedRosterEvent({
-          rosterId: rec.roster.roster_id,
-          entryId: entry.entry_id,
-          actorSigning: state.identity.signing,
-          body: nextStatus === 'removed'
-            ? { kind: 'entry.removed', reason: '管理者による抹消' }
-            : { kind: 'entry.status_changed', status: nextStatus },
-        });
-        rec.events = mergeRosterEvents(rec.events, [ev]);
-        saveState();
-        renderRosterView();
-        toast(`ステータスを ${nextStatus} に更新しました`);
+        const identity = state.identity;
+        if (!identity?.signing) return;
+        statusSel.disabled = true;
+        try {
+          await withRosterWrite(rec, async () => {
+            const ev = await createSignedRosterEvent({
+              rosterId: rec.roster.roster_id,
+              entryId: entry.entry_id,
+              actorSigning: identity.signing,
+              hlc: Math.max(Date.now(), entry.updated_at + 1),
+              body: nextStatus === 'removed'
+                ? { kind: 'entry.removed', reason: '管理者による抹消' }
+                : { kind: 'entry.status_changed', status: nextStatus },
+            });
+            await appendRosterEvents(rec, identity, [ev]);
+          });
+          toast(`ステータスを ${nextStatus} に更新しました`);
+        } catch (error) {
+          toast(error.message, 'err');
+        } finally {
+          renderRosterView();
+        }
       });
       tdStatus.append(statusSel);
 
@@ -1096,15 +1107,79 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (!offlineOnly && collected.relayErrors.length > 0) {
       throw new Error('回答を更新できませんでした。通信を確認して再試行してください。');
     }
+    return storeResponses(rec, identity, collected, quiet);
+  }
+
+  async function ingestInboxResponses(identity, responses) {
+    const batches = new Map();
+    for (const { opened, relayId } of responses) {
+      const rosterId = opened.payload?.roster_id;
+      const rec = typeof rosterId === 'string' && Object.hasOwn(ensureStore(), rosterId) && ensureStore()[rosterId];
+      if (!rec?.invitation || rec.roster.owner_anchor_did !== identity.did) continue;
+      try {
+        if (!batches.has(rec)) intakeDefinition(rec, identity);
+        const row = readSpotRosterRowV2(rec.invitation, opened, relayId);
+        if (!row) continue;
+        if (!batches.has(rec)) batches.set(rec, { rows: [], relayEnvelopeIds: [], rejected: 0 });
+        const batch = batches.get(rec);
+        batch.rows.push(row);
+        batch.relayEnvelopeIds.push(relayId);
+      } catch {
+        // Unknown, malformed and mismatched responses stay in the relay inbox.
+      }
+    }
+    let added = 0;
+    for (const [rec, batch] of batches) added += await storeResponses(rec, identity, batch, true);
+    return added;
+  }
+
+  // Polling, explicit collection and QR import may complete in any order. Deduplicate
+  // against the preceding committed log, never against another pending write.
+  function withRosterWrite(rec, operation) {
+    const previous = rosterWrites.get(rec) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(operation);
+    rosterWrites.set(rec, write);
+    return write;
+  }
+
+  async function appendRosterEvents(rec, identity, events) {
+    if (state.identity !== identity || ensureStore()[rec.roster.roster_id] !== rec) {
+      throw new Error('受付が変更されました。一覧から開き直してください。');
+    }
+    const previous = rec.events;
+    const merged = mergeRosterEvents(previous || [], events);
+    rec.events = merged;
+    try {
+      await saveState();
+    } catch (error) {
+      if (rec.events === merged) rec.events = previous;
+      throw error;
+    }
+  }
+
+  function storeResponses(rec, identity, collected, quiet) {
+    return withRosterWrite(rec, () => commitResponses(rec, identity, collected, quiet));
+  }
+
+  async function commitResponses(rec, identity, collected, quiet) {
+    const stillCurrent = () => state.identity === identity && ensureStore()[rec.roster.roster_id] === rec;
+    if (!stillCurrent()) return 0;
     const existingEntries = materializeRosterEntries(rec.roster, rec.events || []);
+    const entryIds = new Set(existingEntries.map((e) => e.entry_id));
     const existingEnvelopeIds = new Set(existingEntries.map((e) => e.source_envelope_id).filter(Boolean));
     const newEvents = [];
     const duplicates = [];
 
     for (const row of collected.rows) {
       if (existingEnvelopeIds.has(row.envelopeId)) continue;
+      if (entryIds.has(row.entryId)) {
+        collected.rejected++;
+        continue;
+      }
       const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, identity.signing);
-      if (state.identity !== identity || ensureStore()[rec.roster.roster_id] !== rec) return;
+      if (!stillCurrent()) return 0;
+      entryIds.add(row.entryId);
+      existingEnvelopeIds.add(row.envelopeId);
       const dups = findDuplicateCandidates(existingEntries, ev.body.dedup_digests || []);
       if (dups.length > 0) {
         duplicates.push({
@@ -1116,19 +1191,16 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       newEvents.push(ev);
     }
 
-    if (newEvents.length > 0) {
-      const previous = rec.events;
-      const merged = mergeRosterEvents(previous || [], newEvents);
-      rec.events = merged;
-      try {
-        await saveState();
-      } catch (error) {
-        if (rec.events === merged) rec.events = previous;
-        throw error;
-      }
+    if (newEvents.length > 0) await appendRosterEvents(rec, identity, newEvents);
+    if (!stillCurrent()) return 0;
+    // Retry an interrupted ACK even when all rows were saved on an earlier pass.
+    const ids = collected.relayEnvelopeIds.filter((id) => existingEnvelopeIds.has(id));
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      if (!stillCurrent()) return 0;
+      await ackInboxEnvelopes(identity.manifest.relays, identity.signing.privateJwk,
+        identity.signing.publicJwk, ids.slice(offset, offset + 50));
     }
-
-    if (state.identity !== identity) return;
+    if (!stillCurrent()) return 0;
     if (currentRecord() === rec) pendingDuplicates.push(...duplicates);
     renderRosterView();
     if (newEvents.length > 0 && !quiet) {
@@ -1138,6 +1210,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     } else if (newEvents.length === 0 && !quiet) {
       toast('新しい受付データはありませんでした');
     }
+    return newEvents.length;
   }
 
   async function refreshResponses(rec, quiet = false) {
@@ -2134,5 +2207,5 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
   });
 
-  return { renderRosterView, renderEventList, openRecord, showNewEvent, showOverview };
+  return { renderRosterView, renderEventList, openRecord, showNewEvent, showOverview, ingestInboxResponses };
 }

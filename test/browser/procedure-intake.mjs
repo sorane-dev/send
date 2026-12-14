@@ -606,3 +606,105 @@ test('a document submission form accepts PDFs and supports ordinary file transfe
     await browser.close();
   }
 });
+
+async function openAnotherTab(owner, origin) {
+  const tab = await owner.context().newPage();
+  tab.setDefaultTimeout(12_000);
+  await tab.goto(origin + '/app/');
+  await tab.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+  await tab.locator('#btn-onboard-passkey').click();
+  await tab.locator('#app-shell').waitFor();
+  return tab;
+}
+
+async function submitRegistration(applicant, href, openForm) {
+  const form = await openForm(applicant, href);
+  await form.locator('#answer-full_name').fill('試験 参加者');
+  await form.locator('#response-next').click();
+  await form.locator('#review-approve').click();
+  await form.locator('#queue-title').getByText('送信済み').waitFor();
+  await form.close();
+}
+
+test('continuity: polling before collection preserves the answer in the correct roster', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openPage, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    await prepareEvent(owner, '勉強会の参加登録', '受付 A', { fromTalk: true });
+    const href = await publishEvent(owner);
+    await owner.locator('#btn-mode-chat').click();
+    await submitRegistration(await openPage(mobile), href, openForm);
+    await owner.bringToFront();
+    // The home count must change before opening the roster triggers manual collection.
+    await owner.locator('#chat-event-list').getByText(/回答 1 件/).waitFor({ timeout: 25_000 });
+    await owner.locator('#chat-event-list').getByText('受付 A', { exact: true }).click();
+    await owner.waitForFunction(() => !document.querySelector('#btn-roster-collect-online').disabled);
+    const entries = owner.locator('#roster-entries-tbody');
+    assert.deepEqual(pageErrors, []);
+    assert.equal(await entries.getByText('試験 参加者', { exact: true }).count(), 1, 'The original response should appear exactly once after polling');
+    assert.doesNotMatch(await owner.locator('#chat-list').textContent(), /general_values|roster_id/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('continuity: an empty inbox sync in an older tab preserves an already saved draft', { timeout: 90_000 }, async (t) => {
+  const { browser, origin, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    const older = await openAnotherTab(owner, origin);
+    await owner.bringToFront();
+    await prepareEvent(owner, '勉強会の参加登録', '試験下書き', { fromTalk: true });
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#btn-event-save-draft').click();
+    await owner.locator('#roster-event-status').getByText('下書き', { exact: false }).waitFor();
+    const check = await openAnotherTab(owner, origin);
+    assert.match(await check.locator('#chat-event-list').textContent(), /試験下書き/);
+    await check.close();
+    await older.bringToFront();
+    await older.locator('#btn-home-sync').click();
+    await older.locator('#toast').getByText('No new messages').waitFor();
+    await prepareEvent(older, '勉強会の参加登録', '旧タブの変更', { fromTalk: true });
+    await older.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await older.locator('#btn-event-save-draft').click();
+    await older.locator('#event-review-error').getByText(/別のタブでデータが更新されました/).waitFor();
+    const reopened = await openAnotherTab(owner, origin);
+    assert.deepEqual(pageErrors, []);
+    assert.match(await reopened.locator('#chat-event-list').textContent(), /試験下書き/);
+    assert.doesNotMatch(await reopened.locator('#chat-event-list').textContent(), /旧タブの変更/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('continuity: a backup restores the event and collected answer along with the account', { timeout: 90_000 }, async (t) => {
+  const { browser, origin, enroll, openPage, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('試験 主催者');
+    await prepareEvent(owner, '勉強会の参加登録', '復元テスト', { fromTalk: true });
+    const href = await publishEvent(owner);
+    await owner.locator('#btn-roster-back-responses').click();
+    await submitRegistration(await openPage(mobile), href, openForm);
+    await owner.locator('#btn-roster-collect-online').click();
+    await owner.locator('#roster-entries-tbody').getByText('試験 参加者', { exact: true }).waitFor();
+    const event = await owner.locator('#chat-event-list').textContent();
+    assert.match(event, /復元テスト.*回答 1 件/);
+    const passphrase = 'synthetic test backup phrase';
+    await owner.locator('#btn-open-settings').click();
+    await owner.locator('#settings-passphrase').fill(passphrase);
+    const download = owner.waitForEvent('download');
+    await owner.locator('#btn-export-backup').click();
+    const file = await (await download).path();
+    const restored = await openPage();
+    await restored.goto(origin + '/app/');
+    await restored.locator('.onboard-advanced summary').click();
+    await restored.locator('#onboard-vault-passphrase').fill(passphrase);
+    await restored.locator('#input-onboard-import').setInputFiles(file);
+    await restored.locator('#app-shell').waitFor();
+    assert.deepEqual(pageErrors, []);
+    assert.equal(await restored.locator('#settings-keyhash').inputValue(), await owner.locator('#settings-keyhash').inputValue());
+    assert.equal(await restored.locator('#chat-event-list').textContent(), event);
+  } finally {
+    await browser.close();
+  }
+});
