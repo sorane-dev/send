@@ -150,7 +150,7 @@ async function publishEvent(page) {
 }
 
 test('a mobile applicant can revise and approve a response before it reaches the roster', { timeout: 90_000 }, async (t) => {
-  const { browser, origin, openPage, pageErrors, submissions } = await procedureBrowser(t, { firstSubmissionFault: 'before-commit' });
+  const { browser, origin, openPage, enroll, pageErrors, submissions } = await procedureBrowser(t, { firstSubmissionFault: 'before-commit' });
   try {
     const owner = await openPage();
     await owner.goto(origin + '/app/#procedure-template');
@@ -175,7 +175,19 @@ test('a mobile applicant can revise and approve a response before it reaches the
   - id: restricted_note
     label: 限定審査メモ
     sensitivity: restricted
-    allowed_roles: [review_supervisor]`);
+    allowed_roles: [review_supervisor]
+credential:
+  template_id: training-review-v1
+  formats: [dc+sd-jwt]
+  validity_days: 30
+  sd_jwt:
+    vct: https://example.org/vct/training-review
+  claims:
+    - name: completed_training
+      source_field: training_name
+      selective_disclosure: false
+    - name: followup_confirmed
+      source_field: called`);
     const upload = (markdown) => uploadControl.setInputFiles({
       name: 'site-entry.procedure.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown),
     });
@@ -220,7 +232,9 @@ test('a mobile applicant can revise and approve a response before it reaches the
     const link = await owner.locator('#link-roster-spot-open').getAttribute('href');
     assert.equal(link, issuedLink);
 
-    const applicant = await openPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const applicant = await enroll('試験 申請者', '/app/', mobile);
+    const holderDid = await applicant.evaluate(() =>
+      JSON.parse(localStorage.getItem('sorane_send_public_did_v1')).did);
     await applicant.goto(new URL(link, owner.url()).href);
     assert.match(link, /^\/app\/form\/#[A-Za-z0-9_-]{86}$/);
     const qr = owner.locator('#roster-invite-qr');
@@ -282,6 +296,15 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await entries.getByText('申請者氏名 試験 花子（修正）', { exact: false }).waitFor();
     assert.equal(await entries.locator('select').first().inputValue(), 'pending');
     assert.equal(await applicant.getByText('審査メモ', { exact: true }).count(), 0);
+    const issueButton = page => page.locator('#roster-entries-tbody').getByRole('button', { name: 'SD-JWT を発行', exact: true });
+    const downloadButton = page => page.locator('#roster-entries-tbody').getByRole('button', { name: '発行済み SD-JWT を保存' });
+    assert.equal(await issueButton(owner).count(), 0);
+    await entries.locator('select').first().selectOption('active');
+    await issueButton(owner).click();
+    await owner.locator('#toast').getByText(/「審査メモ」の必須入力/).waitFor();
+    assert.equal(await downloadButton(owner).count(), 0);
+    await entries.locator('select').first().selectOption('pending');
+    await issueButton(owner).waitFor({ state: 'hidden' });
     const editReview = page => page.locator('#roster-entries-tbody').getByRole('button', { name: '審査項目を編集' });
     const dialog = page => page.locator('#modal-review-fields');
     const memo = page => dialog(page).locator('#staff-review-staff_note');
@@ -326,6 +349,55 @@ test('a mobile applicant can revise and approve a response before it reaches the
     await dialog(restored).getByRole('button', { name: /review.txt.*ダウンロード/ }).click();
     assert.deepEqual(await readFile(await (await staffDownload).path()), staffFile);
     assert.equal(await restored.locator('#roster-entries-tbody select').first().inputValue(), 'pending');
+    await dialog(restored).getByRole('button', { name: '閉じる' }).click();
+    await restored.locator('#roster-entries-tbody select').first().selectOption('active');
+    restored.once('dialog', event => event.dismiss());
+    await issueButton(restored).click();
+    assert.equal(await downloadButton(restored).count(), 0);
+    await restored.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === 'vault' && key === 'account') {
+          IDBObjectStore.prototype.put = put;
+          throw new Error('Issuance storage failed');
+        }
+        return put.call(this, value, key);
+      };
+    });
+    restored.once('dialog', event => event.accept());
+    await issueButton(restored).click();
+    await restored.locator('#toast').getByText('Issuance storage failed').waitFor();
+    assert.equal(await downloadButton(restored).count(), 0);
+    const confirmation = new Promise(resolve => restored.once('dialog', async event => {
+      await event.accept();
+      resolve(event.message());
+    }));
+    await issueButton(restored).click();
+    assert.match(await confirmation, /常時開示/);
+    await downloadButton(restored).waitFor();
+    await restored.reload();
+    await restored.locator('#onboard-unlock-passphrase').fill(backupPassphrase);
+    await restored.locator('#btn-onboard-passkey').click();
+    await restored.locator('#btn-mode-roster').click();
+    await restored.locator('#roster-event-list').getByText('入構テスト', { exact: true }).click();
+    const credentialDownload = restored.waitForEvent('download');
+    await downloadButton(restored).click();
+    const artifact = JSON.parse(await readFile(await (await credentialDownload).path(), 'utf8'));
+    const [jwt, disclosure, terminator] = artifact.sd_jwt.split('~');
+    const [head, body, signature] = jwt.split('.');
+    const decode = part => JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
+    const payload = decode(body);
+    const issuerKey = await crypto.subtle.importKey('jwk', decode(payload.iss.slice('did:jwk:'.length)),
+      { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+    assert.ok(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, issuerKey,
+      Buffer.from(signature, 'base64url'), Buffer.from(head + '.' + body)));
+    assert.equal(payload.completed_training, '入構基礎研修');
+    assert.deepEqual(payload.cnf.jwk, decode(holderDid.slice('did:jwk:'.length)));
+    assert.deepEqual(decode(disclosure).slice(1), ['followup_confirmed', false]);
+    assert.equal(terminator, '');
+    assert.equal(payload._sd.length, 1);
+    assert.doesNotMatch(JSON.stringify(payload), /審査メモ|review.txt|staff_note|staff_document/);
+    assert.equal(await issueButton(restored).count(), 0);
     await restored.context().close();
     await owner.goto(origin + '/app/#');
     await owner.goto(origin + '/app/#procedure-template');

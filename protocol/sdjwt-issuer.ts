@@ -99,7 +99,7 @@ function findSdJwtTemplate(roster: Roster, templateId: string): CredentialTempla
 /** Issues an RFC 9901 SD-JWT VC (`dc+sd-jwt`) with selective disclosure and holder P-256 `cnf.jwk` binding. */
 export async function issueSdJwtFromRosterEntry(
   signer: SdJwtSigner,
-  params: IssueForRosterEntryParams,
+  params: IssueForRosterEntryParams & { alwaysDisclosedClaims?: readonly string[] },
 ): Promise<IssuedSdJwtResult> {
   const template = findSdJwtTemplate(params.roster, params.templateId);
   const spec = template.sd_jwt!;
@@ -111,17 +111,28 @@ export async function issueSdJwtFromRosterEntry(
   const iat = Math.floor(nowMs / 1000);
   const exp = iat + spec.validity_days * 86_400;
 
-  const claims: Record<string, unknown> = {};
-  const disclosures: Record<string, string> = {};
+  const claims = new Map<string, unknown>();
+  const disclosures = new Map<string, string>();
+  const alwaysDisclosed = new Set(params.alwaysDisclosedClaims ?? []);
+  const publicClaims = new Map<string, unknown>();
+  const reserved = new Set([
+    'iss', 'sub', 'aud', 'iat', 'exp', 'nbf', 'jti', 'vct', 'vct#integrity', 'cnf', 'status',
+    'roster_id', 'entry_id', '_sd_alg', '_sd', '...', '__proto__', 'constructor', 'prototype',
+  ]);
   const sdDigests: string[] = [];
 
   for (const [claimName, fieldId] of Object.entries(spec.claim_map)) {
     if (!Object.hasOwn(params.entry.general_values, fieldId)) continue;
     const value = params.entry.general_values[fieldId];
-    claims[claimName] = value;
+    if (reserved.has(claimName)) throw new Error(`Reserved SD-JWT claim: ${claimName}`);
+    claims.set(claimName, value);
+    if (alwaysDisclosed.has(claimName)) {
+      publicClaims.set(claimName, value);
+      continue;
+    }
     const salt = base64UrlEncode(crypto.getRandomValues(new Uint8Array(16)));
     const disclosure = base64UrlEncode(textEncoder.encode(JSON.stringify([salt, claimName, value])));
-    disclosures[claimName] = disclosure;
+    disclosures.set(claimName, disclosure);
     sdDigests.push(await sha256Base64Url(disclosure));
   }
 
@@ -131,6 +142,7 @@ export async function issueSdJwtFromRosterEntry(
     kid: signer.kid,
   };
   const payload: Record<string, unknown> = {
+    ...Object.fromEntries(publicClaims),
     iss: signer.issuerDid,
     vct: spec.vct,
     iat,
@@ -159,7 +171,7 @@ export async function issueSdJwtFromRosterEntry(
   const sigBytes = await signer.signEs256(textEncoder.encode(signingInput));
   const issuerJwt = `${signingInput}.${base64UrlEncode(sigBytes)}`;
 
-  const discList = Object.values(disclosures);
+  const discList = [...disclosures.values()];
   const sdJwtCompact = `${issuerJwt}~${discList.join('~')}${discList.length ? '~' : ''}`;
 
   const credentialId = params.credentialId ?? randomId('sdjwt');
@@ -181,9 +193,9 @@ export async function issueSdJwtFromRosterEntry(
     templateId: template.template_id,
     format: 'dc+sd-jwt',
     vct: spec.vct,
-    claims,
+    claims: Object.fromEntries(claims),
     sdJwtCompact,
-    disclosures,
+    disclosures: Object.fromEntries(disclosures),
     issuedAt,
     expiresAt,
     statusListUrl: template.status_list_url,
