@@ -11,12 +11,15 @@ import { base64UrlEncode } from './cose-envelope.js';
 import {
   ROSTER_SCHEMA,
   validateRosterFieldDefinition,
+  validateRosterFieldValue,
   type CredentialTemplate,
   type Roster,
+  type RosterEntry,
   type RosterEntryStatus,
   type RosterExportMask,
   type RosterField,
   type RosterFieldType,
+  type RosterFieldValue,
 } from './roster.js';
 import type { SpotFormV2 } from './spot-intake.js';
 import {
@@ -661,6 +664,48 @@ function fieldTypeToJsonSchema(field: ProcedureFieldSpec): Record<string, unknow
     default:
       return { type: 'string', title: field.label };
   }
+}
+
+/** Project a reviewed response into only the fields declared as SD-JWT claims. */
+export function prepareProcedureSdJwtEntry(
+  template: ParsedProcedureTemplate,
+  entry: RosterEntry,
+  reviewValues: Readonly<Record<string, unknown>> = {},
+): RosterEntry {
+  if (!template.credential?.sd_jwt || !template.credential.formats.includes('dc+sd-jwt')) {
+    throw new Error('この手続きには SD-JWT の発行設定がありません。');
+  }
+  if (entry.status === 'removed' || template.workflow.auto_revoke_on_statuses.includes(entry.status)
+    || !template.workflow.issue_allowed_statuses.includes(entry.status)) {
+    throw new Error('この審査ステータスでは証明書を発行できません。');
+  }
+
+  const review = new Map(template.review_fields.map(field => [field.id, field]));
+  const intake = new Map(template.intake_fields.map(field => [field.id, field]));
+  const read = (field: ProcedureFieldSpec, values: Readonly<Record<string, unknown>>) => {
+    const value = Object.hasOwn(values, field.id) ? values[field.id] : undefined;
+    try {
+      return validateRosterFieldValue(field, value);
+    } catch (cause) {
+      throw new Error(`「${field.label}」の必須入力または入力形式を確認してください。`, { cause });
+    }
+  };
+  for (const field of review.values()) {
+    if (field.required) read(field, reviewValues);
+  }
+
+  const projected = new Map<string, RosterFieldValue>();
+  for (const { source_field: id } of template.credential.claims) {
+    const reviewField = review.get(id);
+    const field = reviewField ?? intake.get(id);
+    if (!field) throw new Error(`証明書の項目に対応する定義がありません（${id}）。`);
+    if (field.sensitivity === 'restricted' || field.type === 'file') {
+      throw new Error(`「${field.label}」はこの画面から証明書に含められません。`);
+    }
+    const value = read(field, reviewField ? reviewValues : entry.general_values);
+    if (value !== undefined) projected.set(id, value);
+  }
+  return { ...entry, general_values: Object.fromEntries(projected) };
 }
 
 /**

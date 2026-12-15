@@ -15,7 +15,7 @@ import {
   verifySignedManifest,
 } from './protocol/delivery-envelope.js';
 import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
-import { compileProcedureTemplate, parseProcedureTemplateMarkdown } from './protocol/procedure-template.js';
+import { compileProcedureTemplate, parseProcedureTemplateMarkdown, prepareProcedureSdJwtEntry } from './protocol/procedure-template.js';
 import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
 import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
@@ -914,6 +914,109 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     actions.append(button);
   }
 
+  function procedureCredential(rec, entry) {
+    const templateId = rec.procedure?.template.credential?.template_id;
+    return entry.issued_credentials.find(c => c.status === 'active' && c.template_id === templateId && c.format === 'dc+sd-jwt');
+  }
+
+  function downloadProcedureCredential(artifact) {
+    downloadText(`${artifact.credential_id}.json`, JSON.stringify(artifact, null, 2), 'application/json;charset=utf-8');
+  }
+
+  async function issueProcedureCredential(rec, entry) {
+    const identity = state.identity;
+    const { template } = rec.procedure;
+    return withRosterWrite(rec, async () => {
+      const entries = materializeRosterEntries(rec.roster, rec.events || []);
+      const current = entries.find(row => row.entry_id === entry.entry_id);
+      if (state.identity !== identity || currentRecord() !== rec || identity?.did !== rec.roster.owner_anchor_did
+        || !current || current.updated_at !== entry.updated_at || procedureCredential(rec, current)) {
+        throw new Error('回答が更新されました。一覧から確認し直してください。');
+      }
+      const blocked = intakeBlock(template);
+      if (blocked) throw new Error(blocked);
+      const values = rec.reviewValues || {};
+      const reviewed = prepareProcedureSdJwtEntry(template, current,
+        Object.hasOwn(values, current.entry_id) ? values[current.entry_id] : undefined);
+      const holderDid = current.reply_target?.did;
+      if (!holderDid?.startsWith('did:jwk:') || holderDid === identity.did) {
+        throw new Error('申請者の返信先 DID を確認できないため発行できません。');
+      }
+      const holderPublicJwk = publicJwkFromDidJwk(holderDid);
+      const claims = template.credential.claims.flatMap(({ name, source_field, selective_disclosure }) =>
+        Object.hasOwn(reviewed.general_values, source_field)
+          ? [`${name}　${JSON.stringify(reviewed.general_values[source_field])}${selective_disclosure ? '' : '（常時開示）'}`] : []);
+      if (!window.confirm([
+        '返信先 DID が申請者のものであることと、証明書の記載内容を確認してください。',
+        '「常時開示」の項目は提示時に常に表示されます。', holderDid, ...claims, 'この内容で SD-JWT を発行しますか？',
+      ].join('\n'))) return;
+
+      const signer = createLocalWebCryptoSdJwtSigner(identity.did, identity.signing.privateJwk);
+      const lastStatusIndex = entries.reduce((highest, row) => row.issued_credentials.reduce(
+        (max, credential) => Math.max(max, credential.status_list_index ?? -1), highest), -1);
+      const signed = await issueSdJwtFromRosterEntry(signer, {
+        roster: rec.roster,
+        entry: reviewed,
+        templateId: template.credential.template_id,
+        holderPublicJwk,
+        statusListIndex: lastStatusIndex + 1,
+        alwaysDisclosedClaims: template.credential.claims.filter(claim => !claim.selective_disclosure).map(claim => claim.name),
+      });
+      const event = await createSignedRosterEvent({
+        rosterId: rec.roster.roster_id,
+        entryId: current.entry_id,
+        actorSigning: identity.signing,
+        hlc: Math.max(Date.now(), current.updated_at + 1),
+        body: { kind: 'entry.credential_issued', credential: signed.credentialRef },
+      });
+      // The encrypted vault keeps the signed artifact for download after a reload.
+      const previous = rec.procedureCredentials;
+      const artifact = {
+        entry_id: current.entry_id,
+        format: 'dc+sd-jwt',
+        credential_id: signed.credentialId,
+        sd_jwt: signed.sdJwtCompact,
+      };
+      rec.procedureCredentials = { ...previous, [signed.credentialId]: artifact };
+      try {
+        await appendRosterEvents(rec, identity, [event]);
+      } catch (error) {
+        rec.procedureCredentials = previous;
+        throw error;
+      }
+      renderRosterView();
+      toast('SD-JWT を発行しました。回答一覧から保存できます。');
+    });
+  }
+
+  function renderProcedureCredentialAction(rec, entry, actions) {
+    const template = rec.procedure?.template;
+    if (!template?.credential?.sd_jwt || !template.credential.formats.includes('dc+sd-jwt')
+      || rec.roster.owner_anchor_did !== state.identity?.did || entry.status === 'removed'
+      || template.workflow.auto_revoke_on_statuses.includes(entry.status)) return;
+    const issued = procedureCredential(rec, entry);
+    const artifacts = rec.procedureCredentials || {};
+    const artifact = issued && Object.hasOwn(artifacts, issued.credential_id) && artifacts[issued.credential_id];
+    if (issued && !artifact) return;
+    if (!issued && (!template.workflow.issue_allowed_statuses.includes(entry.status) || intakeBlock(template))) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn small-btn';
+    button.textContent = artifact ? '発行済み SD-JWT を保存' : 'SD-JWT を発行';
+    button.addEventListener('click', async () => {
+      if (artifact) return downloadProcedureCredential(artifact);
+      button.disabled = true;
+      try {
+        await issueProcedureCredential(rec, entry);
+      } catch (error) {
+        toast(error.message, 'err');
+      } finally {
+        button.disabled = false;
+      }
+    });
+    actions.append(button);
+  }
+
   async function downloadRosterAttachment(value) {
     const bytes = base64UrlDecode(value.data_b64u);
     const actualHash = await sha256Hex(bytes);
@@ -1093,6 +1196,8 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         button.addEventListener('click', () => showReviewFields(rec, entry));
         actWrap.append(button);
       }
+
+      renderProcedureCredentialAction(rec, entry, actWrap);
 
       if (!rec.procedure) {
         const btnSupply = document.createElement('button');

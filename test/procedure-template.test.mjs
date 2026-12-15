@@ -13,6 +13,7 @@ import {
 import {
   compileProcedureTemplate,
   parseProcedureTemplateMarkdown,
+  prepareProcedureSdJwtEntry,
 } from '../protocol/procedure-template.js';
 import {
   createSignedRosterEvent,
@@ -23,7 +24,7 @@ import {
 } from '../protocol/roster.js';
 import {
   createLocalWebCryptoSdJwtSigner,
-  createSdJwtIssuerAdapter,
+  issueSdJwtFromRosterEntry,
   createSdJwtPresentation,
 } from '../protocol/sdjwt-issuer.js';
 import {
@@ -328,14 +329,21 @@ test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec ->
   // 4. Issue SD-JWT VC from compiled Roster + CredentialTemplate -> citizen selectively discloses ONLY disaster_name & damage_level
   const nowSec = Math.floor(Date.now() / 1000);
   const sdSigner = createLocalWebCryptoSdJwtSigner(municipality.did, municipality.privateJwk);
-  const sdAdapter = createSdJwtIssuerAdapter(sdSigner);
-  const issuedVc = await sdAdapter.issueForRosterEntry({
+  assert.throws(() => prepareProcedureSdJwtEntry(parsed, entry), /認定された被害の程度/);
+  const reviewValues = { ...entry.general_values, damage_level: '全壊', confidential_note: 'internal only' };
+  const preparedEntry = prepareProcedureSdJwtEntry(parsed, entry, reviewValues);
+  assert.equal(preparedEntry.general_values.damage_level, '全壊');
+  assert.equal(preparedEntry.general_values.confidential_note, undefined);
+  assert.equal(preparedEntry.general_values.damage_summary, undefined);
+  assert.throws(() => prepareProcedureSdJwtEntry(parsed, { ...entry, status: 'pending' }, reviewValues), /審査ステータス/);
+  const issuedVc = await issueSdJwtFromRosterEntry(sdSigner, {
     roster: compiled.roster,
-    entry,
+    entry: preparedEntry,
     templateId: 'risai-certificate-v1',
     holderPublicJwk: citizen.publicJwk,
     statusListIndex: 12,
     nowMs: nowSec * 1000,
+    alwaysDisclosedClaims: parsed.credential.claims.filter(claim => !claim.selective_disclosure).map(claim => claim.name),
   });
   assert.equal(issuedVc.vct, 'https://send.sorane.dev/vct/disaster-certificate/v1');
 
@@ -355,7 +363,9 @@ test('Declarative Procedure Template (risai-shomei.procedure.md): OID4VP spec ->
     nowSec,
   );
   assert.equal(verified.claims.disaster_name, '令和8年〇〇地震');
-  assert.equal(verified.claims.damage_level, '大規模半壊');
+  assert.equal(verified.claims.damage_level, '全壊');
+  assert.equal(verified.claims.certificate_no, 'R8-00123');
+  assert.equal(verified.claims.issuing_municipality, 'そらね市');
   assert.equal(verified.claims.dwelling_address, undefined); // Hidden via selective disclosure!
   assert.equal(verified.claims.holder_name, undefined); // Hidden via selective disclosure!
 
