@@ -28,7 +28,7 @@
     "send:mcp": "node mcp/server.js"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "fake-indexeddb": "6.2.9",
     "playwright-core": "1.65.2",
     "typescript": "7.0.2",
