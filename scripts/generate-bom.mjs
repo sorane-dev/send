@@ -438,6 +438,8 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       evidence: {
         occurrences: [
           { location: 'protocol/crypto-agility.ts' },
+          { location: 'protocol/ds5x1-profile.ts' },
+          { location: 'protocol/sandbox-artifacts.ts' },
           { location: 'protocol/crypto-primitives-pure.ts' },
           { location: 'protocol/pqc-migration.ts' },
           { location: 'protocol/ml-dsa.ts' },
@@ -472,6 +474,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       evidence: {
         occurrences: [
           { location: 'worker/delivery-relay.ts' },
+          { location: 'worker/crypto-audit.ts' },
           { location: 'worker/compliance.ts' },
           { location: 'worker/s3-presign.ts' },
           { location: 'worker/vc-verifier.ts' },
@@ -497,6 +500,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
       evidence: {
         occurrences: [
           { location: 'crates/send-crypto/src/agility.rs' },
+          { location: 'crates/send-crypto/src/ds5x1_profile.rs' },
           { location: 'crates/send-crypto/src/cose.rs' },
           { location: 'crates/send-crypto/src/chunked.rs' },
           { location: 'crates/send-crypto/src/receipt.rs' },
@@ -2142,9 +2146,268 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
     ...algorithms,
     ...protocols,
     ...cryptoMaterials,
-  ];
+  ].map(enrichDs5x1CbomComponent);
 
   return { components: allComponents, dependencies };
+}
+
+function mergeProps(existing, additions) {
+  const map = new Map();
+  for (const p of existing || []) map.set(p.name, p.value);
+  for (const [k, v] of Object.entries(additions)) {
+    if (!map.has(k) && v !== undefined && v !== null) {
+      map.set(k, String(v));
+    }
+  }
+  return Array.from(map.entries()).map(([name, value]) => ({ name, value }));
+}
+
+function enrichDs5x1CbomComponent(comp) {
+  const ref = comp['bom-ref'] || '';
+  if (comp.type !== 'cryptographic-asset') {
+    if (comp.properties?.some((p) => p.name === 'send:ecosystem' && p.value === 'vendored-js')) {
+      return {
+        ...comp,
+        properties: mergeProps(comp.properties, { 'ca:vendored-library': 'true' }),
+      };
+    }
+    return comp;
+  }
+
+  const cp = comp.cryptoProperties || {};
+  const assetType = cp.assetType;
+
+  // Common CA-INV-02(4)/(5)/(6) defaults overridable per asset
+  const commonDefaults = {
+    'ca:data-confidentiality-period': 'medium-term-10y',
+    'ca:data-retention-period': '7-years',
+    'ca:post-hoc-verification': 'true',
+    'ca:modifiability': 'profile-configurable',
+    'ca:externally-fixed': 'false',
+    'ca:exception-candidate': 'false',
+    'ca:impl-status:ts-web': 'supported',
+    'ca:impl-status:ts-worker': 'supported',
+    'ca:impl-status:rust': 'supported',
+    'ca:impl-status:mobile-ffi': 'supported',
+    'ca:key-lifecycle-owner': '情報システム統括部門 暗号プロファイル管理者',
+  };
+
+  if (assetType === 'protocol') {
+    const out = structuredClone(comp);
+    if (ref === 'crypto:proto:tls-1.3') {
+      if (!out.cryptoProperties.protocolProperties.cryptoRefArray?.length) {
+        out.cryptoProperties.protocolProperties.cryptoRefArray = [
+          'crypto:alg:aes-256-gcm',
+          'crypto:alg:chacha20-poly1305',
+          'crypto:alg:ml-kem-768',
+          'crypto:alg:x25519',
+        ];
+      }
+      out.properties = mergeProps(out.properties, {
+        ...commonDefaults,
+        'ca:externally-fixed': 'true',
+        'ca:external-standard-ref': 'RFC 8446 / Cloudflare TLS 1.3 + X25519MLKEM768',
+        'ca:tls-min-version': '1.3',
+        'ca:tls-key-exchange-groups': 'X25519MLKEM768:X25519:P-256',
+      });
+      return out;
+    }
+    if (ref === 'crypto:proto:icao-9303-passport-access') {
+      out.properties = mergeProps(out.properties, {
+        ...commonDefaults,
+        'ca:modifiability': 'fixed-by-external-spec',
+        'ca:externally-fixed': 'true',
+        'ca:external-standard-ref': 'ICAO Doc 9303 Part 11',
+        'ca:exception-candidate': 'true',
+        'ca:impl-status:ts-web': 'not-applicable',
+        'ca:impl-status:ts-worker': 'not-applicable',
+        'ca:impl-status:rust': 'supported',
+      });
+      return out;
+    }
+    out.properties = mergeProps(out.properties, {
+      ...commonDefaults,
+      'ca:data-confidentiality-period': ref === 'crypto:proto:cose-sign-then-encrypt-v2' || ref === 'crypto:proto:chunked-streaming-aead-v1'
+        ? 'long-term-hndl-sensitive'
+        : 'medium-term-10y',
+    });
+    return out;
+  }
+
+  if (assetType === 'related-crypto-material' || assetType === 'certificate') {
+    const materialSpecific = {
+      'crypto:material:root-signing-key': {
+        'ca:storage-location': 'WebAuthn PRF / PBKDF2 WrappedVault (client) + OS keyring',
+        'ca:expiration-policy': 'rotatable via KeySuccessionCert; gov-pqc-2027 annual review',
+      },
+      'crypto:material:recipient-encryption-key': {
+        'ca:storage-location': 'WrappedVault + client RAM (zeroized on drop)',
+        'ca:expiration-policy': 'rotatable per manifest seq; retiring key cutoffSupported',
+      },
+      'crypto:material:cek-and-blob-key': {
+        'ca:storage-location': 'ephemeral per-envelope/per-blob RAM only',
+        'ca:expiration-policy': 'ephemeral single-use; bounded by envelope TTL',
+      },
+      'crypto:material:relay-receipt-issuer-key': {
+        'ca:storage-location': 'Cloudflare Worker Secret / Rust relay KMS/keystore',
+        'ca:expiration-policy': '90-365d scheduled rotation',
+      },
+      'crypto:material:hmac-and-s3-secrets': {
+        'ca:storage-location': 'Cloudflare Secret / env secret (ZeroizeOnDrop)',
+        'ca:expiration-policy': '90d operator secret rotation',
+      },
+    }[ref] || {
+      'ca:storage-location': 'client/server managed keystore (non-plaintext)',
+      'ca:expiration-policy': 'policy-managed lifecycle',
+    };
+
+    return {
+      ...comp,
+      properties: mergeProps(comp.properties, {
+        ...commonDefaults,
+        ...materialSpecific,
+      }),
+    };
+  }
+
+  // Algorithm asset enrichment
+  const DEFAULT_PARAM_SET = {
+    'crypto:alg:os-csprng': '256',
+    'crypto:alg:passport-aes-cbc': '128/256',
+    'crypto:alg:passport-aes-cmac': '128',
+    'crypto:alg:passport-dh': '2048',
+    'crypto:alg:passport-ecdh': 'P-256',
+    'crypto:alg:passport-retail-mac': '112',
+    'crypto:alg:passport-sha-1': '160',
+    'crypto:alg:passport-tdes-cbc': '112',
+    'crypto:alg:rsassa-pkcs1v15-sha256': '2048+',
+    'crypto:alg:x25519': 'Curve25519',
+  };
+  const enrichedAlgComp =
+    !cp.algorithmProperties?.parameterSetIdentifier && DEFAULT_PARAM_SET[ref]
+      ? {
+          ...comp,
+          cryptoProperties: {
+            ...cp,
+            algorithmProperties: {
+              ...cp.algorithmProperties,
+              parameterSetIdentifier: DEFAULT_PARAM_SET[ref],
+            },
+          },
+        }
+      : comp;
+
+  const ap = enrichedAlgComp.cryptoProperties?.algorithmProperties || {};
+  const nist = ap.nistQuantumSecurityLevel ?? 0;
+  const isPassport = ref.startsWith('crypto:alg:passport-');
+  const isSha1Ws = ref === 'crypto:alg:sha-1-websocket-rfc6455';
+  const isExperimental =
+    ref.includes('slh-dsa') || ref === 'crypto:alg:fn-dsa-512' || ref === 'crypto:alg:bbs-bls12-381-sha256';
+
+  let registryState = 'production';
+  let govState = 'production';
+  let cryptrecCat = nist >= 1 ? 'pqc-list' : 'e-gov-recommended';
+  let threatModel = nist >= 1 ? 'quantum-safe' : 'tnfl';
+  let hndlPriority = 'none';
+  let targetDate = 'none';
+  let exceptionCandidate = 'false';
+  let externallyFixed = 'false';
+  let extRef = null;
+  let modifiability = 'profile-configurable';
+  let implWeb = 'supported';
+  let implWorker = 'supported';
+  let implRust = 'supported';
+  let implFfi = 'supported';
+  let cert = 'unvalidated-oss-ts-and-rust';
+
+  if (isPassport) {
+    registryState = 'exception-only';
+    govState = 'exception-only';
+    cryptrecCat = 'monitored-or-unlisted';
+    threatModel = 'tnfl';
+    targetDate = 'exception-external';
+    exceptionCandidate = 'true';
+    externallyFixed = 'true';
+    extRef = 'ICAO Doc 9303 Part 11';
+    modifiability = 'fixed-by-external-spec';
+    implWeb = 'not-applicable';
+    implWorker = 'not-applicable';
+  } else if (isSha1Ws) {
+    registryState = 'exception-only';
+    govState = 'exception-only';
+    cryptrecCat = 'monitored-or-unlisted';
+    threatModel = 'none-integrity-handshake';
+    targetDate = 'exception-external';
+    exceptionCandidate = 'true';
+    externallyFixed = 'true';
+    extRef = 'RFC 6455 WebSocket Sec-WebSocket-Accept';
+    modifiability = 'fixed-by-external-spec';
+    implWeb = 'not-applicable';
+  } else if (isExperimental) {
+    registryState = 'experimental';
+    govState = 'experimental';
+    cryptrecCat = 'candidate-or-draft';
+    threatModel = 'quantum-safe';
+    targetDate = '2027-03-31';
+    exceptionCandidate = 'true';
+    if (ref === 'crypto:alg:bbs-bls12-381-sha256') {
+      threatModel = 'tnfl';
+      implWorker = 'not-applicable';
+      implRust = 'not-applicable';
+      implFfi = 'not-applicable';
+    }
+  } else if (ref === 'crypto:alg:ecdh-es-p256') {
+    registryState = 'production';
+    govState = 'verify-only';
+    threatModel = 'HNDL';
+    hndlPriority = 'high';
+    targetDate = '2030-12-31';
+    exceptionCandidate = 'true';
+  } else if (ref === 'crypto:alg:ecdsa-p256-sha256') {
+    registryState = 'production';
+    govState = 'verify-only';
+    threatModel = 'tnfl';
+    targetDate = '2031-12-31';
+    exceptionCandidate = 'true';
+  } else if (ref === 'crypto:alg:rsassa-pkcs1v15-sha256') {
+    registryState = 'verify-only';
+    govState = 'verify-only';
+    threatModel = 'tnfl';
+    targetDate = '2031-12-31';
+    exceptionCandidate = 'true';
+    externallyFixed = 'true';
+    extRef = 'External OIDC IdP / g-BizID JWKS';
+    cert = 'platform-webcrypto';
+  } else if (ref === 'crypto:alg:x25519') {
+    cryptrecCat = 'monitored-or-unlisted';
+    threatModel = 'quantum-safe'; // hybrid component inside X-Wing
+  } else if (ref === 'crypto:alg:camellia-256-gcm') {
+    govState = 'verify-only';
+  } else if (ref === 'crypto:alg:aes-256-gcm' || ref === 'crypto:alg:os-csprng' || ref === 'crypto:alg:sha-256' || ref === 'crypto:alg:sha-384' || ref === 'crypto:alg:sha-512') {
+    cert = 'platform-webcrypto-and-oss-rust';
+  }
+
+  return {
+    ...enrichedAlgComp,
+    properties: mergeProps(enrichedAlgComp.properties, {
+      ...commonDefaults,
+      'ca:modifiability': modifiability,
+      'ca:externally-fixed': externallyFixed,
+      ...(extRef ? { 'ca:external-standard-ref': extRef } : {}),
+      'ca:exception-candidate': exceptionCandidate,
+      'ca:registry-state': registryState,
+      'ca:profile-gov-pqc-2027-state': govState,
+      'ca:cryptrec-category': cryptrecCat,
+      'ca:threat-model': threatModel,
+      'ca:hndl-priority': hndlPriority,
+      'ca:target-migration-date': targetDate,
+      'ca:module-certification': cert,
+      'ca:impl-status:ts-web': implWeb,
+      'ca:impl-status:ts-worker': implWorker,
+      'ca:impl-status:rust': implRust,
+      'ca:impl-status:mobile-ffi': implFfi,
+    }),
+  };
 }
 
 function buildMetadata(rootMeta, bomKind, timestamp) {

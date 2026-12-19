@@ -946,6 +946,24 @@
         }
       }
     },
+    "/admin/crypto-posture": {
+      "get": {
+        "summary": "Zero-knowledge live cryptography audit summary and JSONL stream (DS-5x1 CA-GOV-04, CA-INV-04)",
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "enum": ["json", "jsonl"] }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Live crypto posture summary or application/x-ndjson event stream" },
+          "401": { "description": "unauthorized" },
+          "503": { "description": "admin_compliance_not_configured" }
+        }
+      }
+    },
     "/self/export": {
       "get": {
         "summary": "Export authenticated root identity's relay-stored data (APPI Art. 33 / GDPR Art. 15 & 20)",

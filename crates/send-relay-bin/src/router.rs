@@ -21,13 +21,15 @@ use send_crypto::cose::{
 use send_crypto::delegation::{compute_effective_scopes, verify_delegation_credential};
 use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
 use send_crypto::sigv4::{S3PresignConfig, presign_s3_url, sign_s3_request_with_query};
+use send_relay_core::audit::{CryptoAuditEvent, CryptoAuditLog};
 use send_relay_core::compliance::{
     AccessAuditEventType, AccessAuditRecord, ClientNetworkInfo, ComplianceStore,
     ComplianceTargetKind, DEFAULT_ACCESS_LOG_TTL_MS, LegalHoldRecord, MemoryComplianceStore,
     SuspensionRecord, seal_access_network_info, verify_admin_audit_chain,
 };
 use send_relay_core::directory::{
-    is_blind_alias, normalize_alias_key, verify_oid4vp_kb_jwt_strict,
+    GbizAccountType, extract_gbiz_account_type, is_blind_alias, normalize_alias_key,
+    parse_corporate_alias_key, verify_oid4vp_kb_jwt_strict,
 };
 use send_relay_core::ssrf::{SsrfError, resolve_and_validate_https_url, validate_notification_url};
 use send_relay_core::store::{
@@ -109,6 +111,7 @@ pub struct RouterOptions {
     pub http_client: reqwest::Client,
     pub custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
     pub custom_storage_origins: HashSet<String>,
+    pub audit_log: Arc<CryptoAuditLog>,
 }
 
 impl Default for RouterOptions {
@@ -140,7 +143,30 @@ impl Default for RouterOptions {
             http_client: default_http_client(),
             custom_storage_cipher: None,
             custom_storage_origins: HashSet::new(),
+            audit_log: Arc::new(CryptoAuditLog::default()),
         }
+    }
+}
+
+fn public_jwk_alg_name(jwk: &PublicJwk) -> String {
+    match jwk {
+        PublicJwk::Ec { crv, .. } if crv == "P-256" => "ES256".to_string(),
+        PublicJwk::Akp { alg, .. } => alg.clone(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn did_alg_name(did: &DidJwk) -> Option<String> {
+    did.decode_public_jwk()
+        .ok()
+        .map(|jwk| public_jwk_alg_name(&jwk))
+}
+
+fn active_profile_label(opts: &RouterOptions) -> &'static str {
+    if opts.agility_policy.ecdsa_p256 == send_crypto::agility::LifecycleState::VerifyOnly {
+        "gov-pqc-2027"
+    } else {
+        "compat-default"
     }
 }
 
@@ -1177,6 +1203,35 @@ fn lifecycle_state_str(st: send_crypto::agility::LifecycleState) -> &'static str
     }
 }
 
+#[derive(Deserialize)]
+struct CryptoPostureQuery {
+    format: Option<String>,
+}
+
+async fn get_admin_crypto_posture(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Query(q): Query<CryptoPostureQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_admin_auth(&opts, &headers) {
+        return resp;
+    }
+    if q.format.as_deref() == Some("jsonl") {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+            opts.audit_log.to_jsonl(),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "profile": active_profile_label(&opts),
+        "summary": opts.audit_log.summarize(),
+    }))
+    .into_response()
+}
+
 async fn get_admin_crypto_readiness(
     Extension(opts): Extension<Arc<RouterOptions>>,
     Extension(telemetry): Extension<Arc<CryptoAlgorithmTelemetry>>,
@@ -1507,18 +1562,44 @@ async fn put_manifest(
         return resp;
     }
     let sec = now_ms() / 1000;
+    let ms = now_ms();
+    let prof_label = active_profile_label(&opts);
+    let subj_alg = did_alg_name(&manifest.subject_did);
     if verify_signed_manifest(&manifest, sec).is_err() {
+        opts.audit_log.record(
+            CryptoAuditEvent::new(ms, "manifest_put", "denied", prof_label)
+                .with_alg(subj_alg)
+                .with_error("invalid_manifest_signature")
+                .with_bucket(&key_hash_str),
+        );
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest_signature");
     }
     let Ok(actual_hash) = key_hash_from_did(&manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_subject_did");
     };
     if actual_hash != key_hash {
+        opts.audit_log.record(
+            CryptoAuditEvent::new(ms, "manifest_put", "denied", prof_label)
+                .with_alg(subj_alg)
+                .with_error("key_hash_mismatch")
+                .with_bucket(&key_hash_str),
+        );
         return err_json(StatusCode::BAD_REQUEST, "key_hash_mismatch");
     }
     if let Err(resp) = store_manifest_checked(&state, &key_hash, &manifest).await {
+        opts.audit_log.record(
+            CryptoAuditEvent::new(ms, "manifest_put", "denied", prof_label)
+                .with_alg(subj_alg)
+                .with_error("manifest_store_rejected")
+                .with_bucket(&key_hash_str),
+        );
         return resp;
     }
+    opts.audit_log.record(
+        CryptoAuditEvent::new(ms, "manifest_put", "allowed", prof_label)
+            .with_alg(subj_alg)
+            .with_bucket(&key_hash_str),
+    );
     // Record live manifest crypto algorithms for NSA / OMB M-26-15 readiness reporting.
     if let Ok(root_jwk) = manifest.subject_did.decode_public_jwk() {
         let root_alg = match root_jwk {
@@ -3514,6 +3595,16 @@ async fn delete_fallback_blob(
                 let key = s3_key_for_blob(&blob_id, prefix.as_deref());
                 s3_delete_blob_best_effort(&opts, &s3, &key, now_ms()).await;
             }
+            opts.audit_log.record(
+                CryptoAuditEvent::new(
+                    now_ms(),
+                    "blob_delete",
+                    "allowed",
+                    active_profile_label(&opts),
+                )
+                .with_alg(did_alg_name(&auth.did))
+                .with_bucket(&auth.bucket.to_string()),
+            );
             Json(serde_json::json!({
                 "ok": true,
                 "blob_id": blob_id,
@@ -3811,7 +3902,7 @@ async fn post_submit(
     let peer_addr = peer.map(|Extension(ConnectInfo(a))| a);
     let actor_str = sender_bucket
         .map(|b| b.to_string())
-        .or(Some(recipient_bucket_str));
+        .or_else(|| Some(recipient_bucket_str.clone()));
     for eid in &accepted {
         record_access_audit_rust(
             &opts,
@@ -3822,6 +3913,11 @@ async fn post_submit(
             actor_str.clone(),
         );
     }
+    opts.audit_log.record(
+        CryptoAuditEvent::new(ms, "submit", "allowed", active_profile_label(&opts))
+            .with_alg(did_alg_name(state.relay_key.did()))
+            .with_bucket(&recipient_bucket_str),
+    );
     duplicates.extend(acknowledged);
 
     let mut submission_receipts = Vec::with_capacity(item_ids.len());
@@ -4979,6 +5075,11 @@ async fn post_bind_account(
     if state.store.bind_account(record.clone()).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
+    opts.audit_log.record(
+        CryptoAuditEvent::new(ms, "oidc_bind", "allowed", active_profile_label(&opts))
+            .with_alg(did_alg_name(&record.did))
+            .with_bucket(&key_hash.to_string()),
+    );
     Json(serde_json::json!({ "ok": true, "binding": record })).into_response()
 }
 
@@ -4990,6 +5091,8 @@ struct BindOidcAccountReq {
     expected_audience: Option<String>,
     #[serde(default)]
     expected_nonce: Option<String>,
+    #[serde(default, alias = "alias")]
+    alias_key: Option<String>,
     manifest: EndpointManifest,
 }
 
@@ -5110,10 +5213,65 @@ async fn post_bind_account_oidc(
         .or(email.as_deref())
         .unwrap_or(sub)
         .to_owned();
+    let requested_alias = req.alias_key.as_deref().and_then(normalize_alias_key);
     let subject = if req.provider == "google"
         && let Some(ref em) = email
     {
         format!("google:email:{em}")
+    } else if req.provider == "gbizid" {
+        let acct_type = extract_gbiz_account_type(&claims);
+        if acct_type == Some(GbizAccountType::Entry) {
+            opts.audit_log.record(
+                CryptoAuditEvent::new(ms, "oidc_bind", "denied", active_profile_label(&opts))
+                    .with_alg(did_alg_name(&req.manifest.subject_did))
+                    .with_error("gbizid_entry_not_allowed")
+                    .with_bucket(&key_hash.to_string()),
+            );
+            return err_json(StatusCode::FORBIDDEN, "gbizid_entry_not_allowed");
+        }
+        if acct_type == Some(GbizAccountType::Member)
+            && !requested_alias
+                .as_deref()
+                .and_then(parse_corporate_alias_key)
+                .is_some_and(|(_, dept)| dept.is_some())
+        {
+            opts.audit_log.record(
+                CryptoAuditEvent::new(ms, "oidc_bind", "denied", active_profile_label(&opts))
+                    .with_alg(did_alg_name(&req.manifest.subject_did))
+                    .with_error("gbizid_member_requires_department")
+                    .with_bucket(&key_hash.to_string()),
+            );
+            return err_json(StatusCode::FORBIDDEN, "gbizid_member_requires_department");
+        }
+        if let Some(corp_no) = claims.get("corporate_number").and_then(|v| v.as_str()) {
+            let Some((norm_corp, _)) = parse_corporate_alias_key(&format!("corp:jp:{corp_no}"))
+            else {
+                return err_json(StatusCode::FORBIDDEN, "invalid_corporate_number");
+            };
+            if let Some(ref want) = requested_alias {
+                if let Some((want_corp, want_dept)) = parse_corporate_alias_key(want) {
+                    if want_corp != norm_corp {
+                        return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                    }
+                    if let Some(d) = want_dept {
+                        format!("corp:jp:{norm_corp}#{d}")
+                    } else {
+                        format!("corp:jp:{norm_corp}")
+                    }
+                } else {
+                    return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+                }
+            } else {
+                format!("corp:jp:{norm_corp}")
+            }
+        } else {
+            format!(
+                "{}:sub:{}:{}",
+                req.provider,
+                Base64UrlUnpadded::encode_string(issuer.as_bytes()),
+                Base64UrlUnpadded::encode_string(sub.as_bytes())
+            )
+        }
     } else {
         format!(
             "{}:sub:{}:{}",
@@ -5171,6 +5329,11 @@ async fn post_bind_account_oidc(
     if state.store.bind_account(record.clone()).await.is_err() {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
+    opts.audit_log.record(
+        CryptoAuditEvent::new(ms, "oidc_bind", "allowed", active_profile_label(&opts))
+            .with_alg(did_alg_name(&record.did))
+            .with_bucket(&key_hash.to_string()),
+    );
     Json(serde_json::json!({ "ok": true, "binding": record })).into_response()
 }
 
@@ -6115,6 +6278,14 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         .route(
             "/internal/admin/crypto-readiness",
             get(get_admin_crypto_readiness),
+        )
+        .route(
+            "/internal/admin/crypto-posture",
+            get(get_admin_crypto_posture),
+        )
+        .route(
+            "/api/delivery/v1/admin/crypto-posture",
+            get(get_admin_crypto_posture),
         )
         .route("/api/delivery/v1/self/export", get(get_self_export))
         .route("/api/delivery/v1/self", axum::routing::delete(delete_self))
