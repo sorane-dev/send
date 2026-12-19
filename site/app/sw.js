@@ -1,11 +1,12 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v31`;
+const CACHE_NAME = `${CACHE_PREFIX}v32`;
 const ASSETS = [
   './',
   './index.html',
   './form/',
   './app.css',
   './app.js',
+  './knowledge-pack-store.js',
   './vault-store.js',
   './pqc-ui.js',
   './roster-ui.js',
@@ -31,6 +32,7 @@ const ASSETS = [
   './protocol/agent-oid4vp.js',
   './protocol/agent-workflow.js',
   './protocol/ai-assistant.js',
+  './protocol/knowledge-pack.js',
   './protocol/alias-normalization.js',
   './protocol/alias-resolver.js',
   './protocol/alias-vault.js',

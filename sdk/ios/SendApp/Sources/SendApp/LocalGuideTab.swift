@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import SendKit
 import SwiftUI
 
 struct LocalGuideTab: View {
     @Binding var session: LocalGuideSession
     var onOpenSettings: () -> Void
     @FocusState private var questionFocused: Bool
+    @State private var packExpanded = false
+    @State private var loadAttempted = false
+
+    private let store = FileKnowledgePackStore()
+    private let client = KnowledgePackClient()
 
     var body: some View {
         NavigationStack {
@@ -13,9 +19,53 @@ struct LocalGuideTab: View {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         Text("端末内ガイド")
                             .font(.headline)
-                        Text("アプリの使い方を検索できます。入力はサーバーに送信されません。")
+                        Text("アプリの使い方や行政FAQ（取得時）を端末内で検索できます。質問はサーバーに送信されません。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                        if session.preparedPack != nil {
+                            Picker("検索対象", selection: Binding(
+                                get: { session.scope },
+                                set: { session.selectScope($0) }
+                            )) {
+                                ForEach(GuideScope.allCases) { scope in
+                                    Text(scope.label).tag(scope)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        DisclosureGroup(
+                            isExpanded: $packExpanded,
+                            content: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("取得・更新時のみ faq.sorane.dev に通信し、SHA-256 検証のうえ端末内へ保存します。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(session.packStatus)
+                                        .font(.caption)
+                                    HStack(spacing: 8) {
+                                        Button("取得 / 更新") {
+                                            Task { await syncPack() }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(session.packBusy)
+                                        if session.preparedPack != nil {
+                                            Button("削除") {
+                                                deletePack()
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .disabled(session.packBusy)
+                                        }
+                                    }
+                                }
+                                .padding(.top, 4)
+                            },
+                            label: {
+                                Text(packHeaderTitle)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        )
+                        .padding(10)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
                         if session.turns.isEmpty {
                             ForEach(LocalGuide.starterQuestions, id: \.self) { question in
                                 Button(question) { submit(question) }
@@ -38,7 +88,7 @@ struct LocalGuideTab: View {
             }
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 8) {
-                    TextField("使い方を質問", text: Binding(
+                    TextField(session.preparedPack != nil ? "使い方・行政FAQを質問" : "使い方を質問", text: Binding(
                         get: { session.question },
                         set: { session.updateQuestion($0) }
                     ))
@@ -62,7 +112,49 @@ struct LocalGuideTab: View {
                     }
                 }
             }
+            .task {
+                guard !loadAttempted else { return }
+                loadAttempted = true
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    store.load(packID: govbotPackID)
+                }.value
+                if let loaded {
+                    session.setPack(prepareKnowledgePack(loaded))
+                }
+            }
         }
+    }
+
+    private var packHeaderTitle: String {
+        if let pack = session.preparedPack {
+            return "行政FAQパック (\(pack.manifest.source.workbookDate)版 / \(pack.manifest.counts.total)件)"
+        }
+        return "行政FAQ オフラインパック (Govbot — 未取得)"
+    }
+
+    private func syncPack() async {
+        guard !session.packBusy else { return }
+        session.setPackBusy(true, status: "パックを取得・検証中…")
+        let existingVersion = session.preparedPack?.manifest.version
+        do {
+            let result = try await client.fetchVerified(existingVersion: existingVersion)
+            switch result {
+            case .upToDate(let manifest):
+                session.setPackBusy(false, status: "最新です（\(manifest.source.workbookDate)版 / \(manifest.counts.total)件）")
+            case .updated(let pack):
+                try store.save(pack)
+                session.setPack(prepareKnowledgePack(pack))
+                session.setPackBusy(false)
+            }
+        } catch {
+            session.setPackBusy(false, status: "取得に失敗しました: \(error.localizedDescription)")
+        }
+    }
+
+    private func deletePack() {
+        store.delete(packID: govbotPackID)
+        session.setPack(nil)
+        session.setPackBusy(false, status: "削除しました")
     }
 
     private func submit(_ question: String? = nil) {
@@ -80,8 +172,8 @@ private struct GuideTurnView: View {
                 .font(.subheadline.weight(.semibold))
                 .frame(maxWidth: .infinity, alignment: .trailing)
             VStack(alignment: .leading, spacing: 8) {
-                if turn.articles.isEmpty {
-                    Text("該当するガイドが見つかりませんでした。「添付」「カード」「パスキー」などの言葉で検索してください。")
+                if turn.articles.isEmpty && turn.packHits.isEmpty {
+                    Text("該当するガイドが見つかりませんでした。「添付」「カード」「パスキー」や制度名で検索してください。")
                 }
                 ForEach(turn.articles, id: \.self) { article in
                     VStack(alignment: .leading, spacing: 4) {
@@ -89,10 +181,85 @@ private struct GuideTurnView: View {
                         Text(article.answer).font(.callout)
                     }
                 }
+                ForEach(Array(turn.packHits.enumerated()), id: \.element.record.id) { index, hit in
+                    KnowledgePackHitCard(number: index + 1, record: hit.record)
+                }
+                if let manifest = turn.packManifest {
+                    let role = manifest.source.role == "distribution" ? "（配布元）" : ""
+                    Text("出典: \(manifest.source.publisher) Govbot\(role) · \(manifest.source.workbookDate)版 · 確認日 \(manifest.checkedAt.prefix(10))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+}
+
+private struct KnowledgePackHitCard: View {
+    let number: Int
+    let record: KnowledgePackRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let pageURL = safeExternalHttpURL(record.pageUrl) {
+                Link("[\(number)] \(record.question)", destination: pageURL)
+                    .font(.subheadline.weight(.semibold))
+            } else {
+                Text("[\(number)] \(record.question)")
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text(badgeLabel)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if record.answerStatus == "official-referral",
+               let referralURL = safeExternalHttpURL(record.answerReferralUrl) {
+                Link("※ 公式案内をご確認ください", destination: referralURL)
+                    .font(.caption)
+            }
+            if record.answer.count > 180 {
+                DisclosureGroup("原文を表示") {
+                    Text(record.answer).font(.caption).padding(.top, 2)
+                }
+                .font(.caption)
+            } else {
+                Text(record.answer).font(.caption)
+            }
+            HStack(spacing: 10) {
+                if let agencyURL = safeExternalHttpURL(record.agencyUrl) {
+                    Link("\(record.agency ?? "所管機関")の公式案内", destination: agencyURL)
+                        .font(.caption2)
+                }
+                if let contact = record.contact {
+                    ForEach(contact.channels, id: \.self) { ch in
+                        if ch.kind == "phone", let telURL = safeTelURL(ch.number) {
+                            Link("☎ \(ch.label)", destination: telURL)
+                                .font(.caption2)
+                        } else if let webURL = safeExternalHttpURL(ch.url) {
+                            Link(ch.label, destination: webURL)
+                                .font(.caption2)
+                        }
+                    }
+                }
+            }
+            if let hours = record.contact?.hours {
+                Text("受付: \(hours)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var badgeLabel: String {
+        if record.kind == "contact" { return "相談窓口" }
+        if let agency = record.agency, !agency.isEmpty {
+            return "\(record.topic) · \(agency)"
+        }
+        return record.topic
     }
 }
