@@ -83,8 +83,43 @@ export function normalizeJapaneseCorporateNumber(raw: string): string {
   return digits;
 }
 
-export function corporateAliasKey(corporateNumber: string): string {
-  return `corp:jp:${normalizeJapaneseCorporateNumber(corporateNumber)}`;
+export function corporateAliasKey(corporateNumber: string, department?: string): string {
+  const digits = normalizeJapaneseCorporateNumber(corporateNumber);
+  if (!department) return `corp:jp:${digits}`;
+  const cleanDept = validateCorporateDepartmentId(department);
+  return `corp:jp:${digits}#${cleanDept}`;
+}
+
+export function validateCorporateDepartmentId(raw: string): string {
+  const dept = String(raw || '').normalize('NFKC').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(dept)) {
+    throw new Error(`Invalid corporate department id: ${raw}`);
+  }
+  return dept;
+}
+
+export function formatCorporateAliasKey(corporateNumber: string, department?: string): string {
+  return corporateAliasKey(corporateNumber, department);
+}
+
+export function parseCorporateAliasKey(aliasKey: string): { corporateNumber: string; department?: string } | null {
+  const trimmed = String(aliasKey || '').trim();
+  if (!trimmed.startsWith('corp:jp:')) return null;
+  const rest = trimmed.slice('corp:jp:'.length);
+  const hashIdx = rest.indexOf('#');
+  try {
+    if (hashIdx === -1) {
+      return { corporateNumber: normalizeJapaneseCorporateNumber(rest) };
+    }
+    const corpRaw = rest.slice(0, hashIdx);
+    const deptRaw = rest.slice(hashIdx + 1);
+    return {
+      corporateNumber: normalizeJapaneseCorporateNumber(corpRaw),
+      department: validateCorporateDepartmentId(deptRaw),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeJapaneseOrgName(raw: string): string {

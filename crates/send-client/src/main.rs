@@ -60,6 +60,10 @@ fn print_usage() {
   send-client ack <keyfile.json> <relay_base_url> <envelope_id>
   send-client alias-bind <keyfile.json> <relay_base_url> <alias> [display_name]
   send-client alias-resolve <relay_base_url> <alias> [bearer_token]
+  send-client well-known-init <keyfile.json> <relay_base_url> [output.json]
+  send-client resolve-org <domain>
+  send-client watch <keyfile.json> <relay_base_url> --quarantine-dir <dir> [--dest-dir <dir>] [--on-receive <cmd>]
+  send-client doctor <relay_base_url>
   send-client delegate-grant <principal_keyfile.json> <agent_did> <scopes_csv> <ttl_hours> [agent_label]
   send-client delegate-verify <delegation_vc.json> [principal_did]
   send-client audit-verify <audit_log.jsonl> <expected_actor_did>
@@ -498,6 +502,65 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "documents": docs,
                 }))?
             );
+        }
+        "well-known-init" => {
+            let path = args.get(2).ok_or("missing <keyfile.json>")?;
+            let relay = args.get(3).ok_or("missing <relay_base_url>")?;
+            let id = IdentityBundle::load_from_file(path)?;
+            let client = SendClient::new(relay);
+            let desc = client.build_signed_well_known_descriptor(&id, Vec::new())?;
+            let json = serde_json::to_string_pretty(&desc)?;
+            if let Some(out) = args.get(4) {
+                send_client::write_private_file(out, json.as_bytes())?;
+            }
+            println!("{json}");
+        }
+        "resolve-org" => {
+            let domain = args.get(2).ok_or("missing <domain>")?;
+            let client = SendClient::new("https://send.sorane.dev/api/delivery/v1");
+            let desc = client.resolve_well_known(domain).await?;
+            println!("{}", serde_json::to_string_pretty(&desc)?);
+        }
+        "watch" => {
+            let path = args.get(2).ok_or("missing <keyfile.json>")?;
+            let relay = args.get(3).ok_or("missing <relay_base_url>")?;
+            let mut quarantine_dir: Option<&Path> = None;
+            let mut dest_dir: Option<&Path> = None;
+            let mut on_receive: Option<&str> = None;
+            let mut idx = 4;
+            while idx < args.len() {
+                match args[idx].as_str() {
+                    "--quarantine-dir" => {
+                        quarantine_dir = args.get(idx + 1).map(Path::new);
+                        idx += 2;
+                    }
+                    "--dest-dir" => {
+                        dest_dir = args.get(idx + 1).map(Path::new);
+                        idx += 2;
+                    }
+                    "--on-receive" => {
+                        on_receive = args.get(idx + 1).map(String::as_str);
+                        idx += 2;
+                    }
+                    other => return Err(format!("unknown watch option: {other}").into()),
+                }
+            }
+            let qdir = quarantine_dir.ok_or("missing --quarantine-dir <dir>")?;
+            let id = IdentityBundle::load_from_file(path)?;
+            let client = SendClient::new(relay);
+            let files = client
+                .watch_inbox_once_with_quarantine(&id, qdir, dest_dir, on_receive)
+                .await?;
+            println!("{}", serde_json::json!({ "saved_files": files }));
+        }
+        "doctor" => {
+            let relay = args.get(2).ok_or("missing <relay_base_url>")?;
+            let client = SendClient::new(relay);
+            let report = client.diagnose_relay_path().await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err("relay path diagnostic check failed".into());
+            }
         }
         "match-identity" => {
             use std::io::Read;

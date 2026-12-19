@@ -189,6 +189,81 @@ export async function resolveWebFingerAcct(
   return { subject: wf.subject, endpointUrl: link.href, descriptor };
 }
 
+export interface OrganizationDepartmentEndpoint {
+  department: string;
+  display_name?: string;
+  key_hash: string;
+  did?: string;
+  relays?: Array<{ priority: number; url: string; provider: string }>;
+}
+
+export interface OrganizationWellKnownResult {
+  domain: string;
+  url: string;
+  did: string;
+  keyHash: string;
+  relays: Array<{ priority: number; url: string; provider: string }>;
+  departments: OrganizationDepartmentEndpoint[];
+  raw: Record<string, unknown>;
+}
+
+export async function resolveOrganizationWellKnown(
+  domain: string,
+  options: { fetchImpl?: typeof fetch; allowInsecureLocalhost?: boolean } = {},
+): Promise<OrganizationWellKnownResult> {
+  const cleanDomain = domain.trim().replace(/^web:/, '').replace(/\.+$/, '').toLowerCase();
+  if (!cleanDomain || /[/?#:@\\]/.test(cleanDomain)) {
+    throw new Error(`Invalid organization domain: ${domain}`);
+  }
+  const wkUrl = `https://${cleanDomain}/.well-known/sorane-send.json`;
+  if (!options.allowInsecureLocalhost) {
+    assertSafeFindabilityHttpsUrl(wkUrl);
+  }
+  const fetchFn = options.fetchImpl ?? fetch;
+  const res = await fetchFn(wkUrl, {
+    headers: { accept: 'application/json' },
+    redirect: 'error',
+  });
+  if (!res.ok) {
+    throw new Error(`.well-known/sorane-send.json fetch failed: ${res.status}`);
+  }
+  const raw = (await res.json()) as Record<string, unknown>;
+  if (raw.schema !== 'sorane.delivery.wellknown.v1') {
+    throw new Error(`Invalid .well-known schema: ${String(raw.schema)}`);
+  }
+  const did = typeof raw.did === 'string' ? raw.did : '';
+  const keyHash = typeof raw.key_hash === 'string' ? raw.key_hash.toLowerCase() : '';
+  if (!did.startsWith('did:jwk:') || !isValidKeyHashHex(keyHash)) {
+    throw new Error('Malformed did or key_hash in .well-known descriptor');
+  }
+  const rawRelays = Array.isArray(raw.relays) ? (raw.relays as Array<{ priority: number; url: string; provider: string }>) : [];
+  const rawDepts = Array.isArray(raw.departments) ? raw.departments : [];
+  const departments: OrganizationDepartmentEndpoint[] = [];
+  for (const item of rawDepts) {
+    if (!item || typeof item !== 'object') continue;
+    const d = item as Record<string, unknown>;
+    const dept = typeof d.department === 'string' ? d.department.trim().toLowerCase() : '';
+    const dKh = typeof d.key_hash === 'string' ? d.key_hash.toLowerCase() : '';
+    if (!dept || !isValidKeyHashHex(dKh)) continue;
+    departments.push({
+      department: dept,
+      ...(typeof d.display_name === 'string' ? { display_name: d.display_name } : {}),
+      key_hash: dKh,
+      ...(typeof d.did === 'string' ? { did: d.did } : {}),
+      ...(Array.isArray(d.relays) ? { relays: d.relays as OrganizationDepartmentEndpoint['relays'] } : {}),
+    });
+  }
+  return {
+    domain: cleanDomain,
+    url: wkUrl,
+    did,
+    keyHash,
+    relays: rawRelays,
+    departments,
+    raw,
+  };
+}
+
 async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
   const baseKey = await crypto.subtle.importKey(
     'raw',

@@ -1,0 +1,30 @@
+{
+  "schema": "sorane.pqc.acvp-vectors.v1",
+  "description": "Deterministic FIPS 203 (ML-KEM-1024), X-Wing (ML-KEM-768+X25519), and FIPS 204 (ML-DSA-65/87) vectors verified byte-for-byte across TS (@noble/post-quantum) and Rust (ml-kem / ml-dsa)",
+  "ml_kem_1024": {
+    "seed_hex": "24242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424",
+    "encap_randomness_hex": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+    "expected_ek_sha256": "e492b94ba50fc517f3f518b29ea7b9c150639d3c209b5a66c6b2e282d04715b2",
+    "expected_ct_sha256": "161f455fbc103bd60964cf59cdf5b9c1d94325a6e4ad862ff8d1637b4cfac706",
+    "expected_shared_secret_hex": "b695cbf6ccd8c6322ffb39829a11da0181ba9770846acfb980afc738ee4f592c"
+  },
+  "xwing": {
+    "seed_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+    "encap_randomness_hex": "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+    "expected_ek_sha256": "d05c159f31d8ed88cb2d544e09f94a95cb95480b93853858587656d51f36e08e",
+    "expected_ct_sha256": "6378054d8b9914da6973ab426122cb622886de656a97c49f25069b22f86dbb0d",
+    "expected_shared_secret_hex": "95c5fc102ffec158fcf4ac7e7517c2067eb37cd39cded36dbf7da0633a07d1a1"
+  },
+  "ml_dsa_65": {
+    "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "message_utf8": "FIPS-204-ACVP-deterministic-vector-2026",
+    "expected_pk_sha256": "2f40048b7202cf1d33e0af88f0695e076d00fea5be3d201d667021afe09c23c1",
+    "expected_sig_sha256": "d3a1785c9e4b5b244c5cc02f630c5b73ab4bee1a6c28db6f84accc8fa78d6a74"
+  },
+  "ml_dsa_87": {
+    "seed_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "message_utf8": "FIPS-204-ACVP-deterministic-vector-2026",
+    "expected_pk_sha256": "45a9a541defc3959ee916f5fa0a692dd5fb2141256e8ae59d700cf1fea16aafa",
+    "expected_sig_sha256": "09667ee0bd9b55f092c7162df4e4e005aff10b59bdb39ce964519c378468fe94"
+  }
+}

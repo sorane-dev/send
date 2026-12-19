@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Zero-knowledge live cryptography audit logger and posture summarizer (DS-5x1 CA-GOV-04, CA-INV-04).
+// Records only algorithm telemetry, policy outcomes, and error codes — never plaintext, filenames, or secret keys.
+
+export type CryptoAuditEventKind =
+  | 'manifest_put'
+  | 'manifest_succeed'
+  | 'challenge_auth'
+  | 'oidc_bind'
+  | 'vc_bind'
+  | 'oid4vp_gate'
+  | 'submit'
+  | 'blob_put'
+  | 'blob_delete';
+
+export interface CryptoAuditEvent {
+  ts: number;
+  event: CryptoAuditEventKind;
+  outcome: 'allowed' | 'denied';
+  profile: string;
+  alg?: string;
+  error_code?: string;
+  bucket_prefix?: string;
+}
+
+export interface CryptoAuditSummary {
+  total_events: number;
+  allowed: number;
+  denied: number;
+  pqc_events: number;
+  classical_events: number;
+  classical_ratio: number;
+  by_alg: Record<string, number>;
+  by_event: Record<string, { allowed: number; denied: number }>;
+  by_error: Record<string, number>;
+}
+
+export interface CryptoAuditCollector {
+  record(ev: CryptoAuditEvent): void;
+  listEvents(): CryptoAuditEvent[];
+  summarize(): CryptoAuditSummary;
+  toJsonl(): string;
+}
+
+const PQC_OR_QUANTUM_SAFE_ALGS = new Set([
+  'ML-DSA-65',
+  'ML-DSA-87',
+  'X-Wing',
+  'ML-KEM-1024',
+  'SLH-DSA-SHA2-128f',
+  'SLH-DSA-SHAKE-128f',
+  'SLH-DSA-SHA2-256f',
+  'SLH-DSA-SHAKE-256f',
+  'FN-DSA-512',
+  'AES-256-GCM',
+  'Camellia-256-GCM',
+  'ChaCha20-Poly1305',
+]);
+
+export function isPqcAlgorithmName(alg: string): boolean {
+  return PQC_OR_QUANTUM_SAFE_ALGS.has(alg);
+}
+
+export function extractAlgFromDidJwk(did?: string): string | undefined {
+  if (!did || !did.startsWith('did:jwk:')) return undefined;
+  try {
+    const b64 = did.slice('did:jwk:'.length);
+    const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+    const jsonStr = new TextDecoder().decode(
+      Uint8Array.from(atob((b64 + pad).replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0)),
+    );
+    const jwk = JSON.parse(jsonStr) as { kty?: string; crv?: string; alg?: string };
+    if (typeof jwk.alg === 'string' && jwk.alg) return jwk.alg;
+    if (jwk.kty === 'EC' && jwk.crv === 'P-256') return 'ES256';
+    if (jwk.kty === 'RSA') return 'RS256';
+  } catch {
+    // ignore malformed DID
+  }
+  return undefined;
+}
+
+export function createMemoryCryptoAuditCollector(maxEvents = 2000): CryptoAuditCollector {
+  const events: CryptoAuditEvent[] = [];
+
+  return {
+    record(ev) {
+      const sanitized: CryptoAuditEvent = {
+        ts: ev.ts,
+        event: ev.event,
+        outcome: ev.outcome,
+        profile: ev.profile || 'compat-default',
+        ...(ev.alg ? { alg: ev.alg } : {}),
+        ...(ev.error_code ? { error_code: ev.error_code } : {}),
+        ...(ev.bucket_prefix ? { bucket_prefix: ev.bucket_prefix.slice(0, 12) } : {}),
+      };
+      if (events.length >= maxEvents) {
+        events.shift();
+      }
+      events.push(sanitized);
+    },
+    listEvents() {
+      return [...events];
+    },
+    summarize() {
+      let allowed = 0;
+      let denied = 0;
+      let pqcEvents = 0;
+      let classicalEvents = 0;
+      const byAlg: Record<string, number> = {};
+      const byEvent: Record<string, { allowed: number; denied: number }> = {};
+      const byError: Record<string, number> = {};
+
+      for (const ev of events) {
+        if (ev.outcome === 'allowed') allowed++;
+        else denied++;
+
+        if (ev.alg) {
+          byAlg[ev.alg] = (byAlg[ev.alg] ?? 0) + 1;
+          if (isPqcAlgorithmName(ev.alg)) pqcEvents++;
+          else classicalEvents++;
+        }
+
+        const slot = byEvent[ev.event] ?? { allowed: 0, denied: 0 };
+        if (ev.outcome === 'allowed') slot.allowed++;
+        else slot.denied++;
+        byEvent[ev.event] = slot;
+
+        if (ev.error_code) {
+          byError[ev.error_code] = (byError[ev.error_code] ?? 0) + 1;
+        }
+      }
+
+      const totalAlgEvents = pqcEvents + classicalEvents;
+      const classicalRatio = totalAlgEvents > 0
+        ? Number((classicalEvents / totalAlgEvents).toFixed(4))
+        : 0;
+
+      return {
+        total_events: events.length,
+        allowed,
+        denied,
+        pqc_events: pqcEvents,
+        classical_events: classicalEvents,
+        classical_ratio: classicalRatio,
+        by_alg: byAlg,
+        by_event: byEvent,
+        by_error: byError,
+      };
+    },
+    toJsonl() {
+      return events.map((ev) => JSON.stringify(ev)).join('\n') + (events.length > 0 ? '\n' : '');
+    },
+  };
+}

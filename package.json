@@ -23,6 +23,9 @@
     "bom:generate": "node scripts/generate-bom.mjs --out-dir bom-out",
     "bom:update-cbom": "node scripts/generate-bom.mjs --out-dir bom-out --write-cbom",
     "bom:check": "node scripts/generate-bom.mjs --check",
+    "cbom:accept": "node scripts/check-cbom-acceptance.mjs --cbom docs/security/cbom.cdx.json --check-files",
+    "audit:reconcile": "node scripts/check-live-crypto-audit.mjs",
+    "conformance:blackbox": "node scripts/check-conformance-blackbox.mjs --self-test",
     "pack:mcp": "npm run build && node scripts/pack-mcp.mjs",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"

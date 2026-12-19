@@ -10,10 +10,11 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use send_crypto::chunked::{ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
-    CoseError, DelegatedSigner, EncryptionPrivateKey, Es256SigningKeyPair, key_hash_from_did,
-    open_delivery_envelope, seal_delivery_envelope, seal_delivery_envelope_with_signer,
-    sign_cose_sign1, sign_manifest, verify_contact_card, verify_key_succession,
-    verify_matrix_binding, verify_signed_manifest, verify_well_known_descriptor,
+    CoseError, CoseSigner, DelegatedSigner, EncryptionPrivateKey, Es256SigningKeyPair,
+    SigningKeyPair, key_hash_from_did, open_delivery_envelope, seal_delivery_envelope,
+    seal_delivery_envelope_with_signer, sign_cose_sign1, sign_manifest, sign_well_known_descriptor,
+    verify_contact_card, verify_key_succession, verify_matrix_binding, verify_signed_manifest,
+    verify_well_known_descriptor,
 };
 use send_crypto::delegation::format_rfc3339_utc_ms;
 use send_crypto::mdoc::{
@@ -1724,6 +1725,402 @@ impl SendClient {
             envelope_id: eid,
             submission_receipt,
         })
+    }
+
+    /// Generates a self-signed `/.well-known/sorane-send.json` descriptor for organization publishing.
+    pub fn build_signed_well_known_descriptor(
+        &self,
+        id: &IdentityBundle,
+        relays: Vec<RelayEndpoint>,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
+        let effective_relays = if relays.is_empty() {
+            vec![RelayEndpoint {
+                priority: 1,
+                url: self.relay_base.clone(),
+                provider: "custom".into(),
+            }]
+        } else {
+            relays
+        };
+        let desc = WellKnownSendDescriptor {
+            schema: "sorane.delivery.wellknown.v1".into(),
+            did: id.signing.did.clone(),
+            key_hash: id.key_hash()?,
+            relays: effective_relays,
+            proof: None,
+        };
+        Ok(sign_well_known_descriptor(desc, &id.signing)?)
+    }
+
+    /// Polls pending inbox items once, decrypts file attachments into `quarantine_dir`, runs optional hook command,
+    /// moves approved files into `dest_dir` (if provided), and ACKs processed items.
+    pub async fn watch_inbox_once_with_quarantine(
+        &self,
+        recipient: &IdentityBundle,
+        quarantine_dir: &Path,
+        dest_dir: Option<&Path>,
+        on_receive_cmd: Option<&str>,
+    ) -> Result<Vec<String>, ClientError> {
+        use sha2::{Digest, Sha256};
+        std::fs::create_dir_all(quarantine_dir)?;
+        if let Some(d) = dest_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        let items = self.fetch_inbox(recipient).await?;
+        let mut processed_files = Vec::new();
+        let mut ack_ids = Vec::new();
+        for item in items {
+            if let DeliveryBody::Blob { ref blob_ref } = item.payload.body {
+                let bytes = self
+                    .download_blob_from_ref(
+                        recipient,
+                        blob_ref,
+                        &item.doc_id,
+                        None,
+                        TrustLevel::IdpVerified,
+                    )
+                    .await?;
+                let actual = hex::encode(Sha256::digest(&bytes));
+                if actual != blob_ref.plain_sha256.0.to_hex() {
+                    return Err(ClientError::Malformed(
+                        "decrypted blob sha256 mismatch".into(),
+                    ));
+                }
+                let assessment = file_safety::assess_attachment_safety(
+                    &blob_ref.filename,
+                    Some(&blob_ref.mime_type),
+                    Some(&bytes),
+                );
+                let q_path = quarantine_dir.join(format!(
+                    "{}_{}",
+                    &item.envelope_id.0.to_hex()[..8],
+                    assessment.sanitized_filename
+                ));
+                write_private_file(&q_path, &bytes)?;
+                let _ = file_safety::apply_os_quarantine_mark(&q_path, &self.relay_base);
+                if let Some(cmd) = on_receive_cmd {
+                    let status = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(cmd)
+                        .env("SORANE_FILE_PATH", &q_path)
+                        .env("SORANE_SENDER_DID", item.sender_did.as_str())
+                        .status()?;
+                    if !status.success() {
+                        continue;
+                    }
+                }
+                let final_path = if let Some(d) = dest_dir {
+                    let target = d.join(&assessment.sanitized_filename);
+                    std::fs::rename(&q_path, &target)?;
+                    target
+                } else {
+                    q_path
+                };
+                processed_files.push(final_path.display().to_string());
+            }
+            ack_ids.push(item.envelope_id);
+        }
+        for eid in &ack_ids {
+            self.ack_envelope(recipient, eid).await?;
+        }
+        Ok(processed_files)
+    }
+
+    /// Diagnoses network path, TLS/HTTP pass-through, PQC ML-DSA auth/session, manifest, and blob round-trip (`CA-DES-06`).
+    pub async fn diagnose_relay_path(&self) -> DiagnosticReport {
+        use sha2::{Digest, Sha256};
+        let root_url = self
+            .relay_base
+            .strip_suffix("/api/delivery/v1")
+            .unwrap_or(&self.relay_base);
+        let mut checks = Vec::new();
+
+        // 1. /healthz
+        let healthz_url = format!("{root_url}/healthz");
+        let h_start = std::time::Instant::now();
+        match self.http.get(&healthz_url).send().await {
+            Ok(resp) if resp.status().is_success() => checks.push(DiagnosticCheck {
+                name: "healthz".into(),
+                passed: true,
+                latency_ms: h_start.elapsed().as_millis() as u64,
+                detail: format!("HTTP {}", resp.status().as_u16()),
+            }),
+            Ok(resp) => checks.push(DiagnosticCheck {
+                name: "healthz".into(),
+                passed: false,
+                latency_ms: h_start.elapsed().as_millis() as u64,
+                detail: format!("unexpected status HTTP {}", resp.status().as_u16()),
+            }),
+            Err(err) => checks.push(DiagnosticCheck {
+                name: "healthz".into(),
+                passed: false,
+                latency_ms: h_start.elapsed().as_millis() as u64,
+                detail: err.to_string(),
+            }),
+        }
+
+        // 2. /api/delivery/v1/receipt-issuer
+        let issuer_url = format!("{}/receipt-issuer", self.relay_base);
+        let i_start = std::time::Instant::now();
+        match self.http.get(&issuer_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let txt = resp.text().await.unwrap_or_default();
+                checks.push(DiagnosticCheck {
+                    name: "receipt_issuer".into(),
+                    passed: true,
+                    latency_ms: i_start.elapsed().as_millis() as u64,
+                    detail: format!("HTTP 200 ({})", txt.chars().take(64).collect::<String>()),
+                });
+            }
+            Ok(resp) => checks.push(DiagnosticCheck {
+                name: "receipt_issuer".into(),
+                passed: false,
+                latency_ms: i_start.elapsed().as_millis() as u64,
+                detail: format!("HTTP {}", resp.status().as_u16()),
+            }),
+            Err(err) => checks.push(DiagnosticCheck {
+                name: "receipt_issuer".into(),
+                passed: false,
+                latency_ms: i_start.elapsed().as_millis() as u64,
+                detail: err.to_string(),
+            }),
+        }
+
+        // 3. ML-DSA-65 Challenge -> POST /auth/session -> Bearer inbox check + PUT/GET manifest + Blob PUT/GET/DELETE
+        let pqc_id = IdentityBundle::generate();
+        let ml_kp = SigningKeyPair::generate_ml_dsa_65();
+        if let (Ok(id), Ok(ml_signer)) = (pqc_id, ml_kp) {
+            let enc = EncryptionPrivateKey::generate_xwing("#enc-diag");
+            let bucket = match key_hash_from_did(ml_signer.did()) {
+                Ok(b) => b,
+                Err(e) => {
+                    checks.push(DiagnosticCheck {
+                        name: "pqc_session_auth".into(),
+                        passed: false,
+                        latency_ms: 0,
+                        detail: e.to_string(),
+                    });
+                    return DiagnosticReport::from_checks(self.relay_base.clone(), checks);
+                }
+            };
+            let s_start = std::time::Instant::now();
+            let bearer_res = async {
+                let ch_resp = self
+                    .http
+                    .get(format!(
+                        "{}/challenge?recipient_bucket={bucket}",
+                        self.relay_base
+                    ))
+                    .send()
+                    .await?;
+                if !ch_resp.status().is_success() {
+                    return Err::<String, ClientError>(ClientError::RelayStatus {
+                        status: ch_resp.status().as_u16(),
+                        body: ch_resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let ch_json: serde_json::Value = ch_resp.json().await?;
+                let nonce = ch_json["nonce"]
+                    .as_str()
+                    .ok_or_else(|| ClientError::Malformed("missing nonce".into()))?;
+                let sig = sign_cose_sign1(
+                    format!("{nonce}:{bucket}").as_bytes(),
+                    &ml_signer,
+                    &format!("{}#root", ml_signer.did()),
+                    &[],
+                    vec![],
+                )?;
+                let sess_resp = self
+                    .http
+                    .post(format!("{}/auth/session", self.relay_base))
+                    .json(&serde_json::json!({
+                        "did": ml_signer.did(),
+                        "nonce": nonce,
+                        "sig": Base64UrlUnpadded::encode_string(&sig),
+                    }))
+                    .send()
+                    .await?;
+                if !sess_resp.status().is_success() {
+                    return Err(ClientError::RelayStatus {
+                        status: sess_resp.status().as_u16(),
+                        body: sess_resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let sess_json: serde_json::Value = sess_resp.json().await?;
+                sess_json["token"]
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| ClientError::Malformed("missing session token".into()))
+            }
+            .await;
+
+            match bearer_res {
+                Ok(token) => {
+                    checks.push(DiagnosticCheck {
+                        name: "pqc_ml_dsa_session_auth".into(),
+                        passed: true,
+                        latency_ms: s_start.elapsed().as_millis() as u64,
+                        detail: "ML-DSA-65 /auth/session Bearer ok".into(),
+                    });
+
+                    // 4. PUT /manifests + GET /manifests using ML-DSA-65 + X-Wing
+                    let m_start = std::time::Instant::now();
+                    let now = now_sec();
+                    let man_res = sign_manifest(
+                        EndpointManifest {
+                            schema: "sorane.delivery.manifest.v2".into(),
+                            subject_did: ml_signer.did().clone(),
+                            seq: 1,
+                            updated_at: now,
+                            expires_at: now + 300,
+                            encryption_keys: vec![ManifestEncryptionKey {
+                                id: enc.id().into(),
+                                alg: enc.alg_name().into(),
+                                status: None,
+                                decrypt_only_until: None,
+                                holder_label: None,
+                                role: None,
+                                public_key_jwk: enc.public_jwk().clone(),
+                            }],
+                            signing_keys: vec![],
+                            successor: None,
+                            submission_policy: None,
+                            crypto_capabilities: None,
+                            relays: vec![RelayEndpoint {
+                                priority: 1,
+                                url: self.relay_base.clone(),
+                                provider: "custom".into(),
+                            }],
+                            proof: None,
+                        },
+                        &ml_signer,
+                    );
+                    match man_res {
+                        Ok(signed) => {
+                            let url = format!("{}/manifests/{bucket}", self.relay_base);
+                            match self.http.put(&url).json(&signed).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    let ok_get = self
+                                        .http
+                                        .get(&url)
+                                        .send()
+                                        .await
+                                        .map(|gr| gr.status().is_success())
+                                        .unwrap_or(false);
+                                    checks.push(DiagnosticCheck {
+                                        name: "pqc_manifest_roundtrip".into(),
+                                        passed: ok_get,
+                                        latency_ms: m_start.elapsed().as_millis() as u64,
+                                        detail: if ok_get {
+                                            "ML-DSA-65 + X-Wing manifest PUT/GET ok".into()
+                                        } else {
+                                            "GET manifest failed".into()
+                                        },
+                                    });
+                                }
+                                Ok(r) => checks.push(DiagnosticCheck {
+                                    name: "pqc_manifest_roundtrip".into(),
+                                    passed: false,
+                                    latency_ms: m_start.elapsed().as_millis() as u64,
+                                    detail: format!("PUT manifest HTTP {}", r.status().as_u16()),
+                                }),
+                                Err(e) => checks.push(DiagnosticCheck {
+                                    name: "pqc_manifest_roundtrip".into(),
+                                    passed: false,
+                                    latency_ms: m_start.elapsed().as_millis() as u64,
+                                    detail: e.to_string(),
+                                }),
+                            }
+                        }
+                        Err(e) => checks.push(DiagnosticCheck {
+                            name: "pqc_manifest_roundtrip".into(),
+                            passed: false,
+                            latency_ms: m_start.elapsed().as_millis() as u64,
+                            detail: e.to_string(),
+                        }),
+                    }
+
+                    // 5. Blob PUT -> GET -> DELETE pass-through
+                    let b_start = std::time::Instant::now();
+                    let sample = b"sorane-doctor-blob-probe-payload".to_vec();
+                    let blob_id = hex::encode(Sha256::digest(&sample));
+                    let blob_url = format!("{}/blobs/{blob_id}", self.relay_base);
+                    let put_ok = self
+                        .http
+                        .put(&blob_url)
+                        .bearer_auth(&token)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .body(sample.clone())
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false);
+                    let get_ok = if put_ok {
+                        self.http
+                            .get(&blob_url)
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let del_ok = if put_ok {
+                        self.http
+                            .delete(&blob_url)
+                            .bearer_auth(&token)
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    checks.push(DiagnosticCheck {
+                        name: "blob_put_get_delete".into(),
+                        passed: put_ok && get_ok && del_ok,
+                        latency_ms: b_start.elapsed().as_millis() as u64,
+                        detail: format!("put={put_ok} get={get_ok} delete={del_ok}"),
+                    });
+                }
+                Err(e) => checks.push(DiagnosticCheck {
+                    name: "pqc_ml_dsa_session_auth".into(),
+                    passed: false,
+                    latency_ms: s_start.elapsed().as_millis() as u64,
+                    detail: e.to_string(),
+                }),
+            }
+            drop(id);
+        }
+
+        DiagnosticReport::from_checks(self.relay_base.clone(), checks)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticCheck {
+    pub name: String,
+    pub passed: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticReport {
+    pub relay_base: String,
+    pub passed: bool,
+    pub checks: Vec<DiagnosticCheck>,
+}
+
+impl DiagnosticReport {
+    fn from_checks(relay_base: String, checks: Vec<DiagnosticCheck>) -> Self {
+        let passed = !checks.is_empty() && checks.iter().all(|c| c.passed);
+        Self {
+            relay_base,
+            passed,
+            checks,
+        }
     }
 }
 
@@ -3610,6 +4007,32 @@ mod tests {
             .unwrap();
         assert_eq!(default_entry.relays[0].url, "https://send.sorane.dev");
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn doctor_diagnoses_pqc_relay_path_end_to_end() {
+        let store = Arc::new(SqliteRelayStore::open(":memory:").unwrap());
+        let relay_key = Arc::new(SigningKeyPair::generate_ml_dsa_65().unwrap());
+        let app = build_router(AppState {
+            store,
+            stream_hub: StreamHub::new(),
+            relay_key,
+            s3_presign: None,
+            max_blob_bytes_per_key: MAX_BLOB_BYTES_PER_KEY,
+            relay_public_url: "http://127.0.0.1".into(),
+            blind_read_token: None,
+            notification_hosts: Default::default(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = SendClient::new(format!("http://{addr}/api/delivery/v1"));
+        let report = client.diagnose_relay_path().await;
+        assert!(report.passed, "diagnostic report failed: {report:?}");
+        assert_eq!(report.checks.len(), 5);
+        assert!(report.checks.iter().all(|c| c.passed));
         srv.abort();
     }
 

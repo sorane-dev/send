@@ -8,6 +8,17 @@ import type { FetchLike } from './git-provider.js';
 import { readJsonObject } from './request-body.js';
 
 export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
+export type GbizAccountType = 'prime' | 'member' | 'entry';
+
+export function extractGbizAccountType(claims: Record<string, unknown>): GbizAccountType | undefined {
+  const raw = claims.gbizid_account_type ?? claims.account_type;
+  if (typeof raw !== 'string') return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === 'prime' || norm === 'プライム') return 'prime';
+  if (norm === 'member' || norm === 'メンバー') return 'member';
+  if (norm === 'entry' || norm === 'エントリー') return 'entry';
+  return undefined;
+}
 
 export interface OidcProviderPreset {
   kind: OidcProviderKind;
@@ -44,6 +55,7 @@ export interface VerifiedOidcIdentity {
   email?: string;
   orgDomain?: string;
   corporateNumber?: string;
+  accountType?: GbizAccountType;
 }
 
 export const GOOGLE_OIDC_PRESET: OidcProviderPreset = {
@@ -291,6 +303,7 @@ export async function verifyOidcIdToken(
   const preferredName = typeof claims.name === 'string' && claims.name ? claims.name : sub;
   const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : undefined;
   const corpNo = typeof claims.corporate_number === 'string' ? claims.corporate_number : undefined;
+  const accountType = options.provider === 'gbizid' ? extractGbizAccountType(claims) : undefined;
   const subject = options.provider === 'gbizid' && corpNo
     ? `gbizid:${corpNo}`
     : `${options.provider}:sub:${base64UrlEncodeBytes(new TextEncoder().encode(iss))}:${base64UrlEncodeBytes(new TextEncoder().encode(sub))}`;
@@ -305,5 +318,6 @@ export async function verifyOidcIdToken(
     email,
     orgDomain: typeof claims.hd === 'string' ? claims.hd.toLowerCase() : undefined,
     corporateNumber: corpNo,
+    ...(accountType ? { accountType } : {}),
   };
 }
