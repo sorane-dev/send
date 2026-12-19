@@ -1,0 +1,49 @@
+{
+  "schema": "sorane.delivery.crypto-profile.v1",
+  "profile": "gov-pqc-2027",
+  "version": "2027.1",
+  "owner": "情報システム統括部門 暗号プロファイル管理者",
+  "fallback": "deny",
+  "default_signing": "ML-DSA-65",
+  "default_kem": "X-Wing",
+  "signing_algorithms": [
+    "ML-DSA-65",
+    "ML-DSA-87"
+  ],
+  "kem_algorithms": [
+    "X-Wing",
+    "ML-KEM-1024"
+  ],
+  "aead_algorithms": [
+    "AES-256-GCM",
+    "ChaCha20-Poly1305"
+  ],
+  "algorithm_states": {
+    "X-Wing": "production",
+    "ML-KEM-1024": "production",
+    "ML-DSA-65": "production",
+    "ML-DSA-87": "production",
+    "AES-256-GCM": "production",
+    "ChaCha20-Poly1305": "production",
+    "Camellia-256-GCM": "verify-only",
+    "ES256": "verify-only",
+    "ECDH-ES+HKDF-256": "verify-only",
+    "RS256": "verify-only",
+    "SLH-DSA-SHA2-128f": "experimental",
+    "FN-DSA-512": "experimental"
+  },
+  "sunset": {
+    "ES256": "2031-12-31",
+    "ECDH-ES+HKDF-256": "2030-12-31",
+    "RS256": "2031-12-31"
+  },
+  "external_idp_verify": {
+    "allow_verify_only_jws": true,
+    "allowed_algs": [
+      "ML-DSA-65",
+      "ML-DSA-87",
+      "ES256",
+      "RS256"
+    ]
+  }
+}

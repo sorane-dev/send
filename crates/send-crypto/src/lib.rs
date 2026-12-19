@@ -4,6 +4,7 @@ pub mod cbor;
 pub mod chunked;
 pub mod cose;
 pub mod delegation;
+pub mod ds5x1_profile;
 pub mod mdoc;
 pub mod receipt;
 pub mod sigv4;

@@ -9,6 +9,8 @@ import {
   CryptoAlgorithmTelemetry,
   DEFAULT_AGILITY_POLICY,
   DEFAULT_EXTERNAL_STANDARD_DEPENDENCIES,
+  canMintState,
+  effectiveAlgorithmState,
   parseAgilityPolicy,
   type AgilityPolicy,
 } from '../protocol/crypto-agility.js';
@@ -35,8 +37,16 @@ import {
 } from '../protocol/agent-delegation.js';
 import {
   corporateAliasKey,
+  normalizeJapaneseCorporateNumber,
+  parseCorporateAliasKey,
   type TrustLevel,
 } from '../protocol/alias-normalization.js';
+import {
+  createMemoryCryptoAuditCollector,
+  extractAlgFromDidJwk,
+  type CryptoAuditCollector,
+  type CryptoAuditEvent,
+} from './crypto-audit.js';
 import {
   fetchGitAccountProfile,
   type FetchLike,
@@ -393,12 +403,8 @@ export function normalizeAliasKeyInput(raw: string): string | null {
     return /^[a-z0-9.-]{1,120}$/.test(domain) ? `google:hd:${domain}` : null;
   }
   if (trimmed.startsWith('corp:jp:')) {
-    const corpRaw = trimmed.slice('corp:jp:'.length).trim();
-    try {
-      return corporateAliasKey(corpRaw);
-    } catch {
-      return null;
-    }
+    const parsed = parseCorporateAliasKey(trimmed);
+    return parsed ? corporateAliasKey(parsed.corporateNumber, parsed.department) : null;
   }
   if (trimmed.startsWith('person:blind:')) {
     const hex = trimmed.slice('person:blind:'.length).trim().toLowerCase();
@@ -434,7 +440,17 @@ async function organizationOidcAliasDecision(
     return evaluateOrganizationAlias(authzen, request, options.fetchImpl);
   }
   const { id, properties } = request.subject;
-  return options.oidcOrganizationAliasOwners?.get(request.resource.id)?.get(properties.issuer)?.has(id) ? 'allow' : 'deny';
+  if (options.oidcOrganizationAliasOwners?.get(request.resource.id)?.get(properties.issuer)?.has(id)) {
+    return 'allow';
+  }
+  const parsedCorp = parseCorporateAliasKey(organizationAlias);
+  if (parsedCorp?.department) {
+    const parentAlias = `corp:jp:${parsedCorp.corporateNumber}`;
+    if (options.oidcOrganizationAliasOwners?.get(parentAlias)?.get(properties.issuer)?.has(id)) {
+      return 'allow';
+    }
+  }
+  return 'deny';
 }
 
 function oidcAliasForIdentity(identity: VerifiedOidcIdentity, requested: string | null): string | null {
@@ -444,7 +460,10 @@ function oidcAliasForIdentity(identity: VerifiedOidcIdentity, requested: string 
   if (requested?.startsWith('corp:jp:')) {
     if (identity.provider === 'google' || !identity.corporateNumber) return null;
     try {
-      return corporateAliasKey(identity.corporateNumber) === requested ? requested : null;
+      const idCorp = normalizeJapaneseCorporateNumber(identity.corporateNumber);
+      const parsedReq = parseCorporateAliasKey(requested);
+      if (!parsedReq || parsedReq.corporateNumber !== idCorp) return null;
+      return corporateAliasKey(parsedReq.corporateNumber, parsedReq.department);
     } catch {
       return null;
     }
@@ -643,7 +662,7 @@ export function createMemoryDeliveryRelayStore(): DeliveryRelayStore {
   };
 }
 
-const MAX_CHALLENGE_DID_CHARS = 4096;
+const MAX_CHALLENGE_DID_CHARS = 8192;
 const MAX_CHALLENGE_NONCE_CHARS = 256;
 const MAX_CHALLENGE_SIG_CHARS = 32768;
 const MAX_AUTH_SESSIONS_PER_STORE = 10_000;
@@ -1211,6 +1230,10 @@ export interface DeliveryRelayOptions {
   agilityPolicy?: AgilityPolicy | string;
   /** Optional algorithm usage telemetry collector for RFC 7696 migration observability. */
   cryptoTelemetry?: CryptoAlgorithmTelemetry;
+  /** Optional zero-knowledge live cryptography audit collector (DS-5x1 CA-GOV-04, CA-INV-04). */
+  auditCollector?: CryptoAuditCollector;
+  /** Optional streaming callback invoked for every recorded crypto audit event. */
+  onAuditEvent?: (event: CryptoAuditEvent) => void;
 }
 
 export function parseRelaySigningKeyEnv(raw?: string): RelaySigningKeyPair | undefined {
@@ -1434,7 +1457,9 @@ export async function dispatchDeliveryRelay(
   options: DeliveryRelayOptions = {},
 ): Promise<Response | null> {
   const url = new URL(request.url);
-  const isAdminRoute = url.pathname.startsWith('/internal/admin/');
+  const isAdminRoute =
+    url.pathname.startsWith('/internal/admin/')
+    || url.pathname === '/api/delivery/v1/admin/crypto-posture';
   if (!url.pathname.startsWith('/api/delivery/v1/') && !isAdminRoute) {
     return null;
   }
@@ -1460,6 +1485,26 @@ export async function dispatchDeliveryRelay(
   const oidcAccountDisabled = async (issuer: string, subject: string): Promise<boolean> => {
     const signal = await store.oidcAccountSignals?.getOidcAccountSignal(issuer, subject);
     return signal?.disabled === true;
+  };
+
+  const activeProfileName = typeof options.agilityPolicy === 'string'
+    ? options.agilityPolicy
+    : activeAgilityPolicy?.families?.ecdsaP256 === 'verify-only'
+      ? 'gov-pqc-2027'
+      : 'compat-default';
+  const auditCollector = options.auditCollector ?? createMemoryCryptoAuditCollector();
+  const emitCryptoAudit = (ev: Omit<CryptoAuditEvent, 'ts' | 'profile'> & { ts?: number; profile?: string }) => {
+    const full: CryptoAuditEvent = {
+      ts: ev.ts ?? nowMs,
+      profile: ev.profile ?? activeProfileName,
+      event: ev.event,
+      outcome: ev.outcome,
+      ...(ev.alg ? { alg: ev.alg } : {}),
+      ...(ev.error_code ? { error_code: ev.error_code } : {}),
+      ...(ev.bucket_prefix ? { bucket_prefix: ev.bucket_prefix.slice(0, 12) } : {}),
+    };
+    auditCollector.record(full);
+    options.onAuditEvent?.(full);
   };
 
   const constantTimeStringEq = (a: string, b: string): boolean => {
@@ -1594,6 +1639,27 @@ export async function dispatchDeliveryRelay(
     const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!provided || !constantTimeStringEq(provided, options.adminAuthToken)) {
       return jsonResponse({ error: 'unauthorized' }, 401);
+    }
+
+    if (
+      (url.pathname === '/internal/admin/crypto-posture' || url.pathname === '/api/delivery/v1/admin/crypto-posture')
+      && request.method === 'GET'
+    ) {
+      if (url.searchParams.get('format') === 'jsonl') {
+        return new Response(auditCollector.toJsonl(), {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+      return jsonResponse(
+        {
+          ok: true,
+          profile: activeProfileName,
+          summary: auditCollector.summarize(),
+          events: auditCollector.listEvents(),
+        },
+        200,
+      );
     }
 
     if (url.pathname === '/internal/admin/crypto-readiness' && request.method === 'GET') {
@@ -2869,6 +2935,12 @@ export async function dispatchDeliveryRelay(
       if (outcome === 'conflict') return jsonResponse({ error: 'blob_owned_by_another_key' }, 409);
       if (outcome === 'quota') return jsonResponse({ error: 'blob_quota_exceeded' }, 507);
       if (outcome === 'full') return jsonResponse({ error: 'blob_store_full' }, 507);
+      emitCryptoAudit({
+        event: 'blob_put',
+        outcome: 'allowed',
+        alg: extractAlgFromDidJwk(auth.did) ?? 'AES-256-GCM',
+        bucket_prefix: auth.bucket,
+      });
       return jsonResponse({ ok: true, blob_id: blobId, status: outcome }, outcome === 'stored' ? 201 : 200);
     }
     if (request.method === 'GET') {
@@ -2921,6 +2993,12 @@ export async function dispatchDeliveryRelay(
       if (deleted) {
         await deleteS3BlobIfConfigured(blobId);
       }
+      emitCryptoAudit({
+        event: 'blob_delete',
+        outcome: 'allowed',
+        alg: extractAlgFromDidJwk(auth.did),
+        bucket_prefix: auth.bucket,
+      });
       return jsonResponse({ ok: true, deleted }, 200);
     }
   }
@@ -3116,9 +3194,32 @@ export async function dispatchDeliveryRelay(
         await verifySignedManifest(manifest, nowSec, activeAgilityPolicy);
         const computedHash = await keyHashFromDid(manifest.subject_did);
         if (computedHash !== keyHash) {
+          emitCryptoAudit({
+            event: 'manifest_put',
+            outcome: 'denied',
+            alg: extractAlgFromDidJwk(manifest.subject_did),
+            error_code: 'key_hash_mismatch',
+            bucket_prefix: keyHash,
+          });
           return jsonResponse({ error: 'key_hash_mismatch' }, 400);
         }
+        const subjAlg = extractAlgFromDidJwk(manifest.subject_did);
+        if (
+          activeAgilityPolicy
+          && !manifest.successor
+          && subjAlg
+          && !canMintState(effectiveAlgorithmState(activeAgilityPolicy, subjAlg))
+        ) {
+          throw new Error(`Signing algorithm ${subjAlg} is denied for new manifest registration by active agility policy`);
+        }
       } catch (err) {
+        emitCryptoAudit({
+          event: 'manifest_put',
+          outcome: 'denied',
+          alg: extractAlgFromDidJwk(manifest?.subject_did),
+          error_code: 'invalid_manifest',
+          bucket_prefix: keyHash,
+        });
         return jsonResponse(
           { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
           400,
@@ -3149,9 +3250,22 @@ export async function dispatchDeliveryRelay(
 
       const outcome = await store.putManifest(keyHash, manifest);
       if (outcome === 'stale_seq') {
+        emitCryptoAudit({
+          event: 'manifest_put',
+          outcome: 'denied',
+          alg: extractAlgFromDidJwk(manifest.subject_did),
+          error_code: 'stale_manifest_seq',
+          bucket_prefix: keyHash,
+        });
         return jsonResponse({ error: 'stale_manifest_seq' }, 409);
       }
       await recordAccessAudit('manifest_put', keyHash, keyHash);
+      emitCryptoAudit({
+        event: 'manifest_put',
+        outcome: 'allowed',
+        alg: extractAlgFromDidJwk(manifest.subject_did),
+        bucket_prefix: keyHash,
+      });
       return jsonResponse({ ok: true, key_hash: keyHash, seq: manifest.seq }, 200);
     }
   }
@@ -3244,6 +3358,12 @@ export async function dispatchDeliveryRelay(
       }
     }
 
+    emitCryptoAudit({
+      event: 'manifest_succeed',
+      outcome: 'allowed',
+      alg: extractAlgFromDidJwk(cert.new_did),
+      bucket_prefix: oldKeyHash,
+    });
     return jsonResponse({
       ok: true,
       old_key_hash: oldKeyHash,
@@ -3545,9 +3665,30 @@ export async function dispatchDeliveryRelay(
       const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
       if (verified instanceof Response) return verified;
       const identity = verified;
+      if (identity.provider === 'gbizid' && identity.accountType === 'entry') {
+        emitCryptoAudit({
+          event: 'oidc_bind',
+          outcome: 'denied',
+          error_code: 'gbizid_entry_not_allowed',
+          bucket_prefix: keyHash,
+        });
+        return jsonResponse({ error: 'gbizid_entry_not_allowed' }, 403);
+      }
 
       aliasKey = oidcAliasForIdentity(identity, aliasKey);
       if (!aliasKey) return jsonResponse({ error: 'alias_key_mismatch' }, 403);
+      if (identity.provider === 'gbizid' && identity.accountType === 'member') {
+        const parsed = parseCorporateAliasKey(aliasKey);
+        if (!parsed?.department) {
+          emitCryptoAudit({
+            event: 'oidc_bind',
+            outcome: 'denied',
+            error_code: 'gbizid_member_requires_department',
+            bucket_prefix: keyHash,
+          });
+          return jsonResponse({ error: 'gbizid_member_requires_department' }, 403);
+        }
+      }
       if (await oidcAccountDisabled(identity.issuer, identity.sub)) return jsonResponse({ error: 'oidc_account_disabled' }, 403);
       const decision = await organizationOidcAliasDecision(aliasKey, identity, options);
       if (decision === 'unavailable') return jsonResponse({ error: 'organization_alias_authorization_unavailable' }, 503);
@@ -3564,6 +3705,12 @@ export async function dispatchDeliveryRelay(
         subject: identity.subject,
         verified_at: nowMs,
       };
+      emitCryptoAudit({
+        event: 'oidc_bind',
+        outcome: 'allowed',
+        alg: extractAlgFromDidJwk(manifest.subject_did),
+        bucket_prefix: keyHash,
+      });
     } else if (body.trust_level === 'vc_attested') {
       if (!aliasKey) {
         return jsonResponse({ error: 'invalid_alias_key' }, 400);
@@ -3965,6 +4112,12 @@ export async function dispatchDeliveryRelay(
     for (const eid of result.accepted) {
       await recordAccessAudit('submit', eid, senderBucket ?? recipientBucket);
     }
+    emitCryptoAudit({
+      event: 'submit',
+      outcome: 'allowed',
+      alg: extractAlgFromDidJwk(relayKey.did) ?? extractAlgFromDidJwk(senderDid),
+      bucket_prefix: recipientBucket,
+    });
     const submissionReceipts: Array<DeliveryReceiptCredential<SubmissionReceiptSubject>> = [];
     for (const item of validItems) {
       const existingRec = await receiptStore.getReceipts(item.envelope_id, recipientBucket);

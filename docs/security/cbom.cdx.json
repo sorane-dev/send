@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:eed77cff-f45a-5a47-ae33-65c2161c0d49",
+  "serialNumber": "urn:uuid:2daa81fd-1343-553e-ad9e-59e4c7ac4b9c",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -114,6 +114,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto-and-oss-rust"
         }
       ]
     },
@@ -149,6 +221,78 @@
         {
           "name": "send:standard",
           "value": "W3C-CRD-vc-di-bbs"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -207,6 +351,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "verify-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -264,6 +480,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -321,6 +609,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "verify-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "e-gov-recommended"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "HNDL"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "high"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2030-12-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -411,6 +771,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "verify-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "e-gov-recommended"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2031-12-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -475,6 +907,78 @@
         {
           "name": "send:rust-parity",
           "value": "experimental-draft-divergence"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -529,6 +1033,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -579,6 +1155,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -633,6 +1281,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -687,6 +1407,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -747,6 +1539,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -799,6 +1663,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -860,6 +1796,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -929,6 +1937,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -994,6 +2074,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1043,6 +2195,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1061,7 +2285,8 @@
             "generate"
           ],
           "classicalSecurityLevel": 256,
-          "nistQuantumSecurityLevel": 5
+          "nistQuantumSecurityLevel": 5,
+          "parameterSetIdentifier": "256"
         }
       },
       "evidence": {
@@ -1092,6 +2317,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto-and-oss-rust"
         }
       ]
     },
@@ -1110,7 +2407,8 @@
           ],
           "executionEnvironment": "software-plain-ram",
           "implementationPlatform": "generic",
-          "mode": "cbc"
+          "mode": "cbc",
+          "parameterSetIdentifier": "128/256"
         }
       },
       "evidence": {
@@ -1119,7 +2417,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1135,7 +2511,8 @@
             "verify"
           ],
           "executionEnvironment": "software-plain-ram",
-          "implementationPlatform": "generic"
+          "implementationPlatform": "generic",
+          "parameterSetIdentifier": "128"
         }
       },
       "evidence": {
@@ -1144,7 +2521,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1160,7 +2615,8 @@
             "keyderive"
           ],
           "executionEnvironment": "software-plain-ram",
-          "implementationPlatform": "generic"
+          "implementationPlatform": "generic",
+          "parameterSetIdentifier": "2048"
         }
       },
       "evidence": {
@@ -1169,7 +2625,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1185,7 +2719,8 @@
             "keyderive"
           ],
           "executionEnvironment": "software-plain-ram",
-          "implementationPlatform": "generic"
+          "implementationPlatform": "generic",
+          "parameterSetIdentifier": "P-256"
         }
       },
       "evidence": {
@@ -1194,7 +2729,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1210,7 +2823,8 @@
             "verify"
           ],
           "executionEnvironment": "software-plain-ram",
-          "implementationPlatform": "generic"
+          "implementationPlatform": "generic",
+          "parameterSetIdentifier": "112"
         }
       },
       "evidence": {
@@ -1219,7 +2833,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1234,7 +2926,8 @@
             "digest"
           ],
           "executionEnvironment": "software-plain-ram",
-          "implementationPlatform": "generic"
+          "implementationPlatform": "generic",
+          "parameterSetIdentifier": "160"
         }
       },
       "evidence": {
@@ -1243,7 +2936,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1260,7 +3031,8 @@
           ],
           "executionEnvironment": "software-plain-ram",
           "implementationPlatform": "generic",
-          "mode": "cbc"
+          "mode": "cbc",
+          "parameterSetIdentifier": "112"
         }
       },
       "evidence": {
@@ -1269,7 +3041,85 @@
             "location": "crates/vendor/passauf/src"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -1315,6 +3165,78 @@
         {
           "name": "send:rust-parity",
           "value": "typescript-only"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1335,7 +3257,8 @@
             "verify"
           ],
           "classicalSecurityLevel": 112,
-          "nistQuantumSecurityLevel": 0
+          "nistQuantumSecurityLevel": 0,
+          "parameterSetIdentifier": "2048+"
         }
       },
       "evidence": {
@@ -1362,6 +3285,82 @@
         {
           "name": "send:rust-parity",
           "value": "typescript-only"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "External OIDC IdP / g-BizID JWKS"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "verify-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "verify-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "e-gov-recommended"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "tnfl"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2031-12-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto"
         }
       ]
     },
@@ -1405,6 +3404,82 @@
         {
           "name": "send:first-party-prohibited",
           "value": "true"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "RFC 6455 WebSocket Sec-WebSocket-Accept"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "exception-only"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "none-integrity-handshake"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "exception-external"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1476,6 +3551,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto-and-oss-rust"
         }
       ]
     },
@@ -1531,6 +3678,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto-and-oss-rust"
         }
       ]
     },
@@ -1586,6 +3805,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "platform-webcrypto-and-oss-rust"
         }
       ]
     },
@@ -1641,6 +3932,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1706,6 +4069,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1775,6 +4210,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1840,6 +4347,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1909,6 +4488,78 @@
         {
           "name": "send:rust-parity",
           "value": "primitive-verified"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "experimental"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "candidate-or-draft"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "2027-03-31"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1969,6 +4620,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "pqc-list"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -1990,7 +4713,8 @@
             "keyderive"
           ],
           "classicalSecurityLevel": 128,
-          "nistQuantumSecurityLevel": 0
+          "nistQuantumSecurityLevel": 0,
+          "parameterSetIdentifier": "Curve25519"
         }
       },
       "evidence": {
@@ -2017,6 +4741,78 @@
         {
           "name": "send:rust-parity",
           "value": "full"
+        },
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:registry-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:profile-gov-pqc-2027-state",
+          "value": "production"
+        },
+        {
+          "name": "ca:cryptrec-category",
+          "value": "monitored-or-unlisted"
+        },
+        {
+          "name": "ca:threat-model",
+          "value": "quantum-safe"
+        },
+        {
+          "name": "ca:hndl-priority",
+          "value": "none"
+        },
+        {
+          "name": "ca:target-migration-date",
+          "value": "none"
+        },
+        {
+          "name": "ca:module-certification",
+          "value": "unvalidated-oss-ts-and-rust"
         }
       ]
     },
@@ -2045,7 +4841,61 @@
             "symbol": "BlobSymmetricKey"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:storage-location",
+          "value": "ephemeral per-envelope/per-blob RAM only"
+        },
+        {
+          "name": "ca:expiration-policy",
+          "value": "ephemeral single-use; bounded by envelope TTL"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2077,7 +4927,61 @@
             "location": "protocol/alias-resolver.ts"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:storage-location",
+          "value": "Cloudflare Secret / env secret (ZeroizeOnDrop)"
+        },
+        {
+          "name": "ca:expiration-policy",
+          "value": "90d operator secret rotation"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2107,7 +5011,61 @@
             "symbol": "EncryptionPrivateKey"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:storage-location",
+          "value": "WrappedVault + client RAM (zeroized on drop)"
+        },
+        {
+          "name": "ca:expiration-policy",
+          "value": "rotatable per manifest seq; retiring key cutoffSupported"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2133,7 +5091,61 @@
             "location": "crates/send-crypto/src/receipt.rs"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:storage-location",
+          "value": "Cloudflare Worker Secret / Rust relay KMS/keystore"
+        },
+        {
+          "name": "ca:expiration-policy",
+          "value": "90-365d scheduled rotation"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2167,7 +5179,61 @@
             "symbol": "Es256SigningKeyPair"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:storage-location",
+          "value": "WebAuthn PRF / PBKDF2 WrappedVault (client) + OS keyring"
+        },
+        {
+          "name": "ca:expiration-policy",
+          "value": "rotatable via KeySuccessionCert; gov-pqc-2027 annual review"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2194,7 +5260,53 @@
             "location": "crates/send-crypto/src/sigv4.rs"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2222,7 +5334,53 @@
             "location": "crates/send-crypto/src/chunked.rs"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "long-term-hndl-sensitive"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2265,7 +5423,53 @@
             "location": "docs/design/distributed-document-delivery.md"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "long-term-hndl-sensitive"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2295,7 +5499,57 @@
             "symbol": "read_passport_dg1"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "fixed-by-external-spec"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "true"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "not-applicable"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "ICAO Doc 9303 Part 11"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2335,7 +5589,53 @@
             "location": "crates/send-relay-core/src/directory.rs"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2346,7 +5646,13 @@
         "assetType": "protocol",
         "protocolProperties": {
           "type": "tls",
-          "version": "1.3"
+          "version": "1.3",
+          "cryptoRefArray": [
+            "crypto:alg:aes-256-gcm",
+            "crypto:alg:chacha20-poly1305",
+            "crypto:alg:ml-kem-768",
+            "crypto:alg:x25519"
+          ]
         }
       },
       "evidence": {
@@ -2364,7 +5670,65 @@
             "symbol": "validate_notification_url"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "true"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        },
+        {
+          "name": "ca:external-standard-ref",
+          "value": "RFC 8446 / Cloudflare TLS 1.3 + X25519MLKEM768"
+        },
+        {
+          "name": "ca:tls-min-version",
+          "value": "1.3"
+        },
+        {
+          "name": "ca:tls-key-exchange-groups",
+          "value": "X25519MLKEM768:X25519:P-256"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2391,7 +5755,53 @@
             "location": "crates/send-crypto/src/receipt.rs"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "cryptographic-asset",
@@ -2418,7 +5828,53 @@
             "symbol": "WrappedVaultEnvelope"
           }
         ]
-      }
+      },
+      "properties": [
+        {
+          "name": "ca:data-confidentiality-period",
+          "value": "medium-term-10y"
+        },
+        {
+          "name": "ca:data-retention-period",
+          "value": "7-years"
+        },
+        {
+          "name": "ca:post-hoc-verification",
+          "value": "true"
+        },
+        {
+          "name": "ca:modifiability",
+          "value": "profile-configurable"
+        },
+        {
+          "name": "ca:externally-fixed",
+          "value": "false"
+        },
+        {
+          "name": "ca:exception-candidate",
+          "value": "false"
+        },
+        {
+          "name": "ca:impl-status:ts-web",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:ts-worker",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:rust",
+          "value": "supported"
+        },
+        {
+          "name": "ca:impl-status:mobile-ffi",
+          "value": "supported"
+        },
+        {
+          "name": "ca:key-lifecycle-owner",
+          "value": "情報システム統括部門 暗号プロファイル管理者"
+        }
+      ]
     },
     {
       "type": "library",
@@ -2496,6 +5952,12 @@
         "occurrences": [
           {
             "location": "protocol/crypto-agility.ts"
+          },
+          {
+            "location": "protocol/ds5x1-profile.ts"
+          },
+          {
+            "location": "protocol/sandbox-artifacts.ts"
           },
           {
             "location": "protocol/crypto-primitives-pure.ts"
@@ -2579,6 +6041,9 @@
         "occurrences": [
           {
             "location": "worker/delivery-relay.ts"
+          },
+          {
+            "location": "worker/crypto-audit.ts"
           },
           {
             "location": "worker/compliance.ts"
@@ -2698,6 +6163,9 @@
         "occurrences": [
           {
             "location": "crates/send-crypto/src/agility.rs"
+          },
+          {
+            "location": "crates/send-crypto/src/ds5x1_profile.rs"
           },
           {
             "location": "crates/send-crypto/src/cose.rs"
@@ -2820,6 +6288,10 @@
         {
           "name": "send:upstream-packages",
           "value": "@noble/post-quantum, @noble/curves, @noble/ciphers"
+        },
+        {
+          "name": "ca:vendored-library",
+          "value": "true"
         }
       ]
     },
@@ -2874,6 +6346,10 @@
         {
           "name": "send:upstream-packages",
           "value": "@noble/post-quantum, @noble/hashes, @noble/curves"
+        },
+        {
+          "name": "ca:vendored-library",
+          "value": "true"
         }
       ]
     },
@@ -2928,6 +6404,10 @@
         {
           "name": "send:upstream-packages",
           "value": "@noble/post-quantum"
+        },
+        {
+          "name": "ca:vendored-library",
+          "value": "true"
         }
       ]
     },
@@ -2982,6 +6462,10 @@
         {
           "name": "send:upstream-packages",
           "value": "@noble/post-quantum, @noble/curves"
+        },
+        {
+          "name": "ca:vendored-library",
+          "value": "true"
         }
       ]
     }

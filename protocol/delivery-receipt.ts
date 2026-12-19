@@ -19,8 +19,18 @@ export type DeliveryReceiptType =
   | 'RelayDeliveryReceiptCredential'
   | 'RecipientReceiptCredential';
 
+export interface PqcTimestampEvidence {
+  token: string;
+  hash_alg: 'sha-256' | 'sha-384';
+  gen_time: string;
+  tsa_did: string;
+  rfc3161_req_b64u?: string;
+  policy_oid?: string;
+}
+
 export interface DeliveryReceiptEvidence {
   tsa_token?: string;
+  pqc_timestamp?: PqcTimestampEvidence;
   transparency_log?: {
     log_id: string;
     leaf_hash: string;
@@ -354,4 +364,213 @@ export async function issueAgentRecipientReceiptCredential(params: {
     issuerPublicJwk: params.agentPublicJwk,
     issuedAtMs: verifiedAtMs,
   });
+}
+
+// ============================================================================
+// CA-KEY-08: RFC 3161 DER TimeStampReq + PQC COSE Timestamp Evidence
+// ============================================================================
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+function derLen(len: number): number[] {
+  if (len < 0x80) return [len];
+  if (len <= 0xff) return [0x81, len];
+  return [0x82, (len >> 8) & 0xff, len & 0xff];
+}
+
+function derTlv(tag: number, content: Uint8Array): Uint8Array {
+  const lenBytes = derLen(content.byteLength);
+  const out = new Uint8Array(1 + lenBytes.length + content.byteLength);
+  out[0] = tag;
+  out.set(lenBytes, 1);
+  out.set(content, 1 + lenBytes.length);
+  return out;
+}
+
+const OID_SHA256 = new Uint8Array([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]);
+const OID_SHA384 = new Uint8Array([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]);
+const DER_NULL = new Uint8Array([0x05, 0x00]);
+const DER_INT_1 = new Uint8Array([0x02, 0x01, 0x01]);
+const DER_BOOL_TRUE = new Uint8Array([0x01, 0x01, 0xff]);
+
+/**
+ * Encodes an RFC 3161 TimeStampReq (`SEQUENCE { INTEGER 1, MessageImprint, nonce?, certReq TRUE }`) in ASN.1 DER.
+ */
+export function buildRfc3161TimeStampReq(
+  digest: Uint8Array,
+  hashAlg: 'sha-256' | 'sha-384' = 'sha-384',
+  nonceBytes?: Uint8Array,
+): Uint8Array {
+  const expectedLen = hashAlg === 'sha-384' ? 48 : 32;
+  if (digest.byteLength !== expectedLen) {
+    throw new Error(`Expected ${expectedLen}-byte digest for ${hashAlg}, got ${digest.byteLength}`);
+  }
+  const oid = hashAlg === 'sha-384' ? OID_SHA384 : OID_SHA256;
+  const algId = derTlv(0x30, concatU8(oid, DER_NULL));
+  const msgImprint = derTlv(0x30, concatU8(algId, derTlv(0x04, digest)));
+  const parts: Uint8Array[] = [DER_INT_1, msgImprint];
+  if (nonceBytes && nonceBytes.byteLength > 0) {
+    // Prefix 0x00 if MSB is set so DER INTEGER stays positive
+    const intPayload = (nonceBytes[0] & 0x80) !== 0
+      ? concatU8(new Uint8Array([0x00]), nonceBytes)
+      : nonceBytes;
+    parts.push(derTlv(0x02, intPayload));
+  }
+  parts.push(DER_BOOL_TRUE);
+  return derTlv(0x30, concatU8(...parts));
+}
+
+export async function computeReceiptCanonicalDigest(
+  vc: Omit<DeliveryReceiptCredential<object>, 'proof' | 'evidence'> & {
+    evidence?: DeliveryReceiptEvidence;
+    proof?: DeliveryReceiptProof;
+  },
+  hashAlg: 'sha-256' | 'sha-384' = 'sha-384',
+): Promise<Uint8Array> {
+  const target: Record<string, unknown> = {
+    '@context': vc['@context'],
+    type: vc.type,
+    issuer: vc.issuer,
+    validFrom: vc.validFrom,
+    credentialSubject: vc.credentialSubject,
+  };
+  const payload = new TextEncoder().encode(JSON.stringify(canonicalizeJson(target)));
+  const webAlg = hashAlg === 'sha-384' ? 'SHA-384' : 'SHA-256';
+  const ab = await crypto.subtle.digest(webAlg, toArrayBuffer(payload));
+  return new Uint8Array(ab);
+}
+
+export interface PqcTimestampPayload {
+  schema: 'sorane.timestamp.pqc.v1';
+  hash_alg: 'sha-256' | 'sha-384';
+  message_imprint_hex: string;
+  gen_time: string;
+  tsa_did: string;
+  rfc3161_req_sha256: string;
+  policy_oid?: string;
+}
+
+export async function issuePqcTimestampToken(params: {
+  messageImprint: Uint8Array;
+  hashAlg?: 'sha-256' | 'sha-384';
+  tsaPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
+  tsaPublicJwk: P256PublicJwk | DeliveryPublicJwk;
+  genTimeIso?: string;
+  policyOid?: string;
+}): Promise<PqcTimestampEvidence> {
+  const hashAlg = params.hashAlg ?? 'sha-384';
+  const tsaDid = didJwkFromPublicJwk(params.tsaPublicJwk);
+  const genTime = params.genTimeIso ?? new Date().toISOString();
+  const rfc3161Req = buildRfc3161TimeStampReq(params.messageImprint, hashAlg);
+  const reqHash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(rfc3161Req)));
+  const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+
+  const payloadObj: PqcTimestampPayload = {
+    schema: 'sorane.timestamp.pqc.v1',
+    hash_alg: hashAlg,
+    message_imprint_hex: toHex(params.messageImprint),
+    gen_time: genTime,
+    tsa_did: tsaDid,
+    rfc3161_req_sha256: toHex(reqHash),
+    ...(params.policyOid ? { policy_oid: params.policyOid } : {}),
+  };
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(canonicalizeJson(payloadObj)));
+  const kid = `${tsaDid}#tsa`;
+  const coseBytes = params.tsaPrivateJwk.kty === 'AKP'
+    ? await (await import('./delivery-envelope.js')).signCoseSign1(
+      payloadBytes,
+      params.tsaPrivateJwk as Parameters<typeof import('./delivery-envelope.js').signCoseSign1>[1],
+      { kid },
+    )
+    : await signEs256CoseSign1(payloadBytes, params.tsaPrivateJwk as ReceiptSigningPrivateJwk, kid);
+
+  return {
+    token: encodeBase64Url(coseBytes),
+    hash_alg: hashAlg,
+    gen_time: genTime,
+    tsa_did: tsaDid,
+    rfc3161_req_b64u: encodeBase64Url(rfc3161Req),
+    ...(params.policyOid ? { policy_oid: params.policyOid } : {}),
+  };
+}
+
+export async function verifyPqcTimestampToken(
+  evidence: PqcTimestampEvidence,
+  expectedDigest: Uint8Array,
+  expectedTsaDid?: string,
+): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
+  if (!evidence || typeof evidence.token !== 'string' || typeof evidence.tsa_did !== 'string') {
+    return { valid: false, tsaDid: '', genTime: '', reason: 'malformed_timestamp_evidence' };
+  }
+  if (expectedTsaDid !== undefined && evidence.tsa_did !== expectedTsaDid) {
+    return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'untrusted_tsa' };
+  }
+  try {
+    const pubJwk = publicJwkFromDidJwk(evidence.tsa_did);
+    const verified = await verifyCoseSign1(base64UrlDecodeBytes(evidence.token), pubJwk);
+    const payload = JSON.parse(new TextDecoder().decode(verified.payload)) as PqcTimestampPayload;
+    const expectedHex = Array.from(expectedDigest, (b) => b.toString(16).padStart(2, '0')).join('');
+    if (
+      payload.schema !== 'sorane.timestamp.pqc.v1'
+      || payload.tsa_did !== evidence.tsa_did
+      || payload.gen_time !== evidence.gen_time
+      || payload.hash_alg !== evidence.hash_alg
+      || payload.message_imprint_hex !== expectedHex
+    ) {
+      return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'timestamp_claim_mismatch' };
+    }
+    return { valid: true, tsaDid: evidence.tsa_did, genTime: evidence.gen_time };
+  } catch (err) {
+    return {
+      valid: false,
+      tsaDid: evidence.tsa_did,
+      genTime: evidence.gen_time,
+      reason: err instanceof Error ? err.message : 'timestamp_verify_failed',
+    };
+  }
+}
+
+export async function attachPqcTimestampToReceipt<TSubject extends object>(
+  vc: DeliveryReceiptCredential<TSubject>,
+  tsaParams: {
+    hashAlg?: 'sha-256' | 'sha-384';
+    tsaPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
+    tsaPublicJwk: P256PublicJwk | DeliveryPublicJwk;
+    genTimeIso?: string;
+    policyOid?: string;
+  },
+): Promise<DeliveryReceiptCredential<TSubject>> {
+  const hashAlg = tsaParams.hashAlg ?? 'sha-384';
+  const digest = await computeReceiptCanonicalDigest(vc, hashAlg);
+  const pqcTimestamp = await issuePqcTimestampToken({
+    messageImprint: digest,
+    hashAlg,
+    tsaPrivateJwk: tsaParams.tsaPrivateJwk,
+    tsaPublicJwk: tsaParams.tsaPublicJwk,
+    genTimeIso: tsaParams.genTimeIso,
+    policyOid: tsaParams.policyOid,
+  });
+  return {
+    ...vc,
+    evidence: {
+      ...(vc.evidence ?? {}),
+      pqc_timestamp: pqcTimestamp,
+    },
+  };
+}
+
+export async function verifyReceiptTimestampEvidence(
+  vc: DeliveryReceiptCredential<object>,
+  expectedTsaDid?: string,
+): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
+  const ts = vc.evidence?.pqc_timestamp;
+  if (!ts) {
+    return { valid: false, tsaDid: '', genTime: '', reason: 'missing_pqc_timestamp' };
+  }
+  const digest = await computeReceiptCanonicalDigest(vc, ts.hash_alg);
+  return verifyPqcTimestampToken(ts, digest, expectedTsaDid);
 }
