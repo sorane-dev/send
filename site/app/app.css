@@ -988,6 +988,71 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
   color: var(--muted);
   margin-bottom: 0.2rem;
 }
+.ai-references {
+  margin-top: 0.65rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  white-space: normal;
+}
+.ai-ref-heading {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.ai-ref-card {
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.ai-ref-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.ai-ref-num {
+  font-weight: 700;
+  color: var(--muted);
+}
+.ai-ref-badge {
+  font-size: 0.7rem;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.ai-ref-referral {
+  font-size: 0.74rem;
+  color: #fbbf24;
+}
+.ai-ref-details summary {
+  cursor: pointer;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.ai-ref-body {
+  margin-top: 0.35rem;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+.ai-ref-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  font-size: 0.74rem;
+}
+.ai-ref-footer {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
 
 /* Wallet Mode */
 .wallet-body {

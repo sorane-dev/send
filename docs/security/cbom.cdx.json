@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:2daa81fd-1343-553e-ad9e-59e4c7ac4b9c",
+  "serialNumber": "urn:uuid:57b7bf1d-08a3-542e-8401-36191ecd9e45",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -6012,6 +6012,9 @@
           },
           {
             "location": "protocol/ai-assistant.ts"
+          },
+          {
+            "location": "protocol/knowledge-pack.ts"
           },
           {
             "location": "protocol/roster.ts"

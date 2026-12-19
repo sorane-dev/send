@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import SendKit
 import XCTest
 @testable import SendApp
 
@@ -45,5 +46,67 @@ final class LocalGuideTests: XCTestCase {
         session.submit(longQuestion)
         XCTAssertEqual(session.turns.first?.question.count, LocalGuide.maxQuestionLength)
         XCTAssertEqual(session.turns.first?.articles.count, 0)
+    }
+
+    func testSessionSearchesInstalledKnowledgePackAndRespectsScope() {
+        let records = [
+            KnowledgePackRecord(
+                id: "A-b-26",
+                kind: "faq",
+                topic: "子育て",
+                question: "他の市区町村へ転居した場合、児童手当の手続きはどうなりますか。",
+                answer: "転入先の市区町村で申請手続を行ってください。",
+                pageUrl: "https://faq.sorane.dev/a-b-26.html"
+            ),
+        ]
+        let index = KnowledgePackIndex(
+            packId: "govbot-ja",
+            docCount: 1,
+            aliases: ["引っ越し": "転居"],
+            postings: ["児童": [0, 7500], "手当": [0, 7500], "転居": [0, 7500]]
+        )
+        let manifest = KnowledgePackManifest(
+            packId: "govbot-ja",
+            title: "くらしの行政FAQ（総務省 Govbot）",
+            version: "2026-12-18-0123456789abcdef",
+            generatedAt: "2026-12-19T21:45:02.016Z",
+            checkedAt: "2026-12-19T21:45:02.016Z",
+            source: KnowledgePackSource(
+                id: "govbot",
+                title: "総務省 Govbot FAQ",
+                publisher: "総務省",
+                role: "distribution",
+                url: "https://www.soumu.go.jp/main_sosiki/hyouka/soudan_n/kyotsucb_top.html#faq",
+                licenseUrl: "https://www.soumu.go.jp/menu_kyotsuu/policy/tyosaku.html",
+                workbookUrl: "https://www.soumu.go.jp/main_content/001107411.xlsx",
+                workbookDate: "2026-12-18",
+                workbookSha256: String(repeating: "0", count: 64)
+            ),
+            counts: KnowledgePackCounts(total: 1, faq: 1, contact: 0, topics: 1),
+            files: KnowledgePackFiles(
+                records: KnowledgePackFileRef(path: "records.json", bytes: 10, sha256: String(repeating: "0", count: 64)),
+                index: KnowledgePackFileRef(path: "index.json", bytes: 10, sha256: String(repeating: "0", count: 64))
+            )
+        )
+        let prepared = prepareKnowledgePack(LoadedKnowledgePack(
+            packId: "govbot-ja",
+            manifestUrl: defaultGovbotPackManifestURL,
+            manifest: manifest,
+            records: records,
+            index: index
+        ))
+
+        var session = LocalGuideSession()
+        session.setPack(prepared)
+        session.submit("児童手当 引っ越し")
+        XCTAssertEqual(session.turns.last?.packHits.first?.record.id, "A-b-26")
+
+        session.selectScope(.sendGuide)
+        session.submit("児童手当 引っ越し")
+        XCTAssertEqual(session.turns.last?.packHits.count, 0)
+
+        session.selectScope(.knowledgePack)
+        session.submit("パスキー")
+        XCTAssertEqual(session.turns.last?.articles.count, 0)
     }
 }

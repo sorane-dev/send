@@ -458,6 +458,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/agent-delegation.ts' },
           { location: 'protocol/agent-oid4vp.ts' },
           { location: 'protocol/ai-assistant.ts' },
+          { location: 'protocol/knowledge-pack.ts' },
           { location: 'protocol/roster.ts' },
         ],
       },

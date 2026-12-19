@@ -68,6 +68,19 @@ import {
   exchangeGitHubAppCode,
   isGitHubTokenExpired,
 } from './protocol/ai-assistant.js';
+import {
+  DEFAULT_GOVBOT_PACK_MANIFEST_URL,
+  fetchVerifiedKnowledgePack,
+  prepareKnowledgePack,
+  safeExternalHttpUrl,
+  safeTelHref,
+  searchKnowledgePack,
+} from './protocol/knowledge-pack.js';
+import {
+  deleteKnowledgePack,
+  readKnowledgePack,
+  saveKnowledgePack,
+} from './knowledge-pack-store.js';
 
 import {
   CARD_KINDS,
@@ -155,6 +168,10 @@ const state = {
   aiMessages: [],
   aiQuestionInFlight: false,
   aiProviderMode: 'auto',
+  knowledgeScope: 'all',
+  knowledgePack: null,
+  knowledgePackLoadAttempted: false,
+  knowledgePackBusy: false,
   githubAiSession: null, // In-memory only (short-lived GitHub App expiring user token; never persisted in plain localStorage)
 };
 
@@ -3801,6 +3818,7 @@ function setWorkspaceMode(mode) {
   } else if (next === 'ai') {
     renderAiMessages();
     updateAiTrustUi().catch(() => {});
+    ensureKnowledgePackLoaded().catch(() => {});
   } else if (state.identity) {
     renderActiveChat();
   }
@@ -3879,6 +3897,234 @@ async function updateAiTrustUi() {
   $('btn-github-disconnect')?.classList.toggle('hidden', !ghConnected);
 }
 
+const GOVBOT_PACK_ID = 'govbot-ja';
+
+function updateKnowledgePackUi() {
+  const summary = $('ai-pack-summary');
+  const status = $('ai-pack-status');
+  const syncBtn = $('btn-pack-sync');
+  const delBtn = $('btn-pack-delete');
+  const scopeSelect = $('ai-knowledge-scope');
+  const packOption = scopeSelect?.querySelector('option[value="knowledge-pack"]');
+  const pack = state.knowledgePack;
+
+  if (syncBtn) syncBtn.disabled = state.knowledgePackBusy;
+  if (delBtn) {
+    delBtn.classList.toggle('hidden', !pack);
+    delBtn.disabled = state.knowledgePackBusy;
+  }
+  if (packOption) {
+    packOption.disabled = !pack;
+  }
+  if (!pack && state.knowledgeScope === 'knowledge-pack') {
+    state.knowledgeScope = 'all';
+    if (scopeSelect) scopeSelect.value = 'all';
+  }
+
+  if (pack) {
+    const m = pack.manifest;
+    const total = m.counts.total.toLocaleString('ja-JP');
+    const faqCount = m.counts.faq.toLocaleString('ja-JP');
+    const contactCount = m.counts.contact.toLocaleString('ja-JP');
+    const checkedDate = m.checkedAt.slice(0, 10);
+    const totalMb = ((m.files.records.bytes + m.files.index.bytes) / (1024 * 1024)).toFixed(1);
+    if (summary) {
+      summary.textContent = `行政FAQ オフラインパック (Govbot — ${m.source.workbookDate}版 / ${total}件)`;
+    }
+    if (status) {
+      status.textContent = state.knowledgePackBusy
+        ? '更新を確認中…'
+        : `保存済み：FAQ ${faqCount}件・窓口 ${contactCount}件（${m.source.workbookDate}版 / 確認日 ${checkedDate} / ${totalMb} MiB raw）`;
+    }
+  } else {
+    if (summary) {
+      summary.textContent = '行政FAQ オフラインパック (Govbot — 未取得)';
+    }
+    if (status) {
+      status.textContent = state.knowledgePackBusy
+        ? 'パックを取得・検証中…'
+        : '未取得（オンライン時に「パックを取得 / 更新」で保存できます）';
+    }
+  }
+}
+
+async function ensureKnowledgePackLoaded() {
+  if (state.knowledgePackLoadAttempted) return state.knowledgePack;
+  state.knowledgePackLoadAttempted = true;
+  try {
+    const saved = await readKnowledgePack(GOVBOT_PACK_ID);
+    if (saved && saved.manifest && Array.isArray(saved.records) && saved.index) {
+      state.knowledgePack = prepareKnowledgePack(saved);
+    }
+  } catch (err) {
+    console.warn('Failed to load offline knowledge pack:', err);
+  }
+  updateKnowledgePackUi();
+  return state.knowledgePack;
+}
+
+async function syncGovbotKnowledgePack() {
+  if (state.knowledgePackBusy) return;
+  state.knowledgePackBusy = true;
+  updateKnowledgePackUi();
+  try {
+    await ensureKnowledgePackLoaded();
+    const existingVersion = state.knowledgePack?.manifest?.version;
+    const result = await fetchVerifiedKnowledgePack(DEFAULT_GOVBOT_PACK_MANIFEST_URL, { existingVersion });
+    if (result.status === 'up-to-date') {
+      toast(`行政FAQパックは最新です（${result.manifest.source.workbookDate}版）`);
+      return;
+    }
+    const saved = await saveKnowledgePack(result.pack);
+    state.knowledgePack = prepareKnowledgePack(saved || result.pack);
+    state.knowledgePackLoadAttempted = true;
+    toast(`行政FAQパックを保存しました（${result.pack.manifest.counts.total.toLocaleString('ja-JP')}件）`);
+  } catch (err) {
+    toast(`パック取得に失敗しました: ${err.message}`, 'err');
+  } finally {
+    state.knowledgePackBusy = false;
+    updateKnowledgePackUi();
+  }
+}
+
+async function removeGovbotKnowledgePack() {
+  if (state.knowledgePackBusy) return;
+  state.knowledgePackBusy = true;
+  updateKnowledgePackUi();
+  try {
+    await deleteKnowledgePack(GOVBOT_PACK_ID);
+    state.knowledgePack = null;
+    if (state.knowledgeScope === 'knowledge-pack') {
+      state.knowledgeScope = 'all';
+      if ($('ai-knowledge-scope')) $('ai-knowledge-scope').value = 'all';
+    }
+    toast('行政FAQパックを削除しました');
+  } catch (err) {
+    toast(`パック削除に失敗しました: ${err.message}`, 'err');
+  } finally {
+    state.knowledgePackBusy = false;
+    updateKnowledgePackUi();
+  }
+}
+
+function appendSafeExternalLink(parent, href, label) {
+  const safe = safeExternalHttpUrl(href);
+  if (!safe) return false;
+  const a = document.createElement('a');
+  a.href = safe;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.textContent = label;
+  parent.appendChild(a);
+  return true;
+}
+
+function buildKnowledgePackReferenceCards(references) {
+  const manifest = references?.manifest;
+  const hits = references?.hits;
+  if (!manifest || !Array.isArray(hits) || hits.length === 0) return null;
+
+  const container = document.createElement('div');
+  container.className = 'ai-references';
+
+  const heading = document.createElement('div');
+  heading.className = 'ai-ref-heading';
+  heading.textContent = `参照元（${manifest.title}）`;
+  container.appendChild(heading);
+
+  hits.forEach((hit, idx) => {
+    const r = hit.record;
+    const card = document.createElement('div');
+    card.className = 'ai-ref-card';
+
+    const head = document.createElement('div');
+    head.className = 'ai-ref-head';
+    const num = document.createElement('span');
+    num.className = 'ai-ref-num';
+    num.textContent = `[${idx + 1}]`;
+    head.appendChild(num);
+
+    if (!appendSafeExternalLink(head, r.pageUrl, r.question)) {
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = r.question;
+      head.appendChild(titleSpan);
+    }
+
+    const badge = document.createElement('span');
+    badge.className = 'ai-ref-badge';
+    badge.textContent = r.kind === 'contact' ? '相談窓口' : (r.agency ? `${r.topic} · ${r.agency}` : r.topic);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    if (r.answerStatus === 'official-referral' && r.answerReferralUrl) {
+      const warn = document.createElement('div');
+      warn.className = 'ai-ref-referral';
+      warn.append('※ 公式案内をご確認ください: ');
+      appendSafeExternalLink(warn, r.answerReferralUrl, r.answerReferralUrl);
+      card.appendChild(warn);
+    }
+
+    const details = document.createElement('details');
+    details.className = 'ai-ref-details';
+    const sum = document.createElement('summary');
+    sum.textContent = r.kind === 'contact' ? '窓口の詳細を表示' : '原文を表示';
+    details.appendChild(sum);
+    const body = document.createElement('div');
+    body.className = 'ai-ref-body';
+    body.textContent = r.answer;
+    details.appendChild(body);
+    card.appendChild(details);
+
+    const linksRow = document.createElement('div');
+    linksRow.className = 'ai-ref-links';
+    if (r.agencyUrl) {
+      appendSafeExternalLink(linksRow, r.agencyUrl, `${r.agency || '所管機関'}の公式案内`);
+    }
+    if (Array.isArray(r.links)) {
+      for (const link of r.links.slice(0, 3)) {
+        appendSafeExternalLink(linksRow, link.url, link.label || '関連リンク');
+      }
+    }
+    if (r.contact) {
+      for (const ch of r.contact.channels || []) {
+        if (ch.kind === 'phone') {
+          const tel = safeTelHref(ch.number);
+          if (tel) {
+            const a = document.createElement('a');
+            a.href = tel;
+            a.textContent = `☎ ${ch.label || ch.number}`;
+            linksRow.appendChild(a);
+          }
+        } else {
+          appendSafeExternalLink(linksRow, ch.url, ch.label || 'Web窓口');
+        }
+      }
+      if (r.contact.hours) {
+        const hoursEl = document.createElement('span');
+        hoursEl.className = 'small muted';
+        hoursEl.textContent = `受付: ${r.contact.hours}`;
+        linksRow.appendChild(hoursEl);
+      }
+    }
+    if (linksRow.childNodes.length > 0) {
+      card.appendChild(linksRow);
+    }
+
+    container.appendChild(card);
+  });
+
+  const footer = document.createElement('div');
+  footer.className = 'ai-ref-footer';
+  const roleLabel = manifest.source.role === 'distribution' ? '（配布元）' : '';
+  footer.append(
+    `出典: ${manifest.source.publisher} Govbot${roleLabel} · ${manifest.source.workbookDate}版 · 確認日 ${manifest.checkedAt.slice(0, 10)} · `,
+  );
+  appendSafeExternalLink(footer, manifest.source.licenseUrl, '利用条件');
+  container.appendChild(footer);
+
+  return container;
+}
+
 function renderAiMessages() {
   const box = $('ai-messages');
   if (!box) return;
@@ -3889,7 +4135,7 @@ function renderAiMessages() {
     : [{
       role: 'assistant',
       meta: '🔒 Local-first AI',
-      content: 'soraneSend の使い方・暗号設計・Wallet・Profile E 委任について質問できます。\nデフォルトでは端末内（オフライン）で動作し、高度なモデルが必要な場合のみ GitHub App で BYOAI 接続できます。',
+      content: 'soraneSend の使い方・暗号設計・Wallet・Profile E 委任について質問できます。\n「行政FAQ オフラインパック」を取得すると、総務省 Govbot 由来の公開FAQ・相談窓口も端末内（オフライン）で検索できます。',
     }];
 
   for (const msg of list) {
@@ -3907,6 +4153,8 @@ function renderAiMessages() {
     textEl.className = 'ai-message-content';
     textEl.textContent = msg.content;
     bubble.appendChild(textEl);
+    const refsEl = buildKnowledgePackReferenceCards(msg.references);
+    if (refsEl) bubble.appendChild(refsEl);
     row.appendChild(bubble);
     box.appendChild(row);
   }
@@ -3947,7 +4195,20 @@ async function handleAiQuestion(rawQuestion) {
   const question = String(rawQuestion || '').trim();
   if (!question || state.aiQuestionInFlight) return;
 
+  await ensureKnowledgePackLoaded();
   const context = collectSelectedAiContext();
+  const scope = state.knowledgeScope || 'all';
+  context.knowledgeScope = scope;
+
+  let packReferences = null;
+  if (state.knowledgePack && scope !== 'send-guide') {
+    const hits = searchKnowledgePack(state.knowledgePack, question, { limit: 3 });
+    if (hits.length > 0) {
+      context.knowledgePack = { manifest: state.knowledgePack.manifest, hits };
+      packReferences = { manifest: state.knowledgePack.manifest, hits };
+    }
+  }
+
   const consent = $('ai-cloud-consent');
   const cloudConsentGranted = Boolean(consent?.checked);
   if (consent) consent.checked = false;
@@ -3970,10 +4231,11 @@ async function handleAiQuestion(rawQuestion) {
     state.aiMessages.push({ role: 'user', content: question, trustZone, contextLevel });
     assistantEntry = {
       role: 'assistant',
-      meta: `${trustZone === 'external_cloud' ? '☁️' : '🔒'} ${label} · ${contextLevel}`,
+      meta: `${trustZone === 'external_cloud' ? '☁️' : '🔒'} ${label} · ${contextLevel}${packReferences ? ' · Govbot' : ''}`,
       content: '…',
       trustZone,
       contextLevel,
+      references: packReferences,
     };
     state.aiMessages.push(assistantEntry);
     renderAiMessages();
@@ -4274,6 +4536,16 @@ function initAiAndWalletModes() {
     resetAiConsent();
     updateAiTrustUi().catch(() => {});
   });
+  $('ai-knowledge-scope')?.addEventListener('change', (e) => {
+    state.knowledgeScope = e.target.value;
+  });
+  $('btn-pack-sync')?.addEventListener('click', () => {
+    syncGovbotKnowledgePack().catch((err) => toast(err.message, 'err'));
+  });
+  $('btn-pack-delete')?.addEventListener('click', () => {
+    removeGovbotKnowledgePack().catch((err) => toast(err.message, 'err'));
+  });
+  updateKnowledgePackUi();
   for (const id of ['ai-attach-chat', 'ai-attach-wallet', 'ai-attach-procedure']) {
     $(id)?.addEventListener('change', () => {
       resetAiConsent();

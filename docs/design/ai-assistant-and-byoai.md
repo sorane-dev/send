@@ -10,9 +10,9 @@ for synthetic data and test keys.
 
 | Client | Built-in guidance | Optional inference |
 | --- | --- | --- |
-| [Web app](../../site/app/app.js) | The AI workspace searches the bundled guide. Auto mode selects an on-device model when the browser's `LanguageModel` API reports support, otherwise it uses local search. Initial model setup may require a download. | GitHub Models is an explicit provider choice and requires a configured GitHub App and OAuth exchange endpoint. |
-| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and shows results in a question-and-answer interface. Questions and results are kept in memory. | Local article search is the shipped implementation. |
-| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | The AI tab searches bundled articles and shows results in a question-and-answer interface. The guide session stays in memory. | Local article search is the shipped implementation. |
+| [Web app](../../site/app/app.js) | The AI workspace searches the bundled guide and optional offline Knowledge Pack (`govbot-ja`). Auto mode selects an on-device model when the browser's `LanguageModel` API reports support, otherwise it uses local search. Initial model setup may require a download. | GitHub Models is an explicit provider choice and requires a configured GitHub App and OAuth exchange endpoint. |
+| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt)) with citation and contact cards. | When ML Kit GenAI Prompt is available on device, generates a grounded summary from `<untrusted_knowledge_pack>` hits. |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)) with citation and contact cards. | Local article and knowledge-pack search is the shipped implementation. |
 
 The Web implementation exposes the `AiProvider` interface in
 [`protocol/ai-assistant.ts`](../../protocol/ai-assistant.ts). It supports local
@@ -55,3 +55,34 @@ The Wallet's public `github:<login>` binding requires a separate, explicit
 action. This flow verifies the GitHub account and registers the alias against the
 current signed manifest. See [alias resolution](did-name-resolution.md) for the
 trust model.
+
+## Optional offline Knowledge Pack (Web / Android / iOS)
+
+Web, Android, and iOS clients can optionally download the Sorane Knowledge Pack
+v1 published at `faq.sorane.dev` (initially `govbot-ja`: all Govbot-derived
+public FAQ topics and consultation offices) for offline local search and RAG
+(see [`protocol/knowledge-pack.ts`](../../protocol/knowledge-pack.ts),
+[`site/app/knowledge-pack-store.js`](../../site/app/knowledge-pack-store.js),
+[`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt),
+and [`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)).
+
+- **Network boundary and verification**: Network traffic happens only when the
+  user explicitly clicks fetch/update. File paths must be same-origin relative
+  paths under the manifest URL, bounded to 16 MiB per file, and verified by
+  exact byte length and SHA-256 before committing (native stores also re-verify
+  SHA-256 on load). Queries and BM25F search run strictly offline on device.
+- **Storage isolation**: Knowledge packs are stored separately from account keys
+  and vaults — IndexedDB `sorane-send-knowledge-packs` (Web),
+  `filesDir/knowledge-packs/` (Android), and
+  `Application Support/knowledge-packs/` with `isExcludedFromBackup = true` (iOS)
+  — and are loaded lazily on first use.
+- **Prompt isolation and citations**: Up to 3 matched entries (~2,400 chars
+  budget) are serialized as escaped JSON inside `<untrusted_knowledge_pack>`
+  and treated strictly as untrusted reference data. Responses render DOM-only
+  reference cards with full text disclosure, `official-referral` notices,
+  validated links, contact `tel:` channels, publisher/edition/checked-at
+  attribution, and license link.
+- **Scope separation**: Bundled app guidance (`SEND_HELP_CORPUS`) and external
+  knowledge packs remain logically separate with a scope selector (`all`,
+  `send-guide`, `knowledge-pack`). Public pack snippets stay at `L0_help`; cloud
+  consent requirements for `L1`/`L2` attached context remain unchanged.

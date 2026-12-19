@@ -1,5 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import Foundation
+import SendKit
+
+enum GuideScope: String, CaseIterable, Identifiable {
+    case all
+    case sendGuide
+    case knowledgePack
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: return "すべて"
+        case .sendGuide: return "使い方"
+        case .knowledgePack: return "行政FAQ"
+        }
+    }
+}
 
 struct GuideArticle: Hashable {
     let title: String
@@ -75,11 +91,57 @@ struct GuideTurn: Identifiable {
     let id = UUID()
     let question: String
     let articles: [GuideArticle]
+    let packHits: [KnowledgePackSearchHit]
+    let packManifest: KnowledgePackManifest?
+
+    init(
+        question: String,
+        articles: [GuideArticle],
+        packHits: [KnowledgePackSearchHit] = [],
+        packManifest: KnowledgePackManifest? = nil
+    ) {
+        self.question = question
+        self.articles = articles
+        self.packHits = packHits
+        self.packManifest = packManifest
+    }
 }
 
 struct LocalGuideSession {
     private(set) var question = ""
     private(set) var turns: [GuideTurn] = []
+    private(set) var scope: GuideScope = .all
+    private(set) var preparedPack: PreparedKnowledgePack?
+    private(set) var packStatus = "未取得（オンライン時に「取得 / 更新」で保存できます）"
+    private(set) var packBusy = false
+
+    mutating func setPack(_ pack: PreparedKnowledgePack?) {
+        preparedPack = pack
+        if let pack {
+            let m = pack.manifest
+            let mb = Double(m.files.records.bytes + m.files.index.bytes) / (1024.0 * 1024.0)
+            packStatus = String(
+                format: "保存済み：FAQ %d件・窓口 %d件（%@版 / 確認日 %@ / %.1f MiB）",
+                m.counts.faq,
+                m.counts.contact,
+                m.source.workbookDate,
+                String(m.checkedAt.prefix(10)),
+                mb
+            )
+        } else {
+            if scope == .knowledgePack { scope = .all }
+            packStatus = "未取得（オンライン時に「取得 / 更新」で保存できます）"
+        }
+    }
+
+    mutating func setPackBusy(_ busy: Bool, status: String? = nil) {
+        packBusy = busy
+        if let status { packStatus = status }
+    }
+
+    mutating func selectScope(_ next: GuideScope) {
+        scope = (next == .knowledgePack && preparedPack == nil) ? .all : next
+    }
 
     mutating func updateQuestion(_ value: String) {
         question = String(value.prefix(LocalGuide.maxQuestionLength))
@@ -89,7 +151,19 @@ struct LocalGuideSession {
         let input = String((value ?? question).prefix(LocalGuide.maxQuestionLength))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else { return }
-        turns.append(GuideTurn(question: input, articles: LocalGuide.search(input)))
+        let articles = scope == .knowledgePack ? [] : LocalGuide.search(input)
+        let packHits: [KnowledgePackSearchHit]
+        if let pack = preparedPack, scope != .sendGuide {
+            packHits = searchKnowledgePack(prepared: pack, query: input, limit: 3)
+        } else {
+            packHits = []
+        }
+        turns.append(GuideTurn(
+            question: input,
+            articles: articles,
+            packHits: packHits,
+            packManifest: packHits.isEmpty ? nil : preparedPack?.manifest
+        ))
         if turns.count > 30 {
             turns.removeFirst(turns.count - 30)
         }

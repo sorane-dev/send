@@ -165,6 +165,14 @@
 
       <div id="ai-context-bar" class="ai-context-bar">
         <div class="ai-context-row">
+          <label class="ai-check">
+            検索対象
+            <select id="ai-knowledge-scope" class="ai-select" aria-label="検索対象">
+              <option value="all">すべて</option>
+              <option value="send-guide">soraneSend の使い方</option>
+              <option value="knowledge-pack">行政FAQ（Govbot）</option>
+            </select>
+          </label>
           <span class="small muted">Context:</span>
           <label class="ai-check"><input id="ai-attach-chat" type="checkbox"> Selected chat message (L1)</label>
           <label class="ai-check"><input id="ai-attach-wallet" type="checkbox"> Wallet metadata only (L2)</label>
@@ -177,6 +185,21 @@
           </label>
         </div>
       </div>
+
+      <details id="ai-pack-panel" class="ai-github-panel">
+        <summary id="ai-pack-summary">行政FAQ オフラインパック (Govbot — 未取得)</summary>
+        <div class="ai-github-body">
+          <p class="small muted">
+            取得・更新時のみ <code>faq.sorane.dev</code> に通信し、SHA-256 検証のうえアカウント Vault とは別の端末内ストレージへ保存します。
+            質問と検索は <strong>100% 端末内</strong>で完結します。
+          </p>
+          <p id="ai-pack-status" class="small muted" role="status">未取得（オンライン時に「パックを取得 / 更新」で保存できます）</p>
+          <div class="btn-row">
+            <button type="button" id="btn-pack-sync" class="btn primary small-btn">パックを取得 / 更新</button>
+            <button type="button" id="btn-pack-delete" class="btn small-btn hidden">削除</button>
+          </div>
+        </div>
+      </details>
 
       <details id="ai-github-panel" class="ai-github-panel">
         <summary id="ai-github-summary">GitHub App BYOAI (Not connected — optional)</summary>
