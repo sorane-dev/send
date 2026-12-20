@@ -96,7 +96,7 @@ jobs:
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o sdk/android/send-android/src/main/jniLibs \
             build --release --locked -p send-crypto-ffi
-          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest
+          gradle --no-daemon -p sdk/android :send-core:test :send-android:testDebugUnitTest :app:testDebugUnitTest
 
       - name: Sign and validate the release bundle
         env:

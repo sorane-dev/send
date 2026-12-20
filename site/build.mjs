@@ -442,15 +442,17 @@ const androidPrivacy = page('プライバシーポリシー | soraneSend', 'sora
     </header>
     <div class="doc">
       <h2>IC書類の読み取りと保存</h2>
-      <p>利用者が開始したときだけ、NFC で本人確認書類の IC チップを読み取ります。書類に応じて、氏名、生年月日、住所、性別、国籍、有効期限、顔写真を画面に表示します。カード情報と照合に用いた入力はリレーへ送信しません。個人番号（マイナンバー）のファイルは読み取りません。</p>
+      <p>利用者が開始したときだけ、NFC で本人確認書類の IC チップを読み取ります。書類に応じて、氏名、生年月日、住所、性別、国籍、有効期限、顔写真を画面に表示します。物理マイナンバーカードでは、利用者が入力した4桁の券面事項入力補助用暗証番号を用いて券面情報と個人番号（<code>EF0001</code>）を読み取り、表面の顔写真取得のため端末内部で照合番号Aとして使用します。個人番号は初期状態でマスク表示され、カード情報・個人番号・暗証番号は端末内にとどめ、リレーへ送信しません。個人番号の提出は、利用目的を明示した手続きで利用者が明示的に承認した場合にのみ許可されます。</p>
       <p>旅券の保存用読み取りでは、顔写真、旅券番号、発行者の電子署名など、旅券のICチップに記録されたデータを取得します。指紋と虹彩のデータグループは対象外です。利用者が保存を選んだカードの顔写真と旅券データは、パスキーのPRFに基づく鍵で暗号化して端末内に保存します。保存済みデータはアプリ内で削除できます。アプリのデータを消去した場合も削除されます。パスキーの管理や同期には、利用者が選んだ認証情報プロバイダーの取り扱いが適用されます。</p>
+      <h2>ローカルガイドと任意ナレッジパック</h2>
+      <p>アプリ内蔵の AI ガイドは、同梱されたヘルプをオフラインで検索します。利用者が任意の Govbot FAQ ナレッジパックのダウンロードまたは更新を明示的に操作した場合にのみ、HTTPS で <code>faq.sorane.dev</code> に接続し、SHA-256 ダイジェストを検証したうえで端末内に保存します。入力した質問は端末内にとどまり、<code>faq.sorane.dev</code> やリレーへ送信されません。保存済みパックはいつでもアプリ内から削除できます。</p>
       <h2>文書配信</h2>
       <p>文書・メッセージ・受領通知を送信すると、暗号化データと配信に必要な識別子・通信情報が、設定したリレーと宛先のシステムに送られます。標準リレーは受領確認済みの封筒を受信箱から削除し、受領確認がない封筒は原則として30日間保持します。共有添付は全宛先の受領確認後に削除対象となります。宛先のリレーや利用者が設定した別のリレーには、その運営者の取り扱いが適用されます。</p>
       <p>公開を選んだ暗号鍵・宛先情報や、登録した別名と表示名は、宛先の検索に利用されます。標準リレーへの接続には、サービス運用のため通信メタデータが記録される場合があります。</p>
       <p>利用者がカスタム S3 バケットを登録すると、署名 URL を発行するために接続先リレーへアクセス資格情報を送信します。リレーは保存した資格情報を暗号化します。添付ファイルの暗号文は選択したストレージとクライアントの間で転送され、ストレージには運営者の取り扱いが適用されます。</p>
       <h2>法令対応・外部送信・削除申出および開示請求</h2>
       <p>情報流通プラットフォーム対処法（旧プロバイダ責任制限法）に基づく権利侵害情報の送信防止措置（削除申出）・発信者情報開示請求、個人情報保護法に基づく保有個人データの開示・削除請求、および不正利用（マルウェア・なりすまし等）の通報は、公開の GitHub Issue ではなく<strong>非公開の<a href="/legal/abuse/">法務フォーム</a></strong>またはアプリ内の暗号学的通報機能（<code>POST /api/delivery/v1/abuse/report</code>）をご利用ください。</p>
-      <p>電気通信事業法の外部送信規律に基づき、利用者が設定したリレー、通知エンドポイント（Web Push / Webhook）、カスタム S3 ストレージ、および利用者が明示的に連携した認証プロバイダ（GitHub / OIDC IdP）へ、配信・認証に必要な範囲の情報のみを送信します。リレーはエンドツーエンド暗号化（E2EE）された本文・添付ファイルを復号・ウイルス検査できないため、受信側での確認・セキュリティ対策を行ってください。</p>
+      <p>電気通信事業法の外部送信規律に基づき、利用者が設定したリレー、通知エンドポイント（Web Push / Webhook）、カスタム S3 ストレージ、利用者が明示的に連携した認証プロバイダ（GitHub / OIDC IdP）、および利用者が任意のナレッジパック取得・更新を操作した際の <code>faq.sorane.dev</code> へ、配信・認証・パック取得に必要な範囲の情報のみを送信します。リレーはエンドツーエンド暗号化（E2EE）された本文・添付ファイルを復号・ウイルス検査できないため、受信側での確認・セキュリティ対策を行ってください。</p>
       <p>一般的な不具合報告や技術的な質問には <a href="${repository}/issues/new">GitHub Issues</a> を利用できますが、公開欄のため個人情報・顔写真・書類番号・暗証番号・文書本文・法的申出書面は絶対に投稿しないでください。</p>
     </div>
   </main>`, '/android/privacy/');
@@ -576,8 +578,10 @@ const androidPrivacyEn = english('Privacy Policy | soraneSend', 'How the soraneS
     <header class="doc-head"><h1>soraneSend Privacy Policy</h1><p>How the soraneSend Android app provided by Sorane handles data.</p></header>
     <div class="doc">
       <h2>Reading and storing identity documents</h2>
-      <p>The app reads identity-document chips using NFC only when you start a scan. Depending on the document, fields displayed may include the name, date of birth, address, sex, nationality, expiry date, and portrait. Card information and the input used to access the chip stay on the device. The app does not read the Japanese Individual Number file.</p>
+      <p>The app reads identity-document chips using NFC only when you start a scan. Depending on the document, fields displayed may include the name, date of birth, address, sex, nationality, expiry date, and portrait. For a physical Japanese My Number Card, the app uses the four-digit input-support PIN you enter to read the card attributes and Individual Number (<code>EF0001</code>), and uses that number internally as verification code A to read the front portrait. The Individual Number is masked by default; card data, the Individual Number, and PINs stay on the device and are never sent to the relay. Submission of the Individual Number is permitted only when you explicitly approve a procedure with a stated purpose summary.</p>
       <p>When saving passport data, the app reads chip data such as the portrait, passport number, and issuer's digital signature. It excludes fingerprint and iris data groups. If you choose to save a portrait or passport data, the app encrypts it on the device with a key derived from a passkey PRF. You can delete it from the app, and clearing the app's data also removes it. Your credential provider handles passkey management and synchronization under its own policies.</p>
+      <h2>Local guide and optional knowledge packs</h2>
+      <p>The built-in AI guide searches bundled help offline. Only when you explicitly request downloading or updating the optional Govbot FAQ knowledge pack does the app connect over HTTPS to <code>faq.sorane.dev</code>, verify the pack's SHA-256 digest, and store it locally on your device. Questions remain on the device and are never sent to <code>faq.sorane.dev</code> or any relay. You can delete downloaded packs in the app at any time.</p>
       <h2>Document delivery</h2>
       <p>Sending a document, message, or receipt passes encrypted data and the identifiers and network information needed for delivery to the configured relay and destination system. The default relay removes acknowledged envelopes from the inbox and ordinarily retains unacknowledged envelopes for 30 days. Shared attachments are eligible for deletion after all recipients acknowledge them. Other relays are subject to their operators' policies.</p>
       <p>Discovery uses the public keys and destination details you choose to publish, as well as registered aliases and display names. The default relay may log network metadata to operate the service.</p>
