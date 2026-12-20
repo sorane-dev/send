@@ -11,7 +11,9 @@ credentials. [Validation status](../../../README.md#validation-status)
 In SendApp, open **AI** between **トーク (Chats)** and **ウォレット (Wallet)**.
 Use a sample question or enter Japanese text or common English keywords to
 search the bundled help. The guide keeps questions and results in memory and
-runs independently of the chat and Wallet data.
+runs independently of the chat and Wallet data. Users can also optionally
+download the offline Govbot FAQ knowledge pack from `faq.sorane.dev` (SHA-256
+verified and cached locally on-device for offline search).
 
 ## File transfers
 

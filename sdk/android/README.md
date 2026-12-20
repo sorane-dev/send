@@ -11,7 +11,10 @@ evaluation relay. [Validation status](../../README.md#validation-status)
 Open **AI** between **トーク (Chats)** and **ウォレット (Wallet)**. Enter a question
 or choose an example to search the bundled Japanese help. The guide accepts
 Japanese and common English keywords. Questions and results stay in app memory,
-and the guide has no access to chat messages or Wallet data.
+and the guide has no access to chat messages or Wallet data. Users can also
+optionally download the offline Govbot FAQ knowledge pack from `faq.sorane.dev`
+(SHA-256 verified, cached locally on-device, and searchable offline), with
+optional on-device summarization via ML Kit GenAI Prompt on supported devices.
 
 ## File transfers
 
@@ -195,6 +198,8 @@ flow. The app reads supported Japanese My Number Cards, standalone IC driving
 licences, and electronic passports on NFC-capable devices. Selected portraits
 or passport chip data can be encrypted and saved on the device using a passkey.
 The app does not send data read from identity documents to the delivery relay.
+It also includes an offline local guide with an optional, SHA-256 verified
+Govbot FAQ knowledge pack download from faq.sorane.dev.
 
 ### Japanese listing draft
 
@@ -204,7 +209,7 @@ The app does not send data read from identity documents to the delivery relay.
 
 **Full description**
 
-soraneSend は、暗号アジリティーを検証する working prototype です。文書配信の評価には合成ファイルとテスト鍵を使ってください。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。
+soraneSend は、暗号アジリティーを検証する working prototype です。文書配信の評価には合成ファイルとテスト鍵を使ってください。NFC 対応端末では、物理マイナンバーカード、従来の IC 運転免許証、IC パスポートを読み取れます。マイナンバーカードと運転免許証の顔写真は、利用者が選んだ場合にパスキーを使って端末内に暗号化保存できます。旅券のICチップから読み取った顔写真や発行者署名などの旅券データも、利用者が選んだ場合に端末内に暗号化保存できます。読み取った書類情報は、文書配信用のリレーへ送信されません。また、オフラインのローカルガイド機能として、利用者が希望した場合に faq.sorane.dev から SHA-256 検証済みの Govbot FAQ ナレッジパックを取得して端末内検索できます。
 
 ## OID4VP / Multipaz Wallet Interoperability (W3C Digital Credentials API)
 
