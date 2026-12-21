@@ -3855,7 +3855,7 @@ async function resolveActiveAiProvider() {
   if (mode === 'local-search') return localHelpProvider;
   if (mode === 'github-models') return githubModelsProvider;
   if (mode === 'on-device') {
-    if (await onDeviceProvider.isAvailable()) return onDeviceProvider;
+    if (await onDeviceProvider.isAvailable(true)) return onDeviceProvider;
     return localHelpProvider;
   }
   // auto: prefer Tier 1 on-device LLM when available, otherwise Tier 0 local BM25 help
@@ -4158,7 +4158,11 @@ function renderAiMessages() {
     row.appendChild(bubble);
     box.appendChild(row);
   }
-  box.scrollTop = box.scrollHeight;
+  if (list.at(-1)?.references) {
+    box.lastElementChild.scrollIntoView({ block: 'start' });
+  } else {
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
 function collectSelectedAiContext() {
@@ -4195,30 +4199,34 @@ async function handleAiQuestion(rawQuestion) {
   const question = String(rawQuestion || '').trim();
   if (!question || state.aiQuestionInFlight) return;
 
-  await ensureKnowledgePackLoaded();
-  const context = collectSelectedAiContext();
-  const scope = state.knowledgeScope || 'all';
-  context.knowledgeScope = scope;
-
-  let packReferences = null;
-  if (state.knowledgePack && scope !== 'send-guide') {
-    const hits = searchKnowledgePack(state.knowledgePack, question, { limit: 3 });
-    if (hits.length > 0) {
-      context.knowledgePack = { manifest: state.knowledgePack.manifest, hits };
-      packReferences = { manifest: state.knowledgePack.manifest, hits };
-    }
-  }
-
-  const consent = $('ai-cloud-consent');
-  const cloudConsentGranted = Boolean(consent?.checked);
-  if (consent) consent.checked = false;
-
   const sendBtn = $('btn-ai-send');
   let assistantEntry;
+  let summarizing = false;
   state.aiQuestionInFlight = true;
   if (sendBtn) sendBtn.disabled = true;
   try {
-    const provider = await resolveActiveAiProvider();
+    await ensureKnowledgePackLoaded();
+    const context = collectSelectedAiContext();
+    const scope = state.knowledgeScope || 'all';
+    context.knowledgeScope = scope;
+
+    let packReferences = null;
+    if (state.knowledgePack && scope !== 'send-guide') {
+      const hits = searchKnowledgePack(state.knowledgePack, question, { limit: 3 });
+      if (hits.length > 0) {
+        context.knowledgePack = { manifest: state.knowledgePack.manifest, hits };
+        packReferences = { manifest: state.knowledgePack.manifest, hits };
+      }
+    }
+
+    const consent = $('ai-cloud-consent');
+    const cloudConsentGranted = Boolean(consent?.checked);
+    if (consent) consent.checked = false;
+
+    const provider = scope === 'knowledge-pack' && !packReferences
+      ? localHelpProvider : await resolveActiveAiProvider();
+    summarizing = provider === onDeviceProvider && Boolean(packReferences)
+      && !context.selectedMessage && !context.walletMetadata && !context.procedureGuide;
     const { trustZone, label } = provider.capabilities;
     const { messages, contextLevel } = buildGuardedMessages({
       userQuery: question,
@@ -4231,8 +4239,8 @@ async function handleAiQuestion(rawQuestion) {
     state.aiMessages.push({ role: 'user', content: question, trustZone, contextLevel });
     assistantEntry = {
       role: 'assistant',
-      meta: `${trustZone === 'external_cloud' ? '☁️' : '🔒'} ${label} · ${contextLevel}${packReferences ? ' · Govbot' : ''}`,
-      content: '…',
+      meta: summarizing ? '🔒 端末内AI要約（参考） · Govbot' : `${trustZone === 'external_cloud' ? '☁️' : '🔒'} ${label} · ${contextLevel}${packReferences ? ' · Govbot' : ''}`,
+      content: summarizing ? '端末内AIで要約中…' : '…',
       trustZone,
       contextLevel,
       references: packReferences,
@@ -4249,14 +4257,23 @@ async function handleAiQuestion(rawQuestion) {
       const content = box?.lastElementChild?.querySelector('.ai-message-content');
       if (content) {
         content.textContent = accumulated;
-        box.scrollTop = box.scrollHeight;
+        if (!packReferences) box.scrollTop = box.scrollHeight;
       }
     }
-    if (!accumulated) {
+    if (!accumulated.trim()) {
+      if (summarizing) throw new Error('Empty FAQ summary');
       assistantEntry.content = '(No response returned)';
       renderAiMessages();
     }
   } catch (err) {
+    if (summarizing && assistantEntry) {
+      assistantEntry.meta = '🔒 行政FAQ検索 · Govbot';
+      assistantEntry.content = '要約を生成できませんでした。下の参照元で回答をご確認ください。';
+      renderAiMessages();
+      const source = $('ai-messages')?.lastElementChild?.querySelector('.ai-ref-details');
+      if (source) source.open = true;
+      return;
+    }
     if (assistantEntry) {
       assistantEntry.content = `Error: ${err.message}`;
       assistantEntry.trustZone = undefined;

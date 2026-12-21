@@ -11,13 +11,12 @@ for synthetic data and test keys.
 | Client | Built-in guidance | Optional inference |
 | --- | --- | --- |
 | [Web app](../../site/app/app.js) | The AI workspace searches the bundled guide and optional offline Knowledge Pack (`govbot-ja`). Auto mode selects an on-device model when the browser's `LanguageModel` API reports support, otherwise it uses local search. Initial model setup may require a download. | GitHub Models is an explicit provider choice and requires a configured GitHub App and OAuth exchange endpoint. |
-| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt)) with citation and contact cards. | When ML Kit GenAI Prompt is available on device, generates a grounded summary from `<untrusted_knowledge_pack>` hits. |
-| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)) with citation and contact cards. | Local article and knowledge-pack search is the shipped implementation. |
+| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt)) with citation and contact cards. | When ML Kit GenAI Prompt is available on device, streams a summary from `<untrusted_knowledge_pack>` hits. |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | The AI tab searches bundled articles and the optional offline Knowledge Pack ([`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)) with citation and contact cards. | On iOS 26 or later, Apple Foundation Models streams FAQ summaries when available. |
 
 The Web implementation exposes the `AiProvider` interface in
 [`protocol/ai-assistant.ts`](../../protocol/ai-assistant.ts). It supports local
-guide search, the browser's on-device model, and GitHub Models. Native model
-providers and custom OpenAI-compatible endpoints remain design options.
+guide search, the browser's on-device model, and GitHub Models. Custom OpenAI-compatible endpoints remain design options.
 
 ## Web context and user controls
 
@@ -76,7 +75,12 @@ and [`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.
   `filesDir/knowledge-packs/` (Android), and
   `Application Support/knowledge-packs/` with `isExcludedFromBackup = true` (iOS)
   — and are loaded lazily on first use.
-- **Prompt isolation and citations**: Up to 3 matched entries (~2,400 chars
+- Web Auto uses a ready local model. Select Browser Built-in AI to allow a model download.
+  If local generation fails or is unavailable, the source cards remain available
+  on all platforms. There is no automatic cloud retry.
+- iOS encodes up to three matches as JSON with questions, answers, notices and
+  contact details. A new question discards any unfinished summary.
+- **Web prompt isolation and citations**: Up to 3 matched entries (~2,400 chars
   budget) are serialized as escaped JSON inside `<untrusted_knowledge_pack>`
   and treated strictly as untrusted reference data. Responses render DOM-only
   reference cards with full text disclosure, `official-referral` notices,
