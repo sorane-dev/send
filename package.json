@@ -35,7 +35,7 @@
     "fake-indexeddb": "6.2.9",
     "playwright-core": "1.66.0",
     "typescript": "7.0.2",
-    "wrangler": "4.173.1"
+    "wrangler": "4.176.0"
   },
   "overrides": {
     "miniflare": {
