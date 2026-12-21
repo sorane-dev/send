@@ -58,37 +58,18 @@ jobs:
 
           (
             cd release-dist
-            FILES="send-relay-linux-x86_64.tar.gz send-client-linux-x86_64.tar.gz send-protocol-site.tar.gz sbom.cdx.json cbom.cdx.json bom.cdx.json"
-            sha256sum ${FILES} > SHA256SUMS.txt
-            sha384sum ${FILES} > SHA384SUMS.txt
-            sha512sum ${FILES} > SHA512SUMS.txt
+            FILES=(send-relay-linux-x86_64.tar.gz send-client-linux-x86_64.tar.gz send-protocol-site.tar.gz sbom.cdx.json cbom.cdx.json bom.cdx.json)
+            sha256sum "${FILES[@]}" > SHA256SUMS.txt
+            sha384sum "${FILES[@]}" > SHA384SUMS.txt
+            sha512sum "${FILES[@]}" > SHA512SUMS.txt
           )
           cat release-dist/SHA384SUMS.txt
 
-      - name: Sign release checksums with PQC key (ML-DSA-87 / SLH-DSA-256f)
+      - name: Sign and verify release checksums against the pinned public key
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           RELEASE_PQC_SIGNING_KEY_JWK: ${{ secrets.RELEASE_PQC_SIGNING_KEY_JWK }}
-        run: |
-          set -euo pipefail
-          if [ -n "${RELEASE_PQC_SIGNING_KEY_JWK:-}" ]; then
-            COMMIT_TS="$(git show -s --format=%cI HEAD)"
-            node scripts/release-pqc-sign.mjs sign \
-              --in release-dist/SHA384SUMS.txt \
-              --out release-dist/SHA384SUMS.txt.pqc.sig.json \
-              --signed-at "${COMMIT_TS}"
-            node scripts/release-pqc-sign.mjs verify \
-              --in release-dist/SHA384SUMS.txt \
-              --sig release-dist/SHA384SUMS.txt.pqc.sig.json
-            node scripts/release-pqc-sign.mjs sign \
-              --in release-dist/SHA512SUMS.txt \
-              --out release-dist/SHA512SUMS.txt.pqc.sig.json \
-              --signed-at "${COMMIT_TS}"
-            node scripts/release-pqc-sign.mjs verify \
-              --in release-dist/SHA512SUMS.txt \
-              --sig release-dist/SHA512SUMS.txt.pqc.sig.json
-          else
-            echo "::notice::RELEASE_PQC_SIGNING_KEY_JWK secret is not set; skipping detached PQC release signature (generate via 'node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87')."
-          fi
+        run: bash scripts/sign-release-checksums.sh
 
       - name: Attest SLSA Build Provenance (GitHub Artifact Attestations)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -115,6 +96,7 @@ jobs:
           retention-days: 14
 
   build-containers:
+    needs: build-release
     name: Build & attest OCI containers (${{ matrix.target }})
     permissions:
       contents: read
@@ -228,4 +210,5 @@ jobs:
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: publish/*
