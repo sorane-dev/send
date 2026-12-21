@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { createMemoryCryptoAuditCollector } from './crypto-audit';
+import { createAuditJournal, type CryptoAuditEvent } from './crypto-audit';
 import { DurableObject } from 'cloudflare:workers';
 import { ONLINE_FORMS_PER_PUBLISHER, type OnlineFormStore, type PublishedOnlineForm } from './online-forms';
 import { deliveryApiRateLimitScope } from './api-rate-limit';
@@ -56,9 +56,6 @@ import {
   type SuspensionRecord,
 } from './compliance';
 
-// Bounded per-isolate telemetry. This is not a fleet-wide persistent log.
-const localCryptoAudit = createMemoryCryptoAuditCollector();
-
 interface WebSocketAuthorization {
   authenticated: true;
   bucket: string;
@@ -71,6 +68,25 @@ const HELD_RETENTION_RECHECK_MS = 15 * 60 * 1000;
 
 export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
+  private journal?: ReturnType<typeof createAuditJournal>;
+
+  private auditJournal() {
+    const sql = this.ctx.storage.sql;
+    return this.journal ??= createAuditJournal(
+      (query, ...args) => { sql.exec(query, ...args); },
+      (query, cutoff) => sql.exec<{ payload: string }>(query, cutoff).toArray(),
+    );
+  }
+
+  appendCryptoAudit(events: CryptoAuditEvent[]) {
+    const journal = this.auditJournal();
+    this.ctx.storage.transactionSync(() => journal.append(events));
+  }
+
+  readCryptoAudit() {
+    return this.auditJournal().read();
+  }
+
   private signingKey?: Promise<RelaySigningKeyPair>;
 
   getReceiptSigningKey(alg?: RelaySigningAlg): Promise<RelaySigningKeyPair> {
@@ -1862,7 +1878,7 @@ export function createDurableReceiptStore(
 }
 
 export default {
-  async fetch(request: Request, env: CloudflareEnv): Promise<Response> {
+  async fetch(request: Request, env: CloudflareEnv, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
       const headers = { 'cache-control': 'no-store', 'content-type': 'application/json' };
@@ -1917,13 +1933,22 @@ export default {
         return wsHubStub.forwardEphemeralCose(recipientBucket, buf);
       },
     });
+    const audit = env.DELIVERY_RELAY.get(env.DELIVERY_RELAY.idFromName('crypto-audit-v1'));
+    const events: CryptoAuditEvent[] = [];
+    options.onAuditEvent = event => events.push(event);
+    options.readCryptoAudit = () => audit.readCryptoAudit();
     // Only attest to connection details supplied by the Cloudflare edge.
-    options.auditCollector = localCryptoAudit;
     options.trustProxy = false;
     if (options.accessLogPublicJwk || options.accessLogEncKey) {
       options.peerIp = request.headers.get('CF-Connecting-IP') ?? undefined;
     }
-    const response = await dispatchDeliveryRelay(request, createDurableDeliveryStore(env.DELIVERY_RELAY), options);
-    return response ?? Response.json({ error: 'not_found' }, { status: 404 });
+    try {
+      const response = await dispatchDeliveryRelay(request, createDurableDeliveryStore(env.DELIVERY_RELAY), options);
+      return response ?? Response.json({ error: 'not_found' }, { status: 404 });
+    } finally {
+      if (events.length) ctx.waitUntil(audit.appendCryptoAudit(events).catch(() => {
+        console.error('crypto_audit_write_failed');
+      }));
+    }
   },
 } satisfies ExportedHandler<CloudflareEnv>;

@@ -231,7 +231,7 @@ curl -sS "${RELAY_URL}/internal/admin/crypto-readiness" \
 ## 6. 外部手続き・ローンチ前チェックリスト
 
 - [ ] **鍵投入**: 本番リレーへ `ADMIN_AUTH_TOKEN` と `DELIVERY_AUDIT_PUBLIC_KEY_JWK`（公開鍵のみ：`P-256` / `X-Wing` / `ML-KEM-1024`）を設定し、秘密鍵をオフライン隔離保管
-- [ ] **リリース PQC 署名鍵**: 必要に応じて `node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87` で鍵を生成し、`RELEASE_PQC_SIGNING_KEY_JWK` シークレットへ登録
+- [ ] **リリース PQC 署名鍵** は[鍵の生成と検証手順](../security/slsa-sbom-cbom-ja.md)に従って登録し、正式版の公開前に確認する。
 - [ ] **窓口開通**: 日英の法務フォームから合成データを送信し、担当者による復号・保存・ACK を確認。セキュリティ窓口は別途確認
 - [ ] **法務レビュー**: 弁護士による `/legal/terms/`・`/legal/privacy/`・`/legal/abuse/` ドラフトおよび開示請求フローの最終承認
 - [ ] **DMCA Designated Agent 登録**: 米国著作権局（US Copyright Office DMCA Directory）への登録（米国向け運用時、3年更新）

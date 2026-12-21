@@ -69,11 +69,18 @@ flowchart LR
 `protocol/vendor/xwing.mjs` / `ml-dsa.mjs` / `slh-dsa.mjs` / `fn-dsa.mjs` は `package-lock.json` に現れないため、一般的な npm SBOM スキャナでは欠落する。本ジェネレータはこれらを明示的な `library` コンポーネント（`vendor:noble-*`）として抽出し、各ファイルのライブ `SHA-256` ハッシュ、MIT ライセンス、上流パッケージ情報（`@noble/post-quantum`, `@noble/curves`, `@noble/ciphers`）、および暗号アルゴリズムへの `provides` 関係を記録する。
 
 ### 2.3 リリース配布物の耐量子署名（CNSA 2.0 / NSA PP-26-4956 対応）
-[`.github/workflows/release.yml`](../../.github/workflows/release.yml) は古典的な Sigstore/OIDC ベースの SLSA L3 Attestation に加え、CNSA 2.0 準拠の `SHA384SUMS.txt` / `SHA512SUMS.txt` を生成し、GitHub Actions Secret `RELEASE_PQC_SIGNING_KEY_JWK` が設定されている場合は [`scripts/release-pqc-sign.mjs`](../../scripts/release-pqc-sign.mjs) により **`ML-DSA-87`、`SLH-DSA-SHA2-256f`、または `SLH-DSA-SHAKE-256f`** でデタッチド PQC 署名（`*.pqc.sig.json`）を生成・検証する。
+正式版のタグでは `docs/security/release-pqc-public.jwk.json` と GitHub Actions Secret
+`RELEASE_PQC_SIGNING_KEY_JWK` を両方用意し、SHA384SUMS.txt と SHA512SUMS.txt の署名を固定した公開鍵で検証する。
+片方が欠ける場合や不一致の場合はコンテナと配布物の公開前に停止する。両方が未設定の場合に限り
+`vX.Y.Z-preview.N` は署名なしの試験配布を許可する。手動のブランチビルドでは秘密鍵を使用しない。
+
+鍵は管理用の隔離環境で生成する。秘密鍵は作業ツリー外の保護された領域に置き、別途バックアップを確保する。
+署名用の公開鍵は別経路で照合した後にレビューして固定する。鍵を更新する際は旧版検証用に過去の公開鍵も保持する。
+利用者も署名ファイルに含まれる鍵をそのまま信用せず、独立した信頼経路で入手した公開鍵を指定する。
 
 ```sh
-# リリース用 PQC 署名鍵の生成（ML-DSA-87 または非格子 Cat. 5 SLH-DSA-SHA2-256f）
-node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87
+node scripts/release-pqc-sign.mjs keygen --alg ML-DSA-87 \
+  --key-file "$SECURE_DIR/release-private.json" --pubkey-file "$SECURE_DIR/release-public.json"
 
 # 検証例
 node scripts/release-pqc-sign.mjs verify \

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { deliveryBatch } from './relay-recovery.mjs';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { createSignedManifest, generateEncryptionKeyPair, generateSigningKeyPair, keyHashFromDid } from '../../protocol/delivery-envelope.js';
@@ -34,9 +35,9 @@ export function identityFixture(alg) {
       seq: 1, now, ttlSeconds: 900, relays: [{ priority: 1, url: base, provider: 'custom' }],
       encryptionKeys: [{ id: '#enc', alg: 'X-Wing', publicKeyJwk: enc.publicJwk }],
     });
-    const bind = async (kid = 'idp', exp = now + 300, role = 'prime', aliasKey) => {
+    const bind = async (kid = 'idp', exp = now + 300, role = 'prime', aliasKey, subject = sub) => {
       const { nonce } = await (await fetch(base + '/challenge?purpose=oidc&recipient_bucket=' + bucket)).json();
-      const token = jwt('JWT', { sub, aud, exp, nonce, corporate_number: alias.slice(8), account_type: role }, kid);
+      const token = jwt('JWT', { sub: subject, aud, exp, nonce, corporate_number: alias.slice(8), account_type: role }, kid);
       const headers = await buildChallengeHeaders(owner.privateJwk, owner.publicJwk, base);
       return fetch(base + '/accounts/bind-oidc', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ manifest, alias_key: aliasKey, provider: 'gbizid', id_token: token, expected_nonce: nonce }) });
@@ -49,7 +50,8 @@ export function identityFixture(alg) {
     };
     assert.equal((await bind('other')).status, 401);
     assert.equal((await bind('idp', now - 1)).status, 401);
-    for (const role of ['unknown', 'entry', 'member']) {
+    assert.equal((await bind('idp', now + 300, 'prime', alias, 'unassigned')).status, 403);
+    for (const role of ['unknown', 'entry', 'member', null]) {
       assert.equal((await bind('idp', now + 300, role)).status, 403, role);
     }
     const department = await bind('idp', now + 300, 'member', alias + '#PQC');
@@ -68,6 +70,7 @@ export function identityFixture(alg) {
       }
     };
     await check(200);
+    const verifyRestore = await deliveryBatch(base, owner, manifest, bucket);
     assert.equal((await push('disabled', now, 'other')).status, 400);
     await check(200);
     assert.equal((await push('disabled', now)).status, 202);
@@ -81,5 +84,6 @@ export function identityFixture(alg) {
     }
     assert.equal((await push('enabled', now + 1)).status, 202);
     await check(200);
+    await verifyRestore();
   } };
 }

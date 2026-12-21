@@ -41,7 +41,7 @@ zeroize = { version = "1", features = ["derive"] }
 getrandom = "0.4"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 async-trait = "0.1"
 url = "2"
 futures-util = "0.3"

@@ -111,6 +111,22 @@ try {
   const status = await chain.json();
   assert.equal(status.entries.length, 10);
   assert.equal(status.chain_valid, true);
+  const postureUrl = base + '/api/delivery/v1/admin/crypto-posture';
+  await check(await mf.dispatchFetch(postureUrl), 401);
+  for (let attempt = 0; ; attempt++) {
+    const posture = await mf.dispatchFetch(postureUrl, { headers: { authorization: 'Bearer ' + bearer } });
+    await check(posture);
+    const { events, summary } = await posture.json();
+    if (events.some(event => event.event === 'manifest_put')) {
+      assert.equal(summary.total_events, events.length);
+      assert.ok(events.every(event => !('bucket_prefix' in event)));
+      const journal = ns.get(ns.idFromName('crypto-audit-v1'));
+      assert.deepEqual(await journal.readCryptoAudit(), events);
+      break;
+    }
+    assert.ok(attempt < 25, 'Worker must persist operational events in the audit object');
+    await sleep(100);
+  }
   console.log('Worker verified: real alarm, submit/read pruning, overlapping holds, release cleanup, and offline decryption of the edge audit log.');
 } finally {
   await mf.dispose();

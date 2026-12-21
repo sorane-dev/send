@@ -429,6 +429,7 @@ export function buildRfc3161TimeStampReq(
   const msgImprint = derTlv(0x30, concatU8(algId, derTlv(0x04, digest)));
   const parts: Uint8Array[] = [DER_INT_1, msgImprint];
   if (nonceBytes && nonceBytes.byteLength > 0) {
+    while (nonceBytes.length > 1 && nonceBytes[0] === 0) nonceBytes = nonceBytes.subarray(1);
     // Prefix 0x00 if MSB is set so DER INTEGER stays positive
     const intPayload = (nonceBytes[0] & 0x80) !== 0
       ? concatU8(new Uint8Array([0x00]), nonceBytes)
@@ -470,6 +471,12 @@ export interface PqcTimestampPayload {
   policy_oid?: string;
 }
 
+function validTsaTime(value: string): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value)) return false;
+  const ms = Date.parse(value);
+  return ms >= 0 && new Date(ms).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
 export async function issuePqcTimestampToken(params: {
   messageImprint: Uint8Array;
   hashAlg?: 'sha-256' | 'sha-384';
@@ -481,6 +488,7 @@ export async function issuePqcTimestampToken(params: {
   const hashAlg = params.hashAlg ?? 'sha-384';
   const tsaDid = didJwkFromPublicJwk(params.tsaPublicJwk);
   const genTime = params.genTimeIso ?? new Date().toISOString();
+  if (!validTsaTime(genTime)) throw new Error('Invalid TSA time');
   const rfc3161Req = buildRfc3161TimeStampReq(params.messageImprint, hashAlg);
   const reqHash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(rfc3161Req)));
   const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -517,12 +525,15 @@ export async function issuePqcTimestampToken(params: {
 export async function verifyPqcTimestampToken(
   evidence: PqcTimestampEvidence,
   expectedDigest: Uint8Array,
-  expectedTsaDid?: string,
+  expectedTsaDid: string,
 ): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
   if (!evidence || typeof evidence.token !== 'string' || typeof evidence.tsa_did !== 'string') {
     return { valid: false, tsaDid: '', genTime: '', reason: 'malformed_timestamp_evidence' };
   }
-  if (expectedTsaDid !== undefined && evidence.tsa_did !== expectedTsaDid) {
+  if (!validTsaTime(evidence.gen_time)) {
+    return { valid: false, tsaDid: evidence.tsa_did, genTime: '', reason: 'invalid_tsa_time' };
+  }
+  if (!expectedTsaDid || evidence.tsa_did !== expectedTsaDid) {
     return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'untrusted_tsa' };
   }
   try {
@@ -594,7 +605,7 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
 
 export async function verifyReceiptTimestampEvidence(
   vc: DeliveryReceiptCredential<object>,
-  expectedTsaDid?: string,
+  expectedTsaDid: string,
 ): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
   const ts = vc.evidence?.pqc_timestamp;
   if (!ts) {

@@ -379,6 +379,16 @@ function oidcSources(
   return { acceptedIssuers: [issuer], jwks: { keys: Array.isArray(keys) ? keys : [keys] } };
 }
 
+function auditProfileName(policy?: AgilityPolicy | string): string {
+  if (policy === undefined) return 'compat-default';
+  if (typeof policy !== 'string') return 'custom';
+  const name = policy.trim().toLowerCase();
+  if (name === 'default') return 'compat-default';
+  if (name === 'cnsa2') return 'cnsa-2.0';
+  return ['cnsa-2.0', 'gov-pqc-2027', 'es256-verify-only', 'sha2-kill-switch', 'sha2-verify-only',
+    'aes-kill-switch'].includes(name) ? name : 'custom';
+}
+
 export function normalizeAliasKeyInput(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 256) return null;
@@ -1271,10 +1281,12 @@ export interface DeliveryRelayOptions {
   maxEnvelopeTtlMs?: number;
   /** Optional external cryptographic agility policy (named profile, JSON string, or AgilityPolicy object). */
   agilityPolicy?: AgilityPolicy | string;
+  auditProfile?: string;
   /** Optional algorithm usage telemetry collector for RFC 7696 migration observability. */
   cryptoTelemetry?: CryptoAlgorithmTelemetry;
   /** Optional zero-knowledge live cryptography audit collector (DS-5x1 CA-GOV-04, CA-INV-04). */
   auditCollector?: CryptoAuditCollector;
+  readCryptoAudit?: () => Promise<CryptoAuditEvent[]>;
   /** Optional streaming callback invoked for every recorded crypto audit event. */
   onAuditEvent?: (event: CryptoAuditEvent) => void;
 }
@@ -1420,7 +1432,7 @@ export function deliveryRelayOptionsFromEnv(
     : undefined;
   const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
-    ...(agilityPolicyRaw ? { agilityPolicy: agilityPolicyRaw.toLowerCase() === GOV_PQC_2027_PROFILE.profile
+    ...(agilityPolicyRaw ? { auditProfile: auditProfileName(agilityPolicyRaw), agilityPolicy: agilityPolicyRaw.toLowerCase() === GOV_PQC_2027_PROFILE.profile
       ? toAgilityPolicy(GOV_PQC_2027_PROFILE) : parseAgilityPolicy(agilityPolicyRaw) } : {}),
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
@@ -1533,11 +1545,7 @@ export async function dispatchDeliveryRelay(
     return signal?.disabled === true;
   };
 
-  const activeProfileName = typeof options.agilityPolicy === 'string'
-    ? options.agilityPolicy
-    : activeAgilityPolicy?.families?.ecdsaP256 === 'verify-only'
-      ? 'gov-pqc-2027'
-      : 'compat-default';
+  const activeProfileName = options.auditProfile ?? auditProfileName(options.agilityPolicy);
   class ManifestPolicyDenied extends Error {}
   async function verifyRegistration(manifest: EndpointManifest, at: number) {
     await verifySignedManifest(manifest, at, activeAgilityPolicy);
@@ -1701,8 +1709,16 @@ export async function dispatchDeliveryRelay(
       (url.pathname === '/internal/admin/crypto-posture' || url.pathname === '/api/delivery/v1/admin/crypto-posture')
       && request.method === 'GET'
     ) {
+      const snapshot = options.readCryptoAudit ? createMemoryCryptoAuditCollector() : auditCollector;
+      if (options.readCryptoAudit) {
+        try {
+          for (const ev of await options.readCryptoAudit()) snapshot.record(ev);
+        } catch {
+          return jsonResponse({ error: 'crypto_audit_unavailable' }, 503);
+        }
+      }
       if (url.searchParams.get('format') === 'jsonl') {
-        return new Response(auditCollector.toJsonl(), {
+        return new Response(snapshot.toJsonl(), {
           status: 200,
           headers: { 'content-type': 'application/x-ndjson; charset=utf-8', ...CORS_HEADERS },
         });
@@ -1711,8 +1727,8 @@ export async function dispatchDeliveryRelay(
         {
           ok: true,
           profile: activeProfileName,
-          summary: auditCollector.summarize(),
-          events: auditCollector.listEvents(),
+          summary: snapshot.summarize(),
+          events: snapshot.listEvents(),
         },
         200,
       );
@@ -3564,6 +3580,12 @@ export async function dispatchDeliveryRelay(
     if (await oidcAccountDisabled(identity.issuer, identity.sub)) {
       return jsonResponse({ error: 'oidc_account_disabled' }, 403);
     }
+    const roleError = gbizRoleError(identity, identity.subject);
+    if (roleError) {
+      emitCryptoAudit({ event: 'oidc_bind', outcome: 'denied', error_code: roleError,
+        alg: extractAlgFromDidJwk(manifest.subject_did), bucket_prefix: keyHash });
+      return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
+    }
     const decision = await organizationOidcAliasDecision(identity.subject, identity, options);
     if (decision === 'unavailable') return jsonResponse({ error: 'organization_alias_authorization_unavailable' }, 503);
     if (decision === 'deny') return jsonResponse({ error: 'organization_alias_authorization_required' }, 403);
@@ -3615,6 +3637,8 @@ export async function dispatchDeliveryRelay(
       if (!bound) return jsonResponse({ error: 'alias_already_bound' }, 409);
     }
     await store.bindAccount(record);
+    emitCryptoAudit({ event: 'oidc_bind', outcome: 'allowed',
+      alg: extractAlgFromDidJwk(manifest.subject_did), bucket_prefix: keyHash });
     return jsonResponse({ ok: true, binding: record }, 200);
   }
 

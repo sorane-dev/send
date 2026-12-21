@@ -308,6 +308,8 @@ mod tests {
         .unwrap();
         assert!(verify_pqc_timestamp_token(&ts, &digest, Some(tsa.did())).is_ok());
 
+        assert!(verify_pqc_timestamp_token(&ts, &digest, None).is_err());
+        assert!(check_tsa_time("2026-02-30T00:00:00Z").is_err());
         let mut changed = ts.clone();
         changed.rfc3161_req_b64u = None;
         assert!(verify_pqc_timestamp_token(&changed, &digest, Some(tsa.did())).is_err());
@@ -416,6 +418,7 @@ pub fn build_rfc3161_timestamp_req(
     if let Some(n) = nonce
         && !n.is_empty()
     {
+        let n = &n[n.iter().position(|b| *b != 0).unwrap_or(n.len() - 1)..];
         let mut int_bytes = Vec::with_capacity(n.len() + 1);
         if (n[0] & 0x80) != 0 {
             int_bytes.push(0x00);
@@ -451,6 +454,19 @@ pub fn compute_receipt_canonical_digest(
     }
 }
 
+fn check_tsa_time(value: &str) -> Result<(), CoseError> {
+    let invalid = || CoseError::Malformed("invalid TSA time".into());
+    if !value.is_ascii() || !matches!(value.len(), 20 | 22..=24) || !value.ends_with('Z') {
+        return Err(invalid());
+    }
+    let ms = crate::delegation::parse_rfc3339_utc_ms(value)?;
+    let canonical = crate::delegation::format_rfc3339_utc_ms(ms);
+    if canonical[..19] != value[..19] || (value.len() > 20 && value.as_bytes()[19] != b'.') {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub fn issue_pqc_timestamp_token<S: CoseSigner + ?Sized>(
     message_imprint: &[u8],
     hash_alg: &str,
@@ -458,6 +474,7 @@ pub fn issue_pqc_timestamp_token<S: CoseSigner + ?Sized>(
     gen_time: &str,
     policy_oid: Option<&str>,
 ) -> Result<PqcTimestampEvidence, CoseError> {
+    check_tsa_time(gen_time)?;
     let rfc3161_req = build_rfc3161_timestamp_req(message_imprint, hash_alg, None)?;
     let req_sha256 = hex::encode(Sha256::digest(&rfc3161_req));
     let payload_obj = PqcTimestampPayload {
@@ -494,9 +511,8 @@ pub fn verify_pqc_timestamp_token(
         .tsa_did
         .parse()
         .map_err(|_| CoseError::InvalidSignature)?;
-    if let Some(expected) = expected_tsa_did
-        && &tsa_did != expected
-    {
+    check_tsa_time(&evidence.gen_time)?;
+    if expected_tsa_did != Some(&tsa_did) {
         return Err(CoseError::InvalidSignature);
     }
     let pub_jwk = tsa_did.decode_public_jwk()?;

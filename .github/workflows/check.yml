@@ -50,7 +50,7 @@ jobs:
         with:
           components: rustfmt, clippy, llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov, cargo-audit, cargo-deny
       - run: cargo fmt --all -- --check
@@ -96,12 +96,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: npm ci --ignore-scripts && npm run build
       - run: cargo build --locked -p send-relay-bin -p send-client
+      - run: cargo build --locked -p send-crypto --example timestamp_interop
       - name: Require cross-runtime tests and both HTTP relays
         run: |
           set -eo pipefail
           test -x target/debug/send-client
           test -x target/debug/send-relay-bin
-          node --test --test-reporter=tap test/interop/relay-parity.mjs \
+          node --test --test-reporter=tap test/interop/relay-parity.mjs test/interop/timestamp.mjs \
             test/kvs-aws-dynamodb-and-tee.test.mjs test/kvs-stateless-containers.test.mjs \
             test/roster-identity-match.test.mjs | tee "$RUNNER_TEMP/relay.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/relay.tap"

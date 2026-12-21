@@ -59,3 +59,19 @@ gh attestation verify oci://ghcr.io/sorane-dev/send-relay-rust:vX.Y.Z \
 ### Verify Isolated SLSA Build L3 Provenance (`slsa-verifier`)
 
 Download the release archive and the attached SLSA attestation bundle from the GitHub Release, then verify using [`slsa-framework/verifier`](https://github.com/slsa-framework/verifier) (see [`docs/security/slsa-sbom-cbom.md`](docs/security/slsa-sbom-cbom.md) for full verification flags).
+
+### Release signing policy
+
+Stable tags require a pinned public JWK at `docs/security/release-pqc-public.jwk.json`
+and the matching `RELEASE_PQC_SIGNING_KEY_JWK` Actions secret. Verify both checksum
+signatures using an independently authenticated public key. The release job
+blocks container and archive publication on mismatches. Only numbered preview
+tags (`vX.Y.Z-preview.N`) may omit both keys. Treat unsigned previews as evaluation
+builds. Preserve previous public keys when rotating the signer.
+
+```sh
+node scripts/release-pqc-sign.mjs verify --in SHA384SUMS.txt \
+  --sig SHA384SUMS.txt.pqc.sig.json --pubkey-file "$TRUSTED_SIGNER"
+node scripts/release-pqc-sign.mjs verify --in SHA512SUMS.txt \
+  --sig SHA512SUMS.txt.pqc.sig.json --pubkey-file "$TRUSTED_SIGNER"
+```

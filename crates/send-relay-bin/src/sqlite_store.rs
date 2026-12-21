@@ -2905,3 +2905,90 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
     }
 }
+
+use send_relay_core::audit::{AuditJournal, CryptoAuditEvent};
+
+pub struct SqliteAuditJournal(Mutex<Connection>);
+
+impl SqliteAuditJournal {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS crypto_audit (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS crypto_audit_ts ON crypto_audit(ts);",
+        )?;
+        Ok(Self(Mutex::new(db)))
+    }
+
+    fn save(&self, ts: i64, payload: String) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO crypto_audit(ts,payload) VALUES(?,?)",
+            params![ts, payload],
+        )?;
+        tx.execute(
+            "DELETE FROM crypto_audit WHERE ts < ?",
+            [ts.saturating_sub(30 * 86_400_000)],
+        )?;
+        tx.execute(
+            "DELETE FROM crypto_audit WHERE id <= (SELECT MAX(id) FROM crypto_audit) - 2000",
+            [],
+        )?;
+        tx.commit()
+    }
+}
+
+impl AuditJournal for SqliteAuditJournal {
+    fn append(&self, event: &CryptoAuditEvent) -> Result<(), String> {
+        let payload = serde_json::to_string(event).map_err(|e| e.to_string())?;
+        self.save(i64::try_from(event.ts).map_err(|e| e.to_string())?, payload)
+            .map_err(|e| e.to_string())
+    }
+
+    fn read(&self, cutoff: u64) -> Result<Vec<CryptoAuditEvent>, String> {
+        let db = self.0.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT payload FROM crypto_audit WHERE ts >= ? ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([i64::try_from(cutoff).map_err(|e| e.to_string())?], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| e.to_string())?
+        .map(|row| {
+            serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        })
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod crypto_journal_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_snapshot_excludes_identifiers_and_expires() {
+        let db = SqliteAuditJournal::open(":memory:").unwrap();
+        let log = send_relay_core::audit::CryptoAuditLog::persistent(db);
+        for ts in 1..=2003 {
+            log.record(
+                CryptoAuditEvent::new(ts, "submit", "allowed", "default")
+                    .with_bucket("identifying"),
+            );
+        }
+        let snapshot = log.snapshot(2003).unwrap();
+        assert_eq!(snapshot.summarize().total_events, 2000);
+        let jsonl = snapshot.to_jsonl();
+        assert!(!jsonl.contains("bucket_prefix"));
+        let first: CryptoAuditEvent = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(first.ts, 4);
+        assert_eq!(
+            log.snapshot(30 * 86_400_000 + 2004)
+                .unwrap()
+                .summarize()
+                .total_events,
+            0
+        );
+    }
+}

@@ -39,6 +39,22 @@ jobs:
       group: soranesend-apple-store-${{ matrix.platform }}
       cancel-in-progress: false
     steps:
+      - name: Check App Store Connect configuration before building
+        if: inputs.upload
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8_BASE64: ${{ secrets.ASC_API_KEY_P8_BASE64 }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for key in ASC_API_KEY_ID ASC_API_ISSUER_ID ASC_API_KEY_P8_BASE64; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "::error::Configure $key in app-store-connect before upload"
+              missing=1
+            fi
+          done
+          exit "$missing"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

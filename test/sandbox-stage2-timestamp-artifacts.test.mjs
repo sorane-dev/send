@@ -56,6 +56,11 @@ test('CA-KEY-08 RFC 3161 DER TimeStampReq & ML-DSA PQC timestamp evidence verify
   });
   const tokenCheck = await verifyPqcTimestampToken(tsEvidence, digest, tsa.did);
   assert.equal(tokenCheck.valid, true);
+  assert.equal((await verifyPqcTimestampToken(tsEvidence, digest)).valid, false);
+  await assert.rejects(issuePqcTimestampToken({
+    messageImprint: digest, tsaPrivateJwk: tsa.privateJwk, tsaPublicJwk: tsa.publicJwk,
+    genTimeIso: '2026-02-30T00:00:00Z',
+  }), /Invalid TSA time/);
 
   // Include pqc_timestamp evidence at issuance so BOTH VC COSE proof and TSA evidence verify together
   const vcWithTs = await issueDeliveryReceiptCredential({

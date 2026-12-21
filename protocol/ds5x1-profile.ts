@@ -65,7 +65,7 @@ export const GOV_PQC_2027_PROFILE: Ds5x1CryptoProfile = {
   },
   external_idp_verify: {
     allow_verify_only_jws: true,
-    allowed_algs: ['ML-DSA-65', 'ML-DSA-87', 'ES256', 'RS256'],
+    allowed_algs: ['ES256', 'RS256'],
   },
 };
 

@@ -119,10 +119,11 @@ export async function verifyReleaseBytes({
   if (!pubJwk || pubJwk.kty !== 'AKP' || pubJwk.alg !== signatureBundle.alg || typeof pubJwk.pub !== 'string') {
     return { ok: false, reason: 'invalid_public_jwk' };
   }
-  if (expectedPublicJwk) {
-    if (expectedPublicJwk.alg !== pubJwk.alg || expectedPublicJwk.pub !== pubJwk.pub) {
-      return { ok: false, reason: 'public_key_mismatch' };
-    }
+  if (!expectedPublicJwk || typeof expectedPublicJwk !== 'object' || expectedPublicJwk.kty !== 'AKP' || 'priv' in expectedPublicJwk) {
+    return { ok: false, reason: 'trusted_public_key_required' };
+  }
+  if (expectedPublicJwk.alg !== pubJwk.alg || expectedPublicJwk.pub !== pubJwk.pub) {
+    return { ok: false, reason: 'public_key_mismatch' };
   }
   const actualSha384 = createHash('sha384').update(subjectBytes).digest('hex');
   const actualSha512 = createHash('sha512').update(subjectBytes).digest('hex');
@@ -158,7 +159,12 @@ async function main() {
   if (cmd === 'keygen') {
     const alg = args.alg || 'ML-DSA-87';
     const pair = await generateReleasePqcKeyPair(alg);
-    console.log(JSON.stringify(pair, null, 2));
+    if (!args['key-file'] || !args['pubkey-file']) {
+      throw new Error('Supply --key-file and --pubkey-file with new paths outside the checkout');
+    }
+    const options = { mode: 0o600, flag: 'wx' };
+    writeFileSync(args['key-file'], JSON.stringify(pair.privateJwk) + '\n', options);
+    writeFileSync(args['pubkey-file'], JSON.stringify(pair.publicJwk) + '\n', options);
     return;
   }
 
@@ -176,7 +182,12 @@ async function main() {
     if (!rawKey || !rawKey.trim()) {
       throw new Error('Missing release PQC signing key (provide --key-file or set RELEASE_PQC_SIGNING_KEY_JWK)');
     }
-    const privateJwk = JSON.parse(rawKey);
+    let privateJwk;
+    try {
+      privateJwk = JSON.parse(rawKey);
+    } catch {
+      throw new Error('Invalid signing key JSON');
+    }
     const subjectBytes = readFileSync(args.in);
     const bundle = await signReleaseBytes({
       subjectFile: args.in,
@@ -190,14 +201,13 @@ async function main() {
   }
 
   if (cmd === 'verify') {
-    if (!args.in || !args.sig) {
-      throw new Error('Usage: release-pqc-sign.mjs verify --in <file> --sig <sig.json> [--pubkey-file path]');
+    if (!args.in || !args.sig || !args['pubkey-file']) {
+      throw new Error('Usage: release-pqc-sign.mjs verify --in <file> --sig <sig.json> --pubkey-file path');
     }
     const subjectBytes = readFileSync(args.in);
     const signatureBundle = JSON.parse(readFileSync(args.sig, 'utf8'));
-    const expectedPublicJwk = args['pubkey-file']
-      ? JSON.parse(readFileSync(args['pubkey-file'], 'utf8'))
-      : undefined;
+    if (signatureBundle.subject_file !== basename(args.in)) throw new Error('Signed filename mismatch');
+    const expectedPublicJwk = JSON.parse(readFileSync(args['pubkey-file'], 'utf8'));
     const result = await verifyReleaseBytes({ subjectBytes, signatureBundle, expectedPublicJwk });
     if (!result.ok) {
       console.error(`PQC release signature verification failed: ${result.reason}`);

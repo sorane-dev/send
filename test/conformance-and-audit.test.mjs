@@ -135,3 +135,42 @@ test('gov-pqc-2027 keeps existing issuer keys intact and refuses signing with ve
   assert.equal(response.status, 503);
   assert.equal((await response.json()).error, 'relay_signing_key_policy_denied');
 });
+
+test('persistent crypto audit bounds the window and removes identifying data', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createAuditJournal, auditWindowMs, auditCapacity } = await import('../worker/crypto-audit.js');
+  const db = new DatabaseSync(':memory:');
+  try {
+    const open = () => createAuditJournal(
+      (sql, ...args) => db.prepare(sql).run(...args),
+      (sql, cutoff) => db.prepare(sql).all(cutoff),
+    );
+    const now = Date.now();
+    const journal = open();
+    const sample = { event: 'submit', outcome: 'allowed', profile: 'default',
+      alg: 'ML-DSA-65', bucket_prefix: 'identifying', extra: 'discard' };
+    journal.append(Array.from({ length: auditCapacity + 3 }, (_, i) => ({ ...sample, ts: now + i })), now);
+    const rows = open().read(now);
+    assert.equal(rows.length, auditCapacity);
+    assert.deepEqual(rows[0], { ts: now + 3, event: 'submit', outcome: 'allowed', profile: 'default', alg: 'ML-DSA-65' });
+    const later = now + auditWindowMs + auditCapacity + 5;
+    assert.deepEqual(open().read(later), []);
+    journal.append([{ ...sample, ts: later }], later);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM crypto_audit').get().n, 1);
+    db.exec('DROP TABLE crypto_audit');
+    const store = createMemoryDeliveryRelayStore();
+    let reads = 0;
+    const request = token => dispatchDeliveryRelay(new Request('https://example.org/api/delivery/v1/admin/crypto-posture', {
+      headers: { authorization: 'Bearer ' + token },
+    }), store, {
+      adminAuthToken: 'synthetic-admin',
+      readCryptoAudit: async () => { reads++; return journal.read(); },
+    });
+    assert.equal((await request('invalid')).status, 401);
+    assert.equal(reads, 0);
+    assert.equal((await request('synthetic-admin')).status, 503);
+    assert.equal(reads, 1);
+  } finally {
+    db.close();
+  }
+});

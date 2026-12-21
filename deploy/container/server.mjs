@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createMemoryCryptoAuditCollector } from '../../worker/crypto-audit.js';
+import { createMemoryCryptoAuditCollector, createAuditJournal } from '../../worker/crypto-audit.js';
 import { deliveryApiRateLimitScope } from '../../worker/api-rate-limit.js';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import {
@@ -1109,6 +1109,7 @@ export function startContainerServer(options = {}) {
     || Boolean(ociOptions)
     || Boolean(cosmosOptions);
 
+  let auditOptions = { auditCollector: createMemoryCryptoAuditCollector() };
   let storageKind = 'sqlite';
   let immutable = false;
   let store;
@@ -1243,6 +1244,27 @@ export function startContainerServer(options = {}) {
       );
     `);
 
+    const journal = createAuditJournal(
+      (sql, ...args) => sharedDb.prepare(sql).run(...args),
+      (sql, cutoff) => sharedDb.prepare(sql).all(cutoff),
+    );
+    auditOptions = {
+      readCryptoAudit: async () => journal.read(),
+      onAuditEvent(event) {
+        try {
+          sharedDb.exec('BEGIN IMMEDIATE');
+          try {
+            journal.append([event]);
+            sharedDb.exec('COMMIT');
+          } catch (error) {
+            sharedDb.exec('ROLLBACK');
+            throw error;
+          }
+        } catch {
+          console.error('crypto_audit_write_failed');
+        }
+      },
+    };
     store = createSqliteDeliveryRelayStore(sharedDb);
     threadStore = createSqliteDeliveryThreadStore(sharedDb);
     notificationStore = createSqliteNotificationStore(sharedDb);
@@ -1342,7 +1364,7 @@ export function startContainerServer(options = {}) {
   }
 
   const relayOptions = {
-    auditCollector: createMemoryCryptoAuditCollector(),
+    ...auditOptions,
     ...deliveryRelayOptionsFromEnv(env, {
       storageRecords,
       blobStore,
