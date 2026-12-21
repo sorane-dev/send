@@ -193,12 +193,17 @@ export function toAgilityPolicy(profile: Ds5x1CryptoProfile): AgilityPolicy {
     families.fnDsa = 'denied';
     families.camellia = 'denied';
   }
+  // A family-wide runtime cannot represent conflicting permissions.
   const assigned = new Set<CryptoFamily>();
   for (const [alg, st] of Object.entries(profile.algorithm_states)) {
     const fam = ALG_TO_FAMILY[alg];
     if (!fam) continue;
     const isDefault = alg === profile.default_signing || alg === profile.default_kem;
     const nextState = mapRegistryState(st, isDefault, denyFallback);
+    if (assigned.has(fam) && nextState !== families[fam]
+        && !([nextState, families[fam]].every(state => state === 'preferred' || state === 'allowed'))) {
+      throw new Error(`Family ${fam} has incompatible states`);
+    }
     if (!assigned.has(fam) || nextState === 'preferred') {
       families[fam] = nextState;
       assigned.add(fam);

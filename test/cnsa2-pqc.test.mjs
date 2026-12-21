@@ -190,16 +190,18 @@ test('Worker parseRelaySigningKeyEnv supports ML-DSA-65 and ML-DSA-87 for PQC VC
       receiptType: 'SubmissionReceiptCredential',
       issuerPublicJwk: parsed.publicJwk,
       issuerPrivateJwk: parsed.privateJwk,
-      credentialSubject: {
+      subject: {
+        id: kp.did,
         envelope_id: 'a'.repeat(64),
-        sender_did: kp.did,
-        recipient_key_hash: 'b'.repeat(64),
-        received_at: '2026-12-07T00:00:00Z',
+        recipient_bucket: 'b'.repeat(64),
+        submitted_at: Date.parse('2026-12-07T00:00:00Z'),
         relay_url: 'https://relay.example.invalid',
       },
-      created: '2026-12-07T00:00:00Z',
+      issuedAtMs: Date.parse('2026-12-07T00:00:00Z'),
     });
-    const verified = await verifyDeliveryReceiptCredential(vc, { expectedIssuerDid: parsed.did });
+    const verified = await verifyDeliveryReceiptCredential(vc, parsed.did);
+    assert.equal(verified.valid, true, verified.reason);
+    assert.equal(vc.credentialSubject.envelope_id, 'a'.repeat(64));
     assert.equal(verified.issuerDid, parsed.did);
     if (alg === SIGNING_ALG_ML_DSA_87) {
       assert.equal(COSE_ALG_ML_DSA_87, -50);

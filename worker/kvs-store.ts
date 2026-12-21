@@ -14,6 +14,7 @@ import {
   DEFAULT_DELIVERY_TTL_MS,
   DELIVERY_INBOX_PAGE_SIZE,
   generateRelaySigningKey,
+  type RelaySigningAlg,
   type AccountBindingRecord,
   type AliasBindingRecord,
   type AuthSessionRecord,
@@ -37,6 +38,7 @@ import type {
 } from './delivery-threads.js';
 import type { NotificationSubscriptionRecord } from './notification-dispatcher.js';
 import { signS3Request, type S3PresignConfig } from './s3-presign.js';
+import { accountSignalTakesPrecedence, type OidcAccountSignal } from './shared-signals.js';
 import type { TenantJwtReplayCache } from './vc-verifier.js';
 import {
   computeAdminAuditHash,
@@ -415,7 +417,7 @@ export interface KvRelayBundle {
   sessionStore: AuthSessionStore;
   tenantJwtReplayCache: TenantJwtReplayCache;
   rateLimiter: RelayRateLimiter;
-  getOrCreateSigningKey(): Promise<RelaySigningKeyPair>;
+  getOrCreateSigningKey(alg?: RelaySigningAlg): Promise<RelaySigningKeyPair>;
 }
 
 /**
@@ -477,6 +479,22 @@ export function createKvRelayBundle(
       return item ? (JSON.parse(item.value) as AccountBindingRecord) : null;
     },
 
+    oidcAccountSignals: {
+      async getOidcAccountSignal(issuer, sub) {
+        const item = await kv.get(`ssf#${encodeKeySegment(issuer)}#${encodeKeySegment(sub)}`, '_', clock());
+        return item ? JSON.parse(item.value) as OidcAccountSignal : undefined;
+      },
+      async recordOidcAccountSignal(issuer, sub, next) {
+        const pk = `ssf#${encodeKeySegment(issuer)}#${encodeKeySegment(sub)}`;
+        for (let i = 0; i < CAS_MAX_ATTEMPTS; i++) {
+          const now = clock();
+          const item = await kv.get(pk, '_', now);
+          if (item && !accountSignalTakesPrecedence(next, JSON.parse(item.value))) return;
+          if (await kv.compareAndSwap(pk, '_', item?.rev ?? 0, JSON.stringify(next), now)) return;
+        }
+        throw new Error('signal update contention');
+      },
+    },
     async bindAlias(record, previous) {
       const pk = `alias#${encodeKeySegment(record.alias_key)}`;
       const now = clock();
@@ -1510,14 +1528,14 @@ export function createKvRelayBundle(
   };
 
   let cachedSigningKey: Promise<RelaySigningKeyPair> | null = null;
-  const getOrCreateSigningKey = (): Promise<RelaySigningKeyPair> => {
+  const getOrCreateSigningKey = (alg?: RelaySigningAlg): Promise<RelaySigningKeyPair> => {
     cachedSigningKey ??= (async () => {
       const now = clock();
       const existing = await kv.get('sys#receipt_signing_key', '_', now);
       if (existing) {
         return JSON.parse(existing.value) as RelaySigningKeyPair;
       }
-      const generated = await generateRelaySigningKey();
+      const generated = await generateRelaySigningKey(alg);
       const created = await kv.putIfAbsent('sys#receipt_signing_key', '_', JSON.stringify(generated), now);
       if (created) return generated;
       const winner = await kv.get('sys#receipt_signing_key', '_', now);

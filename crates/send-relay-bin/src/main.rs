@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use async_trait::async_trait;
-use send_crypto::cose::SigningKeyPair;
+use send_crypto::cose::{CoseSigner, SigningKeyPair};
 use send_crypto::sigv4::S3PresignConfig;
 use send_relay_bin::azure_blob_store::{AzureBlobObjectStore, AzureBlobStoreConfig};
 use send_relay_bin::cosmos_kv::{CosmosKvBackend, CosmosKvConfig};
@@ -104,6 +104,7 @@ async fn load_or_init_relay_key_with(
     store: &dyn RelayStore,
     cs_provider: Option<&ConfidentialSpaceAttestationProvider>,
     kms_cfg: Option<GcpKmsTeeUnwrapConfig>,
+    policy: &send_crypto::agility::AgilityPolicy,
     get: impl Fn(&str) -> Option<String>,
 ) -> SigningKeyPair {
     if let Some(kms_cfg) = kms_cfg
@@ -131,7 +132,17 @@ async fn load_or_init_relay_key_with(
     {
         return SigningKeyPair::from_private_jwk_json(&raw).expect("parse RELAY_SIGNING_KEY_JWK");
     }
-    let candidate = SigningKeyPair::generate_es256().expect("generate candidate relay signing key");
+    let can_sign = |alg| policy.effective_algorithm_state(alg).can_mint();
+    let candidate = if can_sign("ES256") {
+        SigningKeyPair::generate_es256()
+    } else if can_sign("ML-DSA-65") {
+        SigningKeyPair::generate_ml_dsa_65()
+    } else if can_sign("ML-DSA-87") {
+        SigningKeyPair::generate_ml_dsa_87()
+    } else {
+        panic!("no permitted relay signing algorithm");
+    }
+    .expect("generate candidate relay signing key");
     let candidate_json = candidate
         .to_relay_signing_key_json()
         .expect("serialize candidate relay signing key");
@@ -143,12 +154,17 @@ async fn load_or_init_relay_key_with(
 }
 
 async fn load_or_init_relay_key(
+    policy: &send_crypto::agility::AgilityPolicy,
     store: &dyn RelayStore,
     cs_provider: Option<&ConfidentialSpaceAttestationProvider>,
 ) -> SigningKeyPair {
-    load_or_init_relay_key_with(store, cs_provider, GcpKmsTeeUnwrapConfig::from_env(), |k| {
-        std::env::var(k).ok()
-    })
+    load_or_init_relay_key_with(
+        store,
+        cs_provider,
+        GcpKmsTeeUnwrapConfig::from_env(),
+        policy,
+        |k| std::env::var(k).ok(),
+    )
     .await
 }
 
@@ -280,6 +296,9 @@ struct ParsedServerConfig {
     allowed_git_hosts: std::collections::HashSet<String>,
     rate_limit_per_min: u32,
     trust_proxy: bool,
+    organization_policy: send_relay_bin::org_alias::OrganizationPolicy,
+    ssf: Option<send_relay_bin::signals::Receiver>,
+    oidc_keys: send_relay_bin::signals::Issuers,
     oidc_audience: Option<String>,
     oidc_issuers: std::collections::HashMap<String, Vec<String>>,
     blind_read_token: Option<String>,
@@ -306,9 +325,32 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
     let tenant_auth_tokens = get("DELIVERY_TENANT_AUTH_TOKENS")
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let trusted_issuer_jwks = get("VC_TRUSTED_ISSUER_JWKS")
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    let oidc_keys = get("VC_TRUSTED_ISSUER_JWKS")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_relay_bin::signals::issuer_keys(&raw).expect("invalid VC_TRUSTED_ISSUER_JWKS")
+        })
         .unwrap_or_default();
+    let trusted_issuer_jwks = oidc_keys
+        .iter()
+        .map(|(iss, keys)| {
+            (
+                iss.clone(),
+                keys.iter()
+                    .filter(|k| {
+                        k.get("use").is_none_or(|u| u == "sig")
+                            && (k["kty"] == "AKP" || k.get("alg").is_none_or(|a| a == "ES256"))
+                    })
+                    .filter_map(|k| serde_json::from_value(k.clone()).ok())
+                    .collect(),
+            )
+        })
+        .collect();
+    let ssf = get("DELIVERY_SSF_RECEIVER")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_relay_bin::signals::Receiver::parse(&raw).expect("invalid DELIVERY_SSF_RECEIVER")
+        });
     let mut allowed_git_hosts: std::collections::HashSet<String> = ["github.com", "gitlab.com"]
         .into_iter()
         .map(String::from)
@@ -406,6 +448,10 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         allowed_git_hosts,
         rate_limit_per_min,
         trust_proxy,
+        organization_policy: send_relay_bin::org_alias::OrganizationPolicy::from_env(get)
+            .expect("invalid organization authorization configuration"),
+        oidc_keys,
+        ssf,
         oidc_audience,
         oidc_issuers,
         blind_read_token,
@@ -472,6 +518,9 @@ fn build_app_state_and_options(
         tenant_auth_tokens: cfg.tenant_auth_tokens,
         trusted_issuer_jwks: cfg.trusted_issuer_jwks,
         allowed_git_hosts: cfg.allowed_git_hosts,
+        organization_policy: cfg.organization_policy,
+        oidc_keys: cfg.oidc_keys,
+        ssf: cfg.ssf,
         oidc_audience: cfg.oidc_audience,
         oidc_issuers: cfg.oidc_issuers,
         rate_limit_per_min: cfg.rate_limit_per_min,
@@ -529,7 +578,15 @@ async fn main() {
         cfg.tee_image_digest.clone(),
         ConfidentialSpaceConfig::from_env(),
     );
-    let relay_key = Arc::new(load_or_init_relay_key(store.as_ref(), cs_provider.as_deref()).await);
+    let relay_key = Arc::new(
+        load_or_init_relay_key(&cfg.agility_policy, store.as_ref(), cs_provider.as_deref()).await,
+    );
+    assert!(
+        cfg.agility_policy
+            .effective_algorithm_state(relay_key.alg_name())
+            .can_mint(),
+        "relay signing key incompatible with policy; provision a permitted key before startup"
+    );
     let port = cfg.port;
     let (state, router_opts) = build_app_state_and_options(
         cfg,
@@ -578,7 +635,6 @@ mod tests {
     use axum::extract::State as AxState;
     use axum::http::{Method, StatusCode, Uri};
     use axum::response::IntoResponse;
-    use send_crypto::cose::CoseSigner;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -882,23 +938,27 @@ mod tests {
         let store = SqliteRelayStore::open(":memory:").unwrap();
         let preset = SigningKeyPair::generate_es256().unwrap();
         let preset_json = preset.to_relay_signing_key_json().unwrap();
-        let loaded_env = load_or_init_relay_key_with(&store, None, None, |k| {
-            (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_json.clone())
-        })
-        .await;
+        let loaded_env =
+            load_or_init_relay_key_with(&store, None, None, &Default::default(), |k| {
+                (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_json.clone())
+            })
+            .await;
         assert_eq!(loaded_env.did(), preset.did());
 
         let preset_pqc = SigningKeyPair::generate_ml_dsa_87().unwrap();
         let preset_pqc_json = preset_pqc.to_relay_signing_key_json().unwrap();
-        let loaded_pqc = load_or_init_relay_key_with(&store, None, None, |k| {
-            (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_pqc_json.clone())
-        })
-        .await;
+        let loaded_pqc =
+            load_or_init_relay_key_with(&store, None, None, &Default::default(), |k| {
+                (k == "RELAY_SIGNING_KEY_JWK").then(|| preset_pqc_json.clone())
+            })
+            .await;
         assert_eq!(loaded_pqc.did(), preset_pqc.did());
         assert_eq!(loaded_pqc.alg_name(), "ML-DSA-87");
 
-        let k1 = load_or_init_relay_key_with(&store, None, None, |_| None).await;
-        let k2 = load_or_init_relay_key_with(&store, None, None, |_| None).await;
+        let k1 =
+            load_or_init_relay_key_with(&store, None, None, &Default::default(), |_| None).await;
+        let k2 =
+            load_or_init_relay_key_with(&store, None, None, &Default::default(), |_| None).await;
         assert_eq!(k1.did(), k2.did());
 
         // TEE provider builder & AppState/RouterOptions assembly

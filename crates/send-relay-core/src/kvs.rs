@@ -4,8 +4,8 @@
 //! Rust containers can interoperate over the same KVS backend.
 
 use crate::store::{
-    AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta,
-    BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
+    AccountBindingRecord, AccountSignal, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome,
+    BlobMeta, BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
     DeliveryThreadMessage, DeliveryThreadRecord, DeliveryThreadStatus, INBOX_PAGE_SIZE,
     MAX_ENVELOPES_PER_BUCKET, MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS,
     NotificationSubscription, PurgeStats, RelayStore, StorageBucketRecord, StoreError,
@@ -1703,6 +1703,57 @@ impl<K: KvBackend + 'static, O: ObjectStore + 'static> RelayStore for KvRelaySto
             }
         }
         Ok(records.into_values().collect())
+    }
+
+    async fn account_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+    ) -> Result<Option<AccountSignal>, StoreError> {
+        let pk = format!(
+            "ssf#{}#{}",
+            encode_key_segment(issuer),
+            encode_key_segment(sub)
+        );
+        self.kv
+            .get(&pk, "_", current_time_ms())
+            .await?
+            .map(|item| {
+                serde_json::from_str(&item.value).map_err(|e| StoreError::Internal(e.to_string()))
+            })
+            .transpose()
+    }
+    async fn record_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+        next: AccountSignal,
+    ) -> Result<(), StoreError> {
+        let pk = format!(
+            "ssf#{}#{}",
+            encode_key_segment(issuer),
+            encode_key_segment(sub)
+        );
+        let json = serde_json::to_string(&next).map_err(|e| StoreError::Internal(e.to_string()))?;
+        for _ in 0..CAS_MAX_ATTEMPTS {
+            let now = current_time_ms();
+            let item = self.kv.get(&pk, "_", now).await?;
+            if let Some(ref old) = item
+                && serde_json::from_str::<AccountSignal>(&old.value)
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    >= next
+            {
+                return Ok(());
+            }
+            if self
+                .kv
+                .compare_and_swap(&pk, "_", item.map_or(0, |i| i.rev), &json, now, None)
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(StoreError::Internal("signal update contention".into()))
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {

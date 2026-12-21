@@ -1743,6 +1743,7 @@ impl SendClient {
             relays
         };
         let desc = WellKnownSendDescriptor {
+            departments: vec![],
             schema: "sorane.delivery.wellknown.v1".into(),
             did: id.signing.did.clone(),
             key_hash: id.key_hash()?,
@@ -1841,9 +1842,12 @@ impl SendClient {
         match self.http.get(&healthz_url).send().await {
             Ok(resp) if resp.status().is_success() => checks.push(DiagnosticCheck {
                 name: "healthz".into(),
-                passed: true,
+                passed: resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .is_ok_and(|value| value["ok"] == true),
                 latency_ms: h_start.elapsed().as_millis() as u64,
-                detail: format!("HTTP {}", resp.status().as_u16()),
+                detail: "Expected health response with ok=true".into(),
             }),
             Ok(resp) => checks.push(DiagnosticCheck {
                 name: "healthz".into(),
@@ -1864,12 +1868,19 @@ impl SendClient {
         let i_start = std::time::Instant::now();
         match self.http.get(&issuer_url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let txt = resp.text().await.unwrap_or_default();
+                #[derive(Deserialize)]
+                struct Issuer {
+                    issuer: DidJwk,
+                }
+                let valid = resp
+                    .json::<Issuer>()
+                    .await
+                    .is_ok_and(|body| body.issuer.decode_public_jwk().is_ok());
                 checks.push(DiagnosticCheck {
                     name: "receipt_issuer".into(),
-                    passed: true,
+                    passed: valid,
                     latency_ms: i_start.elapsed().as_millis() as u64,
-                    detail: format!("HTTP 200 ({})", txt.chars().take(64).collect::<String>()),
+                    detail: format!("valid issuer DID={valid}"),
                 });
             }
             Ok(resp) => checks.push(DiagnosticCheck {
@@ -1887,15 +1898,14 @@ impl SendClient {
         }
 
         // 3. ML-DSA-65 Challenge -> POST /auth/session -> Bearer inbox check + PUT/GET manifest + Blob PUT/GET/DELETE
-        let pqc_id = IdentityBundle::generate();
         let ml_kp = SigningKeyPair::generate_ml_dsa_65();
-        if let (Ok(id), Ok(ml_signer)) = (pqc_id, ml_kp) {
+        if let Ok(ml_signer) = ml_kp {
             let enc = EncryptionPrivateKey::generate_xwing("#enc-diag");
             let bucket = match key_hash_from_did(ml_signer.did()) {
                 Ok(b) => b,
                 Err(e) => {
                     checks.push(DiagnosticCheck {
-                        name: "pqc_session_auth".into(),
+                        name: "pqc_ml_dsa_session_auth".into(),
                         passed: false,
                         latency_ms: 0,
                         detail: e.to_string(),
@@ -1949,6 +1959,7 @@ impl SendClient {
                 let sess_json: serde_json::Value = sess_resp.json().await?;
                 sess_json["token"]
                     .as_str()
+                    .filter(|token| !token.trim().is_empty())
                     .map(String::from)
                     .ok_or_else(|| ClientError::Malformed("missing session token".into()))
             }
@@ -2001,12 +2012,9 @@ impl SendClient {
                             match self.http.put(&url).json(&signed).send().await {
                                 Ok(r) if r.status().is_success() => {
                                     let ok_get = self
-                                        .http
-                                        .get(&url)
-                                        .send()
+                                        .get_manifest(&bucket)
                                         .await
-                                        .map(|gr| gr.status().is_success())
-                                        .unwrap_or(false);
+                                        .is_ok_and(|got| got == signed);
                                     checks.push(DiagnosticCheck {
                                         name: "pqc_manifest_roundtrip".into(),
                                         passed: ok_get,
@@ -2042,7 +2050,7 @@ impl SendClient {
 
                     // 5. Blob PUT -> GET -> DELETE pass-through
                     let b_start = std::time::Instant::now();
-                    let sample = b"sorane-doctor-blob-probe-payload".to_vec();
+                    let sample = format!("sorane-doctor-{bucket}").into_bytes();
                     let blob_id = hex::encode(Sha256::digest(&sample));
                     let blob_url = format!("{}/blobs/{blob_id}", self.relay_base);
                     let put_ok = self
@@ -2055,14 +2063,15 @@ impl SendClient {
                         .await
                         .map(|r| r.status().is_success())
                         .unwrap_or(false);
+                    let read_probe = || self.http.get(&blob_url).bearer_auth(&token).send();
                     let get_ok = if put_ok {
-                        self.http
-                            .get(&blob_url)
-                            .bearer_auth(&token)
-                            .send()
-                            .await
-                            .map(|r| r.status().is_success())
-                            .unwrap_or(false)
+                        match read_probe().await {
+                            Ok(r) if r.status().is_success() => r
+                                .bytes()
+                                .await
+                                .is_ok_and(|data| data.as_ref() == sample.as_slice()),
+                            _ => false,
+                        }
                     } else {
                         false
                     };
@@ -2077,6 +2086,8 @@ impl SendClient {
                     } else {
                         false
                     };
+                    let del_ok =
+                        del_ok && read_probe().await.is_ok_and(|r| r.status().as_u16() == 404);
                     checks.push(DiagnosticCheck {
                         name: "blob_put_get_delete".into(),
                         passed: put_ok && get_ok && del_ok,
@@ -2091,7 +2102,13 @@ impl SendClient {
                     detail: e.to_string(),
                 }),
             }
-            drop(id);
+        } else {
+            checks.push(DiagnosticCheck {
+                name: "pqc_ml_dsa_session_auth".into(),
+                passed: false,
+                latency_ms: 0,
+                detail: "ML-DSA-65 key generation failed".into(),
+            });
         }
 
         DiagnosticReport::from_checks(self.relay_base.clone(), checks)
@@ -2114,8 +2131,25 @@ pub struct DiagnosticReport {
 }
 
 impl DiagnosticReport {
-    fn from_checks(relay_base: String, checks: Vec<DiagnosticCheck>) -> Self {
-        let passed = !checks.is_empty() && checks.iter().all(|c| c.passed);
+    fn from_checks(relay_base: String, mut checks: Vec<DiagnosticCheck>) -> Self {
+        const REQUIRED: [&str; 5] = [
+            "healthz",
+            "receipt_issuer",
+            "pqc_ml_dsa_session_auth",
+            "pqc_manifest_roundtrip",
+            "blob_put_get_delete",
+        ];
+        for name in REQUIRED {
+            if !checks.iter().any(|check| check.name == name) {
+                checks.push(DiagnosticCheck {
+                    name: name.into(),
+                    passed: false,
+                    latency_ms: 0,
+                    detail: "not run: prerequisite failed".into(),
+                });
+            }
+        }
+        let passed = checks.len() == REQUIRED.len() && checks.iter().all(|c| c.passed);
         Self {
             relay_base,
             passed,
@@ -2403,6 +2437,7 @@ mod tests {
         // 2. Separate Web Domain serving /.well-known/sorane-send.json (host B)
         let wk_signed = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.delivery.wellknown.v1".into(),
                 did: bob.signing.did.clone(),
                 key_hash: bob.key_hash().unwrap(),
@@ -2583,6 +2618,7 @@ mod tests {
 
         let desc = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: String::new(),
                 did: bob.signing.did.clone(),
                 key_hash: bob_kh,
@@ -4008,6 +4044,21 @@ mod tests {
         assert_eq!(default_entry.relays[0].url, "https://send.sorane.dev");
 
         srv.abort();
+    }
+
+    #[test]
+    fn doctor_rejects_partial_success() {
+        let report = DiagnosticReport::from_checks(
+            "test".into(),
+            vec![DiagnosticCheck {
+                name: "healthz".into(),
+                passed: true,
+                latency_ms: 1,
+                detail: String::new(),
+            }],
+        );
+        assert!(!report.passed);
+        assert_eq!(report.checks.iter().filter(|c| !c.passed).count(), 4);
     }
 
     #[tokio::test]

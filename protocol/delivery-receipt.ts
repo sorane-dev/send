@@ -250,10 +250,16 @@ export async function verifyDeliveryReceiptCredential(
   if (!vc || typeof vc !== 'object') {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'malformed_vc' };
   }
-  if (!Array.isArray(vc['@context']) || !vc['@context'].includes('https://www.w3.org/ns/credentials/v2')) {
+  if (Object.keys(vc).some(k => !['@context','type','issuer','validFrom','credentialSubject','evidence','proof'].includes(k))
+      || typeof vc.validFrom !== 'string' || !vc.validFrom
+      || (vc.evidence !== undefined && (!vc.evidence || typeof vc.evidence !== 'object' || Array.isArray(vc.evidence)))) {
+    return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'malformed_vc' };
+  }
+  if (!Array.isArray(vc['@context']) || !vc['@context'].every(item => typeof item === 'string')
+      || !vc['@context'].includes('https://www.w3.org/ns/credentials/v2')) {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'invalid_context' };
   }
-  if (!Array.isArray(vc.type) || vc.type[0] !== 'VerifiableCredential' || typeof vc.type[1] !== 'string') {
+  if (!Array.isArray(vc.type) || vc.type.length !== 2 || vc.type[0] !== 'VerifiableCredential' || typeof vc.type[1] !== 'string') {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'invalid_type' };
   }
   const receiptType = vc.type[1] as DeliveryReceiptType;
@@ -263,6 +269,14 @@ export async function verifyDeliveryReceiptCredential(
     receiptType !== 'RecipientReceiptCredential'
   ) {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'unsupported_receipt_type' };
+  }
+  const subject = vc.credentialSubject;
+  if (!subject || typeof subject !== 'object' || Array.isArray(subject)) {
+    return { valid: false, issuerDid: '', receiptType, reason: 'invalid_subject' };
+  }
+  if ('receipt_level' in subject && subject.receipt_level !== 'principal_confirmed'
+      && subject.receipt_level !== 'agent_intake' && subject.receipt_level !== 'agent_accepted') {
+    return { valid: false, issuerDid: '', receiptType, reason: 'invalid_receipt_level' };
   }
   if (typeof vc.issuer !== 'string' || !vc.issuer.startsWith('did:jwk:')) {
     return { valid: false, issuerDid: '', receiptType, reason: 'invalid_issuer_did' };
@@ -274,8 +288,8 @@ export async function verifyDeliveryReceiptCredential(
     return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'missing_proof' };
   }
   if (
-    typeof vc.proof.verificationMethod !== 'string' ||
-    !vc.proof.verificationMethod.startsWith(`${vc.issuer}#`)
+    Object.keys(vc.proof).some(k => !['type','verificationMethod','created','proofValue'].includes(k))
+    || vc.proof.created !== vc.validFrom || vc.proof.verificationMethod !== `${vc.issuer}#root`
   ) {
     return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'verification_method_mismatch' };
   }
@@ -405,6 +419,7 @@ export function buildRfc3161TimeStampReq(
   hashAlg: 'sha-256' | 'sha-384' = 'sha-384',
   nonceBytes?: Uint8Array,
 ): Uint8Array {
+  if (hashAlg !== 'sha-256' && hashAlg !== 'sha-384') throw new Error('Unsupported timestamp digest');
   const expectedLen = hashAlg === 'sha-384' ? 48 : 32;
   if (digest.byteLength !== expectedLen) {
     throw new Error(`Expected ${expectedLen}-byte digest for ${hashAlg}, got ${digest.byteLength}`);
@@ -439,6 +454,7 @@ export async function computeReceiptCanonicalDigest(
     credentialSubject: vc.credentialSubject,
   };
   const payload = new TextEncoder().encode(JSON.stringify(canonicalizeJson(target)));
+  if (hashAlg !== 'sha-256' && hashAlg !== 'sha-384') throw new Error('Unsupported timestamp digest');
   const webAlg = hashAlg === 'sha-384' ? 'SHA-384' : 'SHA-256';
   const ab = await crypto.subtle.digest(webAlg, toArrayBuffer(payload));
   return new Uint8Array(ab);
@@ -513,11 +529,16 @@ export async function verifyPqcTimestampToken(
     const pubJwk = publicJwkFromDidJwk(evidence.tsa_did);
     const verified = await verifyCoseSign1(base64UrlDecodeBytes(evidence.token), pubJwk);
     const payload = JSON.parse(new TextDecoder().decode(verified.payload)) as PqcTimestampPayload;
+    const request = buildRfc3161TimeStampReq(expectedDigest, evidence.hash_alg);
+    const requestHash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(request)));
     const expectedHex = Array.from(expectedDigest, (b) => b.toString(16).padStart(2, '0')).join('');
     if (
       payload.schema !== 'sorane.timestamp.pqc.v1'
       || payload.tsa_did !== evidence.tsa_did
       || payload.gen_time !== evidence.gen_time
+      || evidence.rfc3161_req_b64u !== encodeBase64Url(request)
+      || payload.rfc3161_req_sha256 !== Array.from(requestHash, b => b.toString(16).padStart(2, '0')).join('')
+      || payload.policy_oid !== evidence.policy_oid
       || payload.hash_alg !== evidence.hash_alg
       || payload.message_imprint_hex !== expectedHex
     ) {
@@ -537,6 +558,8 @@ export async function verifyPqcTimestampToken(
 export async function attachPqcTimestampToReceipt<TSubject extends object>(
   vc: DeliveryReceiptCredential<TSubject>,
   tsaParams: {
+    issuerPrivateJwk: Parameters<typeof issueDeliveryReceiptCredential>[0]['issuerPrivateJwk'];
+    issuerPublicJwk: Parameters<typeof issueDeliveryReceiptCredential>[0]['issuerPublicJwk'];
     hashAlg?: 'sha-256' | 'sha-384';
     tsaPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
     tsaPublicJwk: P256PublicJwk | DeliveryPublicJwk;
@@ -544,6 +567,9 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
     policyOid?: string;
   },
 ): Promise<DeliveryReceiptCredential<TSubject>> {
+  const issuer = didJwkFromPublicJwk(tsaParams.issuerPublicJwk);
+  const original = await verifyDeliveryReceiptCredential(vc, issuer);
+  if (!original.valid) throw new Error('Expected a valid receipt from the signing issuer');
   const hashAlg = tsaParams.hashAlg ?? 'sha-384';
   const digest = await computeReceiptCanonicalDigest(vc, hashAlg);
   const pqcTimestamp = await issuePqcTimestampToken({
@@ -554,13 +580,16 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
     genTimeIso: tsaParams.genTimeIso,
     policyOid: tsaParams.policyOid,
   });
-  return {
-    ...vc,
-    evidence: {
-      ...(vc.evidence ?? {}),
-      pqc_timestamp: pqcTimestamp,
-    },
-  };
+  const result = await issueDeliveryReceiptCredential({
+    subject: vc.credentialSubject, receiptType: original.receiptType,
+    issuerPrivateJwk: tsaParams.issuerPrivateJwk, issuerPublicJwk: tsaParams.issuerPublicJwk,
+    issuedAtMs: Date.parse(vc.validFrom), evidence: { ...vc.evidence, pqc_timestamp: pqcTimestamp },
+  });
+  if (!(await verifyDeliveryReceiptCredential(result, issuer)).valid
+      || !(await verifyReceiptTimestampEvidence(result, pqcTimestamp.tsa_did)).valid) {
+    throw new Error('Failed to bind timestamp to receipt');
+  }
+  return result;
 }
 
 export async function verifyReceiptTimestampEvidence(
@@ -570,6 +599,9 @@ export async function verifyReceiptTimestampEvidence(
   const ts = vc.evidence?.pqc_timestamp;
   if (!ts) {
     return { valid: false, tsaDid: '', genTime: '', reason: 'missing_pqc_timestamp' };
+  }
+  if ((ts.hash_alg !== 'sha-256' && ts.hash_alg !== 'sha-384') || !(await verifyDeliveryReceiptCredential(vc)).valid) {
+    return { valid: false, tsaDid: '', genTime: '', reason: 'invalid_timestamp_receipt' };
   }
   const digest = await computeReceiptCanonicalDigest(vc, ts.hash_alg);
   return verifyPqcTimestampToken(ts, digest, expectedTsaDid);

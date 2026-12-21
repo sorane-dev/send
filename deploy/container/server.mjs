@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createMemoryCryptoAuditCollector } from '../../worker/crypto-audit.js';
 import { deliveryApiRateLimitScope } from '../../worker/api-rate-limit.js';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import {
@@ -76,6 +77,7 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
       subject TEXT PRIMARY KEY,
       record_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS oidc_signals (issuer TEXT, sub TEXT, issued_at INTEGER NOT NULL, disabled INTEGER NOT NULL, PRIMARY KEY(issuer, sub));
     CREATE TABLE IF NOT EXISTS delivery_aliases (
       alias_key TEXT PRIMARY KEY,
       record_json TEXT NOT NULL
@@ -174,6 +176,17 @@ export function createSqliteDeliveryRelayStore(dbPathOrConn) {
     async getAccountBinding(subject) {
       const row = stmtGetAccount.get(subject);
       return row ? JSON.parse(String(row.record_json)) : null;
+    },
+    oidcAccountSignals: {
+      async getOidcAccountSignal(issuer, sub) {
+        const row = db.prepare('SELECT issued_at, disabled FROM oidc_signals WHERE issuer=? AND sub=?').get(issuer, sub);
+        return row && { issuedAt: row.issued_at, disabled: Boolean(row.disabled) };
+      },
+      async recordOidcAccountSignal(issuer, sub, next) {
+        db.prepare(`INSERT INTO oidc_signals VALUES (?, ?, ?, ?)
+          ON CONFLICT(issuer, sub) DO UPDATE SET issued_at=excluded.issued_at, disabled=excluded.disabled
+          WHERE (excluded.issued_at,excluded.disabled) > (issued_at,disabled)`).run(issuer, sub, next.issuedAt, Number(next.disabled));
+      },
     },
     async bindAlias(record, previous) {
       db.exec('BEGIN IMMEDIATE');
@@ -1188,7 +1201,7 @@ export function startContainerServer(options = {}) {
     sessionStore = bundle.sessionStore;
     tenantJwtReplayCache = bundle.tenantJwtReplayCache;
     rateLimiter = bundle.rateLimiter;
-    getRelaySigningKey = () => bundle.getOrCreateSigningKey();
+    getRelaySigningKey = (alg) => bundle.getOrCreateSigningKey(alg);
 
     runStorageMaintenance = async (customStorage) => {
       if (!customStorage) return { processed: 0 };
@@ -1253,11 +1266,11 @@ export function startContainerServer(options = {}) {
     const insertSysKey = sharedDb.prepare('INSERT OR IGNORE INTO delivery_sys_keys (name, value_json) VALUES (?, ?)');
 
     let cachedKey;
-    getRelaySigningKey = () => {
+    getRelaySigningKey = (alg) => {
       cachedKey ??= (async () => {
         const row = getSysKey.get('receipt-signing-key');
         if (row) return JSON.parse(String(row.value_json));
-        const generated = await generateRelaySigningKey();
+        const generated = await generateRelaySigningKey(alg);
         insertSysKey.run('receipt-signing-key', JSON.stringify(generated));
         const stored = getSysKey.get('receipt-signing-key');
         return stored ? JSON.parse(String(stored.value_json)) : generated;
@@ -1329,6 +1342,7 @@ export function startContainerServer(options = {}) {
   }
 
   const relayOptions = {
+    auditCollector: createMemoryCryptoAuditCollector(),
     ...deliveryRelayOptionsFromEnv(env, {
       storageRecords,
       blobStore,

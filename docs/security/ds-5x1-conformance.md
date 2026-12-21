@@ -1,6 +1,6 @@
 # DS-5x1 適合表（暗号アジリティ及び耐量子計算機暗号への移行に関するガイドライン準拠評価）
 
-> **ステータス**: Priority A & B Implemented Assessment（2026-12-19 反映版）
+> **ステータス**: 実装の自己評価（2026-12-21 更新）
 > **対象規範**: デジタル社会推進標準ガイドライン案「DS-5x1 暗号アジリティ及び耐量子計算機暗号への移行に関するガイドライン」（第 4.1 節 / 第 4.2 節） / DS-5x2「暗号アジリティ実践ガイドブック」（第 7.5 節・第 11.4.4 節）
 > **関連ドキュメント**: [PQC 対応 組織間ファイル交換ロードマップ & 実証ステータス](../design/pqc-inter-org-roadmap.md) / [チェックイン済み CBOM](cbom.cdx.json) / [SLSA / SBOM / CBOM ガイド](slsa-sbom-cbom-ja.md) / [ガバクラ PQC TLS 配備・診断ガイド](../operations/govcloud-pqc-tls-deployment.md)
 
@@ -16,7 +16,7 @@
 
 | 要件 ID | 区分 | 要件の要旨 | 判定 | 根拠・実装箇所 |
 | :--- | :---: | :--- | :---: | :--- |
-| `CA-GOV-04` | 推奨 | 指標を用いた四半期ごとの進捗報告 | 適合 | ゼロ知識暗号監査（[`worker/crypto-audit.ts`](../../worker/crypto-audit.ts), [`crates/send-relay-core/src/audit.rs`](../../crates/send-relay-core/src/audit.rs)）、`GET /api/delivery/v1/admin/crypto-posture`（JSON / JSONL）、および既存の `/internal/admin/crypto-readiness` により稼働時 PQC/古典比率を機械出力可能。 |
+| `CA-GOV-04` | 推奨 | 指標を用いた四半期ごとの進捗報告 | 一部適合 | ゼロ知識暗号監査（[`worker/crypto-audit.ts`](../../worker/crypto-audit.ts), [`crates/send-relay-core/src/audit.rs`](../../crates/send-relay-core/src/audit.rs)）、`GET /api/delivery/v1/admin/crypto-posture`（JSON / JSONL）、および既存の `/internal/admin/crypto-readiness` により稼働時 PQC/古典比率を機械出力可能。 |
 | `CA-INV-01`〜`05` | 必須/推奨 | CycloneDX 1.6 CBOM・必須 7 項目・ライブ照合・CI 検査 | 適合 | [`scripts/generate-bom.mjs`](../../scripts/generate-bom.mjs) と [`cbom.cdx.json`](cbom.cdx.json) にて `CA-INV-02 (1)〜(7)` 全項目を付与し、[`scripts/check-cbom-acceptance.mjs`](../../scripts/check-cbom-acceptance.mjs)（`npm run cbom:accept`）および [`scripts/check-live-crypto-audit.mjs`](../../scripts/check-live-crypto-audit.mjs)（`npm run audit:reconcile`）でオフライン検証・監査ログ突合・`npm run bom:check` によるゼロドリフト強制を実装。 |
 | `CA-ALG-01`〜`05` | 必須 | PQC 選定・384bit 移行対応・4 状態管理・例外分離・ハイブリッド排他 | 適合 | `ML-KEM-1024`, `X-Wing`, `ML-DSA-65/87`, `SHA-384/512`, `AES-256-GCM` 等を TS/Rust で実装し、`experimental` 既定禁止を [`protocol/ds5x1-profile.ts`](../../protocol/ds5x1-profile.ts) / [`crates/send-crypto/src/ds5x1_profile.rs`](../../crates/send-crypto/src/ds5x1_profile.rs) / [`protocol/crypto-agility.ts`](../../protocol/crypto-agility.ts) に実装。TS・Rust 同一出力の NIST ACVP ベクトル検証（[`test/acvp-pqc-vectors.test.mjs`](../../test/acvp-pqc-vectors.test.mjs), [`crates/send-crypto/tests/acvp_pqc_vectors.rs`](../../crates/send-crypto/tests/acvp_pqc_vectors.rs)）を整備。 |
 | `CA-DES-01`〜`05` | 必須/推奨 | 外部プロファイル無改修切替・フォールバック禁止・PQC ヘッダー/セッション対策 | 適合 | [`crypto-profile-gov-pqc-2027.json`](../schemas/crypto-profile-gov-pqc-2027.json) + `AgilityPolicy` 接続により再ビルドなしで厳格化可能。`POST /api/delivery/v1/auth/session` および `MAX_CHALLENGE_DID_CHARS = 8192`（TS/Rust）により `ML-DSA-87` 認証を通過。 |
@@ -24,10 +24,43 @@
 | `CA-PRC-01`〜`06` | 必須/推奨 | 調達仕様適合検証（DS-5x2 11.4.4）・CBOM 納品・SLSA 来歴 | 適合（基準提供） | DS-5x2 §11.4.4 の蓄積型 E2EE 要件 `BB-01`〜`BB-08` を HTTP 黒箱検証する [`scripts/check-conformance-blackbox.mjs`](../../scripts/check-conformance-blackbox.mjs)（`npm run conformance:blackbox`）を実装。 |
 | `CA-COM-01`〜`06` | 必須/推奨 | TLS 1.3 + `X25519MLKEM768`・排他ラップ・版巻き戻し防止 | 適合 | 署名付き Manifest + `409 stale_manifest_seq` + PQC 排他ラップに加え、配備テンプレート [`deploy/govcloud/nginx-pqc-tls.conf`](../../deploy/govcloud/nginx-pqc-tls.conf) で TLS 1.3 限定・`X25519MLKEM768` を規定。 |
 | `CA-KEY-02`, `04`, `05`, `07` | 必須/推奨 | 新旧両署名世代交代・PRF ラップ・PQC VC 受領証 | 適合 | `KeySuccessionCert`（`ES256 -> ML-DSA-65/87`）、WebAuthn PRF ラップ、および `ML-DSA-65/87` 送達受領証 VC を TS/Rust 双方で実装・相互検証済み。 |
-| `CA-KEY-08` | 任意 | 長期保存文書への PQC タイムスタンプ重畳 | 適合（参照実装） | [`protocol/delivery-receipt.ts`](../../protocol/delivery-receipt.ts) および [`crates/send-crypto/src/receipt.rs`](../../crates/send-crypto/src/receipt.rs) にて ASN.1 DER RFC 3161 `TimeStampReq` 生成と `ML-DSA` COSE タイムスタンプ証跡（`evidence.pqc_timestamp`）の発行・検証を実装。 |
+| `CA-KEY-08` | 任意 | 長期保存文書への PQC タイムスタンプ重畳 | 試作 | [`protocol/delivery-receipt.ts`](../../protocol/delivery-receipt.ts) および [`crates/send-crypto/src/receipt.rs`](../../crates/send-crypto/src/receipt.rs) にて ASN.1 DER RFC 3161 `TimeStampReq` 生成と `ML-DSA` COSE タイムスタンプ証跡（`evidence.pqc_timestamp`）の発行・検証を実装。[分離証跡 CLI](relay-parity-rollout.md) で RFC 3161 応答検証をローカル試験済み。外部 TSA での運用と PQC 署名対応は未確認。 |
 | `CA-IDN-01`, `02` | 必須/推奨 | 発行者鍵分離・短命トークン・外部 OIDC IdP PQC 移行 | 適合 / 一部適合 | リレー鍵・外部 Issuer 鍵・利用者鍵を分離済み。g-BizID `entry`/`member`/`prime` 権限境界を TS/Rust に実装し、外部 OIDC IdP（`RS256` / `ES256`）検証は [`crypto-profile-gov-pqc-2027.json`](../schemas/crypto-profile-gov-pqc-2027.json) の `external_idp_verify` 境界および第 3 節例外登録簿に隔離。 |
 
 ---
+
+### 2.1 リレーの適合試験と切替手順
+
+Node と Rust の起動時に `DELIVERY_AGILITY_POLICY=gov-pqc-2027` を指定できる。
+[政府向けプロファイル](../schemas/crypto-profile-gov-pqc-2027.json) は TS の定義と全項目を照合し、
+変換結果を [Rust が読み込むポリシー](../../crates/send-crypto/src/gov-pqc-2027.json) と照合する。
+同じ暗号ファミリーに異なる利用制限が混在する場合、変換を中止する。
+
+1. 切替前に対象環境の発行者 DID、署名鍵の保管先、受領証の検証に必要な旧公開鍵を確認する。
+   空のストアではこのプロファイルで ML-DSA-65 を生成する。既設鍵を自動交換する機能はない。
+   署名に使えない鍵が設定されている場合は Rust の起動が失敗し、TS の鍵を必要とする処理は 503 を返す。
+   事前に新しい鍵を用意し、信頼する発行者の更新手順と旧証跡の検証方法を確認する。
+2. 合成データと空の SQLite を使って次の試験を行う。
+
+```sh
+npm ci --ignore-scripts
+npm run build
+cargo build --locked -p send-relay-bin -p send-client
+node --test test/interop/relay-parity.mjs
+```
+
+3. [HTTP 試験](../../test/interop/relay-parity.mjs) は各リレーを名前指定と JSON 指定で起動し、
+   診断 5 項目、BB-01〜08、同一操作列に対する監査集計を確認する。
+   `doctor` は試験用の鍵と Manifest を作り、blob を保存・取得・削除するため、隔離した検証環境で実行する。
+   試験中にリレー自身が返す発行者 DID は整合性確認用であり、実配備では別途信頼する発行者を確認する。
+4. 本番切替前に既存の組織窓口を再確認し、実 IdP の署名方式と種別、権限の失効、旧鍵の検証、
+   バックアップ復元とロールバックを検証する。外部 IdP の直接登録では TS・Rust ともに RS256・ES256 を扱う。
+   [リレー更新と復旧の確認手順](relay-parity-rollout.md) を参照。
+
+監査集計は Node と Rust ではプロセス単位、Worker では isolate 単位の有界なメモリ記録である。
+照合対象は上記の操作列に限定する。拒否された古典署名も分母と古典署名の件数に含むため、
+`classical_ratio` をそのまま本番の古典署名発行率として扱わない。
+四半期報告には各インスタンスからの継続収集と保存期間の管理が必要になる。
 
 ## 3. 例外資産登録簿（DS-5x1 第 4.2 節様式の見本）
 

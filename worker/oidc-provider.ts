@@ -11,7 +11,13 @@ export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
 export type GbizAccountType = 'prime' | 'member' | 'entry';
 
 export function extractGbizAccountType(claims: Record<string, unknown>): GbizAccountType | undefined {
-  const raw = claims.gbizid_account_type ?? claims.account_type;
+  const primary = parseGbizRole(claims.gbizid_account_type);
+  const secondary = parseGbizRole(claims.account_type);
+  if ('gbizid_account_type' in claims && 'account_type' in claims && primary !== secondary) return undefined;
+  return primary ?? secondary;
+}
+
+function parseGbizRole(raw: unknown): GbizAccountType | undefined {
   if (typeof raw !== 'string') return undefined;
   const norm = raw.trim().toLowerCase();
   if (norm === 'prime' || norm === 'プライム') return 'prime';
@@ -121,11 +127,12 @@ export async function verifyJwtSignature(
   }
 
   const candidates = jwks.keys.filter((k) => {
-    if (header.kid && k.kid && k.kid !== header.kid) return false;
+    if ((header.kid && k.kid !== header.kid) || (k.use !== undefined && k.use !== 'sig')
+      || (k.alg !== undefined && k.alg !== alg)) return false;
     if (alg === 'RS256') return k.kty === 'RSA';
     return k.kty === 'EC' && k.crv === 'P-256';
   });
-  if (candidates.length === 0) {
+  if (candidates.length === 0 || (!header.kid && candidates.length !== 1)) {
     throw new Error(`No matching JWKS key found for kid=${header.kid ?? 'none'} alg=${alg}`);
   }
 
@@ -191,8 +198,8 @@ export async function verifyOidcIdToken(
   if (acceptedIssuers.length === 0) {
     throw new Error(`Missing acceptedIssuers for OIDC provider: ${options.provider}`);
   }
-  if (options.codeFlow && (header.alg !== options.codeFlow.signingAlgorithm || header.crit !== undefined
-    || (header.kid !== undefined && (typeof header.kid !== 'string' || !header.kid)))) {
+  if ((options.codeFlow && header.alg !== options.codeFlow.signingAlgorithm) || header.crit !== undefined || 'b64' in header
+    || (header.kid !== undefined && (typeof header.kid !== 'string' || !header.kid))) {
     throw new Error('OIDC ID Token has an invalid JWS header');
   }
   const iss = typeof claims.iss === 'string' ? claims.iss : '';
@@ -210,10 +217,10 @@ export async function verifyOidcIdToken(
   }
 
   const exp = claims.exp;
-  if (typeof exp !== 'number' || !Number.isSafeInteger(exp) || exp <= nowSec - 60) {
+  if (typeof exp !== 'number' || !Number.isSafeInteger(exp) || exp <= nowSec) {
     throw new Error('OIDC ID Token has expired');
   }
-  if (typeof claims.nbf === 'number' && claims.nbf > nowSec + 60) {
+  if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || !Number.isSafeInteger(claims.nbf) || claims.nbf < 0 || claims.nbf > nowSec + 60)) {
     throw new Error('OIDC ID Token not yet valid');
   }
   if (options.expectedNonce && claims.nonce !== options.expectedNonce) {

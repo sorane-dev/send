@@ -79,7 +79,11 @@ test('CA-KEY-08 RFC 3161 DER TimeStampReq & ML-DSA PQC timestamp evidence verify
   const wrongTsa = await verifyReceiptTimestampEvidence(vcWithTs, didJwkFromPublicJwk(issuer.publicJwk));
   assert.equal(wrongTsa.valid, false);
 
-  // Helper attachPqcTimestampToReceipt updates timestamp metadata for unsigned/re-signed workflows
+  for (const change of [{ policy_oid: '1.2.3' }, { rfc3161_req_b64u: 'invalid' }, { hash_alg: 'unknown' }]) {
+    assert.equal((await verifyPqcTimestampToken({ ...tsEvidence, ...change }, digest, tsa.did)).valid, false);
+  }
+  await assert.rejects(computeReceiptCanonicalDigest(vcWithTs, 'unknown'));
+  // Attaching evidence must preserve both proofs.
   const baseVc = await issueDeliveryReceiptCredential({
     receiptType: 'SubmissionReceiptCredential',
     subject,
@@ -88,11 +92,13 @@ test('CA-KEY-08 RFC 3161 DER TimeStampReq & ML-DSA PQC timestamp evidence verify
     issuedAtMs: 1770000000000,
   });
   const attached = await attachPqcTimestampToReceipt(baseVc, {
+    issuerPrivateJwk: issuer.privateJwk, issuerPublicJwk: issuer.publicJwk,
     hashAlg: 'sha-256',
     tsaPrivateJwk: tsa.privateJwk,
     tsaPublicJwk: tsa.publicJwk,
     genTimeIso: '2026-12-19T00:00:02.000Z',
   });
+  assert.equal((await verifyDeliveryReceiptCredential(attached, issuer.did)).valid, true);
   assert.equal((await verifyReceiptTimestampEvidence(attached, tsa.did)).valid, true);
 });
 

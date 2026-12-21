@@ -1,0 +1,20 @@
+{
+  "schema": "sorane.delivery.wellknown.v1",
+  "did": "did:jwk:eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImRmWHFpWFVlSFY1bmxnRGRpNmUzYXBaOFpvbTR3SDJlN3JJTUpmQ2pPeXciLCJ5IjoicFV4U0FmTzMycjBoZDJpX185Nng4NFRKb3MxWkdGcVN4R3NVRGlDcFh5TSJ9",
+  "key_hash": "69a119d7f0dab6e48eaeabab6697285a846776120245cdc185b35889b0e2001c",
+  "relays": [
+    {
+      "priority": 1,
+      "url": "https://relay.example.go.jp/api/delivery/v1",
+      "provider": "govcloud"
+    }
+  ],
+  "departments": [
+    {
+      "department": "pqc-office",
+      "display_name": "PQC移行推進室",
+      "key_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "proof": "0oRYu6IBJgRYtWRpZDpqd2s6ZXlKamNuWWlPaUpRTFRJMU5pSXNJbXQwZVNJNklrVkRJaXdpZUNJNkltUm1XSEZwV0ZWbFNGWTFibXhuUkdScE5tVXpZWEJhT0ZwdmJUUjNTREpsTjNKSlRVcG1RMnBQZVhjaUxDSjVJam9pY0ZWNFUwRm1Uek15Y2pCb1pESnBYMTg1Tm5nNE5GUktiM014V2tkR2NWTjRSM05WUkdsRGNGaDVUU0o5I3Jvb3SgWQIyeyJzY2hlbWEiOiJzb3JhbmUuZGVsaXZlcnkud2VsbGtub3duLnYxIiwiZGlkIjoiZGlkOmp3azpleUpqY25ZaU9pSlFMVEkxTmlJc0ltdDBlU0k2SWtWRElpd2llQ0k2SW1SbVdIRnBXRlZsU0ZZMWJteG5SR1JwTm1VellYQmFPRnB2YlRSM1NESmxOM0pKVFVwbVEycFBlWGNpTENKNUlqb2ljRlY0VTBGbVR6TXljakJvWkRKcFgxODVObmc0TkZSS2IzTXhXa2RHY1ZONFIzTlZSR2xEY0ZoNVRTSjkiLCJrZXlfaGFzaCI6IjY5YTExOWQ3ZjBkYWI2ZTQ4ZWFlYWJhYjY2OTcyODVhODQ2Nzc2MTIwMjQ1Y2RjMTg1YjM1ODg5YjBlMjAwMWMiLCJyZWxheXMiOlt7InByaW9yaXR5IjoxLCJ1cmwiOiJodHRwczovL3JlbGF5LmV4YW1wbGUuZ28uanAvYXBpL2RlbGl2ZXJ5L3YxIiwicHJvdmlkZXIiOiJnb3ZjbG91ZCJ9XSwiZGVwYXJ0bWVudHMiOlt7ImRlcGFydG1lbnQiOiJwcWMtb2ZmaWNlIiwiZGlzcGxheV9uYW1lIjoiUFFD56e76KGM5o6o6YCy5a6kIiwia2V5X2hhc2giOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIn1dfVhAmqLwmyRCju8ZFXmK8mV8mwb9DUrYxta3Keocwum6YpN8uDAIu94hZFjYY1VLtczCaANecyPYY6coWjoiwoXXUQ"
+}

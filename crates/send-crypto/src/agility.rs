@@ -193,6 +193,7 @@ impl AgilityPolicy {
         }
         match trimmed.to_ascii_lowercase().as_str() {
             "default" => return Ok(Self::default()),
+            "gov-pqc-2027" => return Self::parse(include_str!("gov-pqc-2027.json")),
             "cnsa-2.0" | "cnsa2" => return Ok(Self::cnsa2_strict()),
             "es256-verify-only" => return Ok(Self::es256_verify_only_fire_drill()),
             "sha2-kill-switch" => {

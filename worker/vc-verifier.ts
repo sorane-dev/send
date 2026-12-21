@@ -734,7 +734,8 @@ export async function verifyAliasVcAttestation(input: {
   }
 
   if (input.aliasKey.startsWith('corp:jp:')) {
-    const expectedCorp = input.aliasKey.slice('corp:jp:'.length);
+    const [expectedCorp, department] = input.aliasKey.slice('corp:jp:'.length).split('#');
+    if (department && claims.alias_key !== input.aliasKey) throw new Error('VC must bind the exact department alias');
     const rawCorp = claims.corporate_number
       ?? claims.company_number
       ?? claims.corp_id
@@ -744,7 +745,7 @@ export async function verifyAliasVcAttestation(input: {
       if (normalizedCorp !== expectedCorp) {
         throw new Error(`VC corporate_number mismatch: expected ${expectedCorp}, got ${normalizedCorp}`);
       }
-    } else if (claims.alias_key !== input.aliasKey) {
+    } else if (rawCorp != null || claims.alias_key !== input.aliasKey) {
       throw new Error('VC missing corporate_number claim for corp:jp alias');
     }
   } else if (input.aliasKey.startsWith('google:hd:')) {

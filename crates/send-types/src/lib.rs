@@ -698,12 +698,27 @@ pub struct KeySuccessionCert {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct OrganizationDepartmentEndpoint {
+    pub department: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub key_hash: KeyHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did: Option<DidJwk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayEndpoint>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WellKnownSendDescriptor {
     pub schema: String,
     pub did: DidJwk,
     pub key_hash: KeyHash,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub departments: Vec<OrganizationDepartmentEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
 }
@@ -742,6 +757,7 @@ pub enum ReceiptLevel {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeliveryReceiptCredential {
     #[serde(rename = "@context")]
     pub context: Vec<String>,
@@ -752,9 +768,20 @@ pub struct DeliveryReceiptCredential {
     pub valid_from: String,
     #[serde(rename = "credentialSubject")]
     pub credential_subject: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "receipt_evidence"
+    )]
     pub evidence: Option<serde_json::Value>,
     pub proof: ReceiptProof,
+}
+
+// Preserve explicit null so verification rejects it instead of treating it as absent.
+fn receipt_evidence<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
@@ -785,6 +812,9 @@ pub struct AliasAttestation {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct AliasBindingRecord {
+    /// Storage only. Never include the issuer-local identifier in public alias responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_subject: Option<String>,
     pub alias_key: String,
     pub did: DidJwk,
     pub key_hash: KeyHash,

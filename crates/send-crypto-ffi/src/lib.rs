@@ -1630,12 +1630,20 @@ mod tests {
         // Delivery receipt issue + verify + tamper rejection
         let receipt_json = issue_delivery_receipt(
             &alice_json,
-            "DeliverySubmissionReceipt",
+            "SubmissionReceiptCredential",
             r#"{"envelope_id":"env-1","status":"accepted"}"#,
             "2026-12-03T00:00:00Z",
         )
         .unwrap();
         verify_delivery_receipt(&receipt_json).unwrap();
+        let unsupported = issue_delivery_receipt(
+            &alice_json,
+            "DeliverySubmissionReceipt",
+            r#"{"envelope_id":"env-1"}"#,
+            "2026-12-03T00:00:00Z",
+        )
+        .unwrap();
+        assert!(verify_delivery_receipt(&unsupported).is_err());
         let tampered_receipt = receipt_json.replace("env-1", "env-2");
         assert!(verify_delivery_receipt(&tampered_receipt).is_err());
 
@@ -1647,6 +1655,7 @@ mod tests {
         };
         let desc = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.send.well-known.v1".into(),
                 did: alice.signing.did.clone(),
                 key_hash: bucket.parse().unwrap(),
@@ -1945,6 +1954,7 @@ mod tests {
         }];
         let wk = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.delivery.wellknown.v1".into(),
                 did: alice.signing.did.clone(),
                 key_hash: alice_kh,
