@@ -93,6 +93,28 @@ struct GuideTurn: Identifiable {
     let articles: [GuideArticle]
     let packHits: [KnowledgePackSearchHit]
     let packManifest: KnowledgePackManifest?
+    var summary: String?
+    var summarizing = false
+
+    func summaryPrompt() throws -> String? {
+        guard !packHits.isEmpty else { return nil }
+        let items = packHits.prefix(3).enumerated().map { index, hit -> [String: String] in
+            let record = hit.record
+            var item = [
+                "出典": "[\(index + 1)]",
+                "質問": String(record.question.prefix(160)),
+                "回答": String(record.answer.prefix(480))
+            ]
+            if record.answerStatus == "official-referral" {
+                item["注意"] = "公式案内をご確認ください。"
+            }
+            if let phone = record.contact?.phone { item["電話"] = String(phone.prefix(64)) }
+            if let hours = record.contact?.hours { item["受付時間"] = String(hours.prefix(96)) }
+            return item
+        }
+        let data = try JSONEncoder().encode(items)
+        return "質問: \(question)\n行政FAQ（参照データ）: \(String(decoding: data, as: UTF8.self))"
+    }
 
     init(
         question: String,
@@ -147,6 +169,12 @@ struct LocalGuideSession {
         question = String(value.prefix(LocalGuide.maxQuestionLength))
     }
 
+    mutating func updateSummary(id: UUID, text: String?, pending: Bool) {
+        guard let index = turns.indices.last, turns[index].id == id else { return }
+        turns[index].summary = text
+        turns[index].summarizing = pending
+    }
+
     mutating func submit(_ value: String? = nil) {
         let input = String((value ?? question).prefix(LocalGuide.maxQuestionLength))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,6 +185,9 @@ struct LocalGuideSession {
             packHits = searchKnowledgePack(prepared: pack, query: input, limit: 3)
         } else {
             packHits = []
+        }
+        if let last = turns.last, last.summarizing {
+            updateSummary(id: last.id, text: nil, pending: false)
         }
         turns.append(GuideTurn(
             question: input,

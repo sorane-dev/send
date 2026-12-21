@@ -111,7 +111,14 @@ class LocalGuideTest {
 
         val model = LocalGuideViewModel()
         model.installPack(prepared)
-        model.submit("児童手当 引っ越し")
+        model.submit("児童手当 引っ越し", markAiPending = true)
+        val id = model.turns.last().id
+        model.updateAiSummary(id, "転入先", pending = true)
+        assertTrue(model.turns.last().aiSummaryPending)
+        assertEquals("転入先", model.turns.last().aiSummary)
+        model.updateAiSummary(id, null)
+        assertTrue(!model.turns.last().aiSummaryPending)
+        assertEquals(null, model.turns.last().aiSummary)
         assertEquals("A-b-26", model.turns.last().packHits.first().record.id)
 
         model.selectScope(GuideScope.SEND_GUIDE)

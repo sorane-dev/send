@@ -101,10 +101,18 @@ final class LocalGuideTests: XCTestCase {
         session.submit("児童手当 引っ越し")
         XCTAssertEqual(session.turns.last?.packHits.first?.record.id, "A-b-26")
 
+        let turn = session.turns.last!
+        XCTAssertTrue(try XCTUnwrap(turn.summaryPrompt()).contains("[1]"))
+        session.updateSummary(id: turn.id, text: "転入先", pending: true)
+        XCTAssertEqual(session.turns.last?.summary, "転入先")
         session.selectScope(.sendGuide)
         session.submit("児童手当 引っ越し")
         XCTAssertEqual(session.turns.last?.packHits.count, 0)
 
+        session.updateSummary(id: turn.id, text: "late", pending: false)
+        XCTAssertNil(session.turns.first?.summary)
+        XCTAssertNil(session.turns.last?.summary)
+        XCTAssertNil(try session.turns.last?.summaryPrompt())
         session.selectScope(.knowledgePack)
         session.submit("パスキー")
         XCTAssertEqual(session.turns.last?.articles.count, 0)

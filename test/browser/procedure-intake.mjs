@@ -1312,3 +1312,63 @@ test('offline: an existing account unlocks and the answer page keeps its base st
     await browser.close();
   }
 });
+
+test('Govbot shows local summary chunks above sources and discards interrupted text', async (t) => {
+  const { browser, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    const page = await enroll('試験 利用者', '/app/', mobile);
+    await page.evaluate(async () => {
+      const { saveKnowledgePack } = await import('./knowledge-pack-store.js');
+      await saveKnowledgePack({
+        packId: 'govbot-ja',
+        manifest: {
+          packId: 'govbot-ja', title: '行政FAQ', version: 'test', checkedAt: '2026-12-19',
+          source: { publisher: '総務省', workbookDate: '2026-12-18', role: 'distribution' },
+          counts: { total: 1, faq: 1, contact: 0 }, files: { records: { bytes: 1 }, index: { bytes: 1 } },
+        },
+        records: [{
+          id: 'A-b-26', kind: 'faq', topic: '子育て', question: '転居したときの児童手当は？',
+          answer: '転入先の市区町村で申請してください。', pageUrl: 'https://faq.sorane.dev/a-b-26.html',
+        }],
+        index: { postings: { '児童': [0, 7500], '手当': [0, 7500] } },
+      });
+      window.LanguageModel = {
+        availability: async () => 'available',
+        create: async (options) => ({
+          async promptStreaming(prompt) {
+            window.request = { options, prompt };
+            return new ReadableStream({ start(controller) {
+              window.stream = controller;
+              controller.enqueue('転入先');
+            } });
+          },
+        }),
+      };
+    });
+    await page.locator('#btn-guide-thread').press('Enter');
+    await page.locator('#ai-knowledge-scope').selectOption('knowledge-pack');
+    const answer = page.locator('#ai-messages .ai-message-content').last();
+    for (const fail of [false, true]) {
+      await page.locator('#ai-input').fill('児童手当');
+      await page.locator('#ai-input').press('Enter');
+      await page.waitForFunction(() => document.querySelector('#ai-messages .msg:last-child .ai-message-content')?.textContent === '転入先');
+      const { options, prompt } = await page.evaluate(() => window.request);
+      assert.deepEqual(options.expectedOutputs[0].languages, ['ja']);
+      assert.equal(options.initialPrompts.length, 1);
+      assert.match(options.initialPrompts[0].content, /要約/);
+      assert.match(prompt, /転入先の市区町村/);
+      await page.evaluate((fail) => {
+        if (fail) return window.stream.error(new Error('interrupted'));
+        window.stream.enqueue('で申請してください。[1]');
+        window.stream.close();
+      }, fail);
+      await page.waitForFunction(() => !document.querySelector('#btn-ai-send').disabled);
+      assert.equal(await answer.textContent(), fail
+        ? '要約を生成できませんでした。下の参照元で回答をご確認ください。' : '転入先で申請してください。[1]');
+      assert.match(await page.locator('.ai-ref-body').last().textContent(), /転入先の市区町村/);
+    }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});

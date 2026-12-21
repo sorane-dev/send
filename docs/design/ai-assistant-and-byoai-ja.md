@@ -9,10 +9,10 @@ soraneSend は同梱ガイドを使い、暗号化配信、ウォレット、代
 | クライアント | アプリ内ガイド | オプションの推論 |
 | --- | --- | --- |
 | [Web アプリ](../../site/app/app.js) | AI 画面から同梱ガイドと任意のオフライン行政 FAQ パック（`govbot-ja`）を検索できる。自動設定では、ブラウザーの `LanguageModel` API が利用可能なら端末内モデルを選び、それ以外の場合はローカル検索を使う。モデルの初回利用時はダウンロードが必要な場合がある。 | GitHub App と OAuth 交換先を設定し、GitHub Models を明示的に選択して利用する。 |
-| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | AI タブが同梱の記事と任意のオフライン行政 FAQ パック（`send-core` の [`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt)）を検索し、出典・窓口カード付きで表示する。 | ML Kit GenAI Prompt（AICore 対応端末）が利用可能な場合、パック検索結果を `<untrusted_knowledge_pack>` で隔離した参考要約を生成する。 |
-| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | AI タブが同梱の記事と任意のオフライン行政 FAQ パック（`SendKit` の [`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)）を検索し、出典・窓口カード付きで表示する。 | 現行実装は端末内の記事・パック検索。 |
+| [Android](../../sdk/android/app/src/main/kotlin/dev/sorane/send/app/LocalGuideTab.kt) | AI タブが同梱の記事と任意のオフライン行政 FAQ パック（`send-core` の [`KnowledgePack.kt`](../../sdk/android/send-core/src/main/kotlin/dev/sorane/send/KnowledgePack.kt)）を検索し、出典・窓口カード付きで表示する。 | ML Kit GenAI Prompt（AICore 対応端末）が利用可能な場合、パック検索結果から参考要約をストリーミング表示する。 |
+| [iOS](../../sdk/ios/SendApp/Sources/SendApp/LocalGuideTab.swift) | AI タブが同梱の記事と任意のオフライン行政 FAQ パック（`SendKit` の [`KnowledgePack.swift`](../../sdk/ios/SendKit/Sources/SendKit/KnowledgePack.swift)）を検索し、出典・窓口カード付きで表示する。 | iOS 26 以降で Apple Foundation Models が利用できる場合、行政 FAQ の参考要約を順次表示する。 |
 
-Web 版の [`AiProvider`](../../protocol/ai-assistant.ts) は、同梱ガイドの検索、ブラウザーの端末内モデル、GitHub Models に対応する。ネイティブのモデルプロバイダーと OpenAI 互換のカスタム接続先は設計上の拡張候補とする。
+Web 版の [`AiProvider`](../../protocol/ai-assistant.ts) は、同梱ガイドの検索、ブラウザーの端末内モデル、GitHub Models に対応する。OpenAI 互換のカスタム接続先は設計上の拡張候補とする。
 
 ## Web 版のコンテキストと同意
 
@@ -38,5 +38,7 @@ Web / Android / iOS 各クライアントは任意のオプトイン機能とし
 
 * **通信境界と検証**: ネットワーク通信はユーザーが「取得 / 更新」を押したときのマニフェスト・パック取得のみ。`records` / `index` ファイルは manifest と同一オリジンの相対パス・サイズ上限（16 MiB）・SHA-256 を検証し、両方成功した場合のみ保存を切り替える（モバイルは読み込み時にも SHA-256 を再検証）。質問と検索は 100% 端末内で完結する。
 * **Vault との分離**: Web はアカウント Vault（`sorane-send-vault`）とは別の IndexedDB（`sorane-send-knowledge-packs`）、Android は `filesDir/knowledge-packs/`、iOS は `Application Support/knowledge-packs/`（`isExcludedFromBackup = true`）に保存し、起動時には読み込まない。
-* **プロンプト隔離と出典表示**: パック由来の検索候補（最大 3 件・合計 2,400 文字目安）は `<untrusted_knowledge_pack>` ブロック内に `<` / `>` をエスケープした JSON として隔離し、信頼できない参照データとして扱う。回答の下部には `textContent` / DOM 生成のみで参照元カード（FAQ 原文展開・`official-referral` 注記・関連リンク・相談窓口の電話番号・配布元と確認日・利用条件）を表示する。
+* Web の Auto は準備済みのモデルを使う。初回ダウンロードが必要な場合は Browser Built-in AI を選択する。各端末でモデルが利用できない場合や要約に失敗した場合も、原文と出典から確認できる。生成に失敗した場合にクラウドへ自動転送することはない。
+* iOS は最大 3 件の質問・回答・注意事項・連絡先を JSON にして端末内モデルに渡す。生成中に次の質問をすると未完の要約を破棄する。
+* **Web のプロンプト隔離と出典表示**: パック由来の検索候補（最大 3 件・合計 2,400 文字目安）は `<untrusted_knowledge_pack>` ブロック内に `<` / `>` をエスケープした JSON として隔離し、信頼できない参照データとして扱う。回答の下部には `textContent` / DOM 生成のみで参照元カード（FAQ 原文展開・`official-referral` 注記・関連リンク・相談窓口の電話番号・配布元と確認日・利用条件）を表示する。
 * **検索対象切替**: 既存の soraneSend 操作ガイド（`SEND_HELP_CORPUS`）と行政 FAQ パックは分離管理し、UI で `すべて` / `soraneSend の使い方` / `行政FAQ（Govbot）` を切り替えられる。公開データのためパック参照自体は `L0_help` 扱いとし、`L1` / `L2` コンテキスト添付時の外部クラウド同意要件は維持する。
