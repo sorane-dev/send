@@ -14,6 +14,7 @@ import {
   DEFAULT_DELIVERY_TTL_MS,
   DELIVERY_INBOX_PAGE_SIZE,
   generateRelaySigningKey,
+  type RelaySigningAlg,
   type AccountBindingRecord,
   type AliasBindingRecord,
   type AuthSessionRecord,
@@ -415,7 +416,7 @@ export interface KvRelayBundle {
   sessionStore: AuthSessionStore;
   tenantJwtReplayCache: TenantJwtReplayCache;
   rateLimiter: RelayRateLimiter;
-  getOrCreateSigningKey(): Promise<RelaySigningKeyPair>;
+  getOrCreateSigningKey(alg?: RelaySigningAlg): Promise<RelaySigningKeyPair>;
 }
 
 /**
@@ -1510,14 +1511,14 @@ export function createKvRelayBundle(
   };
 
   let cachedSigningKey: Promise<RelaySigningKeyPair> | null = null;
-  const getOrCreateSigningKey = (): Promise<RelaySigningKeyPair> => {
+  const getOrCreateSigningKey = (alg?: RelaySigningAlg): Promise<RelaySigningKeyPair> => {
     cachedSigningKey ??= (async () => {
       const now = clock();
       const existing = await kv.get('sys#receipt_signing_key', '_', now);
       if (existing) {
         return JSON.parse(existing.value) as RelaySigningKeyPair;
       }
-      const generated = await generateRelaySigningKey();
+      const generated = await generateRelaySigningKey(alg);
       const created = await kv.putIfAbsent('sys#receipt_signing_key', '_', JSON.stringify(generated), now);
       if (created) return generated;
       const winner = await kv.get('sys#receipt_signing_key', '_', now);

@@ -264,6 +264,14 @@ export async function verifyDeliveryReceiptCredential(
   ) {
     return { valid: false, issuerDid: '', receiptType: 'SubmissionReceiptCredential', reason: 'unsupported_receipt_type' };
   }
+  const subject = vc.credentialSubject;
+  if (!subject || typeof subject !== 'object' || Array.isArray(subject)) {
+    return { valid: false, issuerDid: '', receiptType, reason: 'invalid_subject' };
+  }
+  if ('receipt_level' in subject && subject.receipt_level !== 'principal_confirmed'
+      && subject.receipt_level !== 'agent_intake' && subject.receipt_level !== 'agent_accepted') {
+    return { valid: false, issuerDid: '', receiptType, reason: 'invalid_receipt_level' };
+  }
   if (typeof vc.issuer !== 'string' || !vc.issuer.startsWith('did:jwk:')) {
     return { valid: false, issuerDid: '', receiptType, reason: 'invalid_issuer_did' };
   }

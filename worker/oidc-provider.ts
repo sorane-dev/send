@@ -11,7 +11,13 @@ export type OidcProviderKind = 'google' | 'gbizid' | 'digital-auth' | 'oidc';
 export type GbizAccountType = 'prime' | 'member' | 'entry';
 
 export function extractGbizAccountType(claims: Record<string, unknown>): GbizAccountType | undefined {
-  const raw = claims.gbizid_account_type ?? claims.account_type;
+  const primary = parseGbizRole(claims.gbizid_account_type);
+  const secondary = parseGbizRole(claims.account_type);
+  if ('gbizid_account_type' in claims && 'account_type' in claims && primary !== secondary) return undefined;
+  return primary ?? secondary;
+}
+
+function parseGbizRole(raw: unknown): GbizAccountType | undefined {
   if (typeof raw !== 'string') return undefined;
   const norm = raw.trim().toLowerCase();
   if (norm === 'prime' || norm === 'プライム') return 'prime';

@@ -63,8 +63,13 @@ Configure this JSON as `DELIVERY_OIDC_ORGANIZATION_ALIAS_OWNERS`.
 }
 ```
 
-The organization claim must also match the alias. This rule applies to the
-TypeScript relay's direct ID Token binding. An existing binding continues
+The organization claim must also match the alias. Both relays check the owner or the configured AuthZEN decision for g-BizID
+corporate bindings. Rust applies this to `/accounts/bind-oidc` and rejects invalid
+authorization configuration at startup. A local parent grant covers departments.
+A delegated alias requires an affirmative PDP decision. Prime accounts can
+publish a corporate or departmental alias, members only a departmental alias.
+Entry accounts and missing, unknown or conflicting account types cannot publish
+a corporate alias. These checks do not reauthorize pre-existing entries. An existing binding continues
 resolving with its current evidence until it is updated, removed, or suspended.
 The relay retains the verified issuer-local subject internally for potential
 account lifecycle integration. Public resolution omits this internal field.

@@ -104,7 +104,13 @@ export async function runBlackboxConformance({
     if (res.status !== 400) {
       throw new Error(`Expected 400 for ES256 manifest under strict PQC, got ${res.status}`);
     }
-    return `status=${res.status}`;
+    const rejection = await res.json();
+    if (rejection.error !== 'invalid_manifest' || rejection.reason !== 'manifest_policy_denied') {
+      throw new Error('Wrong reason for manifest rejection');
+    }
+    const lookup = await fetchImpl(`${base}/manifests/${esKh}`);
+    if (lookup.status !== 404) throw new Error('Rejected manifest must remain absent');
+    return 'policy rejected, absent';
   });
 
   // BB-02 (CA-ALG-01, CA-COM-05): ML-DSA + X-Wing manifest PUT & GET round-trip
@@ -173,7 +179,30 @@ export async function runBlackboxConformance({
       body: JSON.stringify({ cert, new_manifest: newManifest }),
     });
     if (!res.ok) throw new Error(`Key succession failed: ${res.status}`);
-    return 'ES256 -> ML-DSA-65 ok';
+    const got = await fetchImpl(`${base}/manifests/${await keyHashFromDid(newMl.did)}`);
+    if (!got.ok || (await got.json()).proof !== newManifest.proof) throw new Error('Successor not stored');
+    // An old verification key is permitted for migration, but not as the new signing key.
+    const retired = await generateSigningKeyPair('ES256');
+    const reverse = await createKeySuccessionCert({
+      oldPrivateJwk: newMl.privateJwk, oldPublicJwk: newMl.publicJwk,
+      newPrivateJwk: retired.privateJwk, newPublicJwk: retired.publicJwk, issuedAt: nowSec,
+    });
+    const retiredManifest = await createSignedManifest({
+      rootPrivateJwk: retired.privateJwk, rootPublicJwk: retired.publicJwk,
+      seq: 3, now: nowSec, ttlSeconds: 3600,
+      relays: newManifest.relays, encryptionKeys: [{ id: '#enc-1', alg: 'X-Wing', publicKeyJwk: aliceEnc.publicJwk }],
+    });
+    const current = `${base}/manifests/${await keyHashFromDid(newMl.did)}`;
+    const denied = await fetchImpl(`${current}/succeed`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cert: reverse, new_manifest: retiredManifest }),
+    });
+    const after = await fetchImpl(current);
+    const unused = await fetchImpl(`${base}/manifests/${await keyHashFromDid(retired.did)}`);
+    if (denied.status !== 400 || unused.status !== 404 || !after.ok || (await after.json()).proof !== newManifest.proof) {
+      throw new Error('Disallowed succession must leave both manifests unchanged');
+    }
+    return 'ES256 -> ML-DSA-65 ok, verify-only successor rejected';
   });
 
   // BB-05 (CA-DES-05): Auth challenge rejects forgery & supports ML-DSA /auth/session
@@ -252,8 +281,13 @@ export async function runBlackboxConformance({
     if (!json.submission_receipt) {
       throw new Error('Expected SubmissionReceiptCredential in response');
     }
-    const vcVer = await verifyDeliveryReceiptCredential(json.submission_receipt);
-    if (!vcVer.valid) {
+    const issuerRes = await fetchImpl(`${base}/receipt-issuer`);
+    const issuer = (await issuerRes.json()).issuer;
+    if (!issuerRes.ok || !issuer) throw new Error('Missing relay issuer');
+    const vcVer = await verifyDeliveryReceiptCredential(json.submission_receipt, issuer);
+    const subject = json.submission_receipt.credentialSubject;
+    if (!vcVer.valid || vcVer.receiptType !== 'SubmissionReceiptCredential'
+        || subject.envelope_id !== sealed.envelopeId || subject.recipient_bucket !== bobKh) {
       throw new Error('SubmissionReceiptCredential verification failed');
     }
     return 'receipt VC verified';

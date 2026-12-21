@@ -7,6 +7,7 @@ import (
 	"compress/flate"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -582,6 +583,34 @@ func TestManifestProfileESubmissionPolicyCanonicalParity(t *testing.T) {
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("canonical manifest missing %s: %s", want, s)
+		}
+	}
+}
+
+func TestSharedReceiptVerificationContract(t *testing.T) {
+	raw, err := os.ReadFile("../../../test/fixtures/receipt-verification.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Type    string
+		Subject map[string]any
+		Valid   bool
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	issuer, err := send.GenerateES256SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		vc, err := send.IssueReceiptCredential(c.Type, c.Subject, issuer, "2026-12-02T00:00:00Z", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := send.VerifyReceiptCredential(vc, issuer.DID); (err == nil) != c.Valid {
+			t.Fatalf("unexpected verification for %v: %v", c, err)
 		}
 	}
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+import { createMemoryCryptoAuditCollector } from './crypto-audit';
 import { DurableObject } from 'cloudflare:workers';
 import { ONLINE_FORMS_PER_PUBLISHER, type OnlineFormStore, type PublishedOnlineForm } from './online-forms';
 import { deliveryApiRateLimitScope } from './api-rate-limit';
@@ -14,6 +15,7 @@ import {
   verifyKeyChallenge,
   STREAM_AUTH_TTL_MS,
   generateRelaySigningKey,
+  type RelaySigningAlg,
   type RelaySigningKeyPair,
   deliveryRelayOptionsFromEnv,
   verifyChallengeCredentials,
@@ -54,6 +56,9 @@ import {
   type SuspensionRecord,
 } from './compliance';
 
+// Bounded per-isolate telemetry. This is not a fleet-wide persistent log.
+const localCryptoAudit = createMemoryCryptoAuditCollector();
+
 interface WebSocketAuthorization {
   authenticated: true;
   bucket: string;
@@ -68,8 +73,8 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
   private initialized = false;
   private signingKey?: Promise<RelaySigningKeyPair>;
 
-  getReceiptSigningKey(): Promise<RelaySigningKeyPair> {
-    return this.signingKey ??= this.loadReceiptSigningKey().catch((error) => {
+  getReceiptSigningKey(alg?: RelaySigningAlg): Promise<RelaySigningKeyPair> {
+    return this.signingKey ??= this.loadReceiptSigningKey(alg).catch((error) => {
       this.signingKey = undefined;
       throw error;
     });
@@ -85,10 +90,10 @@ export class DeliveryRelay extends DurableObject<CloudflareEnv> {
     }
   }
 
-  private async loadReceiptSigningKey(): Promise<RelaySigningKeyPair> {
+  private async loadReceiptSigningKey(alg?: RelaySigningAlg): Promise<RelaySigningKeyPair> {
     const existing = await this.ctx.storage.get<RelaySigningKeyPair>('receipt-signing-key');
     if (existing) return existing;
-    const generated = await generateRelaySigningKey();
+    const generated = await generateRelaySigningKey(alg);
     await this.ctx.storage.put('receipt-signing-key', generated);
     return generated;
   }
@@ -1897,9 +1902,9 @@ export default {
       sessionStore: createDurableSessionStore(env.DELIVERY_RELAY),
       tenantJwtReplayCache: createDurableTenantJwtReplayCache(env.DELIVERY_RELAY),
       complianceStore: createDurableComplianceStore(env.DELIVERY_RELAY),
-      getRelaySigningKey: () => env.DELIVERY_RELAY
+      getRelaySigningKey: (alg) => env.DELIVERY_RELAY
         .get(env.DELIVERY_RELAY.idFromName('receipt-signer'))
-        .getReceiptSigningKey(),
+        .getReceiptSigningKey(alg),
       onWebSocketUpgrade: (req, auth) => {
         const headers = new Headers(req.headers);
         headers.delete('x-ws-auth');
@@ -1913,6 +1918,7 @@ export default {
       },
     });
     // Only attest to connection details supplied by the Cloudflare edge.
+    options.auditCollector = localCryptoAudit;
     options.trustProxy = false;
     if (options.accessLogPublicJwk || options.accessLogEncKey) {
       options.peerIp = request.headers.get('CF-Connecting-IP') ?? undefined;

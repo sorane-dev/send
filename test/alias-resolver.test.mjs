@@ -257,6 +257,7 @@ test('Relay API /api/delivery/v1/aliases/* enforces trust levels, blind alias au
       iss: 'https://gbizid.go.jp',
       nonce,
       sub: 'gbiz-8000012010038',
+      gbizid_account_type: 'prime',
       corporate_number: '8000012010038',
       aud: 'sorane-delivery',
       name: 'デジタル庁',

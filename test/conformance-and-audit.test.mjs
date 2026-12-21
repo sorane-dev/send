@@ -119,3 +119,19 @@ test('Zero-knowledge crypto audit endpoint (/admin/crypto-posture) & CBOM reconc
   assert.equal(recUnknown.passed, false);
   assert.deepEqual(recUnknown.uninventoriedAlgs, ['UNLISTED-999']);
 });
+
+test('gov-pqc-2027 keeps existing issuer keys intact and refuses signing with verify-only keys', async () => {
+  const { generateRelaySigningKey } = await import('../worker/delivery-relay.js');
+  const existing = await generateRelaySigningKey('ES256');
+  const options = deliveryRelayOptionsFromEnv({ DELIVERY_AGILITY_POLICY: 'gov-pqc-2027' }, {
+    getRelaySigningKey: async (alg) => {
+      assert.equal(alg, 'ML-DSA-65');
+      return existing;
+    },
+  });
+  const response = await dispatchDeliveryRelay(
+    new Request('https://relay.example.jp/api/delivery/v1/receipt-issuer'),
+    createMemoryDeliveryRelayStore(), options);
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error, 'relay_signing_key_policy_denied');
+});

@@ -30,8 +30,15 @@ function removeProp(comp, name) {
 test('DS-5x1 external profile schema loads cleanly and bridges to AgilityPolicy', () => {
   const schemaJson = readFileSync('docs/schemas/crypto-profile-gov-pqc-2027.json', 'utf8');
   const parsed = parseDs5x1CryptoProfileJson(schemaJson);
-  assert.equal(parsed.profile, GOV_PQC_2027_PROFILE.profile);
+  assert.deepEqual(parsed, GOV_PQC_2027_PROFILE);
   const policy = toAgilityPolicy(parsed);
+  assert.deepEqual(policy, JSON.parse(readFileSync('crates/send-crypto/src/gov-pqc-2027.json', 'utf8')));
+  const mixed = { ...parsed.algorithm_states, 'ML-DSA-87': 'verify-only' };
+  for (const entries of [Object.entries(mixed), Object.entries(mixed).reverse()]) {
+    assert.throws(() => toAgilityPolicy({
+      ...parsed, signing_algorithms: ['ML-DSA-65'], algorithm_states: Object.fromEntries(entries),
+    }), /incompatible states/);
+  }
   assert.equal(policy.families.mlDsa, 'preferred');
   assert.equal(policy.families.mlKem, 'preferred');
   assert.equal(policy.families.ecdsaP256, 'verify-only');

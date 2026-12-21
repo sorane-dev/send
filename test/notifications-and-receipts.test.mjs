@@ -20,6 +20,7 @@ import {
   unregisterNotificationSubscription,
 } from '../protocol/delivery-client.js';
 import {
+  issueDeliveryReceiptCredential,
   issueRecipientReceiptCredential,
   verifyDeliveryReceiptCredential,
 } from '../protocol/delivery-receipt.js';
@@ -336,5 +337,17 @@ test('Container SQLite notification and receipt stores persist across restarts',
     r2.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared receipt type and level verification contract', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const vectors = JSON.parse(await readFile(new URL('./fixtures/receipt-verification.json', import.meta.url), 'utf8'));
+  const issuer = await generateSigningKeyPair('ES256');
+  for (const { type, subject, valid } of vectors) {
+    const vc = await issueDeliveryReceiptCredential({
+      receiptType: type, subject, issuerPrivateJwk: issuer.privateJwk, issuerPublicJwk: issuer.publicJwk,
+    });
+    assert.equal((await verifyDeliveryReceiptCredential(vc, issuer.did)).valid, valid, JSON.stringify(subject));
   }
 });

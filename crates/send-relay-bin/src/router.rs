@@ -104,6 +104,7 @@ pub struct RouterOptions {
     pub tenant_auth_tokens: HashMap<String, String>,
     pub trusted_issuer_jwks: HashMap<String, Vec<PublicJwk>>,
     pub allowed_git_hosts: HashSet<String>,
+    pub organization_policy: crate::org_alias::OrganizationPolicy,
     pub oidc_audience: Option<String>,
     pub oidc_issuers: HashMap<String, Vec<String>>,
     pub rate_limit_per_min: u32,
@@ -136,6 +137,7 @@ impl Default for RouterOptions {
                 .into_iter()
                 .map(String::from)
                 .collect(),
+            organization_policy: Default::default(),
             oidc_audience: None,
             oidc_issuers: HashMap::new(),
             rate_limit_per_min: 120,
@@ -1546,6 +1548,24 @@ async fn post_auth_session(
     .into_response()
 }
 
+fn succession_allowed(opts: &RouterOptions, cert: &KeySuccessionCert) -> bool {
+    let state = |did| {
+        opts.agility_policy
+            .effective_algorithm_state(&did_alg_name(did).unwrap_or_default())
+    };
+    state(&cert.old_did).can_verify() && state(&cert.new_did).can_mint()
+}
+
+fn manifest_allowed(opts: &RouterOptions, manifest: &EndpointManifest) -> bool {
+    let state = opts
+        .agility_policy
+        .effective_algorithm_state(&did_alg_name(&manifest.subject_did).unwrap_or_default());
+    match &manifest.successor {
+        Some(cert) => state.can_verify() && succession_allowed(opts, cert),
+        None => state.can_mint(),
+    }
+}
+
 async fn put_manifest(
     State(state): State<AppState>,
     Extension(opts): Extension<Arc<RouterOptions>>,
@@ -1574,6 +1594,22 @@ async fn put_manifest(
         );
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest_signature");
     }
+    if !manifest_allowed(&opts, &manifest) {
+        opts.audit_log.record(
+            CryptoAuditEvent::new(ms, "manifest_put", "denied", prof_label)
+                .with_alg(subj_alg)
+                .with_error("manifest_policy_denied")
+                .with_bucket(&key_hash_str),
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_manifest", "reason": "manifest_policy_denied",
+                "detail": "Signing algorithm denied by active agility policy"
+            })),
+        )
+            .into_response();
+    }
     let Ok(actual_hash) = key_hash_from_did(&manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_subject_did");
     };
@@ -1590,7 +1626,11 @@ async fn put_manifest(
         opts.audit_log.record(
             CryptoAuditEvent::new(ms, "manifest_put", "denied", prof_label)
                 .with_alg(subj_alg)
-                .with_error("manifest_store_rejected")
+                .with_error(
+                    resp.extensions()
+                        .get::<ManifestRejection>()
+                        .map_or("manifest_store_rejected", |r| r.0),
+                )
                 .with_bucket(&key_hash_str),
         );
         return resp;
@@ -1659,6 +1699,15 @@ fn same_succession_cert(a: &KeySuccessionCert, b: &KeySuccessionCert) -> bool {
         && a.new_sig == b.new_sig
 }
 
+#[derive(Clone, Copy)]
+struct ManifestRejection(&'static str);
+
+fn manifest_rejection(status: StatusCode, code: &'static str) -> Response {
+    let mut response = err_json(status, code);
+    response.extensions_mut().insert(ManifestRejection(code));
+    response
+}
+
 async fn store_manifest_checked(
     state: &AppState,
     key_hash: &KeyHash,
@@ -1666,7 +1715,7 @@ async fn store_manifest_checked(
 ) -> Result<(), Response> {
     if let Ok(Some(existing)) = state.store.get_manifest(key_hash).await {
         if existing.subject_did != manifest.subject_did {
-            return Err(err_json(
+            return Err(manifest_rejection(
                 StatusCode::FORBIDDEN,
                 "existing_subject_did_mismatch",
             ));
@@ -1677,14 +1726,23 @@ async fn store_manifest_checked(
                 .as_ref()
                 .is_some_and(|s| same_succession_cert(s, existing_succ));
             if !same_succ {
-                return Err(err_json(StatusCode::CONFLICT, "manifest_already_succeeded"));
+                return Err(manifest_rejection(
+                    StatusCode::CONFLICT,
+                    "manifest_already_succeeded",
+                ));
             }
         }
     }
     match state.store.put_manifest(key_hash, manifest).await {
         Ok(true) => Ok(()),
-        Ok(false) => Err(err_json(StatusCode::CONFLICT, "stale_manifest_seq")),
-        Err(_) => Err(err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error")),
+        Ok(false) => Err(manifest_rejection(
+            StatusCode::CONFLICT,
+            "stale_manifest_seq",
+        )),
+        Err(_) => Err(manifest_rejection(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+        )),
     }
 }
 
@@ -1717,11 +1775,12 @@ struct ManifestSuccessionReq {
 }
 
 async fn post_manifest_succeed(
+    Extension(opts): Extension<Arc<RouterOptions>>,
     State(state): State<AppState>,
     Path(key_hash): Path<KeyHash>,
     Json(req): Json<ManifestSuccessionReq>,
 ) -> Response {
-    if verify_key_succession(&req.cert).is_err() {
+    if verify_key_succession(&req.cert).is_err() || !succession_allowed(&opts, &req.cert) {
         return err_json(StatusCode::BAD_REQUEST, "invalid_key_succession_cert");
     }
     let Ok(old_hash) = key_hash_from_did(&req.cert.old_did) else {
@@ -1738,7 +1797,9 @@ async fn post_manifest_succeed(
     };
     let ms = now_ms();
     let sec = ms / 1000;
-    if verify_signed_manifest(&req.new_manifest, sec).is_err() {
+    if verify_signed_manifest(&req.new_manifest, sec).is_err()
+        || !manifest_allowed(&opts, &req.new_manifest)
+    {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest_signature");
     }
     if req.alias_keys.len() > MAX_SUCCESSION_ALIASES {
@@ -1799,6 +1860,16 @@ async fn post_manifest_succeed(
         }
     }
 
+    opts.audit_log.record(
+        CryptoAuditEvent::new(
+            ms,
+            "manifest_succeed",
+            "allowed",
+            active_profile_label(&opts),
+        )
+        .with_alg(did_alg_name(&req.cert.new_did))
+        .with_bucket(&key_hash.to_string()),
+    );
     Json(serde_json::json!({
         "ok": true,
         "key_hash": key_hash,
@@ -3521,6 +3592,11 @@ async fn put_fallback_blob(
         let _ = state.store.delete_blob(&blob_id).await;
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error");
     }
+    opts.audit_log.record(
+        CryptoAuditEvent::new(ms, "blob_put", "allowed", active_profile_label(&opts))
+            .with_alg(did_alg_name(&auth.did))
+            .with_bucket(&caller.to_string()),
+    );
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -3612,13 +3688,25 @@ async fn delete_fallback_blob(
             }))
             .into_response()
         }
-        Ok(BlobAckOutcome::Retained) => Json(serde_json::json!({
-            "ok": true,
-            "blob_id": blob_id,
-            "deleted": false,
-            "retained": true,
-        }))
-        .into_response(),
+        Ok(BlobAckOutcome::Retained) => {
+            opts.audit_log.record(
+                CryptoAuditEvent::new(
+                    now_ms(),
+                    "blob_delete",
+                    "allowed",
+                    active_profile_label(&opts),
+                )
+                .with_alg(did_alg_name(&auth.did))
+                .with_bucket(&auth.bucket.to_string()),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "blob_id": blob_id,
+                "deleted": false,
+                "retained": true,
+            }))
+            .into_response()
+        }
         Ok(BlobAckOutcome::Forbidden) => err_json(StatusCode::FORBIDDEN, "forbidden"),
         Ok(BlobAckOutcome::NotFound) => err_json(StatusCode::NOT_FOUND, "blob_not_found"),
         Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
@@ -4131,7 +4219,8 @@ async fn post_inbox_ack(
         } else {
             vc.issuer == caller_did
         };
-        if verify_receipt_credential(vc).is_err()
+        if vc.vc_type.get(1).map(String::as_str) != Some("RecipientReceiptCredential")
+            || verify_receipt_credential(vc).is_err()
             || !issuer_ok
             || vc
                 .credential_subject
@@ -5006,7 +5095,9 @@ async fn post_bind_account(
     }
     let ms = now_ms();
     let sec = ms / 1000;
-    if verify_signed_manifest(&req.manifest, sec).is_err() {
+    if verify_signed_manifest(&req.manifest, sec).is_err()
+        || !manifest_allowed(&opts, &req.manifest)
+    {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
     }
     if auth.did != req.manifest.subject_did {
@@ -5128,7 +5219,9 @@ async fn post_bind_account_oidc(
     };
     let ms = now_ms();
     let sec = ms / 1000;
-    if verify_signed_manifest(&req.manifest, sec).is_err() {
+    if verify_signed_manifest(&req.manifest, sec).is_err()
+        || !manifest_allowed(&opts, &req.manifest)
+    {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
     }
     if auth.did != req.manifest.subject_did {
@@ -5220,6 +5313,14 @@ async fn post_bind_account_oidc(
         format!("google:email:{em}")
     } else if req.provider == "gbizid" {
         let acct_type = extract_gbiz_account_type(&claims);
+        if acct_type.is_none()
+            && (claims.contains_key("corporate_number")
+                || requested_alias
+                    .as_deref()
+                    .is_some_and(|a| a.starts_with("corp:jp:")))
+        {
+            return err_json(StatusCode::FORBIDDEN, "gbizid_account_type_required");
+        }
         if acct_type == Some(GbizAccountType::Entry) {
             opts.audit_log.record(
                 CryptoAuditEvent::new(ms, "oidc_bind", "denied", active_profile_label(&opts))
@@ -5280,6 +5381,27 @@ async fn post_bind_account_oidc(
             Base64UrlUnpadded::encode_string(sub.as_bytes())
         )
     };
+    if subject.starts_with("corp:jp:") {
+        match opts
+            .organization_policy
+            .allows(&subject, &issuer, sub)
+            .await
+        {
+            Some(true) => {}
+            Some(false) => {
+                return err_json(
+                    StatusCode::FORBIDDEN,
+                    "organization_alias_authorization_required",
+                );
+            }
+            None => {
+                return err_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "organization_alias_authorization_unavailable",
+                );
+            }
+        }
+    }
     if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
         return resp;
     }
@@ -5432,7 +5554,7 @@ async fn post_bind_alias(
         return r;
     }
     if let Some(ref manifest) = req.manifest {
-        if verify_signed_manifest(manifest, sec).is_err() {
+        if verify_signed_manifest(manifest, sec).is_err() || !manifest_allowed(&opts, manifest) {
             return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
         }
         if auth.did != manifest.subject_did {

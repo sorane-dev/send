@@ -1,0 +1,11 @@
+[
+  {"type":"SubmissionReceiptCredential","subject":{"envelope_id":"1"},"valid":true},
+  {"type":"RelayDeliveryReceiptCredential","subject":{"envelope_id":"1"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"principal_confirmed"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"agent_intake"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"agent_accepted"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"principal_accepted"},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":null},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":[]},"valid":false},
+  {"type":"UnknownReceipt","subject":{"envelope_id":"1"},"valid":false}
+]

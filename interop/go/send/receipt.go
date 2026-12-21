@@ -231,6 +231,17 @@ func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID st
 	default:
 		return fmt.Errorf("%w: unsupported receipt type %q", ErrInvalidReceipt, vc.Type[1])
 	}
+	if vc.CredentialSubject == nil {
+		return fmt.Errorf("%w: missing credentialSubject", ErrInvalidReceipt)
+	}
+	if raw, exists := vc.CredentialSubject["receipt_level"]; exists {
+		level, _ := raw.(string)
+		switch level {
+		case "principal_confirmed", "agent_intake", "agent_accepted":
+		default:
+			return fmt.Errorf("%w: invalid receipt_level", ErrInvalidReceipt)
+		}
+	}
 	if !strings.HasPrefix(vc.Issuer, "did:jwk:") {
 		return fmt.Errorf("%w: invalid issuer DID", ErrInvalidReceipt)
 	}

@@ -137,6 +137,13 @@ test('g-BizID role guards reject entry accounts and restrict member accounts to 
     );
   };
 
+  for (const role of [undefined, 'unknown']) {
+    const denied = await postBind(role, 'prime-sub', `corp:jp:${corp}`);
+    assert.equal(denied.status, 403);
+    assert.equal((await denied.json()).error, 'gbizid_account_type_required');
+    assert.ok(!await store.getAliasBinding(`corp:jp:${corp}`));
+  }
+
   // 1. entry rejected (403 gbizid_entry_not_allowed)
   const entryRes = await postBind('entry', 'entry-sub', `corp:jp:${corp}#pqc-office`);
   assert.equal(entryRes.status, 403);
@@ -187,4 +194,10 @@ test('Multi-department .well-known organization discovery parses department endp
   assert.equal(resolved.departments.length, 1);
   assert.equal(resolved.departments[0].department, 'pqc-office');
   assert.equal(resolved.departments[0].key_hash, deptKh);
+});
+
+test('shared g-BizID role contract', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const vectors = JSON.parse(await readFile(new URL('./fixtures/gbiz-roles.json', import.meta.url), 'utf8'));
+  for (const [claims, role] of vectors) assert.equal(extractGbizAccountType(claims) ?? null, role);
 });

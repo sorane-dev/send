@@ -85,14 +85,19 @@ pub enum GbizAccountType {
 pub fn extract_gbiz_account_type(
     claims: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<GbizAccountType> {
-    let raw = claims
-        .get("gbizid_account_type")
-        .or_else(|| claims.get("account_type"))
-        .and_then(|v| v.as_str())?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "prime" | "プライム" => Some(GbizAccountType::Prime),
-        "member" | "メンバー" => Some(GbizAccountType::Member),
-        "entry" | "エントリー" => Some(GbizAccountType::Entry),
+    let parse =
+        |value: &serde_json::Value| match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "prime" | "プライム" => Some(GbizAccountType::Prime),
+            "member" | "メンバー" => Some(GbizAccountType::Member),
+            "entry" | "エントリー" => Some(GbizAccountType::Entry),
+            _ => None,
+        };
+    match (
+        claims.get("gbizid_account_type"),
+        claims.get("account_type"),
+    ) {
+        (Some(a), Some(b)) if parse(a) == parse(b) => parse(a),
+        (Some(a), None) | (None, Some(a)) => parse(a),
         _ => None,
     }
 }
@@ -334,6 +339,18 @@ pub fn verify_oid4vp_kb_jwt_strict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_gbiz_role_contract() {
+        let vectors: Vec<(serde_json::Map<String, serde_json::Value>, Option<String>)> =
+            serde_json::from_str(include_str!("../../../test/fixtures/gbiz-roles.json")).unwrap();
+        for (claims, role) in vectors {
+            assert_eq!(
+                extract_gbiz_account_type(&claims).map(|role| format!("{role:?}").to_lowercase()),
+                role
+            );
+        }
+    }
+
     use super::*;
     use send_crypto::cose::Es256SigningKeyPair;
 

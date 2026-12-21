@@ -3,6 +3,7 @@
 // Uses only Web Standard APIs (Request/Response/crypto.subtle) so it runs identically
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
+import { GOV_PQC_2027_PROFILE, toAgilityPolicy } from '../protocol/ds5x1-profile.js';
 import { ONLINE_FORM_API, ONLINE_FORM_TOKEN_MAX_BYTES, onlineFormDigest, parseOnlineFormId } from '../protocol/online-form-link.js';
 import { ONLINE_FORM_TTL_MS, type OnlineFormStore } from './online-forms.js';
 import {
@@ -14,7 +15,7 @@ import {
   parseAgilityPolicy,
   type AgilityPolicy,
 } from '../protocol/crypto-agility.js';
-import { hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
+import { generateSigningKeyPair, hasOnlyPqcRecipientWraps } from '../protocol/delivery-envelope.js';
 import {
   base64UrlDecodeBytes,
   canonicalPublicP256Jwk,
@@ -420,11 +421,23 @@ function isOrganizationOidcAlias(alias: string): boolean {
   return alias.startsWith('corp:jp:') || alias.startsWith('google:hd:');
 }
 
+function gbizRoleError(identity: VerifiedOidcIdentity, alias: string): string | undefined {
+  if (identity.provider !== 'gbizid') return;
+  if (identity.accountType === 'entry') return 'gbizid_entry_not_allowed';
+  if (identity.accountType === 'member' && !parseCorporateAliasKey(alias)?.department) {
+    return 'gbizid_member_requires_department';
+  }
+  if (!identity.accountType && (identity.corporateNumber || alias.startsWith('corp:jp:'))) {
+    return 'gbizid_account_type_required';
+  }
+}
+
 async function organizationOidcAliasDecision(
   alias: string,
   identity: VerifiedOidcIdentity,
   options: DeliveryRelayOptions,
 ): Promise<OrganizationAliasDecision> {
+  if (gbizRoleError(identity, alias)) return 'deny';
   let organizationAlias = isOrganizationOidcAlias(alias) ? alias : null;
   if (!organizationAlias && identity.provider === 'gbizid' && identity.corporateNumber) {
     organizationAlias = normalizeAliasKeyInput(`corp:jp:${identity.corporateNumber}`);
@@ -1111,9 +1124,14 @@ const defaultThreadStore = createMemoryDeliveryThreadStore();
 const defaultNotificationStore = createMemoryNotificationStore();
 const defaultReceiptStore = createMemoryReceiptStore();
 const defaultStreamHub = new NotificationStreamHub();
-let cachedEphemeralRelayKey: Promise<RelaySigningKeyPair> | null = null;
+export type RelaySigningAlg = 'ES256' | 'ML-DSA-65' | 'ML-DSA-87';
+const ephemeralRelayKeys = new Map<RelaySigningAlg, Promise<RelaySigningKeyPair>>();
 
-export async function generateRelaySigningKey(): Promise<RelaySigningKeyPair> {
+export async function generateRelaySigningKey(alg: RelaySigningAlg = 'ES256'): Promise<RelaySigningKeyPair> {
+  if (alg !== 'ES256') {
+    const pair = await generateSigningKeyPair(alg);
+    return parseRelaySigningKeyEnv(JSON.stringify(pair.privateJwk))!;
+  }
   const pair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
     true,
@@ -1125,10 +1143,20 @@ export async function generateRelaySigningKey(): Promise<RelaySigningKeyPair> {
   return { did: didJwkFromPublicJwk(publicJwk), publicJwk, privateJwk };
 }
 
-async function resolveRelaySigningKey(options: DeliveryRelayOptions): Promise<RelaySigningKeyPair> {
-  if (options.relaySigningKey) return options.relaySigningKey;
-  if (options.getRelaySigningKey) return options.getRelaySigningKey();
-  return cachedEphemeralRelayKey ??= generateRelaySigningKey();
+async function resolveRelaySigningKey(options: DeliveryRelayOptions): Promise<RelaySigningKeyPair | null> {
+  const policy = options.agilityPolicy === undefined ? DEFAULT_AGILITY_POLICY : parseAgilityPolicy(options.agilityPolicy);
+  const allowed = (alg: string) => canMintState(effectiveAlgorithmState(policy, alg));
+  const candidate = (['ES256', 'ML-DSA-65', 'ML-DSA-87'] as const).find(allowed);
+  if (!candidate) return null;
+  let key = options.relaySigningKey ?? await options.getRelaySigningKey?.(candidate);
+  if (!key && options.getRelaySigningKey) return null;
+  if (!key) {
+    if (!ephemeralRelayKeys.has(candidate)) ephemeralRelayKeys.set(candidate, generateRelaySigningKey(candidate));
+    key = await ephemeralRelayKeys.get(candidate)!;
+  }
+  // Never silently replace a persisted issuer during a policy change.
+  const alg = extractAlgFromDidJwk(key.did);
+  return alg && allowed(alg) && didJwkFromPublicJwk(key.publicJwk) === key.did ? key : null;
 }
 
 export interface DeliveryRelayOptions {
@@ -1157,7 +1185,7 @@ export interface DeliveryRelayOptions {
   streamHub?: NotificationStreamHub;
   vapid?: VapidConfig;
   relaySigningKey?: RelaySigningKeyPair;
-  getRelaySigningKey?: () => Promise<RelaySigningKeyPair>;
+  getRelaySigningKey?: (algorithm: RelaySigningAlg) => Promise<RelaySigningKeyPair>;
   notificationHosts?: ReadonlySet<string>;
   /** Optional Durable Object WebSocket Hibernation upgrade handler for /inbox/stream. */
   onWebSocketUpgrade?: (
@@ -1377,7 +1405,8 @@ export function deliveryRelayOptionsFromEnv(
     : undefined;
   const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
-    ...(agilityPolicyRaw ? { agilityPolicy: parseAgilityPolicy(agilityPolicyRaw) } : {}),
+    ...(agilityPolicyRaw ? { agilityPolicy: agilityPolicyRaw.toLowerCase() === GOV_PQC_2027_PROFILE.profile
+      ? toAgilityPolicy(GOV_PQC_2027_PROFILE) : parseAgilityPolicy(agilityPolicyRaw) } : {}),
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
@@ -1492,6 +1521,16 @@ export async function dispatchDeliveryRelay(
     : activeAgilityPolicy?.families?.ecdsaP256 === 'verify-only'
       ? 'gov-pqc-2027'
       : 'compat-default';
+  class ManifestPolicyDenied extends Error {}
+  async function verifyRegistration(manifest: EndpointManifest, at: number) {
+    await verifySignedManifest(manifest, at, activeAgilityPolicy);
+    const alg = extractAlgFromDidJwk(manifest.subject_did);
+    if (activeAgilityPolicy && !manifest.successor
+        && (!alg || !canMintState(effectiveAlgorithmState(activeAgilityPolicy, alg)))) {
+      throw new ManifestPolicyDenied(`Signing algorithm ${alg} is denied for new manifest registration by active agility policy`);
+    }
+  }
+
   const auditCollector = options.auditCollector ?? createMemoryCryptoAuditCollector();
   const emitCryptoAudit = (ev: Omit<CryptoAuditEvent, 'ts' | 'profile'> & { ts?: number; profile?: string }) => {
     const full: CryptoAuditEvent = {
@@ -2081,7 +2120,7 @@ export async function dispatchDeliveryRelay(
         return jsonResponse({ error: 'published_manifest_required' }, 409);
       }
       try {
-        await verifySignedManifest(manifest, nowSec);
+        await verifyRegistration(manifest, nowSec);
       } catch {
         return jsonResponse({ error: 'invalid_manifest' }, 400);
       }
@@ -2128,7 +2167,7 @@ export async function dispatchDeliveryRelay(
         return oidcRegistrationResult(state, 'manifest_changed');
       }
       try {
-        await verifySignedManifest(manifest, Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
+        await verifyRegistration(manifest, Math.floor((options.nowMs?.() ?? Date.now()) / 1000));
       } catch {
         return oidcRegistrationResult(state, 'manifest_changed');
       }
@@ -2938,7 +2977,7 @@ export async function dispatchDeliveryRelay(
       emitCryptoAudit({
         event: 'blob_put',
         outcome: 'allowed',
-        alg: extractAlgFromDidJwk(auth.did) ?? 'AES-256-GCM',
+        alg: extractAlgFromDidJwk(auth.did),
         bucket_prefix: auth.bucket,
       });
       return jsonResponse({ ok: true, blob_id: blobId, status: outcome }, outcome === 'stored' ? 201 : 200);
@@ -3004,8 +3043,9 @@ export async function dispatchDeliveryRelay(
   }
 
   if (url.pathname === '/api/delivery/v1/receipt-issuer' && request.method === 'GET') {
-    const { did } = await resolveRelaySigningKey(options);
-    return jsonResponse({ issuer: did });
+    const relayKey = await resolveRelaySigningKey(options);
+    if (!relayKey) return jsonResponse({ error: 'relay_signing_key_policy_denied' }, 503);
+    return jsonResponse({ issuer: relayKey.did });
   }
 
   if (url.pathname === '/api/delivery/v1/challenge' && request.method === 'GET') {
@@ -3191,7 +3231,7 @@ export async function dispatchDeliveryRelay(
 
       const manifest = body as unknown as EndpointManifest;
       try {
-        await verifySignedManifest(manifest, nowSec, activeAgilityPolicy);
+        await verifyRegistration(manifest, nowSec);
         const computedHash = await keyHashFromDid(manifest.subject_did);
         if (computedHash !== keyHash) {
           emitCryptoAudit({
@@ -3203,25 +3243,16 @@ export async function dispatchDeliveryRelay(
           });
           return jsonResponse({ error: 'key_hash_mismatch' }, 400);
         }
-        const subjAlg = extractAlgFromDidJwk(manifest.subject_did);
-        if (
-          activeAgilityPolicy
-          && !manifest.successor
-          && subjAlg
-          && !canMintState(effectiveAlgorithmState(activeAgilityPolicy, subjAlg))
-        ) {
-          throw new Error(`Signing algorithm ${subjAlg} is denied for new manifest registration by active agility policy`);
-        }
       } catch (err) {
         emitCryptoAudit({
           event: 'manifest_put',
           outcome: 'denied',
           alg: extractAlgFromDidJwk(manifest?.subject_did),
-          error_code: 'invalid_manifest',
+          error_code: err instanceof ManifestPolicyDenied ? 'manifest_policy_denied' : 'invalid_manifest',
           bucket_prefix: keyHash,
         });
         return jsonResponse(
-          { error: 'invalid_manifest', detail: err instanceof Error ? err.message : String(err) },
+          { error: 'invalid_manifest', ...(err instanceof ManifestPolicyDenied ? { reason: 'manifest_policy_denied' } : {}), detail: err instanceof Error ? err.message : String(err) },
           400,
         );
       }
@@ -3397,7 +3428,7 @@ export async function dispatchDeliveryRelay(
 
     let keyHash: string;
     try {
-      await verifySignedManifest(manifest, nowSec);
+      await verifyRegistration(manifest, nowSec);
       keyHash = await keyHashFromDid(manifest.subject_did);
     } catch (err) {
       return jsonResponse(
@@ -3489,7 +3520,7 @@ export async function dispatchDeliveryRelay(
 
     let keyHash: string;
     try {
-      await verifySignedManifest(manifest, nowSec);
+      await verifyRegistration(manifest, nowSec);
       keyHash = await keyHashFromDid(manifest.subject_did);
     } catch (err) {
       return jsonResponse(
@@ -3596,7 +3627,7 @@ export async function dispatchDeliveryRelay(
 
     let keyHash: string;
     try {
-      await verifySignedManifest(manifest, nowSec);
+      await verifyRegistration(manifest, nowSec);
       keyHash = await keyHashFromDid(manifest.subject_did);
     } catch (err) {
       return jsonResponse(
@@ -3665,29 +3696,12 @@ export async function dispatchDeliveryRelay(
       const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
       if (verified instanceof Response) return verified;
       const identity = verified;
-      if (identity.provider === 'gbizid' && identity.accountType === 'entry') {
-        emitCryptoAudit({
-          event: 'oidc_bind',
-          outcome: 'denied',
-          error_code: 'gbizid_entry_not_allowed',
-          bucket_prefix: keyHash,
-        });
-        return jsonResponse({ error: 'gbizid_entry_not_allowed' }, 403);
-      }
-
       aliasKey = oidcAliasForIdentity(identity, aliasKey);
       if (!aliasKey) return jsonResponse({ error: 'alias_key_mismatch' }, 403);
-      if (identity.provider === 'gbizid' && identity.accountType === 'member') {
-        const parsed = parseCorporateAliasKey(aliasKey);
-        if (!parsed?.department) {
-          emitCryptoAudit({
-            event: 'oidc_bind',
-            outcome: 'denied',
-            error_code: 'gbizid_member_requires_department',
-            bucket_prefix: keyHash,
-          });
-          return jsonResponse({ error: 'gbizid_member_requires_department' }, 403);
-        }
+      const roleError = gbizRoleError(identity, aliasKey);
+      if (roleError) {
+        emitCryptoAudit({ event: 'oidc_bind', outcome: 'denied', error_code: roleError, bucket_prefix: keyHash });
+        return jsonResponse({ error: roleError }, 403);
       }
       if (await oidcAccountDisabled(identity.issuer, identity.sub)) return jsonResponse({ error: 'oidc_account_disabled' }, 403);
       const decision = await organizationOidcAliasDecision(aliasKey, identity, options);
@@ -4096,6 +4110,7 @@ export async function dispatchDeliveryRelay(
     if (gateError) return gateError;
 
     const relayKey = await resolveRelaySigningKey(options);
+    if (!relayKey) return jsonResponse({ error: 'relay_signing_key_policy_denied' }, 503);
     const trusted = await senderTrust(request, store, senderDid) >= trustRank.idp_verified;
     const pending: DeliveryEnvelopeInput[] = [];
     const acknowledged: string[] = [];
@@ -4373,6 +4388,7 @@ export async function dispatchDeliveryRelay(
 
     if (!ids.length) return jsonResponse({ ok: true, removed: 0, blobs_deleted: 0, delivery_receipts: [] });
     const relayKey = await resolveRelaySigningKey(options);
+    if (!relayKey) return jsonResponse({ error: 'relay_signing_key_policy_denied' }, 503);
     const deliveryReceipts: Array<DeliveryReceiptCredential<RelayDeliveryReceiptSubject>> = [];
     const senderNotifyMap = new Map<string, string[]>();
     const acknowledged: string[] = [];
@@ -4638,6 +4654,7 @@ export async function dispatchDeliveryRelay(
       return jsonResponse({ error: 'reporter_did_mismatch' }, 403);
     }
     const relayKey = await resolveRelaySigningKey(options);
+    if (!relayKey) return jsonResponse({ error: 'relay_signing_key_policy_denied' }, 503);
     const verified = await verifyAbuseReport(report, {
       expectedRelayIssuerDid: relayKey.did,
     });

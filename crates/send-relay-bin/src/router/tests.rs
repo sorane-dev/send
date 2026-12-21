@@ -318,6 +318,42 @@ async fn full_relay_e2e_sqlite_binary_cose_receipts_ssrf_and_presign() {
         None,
     )
     .unwrap();
+    // A valid signature alone cannot establish recipient acknowledgement.
+    for kind in [
+        "SubmissionReceiptCredential",
+        "RelayDeliveryReceiptCredential",
+        "UnknownCredential",
+    ] {
+        let receipt = issue_receipt_credential(
+            kind,
+            rec_vc.credential_subject.clone(),
+            &recipient,
+            &now_iso(now_ms()),
+            None,
+        )
+        .unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/inbox/ack")
+            .header("content-type", "application/json");
+        for (key, value) in auth_headers(&app, &recipient).await {
+            request = request.header(key, value);
+        }
+        let (status, body) = call_json(
+            &app,
+            request
+                .body(Body::from(
+                    serde_json::json!({
+                        "envelope_ids": [env_id], "recipient_receipts": {env_id.0.to_hex(): receipt}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_recipient_receipt");
+    }
     let rec_hdrs3 = auth_headers(&app, &recipient).await;
     let mut ack_req = Request::builder()
         .method("POST")
@@ -2596,6 +2632,11 @@ async fn manifest_succession_oidc_and_vc_attested_alias_lifecycle() {
         state,
         RouterOptions {
             trusted_issuer_jwks: trusted,
+            oidc_issuers: HashMap::from([("gbizid".into(), vec![issuer_id.clone()])]),
+            organization_policy: crate::org_alias::OrganizationPolicy::from_env(|key| {
+                (key == "DELIVERY_OIDC_ORGANIZATION_ALIAS_OWNERS").then(||
+                    serde_json::json!({"corp:jp:8000012010038": {"https://idp.example.jp":["owner"]}}).to_string())
+            }).unwrap(),
             oidc_audience: Some("send-client-aud".into()),
             tenant_auth_tokens: tenant_tokens,
             ..RouterOptions::default()
@@ -2638,6 +2679,66 @@ async fn manifest_succession_oidc_and_vc_attested_alias_lifecycle() {
     let old_manifest = mk_manifest(&old_kp, 1);
     let new_manifest = mk_manifest(&new_kp, 1);
     let old_bucket = key_hash_from_did(&old_kp.did).unwrap();
+
+    // Check authorization before persistence, including inherited department access.
+    let corp_bucket = key_hash_from_did(&other_kp.did).unwrap();
+    let corp_manifest = mk_manifest(&other_kp, 1);
+    for (role, subject, suffix, expected) in [
+        ("unknown", "owner", "", "gbizid_account_type_required"),
+        ("entry", "owner", "", "gbizid_entry_not_allowed"),
+        ("member", "owner", "", "gbizid_member_requires_department"),
+        (
+            "prime",
+            "other",
+            "",
+            "organization_alias_authorization_required",
+        ),
+        ("member", "owner", "#dept", ""),
+    ] {
+        let (_, challenge) = call_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/delivery/v1/challenge?recipient_bucket={corp_bucket}&purpose=oidc"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let token = make_test_es256_jwt(
+            &issuer,
+            serde_json::json!({"alg":"ES256"}),
+            serde_json::json!({"iss":issuer_id, "sub":subject, "aud":"send-client-aud",
+                "nonce":challenge["nonce"], "exp":now_sec+600, "corporate_number":"8000012010038",
+                "gbizid_account_type":role}),
+        );
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/delivery/v1/accounts/bind-oidc")
+            .header("content-type", "application/json");
+        for (k, v) in auth_headers(&app, &other_kp).await {
+            req = req.header(k, v);
+        }
+        let (status, body) = call_json(
+            &app,
+            req.body(Body::from(
+                serde_json::json!({
+                    "provider":"gbizid", "id_token":token, "expected_nonce":challenge["nonce"],
+                    "alias_key":format!("corp:jp:8000012010038{suffix}"), "manifest":corp_manifest
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await;
+        if expected.is_empty() {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["error"], expected);
+            assert!(store.get_manifest(&corp_bucket).await.unwrap().is_none());
+        }
+    }
 
     // 1. OIDC account bind (invalid provider, audience mismatch, then valid + GET /accounts)
     let (_, challenge) = call_json(

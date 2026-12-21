@@ -1,0 +1,9 @@
+[
+  [{}, null],
+  [{"account_type":"unrecognized"}, null],
+  [{"gbizid_account_type":null,"account_type":"prime"}, null],
+  [{"gbizid_account_type":"member","account_type":"prime"}, null],
+  [{"gbizid_account_type":"メンバー","account_type":"Member"}, "member"],
+  [{"gbizid_account_type":"プライム"}, "prime"],
+  [{"account_type":"entry"}, "entry"]
+]

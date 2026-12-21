@@ -1,0 +1,18 @@
+{
+  "families": {
+    "sha2": "preferred",
+    "sha3": "allowed",
+    "blake3": "denied",
+    "aes": "allowed",
+    "camellia": "verify-only",
+    "chacha20": "allowed",
+    "ecdsaP256": "verify-only",
+    "ecdhP256": "verify-only",
+    "mlKem": "preferred",
+    "x25519": "preferred",
+    "mlDsa": "preferred",
+    "fnDsa": "denied",
+    "slhDsa": "denied"
+  },
+  "minQuantumSecurityLevel": 0
+}

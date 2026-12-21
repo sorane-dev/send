@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createMemoryCryptoAuditCollector } from '../../worker/crypto-audit.js';
 import { deliveryApiRateLimitScope } from '../../worker/api-rate-limit.js';
 import { maintainCustomUpload, storageMaintenanceAt } from '../../worker/custom-storage.js';
 import {
@@ -1188,7 +1189,7 @@ export function startContainerServer(options = {}) {
     sessionStore = bundle.sessionStore;
     tenantJwtReplayCache = bundle.tenantJwtReplayCache;
     rateLimiter = bundle.rateLimiter;
-    getRelaySigningKey = () => bundle.getOrCreateSigningKey();
+    getRelaySigningKey = (alg) => bundle.getOrCreateSigningKey(alg);
 
     runStorageMaintenance = async (customStorage) => {
       if (!customStorage) return { processed: 0 };
@@ -1253,11 +1254,11 @@ export function startContainerServer(options = {}) {
     const insertSysKey = sharedDb.prepare('INSERT OR IGNORE INTO delivery_sys_keys (name, value_json) VALUES (?, ?)');
 
     let cachedKey;
-    getRelaySigningKey = () => {
+    getRelaySigningKey = (alg) => {
       cachedKey ??= (async () => {
         const row = getSysKey.get('receipt-signing-key');
         if (row) return JSON.parse(String(row.value_json));
-        const generated = await generateRelaySigningKey();
+        const generated = await generateRelaySigningKey(alg);
         insertSysKey.run('receipt-signing-key', JSON.stringify(generated));
         const stored = getSysKey.get('receipt-signing-key');
         return stored ? JSON.parse(String(stored.value_json)) : generated;
@@ -1329,6 +1330,7 @@ export function startContainerServer(options = {}) {
   }
 
   const relayOptions = {
+    auditCollector: createMemoryCryptoAuditCollector(),
     ...deliveryRelayOptionsFromEnv(env, {
       storageRecords,
       blobStore,

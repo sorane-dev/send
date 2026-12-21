@@ -83,7 +83,14 @@ pub fn verify_receipt_credential_with_issuer(
         return Err(CoseError::Malformed("invalid @context".into()));
     }
     if vc.vc_type.first().map(String::as_str) != Some("VerifiableCredential")
-        || vc.vc_type.len() < 2
+        || !matches!(
+            vc.vc_type.get(1).map(String::as_str),
+            Some(
+                "SubmissionReceiptCredential"
+                    | "RelayDeliveryReceiptCredential"
+                    | "RecipientReceiptCredential"
+            )
+        )
     {
         return Err(CoseError::Malformed("invalid VC type".into()));
     }
@@ -91,6 +98,9 @@ pub fn verify_receipt_credential_with_issuer(
         && &vc.issuer != expected
     {
         return Err(CoseError::InvalidSignature);
+    }
+    if !vc.credential_subject.is_object() {
+        return Err(CoseError::Malformed("invalid credentialSubject".into()));
     }
     if let Some(level_val) = vc.credential_subject.get("receipt_level")
         && serde_json::from_value::<ReceiptLevel>(level_val.clone()).is_err()
@@ -160,6 +170,30 @@ mod tests {
         vc.credential_subject =
             serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 9999 });
         assert!(verify_receipt_credential(&vc).is_err());
+    }
+
+    #[test]
+    fn shared_receipt_verification_contract() {
+        let vectors: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../test/fixtures/receipt-verification.json"
+        ))
+        .unwrap();
+        let issuer = Es256SigningKeyPair::generate().unwrap();
+        for case in vectors {
+            let vc = issue_receipt_credential(
+                case["type"].as_str().unwrap(),
+                case["subject"].clone(),
+                &issuer,
+                "2026-12-02T00:00:00Z",
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                verify_receipt_credential_with_issuer(&vc, Some(&issuer.did)).is_ok(),
+                case["valid"].as_bool().unwrap(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
