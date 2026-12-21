@@ -90,7 +90,13 @@ pub fn is_pqc_algorithm_name(alg: &str) -> bool {
     )
 }
 
+pub trait AuditJournal: Send + Sync {
+    fn append(&self, event: &CryptoAuditEvent) -> Result<(), String>;
+    fn read(&self, cutoff: u64) -> Result<Vec<CryptoAuditEvent>, String>;
+}
+
 pub struct CryptoAuditLog {
+    journal: Option<Box<dyn AuditJournal>>,
     capacity: usize,
     events: Mutex<VecDeque<CryptoAuditEvent>>,
 }
@@ -104,12 +110,55 @@ impl Default for CryptoAuditLog {
 impl CryptoAuditLog {
     pub fn new(capacity: usize) -> Self {
         Self {
+            journal: None,
             capacity: capacity.max(1),
             events: Mutex::new(VecDeque::new()),
         }
     }
 
+    pub fn persistent(journal: impl AuditJournal + 'static) -> Self {
+        Self {
+            journal: Some(Box::new(journal)),
+            ..Self::default()
+        }
+    }
+
+    pub fn snapshot(&self, now: u64) -> Result<Self, String> {
+        let events = match &self.journal {
+            Some(db) => db.read(now.saturating_sub(30 * 86_400_000))?.into(),
+            None => self.events.lock().unwrap().clone(),
+        };
+        Ok(Self {
+            journal: None,
+            events: Mutex::new(events),
+            capacity: self.capacity,
+        })
+    }
+
     pub fn record(&self, mut ev: CryptoAuditEvent) {
+        if let Some(db) = &self.journal {
+            ev.bucket_prefix = None;
+            for label in [
+                Some(&mut ev.profile),
+                ev.alg.as_mut(),
+                ev.error_code.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if label.is_empty()
+                    || label.len() > 64
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+                {
+                    *label = "unknown".into();
+                }
+            }
+            if db.append(&ev).is_err() {
+                eprintln!("crypto_audit_write_failed");
+            }
+        }
         if let Some(prefix) = &ev.bucket_prefix {
             ev.bucket_prefix = Some(prefix.chars().take(12).collect());
         }

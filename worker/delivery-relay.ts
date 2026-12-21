@@ -1275,6 +1275,7 @@ export interface DeliveryRelayOptions {
   cryptoTelemetry?: CryptoAlgorithmTelemetry;
   /** Optional zero-knowledge live cryptography audit collector (DS-5x1 CA-GOV-04, CA-INV-04). */
   auditCollector?: CryptoAuditCollector;
+  readCryptoAudit?: () => Promise<CryptoAuditEvent[]>;
   /** Optional streaming callback invoked for every recorded crypto audit event. */
   onAuditEvent?: (event: CryptoAuditEvent) => void;
 }
@@ -1701,8 +1702,16 @@ export async function dispatchDeliveryRelay(
       (url.pathname === '/internal/admin/crypto-posture' || url.pathname === '/api/delivery/v1/admin/crypto-posture')
       && request.method === 'GET'
     ) {
+      const snapshot = options.readCryptoAudit ? createMemoryCryptoAuditCollector() : auditCollector;
+      if (options.readCryptoAudit) {
+        try {
+          for (const ev of await options.readCryptoAudit()) snapshot.record(ev);
+        } catch {
+          return jsonResponse({ error: 'crypto_audit_unavailable' }, 503);
+        }
+      }
       if (url.searchParams.get('format') === 'jsonl') {
-        return new Response(auditCollector.toJsonl(), {
+        return new Response(snapshot.toJsonl(), {
           status: 200,
           headers: { 'content-type': 'application/x-ndjson; charset=utf-8', ...CORS_HEADERS },
         });
@@ -1711,8 +1720,8 @@ export async function dispatchDeliveryRelay(
         {
           ok: true,
           profile: activeProfileName,
-          summary: auditCollector.summarize(),
-          events: auditCollector.listEvents(),
+          summary: snapshot.summarize(),
+          events: snapshot.listEvents(),
         },
         200,
       );

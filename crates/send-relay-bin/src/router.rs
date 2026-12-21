@@ -1222,18 +1222,21 @@ async fn get_admin_crypto_posture(
     if let Err(resp) = require_admin_auth(&opts, &headers) {
         return resp;
     }
+    let Ok(snapshot) = opts.audit_log.snapshot(now_ms()) else {
+        return err_json(StatusCode::SERVICE_UNAVAILABLE, "crypto_audit_unavailable");
+    };
     if q.format.as_deref() == Some("jsonl") {
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
-            opts.audit_log.to_jsonl(),
+            snapshot.to_jsonl(),
         )
             .into_response();
     }
     Json(serde_json::json!({
         "ok": true,
         "profile": active_profile_label(&opts),
-        "summary": opts.audit_log.summarize(),
+        "summary": snapshot.summarize(),
     }))
     .into_response()
 }

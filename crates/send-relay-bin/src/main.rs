@@ -567,11 +567,13 @@ async fn main() {
     let cfg = parse_server_config(|k| std::env::var(k).ok());
     let s3_presign = s3_from_env();
     let cloud_obj = cloud_object_store_from_env(s3_presign.as_ref());
+    let backends = BackendConfigs::from_env();
+    let audit_path = backends.db_path.clone();
     let (store, storage_kind, immutable) = build_store(
         &cfg.explicit_backend,
         cfg.inline_max_bytes,
         cloud_obj,
-        BackendConfigs::from_env(),
+        backends,
     );
     let (cs_provider, tee_provider) = build_tee_providers(
         &cfg.tee_mode,
@@ -588,7 +590,7 @@ async fn main() {
         "relay signing key incompatible with policy; provision a permitted key before startup"
     );
     let port = cfg.port;
-    let (state, router_opts) = build_app_state_and_options(
+    let (state, mut router_opts) = build_app_state_and_options(
         cfg,
         store,
         storage_kind,
@@ -597,6 +599,13 @@ async fn main() {
         s3_presign,
         tee_provider,
     );
+
+    if router_opts.storage_kind == "sqlite" {
+        let journal = send_relay_bin::sqlite_store::SqliteAuditJournal::open(&audit_path)
+            .expect("open crypto audit journal");
+        router_opts.audit_log =
+            Arc::new(send_relay_core::audit::CryptoAuditLog::persistent(journal));
+    }
 
     // Only run in-process GC timer in local sqlite mode; immutable KVS relies on native TTL.
     if !immutable {

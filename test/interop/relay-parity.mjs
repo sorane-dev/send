@@ -96,7 +96,18 @@ for (const [name, bin, ...args] of [
         },
         by_error: { manifest_policy_denied: 1, stale_manifest_seq: 1 },
       });
+      const journal = async () => {
+        const response = await fetch(relayUrl + '/admin/crypto-posture?format=jsonl', {
+          headers: { authorization: 'Bearer ' + adminToken }, signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(response.status, 200);
+        const rows = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
+        assert.ok(rows.length >= 18);
+        assert.ok(rows.every(row => !('bucket_prefix' in row)));
+        return rows;
+      };
       await fixture.check(relayUrl, async () => {
+        const before = await journal();
         await stop();
         const db = new DatabaseSync(dbPath);
         dbPath = join(dir, 'restored.sqlite');
@@ -106,6 +117,7 @@ for (const [name, bin, ...args] of [
           db.close();
         }
         assert.equal(await start(), original);
+        assert.deepEqual(await journal(), before);
       });
       await stop();
       const rotated = await generateSigningKeyPair('ML-DSA-87');
