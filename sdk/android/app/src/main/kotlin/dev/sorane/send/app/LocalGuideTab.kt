@@ -216,9 +216,9 @@ internal class LocalGuideViewModel : ViewModel() {
         return turn
     }
 
-    fun updateAiSummary(turnId: Long, summary: String?) {
+    fun updateAiSummary(turnId: Long, summary: String?, pending: Boolean = false) {
         turns = turns.map { turn ->
-            if (turn.id == turnId) turn.copy(aiSummary = summary, aiSummaryPending = false) else turn
+            if (turn.id == turnId) turn.copy(aiSummary = summary, aiSummaryPending = pending) else turn
         }
     }
 }
@@ -269,10 +269,17 @@ internal fun LocalGuideTab(model: LocalGuideViewModel = viewModel()) {
             coroutineScope.launch {
                 try {
                     val prompt = buildKnowledgePackPrompt(turn.question, turn.packManifest, turn.packHits)
-                    val response = aiClient.generateContent(prompt)
-                    val text = response.candidates.firstOrNull()?.text?.trim()?.takeIf { it.isNotEmpty() }
-                    model.updateAiSummary(turn.id, text)
+                    val summary = StringBuilder()
+                    aiClient.generateContentStream(prompt).collect { chunk ->
+                        val delta = chunk.candidates.firstOrNull()?.text.orEmpty()
+                        if (delta.isNotEmpty()) {
+                            summary.append(delta)
+                            model.updateAiSummary(turn.id, summary.toString(), pending = true)
+                        }
+                    }
+                    model.updateAiSummary(turn.id, summary.toString().trim().ifEmpty { null })
                 } catch (cancelled: CancellationException) {
+                    model.updateAiSummary(turn.id, null)
                     throw cancelled
                 } catch (_: Exception) {
                     model.updateAiSummary(turn.id, null)
@@ -281,8 +288,8 @@ internal fun LocalGuideTab(model: LocalGuideViewModel = viewModel()) {
         }
     }
 
-    LaunchedEffect(turns.size) {
-        if (turns.isNotEmpty()) listState.scrollToItem(turns.size + 1)
+    LaunchedEffect(turns.lastOrNull()?.id) {
+        if (turns.isNotEmpty()) listState.scrollToItem(turns.size)
     }
 
     Column(
@@ -430,7 +437,8 @@ private fun GuideTurnCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else if (!turn.aiSummary.isNullOrBlank()) {
+                }
+                if (!turn.aiSummary.isNullOrBlank()) {
                     Text("端末内AI要約（参考）", style = MaterialTheme.typography.labelSmall)
                     Text(turn.aiSummary, style = MaterialTheme.typography.bodyMedium)
                 }
