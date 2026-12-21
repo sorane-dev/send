@@ -288,6 +288,7 @@ struct ParsedServerConfig {
     access_log_enc_key: Option<String>,
     audit_public_jwk: Option<send_types::PublicJwk>,
     agility_policy: send_crypto::agility::AgilityPolicy,
+    audit_profile: &'static str,
     appeal_url: Option<String>,
     allow_public_submit: bool,
     compliance_db_path: Option<String>,
@@ -386,8 +387,24 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
             send_relay_core::compliance::parse_audit_public_jwk(&raw)
                 .expect("invalid DELIVERY_AUDIT_PUBLIC_KEY_JWK")
         });
-    let agility_policy = get("DELIVERY_AGILITY_POLICY")
-        .filter(|s| !s.trim().is_empty())
+    let policy_spec = get("DELIVERY_AGILITY_POLICY").filter(|s| !s.trim().is_empty());
+    let audit_profile = match policy_spec
+        .as_deref()
+        .unwrap_or("default")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "default" => "compat-default",
+        "gov-pqc-2027" => "gov-pqc-2027",
+        "cnsa-2.0" | "cnsa2" => "cnsa-2.0",
+        "es256-verify-only" => "es256-verify-only",
+        "sha2-kill-switch" => "sha2-kill-switch",
+        "sha2-verify-only" => "sha2-verify-only",
+        "aes-kill-switch" => "aes-kill-switch",
+        _ => "custom",
+    };
+    let agility_policy = policy_spec
         .map(|raw| {
             send_crypto::agility::AgilityPolicy::parse(&raw)
                 .expect("invalid DELIVERY_AGILITY_POLICY")
@@ -440,6 +457,7 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         access_log_enc_key,
         audit_public_jwk,
         agility_policy,
+        audit_profile,
         appeal_url,
         allow_public_submit,
         compliance_db_path,
@@ -511,6 +529,7 @@ fn build_app_state_and_options(
         access_log_enc_key: cfg.access_log_enc_key,
         audit_public_jwk: cfg.audit_public_jwk,
         agility_policy: cfg.agility_policy,
+        audit_profile: cfg.audit_profile,
         appeal_url: cfg.appeal_url,
         allow_public_submit: cfg.allow_public_submit,
         compliance,

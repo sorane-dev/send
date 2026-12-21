@@ -25,12 +25,22 @@ node scripts/receipt-timestamp.mjs --receipt receipt.json --issuer "$ISSUER_DID"
 URL を省くとオフラインで再検証する。改行や空白も保持する。ローカル試験は一時 CA と RSA 署名の TSA を用いた。
 外部 TSA の認証方式、許可ポリシー OID、失効情報、長期保存時の更新、PQC 署名対応は契約先ごとに検証する。この CLI は自動発行経路には組み込んでいない。
 
+## COSE 時刻証跡の検証
+
+検証者は、信頼する TSA の DID を別経路で取得し、TS の `verifyPqcTimestampToken` と
+`verifyReceiptTimestampEvidence` の最終引数に渡す。Rust でも期待する DID を `Some` で指定する。
+省略した場合は検証に失敗する。証跡内の DID をそのまま信頼先に指定しない。
+受領証の発行者も期待する DID と照合する。時刻は UTC の Z 表記で、秒の小数部は最大 3 桁とする。
+COSE 証跡の相互検証では RFC 3161 要求の DER バイト列も照合する。
+外部 TSA が発行する CMS 応答の検証には上記の分離証跡 CLI を使う。
+
 ## 切替リハーサル
 
 ```sh
 npm run build:site
 cargo build --locked -p send-relay-bin -p send-client
-node --test test/interop/relay-parity.mjs test/receipt-timestamp.test.mjs
+cargo build --locked -p send-crypto --example timestamp_interop
+node --test test/interop/relay-parity.mjs test/interop/timestamp.mjs test/receipt-timestamp.test.mjs
 ```
 
 ローカルで Node と Rust をそれぞれプロファイル名と JSON 設定で起動する。RS256 と ES256 の模擬 IdP、無効化、SQLite の別ファイルへの復元、同時刻・旧イベント拒否、新しいイベントでの再有効化を確認する。ML-DSA-65 から ML-DSA-87 へ設定を切り替え、設定を戻したときの発行者 DID を照合する。
@@ -41,3 +51,16 @@ node --test test/interop/relay-parity.mjs test/receipt-timestamp.test.mjs
 2. 実 IdP で prime の法人登録、member の認可済み部署登録、entry・種別不明・権限外の拒否を確認する。署名鍵の更新、SSF の無効化と再有効化を確認する。
 3. 新鍵の DID を信頼先に配布してから切り替える。新規受領証と過去分の検証、組織窓口、隔離環境での診断と監査集計を照合する。異常時は書き込みを止めて旧バージョンと許可済みの鍵設定を戻す。禁止済みの鍵を再有効化しない。
 4. DB 復元が必要な場合は、保存後の受領証、配送状態、無効化イベントを突合して再適用し、無効なアカウントが再公開されていないことを確認してから再開する。
+
+
+## 並行配送と復旧の判定
+
+両 relay で 8 件を並行送信し、最初の受領確認後にプロセスを強制終了する。
+SQLite の復元後、同じ受領確認を再送して結果を照合し、残り 7 件を並行処理する。
+この試験は少数の競合と再起動を対象とする。実運用の転送量、復旧時間、復旧可能な時点は別途測定する。
+
+監査の比較では同じ操作列、保存先、集計期間を指定する。組み込みプロファイルは名前で、
+JSON 指定は `custom` として記録するため、後者は設定の版を運用記録にも残す。
+SQLite と Worker の保持上限は直近 2,000 件かつ 30 日以内で、期限切れの行は次回の書き込み時に削除する。
+ステートレス KVS 構成の集計はプロセス再起動で失われる。
+書き込み失敗時も配送処理は継続するため、エラーログを監視し、欠落期間を報告から除く。

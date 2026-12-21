@@ -1,0 +1,20 @@
+[
+  ["corp:jp:８００００-１２０１-００３８#ＰＱＣ", "corp:jp:8000012010038#pqc"],
+  ["corp:jp:8000012010038#PQC-Office", "corp:jp:8000012010038#pqc-office"],
+  ["corp:jp:8000012010038#", null],
+  ["corp:jp:x8000012010038", null],
+  ["corp:jp:8000012010038#foo#bar", null],
+  ["google:hd:Example.JP", "google:hd:example.jp"],
+  ["google:hd:localhost", null],
+  ["google:email:Alice@Example.JP", "google:email:alice@example.jp"],
+  ["github:Alice", "github:alice"],
+  ["gitlab:Example.JP:Alice", "gitlab:example.jp:alice"],
+  ["matrix:@ALICE:EXAMPLE.JP", "matrix:@alice:example.jp"],
+  ["web:Example.JP", "web:example.jp"],
+  ["web:https://example.jp", null],
+  ["oidc:sub:aXNz:c3Vi", "oidc:sub:aXNz:c3Vi"],
+  ["digital-auth:sub:aXNz:c3Vi", "digital-auth:sub:aXNz:c3Vi"],
+  ["oidc:sub:aXNz:", null],
+  ["local:Alice", "local:alice"],
+  ["note:shared-name", "note:shared-name"]
+]

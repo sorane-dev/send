@@ -18,6 +18,7 @@ import {
 import { resolveOrganizationWellKnown } from '../protocol/findability.js';
 import { extractGbizAccountType } from '../worker/oidc-provider.js';
 import {
+  normalizeAliasKeyInput,
   createMemoryDeliveryRelayStore,
   deliveryRelayOptionsFromEnv,
   dispatchDeliveryRelay,
@@ -191,4 +192,10 @@ test('shared g-BizID role contract', async () => {
   const { readFile } = await import('node:fs/promises');
   const vectors = JSON.parse(await readFile(new URL('./fixtures/gbiz-roles.json', import.meta.url), 'utf8'));
   for (const [claims, role] of vectors) assert.equal(extractGbizAccountType(claims) ?? null, role);
+});
+
+test('shared canonical directory names', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const cases = JSON.parse(await readFile(new URL('./fixtures/alias-normalization.json', import.meta.url)));
+  for (const [input, expected] of cases) assert.equal(normalizeAliasKeyInput(input), expected, input);
 });

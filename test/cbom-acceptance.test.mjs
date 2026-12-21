@@ -202,3 +202,18 @@ test('R2-5 CLI check-cbom-acceptance.mjs runs offline with --json and --lang en 
   );
   assert.match(outEn, /CBOM Acceptance Inspection: PASS/);
 });
+
+test('CBOM government states cover every profile algorithm and agree with both IdP implementations', () => {
+  const profile = GOV_PQC_2027_PROFILE;
+  assert.deepEqual(profile.external_idp_verify.allowed_algs, ['ES256', 'RS256']);
+  const exceptions = {
+    ES256: 'ecdsa-p256-sha256', RS256: 'rsassa-pkcs1v15-sha256', 'ECDH-ES+HKDF-256': 'ecdh-es-p256',
+  };
+  for (const [alg, state] of Object.entries(profile.algorithm_states)) {
+    const ref = 'crypto:alg:' + (exceptions[alg] ?? alg.toLowerCase());
+    const comp = CHECKED_IN_CBOM.components.find(c => c['bom-ref'] === ref);
+    assert.ok(comp, ref);
+    const values = comp.properties.filter(p => p.name === 'ca:profile-gov-pqc-2027-state');
+    assert.deepEqual(values.map(p => p.value), [state], alg);
+  }
+});

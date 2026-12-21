@@ -234,6 +234,10 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
         }
         return None;
     }
+    if let Some(name) = trimmed.strip_prefix("note:") {
+        return (!name.is_empty() && name.len() <= 200 && !name.chars().any(char::is_whitespace))
+            .then(|| trimmed.to_owned());
+    }
     if let Some(rest) = trimmed.strip_prefix("local:") {
         let name = rest.trim().to_ascii_lowercase();
         if !name.is_empty()
@@ -361,6 +365,17 @@ mod tests {
 
     use super::*;
     use send_crypto::cose::Es256SigningKeyPair;
+
+    #[test]
+    fn shared_alias_normalization() {
+        let cases: Vec<(String, Option<String>)> = serde_json::from_str(include_str!(
+            "../../../test/fixtures/alias-normalization.json"
+        ))
+        .unwrap();
+        for (input, expected) in cases {
+            assert_eq!(normalize_alias_key(&input), expected, "{input}");
+        }
+    }
 
     #[test]
     fn alias_normalization_and_reserved_prefixes() {

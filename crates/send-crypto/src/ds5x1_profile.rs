@@ -99,13 +99,16 @@ impl Ds5x1CryptoProfile {
 
     pub fn is_external_idp_alg_allowed(&self, alg: &str) -> bool {
         if let Some(cfg) = &self.external_idp_verify {
+            if !cfg.allowed_algs.iter().any(|a| a == alg) {
+                return false;
+            }
             if !cfg.allow_verify_only_jws {
                 return matches!(
                     self.algorithm_states.get(alg),
                     Some(RegistryState::Production)
                 );
             }
-            return cfg.allowed_algs.iter().any(|a| a == alg);
+            return true;
         }
         matches!(
             self.algorithm_states.get(alg),
@@ -188,6 +191,8 @@ mod tests {
         assert_eq!(prof.profile, "gov-pqc-2027");
         assert_eq!(prof.default_signing, "ML-DSA-65");
         assert!(prof.is_external_idp_alg_allowed("RS256"));
+        assert!(prof.is_external_idp_alg_allowed("ES256"));
+        assert!(!prof.is_external_idp_alg_allowed("ML-DSA-65"));
         let policy = prof.to_agility_policy().expect("bridge to AgilityPolicy");
         assert_eq!(policy.ml_dsa, LifecycleState::Preferred);
         assert_eq!(policy.ecdsa_p256, LifecycleState::VerifyOnly);

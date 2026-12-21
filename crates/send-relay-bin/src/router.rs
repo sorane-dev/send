@@ -95,6 +95,7 @@ pub struct RouterOptions {
     pub access_log_enc_key: Option<String>,
     pub audit_public_jwk: Option<PublicJwk>,
     pub agility_policy: send_crypto::agility::AgilityPolicy,
+    pub audit_profile: &'static str,
     pub access_log_ttl_ms: u64,
     pub appeal_url: Option<String>,
     pub allow_public_submit: bool,
@@ -127,6 +128,7 @@ impl Default for RouterOptions {
             access_log_enc_key: None,
             audit_public_jwk: None,
             agility_policy: send_crypto::agility::AgilityPolicy::default(),
+            audit_profile: "compat-default",
             access_log_ttl_ms: DEFAULT_ACCESS_LOG_TTL_MS,
             appeal_url: None,
             allow_public_submit: true,
@@ -169,11 +171,7 @@ fn did_alg_name(did: &DidJwk) -> Option<String> {
 }
 
 fn active_profile_label(opts: &RouterOptions) -> &'static str {
-    if opts.agility_policy.ecdsa_p256 == send_crypto::agility::LifecycleState::VerifyOnly {
-        "gov-pqc-2027"
-    } else {
-        "compat-default"
-    }
+    opts.audit_profile
 }
 
 /// Zero-state marker kept for handler signatures; delegated sessions are persisted in `AppState.store`.
@@ -5389,6 +5387,12 @@ async fn post_bind_account_oidc(
                     .as_deref()
                     .is_some_and(|a| a.starts_with("corp:jp:")))
         {
+            opts.audit_log.record(
+                CryptoAuditEvent::new(ms, "oidc_bind", "denied", active_profile_label(&opts))
+                    .with_alg(did_alg_name(&req.manifest.subject_did))
+                    .with_error("gbizid_account_type_required")
+                    .with_bucket(&key_hash.to_string()),
+            );
             return err_json(StatusCode::FORBIDDEN, "gbizid_account_type_required");
         }
         if acct_type == Some(GbizAccountType::Entry) {

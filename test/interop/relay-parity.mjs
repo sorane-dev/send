@@ -103,6 +103,12 @@ for (const [name, bin, ...args] of [
         assert.equal(response.status, 200);
         const rows = (await response.text()).trim().split('\n').map(line => JSON.parse(line));
         assert.ok(rows.length >= 18);
+        assert.ok(rows.every(row => row.profile === (configured === policy ? 'custom' : configured)));
+        assert.deepEqual(rows.filter(row => row.event === 'oidc_bind').map(row => [row.alg, row.error_code ?? row.outcome]), [
+          ['ML-DSA-65', 'gbizid_account_type_required'], ['ML-DSA-65', 'gbizid_entry_not_allowed'],
+          ['ML-DSA-65', 'gbizid_member_requires_department'], ['ML-DSA-65', 'gbizid_account_type_required'],
+          ['ML-DSA-65', 'allowed'], ['ML-DSA-65', 'allowed'],
+        ]);
         assert.ok(rows.every(row => !('bucket_prefix' in row)));
         return rows;
       };
