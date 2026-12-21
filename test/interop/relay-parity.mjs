@@ -6,12 +6,16 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { DatabaseSync, backup } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GOV_PQC_2027_PROFILE, toAgilityPolicy } from '../../protocol/ds5x1-profile.js';
 import { runBlackboxConformance } from '../../scripts/check-conformance-blackbox.mjs';
+
+import { generateSigningKeyPair } from '../../protocol/delivery-envelope.js';
+import { identityFixture } from './oidc-signals.mjs';
 
 const policy = JSON.stringify(toAgilityPolicy(GOV_PQC_2027_PROFILE));
 for (const [name, bin, ...args] of [
@@ -29,35 +33,43 @@ for (const [name, bin, ...args] of [
       await new Promise(resolve => listener.close(resolve));
       const relayUrl = 'http://127.0.0.1:' + port + '/api/delivery/v1';
       const adminToken = randomUUID();
-      const child = spawn(bin, args, {
-        stdio: 'inherit',
-        env: {
-          PATH: process.env.PATH, PORT: String(port), RELAY_PUBLIC_URL: relayUrl,
-          DB_PATH: join(dir, 'relay.sqlite'), BLOB_DIR: join(dir, 'blobs'),
-          DELIVERY_AGILITY_POLICY: configured, ADMIN_AUTH_TOKEN: adminToken,
-        },
-      });
-      await once(child, 'spawn');
-      const exited = once(child, 'exit');
-      t.after(async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      const fixture = identityFixture(configured === policy ? 'ES256' : 'RS256');
+      let dbPath = join(dir, 'relay.sqlite');
+      let child, exited;
+      const stop = async () => {
+        if (child?.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         await exited;
-      });
-      const deadline = Date.now() + 15000;
-      while (true) {
-        assert.equal(child.exitCode, null, 'relay exited before readiness');
-        assert.equal(child.signalCode, null);
-        const ready = await fetch(relayUrl + '/receipt-issuer', { signal: AbortSignal.timeout(1000) })
-          .then(r => r.ok ? r.json() : null).catch(() => null);
-        if (ready) {
-          const { issuer } = ready;
-          const jwk = JSON.parse(Buffer.from(issuer.slice('did:jwk:'.length), 'base64url'));
-          assert.equal(jwk.alg, 'ML-DSA-65');
-          break;
+      };
+      t.after(stop);
+      const start = async (key) => {
+        child = spawn(bin, args, {
+          stdio: 'inherit',
+          env: { ...fixture.env,
+            ...(key && { RELAY_SIGNING_KEY_JWK: JSON.stringify(key.privateJwk) }),
+            PATH: process.env.PATH, PORT: String(port), RELAY_PUBLIC_URL: relayUrl,
+            DB_PATH: dbPath, BLOB_DIR: join(dir, 'blobs'),
+            DELIVERY_AGILITY_POLICY: configured, ADMIN_AUTH_TOKEN: adminToken,
+          },
+        });
+        await once(child, 'spawn');
+        exited = once(child, 'exit');
+        const deadline = Date.now() + 15000;
+        while (true) {
+          assert.equal(child.exitCode, null, 'relay exited before readiness');
+          assert.equal(child.signalCode, null);
+          const ready = await fetch(relayUrl + '/receipt-issuer', { signal: AbortSignal.timeout(1000) })
+            .then(r => r.ok ? r.json() : null).catch(() => null);
+          if (ready) {
+            const { issuer } = ready;
+            const jwk = JSON.parse(Buffer.from(issuer.slice('did:jwk:'.length), 'base64url'));
+            assert.equal(jwk.alg, key ? 'ML-DSA-87' : 'ML-DSA-65');
+            return issuer;
+          }
+          assert.ok(Date.now() < deadline, 'relay readiness timeout');
+          await delay(100);
         }
-        assert.ok(Date.now() < deadline, 'relay readiness timeout');
-        await delay(100);
-      }
+      };
+      const original = await start();
       const { stdout } = await promisify(execFile)('target/debug/send-client', ['doctor', relayUrl], { timeout: 30000 });
       const doctor = JSON.parse(stdout);
       assert.equal(doctor.passed, true);
@@ -84,6 +96,22 @@ for (const [name, bin, ...args] of [
         },
         by_error: { manifest_policy_denied: 1, stale_manifest_seq: 1 },
       });
+      await fixture.check(relayUrl, async () => {
+        await stop();
+        const db = new DatabaseSync(dbPath);
+        dbPath = join(dir, 'restored.sqlite');
+        try {
+          await backup(db, dbPath);
+        } finally {
+          db.close();
+        }
+        assert.equal(await start(), original);
+      });
+      await stop();
+      const rotated = await generateSigningKeyPair('ML-DSA-87');
+      assert.equal(await start(rotated), rotated.did);
+      await stop();
+      assert.equal(await start(), original);
     });
   }
 }

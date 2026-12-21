@@ -297,6 +297,8 @@ struct ParsedServerConfig {
     rate_limit_per_min: u32,
     trust_proxy: bool,
     organization_policy: send_relay_bin::org_alias::OrganizationPolicy,
+    ssf: Option<send_relay_bin::signals::Receiver>,
+    oidc_keys: send_relay_bin::signals::Issuers,
     oidc_audience: Option<String>,
     oidc_issuers: std::collections::HashMap<String, Vec<String>>,
     blind_read_token: Option<String>,
@@ -323,9 +325,32 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
     let tenant_auth_tokens = get("DELIVERY_TENANT_AUTH_TOKENS")
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let trusted_issuer_jwks = get("VC_TRUSTED_ISSUER_JWKS")
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    let oidc_keys = get("VC_TRUSTED_ISSUER_JWKS")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_relay_bin::signals::issuer_keys(&raw).expect("invalid VC_TRUSTED_ISSUER_JWKS")
+        })
         .unwrap_or_default();
+    let trusted_issuer_jwks = oidc_keys
+        .iter()
+        .map(|(iss, keys)| {
+            (
+                iss.clone(),
+                keys.iter()
+                    .filter(|k| {
+                        k.get("use").is_none_or(|u| u == "sig")
+                            && (k["kty"] == "AKP" || k.get("alg").is_none_or(|a| a == "ES256"))
+                    })
+                    .filter_map(|k| serde_json::from_value(k.clone()).ok())
+                    .collect(),
+            )
+        })
+        .collect();
+    let ssf = get("DELIVERY_SSF_RECEIVER")
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            send_relay_bin::signals::Receiver::parse(&raw).expect("invalid DELIVERY_SSF_RECEIVER")
+        });
     let mut allowed_git_hosts: std::collections::HashSet<String> = ["github.com", "gitlab.com"]
         .into_iter()
         .map(String::from)
@@ -425,6 +450,8 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         trust_proxy,
         organization_policy: send_relay_bin::org_alias::OrganizationPolicy::from_env(get)
             .expect("invalid organization authorization configuration"),
+        oidc_keys,
+        ssf,
         oidc_audience,
         oidc_issuers,
         blind_read_token,
@@ -492,6 +519,8 @@ fn build_app_state_and_options(
         trusted_issuer_jwks: cfg.trusted_issuer_jwks,
         allowed_git_hosts: cfg.allowed_git_hosts,
         organization_policy: cfg.organization_policy,
+        oidc_keys: cfg.oidc_keys,
+        ssf: cfg.ssf,
         oidc_audience: cfg.oidc_audience,
         oidc_issuers: cfg.oidc_issuers,
         rate_limit_per_min: cfg.rate_limit_per_min,

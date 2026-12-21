@@ -1,0 +1,93 @@
+{
+  "receipt": {
+    "@context": [
+      "https://www.w3.org/ns/credentials/v2"
+    ],
+    "type": [
+      "VerifiableCredential",
+      "RecipientReceiptCredential"
+    ],
+    "issuer": "did:jwk:eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImRmWHFpWFVlSFY1bmxnRGRpNmUzYXBaOFpvbTR3SDJlN3JJTUpmQ2pPeXciLCJ5IjoicFV4U0FmTzMycjBoZDJpX185Nng4NFRKb3MxWkdGcVN4R3NVRGlDcFh5TSJ9",
+    "validFrom": "2026-12-21T06:23:04.094Z",
+    "credentialSubject": {
+      "envelope_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "receipt_level": "agent_intake",
+      "recipient_bucket": "69a119d7f0dab6e48eaeabab6697285a846776120245cdc185b35889b0e2001c"
+    },
+    "evidence": {
+      "transparency_log": {
+        "index": 123
+      }
+    },
+    "proof": {
+      "type": "CoseSign1Proof2024",
+      "verificationMethod": "did:jwk:eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImRmWHFpWFVlSFY1bmxnRGRpNmUzYXBaOFpvbTR3SDJlN3JJTUpmQ2pPeXciLCJ5IjoicFV4U0FmTzMycjBoZDJpX185Nng4NFRKb3MxWkdGcVN4R3NVRGlDcFh5TSJ9#root",
+      "created": "2026-12-21T06:23:04.094Z",
+      "proofValue": "0oRDoQEmoQRYtWRpZDpqd2s6ZXlKamNuWWlPaUpRTFRJMU5pSXNJbXQwZVNJNklrVkRJaXdpZUNJNkltUm1XSEZwV0ZWbFNGWTFibXhuUkdScE5tVXpZWEJhT0ZwdmJUUjNTREpsTjNKSlRVcG1RMnBQZVhjaUxDSjVJam9pY0ZWNFUwRm1Uek15Y2pCb1pESnBYMTg1Tm5nNE5GUktiM014V2tkR2NWTjRSM05WUkdsRGNGaDVUU0o5I3Jvb3RZAl97IkBjb250ZXh0IjpbImh0dHBzOi8vd3d3LnczLm9yZy9ucy9jcmVkZW50aWFscy92MiJdLCJjcmVkZW50aWFsU3ViamVjdCI6eyJlbnZlbG9wZV9pZCI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJyZWNlaXB0X2xldmVsIjoiYWdlbnRfaW50YWtlIiwicmVjaXBpZW50X2J1Y2tldCI6IjY5YTExOWQ3ZjBkYWI2ZTQ4ZWFlYWJhYjY2OTcyODVhODQ2Nzc2MTIwMjQ1Y2RjMTg1YjM1ODg5YjBlMjAwMWMifSwiZXZpZGVuY2UiOnsidHJhbnNwYXJlbmN5X2xvZyI6eyJpbmRleCI6MTIzfX0sImlzc3VlciI6ImRpZDpqd2s6ZXlKamNuWWlPaUpRTFRJMU5pSXNJbXQwZVNJNklrVkRJaXdpZUNJNkltUm1XSEZwV0ZWbFNGWTFibXhuUkdScE5tVXpZWEJhT0ZwdmJUUjNTREpsTjNKSlRVcG1RMnBQZVhjaUxDSjVJam9pY0ZWNFUwRm1Uek15Y2pCb1pESnBYMTg1Tm5nNE5GUktiM014V2tkR2NWTjRSM05WUkdsRGNGaDVUU0o5IiwidHlwZSI6WyJWZXJpZmlhYmxlQ3JlZGVudGlhbCIsIlJlY2lwaWVudFJlY2VpcHRDcmVkZW50aWFsIl0sInZhbGlkRnJvbSI6IjIwMjYtMTItMjFUMDY6MjM6MDQuMDk0WiJ9WECvOyldY7LhTNV1Vehfe-nR5JLnidpNv1zgrnUZFQSRaVs8dbmFlcHC3chqwMsFOEQnk7rBSgP1xrkwr7Ft0cjg"
+    }
+  },
+  "changes": [
+    [
+      "@context",
+      []
+    ],
+    [
+      "type",
+      []
+    ],
+    [
+      "issuer",
+      "changed"
+    ],
+    [
+      "validFrom",
+      "changed"
+    ],
+    [
+      "credentialSubject",
+      {
+        "receipt_level": "agent_accepted"
+      }
+    ],
+    [
+      "evidence",
+      {}
+    ],
+    [
+      "unexpected",
+      true
+    ],
+    [
+      "proof.type",
+      "changed"
+    ],
+    [
+      "proof.verificationMethod",
+      "changed"
+    ],
+    [
+      "proof.created",
+      "changed"
+    ],
+    [
+      "proof.proofValue",
+      "changed"
+    ],
+    [
+      "proof.unexpected",
+      true
+    ],
+    [
+      "proof.Type",
+      "CoseSign1Proof2024"
+    ],
+    [
+      "evidence",
+      null
+    ],
+    [
+      "Issuer",
+      "did:jwk:eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6ImRmWHFpWFVlSFY1bmxnRGRpNmUzYXBaOFpvbTR3SDJlN3JJTUpmQ2pPeXciLCJ5IjoicFV4U0FmTzMycjBoZDJpX185Nng4NFRKb3MxWkdGcVN4R3NVRGlDcFh5TSJ9"
+    ]
+  ]
+}

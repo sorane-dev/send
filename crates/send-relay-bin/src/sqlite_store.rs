@@ -9,8 +9,8 @@ use send_relay_core::compliance::{
     SuspensionRecord, compute_admin_audit_hash,
 };
 use send_relay_core::store::{
-    AccountBindingRecord, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome, BlobMeta,
-    BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
+    AccountBindingRecord, AccountSignal, AliasBindOutcome, AliasDeleteOutcome, BlobAckOutcome,
+    BlobMeta, BlobOutcome, DEFAULT_DELIVERY_TTL_MS, DelegatedSessionRecord, DeliveryReceiptRecord,
     DeliveryThreadMessage, DeliveryThreadRecord, DeliveryThreadStatus, MAX_ENVELOPES_PER_BUCKET,
     MAX_SUBS_PER_BUCKET, MAX_THREAD_MESSAGES, MAX_THREAD_PARTICIPANTS, NotificationSubscription,
     PurgeStats, RelayStore, StorageBucketRecord, StoreError, StoredEnvelope, ThreadAppendOutcome,
@@ -82,6 +82,7 @@ impl SqliteRelayStore {
                 envelope_id TEXT PRIMARY KEY,
                 record_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS oidc_signals (issuer TEXT, sub TEXT, issued_at INTEGER NOT NULL, disabled INTEGER NOT NULL, PRIMARY KEY(issuer, sub));
             CREATE TABLE IF NOT EXISTS aliases (
                 alias_key TEXT PRIMARY KEY,
                 did TEXT NOT NULL,
@@ -814,6 +815,39 @@ impl RelayStore for SqliteRelayStore {
             &envelope_id.0.to_hex(),
             recipient,
         )
+    }
+
+    async fn account_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+    ) -> Result<Option<AccountSignal>, StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT issued_at,disabled FROM oidc_signals WHERE issuer=?1 AND sub=?2",
+                params![issuer, sub],
+                |r| {
+                    Ok(AccountSignal {
+                        issued_at: r.get::<_, i64>(0)? as u64,
+                        disabled: r.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+    async fn record_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+        next: AccountSignal,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute("INSERT INTO oidc_signals VALUES (?1,?2,?3,?4)
+          ON CONFLICT(issuer,sub) DO UPDATE SET issued_at=excluded.issued_at, disabled=excluded.disabled
+          WHERE (excluded.issued_at,excluded.disabled) > (issued_at,disabled)",params![issuer,sub,next.issued_at as i64,next.disabled]).map_err(|e|StoreError::Internal(e.to_string()))?;
+        Ok(())
     }
 
     async fn bind_alias(&self, record: AliasBindingRecord) -> Result<AliasBindOutcome, StoreError> {
@@ -2422,6 +2456,7 @@ mod tests {
 
         // 8. Aliases: bind, conflict, force_bind, get, delete
         let mk_alias = |did: &DidJwk, kh: KeyHash| AliasBindingRecord {
+            oidc_subject: None,
             alias_key: "local:sql".into(),
             did: did.clone(),
             key_hash: kh,

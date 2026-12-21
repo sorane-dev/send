@@ -2,7 +2,7 @@
 
 > English source: [`docs/conformance/shared-signals.md`](shared-signals.md)
 
-Send Worker は、署名付き [SSF 1.0](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) イベントを [RFC 8935 プッシュ配信](https://www.rfc-editor.org/rfc/rfc8935.html) 経由で受信できる。
+Send Worker、Node および Rust リレーは、署名付き [SSF 1.0](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) イベントを [RFC 8935 プッシュ配信](https://www.rfc-editor.org/rfc/rfc8935.html) 経由で受信できる。
 環境変数 `DELIVERY_SSF_RECEIVER` に HTTPS `issuer`、ストリーム `audience`、および発行者の公開 `jwks` を設定し、Transmitter の鍵ローテーションに合わせてピン留め鍵を更新する。
 
 Transmitter 側でプッシュストリームを作成し、配信先に Send リレーの `/api/delivery/v1/ssf/push` を指定する。monban と連携する場合は、Send が把握するペアワイズ `sub` と一致させるため OIDC 登録と同一クライアントを使用する。[RISC プロファイル](https://openid.net/specs/openid-risc-1_0-final.html) の `account-disabled` および `account-enabled` を購読する。受信器は `issuer`・`audience`・SET タイプ・署名・`iss_sub` サブジェクトを検証し、より新しいイベントを採用する（同一秒の場合は `account-disabled` が優先）。

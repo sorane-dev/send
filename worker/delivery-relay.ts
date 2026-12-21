@@ -381,7 +381,22 @@ function oidcSources(
 
 export function normalizeAliasKeyInput(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 256) return null;
+  if (/^(?:gbizid|google|digital-auth|oidc):sub:/.test(trimmed)) {
+    return /^[a-z-]+:sub:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : null;
+  }
+  if (trimmed.startsWith('local:')) {
+    const name = trimmed.slice(6).trim().toLowerCase();
+    return /^[a-z0-9._:-]{1,128}$/.test(name) ? 'local:' + name : null;
+  }
+  if (trimmed.startsWith('web:')) {
+    const domain = trimmed.slice(4).trim().toLowerCase();
+    return domain.includes('.') && /^[a-z0-9.-]+$/.test(domain) ? 'web:' + domain : null;
+  }
+  if (trimmed.startsWith('matrix:')) {
+    const mxid = trimmed.slice(7).trim().toLowerCase();
+    return /^@[a-z0-9._=-]+:[a-z0-9.:-]*\.[a-z0-9.:-]*$/.test(mxid) ? 'matrix:' + mxid : null;
+  }
   if (trimmed.startsWith('github:')) {
     const login = trimmed.slice('github:'.length).trim().toLowerCase();
     return /^[a-z0-9._-]{1,64}$/.test(login) ? `github:${login}` : null;
@@ -401,7 +416,7 @@ export function normalizeAliasKeyInput(raw: string): string | null {
   }
   if (trimmed.startsWith('google:hd:')) {
     const domain = trimmed.slice('google:hd:'.length).trim().toLowerCase();
-    return /^[a-z0-9.-]{1,120}$/.test(domain) ? `google:hd:${domain}` : null;
+    return domain.includes('.') && /^[a-z0-9.-]{1,120}$/.test(domain) ? `google:hd:${domain}` : null;
   }
   if (trimmed.startsWith('corp:jp:')) {
     const parsed = parseCorporateAliasKey(trimmed);
@@ -1476,6 +1491,8 @@ async function senderTrust(request: Request, store: DeliveryRelayStore, did?: st
   if (!did) return 0;
   const alias = normalizeAliasKeyInput(request.headers.get('x-delivery-sender-alias') ?? '');
   const binding = alias ? await store.getAliasBinding(alias) : null;
+  if (binding?.attestation.kind === 'oidc' && binding.attestation.issuer && binding.oidc_subject
+    && (await store.oidcAccountSignals?.getOidcAccountSignal(binding.attestation.issuer, binding.oidc_subject))?.disabled) return 1;
   return binding?.did === did && binding.attestation?.verification_version === 2
     ? (trustRank[binding.trust_level] ?? 1) : 1;
 }
@@ -3534,7 +3551,16 @@ export async function dispatchDeliveryRelay(
 
     const verified = await verifyOidcBinding(provider, idToken, body, keyHash);
     if (verified instanceof Response) return verified;
-    const identity = verified;
+    let identity = verified;
+    if (identity.provider === 'gbizid' && identity.corporateNumber) {
+      if (body.alias_key !== undefined && typeof body.alias_key !== 'string') {
+        return jsonResponse({ error: 'invalid_corporate_alias' }, 400);
+      }
+      const requested = normalizeAliasKeyInput(body.alias_key ?? `corp:jp:${identity.corporateNumber}`);
+      const subject = requested?.startsWith('corp:jp:') && oidcAliasForIdentity(identity, requested);
+      if (!subject) return jsonResponse({ error: 'invalid_corporate_alias' }, 403);
+      identity = { ...identity, subject };
+    }
     if (await oidcAccountDisabled(identity.issuer, identity.sub)) {
       return jsonResponse({ error: 'oidc_account_disabled' }, 403);
     }
@@ -3601,6 +3627,10 @@ export async function dispatchDeliveryRelay(
     const alias = aliasKey ? await store.getAliasBinding(aliasKey) : null;
     if (alias?.attestation?.verification_version !== 2 || alias.attestation.subject !== subject) {
       return jsonResponse({ error: 'account_reverification_required' }, 403);
+    }
+    if (alias.attestation.kind === 'oidc' && alias.attestation.issuer && alias.oidc_subject
+      && await oidcAccountDisabled(alias.attestation.issuer, alias.oidc_subject)) {
+      return jsonResponse({ error: 'account_not_found' }, 404);
     }
     const manifest = await store.getManifest(alias.key_hash);
     return jsonResponse({ binding: { ...binding, did: alias.did, key_hash: alias.key_hash }, manifest }, 200);
@@ -3814,6 +3844,9 @@ export async function dispatchDeliveryRelay(
         aliasKey.startsWith('github:')
         || aliasKey.startsWith('gitlab:')
         || aliasKey.startsWith('google:')
+        || aliasKey.startsWith('gbizid:')
+        || aliasKey.startsWith('oidc:')
+        || aliasKey.startsWith('digital-auth:')
         || aliasKey.startsWith('web:')
         || aliasKey.startsWith('matrix:')
       ) {

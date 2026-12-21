@@ -1743,6 +1743,7 @@ impl SendClient {
             relays
         };
         let desc = WellKnownSendDescriptor {
+            departments: vec![],
             schema: "sorane.delivery.wellknown.v1".into(),
             did: id.signing.did.clone(),
             key_hash: id.key_hash()?,
@@ -2436,6 +2437,7 @@ mod tests {
         // 2. Separate Web Domain serving /.well-known/sorane-send.json (host B)
         let wk_signed = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.delivery.wellknown.v1".into(),
                 did: bob.signing.did.clone(),
                 key_hash: bob.key_hash().unwrap(),
@@ -2616,6 +2618,7 @@ mod tests {
 
         let desc = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: String::new(),
                 did: bob.signing.did.clone(),
                 key_hash: bob_kh,

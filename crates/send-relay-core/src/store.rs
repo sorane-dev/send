@@ -242,6 +242,22 @@ pub enum ThreadAppendOutcome {
 
 #[async_trait]
 pub trait RelayStore: Send + Sync {
+    async fn account_signal(
+        &self,
+        _issuer: &str,
+        _sub: &str,
+    ) -> Result<Option<AccountSignal>, StoreError> {
+        Err(StoreError::Internal("account signals unavailable".into()))
+    }
+    async fn record_signal(
+        &self,
+        _issuer: &str,
+        _sub: &str,
+        _next: AccountSignal,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Internal("account signals unavailable".into()))
+    }
+
     async fn put_manifest(
         &self,
         key_hash: &KeyHash,
@@ -504,6 +520,7 @@ struct MemState {
     owner_bytes: HashMap<KeyHash, u64>,
     subs: HashMap<KeyHash, HashMap<String, NotificationSubscription>>,
     receipts: HashMap<(EnvelopeId, KeyHash), DeliveryReceiptRecord>,
+    signals: HashMap<(String, String), AccountSignal>,
     aliases: HashMap<String, AliasBindingRecord>,
     accounts: HashMap<String, AccountBindingRecord>,
     storage_buckets: HashMap<(KeyHash, String), StorageBucketRecord>,
@@ -526,6 +543,34 @@ impl MemoryRelayStore {
 
 #[async_trait]
 impl RelayStore for MemoryRelayStore {
+    async fn account_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+    ) -> Result<Option<AccountSignal>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .signals
+            .get(&(issuer.into(), sub.into()))
+            .copied())
+    }
+    async fn record_signal(
+        &self,
+        issuer: &str,
+        sub: &str,
+        next: AccountSignal,
+    ) -> Result<(), StoreError> {
+        self.state
+            .lock()
+            .unwrap()
+            .signals
+            .entry((issuer.into(), sub.into()))
+            .and_modify(|old| *old = next.max(*old))
+            .or_insert(next);
+        Ok(())
+    }
     async fn put_manifest(
         &self,
         key_hash: &KeyHash,
@@ -1356,6 +1401,7 @@ pub(crate) mod tests {
 
     fn make_alias(alias_key: &str, did: &DidJwk, key_hash: KeyHash) -> AliasBindingRecord {
         AliasBindingRecord {
+            oidc_subject: None,
             alias_key: alias_key.into(),
             did: did.clone(),
             key_hash,
@@ -1407,6 +1453,32 @@ pub(crate) mod tests {
         expect_purge: bool,
         expect_rate_limit: bool,
     ) {
+        for (issued_at, disabled) in [(10, true), (9, false), (10, false), (11, false)] {
+            store
+                .record_signal(
+                    "issuer",
+                    "sub",
+                    AccountSignal {
+                        issued_at,
+                        disabled,
+                    },
+                )
+                .await
+                .unwrap();
+            let saved = store
+                .account_signal("issuer", "sub")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.disabled, issued_at != 11);
+            assert!(
+                store
+                    .account_signal("other", "sub")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2493,4 +2565,12 @@ pub(crate) mod tests {
             "kjson"
         );
     }
+}
+
+// Compare by issuance second first. At equal times a disable takes precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignal {
+    pub issued_at: u64,
+    pub disabled: bool,
 }

@@ -94,3 +94,14 @@ test('signed Shared Signals affect only aliases backed by the exact issuer and s
   assert.equal((await wrongState.json()).err, 'invalid_state');
   assert.equal((await verify('stream-b', 'challenge-a')).status, 400);
 });
+
+test('KVS retains the newest account signal per issuer, disable wins ties', async () => {
+  const { createKvRelayBundle, createMemoryKvBackend } = await import('../worker/kvs-store.js');
+  const kv = createMemoryKvBackend();
+  for (const [issuedAt, disabled] of [[10, true], [9, false], [10, false], [11, false]]) {
+    const signals = createKvRelayBundle(kv).store.oidcAccountSignals;
+    await signals.recordOidcAccountSignal(issuer, subject, { issuedAt, disabled });
+    assert.equal((await signals.getOidcAccountSignal(issuer, subject)).disabled, issuedAt !== 11);
+    assert.equal(await signals.getOidcAccountSignal('other', subject), undefined);
+  }
+});

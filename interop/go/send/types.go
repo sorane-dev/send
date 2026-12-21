@@ -556,7 +556,7 @@ type DeliveryReceiptCredential struct {
 	Issuer            string         `json:"issuer"`
 	ValidFrom         string         `json:"validFrom"`
 	CredentialSubject map[string]any `json:"credentialSubject"`
-	Evidence          map[string]any `json:"evidence,omitempty"`
+	Evidence          map[string]any `json:"evidence,omitzero"`
 	Proof             ReceiptProof   `json:"proof"`
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Findability (WebFinger, DNS TXT, send:// URI) & Passkey (WebAuthn PRF) Vault helpers.
 
+import { keyHashFromDid, publicJwkFromDidJwk, verifyCoseSign1 } from './delivery-verify.js';
 import { base64UrlEncodeBytes as bytesToBase64Url, base64UrlDecodeBytes as base64UrlToBytes } from './base64url.js';
 
 export const DEFAULT_PUBLIC_RELAY_URL = 'https://send.sorane.dev';
@@ -232,26 +233,53 @@ export async function resolveOrganizationWellKnown(
     throw new Error(`Invalid .well-known schema: ${String(raw.schema)}`);
   }
   const did = typeof raw.did === 'string' ? raw.did : '';
-  const keyHash = typeof raw.key_hash === 'string' ? raw.key_hash.toLowerCase() : '';
-  if (!did.startsWith('did:jwk:') || !isValidKeyHashHex(keyHash)) {
-    throw new Error('Malformed did or key_hash in .well-known descriptor');
+  const keyHash = raw.key_hash;
+  function fields(value: unknown, allowed: string[]): asserts value is Record<string, unknown> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || Object.keys(value).some(k => !allowed.includes(k))) throw new Error('Invalid descriptor fields');
   }
-  const rawRelays = Array.isArray(raw.relays) ? (raw.relays as Array<{ priority: number; url: string; provider: string }>) : [];
-  const rawDepts = Array.isArray(raw.departments) ? raw.departments : [];
-  const departments: OrganizationDepartmentEndpoint[] = [];
-  for (const item of rawDepts) {
-    if (!item || typeof item !== 'object') continue;
-    const d = item as Record<string, unknown>;
-    const dept = typeof d.department === 'string' ? d.department.trim().toLowerCase() : '';
-    const dKh = typeof d.key_hash === 'string' ? d.key_hash.toLowerCase() : '';
-    if (!dept || !isValidKeyHashHex(dKh)) continue;
-    departments.push({
-      department: dept,
-      ...(typeof d.display_name === 'string' ? { display_name: d.display_name } : {}),
-      key_hash: dKh,
-      ...(typeof d.did === 'string' ? { did: d.did } : {}),
-      ...(Array.isArray(d.relays) ? { relays: d.relays as OrganizationDepartmentEndpoint['relays'] } : {}),
+  function relays(value: unknown = []) {
+    if (!Array.isArray(value)) throw new Error('Invalid relays');
+    return value.map(item => {
+      fields(item, ['priority', 'url', 'provider']);
+      const { priority, url, provider } = item;
+      if (typeof priority !== 'number' || !Number.isInteger(priority) || priority < 0 || priority > 0xffffffff
+          || typeof url !== 'string' || typeof provider !== 'string') throw new Error('Invalid relay');
+      if (!options.allowInsecureLocalhost) assertSafeFindabilityHttpsUrl(url);
+      return { priority, url, provider };
     });
+  }
+  fields(raw, ['schema', 'did', 'key_hash', 'relays', 'departments', 'proof']);
+  if (typeof keyHash !== 'string' || await keyHashFromDid(did) !== keyHash || typeof raw.proof !== 'string') {
+    throw new Error('Missing proof or inconsistent key_hash');
+  }
+  const rawRelays = relays(raw.relays);
+  const rawDepts = raw.departments === undefined ? [] : raw.departments;
+  if (!Array.isArray(rawDepts)) throw new Error('Invalid departments');
+  const departments: OrganizationDepartmentEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const item of rawDepts) {
+    fields(item, ['department', 'display_name', 'key_hash', 'did', 'relays']);
+    const { department, display_name, key_hash, did } = item;
+    if (typeof department !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(department)
+        || seen.has(department) || typeof key_hash !== 'string' || !/^[a-f0-9]{64}$/.test(key_hash)
+        || (display_name !== undefined && typeof display_name !== 'string')
+        || (did !== undefined && (typeof did !== 'string' || await keyHashFromDid(did) !== key_hash))) {
+      throw new Error('Invalid department binding');
+    }
+    seen.add(department);
+    const endpoints = relays(item.relays);
+    departments.push({
+      department, ...(display_name !== undefined ? { display_name } : {}),
+      key_hash, ...(did !== undefined ? { did } : {}), ...(endpoints.length ? { relays: endpoints } : {}),
+    });
+  }
+  // Match the field order and empty-list omission of Rust WellKnownSendDescriptor.
+  const expected = JSON.stringify({ schema: raw.schema, did, key_hash: keyHash,
+    ...(rawRelays.length ? { relays: rawRelays } : {}), ...(departments.length ? { departments } : {}) });
+  const verified = await verifyCoseSign1(base64UrlToBytes(raw.proof), publicJwkFromDidJwk(did));
+  if (bytesToBase64Url(verified.payload) !== bytesToBase64Url(new TextEncoder().encode(expected))) {
+    throw new Error('Descriptor proof mismatch');
   }
   return {
     domain: cleanDomain,

@@ -7,6 +7,7 @@ pub mod oci_nosql_kv;
 pub mod org_alias;
 pub mod router;
 pub mod s3_object_store;
+pub mod signals;
 pub mod sqlite_store;
 pub mod storage_credentials;
 pub mod tee_gcp;

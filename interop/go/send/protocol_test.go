@@ -614,3 +614,51 @@ func TestSharedReceiptVerificationContract(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedReceiptWire(t *testing.T) {
+	raw, err := os.ReadFile("../../../test/fixtures/receipt-wire.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Receipt json.RawMessage
+		Changes [][2]json.RawMessage
+	}
+	if err = json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var original send.DeliveryReceiptCredential
+	if err = json.Unmarshal(fixture.Receipt, &original); err != nil {
+		t.Fatal(err)
+	}
+	if err = send.VerifyReceiptCredential(&original, original.Issuer); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range fixture.Changes {
+		var path string
+		var obj map[string]any
+		var replacement any
+		if err = json.Unmarshal(change[0], &path); err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(change[1], &replacement); err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(fixture.Receipt, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if parent, key, ok := strings.Cut(path, "."); ok {
+			obj[parent].(map[string]any)[key] = replacement
+		} else {
+			obj[path] = replacement
+		}
+		data, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var changed send.DeliveryReceiptCredential
+		if json.Unmarshal(data, &changed) == nil && send.VerifyReceiptCredential(&changed, original.Issuer) == nil {
+			t.Fatalf("accepted change at %s", path)
+		}
+	}
+}

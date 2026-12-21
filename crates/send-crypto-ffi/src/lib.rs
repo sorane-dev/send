@@ -1655,6 +1655,7 @@ mod tests {
         };
         let desc = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.send.well-known.v1".into(),
                 did: alice.signing.did.clone(),
                 key_hash: bucket.parse().unwrap(),
@@ -1953,6 +1954,7 @@ mod tests {
         }];
         let wk = sign_well_known_descriptor(
             WellKnownSendDescriptor {
+                departments: vec![],
                 schema: "sorane.delivery.wellknown.v1".into(),
                 did: alice.signing.did.clone(),
                 key_hash: alice_kh,

@@ -24,7 +24,7 @@
 | `CA-PRC-01`〜`06` | 必須/推奨 | 調達仕様適合検証（DS-5x2 11.4.4）・CBOM 納品・SLSA 来歴 | 適合（基準提供） | DS-5x2 §11.4.4 の蓄積型 E2EE 要件 `BB-01`〜`BB-08` を HTTP 黒箱検証する [`scripts/check-conformance-blackbox.mjs`](../../scripts/check-conformance-blackbox.mjs)（`npm run conformance:blackbox`）を実装。 |
 | `CA-COM-01`〜`06` | 必須/推奨 | TLS 1.3 + `X25519MLKEM768`・排他ラップ・版巻き戻し防止 | 適合 | 署名付き Manifest + `409 stale_manifest_seq` + PQC 排他ラップに加え、配備テンプレート [`deploy/govcloud/nginx-pqc-tls.conf`](../../deploy/govcloud/nginx-pqc-tls.conf) で TLS 1.3 限定・`X25519MLKEM768` を規定。 |
 | `CA-KEY-02`, `04`, `05`, `07` | 必須/推奨 | 新旧両署名世代交代・PRF ラップ・PQC VC 受領証 | 適合 | `KeySuccessionCert`（`ES256 -> ML-DSA-65/87`）、WebAuthn PRF ラップ、および `ML-DSA-65/87` 送達受領証 VC を TS/Rust 双方で実装・相互検証済み。 |
-| `CA-KEY-08` | 任意 | 長期保存文書への PQC タイムスタンプ重畳 | 試作 | [`protocol/delivery-receipt.ts`](../../protocol/delivery-receipt.ts) および [`crates/send-crypto/src/receipt.rs`](../../crates/send-crypto/src/receipt.rs) にて ASN.1 DER RFC 3161 `TimeStampReq` 生成と `ML-DSA` COSE タイムスタンプ証跡（`evidence.pqc_timestamp`）の発行・検証を実装。外部 TSA の RFC 3161 応答の検証や本番での時刻保証は未確認。 |
+| `CA-KEY-08` | 任意 | 長期保存文書への PQC タイムスタンプ重畳 | 試作 | [`protocol/delivery-receipt.ts`](../../protocol/delivery-receipt.ts) および [`crates/send-crypto/src/receipt.rs`](../../crates/send-crypto/src/receipt.rs) にて ASN.1 DER RFC 3161 `TimeStampReq` 生成と `ML-DSA` COSE タイムスタンプ証跡（`evidence.pqc_timestamp`）の発行・検証を実装。[分離証跡 CLI](relay-parity-rollout.md) で RFC 3161 応答検証をローカル試験済み。外部 TSA での運用と PQC 署名対応は未確認。 |
 | `CA-IDN-01`, `02` | 必須/推奨 | 発行者鍵分離・短命トークン・外部 OIDC IdP PQC 移行 | 適合 / 一部適合 | リレー鍵・外部 Issuer 鍵・利用者鍵を分離済み。g-BizID `entry`/`member`/`prime` 権限境界を TS/Rust に実装し、外部 OIDC IdP（`RS256` / `ES256`）検証は [`crypto-profile-gov-pqc-2027.json`](../schemas/crypto-profile-gov-pqc-2027.json) の `external_idp_verify` 境界および第 3 節例外登録簿に隔離。 |
 
 ---
@@ -54,8 +54,8 @@ node --test test/interop/relay-parity.mjs
    `doctor` は試験用の鍵と Manifest を作り、blob を保存・取得・削除するため、隔離した検証環境で実行する。
    試験中にリレー自身が返す発行者 DID は整合性確認用であり、実配備では別途信頼する発行者を確認する。
 4. 本番切替前に既存の組織窓口を再確認し、実 IdP の署名方式と種別、権限の失効、旧鍵の検証、
-   バックアップ復元とロールバックを検証する。外部 IdP の直接登録では TS は RS256・ES256、
-   Rust は ES256 を扱う。プロファイルに記載した方式のうち実装済みの範囲で運用する。
+   バックアップ復元とロールバックを検証する。外部 IdP の直接登録では TS・Rust ともに RS256・ES256 を扱う。
+   [リレー更新と復旧の確認手順](relay-parity-rollout.md) を参照。
 
 監査集計は Node と Rust ではプロセス単位、Worker では isolate 単位の有界なメモリ記録である。
 照合対象は上記の操作列に限定する。拒否された古典署名も分母と古典署名の件数に含むため、

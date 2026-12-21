@@ -351,3 +351,16 @@ test('shared receipt type and level verification contract', async () => {
     assert.equal((await verifyDeliveryReceiptCredential(vc, issuer.did)).valid, valid, JSON.stringify(subject));
   }
 });
+
+test('shared signed receipt wire contract', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { receipt, changes } = JSON.parse(await readFile(new URL('./fixtures/receipt-wire.json', import.meta.url)));
+  assert.equal((await verifyDeliveryReceiptCredential(receipt, receipt.issuer)).valid, true);
+  for (const [path, replacement] of changes) {
+    const changed = structuredClone(receipt);
+    const parts = path.split('.');
+    const field = parts.pop();
+    parts.reduce((obj, key) => obj[key], changed)[field] = replacement;
+    assert.equal((await verifyDeliveryReceiptCredential(changed, receipt.issuer)).valid, false, path);
+  }
+});

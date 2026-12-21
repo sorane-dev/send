@@ -2268,6 +2268,27 @@ pub fn verify_well_known_descriptor(desc: &WellKnownSendDescriptor) -> Result<()
     if key_hash_from_did(&desc.did)? != desc.key_hash {
         return Err(CoseError::InvalidSignature);
     }
+    let mut seen = std::collections::HashSet::new();
+    for dept in &desc.departments {
+        let id = dept.department.as_bytes();
+        if id.is_empty()
+            || id.len() > 63
+            || !id[0].is_ascii_alphanumeric()
+            || !id
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+            || !seen.insert(&dept.department)
+        {
+            return Err(CoseError::Manifest(
+                "invalid or duplicate department".into(),
+            ));
+        }
+        if let Some(did) = &dept.did
+            && key_hash_from_did(did)? != dept.key_hash
+        {
+            return Err(CoseError::InvalidSignature);
+        }
+    }
     let proof_b64 = desc
         .proof
         .as_deref()

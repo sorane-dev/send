@@ -82,6 +82,13 @@ pub fn verify_receipt_credential_with_issuer(
     {
         return Err(CoseError::Malformed("invalid @context".into()));
     }
+    if vc.vc_type.len() != 2
+        || vc.valid_from.is_empty()
+        || vc.proof.created != vc.valid_from
+        || vc.evidence.as_ref().is_some_and(|e| !e.is_object())
+    {
+        return Err(CoseError::Malformed("invalid receipt metadata".into()));
+    }
     if vc.vc_type.first().map(String::as_str) != Some("VerifiableCredential")
         || !matches!(
             vc.vc_type.get(1).map(String::as_str),
@@ -110,11 +117,7 @@ pub fn verify_receipt_credential_with_issuer(
     if vc.proof.proof_type != "CoseSign1Proof2024" {
         return Err(CoseError::Malformed("unsupported proof type".into()));
     }
-    if !vc
-        .proof
-        .verification_method
-        .starts_with(&format!("{}#", vc.issuer))
-    {
+    if vc.proof.verification_method != format!("{}#root", vc.issuer) {
         return Err(CoseError::InvalidSignature);
     }
 
@@ -170,6 +173,38 @@ mod tests {
         vc.credential_subject =
             serde_json::json!({ "envelope_id": "a".repeat(64), "submitted_at": 9999 });
         assert!(verify_receipt_credential(&vc).is_err());
+    }
+
+    #[test]
+    fn shared_wire_contracts() {
+        let mut doc: send_types::WellKnownSendDescriptor = serde_json::from_str(include_str!(
+            "../../../test/fixtures/organization-well-known.json"
+        ))
+        .unwrap();
+        crate::cose::verify_well_known_descriptor(&doc).unwrap();
+        doc.departments[0].display_name = Some("changed".into());
+        assert!(crate::cose::verify_well_known_descriptor(&doc).is_err());
+
+        let case: Value =
+            serde_json::from_str(include_str!("../../../test/fixtures/receipt-wire.json")).unwrap();
+        let vc: DeliveryReceiptCredential =
+            serde_json::from_value(case["receipt"].clone()).unwrap();
+        verify_receipt_credential(&vc).unwrap();
+        for change in case["changes"].as_array().unwrap() {
+            let mut raw = case["receipt"].clone();
+            let path = change[0].as_str().unwrap();
+            let (parent, key) = match path.split_once('.') {
+                Some((p, k)) => (&mut raw[p], k),
+                None => (&mut raw, path),
+            };
+            parent[key] = change[1].clone();
+            if let Ok(changed) = serde_json::from_value(raw) {
+                assert!(
+                    verify_receipt_credential_with_issuer(&changed, Some(&vc.issuer)).is_err(),
+                    "{path}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -273,6 +308,12 @@ mod tests {
         .unwrap();
         assert!(verify_pqc_timestamp_token(&ts, &digest, Some(tsa.did())).is_ok());
 
+        let mut changed = ts.clone();
+        changed.rfc3161_req_b64u = None;
+        assert!(verify_pqc_timestamp_token(&changed, &digest, Some(tsa.did())).is_err());
+        changed = ts.clone();
+        changed.policy_oid = None;
+        assert!(verify_pqc_timestamp_token(&changed, &digest, Some(tsa.did())).is_err());
         let evidence = serde_json::json!({ "pqc_timestamp": ts });
         let vc = issue_receipt_credential(
             "SubmissionReceiptCredential",
@@ -464,7 +505,11 @@ pub fn verify_pqc_timestamp_token(
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
     let payload: PqcTimestampPayload = serde_json::from_slice(&verified.payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    if payload.schema != "sorane.timestamp.pqc.v1"
+    let request = build_rfc3161_timestamp_req(expected_digest, &evidence.hash_alg, None)?;
+    if evidence.rfc3161_req_b64u.as_deref() != Some(&Base64UrlUnpadded::encode_string(&request))
+        || payload.rfc3161_req_sha256 != hex::encode(Sha256::digest(&request))
+        || payload.policy_oid != evidence.policy_oid
+        || payload.schema != "sorane.timestamp.pqc.v1"
         || payload.tsa_did != evidence.tsa_did
         || payload.gen_time != evidence.gen_time
         || payload.hash_alg != evidence.hash_alg

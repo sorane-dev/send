@@ -36,7 +36,17 @@ pub fn is_valid_jp_corporate_number(digits: &str) -> bool {
 
 /// Normalizes and validates a department ID suffix for `corp:jp:<13>#<dept>`.
 pub fn validate_corporate_department_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            match c {
+                '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                _ => c,
+            }
+            .to_ascii_lowercase()
+        })
+        .collect();
     if trimmed.is_empty() || trimmed.len() > 63 {
         return None;
     }
@@ -56,22 +66,16 @@ pub fn validate_corporate_department_id(raw: &str) -> Option<String> {
 /// Parses `corp:jp:<13digits>` or `corp:jp:<13digits>#<dept>` and validates both parts.
 pub fn parse_corporate_alias_key(alias_key: &str) -> Option<(String, Option<String>)> {
     let rest = alias_key.trim().strip_prefix("corp:jp:")?;
-    if let Some((corp_part, dept_part)) = rest.split_once('#') {
-        let digits: String = corp_part
-            .chars()
-            .filter_map(fullwidth_to_ascii_digit)
-            .collect();
-        let dept = validate_corporate_department_id(dept_part)?;
-        if digits.len() == 13 && is_valid_jp_corporate_number(&digits) {
-            return Some((digits, Some(dept)));
-        }
-        return None;
-    }
-    let digits: String = rest.chars().filter_map(fullwidth_to_ascii_digit).collect();
-    if digits.len() == 13 && is_valid_jp_corporate_number(&digits) {
-        return Some((digits, None));
-    }
-    None
+    let (corp, dept) = match rest.split_once('#') {
+        Some((corp, dept)) => (corp, Some(validate_corporate_department_id(dept)?)),
+        None => (rest, None),
+    };
+    let digits: String = corp
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '－' | '−' | 'ー' | '―' | '‐'))
+        .map(fullwidth_to_ascii_digit)
+        .collect::<Option<_>>()?;
+    is_valid_jp_corporate_number(&digits).then_some((digits, dept))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +110,18 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return None;
+    }
+    if let Some((provider, pair)) = trimmed.split_once(":sub:")
+        && matches!(provider, "oidc" | "digital-auth" | "google" | "gbizid")
+    {
+        let (issuer, subject) = pair.split_once(':')?;
+        let valid = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        };
+        return (valid(issuer) && valid(subject)).then(|| trimmed.to_owned());
     }
     if let Some(rest) = trimmed.strip_prefix("github:") {
         let login = rest.trim().to_ascii_lowercase();
@@ -171,23 +187,12 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
         }
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("corp:jp:") {
-        if let Some((corp_part, dept_part)) = rest.split_once('#') {
-            let digits: String = corp_part
-                .chars()
-                .filter_map(fullwidth_to_ascii_digit)
-                .collect();
-            let dept = validate_corporate_department_id(dept_part)?;
-            if digits.len() == 13 && is_valid_jp_corporate_number(&digits) {
-                return Some(format!("corp:jp:{digits}#{dept}"));
-            }
-            return None;
-        }
-        let digits: String = rest.chars().filter_map(fullwidth_to_ascii_digit).collect();
-        if digits.len() == 13 && is_valid_jp_corporate_number(&digits) {
-            return Some(format!("corp:jp:{digits}"));
-        }
-        return None;
+    if trimmed.starts_with("corp:jp:") {
+        let (digits, dept) = parse_corporate_alias_key(trimmed)?;
+        return Some(match dept {
+            Some(id) => format!("corp:jp:{digits}#{id}"),
+            None => format!("corp:jp:{digits}"),
+        });
     }
     if let Some(rest) = trimmed.strip_prefix("person:blind:") {
         let hex = rest.trim().to_ascii_lowercase();
@@ -248,6 +253,9 @@ pub fn is_reserved_alias_prefix(alias_key: &str) -> bool {
     alias_key.starts_with("github:")
         || alias_key.starts_with("gitlab:")
         || alias_key.starts_with("google:")
+        || alias_key.starts_with("gbizid:")
+        || alias_key.starts_with("digital-auth:")
+        || alias_key.starts_with("oidc:")
         || alias_key.starts_with("corp:jp:")
         || alias_key.starts_with("person:blind:")
         || alias_key.starts_with("matrix:")
@@ -386,9 +394,17 @@ mod tests {
             Some(("8000012010038".into(), Some("pqc-office".into())))
         );
         // Invalid check digit rejected
+        assert!(normalize_alias_key("corp:jp:x8000012010038").is_none());
+        assert_eq!(
+            normalize_alias_key("corp:jp:8000012010038#ＰＱＣ").as_deref(),
+            Some("corp:jp:8000012010038#pqc")
+        );
         assert!(normalize_alias_key("corp:jp:1234567890123").is_none());
         assert!(is_reserved_alias_prefix("corp:jp:8000012010038"));
         assert!(!is_reserved_alias_prefix("local:alice"));
+        let alias = "oidc:sub:aXNz:c3Vi";
+        assert!(is_reserved_alias_prefix(alias));
+        assert_eq!(normalize_alias_key(alias).as_deref(), Some(alias));
         assert!(is_blind_alias(&format!("person:blind:{}", "a".repeat(64))));
         assert_eq!(
             normalize_alias_key("matrix:@Alice:Example.ORG "),

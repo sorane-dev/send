@@ -171,29 +171,20 @@ test('g-BizID role guards reject entry accounts and restrict member accounts to 
 });
 
 test('Multi-department .well-known organization discovery parses department endpoints cleanly', async () => {
-  const kp = await generateSigningKeyPair('ML-DSA-65');
-  const kh = await keyHashFromDid(kp.did);
-  const deptKh = 'b'.repeat(64);
-  const mockFetch = async (url) => {
-    assert.equal(String(url), 'https://agency.example.go.jp/.well-known/sorane-send.json');
-    return new Response(
-      JSON.stringify({
-        schema: 'sorane.delivery.wellknown.v1',
-        did: kp.did,
-        key_hash: kh,
-        relays: [{ priority: 1, url: 'https://relay.example.go.jp/api/delivery/v1', provider: 'govcloud' }],
-        departments: [
-          { department: 'PQC-Office', display_name: 'PQC移行推進室', key_hash: deptKh },
-        ],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  };
-  const resolved = await resolveOrganizationWellKnown('agency.example.go.jp', { fetchImpl: mockFetch });
-  assert.equal(resolved.keyHash, kh);
-  assert.equal(resolved.departments.length, 1);
-  assert.equal(resolved.departments[0].department, 'pqc-office');
-  assert.equal(resolved.departments[0].key_hash, deptKh);
+  const { readFile } = await import('node:fs/promises');
+  const doc = JSON.parse(await readFile(new URL('./fixtures/organization-well-known.json', import.meta.url)));
+  const resolve = data => resolveOrganizationWellKnown('agency.example.go.jp', {
+    fetchImpl: async url => {
+      assert.equal(String(url), 'https://agency.example.go.jp/.well-known/sorane-send.json');
+      return Response.json(data);
+    },
+  });
+  const result = await resolve(doc);
+  assert.deepEqual(result.departments, doc.departments);
+  await assert.rejects(resolve({ ...doc, proof: undefined }));
+  await assert.rejects(resolve({ ...doc, departments: [...doc.departments, ...doc.departments] }));
+  doc.departments[0].display_name = 'changed';
+  await assert.rejects(resolve(doc));
 });
 
 test('shared g-BizID role contract', async () => {

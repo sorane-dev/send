@@ -105,6 +105,8 @@ pub struct RouterOptions {
     pub trusted_issuer_jwks: HashMap<String, Vec<PublicJwk>>,
     pub allowed_git_hosts: HashSet<String>,
     pub organization_policy: crate::org_alias::OrganizationPolicy,
+    pub ssf: Option<crate::signals::Receiver>,
+    pub oidc_keys: crate::signals::Issuers,
     pub oidc_audience: Option<String>,
     pub oidc_issuers: HashMap<String, Vec<String>>,
     pub rate_limit_per_min: u32,
@@ -138,6 +140,8 @@ impl Default for RouterOptions {
                 .map(String::from)
                 .collect(),
             organization_policy: Default::default(),
+            ssf: None,
+            oidc_keys: HashMap::new(),
             oidc_audience: None,
             oidc_issuers: HashMap::new(),
             rate_limit_per_min: 120,
@@ -1708,6 +1712,23 @@ fn manifest_rejection(status: StatusCode, code: &'static str) -> Response {
     response
 }
 
+// Multiple verified aliases can refer to the same already registered manifest.
+// Only a byte-equivalent signed record may be reused. PUT still requires a new sequence.
+async fn ensure_binding_manifest(
+    state: &AppState,
+    key_hash: &KeyHash,
+    manifest: &EndpointManifest,
+) -> Result<(), Response> {
+    match state.store.get_manifest(key_hash).await {
+        Ok(Some(existing)) if &existing == manifest => Ok(()),
+        Ok(_) => store_manifest_checked(state, key_hash, manifest).await,
+        Err(_) => Err(manifest_rejection(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+        )),
+    }
+}
+
 async fn store_manifest_checked(
     state: &AppState,
     key_hash: &KeyHash,
@@ -2135,6 +2156,38 @@ async fn permit_unproved_intake(state: &AppState, bucket: &KeyHash) -> bool {
         })
 }
 
+async fn post_signal(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(config) = opts.ssf.as_ref() else {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    };
+    crate::signals::receive(
+        config,
+        state.store.as_ref(),
+        &headers,
+        &body,
+        now_ms() / 1000,
+    )
+    .await
+}
+
+async fn disabled(state: &AppState, rec: &AliasBindingRecord) -> bool {
+    if rec.attestation.kind != "oidc" {
+        return false;
+    }
+    let (Some(issuer), Some(sub)) = (&rec.attestation.issuer, &rec.oidc_subject) else {
+        return false;
+    };
+    match state.store.account_signal(issuer, sub).await {
+        Ok(signal) => signal.is_some_and(|s| s.disabled),
+        Err(_) => true,
+    }
+}
+
 async fn intake_trust(
     state: &AppState,
     headers: &HeaderMap,
@@ -2155,6 +2208,11 @@ async fn intake_trust(
         .get_alias(&alias)
         .await
         .map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"))?;
+    if let Some(rec) = &binding
+        && disabled(state, rec).await
+    {
+        return Ok(Some(TrustLevel::SelfAsserted));
+    }
     Ok(Some(
         binding
             .filter(|record| {
@@ -5117,7 +5175,7 @@ async fn post_bind_account(
     else {
         return err_json(StatusCode::UNAUTHORIZED, "provider_auth_failed");
     };
-    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+    if let Err(resp) = ensure_binding_manifest(&state, &key_hash, &req.manifest).await {
         return resp;
     }
     let record = AccountBindingRecord {
@@ -5135,6 +5193,7 @@ async fn post_bind_account(
         match state
             .store
             .bind_alias(AliasBindingRecord {
+                oidc_subject: None,
                 alias_key,
                 did: req.manifest.subject_did,
                 key_hash,
@@ -5230,9 +5289,7 @@ async fn post_bind_account_oidc(
     let Ok(key_hash) = key_hash_from_did(&req.manifest.subject_did) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid_manifest");
     };
-    let Ok((issuer, claims)) =
-        verify_es256_jwt_with_jwks(&req.id_token, &opts.trusted_issuer_jwks, sec)
-    else {
+    let Some((issuer, claims)) = crate::signals::oidc(&req.id_token, &opts, sec) else {
         return err_json(StatusCode::UNAUTHORIZED, "oidc_auth_failed");
     };
     let issuer_allowed = if req.provider == "google" {
@@ -5306,7 +5363,17 @@ async fn post_bind_account_oidc(
         .or(email.as_deref())
         .unwrap_or(sub)
         .to_owned();
+    match state.store.account_signal(&issuer, sub).await {
+        Ok(Some(signal)) if signal.disabled => {
+            return err_json(StatusCode::FORBIDDEN, "oidc_account_disabled");
+        }
+        Err(_) => return err_json(StatusCode::SERVICE_UNAVAILABLE, "signal_store_error"),
+        _ => {}
+    }
     let requested_alias = req.alias_key.as_deref().and_then(normalize_alias_key);
+    if req.alias_key.is_some() && requested_alias.is_none() {
+        return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
+    }
     let subject = if req.provider == "google"
         && let Some(ref em) = email
     {
@@ -5345,7 +5412,7 @@ async fn post_bind_account_oidc(
             return err_json(StatusCode::FORBIDDEN, "gbizid_member_requires_department");
         }
         if let Some(corp_no) = claims.get("corporate_number").and_then(|v| v.as_str()) {
-            let Some((norm_corp, _)) = parse_corporate_alias_key(&format!("corp:jp:{corp_no}"))
+            let Some((norm_corp, None)) = parse_corporate_alias_key(&format!("corp:jp:{corp_no}"))
             else {
                 return err_json(StatusCode::FORBIDDEN, "invalid_corporate_number");
             };
@@ -5402,7 +5469,7 @@ async fn post_bind_account_oidc(
             }
         }
     }
-    if let Err(resp) = store_manifest_checked(&state, &key_hash, &req.manifest).await {
+    if let Err(resp) = ensure_binding_manifest(&state, &key_hash, &req.manifest).await {
         return resp;
     }
     let record = AccountBindingRecord {
@@ -5420,6 +5487,7 @@ async fn post_bind_account_oidc(
         match state
             .store
             .bind_alias(AliasBindingRecord {
+                oidc_subject: Some(sub.into()),
                 alias_key,
                 did: req.manifest.subject_did,
                 key_hash,
@@ -5484,6 +5552,9 @@ async fn get_account(State(state): State<AppState>, Query(q): Query<AccountQuery
                 Ok(_) => return err_json(StatusCode::FORBIDDEN, "account_reverification_required"),
                 Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
             };
+            if disabled(&state, &alias).await {
+                return err_json(StatusCode::NOT_FOUND, "account_not_found");
+            }
             binding.did = alias.did;
             binding.key_hash = alias.key_hash;
             let manifest = state
@@ -5671,16 +5742,25 @@ async fn post_bind_alias(
                 Ok(false) => return err_json(StatusCode::UNAUTHORIZED, "vc_verification_failed"),
                 Err(_) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, "store_error"),
             }
-            if let Some(expected_corp) = alias_key.strip_prefix("corp:jp:") {
-                let claimed_corp: String = verified
-                    .claims
-                    .get("corporate_number")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| c.is_ascii_digit())
-                    .collect();
-                if claimed_corp != expected_corp {
+            if let Some((expected, dept)) = parse_corporate_alias_key(&alias_key) {
+                let exact = verified.claims.get("alias_key").and_then(|v| v.as_str())
+                    == Some(alias_key.as_str());
+                let corp = [
+                    "corporate_number",
+                    "company_number",
+                    "corp_id",
+                    "legal_entity_id",
+                ]
+                .iter()
+                .find_map(|key| verified.claims.get(*key).filter(|v| !v.is_null()));
+                let matches = match corp {
+                    Some(value) => value
+                        .as_str()
+                        .and_then(|s| parse_corporate_alias_key(&format!("corp:jp:{s}")))
+                        .is_some_and(|(n, d)| n == expected && d.is_none()),
+                    None => exact,
+                };
+                if !matches || (dept.is_some() && !exact) {
                     return err_json(StatusCode::FORBIDDEN, "alias_key_mismatch");
                 }
             } else if let Some(expected_dom) = alias_key.strip_prefix("web:") {
@@ -5776,12 +5856,13 @@ async fn post_bind_alias(
     }
 
     if let Some(ref manifest) = req.manifest
-        && let Err(resp) = store_manifest_checked(&state, &auth_bucket, manifest).await
+        && let Err(resp) = ensure_binding_manifest(&state, &auth_bucket, manifest).await
     {
         return resp;
     }
 
     let record = AliasBindingRecord {
+        oidc_subject: None,
         alias_key: alias_key.clone(),
         did: auth_did,
         key_hash: auth_bucket,
@@ -5929,6 +6010,9 @@ async fn get_resolve_alias(
     let Some(rec) = rec_opt else {
         return err_json(StatusCode::NOT_FOUND, "alias_not_found");
     };
+    if disabled(&state, &rec).await {
+        return err_json(StatusCode::NOT_FOUND, "alias_not_found");
+    }
     let manifest = state.store.get_manifest(&rec.key_hash).await.ok().flatten();
     let verified = rec.attestation.verification_version == Some(2)
         && rec.trust_level != TrustLevel::SelfAsserted;
@@ -6411,6 +6495,7 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         )
         .route("/api/delivery/v1/self/export", get(get_self_export))
         .route("/api/delivery/v1/self", axum::routing::delete(delete_self))
+        .route("/api/delivery/v1/ssf/push", post(post_signal))
         .route("/api/delivery/v1/receipt-issuer", get(get_receipt_issuer))
         .route("/api/delivery/v1/attestation", get(get_attestation))
         .route("/api/delivery/v1/challenge", get(get_challenge))

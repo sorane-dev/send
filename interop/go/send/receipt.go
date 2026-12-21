@@ -108,7 +108,7 @@ func unsignedReceiptCanonicalPayload(vc *DeliveryReceiptCredential) ([]byte, err
 		"validFrom":         vc.ValidFrom,
 		"credentialSubject": vc.CredentialSubject,
 	}
-	if len(vc.Evidence) > 0 {
+	if vc.Evidence != nil {
 		unsigned["evidence"] = vc.Evidence
 	}
 	raw, err := marshalJSONNoEscape(unsigned)
@@ -223,7 +223,7 @@ func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID st
 	if !slices.Contains(vc.Context, VCContextV2) {
 		return fmt.Errorf("%w: missing VC v2 context", ErrInvalidReceipt)
 	}
-	if len(vc.Type) < 2 || vc.Type[0] != "VerifiableCredential" {
+	if len(vc.Type) != 2 || vc.Type[0] != "VerifiableCredential" {
 		return fmt.Errorf("%w: invalid VC type", ErrInvalidReceipt)
 	}
 	switch vc.Type[1] {
@@ -251,7 +251,7 @@ func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID st
 	if vc.Proof.Type != ProofTypeCOSESign1 || vc.Proof.ProofValue == "" {
 		return fmt.Errorf("%w: unsupported or missing proof", ErrInvalidReceipt)
 	}
-	if !strings.HasPrefix(vc.Proof.VerificationMethod, vc.Issuer+"#") {
+	if vc.ValidFrom == "" || vc.Proof.Created != vc.ValidFrom || vc.Proof.VerificationMethod != vc.Issuer+"#root" {
 		return fmt.Errorf("%w: verificationMethod mismatch", ErrInvalidSignature)
 	}
 
@@ -274,5 +274,47 @@ func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID st
 	if !bytes.Equal(ver.Payload, expectedPayload) {
 		return ErrInvalidSignature
 	}
+	return nil
+}
+
+// Preserve numeric values and reject extensions that the signed representation cannot retain.
+func (vc *DeliveryReceiptCredential) UnmarshalJSON(data []byte) error {
+	type wire DeliveryReceiptCredential
+	var decoded wire
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	// encoding/json matches fields case-insensitively. Require the exact
+	// signed field names, including for the unsigned proof metadata.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for k := range fields {
+		switch k {
+		case "@context", "type", "issuer", "validFrom", "credentialSubject", "proof":
+		case "evidence":
+			if decoded.Evidence == nil {
+				return ErrInvalidReceipt
+			}
+		default:
+			return ErrInvalidReceipt
+		}
+	}
+	var proof map[string]json.RawMessage
+	if err := json.Unmarshal(fields["proof"], &proof); err != nil {
+		return err
+	}
+	for k := range proof {
+		switch k {
+		case "type", "created", "proofValue", "verificationMethod":
+		default:
+			return ErrInvalidReceipt
+		}
+	}
+	*vc = DeliveryReceiptCredential(decoded)
 	return nil
 }

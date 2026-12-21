@@ -38,6 +38,7 @@ import type {
 } from './delivery-threads.js';
 import type { NotificationSubscriptionRecord } from './notification-dispatcher.js';
 import { signS3Request, type S3PresignConfig } from './s3-presign.js';
+import { accountSignalTakesPrecedence, type OidcAccountSignal } from './shared-signals.js';
 import type { TenantJwtReplayCache } from './vc-verifier.js';
 import {
   computeAdminAuditHash,
@@ -478,6 +479,22 @@ export function createKvRelayBundle(
       return item ? (JSON.parse(item.value) as AccountBindingRecord) : null;
     },
 
+    oidcAccountSignals: {
+      async getOidcAccountSignal(issuer, sub) {
+        const item = await kv.get(`ssf#${encodeKeySegment(issuer)}#${encodeKeySegment(sub)}`, '_', clock());
+        return item ? JSON.parse(item.value) as OidcAccountSignal : undefined;
+      },
+      async recordOidcAccountSignal(issuer, sub, next) {
+        const pk = `ssf#${encodeKeySegment(issuer)}#${encodeKeySegment(sub)}`;
+        for (let i = 0; i < CAS_MAX_ATTEMPTS; i++) {
+          const now = clock();
+          const item = await kv.get(pk, '_', now);
+          if (item && !accountSignalTakesPrecedence(next, JSON.parse(item.value))) return;
+          if (await kv.compareAndSwap(pk, '_', item?.rev ?? 0, JSON.stringify(next), now)) return;
+        }
+        throw new Error('signal update contention');
+      },
+    },
     async bindAlias(record, previous) {
       const pk = `alias#${encodeKeySegment(record.alias_key)}`;
       const now = clock();
