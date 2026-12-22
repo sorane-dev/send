@@ -45,6 +45,7 @@ const ASSETS = [
   './protocol/delivery-client.js',
   './protocol/delivery-envelope.js',
   './protocol/delivery-receipt.js',
+  './protocol/receipt-bundle.js',
   './protocol/delivery-verify.js',
   './protocol/drop-transport.js',
   './protocol/file-safety.js',

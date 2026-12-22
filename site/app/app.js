@@ -26,16 +26,12 @@ import {
   StorageBucketRequestError,
   validateSafeHttpsUrl,
 } from './protocol/delivery-client.js';
+import { issueDeliveryReceiptCredential } from './protocol/delivery-receipt.js';
 import {
-  issueDeliveryReceiptCredential,
-  verifyDeliveryReceiptCredential,
-  verifyReceiptTimestampEvidence,
-} from './protocol/delivery-receipt.js';
-import {
-  COMPAT_DEFAULT_PROFILE,
-  GOV_PQC_2027_PROFILE,
-  toAgilityPolicy,
-} from './protocol/ds5x1-profile.js';
+  buildReceiptEvidenceBundle,
+  buildRecipientReceiptSubject,
+  verifyReceiptEvidenceBundle,
+} from './protocol/receipt-bundle.js';
 import {
   assessAttachmentSafety,
   sanitizeAttachmentFilename,
@@ -1576,19 +1572,15 @@ async function ackProcessedEnvelopes(apiBase, processedItems) {
     const recipientReceipts = {};
     const ackMs = Date.now();
     for (const item of batch) {
-      const subject = {
-        id: state.identity.did,
-        envelope_id: item.envelopeId,
-        recipient_did: state.identity.did,
-        verified_at: ackMs,
-        status: 'received',
-        receipt_level: 'principal_confirmed',
-        ...(item.senderDid ? { sender_did: item.senderDid } : {}),
-        ...(item.docSha256 ? { doc_sha256: item.docSha256 } : {}),
-      };
       recipientReceipts[item.envelopeId] = await issueDeliveryReceiptCredential({
         receiptType: 'RecipientReceiptCredential',
-        subject,
+        subject: buildRecipientReceiptSubject({
+          recipientDid: state.identity.did,
+          envelopeId: item.envelopeId,
+          verifiedAtMs: ackMs,
+          senderDid: item.senderDid,
+          docSha256: item.docSha256,
+        }),
         issuerPrivateJwk: state.identity.signing.privateJwk,
         issuerPublicJwk: state.identity.signing.publicJwk,
         issuedAtMs: ackMs,
@@ -1607,93 +1599,12 @@ async function ackProcessedEnvelopes(apiBase, processedItems) {
         recipient_receipts: recipientReceipts,
       }),
     });
-    if (!res.ok) {
-      throw new Error(`Inbox ACK failed (${res.status})`);
-    }
+    if (!res.ok) throw new Error(`Inbox ACK failed (${res.status})`);
   }
 }
 
 let activeReceiptContext = null;
 let activeReceiptBundle = null;
-
-function didJwkAlgLabelBrowser(did) {
-  try {
-    if (typeof did !== 'string' || !did.startsWith('did:jwk:')) return null;
-    const b64 = did.slice('did:jwk:'.length).replace(/-/g, '+').replace(/_/g, '/');
-    const jwk = JSON.parse(atob(b64));
-    if (jwk.kty === 'EC' && jwk.crv === 'P-256') return 'ES256';
-    if (typeof jwk.alg === 'string') return jwk.alg;
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-async function verifyReceiptLayerBrowser({
-  label,
-  expectedType,
-  vc,
-  envelopeId,
-  expectedIssuerDid,
-  expectedDocSha256,
-  agilityPolicy,
-}) {
-  if (!vc) {
-    return { label, present: false, verified: false, error: '未発行（相手側の受領確認待ち）' };
-  }
-  const alg = didJwkAlgLabelBrowser(vc.issuer);
-  const sub = vc.credentialSubject || {};
-  const actualType = Array.isArray(vc.type) ? vc.type[1] : null;
-  if (actualType !== expectedType) {
-    return { label, present: true, verified: false, alg, issuer: vc.issuer, error: `種別不一致 (${actualType})` };
-  }
-  if (sub.envelope_id !== envelopeId) {
-    return { label, present: true, verified: false, alg, issuer: vc.issuer, error: 'envelope_id 不一致' };
-  }
-  const ver = await verifyDeliveryReceiptCredential(vc, expectedIssuerDid, agilityPolicy, {
-    requireMint: true,
-  });
-  if (!ver.valid) {
-    return { label, present: true, verified: false, alg, issuer: vc.issuer, error: ver.reason || '署名検証失敗' };
-  }
-  if (expectedDocSha256 && sub.doc_sha256 && sub.doc_sha256 !== expectedDocSha256) {
-    return { label, present: true, verified: false, alg, issuer: vc.issuer, error: 'doc_sha256 不一致' };
-  }
-  let tsVerified = false;
-  let tsGenTime = null;
-  if (vc.evidence?.pqc_timestamp) {
-    const tsVer = await verifyReceiptTimestampEvidence(
-      vc,
-      vc.evidence.pqc_timestamp.tsa_did,
-      expectedIssuerDid,
-      agilityPolicy,
-    );
-    if (!tsVer.valid) {
-      return {
-        label,
-        present: true,
-        verified: false,
-        alg,
-        issuer: vc.issuer,
-        error: `タイムスタンプ検証失敗 (${tsVer.reason})`,
-      };
-    }
-    tsVerified = true;
-    tsGenTime = vc.evidence.pqc_timestamp.gen_time || null;
-  }
-  return {
-    label,
-    present: true,
-    verified: true,
-    alg,
-    issuer: vc.issuer,
-    validFrom: vc.validFrom,
-    receiptLevel: sub.receipt_level || null,
-    docSha256: sub.doc_sha256 || null,
-    tsVerified,
-    tsGenTime,
-  };
-}
 
 async function refreshReceiptEvidence() {
   const ctx = activeReceiptContext;
@@ -1702,9 +1613,6 @@ async function refreshReceiptEvidence() {
   const layersEl = $('receipt-evidence-layers');
   const dlBtn = $('btn-download-receipt-bundle');
   const profileName = $('receipt-verify-profile')?.value || 'gov-pqc-2027';
-  const agilityPolicy = toAgilityPolicy(
-    profileName === 'compat-default' ? COMPAT_DEFAULT_PROFILE : GOV_PQC_2027_PROFILE,
-  );
 
   if (summaryEl) summaryEl.textContent = 'リレーから3層受領証を取得・検証中...';
   if (layersEl) layersEl.textContent = '';
@@ -1723,78 +1631,51 @@ async function refreshReceiptEvidence() {
     fetch,
     ctx.recipientBucket,
   );
-
   const expectedRecipientDid = ctx.dir === 'out' ? ctx.peerDid : identity.did;
-  const bundle = {
-    schema: 'sorane.delivery.receipt_bundle.v1',
-    envelope_id: ctx.envelopeId,
-    relay_base: apiBase,
-    relay_issuer_did: relayIssuerDid,
-    ...(ctx.dir === 'out' ? { sender_did: identity.did } : ctx.peerDid ? { sender_did: ctx.peerDid } : {}),
-    ...(expectedRecipientDid ? { recipient_did: expectedRecipientDid } : {}),
-    ...(ctx.docSha256 ? { doc_sha256: ctx.docSha256 } : {}),
+  const bundle = buildReceiptEvidenceBundle({
+    envelopeId: ctx.envelopeId,
+    relayBase: apiBase,
+    relayIssuerDid,
+    senderDid: ctx.dir === 'out' ? identity.did : ctx.peerDid,
+    recipientDid: expectedRecipientDid,
+    docSha256: ctx.docSha256,
     profile: profileName,
-    collected_at: Date.now(),
-    ...(rawReceipts.submission_receipt ? { submission_receipt: rawReceipts.submission_receipt } : {}),
-    ...(rawReceipts.delivery_receipt ? { delivery_receipt: rawReceipts.delivery_receipt } : {}),
-    ...(rawReceipts.recipient_receipt ? { recipient_receipt: rawReceipts.recipient_receipt } : {}),
-  };
+    submissionReceipt: rawReceipts.submission_receipt,
+    deliveryReceipt: rawReceipts.delivery_receipt,
+    recipientReceipt: rawReceipts.recipient_receipt,
+  });
+  const report = await verifyReceiptEvidenceBundle(bundle, {
+    profileName,
+    pinnedRelayIssuerDid: relayIssuerDid,
+    expectedRecipientDid,
+    expectedDocSha256: ctx.docSha256 || undefined,
+  });
 
-  const results = [
-    await verifyReceiptLayerBrowser({
-      label: 'L1: 受付証明 (SubmissionReceiptCredential)',
-      expectedType: 'SubmissionReceiptCredential',
-      vc: rawReceipts.submission_receipt,
-      envelopeId: ctx.envelopeId,
-      expectedIssuerDid: relayIssuerDid,
-      agilityPolicy,
-    }),
-    await verifyReceiptLayerBrowser({
-      label: 'L2: リレー引渡証明 (RelayDeliveryReceiptCredential)',
-      expectedType: 'RelayDeliveryReceiptCredential',
-      vc: rawReceipts.delivery_receipt,
-      envelopeId: ctx.envelopeId,
-      expectedIssuerDid: relayIssuerDid,
-      agilityPolicy,
-    }),
-    await verifyReceiptLayerBrowser({
-      label: 'L3: 受信者受領証明 (RecipientReceiptCredential)',
-      expectedType: 'RecipientReceiptCredential',
-      vc: rawReceipts.recipient_receipt,
-      envelopeId: ctx.envelopeId,
-      expectedIssuerDid: expectedRecipientDid,
-      expectedDocSha256: ctx.docSha256,
-      agilityPolicy,
-    }),
-  ];
-
-  const allThree = results.every((r) => r.verified);
-  const verifiedCount = results.filter((r) => r.verified).length;
+  const verifiedCount = report.layers.filter((r) => r.verified).length;
   if (summaryEl) {
-    summaryEl.textContent = allThree
-      ? `✅ 3層すべての PQC 受領証を検証済み（${profileName}）`
-      : `⚠ ${verifiedCount}/3 層を検証済み（${profileName}）`;
+    summaryEl.textContent = report.allThreeLayersVerified
+      ? `✅ 3層すべての PQC 受領証を検証済み（${report.profile}）`
+      : `⚠ ${verifiedCount}/3 層を検証済み（${report.profile}）`;
   }
   if (layersEl) {
     layersEl.textContent = '';
-    for (const r of results) {
+    for (const r of report.layers) {
       const card = document.createElement('div');
       card.className = 'cred-bubble-card mt-sm';
       const head = document.createElement('strong');
       head.textContent = `${r.verified ? '✅' : r.present ? '❌' : '⏳'} ${r.label}`;
-      card.appendChild(head);
       const detail = document.createElement('div');
       detail.className = 'small muted';
-      if (r.verified) {
-        const parts = [`alg: ${r.alg || 'unknown'}`, `validFrom: ${r.validFrom}`];
-        if (r.receiptLevel) parts.push(`level: ${r.receiptLevel}`);
-        if (r.docSha256) parts.push(`doc_sha256: ${r.docSha256.slice(0, 16)}…`);
-        if (r.tsVerified) parts.push(`TSA: ${r.tsGenTime || 'verified'}`);
-        detail.textContent = parts.join(' · ');
-      } else {
-        detail.textContent = r.error || '未検証';
-      }
-      card.appendChild(detail);
+      detail.textContent = r.verified
+        ? [
+          `alg: ${r.alg || 'unknown'}`,
+          `validFrom: ${r.validFrom}`,
+          r.receiptLevel ? `level: ${r.receiptLevel}` : null,
+          r.docSha256 ? `doc_sha256: ${r.docSha256.slice(0, 16)}…` : null,
+          r.tsVerified ? `TSA: ${r.tsGenTime || 'verified'}` : null,
+        ].filter(Boolean).join(' · ')
+        : (r.error || '未検証');
+      card.append(head, detail);
       layersEl.appendChild(card);
     }
   }
