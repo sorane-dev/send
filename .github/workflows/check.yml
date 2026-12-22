@@ -106,7 +106,7 @@ jobs:
             test/kvs-aws-dynamodb-and-tee.test.mjs test/kvs-stateless-containers.test.mjs \
             test/roster-identity-match.test.mjs | tee "$RUNNER_TEMP/relay.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/relay.tap"
-          test "$(grep -c '^ok .* HTTP relay / ' "$RUNNER_TEMP/relay.tap")" -eq 4
+          test "$(grep -c '^ok .* HTTP relay / ' "$RUNNER_TEMP/relay.tap")" -eq 6
       - working-directory: interop/go
         run: go vet ./...
       - run: mkdir -p artifacts
