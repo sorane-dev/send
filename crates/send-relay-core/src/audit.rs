@@ -38,17 +38,18 @@ impl CryptoAuditEvent {
     }
 
     pub fn with_alg(mut self, alg: Option<String>) -> Self {
-        self.alg = alg;
+        self.alg = alg.filter(|s| !s.trim().is_empty());
         self
     }
 
     pub fn with_error(mut self, error_code: impl Into<String>) -> Self {
-        self.error_code = Some(error_code.into());
+        let code = error_code.into();
+        self.error_code = (!code.trim().is_empty()).then_some(code);
         self
     }
 
     pub fn with_bucket(mut self, bucket: &str) -> Self {
-        self.bucket_prefix = Some(bucket.chars().take(12).collect());
+        self.bucket_prefix = (!bucket.is_empty()).then(|| bucket.chars().take(12).collect());
         self
     }
 }
@@ -133,6 +134,10 @@ impl CryptoAuditLog {
             events: Mutex::new(events),
             capacity: self.capacity,
         })
+    }
+
+    pub fn list_events(&self) -> Vec<CryptoAuditEvent> {
+        self.events.lock().unwrap().iter().cloned().collect()
     }
 
     pub fn record(&self, mut ev: CryptoAuditEvent) {

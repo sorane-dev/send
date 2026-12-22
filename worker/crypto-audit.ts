@@ -80,20 +80,23 @@ export function extractAlgFromDidJwk(did?: string): string | undefined {
 }
 
 export function createMemoryCryptoAuditCollector(maxEvents = 2000): CryptoAuditCollector {
+  const capacity = Math.max(1, Math.floor(maxEvents));
   const events: CryptoAuditEvent[] = [];
 
   return {
     record(ev) {
+      const alg = ev.alg?.trim();
+      const errorCode = ev.error_code?.trim();
       const sanitized: CryptoAuditEvent = {
         ts: ev.ts,
         event: ev.event,
         outcome: ev.outcome,
         profile: ev.profile || 'compat-default',
-        ...(ev.alg ? { alg: ev.alg } : {}),
-        ...(ev.error_code ? { error_code: ev.error_code } : {}),
-        ...(ev.bucket_prefix ? { bucket_prefix: ev.bucket_prefix.slice(0, 12) } : {}),
+        ...(alg ? { alg } : {}),
+        ...(errorCode ? { error_code: errorCode } : {}),
+        ...(ev.bucket_prefix ? { bucket_prefix: Array.from(ev.bucket_prefix).slice(0, 12).join('') } : {}),
       };
-      if (events.length >= maxEvents) {
+      if (events.length >= capacity) {
         events.shift();
       }
       events.push(sanitized);

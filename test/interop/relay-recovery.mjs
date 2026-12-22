@@ -37,7 +37,7 @@ export async function deliveryBatch(base, recipient, manifest, bucket) {
     envelope_ids: [id], recipient_receipts: { [id]: receipt },
   });
   const signed = (id, type, level) => issueDeliveryReceiptCredential({
-    receiptType: type, subject: { envelope_id: id, receipt_level: level },
+    receiptType: type, subject: { id: recipient.did, envelope_id: id, receipt_level: level },
     issuerPrivateJwk: recipient.privateJwk, issuerPublicJwk: recipient.publicJwk,
   });
   const id = ids[0];

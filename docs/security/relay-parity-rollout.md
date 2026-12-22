@@ -2,10 +2,10 @@
 
 ## リリース前の互換性確認
 
-- Node と Rust の直接登録 `/accounts/bind-oidc` で RS256 と ES256 を扱う。発行者ごとに `VC_TRUSTED_ISSUER_JWKS` を指定し、対象の issuer、audience、署名方式、kid、nonce、期限を実 IdP と照合する。複数の署名鍵が対象になる期間は必ず kid を付ける。SSF の署名鍵は `DELIVERY_SSF_RECEIVER` で別に設定する。
+- Node と Rust の直接登録 `/accounts/bind-oidc` で RS256 と ES256 を扱う。発行者ごとに `VC_TRUSTED_ISSUER_JWKS` を指定し、対象の issuer、audience、署名方式、kid、nonce、期限を実 IdP と照合する。複数の署名鍵が対象になる期間は必ず kid を付ける。SD-JWT VC 検証は両ランタイムとも ES256・RS256・ML-DSA-65・ML-DSA-87（kid 照合付き）を扱う。Rust リレーは閉域・再現性のため静的にピン留めした `VC_TRUSTED_ISSUER_JWKS` のみを参照する（TS リレーの `VC_TRUSTED_ISSUERS` による動的 JWKS 取得を使う場合も、本番互換運用では `VC_TRUSTED_ISSUER_JWKS` を併用する）。SSF の署名鍵は `DELIVERY_SSF_RECEIVER` で別に設定する。
 - g-BizID の法人窓口は `corp:jp:<法人番号>`、部署は末尾に `#<部署ID>` を付ける。既存の `gbizid:<法人番号>`、所有者未確認、旧レコードで issuer または内部の oidc_subject が欠けているものを抽出する。旧レコードでは無効化イベントとの照合を保証できない。公開を止めた状態で所有者と部署権限を再確認し、再登録して旧名の参照を解除する。法人番号から個人の sub を推定しない。
 - `.well-known/sorane-send.json` は署名必須。署名対象は schema、did、key_hash、relays、departments の順に UTF-8 JSON として符号化し、空の一覧と proof を除く。部署 ID は小文字 ASCII の英数字で開始し、以降は英数字とハイフン、下線で全長 63 文字まで。配布前に[共通例](../../test/fixtures/organization-well-known.json)と照合する。ドメインと組織の関係は運用側で別途確認する。
-- 受領証の proof.created と validFrom は同一表記、verificationMethod は発行者 DID に `#root` を付ける。独自拡張がある既存証跡は原本を保存したまま事前検証する。組み込みの COSE 時刻証跡を追加する TS 関数 `attachPqcTimestampToReceipt` には再署名用の issuerPrivateJwk と issuerPublicJwk も必要になった。発行者鍵を持たない検証者は次の分離証跡を使う。
+- 受領証の proof.created と validFrom は同一表記、verificationMethod は発行者 DID に `#root` を付ける。`/inbox/ack` での新規受領証受付は稼働中の `agilityPolicy`（`gov-pqc-2027` では ES256 拒否）と subject 必須項目を強制する。独自拡張がある既存証跡は原本を保存したまま事前検証する。組み込みの COSE 時刻証跡を追加する TS 関数 `attachPqcTimestampToReceipt` には再署名用の issuerPrivateJwk と issuerPublicJwk も必要になった。発行者鍵を持たない検証者は次の分離証跡を使う。
 
 ## RFC 3161 分離証跡
 
@@ -28,9 +28,9 @@ URL を省くとオフラインで再検証する。改行や空白も保持す�
 ## COSE 時刻証跡の検証
 
 検証者は、信頼する TSA の DID を別経路で取得し、TS の `verifyPqcTimestampToken` と
-`verifyReceiptTimestampEvidence` の最終引数に渡す。Rust でも期待する DID を `Some` で指定する。
+`verifyReceiptTimestampEvidence` の引数に渡す（Rust は `verify_pqc_timestamp_token_with_policy` / `verify_receipt_timestamp_evidence` に `Some(&tsa_did)` と任意の `AgilityPolicy` を渡す）。
 省略した場合は検証に失敗する。証跡内の DID をそのまま信頼先に指定しない。
-受領証の発行者も期待する DID と照合する。時刻は UTC の Z 表記で、秒の小数部は最大 3 桁とする。
+受領証の発行者も期待する DID と照合し、`gen_time` が受領証の `validFrom` 以降であること、および `gov-pqc-2027` 等の厳格ポリシー下では `sha-256` / `ES256` へのダウングレードを拒否することを確認する。時刻は UTC の Z 表記で、秒の小数部は最大 3 桁とする。
 COSE 証跡の相互検証では RFC 3161 要求の DER バイト列も照合する。
 外部 TSA が発行する CMS 応答の検証には上記の分離証跡 CLI を使う。
 

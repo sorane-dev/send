@@ -2,7 +2,7 @@
 //! Profile A (Directory / Alias normalization & blind privacy) and Profile D (OID4VP gates).
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use send_crypto::cose::verify_es256_jwk;
+use send_crypto::cose::{verify_es256_jwk, verify_ml_dsa_65_jwk, verify_ml_dsa_87_jwk};
 use send_types::{DidJwk, PublicJwk};
 
 fn fullwidth_to_ascii_digit(c: char) -> Option<char> {
@@ -137,29 +137,20 @@ pub fn normalize_alias_key(raw: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix("gitlab:") {
         let body = rest.trim().to_ascii_lowercase();
-        if let Some((host, user)) = body.split_once(':') {
-            if !host.is_empty()
-                && host.contains('.')
-                && host
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
-                && !user.is_empty()
-                && user.len() <= 64
-                && user
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-            {
-                return Some(format!("gitlab:{host}:{user}"));
-            }
-            return None;
-        }
-        if !body.is_empty()
-            && body.len() <= 64
-            && body
+        let (host, user) = body.split_once(':')?;
+        if !host.is_empty()
+            && host.len() <= 120
+            && host.contains('.')
+            && host
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+            && !user.is_empty()
+            && user.len() <= 64
+            && user
                 .bytes()
                 .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
         {
-            return Some(format!("gitlab:{body}"));
+            return Some(format!("gitlab:{host}:{user}"));
         }
         return None;
     }
@@ -308,7 +299,11 @@ pub fn verify_oid4vp_kb_jwt_strict(
 
     let header: serde_json::Value =
         serde_json::from_slice(&header_bytes).map_err(|_| "malformed_kb_jwt")?;
-    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+    let alg = header
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .ok_or("unsupported_kb_jwt_alg")?;
+    if !matches!(alg, "ES256" | "ML-DSA-65" | "ML-DSA-87") {
         return Err("unsupported_kb_jwt_alg");
     }
     if header.get("typ").and_then(|v| v.as_str()) != Some("kb+jwt") {
@@ -344,8 +339,13 @@ pub fn verify_oid4vp_kb_jwt_strict(
         .decode_public_jwk()
         .map_err(|_| "invalid_holder_did")?;
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    verify_es256_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes)
-        .map_err(|_| "invalid_kb_jwt_signature")?;
+    let verify_res = match alg {
+        "ES256" => verify_es256_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes),
+        "ML-DSA-65" => verify_ml_dsa_65_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes),
+        "ML-DSA-87" => verify_ml_dsa_87_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes),
+        _ => return Err("unsupported_kb_jwt_alg"),
+    };
+    verify_res.map_err(|_| "invalid_kb_jwt_signature")?;
     Ok(())
 }
 
@@ -454,6 +454,46 @@ mod tests {
         assert!(verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://evil.example", "n-123").is_err());
         assert!(
             verify_oid4vp_kb_jwt(&jwt, &holder.did, "https://relay.example.jp", "wrong").is_err()
+        );
+    }
+
+    #[test]
+    fn oid4vp_kb_jwt_supports_ml_dsa_65_and_87() {
+        use send_crypto::cose::{CoseSigner, SigningKeyPair};
+
+        let holder65 = SigningKeyPair::generate_ml_dsa_65().unwrap();
+        let hdr65 = Base64UrlUnpadded::encode_string(br#"{"alg":"ML-DSA-65","typ":"kb+jwt"}"#);
+        let pay65 = Base64UrlUnpadded::encode_string(
+            serde_json::json!({ "aud": "https://relay.example.jp", "nonce": "n-65" })
+                .to_string()
+                .as_bytes(),
+        );
+        let msg65 = format!("{hdr65}.{pay65}");
+        let sig65 = holder65.sign(msg65.as_bytes()).unwrap();
+        let jwt65 = format!("{msg65}.{}", Base64UrlUnpadded::encode_string(&sig65));
+        assert!(
+            verify_oid4vp_kb_jwt(&jwt65, holder65.did(), "https://relay.example.jp", "n-65")
+                .is_ok()
+        );
+
+        let holder87 = SigningKeyPair::generate_ml_dsa_87().unwrap();
+        let hdr87 = Base64UrlUnpadded::encode_string(br#"{"alg":"ML-DSA-87","typ":"kb+jwt"}"#);
+        let pay87 = Base64UrlUnpadded::encode_string(
+            serde_json::json!({ "aud": "https://relay.example.jp", "nonce": "n-87" })
+                .to_string()
+                .as_bytes(),
+        );
+        let msg87 = format!("{hdr87}.{pay87}");
+        let sig87 = holder87.sign(msg87.as_bytes()).unwrap();
+        let jwt87 = format!("{msg87}.{}", Base64UrlUnpadded::encode_string(&sig87));
+        assert!(
+            verify_oid4vp_kb_jwt(&jwt87, holder87.did(), "https://relay.example.jp", "n-87")
+                .is_ok()
+        );
+        // Cross-holder mismatch must fail
+        assert!(
+            verify_oid4vp_kb_jwt(&jwt87, holder65.did(), "https://relay.example.jp", "n-87")
+                .is_err()
         );
     }
 }

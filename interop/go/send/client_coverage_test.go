@@ -2130,7 +2130,7 @@ func TestReceiptCoverageAndErrorPaths(t *testing.T) {
 	}
 	vc, err := IssueReceiptCredential(
 		"SubmissionReceiptCredential",
-		map[string]any{"id": issuer.DID, "flag": true, "empty": nil},
+		map[string]any{"id": issuer.DID, "envelope_id": "env-cov-1", "flag": true, "empty": nil},
 		issuer,
 		"",
 		map[string]any{"relay": "mock"},

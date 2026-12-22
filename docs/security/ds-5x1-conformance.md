@@ -31,10 +31,10 @@
 
 ### 2.1 リレーの適合試験と切替手順
 
-Node と Rust の起動時に `DELIVERY_AGILITY_POLICY=gov-pqc-2027` を指定できる。
-[政府向けプロファイル](../schemas/crypto-profile-gov-pqc-2027.json) は TS の定義と全項目を照合し、
-変換結果を [Rust が読み込むポリシー](../../crates/send-crypto/src/gov-pqc-2027.json) と照合する。
-同じ暗号ファミリーに異なる利用制限が混在する場合、変換を中止する。
+Node と Rust の起動時に `DELIVERY_AGILITY_POLICY=gov-pqc-2027` または `DELIVERY_AGILITY_POLICY=compat-default` を指定できる。
+[政府向けプロファイル](../schemas/crypto-profile-gov-pqc-2027.json) および [標準互換プロファイル](../schemas/crypto-profile-compat-default.json) は TS の定義・CBOM 受入れ検査と全項目を照合し、
+変換結果を [Rust が読み込むポリシー](../../crates/send-crypto/src/gov-pqc-2027.json)（および [`compat-default.json`](../../crates/send-crypto/src/compat-default.json)）と照合する。
+同じ暗号ファミリーに異なる利用制限が混在する場合、TS・Rust 双方で変換を中止する。
 
 1. 切替前に対象環境の発行者 DID、署名鍵の保管先、受領証の検証に必要な旧公開鍵を確認する。
    空のストアではこのプロファイルで ML-DSA-65 を生成する。既設鍵を自動交換する機能はない。
@@ -50,11 +50,11 @@ node --test test/interop/relay-parity.mjs
 ```
 
 3. [HTTP 試験](../../test/interop/relay-parity.mjs) は各リレーを名前指定と JSON 指定で起動し、
-   診断 5 項目、BB-01〜08、同一操作列に対する監査集計を確認する。
+   診断 5 項目、BB-01〜10（3 層受領証・受領証異常系・組織名前空間異常系を含む）、同一操作列に対する監査集計・イベント一覧を確認する。
    `doctor` は試験用の鍵と Manifest を作り、blob を保存・取得・削除するため、隔離した検証環境で実行する。
    試験中にリレー自身が返す発行者 DID は整合性確認用であり、実配備では別途信頼する発行者を確認する。
 4. 本番切替前に既存の組織窓口を再確認し、実 IdP の署名方式と種別、権限の失効、旧鍵の検証、
-   バックアップ復元とロールバックを検証する。外部 IdP の直接登録では TS・Rust ともに RS256・ES256 を扱う。
+   バックアップ復元とロールバックを検証する。外部 IdP の直接登録では TS・Rust ともに RS256・ES256 を扱い、SD-JWT VC 検証では ES256・RS256・ML-DSA-65・ML-DSA-87（kid 照合付き）を扱う。
    [リレー更新と復旧の確認手順](relay-parity-rollout.md) を参照。
 
 監査集計は Node と Rust の SQLite 構成では DB ごと、Worker では専用の Durable Object ごとに保持する。

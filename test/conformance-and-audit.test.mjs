@@ -17,7 +17,7 @@ import { createMemoryCryptoAuditCollector } from '../worker/crypto-audit.js';
 
 const CHECKED_IN_CBOM = JSON.parse(readFileSync('docs/security/cbom.cdx.json', 'utf8'));
 
-test('DS-5x2 §11.4.4 black-box conformance suite passes 8/8 checks against Worker relay & CLI --self-test', async () => {
+test('DS-5x2 §11.4.4 black-box conformance suite passes 10/10 checks against Worker relay & CLI --self-test', async () => {
   const store = createMemoryDeliveryRelayStore();
   const blobStore = createMemoryBlobStore();
   const collector = createMemoryCryptoAuditCollector();
@@ -40,8 +40,8 @@ test('DS-5x2 §11.4.4 black-box conformance suite passes 8/8 checks against Work
     profile: GOV_PQC_2027_PROFILE,
   });
   assert.equal(report.passed, true, JSON.stringify(report, null, 2));
-  assert.equal(report.passedCount, 8);
-  assert.equal(report.total, 8);
+  assert.equal(report.passedCount, 10);
+  assert.equal(report.total, 10);
 
   const cliOut = execFileSync(
     process.execPath,
@@ -50,7 +50,7 @@ test('DS-5x2 §11.4.4 black-box conformance suite passes 8/8 checks against Work
   );
   const cliReport = JSON.parse(cliOut);
   assert.equal(cliReport.passed, true);
-  assert.equal(cliReport.passedCount, 8);
+  assert.equal(cliReport.passedCount, 10);
 });
 
 test('Zero-knowledge crypto audit endpoint (/admin/crypto-posture) & CBOM reconciliation CLI enforce policy', async () => {

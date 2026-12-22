@@ -364,3 +364,38 @@ test('shared signed receipt wire contract', async () => {
     assert.equal((await verifyDeliveryReceiptCredential(changed, receipt.issuer)).valid, false, path);
   }
 });
+
+test('receipt verification enforces agilityPolicy and matches Rust alg set (ES256, ML-DSA-65/87)', async () => {
+  const { GOV_PQC_2027_PROFILE, toAgilityPolicy } = await import('../protocol/ds5x1-profile.js');
+  const gov = toAgilityPolicy(GOV_PQC_2027_PROFILE);
+  const esIssuer = await generateSigningKeyPair('ES256');
+  const esVc = await issueDeliveryReceiptCredential({
+    receiptType: 'RecipientReceiptCredential',
+    subject: { id: esIssuer.did, envelope_id: 'a'.repeat(64), receipt_level: 'principal_confirmed' },
+    issuerPrivateJwk: esIssuer.privateJwk,
+    issuerPublicJwk: esIssuer.publicJwk,
+  });
+  assert.equal((await verifyDeliveryReceiptCredential(esVc, esIssuer.did, gov, { requireMint: false })).valid, true);
+  assert.equal((await verifyDeliveryReceiptCredential(esVc, esIssuer.did, gov, { requireMint: true })).valid, false);
+
+  const slhIssuer = await generateSigningKeyPair('SLH-DSA-SHA2-128f');
+  const slhVc = await issueDeliveryReceiptCredential({
+    receiptType: 'SubmissionReceiptCredential',
+    subject: { id: slhIssuer.did, envelope_id: 'b'.repeat(64) },
+    issuerPrivateJwk: slhIssuer.privateJwk,
+    issuerPublicJwk: slhIssuer.publicJwk,
+  });
+  assert.equal((await verifyDeliveryReceiptCredential(slhVc, slhIssuer.did)).valid, true);
+  assert.equal((await verifyDeliveryReceiptCredential(slhVc, slhIssuer.did, gov)).valid, false);
+
+  const fnIssuer = await generateSigningKeyPair('FN-DSA-512');
+  const fnVc = await issueDeliveryReceiptCredential({
+    receiptType: 'SubmissionReceiptCredential',
+    subject: { id: fnIssuer.did, envelope_id: 'c'.repeat(64) },
+    issuerPrivateJwk: fnIssuer.privateJwk,
+    issuerPublicJwk: fnIssuer.publicJwk,
+  });
+  const fnVer = await verifyDeliveryReceiptCredential(fnVc, fnIssuer.did);
+  assert.equal(fnVer.valid, false);
+  assert.equal(fnVer.reason, 'unsupported_receipt_alg');
+});

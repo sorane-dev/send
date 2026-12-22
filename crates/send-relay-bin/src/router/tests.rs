@@ -6943,3 +6943,82 @@ async fn admin_crypto_readiness_tracks_live_manifest_telemetry_and_external_deps
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vc_jwt_verification_supports_ml_dsa_65_87_rs256_and_kid_matching() {
+    use send_crypto::cose::{CoseSigner, SigningKeyPair};
+
+    let now_sec = now_ms() / 1000;
+    let iss = "https://idp.example.jp";
+
+    let kp65 = SigningKeyPair::generate_ml_dsa_65().unwrap();
+    let kp87 = SigningKeyPair::generate_ml_dsa_87().unwrap();
+    let es = Es256SigningKeyPair::generate().unwrap();
+
+    let mut jwk65 = serde_json::to_value(kp65.public_jwk()).unwrap();
+    jwk65["kid"] = serde_json::json!("k-65");
+    let mut jwk87 = serde_json::to_value(kp87.public_jwk()).unwrap();
+    jwk87["kid"] = serde_json::json!("k-87");
+    let mut jwk_es = serde_json::to_value(&es.public_jwk).unwrap();
+    jwk_es["kid"] = serde_json::json!("k-es");
+    let jwk_rsa = serde_json::json!({
+        "kty": "RSA",
+        "n": "tV6LZhwni_dOnCw0eXSV6Bq8USoPTgG0fA6eaW1HOlVAWcUi2enZ9fhhKkj6GqE803GE4vuxrwNFxz4j06nXBJtPeGCp__-9DDsxUzv6-Cgpo0MA4H-cFJtdY9Z2EFeanvaeYj8pe-A0tjK7Q61DzwQeJJ_q27SA-ptvnulKcL9qO3A7yqFEFXYScai0gRIkwxU0okxO9PcimEyLAsZC3RXch1LWnzfdd7L0S68AITd5lxygttpY214EIXPQnz6kngi4fhIqHbpbZa4EXJtGHItqWnXpEsotxVb7CxRiRk8HmDwlp2FdY9Xj1OwP86rFUnAO1IWW0DnhjsCdDenNZw",
+        "e": "AQAB",
+        "kid": "rsa-k1",
+        "alg": "RS256"
+    });
+
+    let mut oidc_keys = HashMap::new();
+    oidc_keys.insert(iss.to_owned(), vec![jwk65, jwk87, jwk_es, jwk_rsa]);
+    let empty_trusted: HashMap<String, Vec<PublicJwk>> = HashMap::new();
+
+    // ML-DSA-65 with matching kid
+    let h65 = Base64UrlUnpadded::encode_string(br#"{"alg":"ML-DSA-65","kid":"k-65","typ":"JWT"}"#);
+    let p65 = Base64UrlUnpadded::encode_string(
+        serde_json::json!({ "iss": iss, "sub": "u65", "exp": now_sec + 600 })
+            .to_string()
+            .as_bytes(),
+    );
+    let m65 = format!("{h65}.{p65}");
+    let s65 = kp65.sign(m65.as_bytes()).unwrap();
+    let jwt65 = format!("{m65}.{}", Base64UrlUnpadded::encode_string(&s65));
+    let (got_iss, got_claims) =
+        verify_vc_jwt_with_keys(&jwt65, &oidc_keys, &empty_trusted, now_sec).unwrap();
+    assert_eq!(got_iss, iss);
+    assert_eq!(got_claims["sub"], "u65");
+
+    // ML-DSA-87 with matching kid
+    let h87 = Base64UrlUnpadded::encode_string(br#"{"alg":"ML-DSA-87","kid":"k-87","typ":"JWT"}"#);
+    let p87 = Base64UrlUnpadded::encode_string(
+        serde_json::json!({ "iss": iss, "sub": "u87", "exp": now_sec + 600 })
+            .to_string()
+            .as_bytes(),
+    );
+    let m87 = format!("{h87}.{p87}");
+    let s87 = kp87.sign(m87.as_bytes()).unwrap();
+    let jwt87 = format!("{m87}.{}", Base64UrlUnpadded::encode_string(&s87));
+    let (_, got_claims87) =
+        verify_vc_jwt_with_keys(&jwt87, &oidc_keys, &empty_trusted, now_sec).unwrap();
+    assert_eq!(got_claims87["sub"], "u87");
+
+    // Wrong kid must fail even with valid signature from another key
+    let h_bad_kid =
+        Base64UrlUnpadded::encode_string(br#"{"alg":"ML-DSA-65","kid":"wrong-kid","typ":"JWT"}"#);
+    let m_bad_kid = format!("{h_bad_kid}.{p65}");
+    let s_bad_kid = kp65.sign(m_bad_kid.as_bytes()).unwrap();
+    let jwt_bad_kid = format!(
+        "{m_bad_kid}.{}",
+        Base64UrlUnpadded::encode_string(&s_bad_kid)
+    );
+    assert_eq!(
+        verify_vc_jwt_with_keys(&jwt_bad_kid, &oidc_keys, &empty_trusted, now_sec).unwrap_err(),
+        "invalid_issuer_signature"
+    );
+
+    // RS256 with matching kid (pre-signed public test vector, no private key committed)
+    let rs256_jwt = "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS1rMSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmpwIiwic3ViIjoicnNhLXVzZXIiLCJleHAiOjQxMDI0NDQ4MDB9.pAxPm8PbiguykuX_yS2weTJCkIX9_eMx9gqfzYsIYgjIQQRpa1vo783tqshbb2JLDOZC9_ODh8SmmPElMHuzMBg1mEzuReBoQm9qsJgNhlUywgehthMNYg9NG9J3VT4x069STiqlv3VWp-WMwy45Wk9p-jJ3SBI5-dE0TP8dFyOHUGbzXZV2V5lsHZqvACJkq-0NsLrJeJ44ybw6pmkNzaSsx8PLroIOEvRWPiTCHjbw9YgqkoKvvuQFJxdnBLvb1j-5LGlqIFCVCN7msC0d67UYCK8Rk2FybIAk9ieOuw9mnN3PqojudjvQl4ME6ANkVu0NJBHvqabkIGvueZdESQ";
+    let (_, got_rsa) =
+        verify_vc_jwt_with_keys(rs256_jwt, &oidc_keys, &empty_trusted, now_sec).unwrap();
+    assert_eq!(got_rsa["sub"], "rsa-user");
+}

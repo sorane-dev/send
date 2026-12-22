@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -214,6 +215,121 @@ func IssueRecipientReceiptCredential(
 	return IssueReceiptCredential("RecipientReceiptCredential", subject, recipient, createdISO, nil)
 }
 
+func hasNonEmptyStringField(subject map[string]any, key string) bool {
+	raw, exists := subject[key]
+	if !exists {
+		return false
+	}
+	s, ok := raw.(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
+func optNonEmptyStringField(subject map[string]any, key string) bool {
+	raw, exists := subject[key]
+	if !exists {
+		return true
+	}
+	s, ok := raw.(string)
+	return ok && strings.TrimSpace(s) != ""
+}
+
+func optNonNegNumberField(subject map[string]any, key string) bool {
+	raw, exists := subject[key]
+	if !exists {
+		return true
+	}
+	switch n := raw.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0
+	case float64:
+		return !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0
+	case float32:
+		f := float64(n)
+		return !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0
+	case int:
+		return n >= 0
+	case int64:
+		return n >= 0
+	case int32:
+		return n >= 0
+	case uint, uint64, uint32:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateReceiptSubject(receiptType string, subject map[string]any) error {
+	if !hasNonEmptyStringField(subject, "envelope_id") {
+		return fmt.Errorf("%w: missing envelope_id", ErrInvalidReceipt)
+	}
+	switch receiptType {
+	case "SubmissionReceiptCredential":
+		if _, hasAcked := subject["acked_at"]; hasAcked {
+			return fmt.Errorf("%w: submission receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if _, hasVerified := subject["verified_at"]; hasVerified {
+			return fmt.Errorf("%w: submission receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if !optNonEmptyStringField(subject, "recipient_bucket") ||
+			!optNonEmptyStringField(subject, "relay_url") ||
+			!optNonNegNumberField(subject, "submitted_at") {
+			return fmt.Errorf("%w: invalid submission receipt subject fields", ErrInvalidReceipt)
+		}
+	case "RelayDeliveryReceiptCredential":
+		if _, hasSubmitted := subject["submitted_at"]; hasSubmitted {
+			return fmt.Errorf("%w: delivery receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if _, hasVerified := subject["verified_at"]; hasVerified {
+			return fmt.Errorf("%w: delivery receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if !optNonEmptyStringField(subject, "recipient_bucket") ||
+			!optNonEmptyStringField(subject, "relay_url") ||
+			!optNonNegNumberField(subject, "acked_at") {
+			return fmt.Errorf("%w: invalid delivery receipt subject fields", ErrInvalidReceipt)
+		}
+	case "RecipientReceiptCredential":
+		if _, hasSubmitted := subject["submitted_at"]; hasSubmitted {
+			return fmt.Errorf("%w: recipient receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if _, hasAcked := subject["acked_at"]; hasAcked {
+			return fmt.Errorf("%w: recipient receipt contains incompatible fields", ErrInvalidReceipt)
+		}
+		if !hasNonEmptyStringField(subject, "id") &&
+			!hasNonEmptyStringField(subject, "recipient_did") &&
+			!hasNonEmptyStringField(subject, "recipient_bucket") {
+			return fmt.Errorf("%w: recipient receipt missing recipient identifier", ErrInvalidReceipt)
+		}
+		if raw, exists := subject["receipt_level"]; exists {
+			level, _ := raw.(string)
+			switch level {
+			case "principal_confirmed", "agent_intake", "agent_accepted":
+			default:
+				return fmt.Errorf("%w: invalid receipt_level", ErrInvalidReceipt)
+			}
+		}
+		if !optNonEmptyStringField(subject, "id") ||
+			!optNonEmptyStringField(subject, "recipient_did") ||
+			!optNonEmptyStringField(subject, "recipient_bucket") ||
+			!optNonEmptyStringField(subject, "sender_did") ||
+			!optNonEmptyStringField(subject, "doc_sha256") ||
+			!optNonEmptyStringField(subject, "acted_on_behalf_of") ||
+			!optNonEmptyStringField(subject, "actor_did") ||
+			!optNonEmptyStringField(subject, "delegation_digest") ||
+			!optNonNegNumberField(subject, "verified_at") {
+			return fmt.Errorf("%w: invalid recipient receipt subject fields", ErrInvalidReceipt)
+		}
+		if _, hasDelegator := subject["acted_on_behalf_of"]; hasDelegator &&
+			!hasNonEmptyStringField(subject, "delegation_digest") {
+			return fmt.Errorf("%w: delegated recipient receipt missing delegation_digest", ErrInvalidReceipt)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported receipt type %q", ErrInvalidReceipt, receiptType)
+	}
+	return nil
+}
+
 // VerifyReceiptCredential validates a W3C VC v2.0 CoseSign1Proof2024 delivery receipt.
 // If expectedIssuerDID is non-empty, it pins and enforces vc.Issuer == expectedIssuerDID.
 func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID string) error {
@@ -226,21 +342,11 @@ func VerifyReceiptCredential(vc *DeliveryReceiptCredential, expectedIssuerDID st
 	if len(vc.Type) != 2 || vc.Type[0] != "VerifiableCredential" {
 		return fmt.Errorf("%w: invalid VC type", ErrInvalidReceipt)
 	}
-	switch vc.Type[1] {
-	case "SubmissionReceiptCredential", "RelayDeliveryReceiptCredential", "RecipientReceiptCredential":
-	default:
-		return fmt.Errorf("%w: unsupported receipt type %q", ErrInvalidReceipt, vc.Type[1])
-	}
 	if vc.CredentialSubject == nil {
 		return fmt.Errorf("%w: missing credentialSubject", ErrInvalidReceipt)
 	}
-	if raw, exists := vc.CredentialSubject["receipt_level"]; exists {
-		level, _ := raw.(string)
-		switch level {
-		case "principal_confirmed", "agent_intake", "agent_accepted":
-		default:
-			return fmt.Errorf("%w: invalid receipt_level", ErrInvalidReceipt)
-		}
+	if err := validateReceiptSubject(vc.Type[1], vc.CredentialSubject); err != nil {
+		return err
 	}
 	if !strings.HasPrefix(vc.Issuer, "did:jwk:") {
 		return fmt.Errorf("%w: invalid issuer DID", ErrInvalidReceipt)

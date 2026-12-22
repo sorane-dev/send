@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:57b7bf1d-08a3-542e-8401-36191ecd9e45",
+  "serialNumber": "urn:uuid:6c655646-7bbb-5f3a-9bf1-23a2f7d3e28c",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -248,7 +248,7 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
@@ -378,19 +378,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -398,7 +398,7 @@
         },
         {
           "name": "ca:registry-state",
-          "value": "production"
+          "value": "experimental"
         },
         {
           "name": "ca:profile-gov-pqc-2027-state",
@@ -406,7 +406,7 @@
         },
         {
           "name": "ca:cryptrec-category",
-          "value": "pqc-list"
+          "value": "e-gov-recommended"
         },
         {
           "name": "ca:threat-model",
@@ -934,19 +934,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -3312,7 +3312,7 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:impl-status:ts-worker",
@@ -3324,7 +3324,7 @@
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -4096,19 +4096,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -4237,19 +4237,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -4374,19 +4374,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",
@@ -4515,19 +4515,19 @@
         },
         {
           "name": "ca:impl-status:ts-web",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:ts-worker",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:rust",
-          "value": "supported"
+          "value": "experimental"
         },
         {
           "name": "ca:impl-status:mobile-ffi",
-          "value": "supported"
+          "value": "not-applicable"
         },
         {
           "name": "ca:key-lifecycle-owner",

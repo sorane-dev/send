@@ -349,6 +349,51 @@ export function inspectCbomAcceptance(doc, options = {}) {
     }
   }
 
+  // Cross-check CBOM states against checked-in DS-5x1 crypto profiles when available
+  const profileChecks = [
+    { file: 'docs/schemas/crypto-profile-compat-default.json', prop: 'ca:registry-state' },
+    { file: 'docs/schemas/crypto-profile-gov-pqc-2027.json', prop: 'ca:profile-gov-pqc-2027-state' },
+  ];
+  const algRefOverrides = {
+    ES256: 'crypto:alg:ecdsa-p256-sha256',
+    RS256: 'crypto:alg:rsassa-pkcs1v15-sha256',
+    'ECDH-ES+HKDF-256': 'crypto:alg:ecdh-es-p256',
+  };
+  const assetByRef = new Map(cryptoAssets.map((c) => [c['bom-ref'], propMap(c)]));
+  for (const { file, prop } of profileChecks) {
+    let profileDoc = null;
+    try {
+      profileDoc = JSON.parse(readFileSync(resolve(rootDir, file), 'utf8'));
+    } catch {
+      profileDoc = null;
+    }
+    if (!profileDoc?.algorithm_states) continue;
+    for (const [alg, expectedState] of Object.entries(profileDoc.algorithm_states)) {
+      const ref = algRefOverrides[alg] ?? `crypto:alg:${alg.toLowerCase()}`;
+      const props = assetByRef.get(ref);
+      if (!props) {
+        addError(
+          errors,
+          'CA-INV-02(1)',
+          ref,
+          `algorithm ${alg} from ${file} is missing from CBOM`,
+          `${file} のアルゴリズム ${alg} が CBOM に存在しません`,
+        );
+        continue;
+      }
+      const actualState = props.get(prop);
+      if (actualState !== expectedState) {
+        addError(
+          errors,
+          'CA-ALG-03',
+          ref,
+          `${prop}="${actualState}" mismatches ${file} state "${expectedState}"`,
+          `${prop}="${actualState}" が ${file} の定義 "${expectedState}" と一致しません`,
+        );
+      }
+    }
+  }
+
   const diff = baselineDoc ? compareCbomAssets(baselineDoc, doc) : null;
   const passed =
     schemaErrors.length === 0

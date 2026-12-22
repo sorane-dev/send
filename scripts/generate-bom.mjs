@@ -2163,6 +2163,32 @@ function mergeProps(existing, additions) {
   return Array.from(map.entries()).map(([name, value]) => ({ name, value }));
 }
 
+const PROFILE_ALG_TO_CBOM_REF = {
+  'X-Wing': 'crypto:alg:x-wing',
+  'ML-KEM-1024': 'crypto:alg:ml-kem-1024',
+  'ML-DSA-65': 'crypto:alg:ml-dsa-65',
+  'ML-DSA-87': 'crypto:alg:ml-dsa-87',
+  'AES-256-GCM': 'crypto:alg:aes-256-gcm',
+  'ChaCha20-Poly1305': 'crypto:alg:chacha20-poly1305',
+  'Camellia-256-GCM': 'crypto:alg:camellia-256-gcm',
+  ES256: 'crypto:alg:ecdsa-p256-sha256',
+  'ECDH-ES+HKDF-256': 'crypto:alg:ecdh-es-p256',
+  RS256: 'crypto:alg:rsassa-pkcs1v15-sha256',
+  'SLH-DSA-SHA2-128f': 'crypto:alg:slh-dsa-sha2-128f',
+  'FN-DSA-512': 'crypto:alg:fn-dsa-512',
+};
+
+const CBOM_REF_TO_PROFILE_ALG = Object.fromEntries(
+  Object.entries(PROFILE_ALG_TO_CBOM_REF).map(([alg, ref]) => [ref, alg]),
+);
+
+const COMPAT_PROFILE_JSON = JSON.parse(
+  readFileSync(join(REPO_ROOT, 'docs/schemas/crypto-profile-compat-default.json'), 'utf8'),
+);
+const GOV_PROFILE_JSON = JSON.parse(
+  readFileSync(join(REPO_ROOT, 'docs/schemas/crypto-profile-gov-pqc-2027.json'), 'utf8'),
+);
+
 function enrichDs5x1CbomComponent(comp) {
   const ref = comp['bom-ref'] || '';
   if (comp.type !== 'cryptographic-asset') {
@@ -2302,15 +2328,21 @@ function enrichDs5x1CbomComponent(comp) {
   const nist = ap.nistQuantumSecurityLevel ?? 0;
   const isPassport = ref.startsWith('crypto:alg:passport-');
   const isSha1Ws = ref === 'crypto:alg:sha-1-websocket-rfc6455';
+  const profileAlg = CBOM_REF_TO_PROFILE_ALG[ref];
+  const derivedCompatState = profileAlg ? COMPAT_PROFILE_JSON.algorithm_states?.[profileAlg] : undefined;
+  const derivedGovState = profileAlg ? GOV_PROFILE_JSON.algorithm_states?.[profileAlg] : undefined;
   const isExperimental =
-    ref.includes('slh-dsa') || ref === 'crypto:alg:fn-dsa-512' || ref === 'crypto:alg:bbs-bls12-381-sha256';
+    derivedCompatState === 'experimental'
+    || ref.includes('slh-dsa')
+    || ref === 'crypto:alg:fn-dsa-512'
+    || ref === 'crypto:alg:bbs-bls12-381-sha256';
 
-  let registryState = 'production';
-  let govState = 'production';
+  let registryState = derivedCompatState ?? 'production';
+  let govState = derivedGovState ?? 'production';
   let cryptrecCat = nist >= 1 ? 'pqc-list' : 'e-gov-recommended';
   let threatModel = nist >= 1 ? 'quantum-safe' : 'tnfl';
   let hndlPriority = 'none';
-  let targetDate = 'none';
+  let targetDate = (profileAlg && GOV_PROFILE_JSON.sunset?.[profileAlg]) || 'none';
   let exceptionCandidate = 'false';
   let externallyFixed = 'false';
   let extRef = null;
@@ -2345,12 +2377,16 @@ function enrichDs5x1CbomComponent(comp) {
     modifiability = 'fixed-by-external-spec';
     implWeb = 'not-applicable';
   } else if (isExperimental) {
-    registryState = 'experimental';
-    govState = 'experimental';
-    cryptrecCat = 'candidate-or-draft';
+    registryState = derivedCompatState ?? 'experimental';
+    govState = derivedGovState ?? 'experimental';
+    cryptrecCat = ref === 'crypto:alg:camellia-256-gcm' ? 'e-gov-recommended' : 'candidate-or-draft';
     threatModel = 'quantum-safe';
-    targetDate = '2027-03-31';
-    exceptionCandidate = 'true';
+    targetDate = ref === 'crypto:alg:camellia-256-gcm' ? 'none' : '2027-03-31';
+    exceptionCandidate = ref === 'crypto:alg:camellia-256-gcm' ? 'false' : 'true';
+    implWeb = 'experimental';
+    implWorker = 'experimental';
+    implRust = 'experimental';
+    implFfi = 'not-applicable';
     if (ref === 'crypto:alg:bbs-bls12-381-sha256') {
       threatModel = 'tnfl';
       implWorker = 'not-applicable';
@@ -2358,32 +2394,23 @@ function enrichDs5x1CbomComponent(comp) {
       implFfi = 'not-applicable';
     }
   } else if (ref === 'crypto:alg:ecdh-es-p256') {
-    registryState = 'production';
-    govState = 'verify-only';
     threatModel = 'HNDL';
     hndlPriority = 'high';
-    targetDate = '2030-12-31';
     exceptionCandidate = 'true';
   } else if (ref === 'crypto:alg:ecdsa-p256-sha256') {
-    registryState = 'production';
-    govState = 'verify-only';
     threatModel = 'tnfl';
-    targetDate = '2031-12-31';
     exceptionCandidate = 'true';
   } else if (ref === 'crypto:alg:rsassa-pkcs1v15-sha256') {
-    registryState = 'verify-only';
-    govState = 'verify-only';
     threatModel = 'tnfl';
-    targetDate = '2031-12-31';
     exceptionCandidate = 'true';
     externallyFixed = 'true';
     extRef = 'External OIDC IdP / g-BizID JWKS';
     cert = 'platform-webcrypto';
+    implWeb = 'not-applicable';
+    implFfi = 'not-applicable';
   } else if (ref === 'crypto:alg:x25519') {
     cryptrecCat = 'monitored-or-unlisted';
     threatModel = 'quantum-safe'; // hybrid component inside X-Wing
-  } else if (ref === 'crypto:alg:camellia-256-gcm') {
-    govState = 'verify-only';
   } else if (ref === 'crypto:alg:aes-256-gcm' || ref === 'crypto:alg:os-csprng' || ref === 'crypto:alg:sha-256' || ref === 'crypto:alg:sha-384' || ref === 'crypto:alg:sha-512') {
     cert = 'platform-webcrypto-and-oss-rust';
   }

@@ -3,7 +3,7 @@
 // Uses only Web Standard APIs (Request/Response/crypto.subtle) so it runs identically
 // on Cloudflare Workers, Firebase Cloud Functions, or Government Cloud containers.
 
-import { GOV_PQC_2027_PROFILE, toAgilityPolicy } from '../protocol/ds5x1-profile.js';
+import { COMPAT_DEFAULT_PROFILE, GOV_PQC_2027_PROFILE, toAgilityPolicy } from '../protocol/ds5x1-profile.js';
 import { ONLINE_FORM_API, ONLINE_FORM_TOKEN_MAX_BYTES, onlineFormDigest, parseOnlineFormId } from '../protocol/online-form-link.js';
 import { ONLINE_FORM_TTL_MS, type OnlineFormStore } from './online-forms.js';
 import {
@@ -383,10 +383,19 @@ function auditProfileName(policy?: AgilityPolicy | string): string {
   if (policy === undefined) return 'compat-default';
   if (typeof policy !== 'string') return 'custom';
   const name = policy.trim().toLowerCase();
-  if (name === 'default') return 'compat-default';
+  if (name === 'default' || name === 'compat-default') return 'compat-default';
   if (name === 'cnsa2') return 'cnsa-2.0';
   return ['cnsa-2.0', 'gov-pqc-2027', 'es256-verify-only', 'sha2-kill-switch', 'sha2-verify-only',
     'aes-kill-switch'].includes(name) ? name : 'custom';
+}
+
+function parseRelayAgilityPolicy(policy: AgilityPolicy | string): AgilityPolicy {
+  if (typeof policy === 'string') {
+    const name = policy.trim().toLowerCase();
+    if (name === GOV_PQC_2027_PROFILE.profile) return toAgilityPolicy(GOV_PQC_2027_PROFILE);
+    if (name === COMPAT_DEFAULT_PROFILE.profile) return toAgilityPolicy(COMPAT_DEFAULT_PROFILE);
+  }
+  return parseAgilityPolicy(policy);
 }
 
 export function normalizeAliasKeyInput(raw: string): string | null {
@@ -436,8 +445,9 @@ export function normalizeAliasKeyInput(raw: string): string | null {
     const hex = trimmed.slice('person:blind:'.length).trim().toLowerCase();
     return HEX_SHA256_RE.test(hex) ? `person:blind:${hex}` : null;
   }
-  if (/^[a-z][a-z0-9_-]{1,31}:[^\s]{1,200}$/.test(trimmed)) {
-    return trimmed;
+  if (trimmed.startsWith('note:')) {
+    const name = trimmed.slice('note:'.length);
+    return name.length >= 1 && name.length <= 200 && !/\s/.test(name) ? trimmed : null;
   }
   return null;
 }
@@ -1169,7 +1179,7 @@ export async function generateRelaySigningKey(alg: RelaySigningAlg = 'ES256'): P
 }
 
 async function resolveRelaySigningKey(options: DeliveryRelayOptions): Promise<RelaySigningKeyPair | null> {
-  const policy = options.agilityPolicy === undefined ? DEFAULT_AGILITY_POLICY : parseAgilityPolicy(options.agilityPolicy);
+  const policy = options.agilityPolicy === undefined ? DEFAULT_AGILITY_POLICY : parseRelayAgilityPolicy(options.agilityPolicy);
   const allowed = (alg: string) => canMintState(effectiveAlgorithmState(policy, alg));
   const candidate = (['ES256', 'ML-DSA-65', 'ML-DSA-87'] as const).find(allowed);
   if (!candidate) return null;
@@ -1432,8 +1442,7 @@ export function deliveryRelayOptionsFromEnv(
     : undefined;
   const s3Presign = extra.s3Presign ?? s3PresignConfigFromEnv(env);
   return {
-    ...(agilityPolicyRaw ? { auditProfile: auditProfileName(agilityPolicyRaw), agilityPolicy: agilityPolicyRaw.toLowerCase() === GOV_PQC_2027_PROFILE.profile
-      ? toAgilityPolicy(GOV_PQC_2027_PROFILE) : parseAgilityPolicy(agilityPolicyRaw) } : {}),
+    ...(agilityPolicyRaw ? { auditProfile: auditProfileName(agilityPolicyRaw), agilityPolicy: parseRelayAgilityPolicy(agilityPolicyRaw) } : {}),
     ...(extra.blobStore ? { blobStore: extra.blobStore } : {}),
     ...(extra.threadStore ? { threadStore: extra.threadStore } : {}),
     ...(extra.notificationStore ? { notificationStore: extra.notificationStore } : {}),
@@ -1530,7 +1539,7 @@ export async function dispatchDeliveryRelay(
   const sessionStore = options.sessionStore ?? createFallbackSessionStore(store);
   const complianceStore = options.complianceStore;
   const activeAgilityPolicy = options.agilityPolicy !== undefined
-    ? parseAgilityPolicy(options.agilityPolicy)
+    ? parseRelayAgilityPolicy(options.agilityPolicy)
     : undefined;
   const nowMs = options.nowMs ? options.nowMs() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
@@ -3754,7 +3763,13 @@ export async function dispatchDeliveryRelay(
       if (!aliasKey) return jsonResponse({ error: 'alias_key_mismatch' }, 403);
       const roleError = gbizRoleError(identity, aliasKey);
       if (roleError) {
-        emitCryptoAudit({ event: 'oidc_bind', outcome: 'denied', error_code: roleError, bucket_prefix: keyHash });
+        emitCryptoAudit({
+          event: 'oidc_bind',
+          outcome: 'denied',
+          error_code: roleError,
+          alg: extractAlgFromDidJwk(manifest.subject_did),
+          bucket_prefix: keyHash,
+        });
         return jsonResponse({ error: roleError }, 403);
       }
       if (await oidcAccountDisabled(identity.issuer, identity.sub)) return jsonResponse({ error: 'oidc_account_disabled' }, 403);
@@ -3864,16 +3879,10 @@ export async function dispatchDeliveryRelay(
       if (aliasKey.startsWith('corp:jp:')) {
         return jsonResponse({ error: 'corp_requires_attestation' }, 403);
       }
-      if (
-        aliasKey.startsWith('github:')
-        || aliasKey.startsWith('gitlab:')
-        || aliasKey.startsWith('google:')
-        || aliasKey.startsWith('gbizid:')
-        || aliasKey.startsWith('oidc:')
-        || aliasKey.startsWith('digital-auth:')
-        || aliasKey.startsWith('web:')
-        || aliasKey.startsWith('matrix:')
-      ) {
+      const selfAssertable = aliasKey.startsWith('local:')
+        || aliasKey.startsWith('note:')
+        || aliasKey.startsWith('person:blind:');
+      if (!selfAssertable) {
         return jsonResponse({ error: 'idp_alias_requires_verification' }, 403);
       }
       if (aliasKey.startsWith('person:blind:') && !tenantId) {
@@ -4425,7 +4434,7 @@ export async function dispatchDeliveryRelay(
       for (const [eid, rawVc] of Object.entries(rawReceipts)) {
         if (!HEX_SHA256_RE.test(eid)) continue;
         const vc = rawVc as DeliveryReceiptCredential<RecipientReceiptSubject>;
-        const check = await verifyDeliveryReceiptCredential(vc);
+        const check = await verifyDeliveryReceiptCredential(vc, undefined, activeAgilityPolicy, { requireMint: true });
         const issuerOk = auth.delegated
           ? vc.issuer === auth.actorDid
             && vc.credentialSubject?.acted_on_behalf_of === auth.did

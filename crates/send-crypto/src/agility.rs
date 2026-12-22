@@ -95,7 +95,7 @@ impl LifecycleState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgilityPolicy {
     pub sha2: LifecycleState,
     pub sha3: LifecycleState,
@@ -193,6 +193,7 @@ impl AgilityPolicy {
         }
         match trimmed.to_ascii_lowercase().as_str() {
             "default" => return Ok(Self::default()),
+            "compat-default" => return Self::parse(include_str!("compat-default.json")),
             "gov-pqc-2027" => return Self::parse(include_str!("gov-pqc-2027.json")),
             "cnsa-2.0" | "cnsa2" => return Ok(Self::cnsa2_strict()),
             "es256-verify-only" => return Ok(Self::es256_verify_only_fire_drill()),

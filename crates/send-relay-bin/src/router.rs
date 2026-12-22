@@ -16,10 +16,12 @@ use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use send_crypto::cose::{
     CoseSigner, SigningKeyPair, key_hash_from_did, verify_cose_sign1, verify_es256_jwk,
-    verify_key_succession, verify_signed_manifest,
+    verify_key_succession, verify_ml_dsa_65_jwk, verify_ml_dsa_87_jwk, verify_signed_manifest,
 };
 use send_crypto::delegation::{compute_effective_scopes, verify_delegation_credential};
-use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential};
+#[cfg(test)]
+use send_crypto::receipt::verify_receipt_credential;
+use send_crypto::receipt::{issue_receipt_credential, verify_receipt_credential_with_policy};
 use send_crypto::sigv4::{S3PresignConfig, presign_s3_url, sign_s3_request_with_query};
 use send_relay_core::audit::{CryptoAuditEvent, CryptoAuditLog};
 use send_relay_core::compliance::{
@@ -156,18 +158,18 @@ impl Default for RouterOptions {
     }
 }
 
-fn public_jwk_alg_name(jwk: &PublicJwk) -> String {
+fn public_jwk_alg_name(jwk: &PublicJwk) -> Option<String> {
     match jwk {
-        PublicJwk::Ec { crv, .. } if crv == "P-256" => "ES256".to_string(),
-        PublicJwk::Akp { alg, .. } => alg.clone(),
-        _ => "unknown".to_string(),
+        PublicJwk::Ec { crv, .. } if crv == "P-256" => Some("ES256".to_string()),
+        PublicJwk::Akp { alg, .. } if !alg.trim().is_empty() => Some(alg.clone()),
+        _ => None,
     }
 }
 
 fn did_alg_name(did: &DidJwk) -> Option<String> {
     did.decode_public_jwk()
         .ok()
-        .map(|jwk| public_jwk_alg_name(&jwk))
+        .and_then(|jwk| public_jwk_alg_name(&jwk))
 }
 
 fn active_profile_label(opts: &RouterOptions) -> &'static str {
@@ -1235,6 +1237,7 @@ async fn get_admin_crypto_posture(
         "ok": true,
         "profile": active_profile_label(&opts),
         "summary": snapshot.summarize(),
+        "events": snapshot.list_events(),
     }))
     .into_response()
 }
@@ -1922,8 +1925,9 @@ fn origin_from_url(raw: &str) -> Option<String> {
     Some(origin)
 }
 
-fn verify_es256_jwt_with_jwks(
+fn verify_vc_jwt_with_keys(
     jwt: &str,
+    oidc_keys: &HashMap<String, Vec<serde_json::Value>>,
     trusted_issuer_jwks: &HashMap<String, Vec<PublicJwk>>,
     now_sec: u64,
 ) -> Result<(String, serde_json::Map<String, serde_json::Value>), &'static str> {
@@ -1936,9 +1940,14 @@ fn verify_es256_jwt_with_jwks(
     let sig_bytes = Base64UrlUnpadded::decode_vec(parts[2]).map_err(|_| "malformed_jwt")?;
     let header: serde_json::Value =
         serde_json::from_slice(&header_bytes).map_err(|_| "malformed_jwt")?;
-    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+    let alg = header
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .ok_or("unsupported_jwt_alg")?;
+    if !matches!(alg, "ES256" | "RS256" | "ML-DSA-65" | "ML-DSA-87") {
         return Err("unsupported_jwt_alg");
     }
+    let kid = header.get("kid").and_then(|v| v.as_str());
     let payload_val: serde_json::Value =
         serde_json::from_slice(&payload_bytes).map_err(|_| "malformed_jwt")?;
     let claims = payload_val.as_object().cloned().ok_or("malformed_jwt")?;
@@ -1947,10 +1956,22 @@ fn verify_es256_jwt_with_jwks(
         .and_then(|v| v.as_str())
         .ok_or("missing_issuer")?
         .to_owned();
-    let keys = trusted_issuer_jwks
-        .get(&iss)
-        .filter(|v| !v.is_empty())
-        .ok_or("untrusted_issuer")?;
+    let raw_keys: Vec<serde_json::Value> = if let Some(keys) = oidc_keys.get(&iss)
+        && !keys.is_empty()
+    {
+        keys.clone()
+    } else if let Some(keys) = trusted_issuer_jwks.get(&iss)
+        && !keys.is_empty()
+    {
+        keys.iter()
+            .filter_map(|k| serde_json::to_value(k).ok())
+            .collect()
+    } else {
+        return Err("untrusted_issuer");
+    };
+    if raw_keys.is_empty() {
+        return Err("untrusted_issuer");
+    }
     if let Some(exp) = claims.get("exp").and_then(|v| v.as_u64())
         && exp <= now_sec
     {
@@ -1962,15 +1983,85 @@ fn verify_es256_jwt_with_jwks(
         return Err("jwt_not_yet_valid");
     }
     let signing_input = format!("{}.{}", parts[0], parts[1]);
-    let verified = keys
-        .iter()
-        .any(|jwk| verify_es256_jwk(jwk, signing_input.as_bytes(), &sig_bytes).is_ok());
+    let verified = raw_keys.iter().any(|k| {
+        if let Some(h_kid) = kid
+            && let Some(k_kid) = k.get("kid").and_then(|v| v.as_str())
+            && k_kid != h_kid
+        {
+            return false;
+        }
+        match alg {
+            "ES256" => {
+                k.get("kty").and_then(|v| v.as_str()) == Some("EC")
+                    && k.get("crv").and_then(|v| v.as_str()) == Some("P-256")
+                    && serde_json::from_value::<PublicJwk>(k.clone()).is_ok_and(|jwk| {
+                        verify_es256_jwk(&jwk, signing_input.as_bytes(), &sig_bytes).is_ok()
+                    })
+            }
+            "RS256" => {
+                use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+                if k.get("kty").and_then(|v| v.as_str()) != Some("RSA") {
+                    return false;
+                }
+                let decode = |field: &str| {
+                    k.get(field)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Base64UrlUnpadded::decode_vec(s).ok())
+                };
+                let (Some(n), Some(e)) = (decode("n"), decode("e")) else {
+                    return false;
+                };
+                RsaPublicKeyComponents { n, e }
+                    .verify(
+                        &RSA_PKCS1_2048_8192_SHA256,
+                        signing_input.as_bytes(),
+                        &sig_bytes,
+                    )
+                    .is_ok()
+            }
+            "ML-DSA-65" => {
+                k.get("kty").and_then(|v| v.as_str()) == Some("AKP")
+                    && k.get("alg").and_then(|v| v.as_str()) == Some("ML-DSA-65")
+                    && serde_json::from_value::<PublicJwk>(k.clone()).is_ok_and(|jwk| {
+                        verify_ml_dsa_65_jwk(&jwk, signing_input.as_bytes(), &sig_bytes).is_ok()
+                    })
+            }
+            "ML-DSA-87" => {
+                k.get("kty").and_then(|v| v.as_str()) == Some("AKP")
+                    && k.get("alg").and_then(|v| v.as_str()) == Some("ML-DSA-87")
+                    && serde_json::from_value::<PublicJwk>(k.clone()).is_ok_and(|jwk| {
+                        verify_ml_dsa_87_jwk(&jwk, signing_input.as_bytes(), &sig_bytes).is_ok()
+                    })
+            }
+            _ => false,
+        }
+    });
     if !verified {
         return Err("invalid_issuer_signature");
     }
     Ok((iss, claims))
 }
 
+#[cfg(test)]
+fn verify_es256_jwt_with_jwks(
+    jwt: &str,
+    trusted_issuer_jwks: &HashMap<String, Vec<PublicJwk>>,
+    now_sec: u64,
+) -> Result<(String, serde_json::Map<String, serde_json::Value>), &'static str> {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    if parts.len() != 3 {
+        return Err("malformed_jwt");
+    }
+    let header_bytes = Base64UrlUnpadded::decode_vec(parts[0]).map_err(|_| "malformed_jwt")?;
+    let header: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| "malformed_jwt")?;
+    if header.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err("unsupported_jwt_alg");
+    }
+    verify_vc_jwt_with_keys(jwt, &HashMap::new(), trusted_issuer_jwks, now_sec)
+}
+
+#[cfg(test)]
 fn verify_sd_jwt_presentation(
     sd_jwt: &str,
     expected_holder_did: &DidJwk,
@@ -1979,7 +2070,27 @@ fn verify_sd_jwt_presentation(
     accepted_vc_types: &[String],
     now_sec: u64,
 ) -> Result<VerifiedSdJwt, &'static str> {
-    if trusted_issuer_jwks.is_empty() {
+    verify_sd_jwt_presentation_with_keys(
+        sd_jwt,
+        expected_holder_did,
+        expected_audiences,
+        &HashMap::new(),
+        trusted_issuer_jwks,
+        accepted_vc_types,
+        now_sec,
+    )
+}
+
+fn verify_sd_jwt_presentation_with_keys(
+    sd_jwt: &str,
+    expected_holder_did: &DidJwk,
+    expected_audiences: &[&str],
+    oidc_keys: &HashMap<String, Vec<serde_json::Value>>,
+    trusted_issuer_jwks: &HashMap<String, Vec<PublicJwk>>,
+    accepted_vc_types: &[String],
+    now_sec: u64,
+) -> Result<VerifiedSdJwt, &'static str> {
+    if oidc_keys.is_empty() && trusted_issuer_jwks.is_empty() {
         return Err("oid4vp_verifier_unavailable");
     }
     let segments: Vec<&str> = sd_jwt.split('~').collect();
@@ -1994,7 +2105,7 @@ fn verify_sd_jwt_presentation(
     let disclosures = &segments[1..segments.len() - 1];
 
     let (issuer, mut claims) =
-        verify_es256_jwt_with_jwks(issuer_jwt, trusted_issuer_jwks, now_sec)?;
+        verify_vc_jwt_with_keys(issuer_jwt, oidc_keys, trusted_issuer_jwks, now_sec)?;
 
     // Check _sd_alg if present (only sha-256 supported)
     if let Some(alg) = claims.get("_sd_alg").and_then(|v| v.as_str())
@@ -2370,10 +2481,11 @@ async fn enforce_intake_policy(
         audiences.push(origin);
     }
     let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
-    let verified = verify_sd_jwt_presentation(
+    let verified = verify_sd_jwt_presentation_with_keys(
         presentation,
         &auth.did,
         &aud_refs,
+        &opts.oidc_keys,
         &opts.trusted_issuer_jwks,
         &policy.accepted_vc_types,
         ms / 1000,
@@ -4229,9 +4341,9 @@ struct AckReq {
     #[serde(default)]
     blob_ids: Vec<BlobId>,
     #[serde(default)]
-    recipient_receipts: HashMap<EnvelopeId, DeliveryReceiptCredential>,
+    recipient_receipts: HashMap<EnvelopeId, serde_json::Value>,
     #[serde(default)]
-    recipient_receipt: Option<DeliveryReceiptCredential>,
+    recipient_receipt: Option<serde_json::Value>,
 }
 
 async fn post_inbox_ack(
@@ -4251,18 +4363,31 @@ async fn post_inbox_ack(
     if req.envelope_ids.len() > MAX_ACK_ITEMS || req.blob_ids.len() > MAX_ACK_ITEMS {
         return err_json(StatusCode::BAD_REQUEST, "too_many_ack_items");
     }
-    if let Some(single_vc) = req.recipient_receipt.take()
-        && let Some(eid_str) = single_vc
+    let mut parsed_receipts: HashMap<EnvelopeId, DeliveryReceiptCredential> =
+        HashMap::with_capacity(req.recipient_receipts.len());
+    for (eid, raw_vc) in req.recipient_receipts.drain() {
+        let Ok(vc) = serde_json::from_value::<DeliveryReceiptCredential>(raw_vc) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_receipt");
+        };
+        parsed_receipts.insert(eid, vc);
+    }
+    if let Some(raw_single_vc) = req.recipient_receipt.take() {
+        let Ok(single_vc) = serde_json::from_value::<DeliveryReceiptCredential>(raw_single_vc)
+        else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_recipient_receipt");
+        };
+        if let Some(eid_str) = single_vc
             .credential_subject
             .get("envelope_id")
             .and_then(|v| v.as_str())
-        && let Ok(eid) = eid_str.parse::<EnvelopeId>()
-    {
-        req.recipient_receipts.entry(eid).or_insert(single_vc);
+            && let Ok(eid) = eid_str.parse::<EnvelopeId>()
+        {
+            parsed_receipts.entry(eid).or_insert(single_vc);
+        }
     }
 
     let (caller_did, caller_bucket) = (auth.did.clone(), auth.bucket);
-    for (eid, vc) in &req.recipient_receipts {
+    for (eid, vc) in &parsed_receipts {
         let issuer_ok = if let Some(ref d) = auth.delegated {
             vc.issuer == d.actor_did
                 && vc
@@ -4279,7 +4404,8 @@ async fn post_inbox_ack(
             vc.issuer == caller_did
         };
         if vc.vc_type.get(1).map(String::as_str) != Some("RecipientReceiptCredential")
-            || verify_receipt_credential(vc).is_err()
+            || verify_receipt_credential_with_policy(vc, None, Some(&opts.agility_policy), true)
+                .is_err()
             || !issuer_ok
             || vc
                 .credential_subject
@@ -4344,7 +4470,7 @@ async fn post_inbox_ack(
         ) else {
             return err_json(StatusCode::INTERNAL_SERVER_ERROR, "receipt_signing_failed");
         };
-        let rec_vc = req.recipient_receipts.get(eid).cloned();
+        let rec_vc = parsed_receipts.get(eid).cloned();
         let Ok(saved) = state
             .store
             .upsert_receipt(eid, caller_bucket, None, None, Some(vc.clone()), rec_vc, ms)
@@ -5730,10 +5856,11 @@ async fn post_bind_alias(
                 audiences.push(origin);
             }
             let aud_refs: Vec<&str> = audiences.iter().map(String::as_str).collect();
-            let Ok(verified) = verify_sd_jwt_presentation(
+            let Ok(verified) = verify_sd_jwt_presentation_with_keys(
                 sd_jwt,
                 &auth_did,
                 &aud_refs,
+                &opts.oidc_keys,
                 &opts.trusted_issuer_jwks,
                 &[],
                 sec,
@@ -5825,17 +5952,15 @@ async fn post_bind_alias(
             let Some(alias_key) = requested_alias else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid_alias");
             };
+            let self_assertable = alias_key.starts_with("local:")
+                || alias_key.starts_with("note:")
+                || is_blind_alias(&alias_key);
             if req
                 .trust_level
                 .is_some_and(|level| level != TrustLevel::SelfAsserted)
                 || req.kb_jwt.is_some()
                 || req.attestation.is_some()
-                || alias_key.starts_with("github:")
-                || alias_key.starts_with("gitlab:")
-                || alias_key.starts_with("google:")
-                || alias_key.starts_with("corp:jp:")
-                || alias_key.starts_with("web:")
-                || alias_key.starts_with("matrix:")
+                || !self_assertable
             {
                 return err_json(StatusCode::FORBIDDEN, "alias_verification_required");
             }
@@ -6023,20 +6148,31 @@ async fn get_resolve_alias(
     let manifest = state.store.get_manifest(&rec.key_hash).await.ok().flatten();
     let verified = rec.attestation.verification_version == Some(2)
         && rec.trust_level != TrustLevel::SelfAsserted;
-    Json(serde_json::json!({
-        "alias_key": rec.alias_key,
-        "did": rec.did,
-        "key_hash": rec.key_hash,
-        "trust_level": if verified { rec.trust_level } else { TrustLevel::SelfAsserted },
-        "display_name": rec.display_name,
-        "verified_name": verified.then_some(&rec.display_name),
-        "org_domain": rec.org_domain.as_ref().filter(|_| verified),
-        "tenant_id": rec.tenant_id,
-        "attestation": rec.attestation,
-        "updated_at": rec.updated_at,
-        "manifest": manifest,
-    }))
-    .into_response()
+    let mut body = serde_json::Map::new();
+    body.insert("alias_key".into(), serde_json::json!(rec.alias_key));
+    body.insert("did".into(), serde_json::json!(rec.did));
+    body.insert("key_hash".into(), serde_json::json!(rec.key_hash));
+    body.insert(
+        "trust_level".into(),
+        serde_json::json!(if verified {
+            rec.trust_level
+        } else {
+            TrustLevel::SelfAsserted
+        }),
+    );
+    if verified {
+        body.insert("verified_name".into(), serde_json::json!(rec.display_name));
+        if let Some(ref domain) = rec.org_domain {
+            body.insert("org_domain".into(), serde_json::json!(domain));
+        }
+    }
+    if let Some(ref tid) = rec.tenant_id {
+        body.insert("tenant_id".into(), serde_json::json!(tid));
+    }
+    body.insert("attestation".into(), serde_json::json!(rec.attestation));
+    body.insert("updated_at".into(), serde_json::json!(rec.updated_at));
+    body.insert("manifest".into(), serde_json::json!(manifest));
+    Json(serde_json::Value::Object(body)).into_response()
 }
 
 fn is_valid_thread_token(s: &str) -> bool {

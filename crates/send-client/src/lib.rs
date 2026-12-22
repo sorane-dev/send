@@ -894,12 +894,15 @@ impl SendClient {
         envelope_id: &EnvelopeId,
     ) -> Result<serde_json::Value, ClientError> {
         let headers = self.auth_headers(&recipient.signing).await?;
-        let now_rfc3339 = send_crypto::delegation::format_rfc3339_utc_ms(now_ms());
+        let ack_ms = now_ms();
+        let now_rfc3339 = send_crypto::delegation::format_rfc3339_utc_ms(ack_ms);
         let vc = issue_receipt_credential(
             "RecipientReceiptCredential",
             serde_json::json!({
                 "id": recipient.signing.did,
                 "envelope_id": envelope_id.0.to_hex(),
+                "recipient_did": recipient.signing.did,
+                "verified_at": ack_ms,
                 "status": "received",
                 "receipt_level": ReceiptLevel::PrincipalConfirmed,
             }),

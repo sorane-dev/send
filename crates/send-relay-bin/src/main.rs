@@ -395,7 +395,7 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         .to_ascii_lowercase()
         .as_str()
     {
-        "default" => "compat-default",
+        "default" | "compat-default" => "compat-default",
         "gov-pqc-2027" => "gov-pqc-2027",
         "cnsa-2.0" | "cnsa2" => "cnsa-2.0",
         "es256-verify-only" => "es256-verify-only",

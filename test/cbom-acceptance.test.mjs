@@ -61,12 +61,12 @@ test('Checked-in docs/security/cbom.cdx.json passes CA-INV-02 offline acceptance
     quantumVulnerable: 5,
     hndlHighPriority: 1,
     exceptionCandidates: 17,
-    experimentalCount: 6,
+    experimentalCount: 7,
     protocols: 8,
     cryptoMaterials: 5,
     vendoredLibraries: 4,
   });
-  assert.equal(res.findings.length, 18);
+  assert.equal(res.findings.length, 19);
   assert.ok(CA_INV_02_REQUIRED_COMMON_PROPS.length >= 10);
   assert.ok(CA_INV_02_REQUIRED_MATERIAL_PROPS.includes('ca:storage-location'));
   assert.ok(CA_INV_02_REQUIRED_ALGO_PROPS.includes('ca:registry-state'));
@@ -203,7 +203,15 @@ test('R2-5 CLI check-cbom-acceptance.mjs runs offline with --json and --lang en 
   assert.match(outEn, /CBOM Acceptance Inspection: PASS/);
 });
 
-test('CBOM government states cover every profile algorithm and agree with both IdP implementations', () => {
+test('CBOM government and compat states cover every profile algorithm and agree with both IdP implementations', async () => {
+  const { COMPAT_DEFAULT_PROFILE, parseDs5x1CryptoProfileJson, toAgilityPolicy } = await import('../protocol/ds5x1-profile.js');
+  const compatJson = JSON.parse(readFileSync('docs/schemas/crypto-profile-compat-default.json', 'utf8'));
+  assert.deepEqual(parseDs5x1CryptoProfileJson(JSON.stringify(compatJson)), COMPAT_DEFAULT_PROFILE);
+  assert.deepEqual(
+    toAgilityPolicy(COMPAT_DEFAULT_PROFILE),
+    JSON.parse(readFileSync('crates/send-crypto/src/compat-default.json', 'utf8')),
+  );
+
   const profile = GOV_PQC_2027_PROFILE;
   assert.deepEqual(profile.external_idp_verify.allowed_algs, ['ES256', 'RS256']);
   const exceptions = {
@@ -216,4 +224,20 @@ test('CBOM government states cover every profile algorithm and agree with both I
     const values = comp.properties.filter(p => p.name === 'ca:profile-gov-pqc-2027-state');
     assert.deepEqual(values.map(p => p.value), [state], alg);
   }
+  for (const [alg, state] of Object.entries(COMPAT_DEFAULT_PROFILE.algorithm_states)) {
+    const ref = 'crypto:alg:' + (exceptions[alg] ?? alg.toLowerCase());
+    const comp = CHECKED_IN_CBOM.components.find(c => c['bom-ref'] === ref);
+    assert.ok(comp, ref);
+    const values = comp.properties.filter(p => p.name === 'ca:registry-state');
+    assert.deepEqual(values.map(p => p.value), [state], alg);
+  }
+
+  // Drifting a CBOM state away from the profile JSON must fail acceptance inspection
+  const drifted = structuredClone(CHECKED_IN_CBOM);
+  const camellia = drifted.components.find(c => c['bom-ref'] === 'crypto:alg:camellia-256-gcm');
+  const regProp = camellia.properties.find(p => p.name === 'ca:registry-state');
+  regProp.value = 'production';
+  const driftRes = inspectCbomAcceptance(drifted, { checkEvidenceFiles: false });
+  assert.equal(driftRes.passed, false);
+  assert.ok(driftRes.errors.some(e => e.rule === 'CA-ALG-03' && e.bomRef === 'crypto:alg:camellia-256-gcm'));
 });

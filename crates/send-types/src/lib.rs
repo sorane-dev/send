@@ -819,6 +819,7 @@ pub struct AliasBindingRecord {
     pub did: DidJwk,
     pub key_hash: KeyHash,
     pub trust_level: TrustLevel,
+    #[serde(default)]
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_domain: Option<String>,
