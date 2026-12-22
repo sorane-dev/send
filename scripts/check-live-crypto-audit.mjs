@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isPqcAlgorithmName } from '../worker/crypto-audit.js';
 
 const ALG_TO_CBOM_REF = {
   'ML-DSA-65': 'crypto:alg:ml-dsa-65',
@@ -23,21 +24,6 @@ const ALG_TO_CBOM_REF = {
   'ChaCha20-Poly1305': 'crypto:alg:chacha20-poly1305',
 };
 
-const PQC_ALGS = new Set([
-  'ML-DSA-65',
-  'ML-DSA-87',
-  'X-Wing',
-  'ML-KEM-1024',
-  'SLH-DSA-SHA2-128f',
-  'SLH-DSA-SHAKE-128f',
-  'SLH-DSA-SHA2-256f',
-  'SLH-DSA-SHAKE-256f',
-  'FN-DSA-512',
-  'AES-256-GCM',
-  'Camellia-256-GCM',
-  'ChaCha20-Poly1305',
-]);
-
 export function parseAuditJsonl(rawText) {
   return String(rawText || '')
     .split(/\r?\n/)
@@ -49,7 +35,7 @@ export function parseAuditJsonl(rawText) {
 export function reconcileAuditWithCbom({
   events = [],
   cbom,
-  maxClassicalRatio = 1.0,
+  maxClassicalRatio = 0.0,
 }) {
   const components = Array.isArray(cbom?.components) ? cbom.components : [];
   const cbomRefs = new Set(components.map((c) => c['bom-ref']).filter(Boolean));
@@ -73,7 +59,7 @@ export function reconcileAuditWithCbom({
     }
     if (ev.alg) {
       byAlg[ev.alg] = (byAlg[ev.alg] ?? 0) + 1;
-      if (PQC_ALGS.has(ev.alg)) pqcEvents++;
+      if (isPqcAlgorithmName(ev.alg)) pqcEvents++;
       else classicalEvents++;
 
       const mappedRef = ALG_TO_CBOM_REF[ev.alg] ?? cbomNames.get(String(ev.alg).toUpperCase());
@@ -108,7 +94,7 @@ function parseCliArgs(argv) {
   const args = {
     logPath: null,
     cbomPath: 'docs/security/cbom.cdx.json',
-    maxClassicalRatio: 1.0,
+    maxClassicalRatio: 0.0,
     json: false,
     lang: 'ja',
   };
@@ -121,7 +107,7 @@ function parseCliArgs(argv) {
     else if (a === '--lang' && argv[i + 1]) args.lang = argv[++i];
     else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node scripts/check-live-crypto-audit.mjs --log <audit.jsonl> [--cbom docs/security/cbom.cdx.json] [--max-classical-ratio 1.0] [--json] [--lang ja|en]',
+        'Usage: node scripts/check-live-crypto-audit.mjs --log <audit.jsonl> [--cbom docs/security/cbom.cdx.json] [--max-classical-ratio 0.0] [--json] [--lang ja|en]',
       );
       process.exit(0);
     }

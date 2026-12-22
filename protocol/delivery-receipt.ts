@@ -3,9 +3,30 @@
 // Supports SubmissionReceiptCredential (relay), RelayDeliveryReceiptCredential (relay),
 // and RecipientReceiptCredential (recipient end-to-end receipt).
 
-import { SIGNING_ALG_ML_DSA_65, type MlDsaPrivateJwk } from './ml-dsa.js';
+import {
+  COSE_ALG_ML_DSA_65,
+  COSE_ALG_ML_DSA_87,
+  SIGNING_ALG_ML_DSA_65,
+  SIGNING_ALG_ML_DSA_87,
+  type MlDsaPrivateJwk,
+} from './ml-dsa.js';
+import {
+  canMintState,
+  canVerifyState,
+  effectiveAlgorithmState,
+  type AgilityPolicy,
+} from './crypto-agility.js';
 
 import {
+  COSE_ALG_ES256,
+  COSE_ALG_SLH_DSA_SHA2_128F,
+  COSE_ALG_SLH_DSA_SHA2_256F,
+  COSE_ALG_SLH_DSA_SHAKE_128F,
+  COSE_ALG_SLH_DSA_SHAKE_256F,
+  SIGNING_ALG_SLH_DSA_SHA2_128F,
+  SIGNING_ALG_SLH_DSA_SHA2_256F,
+  SIGNING_ALG_SLH_DSA_SHAKE_128F,
+  SIGNING_ALG_SLH_DSA_SHAKE_256F,
   base64UrlDecodeBytes,
   didJwkFromPublicJwk,
   publicJwkFromDidJwk,
@@ -238,9 +259,96 @@ export async function issueDeliveryReceiptCredential<TSubject extends object>(pa
   };
 }
 
+function receiptAlgName(alg: number): string | null {
+  if (alg === COSE_ALG_ES256) return 'ES256';
+  if (alg === COSE_ALG_ML_DSA_65) return SIGNING_ALG_ML_DSA_65;
+  if (alg === COSE_ALG_ML_DSA_87) return SIGNING_ALG_ML_DSA_87;
+  if (alg === COSE_ALG_SLH_DSA_SHA2_128F) return SIGNING_ALG_SLH_DSA_SHA2_128F;
+  if (alg === COSE_ALG_SLH_DSA_SHAKE_128F) return SIGNING_ALG_SLH_DSA_SHAKE_128F;
+  if (alg === COSE_ALG_SLH_DSA_SHA2_256F) return SIGNING_ALG_SLH_DSA_SHA2_256F;
+  if (alg === COSE_ALG_SLH_DSA_SHAKE_256F) return SIGNING_ALG_SLH_DSA_SHAKE_256F;
+  return null;
+}
+
+function isNonEmptyString(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function isOptNonEmptyString(obj: Record<string, unknown>, key: string): boolean {
+  return !(key in obj) || isNonEmptyString(obj[key]);
+}
+
+function isOptNonNegNumber(obj: Record<string, unknown>, key: string): boolean {
+  if (!(key in obj)) return true;
+  const v = obj[key];
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+function validateReceiptSubject(
+  receiptType: DeliveryReceiptType,
+  subject: Record<string, unknown>,
+): string | null {
+  if (!isNonEmptyString(subject.envelope_id)) {
+    return 'missing_envelope_id';
+  }
+  if (receiptType === 'SubmissionReceiptCredential') {
+    if ('acked_at' in subject || 'verified_at' in subject) return 'incompatible_subject_fields';
+    if (
+      !isOptNonEmptyString(subject, 'recipient_bucket')
+      || !isOptNonEmptyString(subject, 'relay_url')
+      || !isOptNonNegNumber(subject, 'submitted_at')
+    ) {
+      return 'invalid_subject';
+    }
+    return null;
+  }
+  if (receiptType === 'RelayDeliveryReceiptCredential') {
+    if ('submitted_at' in subject || 'verified_at' in subject) return 'incompatible_subject_fields';
+    if (
+      !isOptNonEmptyString(subject, 'recipient_bucket')
+      || !isOptNonEmptyString(subject, 'relay_url')
+      || !isOptNonNegNumber(subject, 'acked_at')
+    ) {
+      return 'invalid_subject';
+    }
+    return null;
+  }
+  if ('submitted_at' in subject || 'acked_at' in subject) return 'incompatible_subject_fields';
+  if (
+    !isNonEmptyString(subject.id)
+    && !isNonEmptyString(subject.recipient_did)
+    && !isNonEmptyString(subject.recipient_bucket)
+  ) {
+    return 'missing_recipient_id';
+  }
+  if ('receipt_level' in subject && subject.receipt_level !== 'principal_confirmed'
+      && subject.receipt_level !== 'agent_intake' && subject.receipt_level !== 'agent_accepted') {
+    return 'invalid_receipt_level';
+  }
+  if (
+    !isOptNonEmptyString(subject, 'id')
+    || !isOptNonEmptyString(subject, 'recipient_did')
+    || !isOptNonEmptyString(subject, 'recipient_bucket')
+    || !isOptNonEmptyString(subject, 'sender_did')
+    || !isOptNonEmptyString(subject, 'doc_sha256')
+    || !isOptNonEmptyString(subject, 'acted_on_behalf_of')
+    || !isOptNonEmptyString(subject, 'actor_did')
+    || !isOptNonEmptyString(subject, 'delegation_digest')
+    || !isOptNonNegNumber(subject, 'verified_at')
+  ) {
+    return 'invalid_subject';
+  }
+  if ('acted_on_behalf_of' in subject && !isNonEmptyString(subject.delegation_digest)) {
+    return 'missing_delegation_digest';
+  }
+  return null;
+}
+
 export async function verifyDeliveryReceiptCredential(
   vc: DeliveryReceiptCredential<object>,
   expectedIssuerDid?: string,
+  agilityPolicy?: AgilityPolicy,
+  options?: { requireMint?: boolean },
 ): Promise<{
   valid: boolean;
   issuerDid: string;
@@ -274,9 +382,9 @@ export async function verifyDeliveryReceiptCredential(
   if (!subject || typeof subject !== 'object' || Array.isArray(subject)) {
     return { valid: false, issuerDid: '', receiptType, reason: 'invalid_subject' };
   }
-  if ('receipt_level' in subject && subject.receipt_level !== 'principal_confirmed'
-      && subject.receipt_level !== 'agent_intake' && subject.receipt_level !== 'agent_accepted') {
-    return { valid: false, issuerDid: '', receiptType, reason: 'invalid_receipt_level' };
+  const subjectError = validateReceiptSubject(receiptType, subject as Record<string, unknown>);
+  if (subjectError) {
+    return { valid: false, issuerDid: '', receiptType, reason: subjectError };
   }
   if (typeof vc.issuer !== 'string' || !vc.issuer.startsWith('did:jwk:')) {
     return { valid: false, issuerDid: '', receiptType, reason: 'invalid_issuer_did' };
@@ -299,7 +407,18 @@ export async function verifyDeliveryReceiptCredential(
     const { proof: _proof, ...unsigned } = vc;
     const expectedPayload = canonicalPayloadBytes(unsigned);
     const coseBytes = base64UrlDecodeBytes(vc.proof.proofValue);
-    const verified = await verifyCoseSign1(coseBytes, publicJwk);
+    const verified = await verifyCoseSign1(coseBytes, publicJwk, undefined, agilityPolicy);
+    const algName = receiptAlgName(verified.alg);
+    if (!algName) {
+      return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'unsupported_receipt_alg' };
+    }
+    if (agilityPolicy) {
+      const state = effectiveAlgorithmState(agilityPolicy, algName);
+      const allowed = options?.requireMint ? canMintState(state) : canVerifyState(state);
+      if (!allowed) {
+        return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'receipt_alg_policy_denied' };
+      }
+    }
     if (verified.payload.byteLength !== expectedPayload.byteLength) {
       return { valid: false, issuerDid: vc.issuer, receiptType, reason: 'payload_mismatch' };
     }
@@ -526,6 +645,7 @@ export async function verifyPqcTimestampToken(
   evidence: PqcTimestampEvidence,
   expectedDigest: Uint8Array,
   expectedTsaDid: string,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
   if (!evidence || typeof evidence.token !== 'string' || typeof evidence.tsa_did !== 'string') {
     return { valid: false, tsaDid: '', genTime: '', reason: 'malformed_timestamp_evidence' };
@@ -536,9 +656,23 @@ export async function verifyPqcTimestampToken(
   if (!expectedTsaDid || evidence.tsa_did !== expectedTsaDid) {
     return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'untrusted_tsa' };
   }
+  if (agilityPolicy) {
+    const strictPqc = !canMintState(effectiveAlgorithmState(agilityPolicy, 'ES256'))
+      || (agilityPolicy.minQuantumSecurityLevel ?? 0) >= 3;
+    if (strictPqc && evidence.hash_alg !== 'sha-384') {
+      return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'timestamp_digest_policy_denied' };
+    }
+  }
   try {
     const pubJwk = publicJwkFromDidJwk(evidence.tsa_did);
-    const verified = await verifyCoseSign1(base64UrlDecodeBytes(evidence.token), pubJwk);
+    const verified = await verifyCoseSign1(base64UrlDecodeBytes(evidence.token), pubJwk, undefined, agilityPolicy);
+    const algName = receiptAlgName(verified.alg);
+    if (!algName) {
+      return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'unsupported_timestamp_alg' };
+    }
+    if (agilityPolicy && !canMintState(effectiveAlgorithmState(agilityPolicy, algName))) {
+      return { valid: false, tsaDid: evidence.tsa_did, genTime: evidence.gen_time, reason: 'timestamp_alg_policy_denied' };
+    }
     const payload = JSON.parse(new TextDecoder().decode(verified.payload)) as PqcTimestampPayload;
     const request = buildRfc3161TimeStampReq(expectedDigest, evidence.hash_alg);
     const requestHash = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(request)));
@@ -597,7 +731,7 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
     issuedAtMs: Date.parse(vc.validFrom), evidence: { ...vc.evidence, pqc_timestamp: pqcTimestamp },
   });
   if (!(await verifyDeliveryReceiptCredential(result, issuer)).valid
-      || !(await verifyReceiptTimestampEvidence(result, pqcTimestamp.tsa_did)).valid) {
+      || !(await verifyReceiptTimestampEvidence(result, pqcTimestamp.tsa_did, issuer)).valid) {
     throw new Error('Failed to bind timestamp to receipt');
   }
   return result;
@@ -606,14 +740,27 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
 export async function verifyReceiptTimestampEvidence(
   vc: DeliveryReceiptCredential<object>,
   expectedTsaDid: string,
+  expectedIssuerDid?: string,
+  agilityPolicy?: AgilityPolicy,
 ): Promise<{ valid: boolean; tsaDid: string; genTime: string; reason?: string }> {
   const ts = vc.evidence?.pqc_timestamp;
   if (!ts) {
     return { valid: false, tsaDid: '', genTime: '', reason: 'missing_pqc_timestamp' };
   }
-  if ((ts.hash_alg !== 'sha-256' && ts.hash_alg !== 'sha-384') || !(await verifyDeliveryReceiptCredential(vc)).valid) {
+  if (
+    (ts.hash_alg !== 'sha-256' && ts.hash_alg !== 'sha-384')
+    || !(await verifyDeliveryReceiptCredential(vc, expectedIssuerDid, agilityPolicy)).valid
+  ) {
     return { valid: false, tsaDid: '', genTime: '', reason: 'invalid_timestamp_receipt' };
   }
+  if (!validTsaTime(ts.gen_time)) {
+    return { valid: false, tsaDid: ts.tsa_did, genTime: '', reason: 'invalid_tsa_time' };
+  }
+  const validFromMs = Date.parse(vc.validFrom);
+  const tsaMs = Date.parse(ts.gen_time);
+  if (!Number.isFinite(validFromMs) || tsaMs < validFromMs) {
+    return { valid: false, tsaDid: ts.tsa_did, genTime: ts.gen_time, reason: 'timestamp_predates_receipt' };
+  }
   const digest = await computeReceiptCanonicalDigest(vc, ts.hash_alg);
-  return verifyPqcTimestampToken(ts, digest, expectedTsaDid);
+  return verifyPqcTimestampToken(ts, digest, expectedTsaDid, agilityPolicy);
 }

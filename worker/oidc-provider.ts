@@ -3,6 +3,7 @@
 // Supports Google Account / Google Workspace (hd claim) first, and is designed to plug in
 // g-Biz ID and Digital Authentication Service with provider configuration alone.
 
+import { normalizeJapaneseCorporateNumber } from '../protocol/alias-normalization.js';
 import { base64UrlDecodeBytes, base64UrlEncodeBytes } from '../protocol/delivery-verify.js';
 import type { FetchLike } from './git-provider.js';
 import { readJsonObject } from './request-body.js';
@@ -309,10 +310,18 @@ export async function verifyOidcIdToken(
 
   const preferredName = typeof claims.name === 'string' && claims.name ? claims.name : sub;
   const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : undefined;
-  const corpNo = typeof claims.corporate_number === 'string' ? claims.corporate_number : undefined;
+  const rawCorpNo = typeof claims.corporate_number === 'string' ? claims.corporate_number : undefined;
+  let corpNo: string | undefined;
+  if (rawCorpNo !== undefined) {
+    const normalized = normalizeJapaneseCorporateNumber(rawCorpNo);
+    if (!normalized) {
+      throw new Error('OIDC ID Token has invalid corporate_number');
+    }
+    corpNo = normalized;
+  }
   const accountType = options.provider === 'gbizid' ? extractGbizAccountType(claims) : undefined;
   const subject = options.provider === 'gbizid' && corpNo
-    ? `gbizid:${corpNo}`
+    ? `corp:jp:${corpNo}`
     : `${options.provider}:sub:${base64UrlEncodeBytes(new TextEncoder().encode(iss))}:${base64UrlEncodeBytes(new TextEncoder().encode(sub))}`;
 
   return {

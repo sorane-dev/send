@@ -565,6 +565,54 @@ pub fn verify_ml_dsa_87_jwk(
     }
 }
 
+pub fn verify_slh_dsa_jwk(
+    jwk: &PublicJwk,
+    cose_alg: i64,
+    msg: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), CoseError> {
+    let expected_alg = match cose_alg {
+        COSE_ALG_SLH_DSA_SHA2_128F => "SLH-DSA-SHA2-128f",
+        COSE_ALG_SLH_DSA_SHAKE_128F => "SLH-DSA-SHAKE-128f",
+        COSE_ALG_SLH_DSA_SHA2_256F => "SLH-DSA-SHA2-256f",
+        COSE_ALG_SLH_DSA_SHAKE_256F => "SLH-DSA-SHAKE-256f",
+        other => return Err(CoseError::UnsupportedAlg(format!("alg {other}"))),
+    };
+    let PublicJwk::Akp { alg, pub_key, .. } = jwk else {
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected AKP {expected_alg} JWK"
+        )));
+    };
+    if alg != expected_alg {
+        return Err(CoseError::UnsupportedAlg(format!(
+            "expected {expected_alg}, got {alg}"
+        )));
+    }
+    let pk_bytes =
+        Base64UrlUnpadded::decode_vec(pub_key).map_err(|_| CoseError::InvalidSignature)?;
+    let ok = match cose_alg {
+        COSE_ALG_SLH_DSA_SHA2_128F => {
+            crate::agility::SlhDsaSha2_128fKeyPair::verify(&pk_bytes, msg, sig_bytes)
+        }
+        COSE_ALG_SLH_DSA_SHAKE_128F => {
+            crate::agility::SlhDsaShake128fKeyPair::verify(&pk_bytes, msg, sig_bytes)
+        }
+        COSE_ALG_SLH_DSA_SHA2_256F => {
+            crate::agility::SlhDsaSha2_256fKeyPair::verify(&pk_bytes, msg, sig_bytes)
+        }
+        COSE_ALG_SLH_DSA_SHAKE_256F => {
+            crate::agility::SlhDsaShake256fKeyPair::verify(&pk_bytes, msg, sig_bytes)
+        }
+        _ => return Err(CoseError::UnsupportedAlg(format!("alg {cose_alg}"))),
+    }
+    .map_err(|_| CoseError::InvalidSignature)?;
+    if ok {
+        Ok(())
+    } else {
+        Err(CoseError::InvalidSignature)
+    }
+}
+
 pub fn verify_signature_for_jwk(
     jwk: &PublicJwk,
     cose_alg: i64,
@@ -575,6 +623,10 @@ pub fn verify_signature_for_jwk(
         COSE_ALG_ES256 => verify_es256_jwk(jwk, msg, sig_bytes),
         COSE_ALG_ML_DSA_65 => verify_ml_dsa_65_jwk(jwk, msg, sig_bytes),
         COSE_ALG_ML_DSA_87 => verify_ml_dsa_87_jwk(jwk, msg, sig_bytes),
+        COSE_ALG_SLH_DSA_SHA2_128F
+        | COSE_ALG_SLH_DSA_SHAKE_128F
+        | COSE_ALG_SLH_DSA_SHA2_256F
+        | COSE_ALG_SLH_DSA_SHAKE_256F => verify_slh_dsa_jwk(jwk, cose_alg, msg, sig_bytes),
         other => Err(CoseError::UnsupportedAlg(format!("alg {other}"))),
     }
 }

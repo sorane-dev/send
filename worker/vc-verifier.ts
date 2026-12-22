@@ -73,25 +73,28 @@ async function verifyJwtWithKeys(
   kid: string | undefined,
   keys: JwkKeyEntry[],
 ): Promise<boolean> {
-  if (alg !== 'ES256' && alg !== 'RS256' && alg !== 'ML-DSA-65') {
+  if (alg !== 'ES256' && alg !== 'RS256' && alg !== 'ML-DSA-65' && alg !== 'ML-DSA-87') {
     throw new Error(`Unsupported VC alg: ${String(alg)}`);
   }
   const candidates = keys.filter((k) => {
     if (kid && k.kid && k.kid !== kid) return false;
     if (alg === 'ES256') return k.kty === 'EC' && k.crv === 'P-256';
-    if (alg === 'ML-DSA-65') return k.kty === 'AKP' && k.alg === 'ML-DSA-65';
+    if (alg === 'ML-DSA-65' || alg === 'ML-DSA-87') return k.kty === 'AKP' && k.alg === alg;
     return k.kty === 'RSA';
   });
   if (candidates.length === 0) return false;
 
   const dataU8 = new TextEncoder().encode(signingInput);
   const sigU8 = base64UrlDecodeBytes(signatureB64);
-  if (alg === 'ML-DSA-65') {
-    const { canonicalPublicMlDsaJwk, verifyMlDsa65 } = await import('../protocol/ml-dsa.js');
+  if (alg === 'ML-DSA-65' || alg === 'ML-DSA-87') {
+    const { canonicalPublicMlDsaJwk, verifyMlDsa65, verifyMlDsa87 } = await import('../protocol/ml-dsa.js');
     for (const jwk of candidates) {
       try {
         const pub = canonicalPublicMlDsaJwk(jwk as { kty?: unknown; alg?: unknown; pub?: unknown });
-        if (await verifyMlDsa65(dataU8, sigU8, pub)) return true;
+        const ok = alg === 'ML-DSA-87'
+          ? await verifyMlDsa87(dataU8, sigU8, pub)
+          : await verifyMlDsa65(dataU8, sigU8, pub);
+        if (ok) return true;
       } catch {
         // Try next candidate key
       }

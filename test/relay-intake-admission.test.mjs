@@ -48,7 +48,7 @@ test('Intake minimum trust and one-time work are enforced on durable and ephemer
   const bytes = Uint8Array.of(1, 2, 3);
   const unverified = await submitBinary(call, base, target, bytes, await auth());
   assert.equal((await unverified.json()).error, 'insufficient_sender_trust');
-  const alias = 'example:sender';
+  const alias = 'google:email:sender@example.jp';
   await store.bindAlias({
     alias_key: alias, did: sender.did, key_hash: await keyHashFromDid(sender.did),
     trust_level: 'idp_verified', display_name: 'Sender', attestation: { kind: 'oidc', verification_version: 2, verified_at: 1 },

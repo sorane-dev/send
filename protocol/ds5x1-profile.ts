@@ -87,28 +87,61 @@ export const COMPAT_DEFAULT_PROFILE: Ds5x1CryptoProfile = {
     'ML-DSA-87': 'production',
     'AES-256-GCM': 'production',
     'ChaCha20-Poly1305': 'production',
+    'Camellia-256-GCM': 'experimental',
     ES256: 'production',
     'ECDH-ES+HKDF-256': 'production',
     RS256: 'verify-only',
     'SLH-DSA-SHA2-128f': 'experimental',
     'FN-DSA-512': 'experimental',
   },
+  external_idp_verify: {
+    allow_verify_only_jws: true,
+    allowed_algs: ['ES256', 'RS256'],
+  },
 };
+
+function isValidIsoDate(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
 
 export function validateDs5x1CryptoProfile(profile: Ds5x1CryptoProfile): Ds5x1CryptoProfile {
   if (!profile || profile.schema !== 'sorane.delivery.crypto-profile.v1') {
     throw new Error('Invalid crypto profile schema (expected sorane.delivery.crypto-profile.v1)');
   }
-  if (!profile.profile?.trim()) {
+  if (typeof profile.profile !== 'string' || !profile.profile.trim()) {
     throw new Error('Crypto profile name must be non-empty');
+  }
+  if (typeof profile.version !== 'string' || !profile.version.trim()) {
+    throw new Error('Crypto profile version must be non-empty');
+  }
+  if (typeof profile.owner !== 'string' || !profile.owner.trim()) {
+    throw new Error('Crypto profile owner must be non-empty');
   }
   if (profile.fallback !== 'deny' && profile.fallback !== 'allow') {
     throw new Error(`Invalid fallback policy: ${String(profile.fallback)}`);
   }
-  for (const [alg, st] of Object.entries(profile.algorithm_states || {})) {
+  if (!profile.algorithm_states || typeof profile.algorithm_states !== 'object' || Array.isArray(profile.algorithm_states)) {
+    throw new Error('Crypto profile algorithm_states must be an object');
+  }
+  for (const [alg, st] of Object.entries(profile.algorithm_states)) {
     if (!VALID_STATES.has(st)) {
       throw new Error(`Invalid registry state "${st}" for algorithm "${alg}"`);
     }
+  }
+  if (profile.sunset !== undefined) {
+    if (!profile.sunset || typeof profile.sunset !== 'object' || Array.isArray(profile.sunset)) {
+      throw new Error('Crypto profile sunset must be an object');
+    }
+    for (const [alg, date] of Object.entries(profile.sunset)) {
+      if (!isValidIsoDate(date)) {
+        throw new Error(`Invalid sunset date "${String(date)}" for algorithm "${alg}" (expected YYYY-MM-DD)`);
+      }
+    }
+  }
+  if (!Array.isArray(profile.signing_algorithms) || !Array.isArray(profile.kem_algorithms)) {
+    throw new Error('signing_algorithms and kem_algorithms must be arrays');
   }
   const checkDefault = (role: string, alg: string) => {
     const st = profile.algorithm_states[alg];
@@ -133,7 +166,34 @@ export function validateDs5x1CryptoProfile(profile: Ds5x1CryptoProfile): Ds5x1Cr
       throw new Error(`CA-ALG-03 violation: active allowlist algorithm "${alg}" has state "${st}"`);
     }
   }
+  if (profile.external_idp_verify !== undefined) {
+    const cfg = profile.external_idp_verify;
+    if (!cfg || typeof cfg !== 'object' || typeof cfg.allow_verify_only_jws !== 'boolean' || !Array.isArray(cfg.allowed_algs) || cfg.allowed_algs.length === 0) {
+      throw new Error('Invalid external_idp_verify configuration');
+    }
+    for (const alg of cfg.allowed_algs) {
+      if (typeof alg !== 'string' || !alg.trim()) {
+        throw new Error('external_idp_verify.allowed_algs entries must be non-empty strings');
+      }
+      const st = profile.algorithm_states[alg];
+      if (!st) {
+        throw new Error(`external_idp_verify algorithm "${alg}" missing from algorithm_states`);
+      }
+      if (st !== 'production' && !(cfg.allow_verify_only_jws && st === 'verify-only')) {
+        throw new Error(`external_idp_verify algorithm "${alg}" has disallowed registry state "${st}"`);
+      }
+    }
+  }
   return profile;
+}
+
+export function isExternalIdpAlgAllowed(profile: Ds5x1CryptoProfile, alg: string): boolean {
+  if (profile.external_idp_verify) {
+    if (!profile.external_idp_verify.allowed_algs.includes(alg)) return false;
+    const st = profile.algorithm_states[alg];
+    return st === 'production' || (profile.external_idp_verify.allow_verify_only_jws && st === 'verify-only');
+  }
+  return profile.algorithm_states[alg] === 'production';
 }
 
 export function parseDs5x1CryptoProfileJson(jsonText: string): Ds5x1CryptoProfile {

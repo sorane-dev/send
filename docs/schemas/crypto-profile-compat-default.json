@@ -1,0 +1,44 @@
+{
+  "schema": "sorane.delivery.crypto-profile.v1",
+  "profile": "compat-default",
+  "version": "2026.1",
+  "owner": "Sorane Send Default Compatibility Profile",
+  "fallback": "allow",
+  "default_signing": "ML-DSA-65",
+  "default_kem": "X-Wing",
+  "signing_algorithms": [
+    "ML-DSA-65",
+    "ML-DSA-87",
+    "ES256"
+  ],
+  "kem_algorithms": [
+    "X-Wing",
+    "ML-KEM-1024",
+    "ECDH-ES+HKDF-256"
+  ],
+  "aead_algorithms": [
+    "AES-256-GCM",
+    "ChaCha20-Poly1305"
+  ],
+  "algorithm_states": {
+    "X-Wing": "production",
+    "ML-KEM-1024": "production",
+    "ML-DSA-65": "production",
+    "ML-DSA-87": "production",
+    "AES-256-GCM": "production",
+    "ChaCha20-Poly1305": "production",
+    "Camellia-256-GCM": "experimental",
+    "ES256": "production",
+    "ECDH-ES+HKDF-256": "production",
+    "RS256": "verify-only",
+    "SLH-DSA-SHA2-128f": "experimental",
+    "FN-DSA-512": "experimental"
+  },
+  "external_idp_verify": {
+    "allow_verify_only_jws": true,
+    "allowed_algs": [
+      "ES256",
+      "RS256"
+    ]
+  }
+}

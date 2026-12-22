@@ -104,7 +104,33 @@ test('CA-KEY-08 RFC 3161 DER TimeStampReq & ML-DSA PQC timestamp evidence verify
     genTimeIso: '2026-12-19T00:00:02.000Z',
   });
   assert.equal((await verifyDeliveryReceiptCredential(attached, issuer.did)).valid, true);
-  assert.equal((await verifyReceiptTimestampEvidence(attached, tsa.did)).valid, true);
+  assert.equal((await verifyReceiptTimestampEvidence(attached, tsa.did, issuer.did)).valid, true);
+
+  // Under gov-pqc-2027, sha-256 digest and ES256 TSA signing downgrades must be rejected
+  const { GOV_PQC_2027_PROFILE, toAgilityPolicy } = await import('../protocol/ds5x1-profile.js');
+  const govPolicy = toAgilityPolicy(GOV_PQC_2027_PROFILE);
+  assert.equal((await verifyReceiptTimestampEvidence(vcWithTs, tsa.did, issuer.did, govPolicy)).valid, true);
+  assert.equal((await verifyReceiptTimestampEvidence(attached, tsa.did, issuer.did, govPolicy)).valid, false);
+  const esTsa = await generateSigningKeyPair('ES256');
+  const esTs = await issuePqcTimestampToken({
+    messageImprint: digest, hashAlg: 'sha-384',
+    tsaPrivateJwk: esTsa.privateJwk, tsaPublicJwk: esTsa.publicJwk,
+    genTimeIso: '2026-12-19T00:00:01.000Z',
+  });
+  assert.equal((await verifyPqcTimestampToken(esTs, digest, esTsa.did, govPolicy)).valid, false);
+
+  // Timestamp gen_time predating receipt validFrom must be rejected
+  const earlyTs = await issuePqcTimestampToken({
+    messageImprint: digest, hashAlg: 'sha-384',
+    tsaPrivateJwk: tsa.privateJwk, tsaPublicJwk: tsa.publicJwk,
+    genTimeIso: '2026-01-01T00:00:00.000Z',
+  });
+  const earlyVc = await issueDeliveryReceiptCredential({
+    receiptType: 'SubmissionReceiptCredential', subject,
+    issuerPrivateJwk: issuer.privateJwk, issuerPublicJwk: issuer.publicJwk,
+    issuedAtMs: 1770000000000, evidence: { pqc_timestamp: earlyTs },
+  });
+  assert.equal((await verifyReceiptTimestampEvidence(earlyVc, tsa.did, issuer.did, govPolicy)).valid, false);
 });
 
 test('Sandbox Stage 2 artifact inspectors detect C2PA OOXML, PQC SD-JWT VC, and PQC mdoc metadata', async () => {

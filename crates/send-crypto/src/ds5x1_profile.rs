@@ -40,6 +40,17 @@ pub struct Ds5x1CryptoProfile {
     pub external_idp_verify: Option<Ds5x1ExternalIdpVerifyConfig>,
 }
 
+fn is_valid_iso_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let Some(ms) = crate::delegation::parse_rfc3339_utc_ms(&format!("{s}T00:00:00Z")).ok() else {
+        return false;
+    };
+    crate::delegation::format_rfc3339_utc_ms(ms).starts_with(s)
+}
+
 impl Ds5x1CryptoProfile {
     pub fn from_json_str(json: &str) -> Result<Self, String> {
         let profile: Self =
@@ -55,8 +66,21 @@ impl Ds5x1CryptoProfile {
         if self.profile.trim().is_empty() {
             return Err("crypto profile name must be non-empty".into());
         }
+        if self.version.trim().is_empty() {
+            return Err("crypto profile version must be non-empty".into());
+        }
+        if self.owner.trim().is_empty() {
+            return Err("crypto profile owner must be non-empty".into());
+        }
         if self.fallback != "deny" && self.fallback != "allow" {
             return Err(format!("invalid fallback policy: {}", self.fallback));
+        }
+        for (alg, date) in &self.sunset {
+            if !is_valid_iso_date(date) {
+                return Err(format!(
+                    "invalid sunset date '{date}' for algorithm '{alg}' (expected YYYY-MM-DD)"
+                ));
+            }
         }
         for (role, alg) in [
             ("signing", &self.default_signing),
@@ -94,6 +118,26 @@ impl Ds5x1CryptoProfile {
                 ));
             }
         }
+        if let Some(cfg) = &self.external_idp_verify {
+            if cfg.allowed_algs.is_empty() {
+                return Err("external_idp_verify.allowed_algs must be non-empty".into());
+            }
+            for alg in &cfg.allowed_algs {
+                if alg.trim().is_empty() {
+                    return Err("external_idp_verify.allowed_algs entries must be non-empty".into());
+                }
+                let st = self.algorithm_states.get(alg).ok_or_else(|| {
+                    format!("external_idp_verify algorithm {alg} missing from algorithm_states")
+                })?;
+                let allowed = *st == RegistryState::Production
+                    || (cfg.allow_verify_only_jws && *st == RegistryState::VerifyOnly);
+                if !allowed {
+                    return Err(format!(
+                        "external_idp_verify algorithm {alg} has disallowed registry state {st:?}"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -102,13 +146,11 @@ impl Ds5x1CryptoProfile {
             if !cfg.allowed_algs.iter().any(|a| a == alg) {
                 return false;
             }
-            if !cfg.allow_verify_only_jws {
-                return matches!(
-                    self.algorithm_states.get(alg),
-                    Some(RegistryState::Production)
-                );
-            }
-            return true;
+            return match self.algorithm_states.get(alg) {
+                Some(RegistryState::Production) => true,
+                Some(RegistryState::VerifyOnly) => cfg.allow_verify_only_jws,
+                _ => false,
+            };
         }
         matches!(
             self.algorithm_states.get(alg),
@@ -146,11 +188,27 @@ impl Ds5x1CryptoProfile {
                 }
             }
         };
-        let set_family = |slot: &mut LifecycleState, mapped: LifecycleState, seen: &mut bool| {
+        let set_family = |fam: &str,
+                          slot: &mut LifecycleState,
+                          mapped: LifecycleState,
+                          seen: &mut bool|
+         -> Result<(), String> {
+            let compatible = |a: LifecycleState, b: LifecycleState| {
+                a == b
+                    || matches!(
+                        (a, b),
+                        (LifecycleState::Preferred, LifecycleState::Allowed)
+                            | (LifecycleState::Allowed, LifecycleState::Preferred)
+                    )
+            };
+            if *seen && !compatible(*slot, mapped) {
+                return Err(format!("Family {fam} has incompatible states"));
+            }
             if !*seen || mapped == LifecycleState::Preferred {
                 *slot = mapped;
                 *seen = true;
             }
+            Ok(())
         };
         let (mut seen_ml_kem, mut seen_ml_dsa) = (false, false);
         for (alg, &st) in &self.algorithm_states {
@@ -160,10 +218,10 @@ impl Ds5x1CryptoProfile {
                 "ES256" => policy.ecdsa_p256 = mapped,
                 "ECDH-ES+HKDF-256" => policy.ecdh_p256 = mapped,
                 "X-Wing" | "ML-KEM-1024" => {
-                    set_family(&mut policy.ml_kem, mapped, &mut seen_ml_kem)
+                    set_family("mlKem", &mut policy.ml_kem, mapped, &mut seen_ml_kem)?;
                 }
                 "ML-DSA-65" | "ML-DSA-87" => {
-                    set_family(&mut policy.ml_dsa, mapped, &mut seen_ml_dsa)
+                    set_family("mlDsa", &mut policy.ml_dsa, mapped, &mut seen_ml_dsa)?;
                 }
                 "SLH-DSA-SHA2-128f" => policy.slh_dsa = mapped,
                 "FN-DSA-512" => policy.fn_dsa = mapped,
@@ -197,9 +255,50 @@ mod tests {
         assert_eq!(policy.ml_dsa, LifecycleState::Preferred);
         assert_eq!(policy.ecdsa_p256, LifecycleState::VerifyOnly);
         assert_eq!(policy.slh_dsa, LifecycleState::Denied);
+        assert_eq!(
+            policy,
+            AgilityPolicy::parse("gov-pqc-2027").expect("named gov-pqc-2027")
+        );
 
-        let mut bad = prof;
+        let mut bad = prof.clone();
         bad.default_signing = "SLH-DSA-SHA2-128f".into();
         assert!(bad.validate().is_err());
+
+        // Incompatible states within the same family must be rejected regardless of order
+        let mut incompatible = prof.clone();
+        incompatible.signing_algorithms = vec!["ML-DSA-65".into()];
+        incompatible
+            .algorithm_states
+            .insert("ML-DSA-87".into(), RegistryState::VerifyOnly);
+        assert!(incompatible.to_agility_policy().is_err());
+
+        // external_idp_verify must cross-check algorithm_states
+        let mut bad_idp = prof.clone();
+        bad_idp
+            .external_idp_verify
+            .as_mut()
+            .unwrap()
+            .allowed_algs
+            .push("SLH-DSA-SHA2-128f".into());
+        assert!(bad_idp.validate().is_err());
+
+        // Invalid sunset date must be rejected
+        let mut bad_sunset = prof;
+        bad_sunset
+            .sunset
+            .insert("ES256".into(), "2031-02-30".into());
+        assert!(bad_sunset.validate().is_err());
+    }
+
+    #[test]
+    fn compat_default_schema_parses_and_matches_named_policy() {
+        let json = include_str!("../../../docs/schemas/crypto-profile-compat-default.json");
+        let prof = Ds5x1CryptoProfile::from_json_str(json).expect("compat-default should parse");
+        assert_eq!(prof.profile, "compat-default");
+        let policy = prof.to_agility_policy().expect("bridge compat-default");
+        assert_eq!(
+            policy,
+            AgilityPolicy::parse("compat-default").expect("named compat-default")
+        );
     }
 }

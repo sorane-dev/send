@@ -202,7 +202,7 @@ test('verifyOidcIdToken verifies Google, gBizID, digital-auth, and generic OIDC 
       sub: 'gbiz-1',
       name: 'Sorane Corp',
       email: 'admin@sorane.jp',
-      corporate_number: '1000012010001',
+      corporate_number: '80000-1201-0038',
       hd: 'Sorane.JP',
     },
     esKey.privateKey,
@@ -214,8 +214,8 @@ test('verifyOidcIdToken verifies Google, gBizID, digital-auth, and generic OIDC 
     jwks,
     nowSec,
   });
-  assert.equal(gbizVerified.subject, 'gbizid:1000012010001');
-  assert.equal(gbizVerified.corporateNumber, '1000012010001');
+  assert.equal(gbizVerified.subject, 'corp:jp:8000012010038');
+  assert.equal(gbizVerified.corporateNumber, '8000012010038');
   assert.equal(gbizVerified.orgDomain, 'sorane.jp');
 
   // Generic OIDC / digital-auth without optional claims

@@ -1,11 +1,17 @@
 [
   {"type":"SubmissionReceiptCredential","subject":{"envelope_id":"1"},"valid":true},
+  {"type":"SubmissionReceiptCredential","subject":{"submitted_at":1000},"valid":false},
+  {"type":"SubmissionReceiptCredential","subject":{"envelope_id":"1","acked_at":1000},"valid":false},
   {"type":"RelayDeliveryReceiptCredential","subject":{"envelope_id":"1"},"valid":true},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"principal_confirmed"},"valid":true},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"agent_intake"},"valid":true},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"agent_accepted"},"valid":true},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"principal_accepted"},"valid":false},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":null},"valid":false},
-  {"type":"RecipientReceiptCredential","subject":{"receipt_level":[]},"valid":false},
+  {"type":"RelayDeliveryReceiptCredential","subject":{"envelope_id":"1","submitted_at":1000},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":"principal_confirmed"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":"agent_intake"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":"agent_accepted"},"valid":true},
+  {"type":"RecipientReceiptCredential","subject":{"receipt_level":"principal_confirmed"},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"envelope_id":"1","receipt_level":"principal_confirmed"},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","acted_on_behalf_of":"did:jwk:principal"},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":"principal_accepted"},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":null},"valid":false},
+  {"type":"RecipientReceiptCredential","subject":{"id":"did:jwk:recipient","envelope_id":"1","receipt_level":[]},"valid":false},
   {"type":"UnknownReceipt","subject":{"envelope_id":"1"},"valid":false}
 ]

@@ -66,7 +66,13 @@ export function identityFixture(alg) {
       for (const path of ['/aliases/resolve?alias=', '/accounts?subject=']) {
         const response = await fetch(base + path + encodeURIComponent(subject));
         assert.equal(response.status, status, path);
-        assert.equal((await response.text()).includes('oidc_subject'), false);
+        const text = await response.text();
+        assert.equal(text.includes('oidc_subject'), false);
+        if (status === 200 && path.startsWith('/aliases/resolve')) {
+          const resolved = JSON.parse(text);
+          assert.equal('display_name' in resolved, false);
+          assert.equal(typeof resolved.verified_name, 'string');
+        }
       }
     };
     await check(200);

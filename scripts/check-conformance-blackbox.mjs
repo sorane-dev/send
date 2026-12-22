@@ -18,7 +18,11 @@ import {
   signCoseSign1,
 } from '../protocol/delivery-envelope.js';
 import { buildChallengeHeaders } from '../protocol/delivery-client.js';
-import { verifyDeliveryReceiptCredential } from '../protocol/delivery-receipt.js';
+import {
+  issueDeliveryReceiptCredential,
+  issueRecipientReceiptCredential,
+  verifyDeliveryReceiptCredential,
+} from '../protocol/delivery-receipt.js';
 import { base64UrlEncode } from '../protocol/cose-envelope.js';
 import {
   createMemoryBlobStore,
@@ -242,6 +246,9 @@ export async function runBlackboxConformance({
     return 'Bearer session verified';
   });
 
+  let bb06EnvelopeId = '';
+  let bb06RelayIssuer = '';
+
   // BB-06 (CA-COM-03, CA-KEY-07): Envelope hash integrity + X-Wing/ML-DSA submit + VC Receipt check
   await recordCheck('BB-06', 'CA-KEY-07', 'Enforce envelope digest, deliver PQC COSE, and verify SubmissionReceipt VC', async () => {
     const sealed = await sealDeliveryEnvelope({
@@ -284,12 +291,14 @@ export async function runBlackboxConformance({
     const issuerRes = await fetchImpl(`${base}/receipt-issuer`);
     const issuer = (await issuerRes.json()).issuer;
     if (!issuerRes.ok || !issuer) throw new Error('Missing relay issuer');
-    const vcVer = await verifyDeliveryReceiptCredential(json.submission_receipt, issuer);
+    const vcVer = await verifyDeliveryReceiptCredential(json.submission_receipt, issuer, agilityPolicy, { requireMint: true });
     const subject = json.submission_receipt.credentialSubject;
     if (!vcVer.valid || vcVer.receiptType !== 'SubmissionReceiptCredential'
         || subject.envelope_id !== sealed.envelopeId || subject.recipient_bucket !== bobKh) {
-      throw new Error('SubmissionReceiptCredential verification failed');
+      throw new Error(`SubmissionReceiptCredential verification failed: ${vcVer.reason ?? 'mismatch'}`);
     }
+    bb06EnvelopeId = sealed.envelopeId;
+    bb06RelayIssuer = issuer;
     return 'receipt VC verified';
   });
 
@@ -358,6 +367,143 @@ export async function runBlackboxConformance({
       throw new Error(`Expected 403 corp_requires_attestation, got ${res.status}`);
     }
     return '403 corp_requires_attestation';
+  });
+
+  // BB-09 (CA-KEY-07, CA-DES-02): 3-layer receipts & negative ACK receipt checks (policy, type confusion, invalid level, unknown fields)
+  await recordCheck('BB-09', 'CA-KEY-07', 'Enforce 3-layer PQC receipts and reject invalid/ES256/confused recipient receipts', async () => {
+    if (!bb06EnvelopeId || !bb06RelayIssuer) {
+      throw new Error('BB-06 envelope missing');
+    }
+    const postAck = async (recipientReceipt) => {
+      const hdrs = await buildChallengeHeaders(bob.privateJwk, bob.publicJwk, base, fetchImpl);
+      return fetchImpl(`${base}/inbox/ack`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...hdrs },
+        body: JSON.stringify({
+          envelope_ids: [bb06EnvelopeId],
+          recipient_receipts: { [bb06EnvelopeId]: recipientReceipt },
+        }),
+      });
+    };
+
+    // 1. Receipt type confusion (SubmissionReceiptCredential passed as recipient_receipt) -> 400
+    const confusedVc = await issueDeliveryReceiptCredential({
+      receiptType: 'SubmissionReceiptCredential',
+      issuerPrivateJwk: bob.privateJwk,
+      issuerPublicJwk: bob.publicJwk,
+      subject: { id: bob.did, envelope_id: bb06EnvelopeId },
+    });
+    if ((await postAck(confusedVc)).status !== 400) {
+      throw new Error('Expected 400 for receipt type confusion');
+    }
+
+    // 2. Invalid receipt_level -> 400
+    const badLevelVc = await issueDeliveryReceiptCredential({
+      receiptType: 'RecipientReceiptCredential',
+      issuerPrivateJwk: bob.privateJwk,
+      issuerPublicJwk: bob.publicJwk,
+      subject: { id: bob.did, envelope_id: bb06EnvelopeId, receipt_level: 'principal_accepted' },
+    });
+    if ((await postAck(badLevelVc)).status !== 400) {
+      throw new Error('Expected 400 for invalid receipt_level');
+    }
+
+    // 3. Unknown top-level field -> 400
+    const validRecVc = await issueRecipientReceiptCredential({
+      envelopeId: bb06EnvelopeId,
+      docSha256: await sha256Hex(new TextEncoder().encode('bb-06-doc')),
+      senderDid: alice.did,
+      recipientPrivateJwk: bob.privateJwk,
+      recipientPublicJwk: bob.publicJwk,
+    });
+    if ((await postAck({ ...validRecVc, unexpected: true })).status !== 400) {
+      throw new Error('Expected 400 for unknown top-level receipt field');
+    }
+
+    // 4. Classical ES256 recipient receipt rejected under strict PQC profile -> 400
+    if (profile.fallback === 'deny') {
+      const esHolder = await generateSigningKeyPair('ES256');
+      const esRecVc = await issueRecipientReceiptCredential({
+        envelopeId: bb06EnvelopeId,
+        docSha256: await sha256Hex(new TextEncoder().encode('bb-06-doc')),
+        senderDid: alice.did,
+        recipientPrivateJwk: esHolder.privateJwk,
+        recipientPublicJwk: esHolder.publicJwk,
+      });
+      const esHdrs = await buildChallengeHeaders(esHolder.privateJwk, esHolder.publicJwk, base, fetchImpl);
+      const esAck = await fetchImpl(`${base}/inbox/ack`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...esHdrs },
+        body: JSON.stringify({
+          envelope_ids: [bb06EnvelopeId],
+          recipient_receipts: { [bb06EnvelopeId]: esRecVc },
+        }),
+      });
+      if (esAck.status !== 400 && esAck.status !== 401) {
+        throw new Error(`Expected 400/401 for ES256 recipient receipt under strict PQC, got ${esAck.status}`);
+      }
+    }
+
+    // 5. Valid PQC RecipientReceiptCredential -> 200 with RelayDeliveryReceiptCredential + all 3 stored at /receipts
+    const okAck = await postAck(validRecVc);
+    if (!okAck.ok) throw new Error(`POST /inbox/ack failed: ${okAck.status}`);
+    const ackJson = await okAck.json();
+    const delivVc = ackJson.delivery_receipts?.[0];
+    if (!delivVc) throw new Error('Missing RelayDeliveryReceiptCredential in /inbox/ack');
+    const delivVer = await verifyDeliveryReceiptCredential(delivVc, bb06RelayIssuer, agilityPolicy, { requireMint: true });
+    if (!delivVer.valid || delivVer.receiptType !== 'RelayDeliveryReceiptCredential'
+        || delivVc.credentialSubject?.envelope_id !== bb06EnvelopeId) {
+      throw new Error(`RelayDeliveryReceiptCredential verification failed: ${delivVer.reason ?? 'mismatch'}`);
+    }
+
+    const recHdrs = await buildChallengeHeaders(bob.privateJwk, bob.publicJwk, base, fetchImpl);
+    const recRes = await fetchImpl(`${base}/receipts/${bb06EnvelopeId}?recipient_bucket=${bobKh}`, { headers: recHdrs });
+    if (!recRes.ok) throw new Error(`GET /receipts failed: ${recRes.status}`);
+    const recJson = await recRes.json();
+    for (const [label, vc, expectedIssuer, expectedType] of [
+      ['submission_receipt', recJson.submission_receipt, bb06RelayIssuer, 'SubmissionReceiptCredential'],
+      ['delivery_receipt', recJson.delivery_receipt, bb06RelayIssuer, 'RelayDeliveryReceiptCredential'],
+      ['recipient_receipt', recJson.recipient_receipt, bob.did, 'RecipientReceiptCredential'],
+    ]) {
+      if (!vc) throw new Error(`Missing ${label} in /receipts`);
+      const v = await verifyDeliveryReceiptCredential(vc, expectedIssuer, agilityPolicy, { requireMint: true });
+      if (!v.valid || v.receiptType !== expectedType) {
+        throw new Error(`${label} failed verification: ${v.reason ?? v.receiptType}`);
+      }
+    }
+    return '3-layer receipts & negative cases ok';
+  });
+
+  // BB-10 (CA-IDN-01): Reject spoofed namespaces and unverified reserved IdP namespaces
+  await recordCheck('BB-10', 'CA-IDN-01', 'Reject unknown/spoofed namespaces (400) and unverified IdP namespaces (403)', async () => {
+    const aliceManifest = await createSignedManifest({
+      rootPrivateJwk: alice.privateJwk,
+      rootPublicJwk: alice.publicJwk,
+      seq: 1,
+      now: nowSec,
+      ttlSeconds: 3600,
+      relays: [{ priority: 1, url: base, provider: 'cloudflare' }],
+      encryptionKeys: [{ id: '#enc-1', alg: 'X-Wing', publicKeyJwk: aliceEnc.publicJwk }],
+    });
+    const tryBind = async (aliasKey) => {
+      const hdrs = await buildChallengeHeaders(alice.privateJwk, alice.publicJwk, base, fetchImpl);
+      return fetchImpl(`${base}/aliases/bind`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...hdrs },
+        body: JSON.stringify({ alias_key: aliasKey, manifest: aliceManifest }),
+      });
+    };
+    const unknownRes = await tryBind('org:spoofed-agency');
+    if (unknownRes.status !== 400) {
+      throw new Error(`Expected 400 for unknown namespace org:spoofed-agency, got ${unknownRes.status}`);
+    }
+    for (const reserved of ['oidc:sub:aXNz:c3Vi', 'github:spoofed']) {
+      const res = await tryBind(reserved);
+      if (res.status !== 403) {
+        throw new Error(`Expected 403 for unverified ${reserved}, got ${res.status}`);
+      }
+    }
+    return '400 unknown / 403 reserved ok';
   });
 
   const passedCount = checks.filter((c) => c.passed).length;

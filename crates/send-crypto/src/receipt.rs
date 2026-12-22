@@ -1,12 +1,136 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! eDelivery Verifiable Credentials (W3C VC v2.0 + CoseSign1Proof2024).
 
-use crate::cose::{CoseError, CoseSigner, sign_cose_sign1, verify_cose_sign1};
+use crate::agility::AgilityPolicy;
+use crate::cose::{
+    COSE_ALG_ES256, COSE_ALG_ML_DSA_65, COSE_ALG_ML_DSA_87, COSE_ALG_SLH_DSA_SHA2_128F,
+    COSE_ALG_SLH_DSA_SHA2_256F, COSE_ALG_SLH_DSA_SHAKE_128F, COSE_ALG_SLH_DSA_SHAKE_256F,
+    CoseError, CoseSigner, sign_cose_sign1, verify_cose_sign1,
+};
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_types::{DeliveryReceiptCredential, DidJwk, ReceiptLevel, ReceiptProof};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384};
+
+fn receipt_alg_name(alg: i64) -> Option<&'static str> {
+    match alg {
+        COSE_ALG_ES256 => Some("ES256"),
+        COSE_ALG_ML_DSA_65 => Some("ML-DSA-65"),
+        COSE_ALG_ML_DSA_87 => Some("ML-DSA-87"),
+        COSE_ALG_SLH_DSA_SHA2_128F => Some("SLH-DSA-SHA2-128f"),
+        COSE_ALG_SLH_DSA_SHAKE_128F => Some("SLH-DSA-SHAKE-128f"),
+        COSE_ALG_SLH_DSA_SHA2_256F => Some("SLH-DSA-SHA2-256f"),
+        COSE_ALG_SLH_DSA_SHAKE_256F => Some("SLH-DSA-SHAKE-256f"),
+        _ => None,
+    }
+}
+
+fn non_empty_str_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn opt_non_empty_str_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None => true,
+        Some(v) => v.as_str().is_some_and(|s| !s.trim().is_empty()),
+    }
+}
+
+fn opt_non_neg_number_field(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    match obj.get(key) {
+        None => true,
+        Some(v) => v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+    }
+}
+
+fn validate_receipt_subject(
+    receipt_type: &str,
+    subject: &serde_json::Map<String, Value>,
+) -> Result<(), CoseError> {
+    if !non_empty_str_field(subject, "envelope_id") {
+        return Err(CoseError::Malformed(
+            "receipt subject missing envelope_id".into(),
+        ));
+    }
+    match receipt_type {
+        "SubmissionReceiptCredential" => {
+            if subject.contains_key("acked_at") || subject.contains_key("verified_at") {
+                return Err(CoseError::Malformed(
+                    "submission receipt contains incompatible fields".into(),
+                ));
+            }
+            if !opt_non_empty_str_field(subject, "recipient_bucket")
+                || !opt_non_empty_str_field(subject, "relay_url")
+                || !opt_non_neg_number_field(subject, "submitted_at")
+            {
+                return Err(CoseError::Malformed(
+                    "invalid submission receipt subject fields".into(),
+                ));
+            }
+        }
+        "RelayDeliveryReceiptCredential" => {
+            if subject.contains_key("submitted_at") || subject.contains_key("verified_at") {
+                return Err(CoseError::Malformed(
+                    "delivery receipt contains incompatible fields".into(),
+                ));
+            }
+            if !opt_non_empty_str_field(subject, "recipient_bucket")
+                || !opt_non_empty_str_field(subject, "relay_url")
+                || !opt_non_neg_number_field(subject, "acked_at")
+            {
+                return Err(CoseError::Malformed(
+                    "invalid delivery receipt subject fields".into(),
+                ));
+            }
+        }
+        "RecipientReceiptCredential" => {
+            if subject.contains_key("submitted_at") || subject.contains_key("acked_at") {
+                return Err(CoseError::Malformed(
+                    "recipient receipt contains incompatible fields".into(),
+                ));
+            }
+            if !non_empty_str_field(subject, "id")
+                && !non_empty_str_field(subject, "recipient_did")
+                && !non_empty_str_field(subject, "recipient_bucket")
+            {
+                return Err(CoseError::Malformed(
+                    "recipient receipt missing recipient identifier".into(),
+                ));
+            }
+            if let Some(level_val) = subject.get("receipt_level")
+                && serde_json::from_value::<ReceiptLevel>(level_val.clone()).is_err()
+            {
+                return Err(CoseError::Malformed("invalid receipt_level".into()));
+            }
+            if !opt_non_empty_str_field(subject, "id")
+                || !opt_non_empty_str_field(subject, "recipient_did")
+                || !opt_non_empty_str_field(subject, "recipient_bucket")
+                || !opt_non_empty_str_field(subject, "sender_did")
+                || !opt_non_empty_str_field(subject, "doc_sha256")
+                || !opt_non_empty_str_field(subject, "acted_on_behalf_of")
+                || !opt_non_empty_str_field(subject, "actor_did")
+                || !opt_non_empty_str_field(subject, "delegation_digest")
+                || !opt_non_neg_number_field(subject, "verified_at")
+            {
+                return Err(CoseError::Malformed(
+                    "invalid recipient receipt subject fields".into(),
+                ));
+            }
+            if subject.contains_key("acted_on_behalf_of")
+                && !non_empty_str_field(subject, "delegation_digest")
+            {
+                return Err(CoseError::Malformed(
+                    "delegated recipient receipt missing delegation_digest".into(),
+                ));
+            }
+        }
+        _ => return Err(CoseError::Malformed("invalid VC type".into())),
+    }
+    Ok(())
+}
 
 fn canonicalize_json(val: &Value) -> Value {
     match val {
@@ -66,14 +190,26 @@ pub fn issue_receipt_credential<S: CoseSigner + ?Sized>(
 }
 
 pub fn verify_receipt_credential(vc: &DeliveryReceiptCredential) -> Result<(), CoseError> {
-    verify_receipt_credential_with_issuer(vc, None)
+    verify_receipt_credential_with_policy(vc, None, None, false)
 }
 
 /// Verifies a `DeliveryReceiptCredential` (signature, `@context`, `type`, `verificationMethod`,
-/// optional `receipt_level`, and optional `expected_issuer_did`).
+/// subject completeness, optional `receipt_level`, and optional `expected_issuer_did`).
 pub fn verify_receipt_credential_with_issuer(
     vc: &DeliveryReceiptCredential,
     expected_issuer_did: Option<&DidJwk>,
+) -> Result<(), CoseError> {
+    verify_receipt_credential_with_policy(vc, expected_issuer_did, None, false)
+}
+
+/// Verifies a `DeliveryReceiptCredential` enforcing an optional `AgilityPolicy`.
+/// When `require_mint` is true (e.g., fresh `/inbox/ack` acceptance), `verify-only`
+/// algorithms such as ES256 under `gov-pqc-2027` are rejected.
+pub fn verify_receipt_credential_with_policy(
+    vc: &DeliveryReceiptCredential,
+    expected_issuer_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+    require_mint: bool,
 ) -> Result<(), CoseError> {
     if !vc
         .context
@@ -89,14 +225,15 @@ pub fn verify_receipt_credential_with_issuer(
     {
         return Err(CoseError::Malformed("invalid receipt metadata".into()));
     }
+    let Some(receipt_type) = vc.vc_type.get(1).map(String::as_str) else {
+        return Err(CoseError::Malformed("invalid VC type".into()));
+    };
     if vc.vc_type.first().map(String::as_str) != Some("VerifiableCredential")
         || !matches!(
-            vc.vc_type.get(1).map(String::as_str),
-            Some(
-                "SubmissionReceiptCredential"
-                    | "RelayDeliveryReceiptCredential"
-                    | "RecipientReceiptCredential"
-            )
+            receipt_type,
+            "SubmissionReceiptCredential"
+                | "RelayDeliveryReceiptCredential"
+                | "RecipientReceiptCredential"
         )
     {
         return Err(CoseError::Malformed("invalid VC type".into()));
@@ -106,14 +243,10 @@ pub fn verify_receipt_credential_with_issuer(
     {
         return Err(CoseError::InvalidSignature);
     }
-    if !vc.credential_subject.is_object() {
+    let Some(subject_map) = vc.credential_subject.as_object() else {
         return Err(CoseError::Malformed("invalid credentialSubject".into()));
-    }
-    if let Some(level_val) = vc.credential_subject.get("receipt_level")
-        && serde_json::from_value::<ReceiptLevel>(level_val.clone()).is_err()
-    {
-        return Err(CoseError::Malformed("invalid receipt_level".into()));
-    }
+    };
+    validate_receipt_subject(receipt_type, subject_map)?;
     if vc.proof.proof_type != "CoseSign1Proof2024" {
         return Err(CoseError::Malformed("unsupported proof type".into()));
     }
@@ -143,6 +276,21 @@ pub fn verify_receipt_credential_with_issuer(
         .map_err(|_| CoseError::InvalidSignature)?;
     let pub_jwk = vc.issuer.decode_public_jwk()?;
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    let alg_name = receipt_alg_name(verified.alg)
+        .ok_or_else(|| CoseError::UnsupportedAlg(format!("alg {}", verified.alg)))?;
+    if let Some(policy) = agility_policy {
+        let state = policy.effective_algorithm_state(alg_name);
+        let permitted = if require_mint {
+            state.can_mint()
+        } else {
+            state.can_verify()
+        };
+        if !permitted {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "receipt algorithm {alg_name} denied by active agility policy"
+            )));
+        }
+    }
     if verified.payload != expected_payload {
         return Err(CoseError::InvalidSignature);
     }
@@ -238,6 +386,7 @@ mod tests {
             let vc = issue_receipt_credential(
                 "RecipientReceiptCredential",
                 serde_json::json!({
+                    "id": issuer.did,
                     "envelope_id": "b".repeat(64),
                     "receipt_level": level,
                 }),
@@ -251,6 +400,7 @@ mod tests {
         let invalid = issue_receipt_credential(
             "RecipientReceiptCredential",
             serde_json::json!({
+                "id": issuer.did,
                 "envelope_id": "b".repeat(64),
                 "receipt_level": "principal_accepted",
             }),
@@ -260,6 +410,30 @@ mod tests {
         )
         .unwrap();
         assert!(verify_receipt_credential(&invalid).is_err());
+
+        // Under gov-pqc-2027, ES256 receipt passes historical verify (require_mint=false)
+        // but fails fresh acceptance (require_mint=true).
+        let gov = AgilityPolicy::parse("gov-pqc-2027").unwrap();
+        let es_vc = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "id": issuer.did,
+                "envelope_id": "b".repeat(64),
+                "receipt_level": "principal_confirmed",
+            }),
+            &issuer,
+            "2026-12-02T00:00:00Z",
+            None,
+        )
+        .unwrap();
+        assert!(
+            verify_receipt_credential_with_policy(&es_vc, Some(&issuer.did), Some(&gov), false)
+                .is_ok()
+        );
+        assert!(
+            verify_receipt_credential_with_policy(&es_vc, Some(&issuer.did), Some(&gov), true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -280,6 +454,8 @@ mod tests {
     fn rfc3161_der_and_pqc_timestamp_evidence_roundtrip() {
         let issuer = SigningKeyPair::generate_ml_dsa_65().unwrap();
         let tsa = SigningKeyPair::generate_ml_dsa_87().unwrap();
+        let es_tsa = SigningKeyPair::generate_es256().unwrap();
+        let gov = AgilityPolicy::parse("gov-pqc-2027").unwrap();
         let subject = serde_json::json!({ "envelope_id": "d".repeat(64), "status": "received" });
         let digest = compute_receipt_canonical_digest(
             &["https://www.w3.org/ns/credentials/v2".to_string()],
@@ -307,6 +483,38 @@ mod tests {
         )
         .unwrap();
         assert!(verify_pqc_timestamp_token(&ts, &digest, Some(tsa.did())).is_ok());
+        assert!(
+            verify_pqc_timestamp_token_with_policy(&ts, &digest, Some(tsa.did()), Some(&gov))
+                .is_ok()
+        );
+
+        // Policy rejects ES256 and sha-256 downgrades under gov-pqc-2027
+        let es_ts =
+            issue_pqc_timestamp_token(&digest, "sha-384", &es_tsa, "2026-12-19T00:00:01Z", None)
+                .unwrap();
+        assert!(
+            verify_pqc_timestamp_token_with_policy(&es_ts, &digest, Some(es_tsa.did()), Some(&gov))
+                .is_err()
+        );
+        let d256 = compute_receipt_canonical_digest(
+            &["https://www.w3.org/ns/credentials/v2".to_string()],
+            &[
+                "VerifiableCredential".to_string(),
+                "SubmissionReceiptCredential".to_string(),
+            ],
+            issuer.did(),
+            "2026-12-19T00:00:00Z",
+            &subject,
+            "sha-256",
+        )
+        .unwrap();
+        let sha256_ts =
+            issue_pqc_timestamp_token(&d256, "sha-256", &tsa, "2026-12-19T00:00:01Z", None)
+                .unwrap();
+        assert!(
+            verify_pqc_timestamp_token_with_policy(&sha256_ts, &d256, Some(tsa.did()), Some(&gov))
+                .is_err()
+        );
 
         assert!(verify_pqc_timestamp_token(&ts, &digest, None).is_err());
         assert!(check_tsa_time("2026-02-30T00:00:00Z").is_err());
@@ -319,13 +527,39 @@ mod tests {
         let evidence = serde_json::json!({ "pqc_timestamp": ts });
         let vc = issue_receipt_credential(
             "SubmissionReceiptCredential",
-            subject,
+            subject.clone(),
             &issuer,
             "2026-12-19T00:00:00Z",
             Some(evidence),
         )
         .unwrap();
         assert!(verify_receipt_credential_with_issuer(&vc, Some(issuer.did())).is_ok());
+        assert!(
+            verify_receipt_timestamp_evidence(&vc, Some(tsa.did()), Some(issuer.did()), Some(&gov))
+                .is_ok()
+        );
+
+        // Timestamp predating receipt validFrom must be rejected
+        let early_ts =
+            issue_pqc_timestamp_token(&digest, "sha-384", &tsa, "2026-12-18T23:59:59Z", None)
+                .unwrap();
+        let early_vc = issue_receipt_credential(
+            "SubmissionReceiptCredential",
+            subject,
+            &issuer,
+            "2026-12-19T00:00:00Z",
+            Some(serde_json::json!({ "pqc_timestamp": early_ts })),
+        )
+        .unwrap();
+        assert!(
+            verify_receipt_timestamp_evidence(
+                &early_vc,
+                Some(tsa.did()),
+                Some(issuer.did()),
+                Some(&gov)
+            )
+            .is_err()
+        );
 
         let mut wrong_digest = digest.clone();
         wrong_digest[0] ^= 0xff;
@@ -454,7 +688,7 @@ pub fn compute_receipt_canonical_digest(
     }
 }
 
-fn check_tsa_time(value: &str) -> Result<(), CoseError> {
+fn check_tsa_time(value: &str) -> Result<u64, CoseError> {
     let invalid = || CoseError::Malformed("invalid TSA time".into());
     if !value.is_ascii() || !matches!(value.len(), 20 | 22..=24) || !value.ends_with('Z') {
         return Err(invalid());
@@ -464,7 +698,7 @@ fn check_tsa_time(value: &str) -> Result<(), CoseError> {
     if canonical[..19] != value[..19] || (value.len() > 20 && value.as_bytes()[19] != b'.') {
         return Err(invalid());
     }
-    Ok(())
+    Ok(ms)
 }
 
 pub fn issue_pqc_timestamp_token<S: CoseSigner + ?Sized>(
@@ -507,6 +741,15 @@ pub fn verify_pqc_timestamp_token(
     expected_digest: &[u8],
     expected_tsa_did: Option<&DidJwk>,
 ) -> Result<(), CoseError> {
+    verify_pqc_timestamp_token_with_policy(evidence, expected_digest, expected_tsa_did, None)
+}
+
+pub fn verify_pqc_timestamp_token_with_policy(
+    evidence: &PqcTimestampEvidence,
+    expected_digest: &[u8],
+    expected_tsa_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+) -> Result<(), CoseError> {
     let tsa_did: DidJwk = evidence
         .tsa_did
         .parse()
@@ -515,10 +758,29 @@ pub fn verify_pqc_timestamp_token(
     if expected_tsa_did != Some(&tsa_did) {
         return Err(CoseError::InvalidSignature);
     }
+    if let Some(policy) = agility_policy {
+        let strict_pqc = !policy.effective_algorithm_state("ES256").can_mint()
+            || policy.min_quantum_security_level >= 3;
+        if strict_pqc && evidence.hash_alg != "sha-384" {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "timestamp digest {} denied by active agility policy",
+                evidence.hash_alg
+            )));
+        }
+    }
     let pub_jwk = tsa_did.decode_public_jwk()?;
     let cose =
         Base64UrlUnpadded::decode_vec(&evidence.token).map_err(|_| CoseError::InvalidSignature)?;
     let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    let alg_name = receipt_alg_name(verified.alg)
+        .ok_or_else(|| CoseError::UnsupportedAlg(format!("alg {}", verified.alg)))?;
+    if let Some(policy) = agility_policy
+        && !policy.effective_algorithm_state(alg_name).can_mint()
+    {
+        return Err(CoseError::UnsupportedAlg(format!(
+            "timestamp signing algorithm {alg_name} denied by active agility policy"
+        )));
+    }
     let payload: PqcTimestampPayload = serde_json::from_slice(&verified.payload)
         .map_err(|e| CoseError::Malformed(e.to_string()))?;
     let request = build_rfc3161_timestamp_req(expected_digest, &evidence.hash_alg, None)?;
@@ -534,4 +796,36 @@ pub fn verify_pqc_timestamp_token(
         return Err(CoseError::InvalidSignature);
     }
     Ok(())
+}
+
+pub fn verify_receipt_timestamp_evidence(
+    vc: &DeliveryReceiptCredential,
+    expected_tsa_did: Option<&DidJwk>,
+    expected_issuer_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+) -> Result<(), CoseError> {
+    let ts_val = vc
+        .evidence
+        .as_ref()
+        .and_then(|e| e.get("pqc_timestamp"))
+        .ok_or_else(|| CoseError::Malformed("missing pqc_timestamp".into()))?;
+    let ts: PqcTimestampEvidence =
+        serde_json::from_value(ts_val.clone()).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    verify_receipt_credential_with_policy(vc, expected_issuer_did, agility_policy, false)?;
+    let tsa_ms = check_tsa_time(&ts.gen_time)?;
+    let valid_from_ms = crate::delegation::parse_rfc3339_utc_ms(&vc.valid_from)?;
+    if tsa_ms < valid_from_ms {
+        return Err(CoseError::Malformed(
+            "timestamp gen_time predates receipt validFrom".into(),
+        ));
+    }
+    let digest = compute_receipt_canonical_digest(
+        &vc.context,
+        &vc.vc_type,
+        &vc.issuer,
+        &vc.valid_from,
+        &vc.credential_subject,
+        &ts.hash_alg,
+    )?;
+    verify_pqc_timestamp_token_with_policy(&ts, &digest, expected_tsa_did, agility_policy)
 }

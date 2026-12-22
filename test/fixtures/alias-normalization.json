@@ -9,12 +9,15 @@
   ["google:email:Alice@Example.JP", "google:email:alice@example.jp"],
   ["github:Alice", "github:alice"],
   ["gitlab:Example.JP:Alice", "gitlab:example.jp:alice"],
+  ["gitlab:alice", null],
   ["matrix:@ALICE:EXAMPLE.JP", "matrix:@alice:example.jp"],
   ["web:Example.JP", "web:example.jp"],
   ["web:https://example.jp", null],
   ["oidc:sub:aXNz:c3Vi", "oidc:sub:aXNz:c3Vi"],
   ["digital-auth:sub:aXNz:c3Vi", "digital-auth:sub:aXNz:c3Vi"],
   ["oidc:sub:aXNz:", null],
+  ["gbizid:8000012010038", null],
+  ["org:spoofed", null],
   ["local:Alice", "local:alice"],
   ["note:shared-name", "note:shared-name"]
 ]
