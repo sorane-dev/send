@@ -31,9 +31,9 @@ use send_relay_core::ssrf::{is_forbidden_hostname, is_forbidden_ip, validate_not
 use send_types::{
     AgentDelegationCredential, AliasBindingRecord, BlobHostingMode, BlobRef, DelegationScope,
     DeliveryBody, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
-    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, PublicJwk,
-    ReceiptLevel, RelayEndpoint, SendUri, SignedContactCard, TrustLevel, WebFingerResponse,
-    WellKnownSendDescriptor,
+    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding,
+    OrganizationDepartmentEndpoint, PublicJwk, ReceiptLevel, RelayEndpoint, SendUri,
+    SignedContactCard, TrustLevel, WebFingerLink, WebFingerResponse, WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -657,6 +657,304 @@ pub fn verify_receipt_evidence_bundle(
         delivery,
         recipient,
     })
+}
+
+pub const RECEIPT_CERTIFICATE_SCHEMA_V1: &str = "sorane.delivery.receipt_certificate.v1";
+
+#[derive(Clone, Debug, Default)]
+pub struct ReceiptCertificateOptions<'a> {
+    pub title: Option<&'a str>,
+    pub organization: Option<&'a str>,
+    pub bundle_sha256: Option<&'a str>,
+    pub crypto_posture: Option<&'a serde_json::Value>,
+    pub generated_at_iso: Option<&'a str>,
+}
+
+fn escape_md_cell(value: &str) -> String {
+    if value.is_empty() {
+        return "—".into();
+    }
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace('\n', " ")
+}
+
+fn shorten_did_md(did: Option<&str>) -> String {
+    match did {
+        None | Some("") => "—".into(),
+        Some(d) if d.len() <= 44 => format!("`{d}`"),
+        Some(d) => format!("`{}…{}`", &d[..26], &d[d.len() - 12..]),
+    }
+}
+
+pub fn compute_receipt_bundle_sha256(
+    bundle: &ReceiptEvidenceBundle,
+) -> Result<String, ClientError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(bundle)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+pub fn render_receipt_evidence_markdown(
+    bundle: &ReceiptEvidenceBundle,
+    report: &ReceiptVerificationReport,
+    opts: &ReceiptCertificateOptions<'_>,
+) -> String {
+    let title = opts
+        .title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("soraneSend 送達・受領証明書（3層 PQC 証跡）");
+    let generated_at = opts
+        .generated_at_iso
+        .map(str::to_string)
+        .unwrap_or_else(|| send_crypto::delegation::format_rfc3339_utc_ms(bundle.collected_at));
+    let collected_iso = send_crypto::delegation::format_rfc3339_utc_ms(bundle.collected_at);
+    let status_badge = if report.all_three_layers_verified {
+        "3層すべて検証済み（PASS）"
+    } else if report.valid {
+        "一部受領済み（未到達層あり）"
+    } else {
+        "検証失敗（FAIL）"
+    };
+
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!(
+        "title: {}\n",
+        serde_json::to_string(title).unwrap_or_default()
+    ));
+    out.push_str(&format!(
+        "schema: {}\n",
+        serde_json::to_string(RECEIPT_CERTIFICATE_SCHEMA_V1).unwrap_or_default()
+    ));
+    out.push_str(&format!(
+        "bundle_schema: {}\n",
+        serde_json::to_string(&bundle.schema).unwrap_or_default()
+    ));
+    out.push_str(&format!("envelope_id: \"{}\"\n", bundle.envelope_id));
+    out.push_str(&format!(
+        "profile: {}\n",
+        serde_json::to_string(&report.profile).unwrap_or_default()
+    ));
+    out.push_str(&format!("valid: {}\n", report.valid));
+    out.push_str(&format!(
+        "all_three_layers_verified: {}\n",
+        report.all_three_layers_verified
+    ));
+    if let Some(org) = opts.organization {
+        out.push_str(&format!(
+            "organization: {}\n",
+            serde_json::to_string(org).unwrap_or_default()
+        ));
+    }
+    if let Some(sha) = opts.bundle_sha256 {
+        out.push_str(&format!(
+            "bundle_sha256: {}\n",
+            serde_json::to_string(sha).unwrap_or_default()
+        ));
+    }
+    out.push_str(&format!(
+        "generated_at: {}\n",
+        serde_json::to_string(&generated_at).unwrap_or_default()
+    ));
+    out.push_str("---\n\n");
+
+    out.push_str(&format!("# {title}\n\n"));
+    if report.all_three_layers_verified {
+        out.push_str("> [!NOTE]\n> L1（受付証明）・L2（リレー引渡証明）・L3（受信者受領証明）の3層すべての暗号署名と整合性が検証されました。\n\n");
+    } else if report.valid {
+        out.push_str("> [!WARNING]\n> 存在している受領証跡は検証済みですが、3層すべてが揃っていません。相手側の受領確認後に再取得してください。\n\n");
+    } else {
+        out.push_str("> [!CAUTION]\n> 1つ以上の受領証跡またはタイムスタンプの検証に失敗しました。詳細は下表を確認してください。\n\n");
+    }
+
+    out.push_str("## 1. 送達サマリー\n\n| 項目 | 値 |\n| --- | --- |\n");
+    out.push_str(&format!("| 検証結果 | **{status_badge}** |\n"));
+    out.push_str(&format!(
+        "| 検証プロファイル | `{}` |\n",
+        escape_md_cell(&report.profile)
+    ));
+    out.push_str(&format!("| Envelope ID | `{}` |\n", bundle.envelope_id));
+    out.push_str(&format!(
+        "| 文書 SHA-256 | {} |\n",
+        bundle
+            .doc_sha256
+            .as_deref()
+            .map(|s| format!("`{}`", escape_md_cell(s)))
+            .unwrap_or_else(|| "—".into())
+    ));
+    out.push_str(&format!(
+        "| 送信者 DID | {} |\n",
+        shorten_did_md(bundle.sender_did.as_ref().map(|d| d.as_str()))
+    ));
+    out.push_str(&format!(
+        "| 受信者 DID | {} |\n",
+        shorten_did_md(bundle.recipient_did.as_ref().map(|d| d.as_str()))
+    ));
+    out.push_str(&format!(
+        "| リレー URL | `{}` |\n",
+        escape_md_cell(&bundle.relay_base)
+    ));
+    out.push_str(&format!(
+        "| リレー発行者 DID | {} |\n",
+        shorten_did_md(Some(bundle.relay_issuer_did.as_str()))
+    ));
+    out.push_str(&format!("| 証跡収集時刻 | {collected_iso} |\n"));
+    if let Some(org) = opts.organization {
+        out.push_str(&format!("| 作成組織 | {} |\n", escape_md_cell(org)));
+    }
+    if let Some(sha) = opts.bundle_sha256 {
+        out.push_str(&format!(
+            "| 証跡バンドル SHA-256 | `{}` |\n",
+            escape_md_cell(sha)
+        ));
+    }
+
+    out.push_str("\n## 2. 3層 PQC 受領証跡の検証結果\n\n");
+    out.push_str("| 証跡レイヤー | 状態 | アルゴリズム | 発行者 DID | 発行時刻 | PQC タイムスタンプ | 備考 |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+    let layers = [
+        (
+            "L1: 受付証明 (SubmissionReceiptCredential)",
+            &report.submission,
+        ),
+        (
+            "L2: リレー引渡証明 (RelayDeliveryReceiptCredential)",
+            &report.delivery,
+        ),
+        (
+            "L3: 受信者受領証明 (RecipientReceiptCredential)",
+            &report.recipient,
+        ),
+    ];
+    for (label, layer) in layers {
+        let state = if layer.verified {
+            "PASS"
+        } else if layer.present {
+            "FAIL"
+        } else {
+            "未発行"
+        };
+        let ts = if layer.timestamp_verified {
+            format!(
+                "TSA検証済 ({})",
+                escape_md_cell(layer.timestamp_gen_time.as_deref().unwrap_or("OK"))
+            )
+        } else {
+            "—".into()
+        };
+        let mut notes = Vec::new();
+        if let Some(lvl) = layer.receipt_level.as_deref() {
+            notes.push(format!("level={lvl}"));
+        }
+        if let Some(doc) = layer.doc_sha256.as_deref() {
+            let prefix = &doc[..doc.len().min(12)];
+            notes.push(format!("doc={prefix}…"));
+        }
+        if let Some(err) = layer.error.as_deref() {
+            notes.push(err.to_string());
+        }
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            escape_md_cell(label),
+            state,
+            escape_md_cell(layer.alg.as_deref().unwrap_or("—")),
+            shorten_did_md(layer.issuer.as_deref()),
+            escape_md_cell(layer.valid_from.as_deref().unwrap_or("—")),
+            ts,
+            escape_md_cell(&notes.join(" / ")),
+        ));
+    }
+
+    let has_posture = opts
+        .crypto_posture
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| !m.is_empty());
+    if let Some(map) = opts.crypto_posture.and_then(|v| v.as_object())
+        && !map.is_empty()
+    {
+        out.push_str("\n## 3. 暗号ポスチャ監査スナップショット\n\n");
+        let scalar_rows: Vec<String> = map
+            .iter()
+            .filter(|(_, v)| !v.is_null() && !v.is_object() && !v.is_array())
+            .map(|(k, v)| {
+                let val_str = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("| `{}` | {} |", escape_md_cell(k), escape_md_cell(&val_str))
+            })
+            .collect();
+        if !scalar_rows.is_empty() {
+            out.push_str("| 項目 | 値 |\n| --- | --- |\n");
+            for row in scalar_rows {
+                out.push_str(&row);
+                out.push('\n');
+            }
+        } else {
+            out.push_str("```json\n");
+            out.push_str(&serde_json::to_string_pretty(map).unwrap_or_default());
+            out.push_str("\n```\n");
+        }
+    }
+
+    let sec_num = if has_posture { 4 } else { 3 };
+    out.push_str(&format!("\n## {sec_num}. オフライン再検証手順\n\n"));
+    out.push_str("本証明書は `sorane.delivery.receipt_bundle.v1` JSON バンドルから決定的に生成されています。第三者監査時は JSON バンドルの SHA-256 一致を確認のうえ、以下のコマンドでオフライン再検証できます。\n\n```sh\n");
+    out.push_str("send-client receipt-verify receipt-bundle.json \\\n");
+    out.push_str(&format!("  --profile {} \\\n", report.profile));
+    if let Some(doc) = bundle.doc_sha256.as_deref() {
+        out.push_str(&format!("  --doc-sha256 {doc} \\\n"));
+    }
+    out.push_str("  --require-all-layers\n```\n\n");
+    out.push_str("PDF/A-2b 形式での長期保存用出力（`soraneMark` / `sorane-typeset` 連携）:\n\n```sh\nsorane-typeset --auto-fonts --page-size A4 --pdf-standard pdf-a2b -o receipt-certificate.pdf receipt-certificate.md\n```\n");
+    out
+}
+
+pub fn export_markdown_to_pdf_with_typeset(
+    md_path: &Path,
+    pdf_path: &Path,
+    pdf_standard: Option<&str>,
+    typeset_bin: Option<&str>,
+) -> Result<(), ClientError> {
+    if let Some(std_name) = pdf_standard
+        && !matches!(std_name, "pdf-a2b" | "pdf-ua1" | "pdf-a2b-ua1")
+    {
+        return Err(ClientError::Malformed(format!(
+            "unsupported pdf standard: {std_name}"
+        )));
+    }
+    let bin = typeset_bin
+        .map(str::to_string)
+        .or_else(|| std::env::var("SORANE_TYPESET_BIN").ok())
+        .unwrap_or_else(|| "sorane-typeset".into());
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(["--auto-fonts", "--page-size", "A4"]);
+    if let Some(std_name) = pdf_standard {
+        cmd.args(["--pdf-standard", std_name]);
+    }
+    cmd.arg("-o").arg(pdf_path).arg(md_path);
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ClientError::Malformed(format!(
+                "sorane-typeset binary not found ({bin}). Install soraneMark / sorane-typeset or set SORANE_TYPESET_BIN."
+            ))
+        } else {
+            ClientError::Io(e)
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ClientError::Malformed(format!(
+            "sorane-typeset failed ({}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -2173,6 +2471,16 @@ impl SendClient {
         id: &IdentityBundle,
         relays: Vec<RelayEndpoint>,
     ) -> Result<WellKnownSendDescriptor, ClientError> {
+        self.build_signed_well_known_descriptor_with_departments(id, relays, Vec::new())
+    }
+
+    /// Generates a self-signed `/.well-known/sorane-send.json` descriptor with optional department endpoints.
+    pub fn build_signed_well_known_descriptor_with_departments(
+        &self,
+        id: &IdentityBundle,
+        relays: Vec<RelayEndpoint>,
+        departments: Vec<OrganizationDepartmentEndpoint>,
+    ) -> Result<WellKnownSendDescriptor, ClientError> {
         let effective_relays = if relays.is_empty() {
             vec![RelayEndpoint {
                 priority: 1,
@@ -2183,7 +2491,7 @@ impl SendClient {
             relays
         };
         let desc = WellKnownSendDescriptor {
-            departments: vec![],
+            departments,
             schema: "sorane.delivery.wellknown.v1".into(),
             did: id.did().clone(),
             key_hash: id.key_hash()?,
@@ -2191,6 +2499,100 @@ impl SendClient {
             proof: None,
         };
         Ok(sign_well_known_descriptor(desc, &id.signing)?)
+    }
+
+    /// Builds a static RFC 7033 WebFinger JRD pointing `https://sorane.dev/ns/send-endpoint`
+    /// to `https://<domain>/.well-known/sorane-send.json` for static site hosts such as `soraneSites`.
+    pub fn build_static_webfinger_document(
+        domain: &str,
+        acct: Option<&str>,
+        did: Option<&DidJwk>,
+    ) -> Result<WebFingerResponse, ClientError> {
+        let clean = domain
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if clean.is_empty()
+            || !clean.contains('.')
+            || clean
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | ':'))
+        {
+            return Err(ClientError::UnsafeUrl(format!(
+                "invalid domain for WebFinger: {domain}"
+            )));
+        }
+        let subject = match acct.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(a) if a.starts_with("acct:") => a.to_string(),
+            Some(a) => format!("acct:{a}"),
+            None => format!("acct:send@{clean}"),
+        };
+        let aliases = did
+            .map(|d| vec![d.as_str().to_string()])
+            .unwrap_or_default();
+        Ok(WebFingerResponse {
+            subject,
+            aliases,
+            links: vec![WebFingerLink {
+                rel: "https://sorane.dev/ns/send-endpoint".into(),
+                media_type: Some("application/json".into()),
+                href: Some(format!("https://{clean}/.well-known/sorane-send.json")),
+            }],
+        })
+    }
+
+    /// Exports public-readable `.well-known/sorane-send.json` (and optional `.well-known/webfinger`)
+    /// into `<site_dir>/.well-known/` for static hosting (e.g. `soraneSites` static files directory).
+    pub fn export_well_known_site_dir(
+        site_dir: &Path,
+        desc: &WellKnownSendDescriptor,
+        webfinger: Option<&WebFingerResponse>,
+    ) -> Result<Vec<String>, ClientError> {
+        let wk_dir = site_dir.join(".well-known");
+        std::fs::create_dir_all(&wk_dir)?;
+        let mut written = Vec::new();
+        let desc_path = wk_dir.join("sorane-send.json");
+        let mut desc_json = serde_json::to_string_pretty(desc)?;
+        desc_json.push('\n');
+        std::fs::write(&desc_path, desc_json)?;
+        written.push(desc_path.display().to_string());
+        if let Some(wf) = webfinger {
+            let wf_path = wk_dir.join("webfinger");
+            let mut wf_json = serde_json::to_string_pretty(wf)?;
+            wf_json.push('\n');
+            std::fs::write(&wf_path, wf_json)?;
+            written.push(wf_path.display().to_string());
+        }
+        Ok(written)
+    }
+
+    /// Selects the target recipient `(key_hash, primary_relay_url, did)` from a verified `WellKnownSendDescriptor`,
+    /// optionally targeting a named department.
+    pub fn select_well_known_target(
+        desc: &WellKnownSendDescriptor,
+        department: Option<&str>,
+    ) -> Result<(KeyHash, Option<String>, Option<DidJwk>), ClientError> {
+        if let Some(dept_name) = department.map(str::trim).filter(|s| !s.is_empty()) {
+            let dept = desc
+                .departments
+                .iter()
+                .find(|d| d.department == dept_name)
+                .ok_or_else(|| {
+                    ClientError::Malformed(format!("department not found: {dept_name}"))
+                })?;
+            let relay = dept
+                .relays
+                .first()
+                .or_else(|| desc.relays.first())
+                .map(|r| r.url.clone());
+            let did = dept.did.clone().or_else(|| Some(desc.did.clone()));
+            return Ok((dept.key_hash, relay, did));
+        }
+        let relay = desc.relays.first().map(|r| r.url.clone());
+        Ok((desc.key_hash, relay, Some(desc.did.clone())))
     }
 
     /// Polls pending inbox items once, decrypts file attachments into `quarantine_dir`, runs optional hook command,
@@ -4713,5 +5115,116 @@ mod tests {
         )
         .unwrap();
         assert!(es_compat.valid && es_compat.all_three_layers_verified);
+
+        // Markdown certificate rendering across PASS / partial / FAIL + posture snapshot
+        let bundle_sha = compute_receipt_bundle_sha256(&es_bundle).unwrap();
+        assert_eq!(bundle_sha.len(), 64);
+        let posture = serde_json::json!({
+            "profile": "gov-pqc-2027",
+            "pqc_enforced": true,
+            "nested": { "ignored_in_scalar_table": true }
+        });
+        let md_pass = render_receipt_evidence_markdown(
+            &es_bundle,
+            &es_compat,
+            &ReceiptCertificateOptions {
+                title: Some("組織間テスト証明書"),
+                organization: Some("Org A | テスト課"),
+                bundle_sha256: Some(&bundle_sha),
+                crypto_posture: Some(&posture),
+                generated_at_iso: Some("2026-12-22T10:05:00Z"),
+            },
+        );
+        assert!(md_pass.contains("schema: \"sorane.delivery.receipt_certificate.v1\""));
+        assert!(md_pass.contains("3層すべて検証済み（PASS）"));
+        assert!(md_pass.contains("Org A \\| テスト課"));
+        assert!(md_pass.contains("## 3. 暗号ポスチャ監査スナップショット"));
+        assert!(md_pass.contains("sorane-typeset --auto-fonts"));
+
+        let md_fail = render_receipt_evidence_markdown(
+            &es_bundle,
+            &es_gov,
+            &ReceiptCertificateOptions::default(),
+        );
+        assert!(md_fail.contains("> [!CAUTION]"));
+
+        // Invalid pdf standard & missing binary error paths
+        let bad_std = export_markdown_to_pdf_with_typeset(
+            Path::new("/tmp/in.md"),
+            Path::new("/tmp/out.pdf"),
+            Some("pdf-x1a"),
+            None,
+        );
+        assert!(bad_std.is_err());
+        let missing_bin = export_markdown_to_pdf_with_typeset(
+            Path::new("/tmp/in.md"),
+            Path::new("/tmp/out.pdf"),
+            Some("pdf-a2b"),
+            Some("/nonexistent/sorane-typeset-bin"),
+        );
+        assert!(missing_bin.is_err());
+    }
+
+    #[test]
+    fn well_known_departments_webfinger_and_site_dir_export() {
+        let org = IdentityBundle::generate_with_alg("ml-dsa-65").unwrap();
+        let dept = IdentityBundle::generate_with_alg("ml-dsa-65").unwrap();
+        let dept_kh = dept.key_hash().unwrap();
+        let client = SendClient::new("https://relay.org-b.example/api/delivery/v1");
+        let desc = client
+            .build_signed_well_known_descriptor_with_departments(
+                &org,
+                Vec::new(),
+                vec![OrganizationDepartmentEndpoint {
+                    department: "intake".into(),
+                    display_name: Some("総務受付".into()),
+                    key_hash: dept_kh,
+                    did: Some(dept.did().clone()),
+                    relays: vec![RelayEndpoint {
+                        priority: 1,
+                        url: "https://intake.org-b.example/api/delivery/v1".into(),
+                        provider: "custom".into(),
+                    }],
+                }],
+            )
+            .unwrap();
+        verify_well_known_descriptor(&desc).unwrap();
+
+        let (root_kh, root_relay, _) = SendClient::select_well_known_target(&desc, None).unwrap();
+        assert_eq!(root_kh, org.key_hash().unwrap());
+        assert_eq!(
+            root_relay.as_deref(),
+            Some("https://relay.org-b.example/api/delivery/v1")
+        );
+        let (sel_kh, sel_relay, sel_did) =
+            SendClient::select_well_known_target(&desc, Some("intake")).unwrap();
+        assert_eq!(sel_kh, dept_kh);
+        assert_eq!(
+            sel_relay.as_deref(),
+            Some("https://intake.org-b.example/api/delivery/v1")
+        );
+        assert_eq!(sel_did.as_ref(), Some(dept.did()));
+        assert!(SendClient::select_well_known_target(&desc, Some("missing")).is_err());
+
+        let wf = SendClient::build_static_webfinger_document(
+            "org-b.example",
+            Some("intake@org-b.example"),
+            Some(org.did()),
+        )
+        .unwrap();
+        assert_eq!(wf.subject, "acct:intake@org-b.example");
+        assert_eq!(
+            wf.links[0].href.as_deref(),
+            Some("https://org-b.example/.well-known/sorane-send.json")
+        );
+        assert!(SendClient::build_static_webfinger_document("bad/domain", None, None).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("sorane-wk-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let written = SendClient::export_well_known_site_dir(&tmp, &desc, Some(&wf)).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(tmp.join(".well-known/sorane-send.json").exists());
+        assert!(tmp.join(".well-known/webfinger").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

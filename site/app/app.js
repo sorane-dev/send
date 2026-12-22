@@ -30,6 +30,8 @@ import { issueDeliveryReceiptCredential } from './protocol/delivery-receipt.js';
 import {
   buildReceiptEvidenceBundle,
   buildRecipientReceiptSubject,
+  computeReceiptBundleSha256,
+  renderReceiptEvidenceMarkdown,
   verifyReceiptEvidenceBundle,
 } from './protocol/receipt-bundle.js';
 import {
@@ -1605,6 +1607,7 @@ async function ackProcessedEnvelopes(apiBase, processedItems) {
 
 let activeReceiptContext = null;
 let activeReceiptBundle = null;
+let activeReceiptReport = null;
 
 async function refreshReceiptEvidence() {
   const ctx = activeReceiptContext;
@@ -1612,12 +1615,15 @@ async function refreshReceiptEvidence() {
   const summaryEl = $('receipt-evidence-summary');
   const layersEl = $('receipt-evidence-layers');
   const dlBtn = $('btn-download-receipt-bundle');
+  const mdBtn = $('btn-download-receipt-markdown');
   const profileName = $('receipt-verify-profile')?.value || 'gov-pqc-2027';
 
   if (summaryEl) summaryEl.textContent = 'リレーから3層受領証を取得・検証中...';
   if (layersEl) layersEl.textContent = '';
   if (dlBtn) dlBtn.disabled = true;
+  if (mdBtn) mdBtn.disabled = true;
   activeReceiptBundle = null;
+  activeReceiptReport = null;
 
   const identity = state.identity;
   const apiBase = getRelayApiBase(ctx.relayUrl || identity.relayUrl);
@@ -1680,7 +1686,9 @@ async function refreshReceiptEvidence() {
     }
   }
   activeReceiptBundle = bundle;
+  activeReceiptReport = report;
   if (dlBtn) dlBtn.disabled = false;
+  if (mdBtn) mdBtn.disabled = false;
 }
 
 async function openReceiptEvidenceModal(msg, peer) {
@@ -4758,6 +4766,18 @@ function initAiAndWalletModes() {
     const shortId = String(activeReceiptBundle.envelope_id || 'receipt').slice(0, 12);
     downloadFile(new Blob([json], { type: 'application/json' }), `sorane-receipt-${shortId}.json`);
     toast('3層証跡バンドル JSON を保存しました');
+  });
+  $('btn-download-receipt-markdown')?.addEventListener('click', async () => {
+    if (!activeReceiptBundle || !activeReceiptReport) return;
+    const bundleSha256 = await computeReceiptBundleSha256(activeReceiptBundle);
+    const md = renderReceiptEvidenceMarkdown({
+      bundle: activeReceiptBundle,
+      report: activeReceiptReport,
+      bundleSha256,
+    });
+    const shortId = String(activeReceiptBundle.envelope_id || 'receipt').slice(0, 12);
+    downloadFile(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `sorane-receipt-${shortId}.md`);
+    toast('Markdown 送達証明書を保存しました');
   });
 
   if (state.identity) handleGitHubOAuthCallbackIfPresent().catch(() => {});

@@ -27,6 +27,7 @@
     "audit:reconcile": "node scripts/check-live-crypto-audit.mjs",
     "conformance:blackbox": "node scripts/check-conformance-blackbox.mjs --self-test",
     "poc:interorg": "node scripts/poc-interorg-e2e.mjs",
+    "receipt:cert": "node scripts/receipt-certificate.mjs",
     "pack:mcp": "npm run build && node scripts/pack-mcp.mjs",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"

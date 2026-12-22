@@ -292,6 +292,146 @@ export async function resolveOrganizationWellKnown(
   };
 }
 
+export interface SignedWellKnownDescriptor {
+  schema: 'sorane.delivery.wellknown.v1';
+  did: string;
+  key_hash: string;
+  relays?: Array<{ priority: number; url: string; provider: string }>;
+  departments?: OrganizationDepartmentEndpoint[];
+  proof: string;
+}
+
+export async function buildSignedWellKnownDescriptor(params: {
+  signingPrivateJwk: JsonWebKey & { kty: string; alg?: string; [key: string]: unknown };
+  signingPublicJwk: JsonWebKey & { kty: string; alg?: string; [key: string]: unknown };
+  relays: Array<{ priority: number; url: string; provider: string }>;
+  departments?: OrganizationDepartmentEndpoint[];
+}): Promise<SignedWellKnownDescriptor> {
+  const { didJwkFromPublicJwk, signCoseSign1 } = await import('./delivery-envelope.js');
+  const did = didJwkFromPublicJwk(params.signingPublicJwk as Parameters<typeof didJwkFromPublicJwk>[0]);
+  const keyHash = await keyHashFromDid(did);
+  const relays = params.relays.map((r) => ({
+    priority: r.priority,
+    url: r.url,
+    provider: r.provider,
+  }));
+  const departments = (params.departments ?? []).map((d) => ({
+    department: d.department,
+    ...(d.display_name !== undefined ? { display_name: d.display_name } : {}),
+    key_hash: d.key_hash,
+    ...(d.did !== undefined ? { did: d.did } : {}),
+    ...(d.relays && d.relays.length ? { relays: d.relays.map((r) => ({ priority: r.priority, url: r.url, provider: r.provider })) } : {}),
+  }));
+  // Match exact field order and empty-list omission of Rust WellKnownSendDescriptor.
+  const unsigned = {
+    schema: 'sorane.delivery.wellknown.v1' as const,
+    did,
+    key_hash: keyHash,
+    ...(relays.length ? { relays } : {}),
+    ...(departments.length ? { departments } : {}),
+  };
+  const payload = new TextEncoder().encode(JSON.stringify(unsigned));
+  const sigBytes = await signCoseSign1(
+    payload,
+    params.signingPrivateJwk as Parameters<typeof signCoseSign1>[1],
+    { kid: `${did}#root` },
+  );
+  return {
+    ...unsigned,
+    proof: bytesToBase64Url(sigBytes),
+  };
+}
+
+export function buildStaticWebFingerDocument(params: {
+  domain: string;
+  acct?: string;
+  did?: string;
+  wellKnownUrl?: string;
+  aliases?: string[];
+}): WebFingerResponse {
+  const cleanDomain = params.domain.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').replace(/\.+$/, '').toLowerCase();
+  if (!cleanDomain || !cleanDomain.includes('.') || /[/?#:@\\\s]/.test(cleanDomain)) {
+    throw new Error(`Invalid domain for WebFinger: ${params.domain}`);
+  }
+  const acct = params.acct
+    ? (params.acct.startsWith('acct:') ? params.acct : `acct:${params.acct}`)
+    : `acct:send@${cleanDomain}`;
+  const href = params.wellKnownUrl || `https://${cleanDomain}/.well-known/sorane-send.json`;
+  const aliases = Array.from(new Set([
+    ...(params.did ? [params.did] : []),
+    ...(params.aliases ?? []),
+  ]));
+  return {
+    subject: acct,
+    ...(aliases.length ? { aliases } : {}),
+    links: [
+      {
+        rel: WEBFINGER_SEND_REL,
+        type: 'application/json',
+        href,
+      },
+    ],
+  };
+}
+
+export async function exportWellKnownSiteBundle(params: {
+  domain: string;
+  acct?: string;
+  signingPrivateJwk: JsonWebKey & { kty: string; alg?: string; [key: string]: unknown };
+  signingPublicJwk: JsonWebKey & { kty: string; alg?: string; [key: string]: unknown };
+  relays: Array<{ priority: number; url: string; provider: string }>;
+  departments?: OrganizationDepartmentEndpoint[];
+}): Promise<{
+  descriptor: SignedWellKnownDescriptor;
+  webfinger: WebFingerResponse;
+  files: Record<string, string>;
+}> {
+  const descriptor = await buildSignedWellKnownDescriptor(params);
+  const webfinger = buildStaticWebFingerDocument({
+    domain: params.domain,
+    acct: params.acct,
+    did: descriptor.did,
+  });
+  return {
+    descriptor,
+    webfinger,
+    files: {
+      '.well-known/sorane-send.json': `${JSON.stringify(descriptor, null, 2)}\n`,
+      '.well-known/webfinger': `${JSON.stringify(webfinger, null, 2)}\n`,
+    },
+  };
+}
+
+export function selectDepartmentEndpoint(
+  org: OrganizationWellKnownResult,
+  department?: string,
+): {
+  keyHash: string;
+  did?: string;
+  relays: Array<{ priority: number; url: string; provider: string }>;
+  department?: string;
+  displayName?: string;
+} {
+  if (!department) {
+    return {
+      keyHash: org.keyHash,
+      did: org.did,
+      relays: org.relays,
+    };
+  }
+  const match = org.departments.find((d) => d.department === department);
+  if (!match) {
+    throw new Error(`Department not found in ${org.domain}: ${department}`);
+  }
+  return {
+    keyHash: match.key_hash,
+    did: match.did ?? org.did,
+    relays: match.relays && match.relays.length ? match.relays : org.relays,
+    department: match.department,
+    displayName: match.display_name,
+  };
+}
+
 async function deriveAesKeyFromPrf(prfSecret: Uint8Array, salt: Uint8Array): Promise<CryptoKey> {
   const baseKey = await crypto.subtle.importKey(
     'raw',

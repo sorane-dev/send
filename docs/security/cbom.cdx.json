@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:6c655646-7bbb-5f3a-9bf1-23a2f7d3e28c",
+  "serialNumber": "urn:uuid:58a38d13-2484-5aff-839b-0cff3e538154",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -3512,6 +3512,10 @@
           {
             "location": "protocol/delivery-client.ts",
             "symbol": "SHA-256"
+          },
+          {
+            "location": "protocol/receipt-bundle.ts",
+            "symbol": "computeReceiptBundleSha256"
           },
           {
             "location": "worker/s3-presign.ts",

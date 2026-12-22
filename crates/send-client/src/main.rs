@@ -3,8 +3,9 @@
 
 use base64ct::{Base64UrlUnpadded, Encoding};
 use send_client::{
-    FileUpload, IdentityBundle, ReceiptEvidenceBundle, SendClient, StorageBucketRegistration,
-    verify_receipt_evidence_bundle,
+    FileUpload, IdentityBundle, ReceiptCertificateOptions, ReceiptEvidenceBundle, SendClient,
+    StorageBucketRegistration, compute_receipt_bundle_sha256, export_markdown_to_pdf_with_typeset,
+    render_receipt_evidence_markdown, verify_receipt_evidence_bundle,
 };
 use send_crypto::cose::CoseSigner;
 use send_crypto::delegation::{
@@ -16,7 +17,7 @@ use send_crypto::mdoc::{
 };
 use send_types::{
     AgentDelegationCredential, DelegationConstraints, DelegationScope, DeliveryBody, DidJwk,
-    EnvelopeId, KeyHash, OrgOpenAuditEntryV2, PublicJwk,
+    EnvelopeId, KeyHash, OrgOpenAuditEntryV2, OrganizationDepartmentEndpoint, PublicJwk,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -56,13 +57,57 @@ fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+fn parse_department_spec(
+    spec: &str,
+) -> Result<OrganizationDepartmentEndpoint, Box<dyn std::error::Error>> {
+    let mut parts = spec.splitn(3, ':');
+    let department = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid --department spec (expected <name>:<key_hash>[:<display_name>])")?;
+    let key_hash: KeyHash = parts
+        .next()
+        .map(str::trim)
+        .ok_or("missing key_hash in --department spec")?
+        .parse()?;
+    let display_name = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(OrganizationDepartmentEndpoint {
+        department: department.to_string(),
+        display_name,
+        key_hash,
+        did: None,
+        relays: Vec::new(),
+    })
+}
+
+async fn resolve_recipient_arg(
+    client: &SendClient,
+    raw: &str,
+) -> Result<(KeyHash, Option<String>), Box<dyn std::error::Error>> {
+    if let Some(org_ref) = raw.strip_prefix("org:") {
+        let (domain, dept) = match org_ref.split_once('#') {
+            Some((d, dep)) => (d, Some(dep)),
+            None => (org_ref, None),
+        };
+        let desc = client.resolve_well_known(domain).await?;
+        let (kh, relay_opt, _did) = SendClient::select_well_known_target(&desc, dept)?;
+        return Ok((kh, relay_opt));
+    }
+    Ok((raw.parse()?, None))
+}
+
 fn print_usage() {
     eprintln!(
         "Usage:
   send-client keygen <keyfile.json> [--alg ml-dsa-65|ml-dsa-87|es256]
   send-client manifest <keyfile.json> <relay_base_url> [seq]
-  send-client send <keyfile.json> <relay_base_url> <recipient_key_hash> <text>
-  send-client send-file <keyfile.json> <relay_base_url> <recipient_key_hash> <file> [storage_id]
+  send-client send <keyfile.json> <relay_base_url> <recipient_key_hash|org:domain[#dept]> <text>
+  send-client send-file <keyfile.json> <relay_base_url> <recipient_key_hash|org:domain[#dept]> <file> [storage_id]
   send-client save-file <keyfile.json> <relay_base_url> <envelope_id> <output> [--ack]
   send-client storage-list <keyfile.json> <relay_base_url>
   send-client storage-register <keyfile.json> <relay_base_url> <registration.json>
@@ -72,10 +117,11 @@ fn print_usage() {
   send-client ack <keyfile.json> <relay_base_url> <envelope_id> [--doc-sha256 <hex>] [--sender-did <did>]
   send-client receipts <keyfile.json> <relay_base_url> <envelope_id> [--recipient-bucket <key_hash>] [--profile gov-pqc-2027|compat-default] [--relay-issuer <did>] [--recipient-did <did>] [--doc-sha256 <hex>] [--tsa-did <did>] [--require-timestamp] [--require-all-layers] [--out <bundle.json>]
   send-client receipt-verify <bundle.json> [--profile gov-pqc-2027|compat-default] [--relay-issuer <did>] [--recipient-did <did>] [--doc-sha256 <hex>] [--tsa-did <did>] [--require-timestamp] [--require-all-layers]
+  send-client receipt-report <bundle.json> [--posture <posture.json>] [--profile gov-pqc-2027|compat-default] [--relay-issuer <did>] [--recipient-did <did>] [--doc-sha256 <hex>] [--tsa-did <did>] [--title <text>] [--org <name>] [--out-md <cert.md>] [--out-pdf <cert.pdf>] [--pdf-standard pdf-a2b|pdf-ua1|pdf-a2b-ua1] [--typeset-bin <path>] [--require-timestamp] [--require-all-layers]
   send-client alias-bind <keyfile.json> <relay_base_url> <alias> [display_name]
   send-client alias-resolve <relay_base_url> <alias> [bearer_token]
-  send-client well-known-init <keyfile.json> <relay_base_url> [output.json]
-  send-client resolve-org <domain>
+  send-client well-known-init <keyfile.json> <relay_base_url> [output.json] [--domain <domain>] [--acct <user@domain>] [--department <name:key_hash[:display_name]>]... [--site-dir <dir>]
+  send-client resolve-org <domain> [--department <dept>] [--url <override_url>]
   send-client watch <keyfile.json> <relay_base_url> --quarantine-dir <dir> [--dest-dir <dir>] [--on-receive <cmd>]
   send-client doctor <relay_base_url>
   send-client delegate-grant <principal_keyfile.json> <agent_did> <scopes_csv> <ttl_hours> [agent_label]
@@ -118,23 +164,36 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "send" => {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
             let relay = args.get(3).ok_or("missing <relay_base_url>")?;
-            let recipient: KeyHash = args.get(4).ok_or("missing <recipient_key_hash>")?.parse()?;
+            let raw_recipient = args.get(4).ok_or("missing <recipient_key_hash>")?;
             let text = args.get(5).ok_or("missing <text>")?;
             let id = IdentityBundle::load_from_file(path)?;
-            let client = SendClient::new(relay);
-            let out = client.send_text(&id, &recipient, text).await?;
+            let base_client = SendClient::new(relay);
+            let (recipient, resolved_relay) =
+                resolve_recipient_arg(&base_client, raw_recipient).await?;
+            let effective_client = resolved_relay
+                .as_deref()
+                .map(SendClient::new)
+                .unwrap_or(base_client);
+            let out = effective_client.send_text(&id, &recipient, text).await?;
             println!(
                 "{}",
                 serde_json::json!({
                     "envelope_id": out.envelope_id,
+                    "recipient_key_hash": recipient,
                     "has_submission_receipt": out.submission_receipt.is_some(),
                 })
             );
         }
         "send-file" => {
             let identity = IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
-            let client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
-            let recipient = args.get(4).ok_or("missing recipient key hash")?.parse()?;
+            let base_client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
+            let raw_recipient = args.get(4).ok_or("missing recipient key hash")?;
+            let (recipient, resolved_relay) =
+                resolve_recipient_arg(&base_client, raw_recipient).await?;
+            let client = resolved_relay
+                .as_deref()
+                .map(SendClient::new)
+                .unwrap_or(base_client);
             let path = Path::new(args.get(5).ok_or("missing attachment")?);
             let file = File::open(path)?;
             let filename = path
@@ -158,6 +217,7 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 serde_json::json!({
                     "envelope_id": result.envelope_id,
+                    "recipient_key_hash": recipient,
                     "doc_sha256": result.doc_sha256,
                     "has_submission_receipt": result.submission_receipt.is_some(),
                     "submission_receipt": result.submission_receipt,
@@ -407,6 +467,114 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 require_timestamp,
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.valid || (require_all && !report.all_three_layers_verified) {
+                return Err("offline receipt bundle verification failed".into());
+            }
+        }
+        "receipt-report" => {
+            let bundle_path = args.get(2).ok_or("missing <bundle.json>")?;
+            let tail = &args[3..];
+            let profile = parse_flag_value(tail, "--profile");
+            let pinned_issuer: Option<DidJwk> = parse_flag_value(tail, "--relay-issuer")
+                .map(|s| s.parse())
+                .transpose()?;
+            let recipient_did: Option<DidJwk> = parse_flag_value(tail, "--recipient-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let doc_sha256 = parse_flag_value(tail, "--doc-sha256");
+            let tsa_did: Option<DidJwk> = parse_flag_value(tail, "--tsa-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let posture_path = parse_flag_value(tail, "--posture");
+            let title = parse_flag_value(tail, "--title");
+            let organization = parse_flag_value(tail, "--org");
+            let out_md = parse_flag_value(tail, "--out-md");
+            let out_pdf = parse_flag_value(tail, "--out-pdf");
+            let pdf_standard = parse_flag_value(tail, "--pdf-standard").or(Some("pdf-a2b"));
+            let typeset_bin = parse_flag_value(tail, "--typeset-bin");
+            let require_timestamp = tail.iter().any(|a| a == "--require-timestamp");
+            let require_all = tail.iter().any(|a| a == "--require-all-layers");
+
+            let raw = std::fs::read_to_string(bundle_path)?;
+            let bundle: ReceiptEvidenceBundle = serde_json::from_str(&raw)?;
+            let posture: Option<serde_json::Value> = posture_path
+                .map(
+                    |p| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                        Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)
+                    },
+                )
+                .transpose()?;
+            let report = verify_receipt_evidence_bundle(
+                &bundle,
+                pinned_issuer.as_ref(),
+                recipient_did.as_ref(),
+                doc_sha256,
+                profile,
+                tsa_did.as_ref(),
+                require_timestamp,
+            )?;
+            let bundle_sha256 = compute_receipt_bundle_sha256(&bundle)?;
+            let markdown = render_receipt_evidence_markdown(
+                &bundle,
+                &report,
+                &ReceiptCertificateOptions {
+                    title,
+                    organization,
+                    bundle_sha256: Some(&bundle_sha256),
+                    crypto_posture: posture.as_ref(),
+                    generated_at_iso: Some(&now_rfc3339()),
+                },
+            );
+
+            let mut temp_md_path: Option<std::path::PathBuf> = None;
+            let md_path_for_pdf = if let Some(md_out) = out_md {
+                std::fs::write(md_out, &markdown)?;
+                Some(std::path::PathBuf::from(md_out))
+            } else if out_pdf.is_some() {
+                let p = std::env::temp_dir().join(format!(
+                    "sorane-receipt-cert-{}-{}.md",
+                    std::process::id(),
+                    now_ms()
+                ));
+                std::fs::write(&p, &markdown)?;
+                temp_md_path = Some(p.clone());
+                Some(p)
+            } else {
+                None
+            };
+
+            let pdf_res =
+                if let (Some(pdf_out), Some(md_in)) = (out_pdf, md_path_for_pdf.as_deref()) {
+                    export_markdown_to_pdf_with_typeset(
+                        md_in,
+                        Path::new(pdf_out),
+                        pdf_standard,
+                        typeset_bin,
+                    )
+                } else {
+                    Ok(())
+                };
+            if let Some(tmp) = temp_md_path {
+                let _ = std::fs::remove_file(tmp);
+            }
+            pdf_res?;
+
+            if out_md.is_some() || out_pdf.is_some() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "valid": report.valid,
+                        "all_three_layers_verified": report.all_three_layers_verified,
+                        "profile": report.profile,
+                        "bundle_sha256": bundle_sha256,
+                        "out_md": out_md,
+                        "out_pdf": out_pdf,
+                        "pdf_standard": if out_pdf.is_some() { pdf_standard } else { None },
+                    }))?
+                );
+            } else {
+                print!("{markdown}");
+            }
             if !report.valid || (require_all && !report.all_three_layers_verified) {
                 return Err("offline receipt bundle verification failed".into());
             }
@@ -661,20 +829,103 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "well-known-init" => {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
             let relay = args.get(3).ok_or("missing <relay_base_url>")?;
+            let tail = &args[4..];
+            let mut positional_out: Option<&str> = None;
+            let mut domain: Option<&str> = None;
+            let mut acct: Option<&str> = None;
+            let mut site_dir: Option<&Path> = None;
+            let mut departments: Vec<OrganizationDepartmentEndpoint> = Vec::new();
+            let mut idx = 0;
+            while idx < tail.len() {
+                match tail[idx].as_str() {
+                    "--domain" => {
+                        domain = tail.get(idx + 1).map(String::as_str);
+                        idx += 2;
+                    }
+                    "--acct" => {
+                        acct = tail.get(idx + 1).map(String::as_str);
+                        idx += 2;
+                    }
+                    "--site-dir" => {
+                        site_dir = tail.get(idx + 1).map(Path::new);
+                        idx += 2;
+                    }
+                    "--department" => {
+                        let spec = tail.get(idx + 1).ok_or("missing value for --department")?;
+                        departments.push(parse_department_spec(spec)?);
+                        idx += 2;
+                    }
+                    other if !other.starts_with('-') && positional_out.is_none() => {
+                        positional_out = Some(other);
+                        idx += 1;
+                    }
+                    other => return Err(format!("unknown well-known-init option: {other}").into()),
+                }
+            }
             let id = IdentityBundle::load_from_file(path)?;
             let client = SendClient::new(relay);
-            let desc = client.build_signed_well_known_descriptor(&id, Vec::new())?;
-            let json = serde_json::to_string_pretty(&desc)?;
-            if let Some(out) = args.get(4) {
-                send_client::write_private_file(out, json.as_bytes())?;
+            let desc = client.build_signed_well_known_descriptor_with_departments(
+                &id,
+                Vec::new(),
+                departments,
+            )?;
+            let effective_domain = domain.or_else(|| {
+                acct.and_then(|a| {
+                    a.trim_start_matches("acct:")
+                        .split_once('@')
+                        .map(|(_, d)| d)
+                })
+            });
+            let webfinger = effective_domain
+                .map(|d| SendClient::build_static_webfinger_document(d, acct, Some(id.did())))
+                .transpose()?;
+            if let Some(dir) = site_dir {
+                let written =
+                    SendClient::export_well_known_site_dir(dir, &desc, webfinger.as_ref())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "written": written,
+                        "descriptor": desc,
+                        "webfinger": webfinger,
+                    }))?
+                );
+            } else {
+                let json = serde_json::to_string_pretty(&desc)?;
+                if let Some(out) = positional_out {
+                    std::fs::write(out, format!("{json}\n"))?;
+                }
+                println!("{json}");
             }
-            println!("{json}");
         }
         "resolve-org" => {
             let domain = args.get(2).ok_or("missing <domain>")?;
+            let tail = &args[3..];
+            let dept = parse_flag_value(tail, "--department");
+            let override_url = parse_flag_value(tail, "--url");
             let client = SendClient::new("https://send.sorane.dev/api/delivery/v1");
-            let desc = client.resolve_well_known(domain).await?;
-            println!("{}", serde_json::to_string_pretty(&desc)?);
+            let desc = if let Some(url) = override_url {
+                client.fetch_and_verify_well_known_url(url).await?
+            } else {
+                client.resolve_well_known(domain).await?
+            };
+            if let Some(dept_name) = dept {
+                let (key_hash, relay_url, did) =
+                    SendClient::select_well_known_target(&desc, Some(dept_name))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "domain": domain,
+                        "department": dept_name,
+                        "key_hash": key_hash,
+                        "did": did,
+                        "relay_url": relay_url,
+                        "descriptor": desc,
+                    }))?
+                );
+            } else {
+                println!("{}", serde_json::to_string_pretty(&desc)?);
+            }
         }
         "watch" => {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
