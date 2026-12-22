@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { parseLegalIntakeConfig } from '../protocol/legal-intake.js';
 import { legalIntakeSection } from './legal-intake.mjs';
@@ -713,7 +713,10 @@ async function output(path, write) {
   await write(target);
 }
 
-const appFiles = await readdir(new URL('site/app/', root));
+const appFiles = (await readdir(new URL('site/app/', root), { withFileTypes: true }))
+  .filter((entry) => entry.isFile())
+  .map((entry) => entry.name);
+const hasStagedWasm = await stat(new URL('site/app/wasm/', root)).then((s) => s.isDirectory()).catch(() => false);
 const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => file !== 'sw.js');
 const onlineFormHtml = (await readFile(new URL('site/spot/index.html', root), 'utf8'))
   .replace('帳票に回答する | soraneSpot', 'フォームに回答する | soraneSend')
@@ -806,11 +809,14 @@ await Promise.all([
       '/assets/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
-      "  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/spot/*\n' +
       `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${siteOrigin}; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n`,
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
+  ...(hasStagedWasm
+    ? [cp(new URL('site/app/wasm/', root), new URL('dist/app/wasm/', root), { recursive: true })]
+    : []),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
   output('app/employee-onboarding.procedure.md', (target) => copyFile(new URL('docs/templates/employee-onboarding.procedure.md', root), target)),
   ...['study-session', 'social-gathering', 'shelter-registration'].map((id) => output(

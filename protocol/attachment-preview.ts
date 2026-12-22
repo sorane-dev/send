@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/**
+ * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
+ * `@sorane/gov-xml` v0.4.0 (Japanese official XML / ZIP + offline XMLDSig)
+ * and `@sorane/mark` v0.10.2 (Markdown / `.procedure.md` / receipt certificates).
+ *
+ * All document bytes stay strictly inside browser memory and render inside a
+ * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
+ */
+
+export const PINNED_SORANE_MARK_RELEASE = {
+  repo: 'sorane-dev/mark',
+  tag: 'v0.10.2',
+  markVersion: '0.10.2',
+  govXmlVersion: '0.4.0',
+  typesetVersion: '0.3.0',
+  assets: {
+    govXmlWasm: 'sorane-gov-xml-0.4.0-wasm.tar.gz',
+    markWasm: 'sorane-mark-0.10.2-wasm.tar.gz',
+    typesetWasm: 'sorane-typeset-0.3.0-wasm.tar.gz',
+  },
+  sha256: {
+    'sorane-gov-xml-0.4.0-wasm.tar.gz': 'f4c3e57878f7f4bbe8ec0cd1872e0d7cff9bf52c830a7cac9c01e3d3e4914321',
+    'sorane-mark-0.10.2-wasm.tar.gz': '40a91bc81b9f13d409aa90aa756875f2ba31ea2e6ec625693fa9d35376c99a50',
+    'sorane-typeset-0.3.0-wasm.tar.gz': '423dec0549b8ee350b402ccf3e7834a0e5fa0eb4d4a596ba92868ce9a25cc657',
+  },
+} as const;
+
+export const DEFAULT_GOV_XML_LOADER_URL = './wasm/gov-xml/loader.mjs';
+export const DEFAULT_MARK_LOADER_URL = './wasm/mark/loader.mjs';
+export const MAX_PREVIEW_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+
+export type AttachmentPreviewKind = 'gov-xml' | 'markdown';
+
+export interface GovXmlWasmLoader {
+  inspectXmlJson(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  inspectXmlHtml(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  inspectXmlPrintableHtml?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  inspectXmlMarkdown?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  inspectXmlSvg?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  verifyXmlSignaturesJson?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  renderPackageJson?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+}
+
+export interface MarkWasmLoader {
+  renderStandaloneHtml?(
+    source: string,
+    optionsJson?: string,
+    standaloneOptionsJson?: string,
+  ): Promise<string>;
+  renderJson?(source: string, optionsJson?: string): Promise<string>;
+  analyzeJson?(source: string, optionsJson?: string): Promise<string>;
+}
+
+export interface XmlSignatureSummary {
+  present: boolean;
+  count: number;
+  allValid: boolean;
+  label: string;
+  details: string[];
+}
+
+export interface AttachmentPreviewResult {
+  kind: AttachmentPreviewKind;
+  filename: string;
+  title: string;
+  engine: string;
+  wasmLoaded: boolean;
+  formatId?: string | null;
+  formatName?: string | null;
+  sandboxHtml: string;
+  printableHtml?: string;
+  formHtml?: string | null;
+  structuredJson?: string;
+  signatures?: XmlSignatureSummary;
+  notice?: string;
+}
+
+const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|zip|xsl|xslt)$/i;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mkd)$/i;
+
+export function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isZipBytes(bytes?: Uint8Array): boolean {
+  return Boolean(
+    bytes
+    && bytes.byteLength >= 4
+    && bytes[0] === 0x50
+    && bytes[1] === 0x4b
+    && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07),
+  );
+}
+
+function looksLikeXmlBytes(bytes?: Uint8Array): boolean {
+  if (!bytes || bytes.byteLength < 5) return false;
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 256)).replace(/^\uFEFF/, '').trimStart();
+  return head.startsWith('<?xml') || /^<[A-Za-z_][\w:.-]*[\s>]/.test(head);
+}
+
+export function classifyPreviewKind(params: {
+  filename?: string | null;
+  mimeType?: string | null;
+  bytes?: Uint8Array;
+}): AttachmentPreviewKind | null {
+  const name = (params.filename || '').trim();
+  const mime = (params.mimeType || '').trim().toLowerCase();
+
+  if (MARKDOWN_EXT_RE.test(name) || mime === 'text/markdown' || mime === 'text/x-markdown') {
+    return 'markdown';
+  }
+  if (
+    GOV_XML_EXT_RE.test(name)
+    || mime === 'application/xml'
+    || mime === 'text/xml'
+    || mime === 'application/zip'
+    || mime === 'application/x-zip-compressed'
+    || mime.endsWith('+xml')
+  ) {
+    return 'gov-xml';
+  }
+  if (isZipBytes(params.bytes) || looksLikeXmlBytes(params.bytes)) {
+    return 'gov-xml';
+  }
+  return null;
+}
+
+const SANDBOX_META_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src 'none'; script-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none';";
+
+const SANDBOX_BASE_CSS = [
+  ':root{color-scheme:light dark;font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;}',
+  'body{margin:0;padding:16px 20px;line-height:1.65;font-size:14px;color:#172033;background:#ffffff;word-break:break-word;}',
+  '@media(prefers-color-scheme:dark){body{color:#e6edf7;background:#0f172a;}table,th,td{border-color:#334155;}th{background:#1e293b;}pre,code{background:#1e293b;}}',
+  'h1,h2,h3{margin:0.8em 0 0.4em;line-height:1.35;}',
+  'table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13px;}',
+  'th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;vertical-align:top;}',
+  'th{background:#f1f5f9;font-weight:600;}',
+  'pre{background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;padding:10px 12px;overflow:auto;font-size:12px;}',
+  'code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;}',
+  '.sorane-preview-notice{padding:8px 12px;border-radius:6px;background:#fef3c7;color:#78350f;border:1px solid #f59e0b;margin-bottom:12px;font-size:12.5px;}',
+].join('');
+
+export function buildSandboxedPreviewDocument(
+  bodyOrHtml: string,
+  options: { title?: string; notice?: string; isFullDocument?: boolean } = {},
+): string {
+  const title = escapeHtmlText(options.title || 'soraneSend ローカルプレビュー');
+  const noticeHtml = options.notice
+    ? `<div class="sorane-preview-notice" role="note">${escapeHtmlText(options.notice)}</div>`
+    : '';
+  if (options.isFullDocument && /<html[\s>]/i.test(bodyOrHtml)) {
+    // Strip any <script> tags defensively and inject strict meta CSP into <head>
+    const stripped = bodyOrHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    const cspTag = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_META_CSP}">`;
+    if (/<head[\s>]/i.test(stripped)) {
+      return stripped.replace(/<head([^>]*)>/i, `<head$1>${cspTag}`);
+    }
+    return `<!doctype html><html><head><meta charset="utf-8">${cspTag}</head><body>${noticeHtml}${stripped}</body></html>`;
+  }
+  return [
+    '<!doctype html>',
+    '<html lang="ja">',
+    '<head>',
+    '<meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_META_CSP}">`,
+    `<title>${title}</title>`,
+    `<style>${SANDBOX_BASE_CSS}</style>`,
+    '</head>',
+    '<body>',
+    noticeHtml,
+    bodyOrHtml,
+    '</body>',
+    '</html>',
+  ].join('');
+}
+
+export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const list = Array.isArray(obj.signatures)
+    ? obj.signatures
+    : Array.isArray(raw)
+      ? raw
+      : [];
+  if (list.length === 0) {
+    return {
+      present: false,
+      count: 0,
+      allValid: true,
+      label: 'XMLDSig 署名なし',
+      details: [],
+    };
+  }
+  let validCount = 0;
+  const details: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = (list[i] && typeof list[i] === 'object' ? list[i] : {}) as Record<string, unknown>;
+    const ok = item.valid === true || item.status === 'valid' || item.verified === true;
+    if (ok) validCount++;
+    const alg = typeof item.signature_algorithm === 'string'
+      ? item.signature_algorithm
+      : typeof item.algorithm === 'string'
+        ? item.algorithm
+        : 'XMLDSig';
+    const subject = typeof item.signer_subject === 'string'
+      ? item.signer_subject
+      : typeof item.subject === 'string'
+        ? item.subject
+        : '';
+    const err = typeof item.error === 'string' ? item.error : typeof item.reason === 'string' ? item.reason : '';
+    details.push(
+      `#${i + 1} ${ok ? 'PASS' : 'FAIL'} (${alg}${subject ? ` · ${subject}` : ''}${err ? ` · ${err}` : ''})`,
+    );
+  }
+  const allValid = validCount === list.length;
+  return {
+    present: true,
+    count: list.length,
+    allValid,
+    label: allValid
+      ? `✅ XMLDSig 署名検証済 (${validCount}/${list.length})`
+      : `❌ XMLDSig 署名検証失敗 (${validCount}/${list.length})`,
+    details,
+  };
+}
+
+export function buildFallbackXmlPreview(bytes: Uint8Array, filename: string, reason?: string): AttachmentPreviewResult {
+  const zip = isZipBytes(bytes);
+  const notice =
+    `WASM 公文書ビューア (@sorane/gov-xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion}) が未配置のため簡易表示しています`
+    + '（運用側で npm run wasm:fetch && npm run build:site を実行すると様式表示・XMLDSig 検証が有効になります）。'
+    + (reason ? ` [${reason}]` : '');
+  if (zip) {
+    const body = `<p>ZIP パッケージ（${bytes.byteLength.toLocaleString('en-US')} bytes）。公文書 ZIP の構造化展開・XSLT 様式表示には <code>@sorane/gov-xml</code> WASM パックが必要です。</p>`;
+    return {
+      kind: 'gov-xml',
+      filename,
+      title: filename,
+      engine: 'fallback-local',
+      wasmLoaded: false,
+      formatId: 'zip',
+      formatName: 'ZIP パッケージ（簡易表示）',
+      sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename, notice }),
+      notice,
+    };
+  }
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, 65536));
+  const rootMatch = /<([A-Za-z_][\w:.-]*)(?=[\s/>])/.exec(text.replace(/<\?[\s\S]*?\?>/g, '').replace(/<!--[\s\S]*?-->/g, ''));
+  const rootTag = rootMatch ? rootMatch[1] : null;
+  const snippet = text.length >= 65536 ? `${text}\n… (truncated)` : text;
+  const body = `${rootTag ? `<p>ルート要素: <code>&lt;${escapeHtmlText(rootTag)}&gt;</code></p>` : ''}<pre>${escapeHtmlText(snippet)}</pre>`;
+  return {
+    kind: 'gov-xml',
+    filename,
+    title: filename,
+    engine: 'fallback-local',
+    wasmLoaded: false,
+    formatId: rootTag,
+    formatName: rootTag ? `XML (${rootTag})` : 'XML（簡易表示）',
+    sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename, notice }),
+    notice,
+  };
+}
+
+export function buildFallbackMarkdownPreview(text: string, filename: string, reason?: string): AttachmentPreviewResult {
+  const notice =
+    `WASM Markdown レンダラー (@sorane/mark v${PINNED_SORANE_MARK_RELEASE.markVersion}) が未配置のためプレーン表示しています`
+    + '（運用側で npm run wasm:fetch && npm run build:site を実行すると図表・仕様ブロック付きで表示されます）。'
+    + (reason ? ` [${reason}]` : '');
+  const snippet = text.length > 131072 ? `${text.slice(0, 131072)}\n… (truncated)` : text;
+  const body = `<pre>${escapeHtmlText(snippet)}</pre>`;
+  return {
+    kind: 'markdown',
+    filename,
+    title: filename,
+    engine: 'fallback-local',
+    wasmLoaded: false,
+    sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename, notice }),
+    notice,
+  };
+}
+
+async function loadDynamicModule<T>(url: string): Promise<T> {
+  return (await import(url)) as T;
+}
+
+export async function previewGovXmlAttachment(
+  bytes: Uint8Array,
+  filename: string,
+  options: {
+    loaderUrl?: string;
+    loader?: GovXmlWasmLoader;
+    wasmOptions?: Record<string, unknown>;
+  } = {},
+): Promise<AttachmentPreviewResult> {
+  if (bytes.byteLength > MAX_PREVIEW_ATTACHMENT_BYTES) {
+    throw new Error(`添付サイズがプレビュー上限 (${Math.floor(MAX_PREVIEW_ATTACHMENT_BYTES / (1024 * 1024))} MiB) を超えています`);
+  }
+  let loader: GovXmlWasmLoader;
+  try {
+    loader = options.loader ?? await loadDynamicModule<GovXmlWasmLoader>(options.loaderUrl ?? DEFAULT_GOV_XML_LOADER_URL);
+  } catch (err) {
+    return buildFallbackXmlPreview(bytes, filename, err instanceof Error ? err.message : 'loader unavailable');
+  }
+
+  const wasmOpts = { variant: 'full', ...(options.wasmOptions ?? {}) };
+  const docJsonStr = await loader.inspectXmlJson(bytes, wasmOpts);
+  const doc = JSON.parse(docJsonStr) as Record<string, unknown>;
+  const summaryHtml = await loader.inspectXmlHtml(bytes, wasmOpts);
+  const printableHtml = typeof loader.inspectXmlPrintableHtml === 'function'
+    ? await loader.inspectXmlPrintableHtml(bytes, wasmOpts)
+    : undefined;
+
+  let signatures: XmlSignatureSummary | undefined;
+  if (typeof loader.verifyXmlSignaturesJson === 'function') {
+    try {
+      const sigJson = await loader.verifyXmlSignaturesJson(bytes, wasmOpts);
+      signatures = summarizeXmlSignatures(JSON.parse(sigJson));
+    } catch {
+      signatures = {
+        present: false,
+        count: 0,
+        allValid: true,
+        label: 'XMLDSig 検証対象外',
+        details: [],
+      };
+    }
+  }
+
+  let formHtml: string | null = null;
+  if (isZipBytes(bytes) && typeof loader.renderPackageJson === 'function') {
+    try {
+      const pkg = JSON.parse(await loader.renderPackageJson(bytes, wasmOpts)) as Record<string, unknown>;
+      if (typeof pkg.html === 'string' && pkg.html.trim().length > 0) {
+        formHtml = buildSandboxedPreviewDocument(pkg.html, { title: filename, isFullDocument: true });
+      }
+    } catch {
+      formHtml = null;
+    }
+  }
+
+  const formatId = typeof doc.format_id === 'string'
+    ? doc.format_id
+    : typeof doc.format === 'string'
+      ? doc.format
+      : null;
+  const formatName = typeof doc.format_name === 'string'
+    ? doc.format_name
+    : typeof doc.title === 'string'
+      ? doc.title
+      : formatId;
+  const title = typeof doc.title === 'string' && doc.title.trim().length > 0 ? doc.title : filename;
+
+  return {
+    kind: 'gov-xml',
+    filename,
+    title,
+    engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+    wasmLoaded: true,
+    formatId,
+    formatName,
+    sandboxHtml: buildSandboxedPreviewDocument(summaryHtml, { title }),
+    ...(printableHtml ? { printableHtml } : {}),
+    ...(formHtml ? { formHtml } : {}),
+    structuredJson: JSON.stringify(doc, null, 2),
+    ...(signatures ? { signatures } : {}),
+  };
+}
+
+export async function previewMarkdownAttachment(
+  input: Uint8Array | string,
+  filename: string,
+  options: {
+    loaderUrl?: string;
+    loader?: MarkWasmLoader;
+  } = {},
+): Promise<AttachmentPreviewResult> {
+  const bytes = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  if (bytes.byteLength > MAX_PREVIEW_ATTACHMENT_BYTES) {
+    throw new Error(`添付サイズがプレビュー上限 (${Math.floor(MAX_PREVIEW_ATTACHMENT_BYTES / (1024 * 1024))} MiB) を超えています`);
+  }
+  const text = typeof input === 'string' ? input : new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  let loader: MarkWasmLoader;
+  try {
+    loader = options.loader ?? await loadDynamicModule<MarkWasmLoader>(options.loaderUrl ?? DEFAULT_MARK_LOADER_URL);
+  } catch (err) {
+    return buildFallbackMarkdownPreview(text, filename, err instanceof Error ? err.message : 'loader unavailable');
+  }
+
+  let html: string;
+  let isFullDocument = false;
+  if (typeof loader.renderStandaloneHtml === 'function') {
+    html = await loader.renderStandaloneHtml(text);
+    isFullDocument = true;
+  } else if (typeof loader.renderJson === 'function') {
+    const rendered = JSON.parse(await loader.renderJson(text)) as Record<string, unknown>;
+    html = typeof rendered.html === 'string' ? rendered.html : `<pre>${escapeHtmlText(text)}</pre>`;
+  } else {
+    return buildFallbackMarkdownPreview(text, filename, 'unsupported mark loader');
+  }
+
+  let structuredJson: string | undefined;
+  if (typeof loader.analyzeJson === 'function') {
+    try {
+      structuredJson = JSON.stringify(JSON.parse(await loader.analyzeJson(text)), null, 2);
+    } catch {
+      structuredJson = undefined;
+    }
+  }
+
+  return {
+    kind: 'markdown',
+    filename,
+    title: filename,
+    engine: `@sorane/mark@${PINNED_SORANE_MARK_RELEASE.markVersion}`,
+    wasmLoaded: true,
+    sandboxHtml: buildSandboxedPreviewDocument(html, { title: filename, isFullDocument }),
+    ...(isFullDocument ? { printableHtml: html } : {}),
+    ...(structuredJson ? { structuredJson } : {}),
+  };
+}

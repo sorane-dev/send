@@ -35,6 +35,14 @@ import {
   verifyReceiptEvidenceBundle,
 } from './protocol/receipt-bundle.js';
 import {
+  MAX_PREVIEW_ATTACHMENT_BYTES,
+  buildSandboxedPreviewDocument,
+  classifyPreviewKind,
+  escapeHtmlText,
+  previewGovXmlAttachment,
+  previewMarkdownAttachment,
+} from './protocol/attachment-preview.js';
+import {
   assessAttachmentSafety,
   sanitizeAttachmentFilename,
 } from './protocol/file-safety.js';
@@ -800,6 +808,17 @@ function renderActiveChat() {
         }
       });
       bubble.appendChild(save);
+      if (classifyPreviewKind({ filename: m.attachment.name, mimeType: m.attachment.ref?.mime_type })) {
+        const previewBtn = document.createElement('button');
+        previewBtn.type = 'button';
+        previewBtn.className = 'btn small-btn';
+        previewBtn.textContent = '👁 プレビュー';
+        previewBtn.title = 'ブラウザ内 WASM でローカル閲覧（サーバー送信なし）';
+        previewBtn.addEventListener('click', () => {
+          openAttachmentPreviewModal(m.attachment).catch((error) => toast(error.message, 'err'));
+        });
+        bubble.appendChild(previewBtn);
+      }
     }
 
     if (m.id && HEX_SHA256_RE.test(m.id)) {
@@ -1616,12 +1635,14 @@ async function refreshReceiptEvidence() {
   const layersEl = $('receipt-evidence-layers');
   const dlBtn = $('btn-download-receipt-bundle');
   const mdBtn = $('btn-download-receipt-markdown');
+  const prevBtn = $('btn-preview-receipt-markdown');
   const profileName = $('receipt-verify-profile')?.value || 'gov-pqc-2027';
 
   if (summaryEl) summaryEl.textContent = 'リレーから3層受領証を取得・検証中...';
   if (layersEl) layersEl.textContent = '';
   if (dlBtn) dlBtn.disabled = true;
   if (mdBtn) mdBtn.disabled = true;
+  if (prevBtn) prevBtn.disabled = true;
   activeReceiptBundle = null;
   activeReceiptReport = null;
 
@@ -1689,6 +1710,7 @@ async function refreshReceiptEvidence() {
   activeReceiptReport = report;
   if (dlBtn) dlBtn.disabled = false;
   if (mdBtn) mdBtn.disabled = false;
+  if (prevBtn) prevBtn.disabled = false;
 }
 
 async function openReceiptEvidenceModal(msg, peer) {
@@ -1707,6 +1729,70 @@ async function openReceiptEvidenceModal(msg, peer) {
   if (eidEl) eidEl.textContent = msg.id;
   if (!modal.open) modal.showModal();
   await refreshReceiptEvidence();
+}
+
+let activePreviewResult = null;
+
+async function readAttachmentBytes(attachment) {
+  const identity = state.identity;
+  if (!identity) throw new Error('Account not unlocked');
+  if (attachment.ref) {
+    if (attachment.ref.plain_size > MAX_PREVIEW_ATTACHMENT_BYTES) {
+      throw new Error('ファイルサイズがローカルプレビュー上限 (16 MiB) を超えています');
+    }
+    const { relay, auth } = storageContext(identity);
+    const chunks = [];
+    await downloadBlobToWritable([relay], attachment.ref, attachment.docId, new WritableStream({
+      write(chunk) { chunks.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)); },
+    }), { auth });
+    const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return out;
+  }
+  return Uint8Array.from(atob(attachment.inline.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
+}
+
+function showPreviewResult(result) {
+  activePreviewResult = result;
+  const modal = $('modal-attachment-preview');
+  const titleEl = $('modal-preview-title');
+  const statusEl = $('preview-status');
+  const engineEl = $('preview-engine-badge');
+  const fmtEl = $('preview-format-badge');
+  const sigEl = $('preview-signature-badge');
+  const barEl = $('preview-mode-bar');
+  const formBtn = $('btn-preview-mode-form');
+  const jsonBtn = $('btn-preview-mode-json');
+  const printBtn = $('btn-preview-save-printable');
+  const frame = $('preview-sandbox-frame');
+  if (titleEl) titleEl.textContent = `ローカルプレビュー: ${result.title}`;
+  if (engineEl) engineEl.textContent = result.engine;
+  if (fmtEl) { fmtEl.hidden = !result.formatName; fmtEl.textContent = result.formatName || ''; }
+  if (sigEl) { sigEl.hidden = !result.signatures; sigEl.textContent = result.signatures?.label || ''; }
+  if (statusEl) statusEl.textContent = result.notice || '✅ ブラウザ内で復号・解析が完了しました（外部送信なし）';
+  if (barEl) barEl.hidden = false;
+  if (formBtn) formBtn.hidden = !result.formHtml;
+  if (jsonBtn) jsonBtn.hidden = !result.structuredJson;
+  if (printBtn) printBtn.hidden = !result.printableHtml;
+  if (frame) frame.srcdoc = result.sandboxHtml;
+  if (modal && !modal.open) modal.showModal();
+}
+
+async function openAttachmentPreviewModal(attachment) {
+  const modal = $('modal-attachment-preview');
+  const statusEl = $('preview-status');
+  const frame = $('preview-sandbox-frame');
+  if (statusEl) statusEl.textContent = 'E2EE 添付をメモリ内で復号・WASM 解析中...';
+  if (frame) frame.srcdoc = '';
+  if (modal && !modal.open) modal.showModal();
+  const bytes = await readAttachmentBytes(attachment);
+  const kind = classifyPreviewKind({ filename: attachment.name, mimeType: attachment.ref?.mime_type, bytes });
+  const result = kind === 'markdown'
+    ? await previewMarkdownAttachment(bytes, attachment.name || 'document.md')
+    : await previewGovXmlAttachment(bytes, attachment.name || 'document.xml');
+  showPreviewResult(result);
 }
 
 async function checkInbox(quiet = false) {
@@ -4778,6 +4864,39 @@ function initAiAndWalletModes() {
     const shortId = String(activeReceiptBundle.envelope_id || 'receipt').slice(0, 12);
     downloadFile(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `sorane-receipt-${shortId}.md`);
     toast('Markdown 送達証明書を保存しました');
+  });
+  $('btn-preview-receipt-markdown')?.addEventListener('click', async () => {
+    if (!activeReceiptBundle || !activeReceiptReport) return;
+    const bundleSha256 = await computeReceiptBundleSha256(activeReceiptBundle);
+    const md = renderReceiptEvidenceMarkdown({
+      bundle: activeReceiptBundle,
+      report: activeReceiptReport,
+      bundleSha256,
+    });
+    const shortId = String(activeReceiptBundle.envelope_id || 'receipt').slice(0, 12);
+    showPreviewResult(await previewMarkdownAttachment(md, `sorane-receipt-${shortId}.md`));
+  });
+  $('btn-preview-mode-doc')?.addEventListener('click', () => {
+    const frame = $('preview-sandbox-frame');
+    if (frame && activePreviewResult) frame.srcdoc = activePreviewResult.sandboxHtml;
+  });
+  $('btn-preview-mode-form')?.addEventListener('click', () => {
+    const frame = $('preview-sandbox-frame');
+    if (frame && activePreviewResult?.formHtml) frame.srcdoc = activePreviewResult.formHtml;
+  });
+  $('btn-preview-mode-json')?.addEventListener('click', () => {
+    const frame = $('preview-sandbox-frame');
+    if (frame && activePreviewResult?.structuredJson) {
+      frame.srcdoc = buildSandboxedPreviewDocument(`<pre>${escapeHtmlText(activePreviewResult.structuredJson)}</pre>`, {
+        title: `${activePreviewResult.filename} (JSON)`,
+      });
+    }
+  });
+  $('btn-preview-save-printable')?.addEventListener('click', () => {
+    if (!activePreviewResult?.printableHtml) return;
+    const base = String(activePreviewResult.filename || 'document').replace(/\.[^.]+$/, '');
+    downloadFile(new Blob([activePreviewResult.printableHtml], { type: 'text/html;charset=utf-8' }), `${base}-printable.html`);
+    toast('印刷用 HTML を保存しました');
   });
 
   if (state.identity) handleGitHubOAuthCallbackIfPresent().catch(() => {});

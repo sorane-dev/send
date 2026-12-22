@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import test from 'node:test';
+import {
+  DEFAULT_GOV_XML_LOADER_URL,
+  DEFAULT_MARK_LOADER_URL,
+  MAX_PREVIEW_ATTACHMENT_BYTES,
+  PINNED_SORANE_MARK_RELEASE,
+  buildFallbackMarkdownPreview,
+  buildFallbackXmlPreview,
+  buildSandboxedPreviewDocument,
+  classifyPreviewKind,
+  escapeHtmlText,
+  previewGovXmlAttachment,
+  previewMarkdownAttachment,
+  summarizeXmlSignatures,
+} from '../protocol/attachment-preview.js';
+
+test('classifyPreviewKind detects official XML/ZIP and Markdown files by extension, MIME, and magic bytes', () => {
+  assert.equal(classifyPreviewKind({ filename: 'notice.xml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'return.xtx' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'edinet.xbrl' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'egov-package.zip' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'receipt-cert.md' }), 'markdown');
+  assert.equal(classifyPreviewKind({ filename: 'intake.procedure.md' }), 'markdown');
+  assert.equal(classifyPreviewKind({ filename: 'blob.bin', mimeType: 'text/markdown' }), 'markdown');
+  assert.equal(classifyPreviewKind({ filename: 'blob.bin', mimeType: 'application/vnd.custom+xml' }), 'gov-xml');
+  assert.equal(
+    classifyPreviewKind({ filename: 'unknown.dat', bytes: new TextEncoder().encode('<?xml version="1.0"?><Doc/>') }),
+    'gov-xml',
+  );
+  assert.equal(
+    classifyPreviewKind({ filename: 'unknown.dat', bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00]) }),
+    'gov-xml',
+  );
+  assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.10.2');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.4.0');
+  assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
+  assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
+});
+
+test('buildSandboxedPreviewDocument enforces strict CSP and strips script tags', () => {
+  const fragment = buildSandboxedPreviewDocument('<h1>Hello</h1>', { title: '<Report>', notice: 'Local only' });
+  assert.match(fragment, /Content-Security-Policy/);
+  assert.match(fragment, /script-src 'none'/);
+  assert.match(fragment, /&lt;Report&gt;/);
+  assert.match(fragment, /Local only/);
+
+  const fullDoc = buildSandboxedPreviewDocument(
+    '<!doctype html><html><head><title>X</title></head><body><script>alert(1)</script><p>Safe</p></body></html>',
+    { isFullDocument: true },
+  );
+  assert.doesNotMatch(fullDoc, /<script/i);
+  assert.match(fullDoc, /script-src 'none'/);
+  assert.match(fullDoc, /<p>Safe<\/p>/);
+
+  const noHead = buildSandboxedPreviewDocument('<html><body><p>Body</p></body></html>', { isFullDocument: true });
+  assert.match(noHead, /script-src 'none'/);
+  assert.equal(escapeHtmlText(`<&>"'`), '&lt;&amp;&gt;&quot;&#39;');
+});
+
+test('summarizeXmlSignatures formats empty, valid, and failed XMLDSig verification reports', () => {
+  const none = summarizeXmlSignatures({ signatures: [] });
+  assert.equal(none.present, false);
+  assert.equal(none.allValid, true);
+  assert.match(none.label, /署名なし/);
+
+  const valid = summarizeXmlSignatures({
+    signatures: [
+      { valid: true, signature_algorithm: 'RSA-SHA256', signer_subject: 'CN=Digital Agency' },
+    ],
+  });
+  assert.equal(valid.present, true);
+  assert.equal(valid.allValid, true);
+  assert.match(valid.label, /検証済 \(1\/1\)/);
+  assert.match(valid.details[0], /Digital Agency/);
+
+  const mixed = summarizeXmlSignatures([
+    { status: 'valid', algorithm: 'ECDSA-SHA256' },
+    { valid: false, algorithm: 'RSA-SHA256', reason: 'digest mismatch' },
+  ]);
+  assert.equal(mixed.allValid, false);
+  assert.match(mixed.label, /検証失敗 \(1\/2\)/);
+  assert.match(mixed.details[1], /digest mismatch/);
+});
+
+test('previewGovXmlAttachment works with WASM loader (including ZIP XSLT + XMLDSig) and falls back cleanly', async () => {
+  const xmlBytes = new TextEncoder().encode('<?xml version="1.0"?><Invoice><ID>INV-001</ID></Invoice>');
+  const mockLoader = {
+    async inspectXmlJson() {
+      return JSON.stringify({ format_id: 'jp-pint', format_name: 'JP PINT インボイス', title: '請求書 INV-001' });
+    },
+    async inspectXmlHtml() {
+      return '<h1>請求書 INV-001</h1><table><tr><th>ID</th><td>INV-001</td></tr></table>';
+    },
+    async inspectXmlPrintableHtml() {
+      return '<!doctype html><html><head><title>Print</title></head><body><h1>Print</h1></body></html>';
+    },
+    async verifyXmlSignaturesJson() {
+      return JSON.stringify({
+        signatures: [{ valid: true, signature_algorithm: 'RSA-SHA256', signer_subject: 'CN=Org A' }],
+      });
+    },
+    async renderPackageJson() {
+      return JSON.stringify({ html: '<html><head></head><body><script>bad()</script><div>XSLT Form</div></body></html>' });
+    },
+  };
+
+  const res = await previewGovXmlAttachment(xmlBytes, 'invoice.xml', { loader: mockLoader });
+  assert.equal(res.wasmLoaded, true);
+  assert.equal(res.formatId, 'jp-pint');
+  assert.equal(res.formatName, 'JP PINT インボイス');
+  assert.equal(res.signatures?.allValid, true);
+  assert.ok(res.printableHtml?.includes('Print'));
+  assert.match(res.sandboxHtml, /請求書 INV-001/);
+
+  // ZIP package triggers XSLT formHtml rendering with script stripping
+  const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+  const zipRes = await previewGovXmlAttachment(zipBytes, 'egov.zip', { loader: mockLoader });
+  assert.ok(zipRes.formHtml);
+  assert.doesNotMatch(zipRes.formHtml, /<script/i);
+  assert.match(zipRes.formHtml, /XSLT Form/);
+
+  // Fallback when loader is missing
+  const fbXml = await previewGovXmlAttachment(xmlBytes, 'invoice.xml', { loaderUrl: './nonexistent-gov-xml.mjs' });
+  assert.equal(fbXml.wasmLoaded, false);
+  assert.equal(fbXml.formatId, 'Invoice');
+  assert.match(fbXml.sandboxHtml, /WASM 公文書ビューア/);
+
+  const fbZip = buildFallbackXmlPreview(zipBytes, 'egov.zip', 'missing');
+  assert.equal(fbZip.wasmLoaded, false);
+  assert.equal(fbZip.formatId, 'zip');
+
+  // Size limit enforcement
+  await assert.rejects(
+    () => previewGovXmlAttachment(new Uint8Array(MAX_PREVIEW_ATTACHMENT_BYTES + 1), 'huge.xml', { loader: mockLoader }),
+    /プレビュー上限/,
+  );
+
+  // Signature verify error is caught gracefully
+  const sigErrLoader = {
+    ...mockLoader,
+    async verifyXmlSignaturesJson() { throw new Error('unsupported'); },
+    async renderPackageJson() { throw new Error('no xsl'); },
+  };
+  const sigErrRes = await previewGovXmlAttachment(zipBytes, 'egov.zip', { loader: sigErrLoader });
+  assert.equal(sigErrRes.signatures?.present, false);
+  assert.equal(sigErrRes.formHtml, undefined);
+});
+
+test('previewMarkdownAttachment renders via @sorane/mark WASM loader and falls back cleanly', async () => {
+  const md = '# 送達証明書\n\n| 項目 | 値 |\n| --- | --- |\n| 状態 | PASS |\n';
+  const standaloneLoader = {
+    async renderStandaloneHtml(src) {
+      return `<!doctype html><html><head><title>Cert</title></head><body><script>x()</script><h1>${escapeHtmlText(src.slice(0, 8))}</h1></body></html>`;
+    },
+    async analyzeJson() {
+      return JSON.stringify({ headings: [{ level: 1, text: '送達証明書' }] });
+    },
+  };
+  const res = await previewMarkdownAttachment(md, 'cert.md', { loader: standaloneLoader });
+  assert.equal(res.wasmLoaded, true);
+  assert.equal(res.engine, `@sorane/mark@${PINNED_SORANE_MARK_RELEASE.markVersion}`);
+  assert.doesNotMatch(res.sandboxHtml, /<script/i);
+  assert.match(res.structuredJson || '', /送達証明書/);
+
+  const renderJsonLoader = {
+    async renderJson() {
+      return JSON.stringify({ html: '<h1>Rendered</h1>' });
+    },
+  };
+  const res2 = await previewMarkdownAttachment(new TextEncoder().encode(md), 'cert.md', { loader: renderJsonLoader });
+  assert.equal(res2.wasmLoaded, true);
+  assert.match(res2.sandboxHtml, /Rendered/);
+
+  const unsupported = await previewMarkdownAttachment(md, 'cert.md', { loader: {} });
+  assert.equal(unsupported.wasmLoaded, false);
+
+  const missing = await previewMarkdownAttachment(md, 'cert.md', { loaderUrl: './nonexistent-mark.mjs' });
+  assert.equal(missing.wasmLoaded, false);
+  assert.match(missing.sandboxHtml, /WASM Markdown レンダラー/);
+
+  const fbMd = buildFallbackMarkdownPreview(md, 'cert.md');
+  assert.equal(fbMd.wasmLoaded, false);
+
+  await assert.rejects(
+    () => previewMarkdownAttachment(new Uint8Array(MAX_PREVIEW_ATTACHMENT_BYTES + 1), 'huge.md'),
+    /プレビュー上限/,
+  );
+});
+
+test('real @sorane/gov-xml v0.4.0 WASM integration smoke test (when local WASM is available)', async (t) => {
+  const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
+  if (!existsSync(siblingWasmLoader)) {
+    t.skip('sibling @sorane/gov-xml v0.4.0 wasm loader not present in CI');
+    return;
+  }
+  const sampleXml = new TextEncoder().encode(
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    + '<Law Era="Reiwa" Lang="ja" LawType="Act" Num="1" Year="1">'
+    + '<LawNum>令和元年法律第一号</LawNum>'
+    + '<LawBody><LawTitle>デジタル手続テスト法</LawTitle>'
+    + '<MainProvision><Article Num="1"><ArticleTitle>第一条</ArticleTitle>'
+    + '<Paragraph Num="1"><ParagraphSentence><Sentence>本法はテストを目的とする。</Sentence></ParagraphSentence></Paragraph>'
+    + '</Article></MainProvision></LawBody></Law>',
+  );
+  const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', {
+    loaderUrl: pathToFileURL(siblingWasmLoader).href,
+  });
+  assert.equal(res.wasmLoaded, true);
+  assert.equal(res.engine, '@sorane/gov-xml@0.4.0');
+  assert.match(res.sandboxHtml, /デジタル手続テスト法/);
+  assert.ok(res.printableHtml && res.printableHtml.length > 0);
+  assert.equal(res.signatures?.present, false);
+});

@@ -15,5 +15,6 @@
 /sdk/android/**/build/
 /sdk/android/send-android/src/main/jniLibs/
 /artifacts/
+/site/app/wasm/
 
 /sdk/ios/SendApp/soraneSend.xcodeproj/

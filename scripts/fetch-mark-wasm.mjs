@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/**
+ * Download, SHA-256 verify, and stage pinned `@sorane/gov-xml` v0.4.0 and
+ * `@sorane/mark` v0.10.2 WebAssembly assets into `site/app/wasm/` so
+ * `npm run build:site` bundles them into `dist/app/wasm/` for on-demand
+ * zero-knowledge attachment previews in the PWA.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PINNED_SORANE_MARK_RELEASE } from '../protocol/attachment-preview.js';
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+export function parseArgs(argv) {
+  const opts = {
+    outDir: join(REPO_ROOT, 'site/app/wasm'),
+    fromDir: '',
+    govXmlOnly: false,
+    markOnly: false,
+    allMarkFences: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--out-dir' && argv[i + 1]) opts.outDir = resolve(argv[++i]);
+    else if (a === '--from-dir' && argv[i + 1]) opts.fromDir = resolve(argv[++i]);
+    else if (a === '--gov-xml-only') opts.govXmlOnly = true;
+    else if (a === '--mark-only') opts.markOnly = true;
+    else if (a === '--all-fences') opts.allMarkFences = true;
+    else throw new Error(`Unknown option: ${a}`);
+  }
+  return opts;
+}
+
+export function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+async function acquireVerifiedTarball(assetName, destPath, fromDir) {
+  const expectedSha = PINNED_SORANE_MARK_RELEASE.sha256[assetName];
+  if (!expectedSha) {
+    throw new Error(`No pinned SHA-256 hash for asset: ${assetName}`);
+  }
+  if (fromDir) {
+    const localPath = join(fromDir, assetName);
+    if (!existsSync(localPath)) {
+      throw new Error(`Expected tarball not found in --from-dir: ${localPath}`);
+    }
+    cpSync(localPath, destPath);
+  } else {
+    const url = `https://github.com/${PINNED_SORANE_MARK_RELEASE.repo}/releases/download/${PINNED_SORANE_MARK_RELEASE.tag}/${assetName}`;
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Failed to download ${url} (HTTP ${res.status})`);
+    }
+    writeFileSync(destPath, Buffer.from(await res.arrayBuffer()));
+  }
+  const actualSha = sha256File(destPath);
+  if (actualSha !== expectedSha) {
+    throw new Error(`SHA-256 mismatch for ${assetName}: expected ${expectedSha}, got ${actualSha}`);
+  }
+}
+
+function stageExtractedFiles(extractDir, targetDir, keepEntries) {
+  rmSync(targetDir, { recursive: true, force: true });
+  mkdirSync(targetDir, { recursive: true });
+  // Support tarballs that either unpack directly or inside a single top-level directory
+  let sourceRoot = extractDir;
+  if (!existsSync(join(sourceRoot, 'loader.mjs'))) {
+    const nested = join(extractDir, 'package');
+    if (existsSync(join(nested, 'loader.mjs'))) {
+      sourceRoot = nested;
+    }
+  }
+  if (!existsSync(join(sourceRoot, 'loader.mjs'))) {
+    throw new Error(`loader.mjs not found in extracted archive (${extractDir})`);
+  }
+  for (const rel of keepEntries) {
+    const src = join(sourceRoot, rel);
+    if (existsSync(src)) {
+      cpSync(src, join(targetDir, rel), { recursive: true });
+    }
+  }
+}
+
+export async function fetchMarkWasmAssets(opts) {
+  const tmp = mkdtempSync(join(tmpdir(), 'sorane-wasm-fetch-'));
+  const staged = [];
+  try {
+    mkdirSync(opts.outDir, { recursive: true });
+
+    if (!opts.markOnly) {
+      const asset = PINNED_SORANE_MARK_RELEASE.assets.govXmlWasm;
+      const tarPath = join(tmp, asset);
+      const extractDir = join(tmp, 'gov-xml-extract');
+      mkdirSync(extractDir, { recursive: true });
+      await acquireVerifiedTarball(asset, tarPath, opts.fromDir);
+      execFileSync('tar', ['-xzf', tarPath, '-C', extractDir]);
+      const dest = join(opts.outDir, 'gov-xml');
+      stageExtractedFiles(extractDir, dest, ['loader.mjs', 'full', 'LICENSE-MIT', 'LICENSE-APACHE']);
+      staged.push({ asset, target: dest, sha256: PINNED_SORANE_MARK_RELEASE.sha256[asset] });
+    }
+
+    if (!opts.govXmlOnly) {
+      const asset = PINNED_SORANE_MARK_RELEASE.assets.markWasm;
+      const tarPath = join(tmp, asset);
+      const extractDir = join(tmp, 'mark-extract');
+      mkdirSync(extractDir, { recursive: true });
+      await acquireVerifiedTarball(asset, tarPath, opts.fromDir);
+      execFileSync('tar', ['-xzf', tarPath, '-C', extractDir]);
+      const dest = join(opts.outDir, 'mark');
+      const keep = opts.allMarkFences
+        ? ['loader.mjs', 'core', 'diagrams', 'maps', 'plantuml', 'specifications', 'browser-mockups', 'calendars', 'canvases', 'rdf', 'terminals', 'references', 'grammars', 'LICENSE-MIT', 'LICENSE-APACHE']
+        : ['loader.mjs', 'core', 'LICENSE-MIT', 'LICENSE-APACHE'];
+      stageExtractedFiles(extractDir, dest, keep);
+      staged.push({ asset, target: dest, sha256: PINNED_SORANE_MARK_RELEASE.sha256[asset] });
+    }
+    return { release: PINNED_SORANE_MARK_RELEASE.tag, staged };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    const result = await fetchMarkWasmAssets(opts);
+    console.log(JSON.stringify(result, null, 2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}

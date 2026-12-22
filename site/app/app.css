@@ -1802,3 +1802,24 @@ button.chat-item.system-item {
   max-height: 60vh;
   overflow-y: auto;
 }
+
+.preview-modal-card {
+  width: min(920px, 94vw);
+  max-width: 94vw;
+}
+
+.preview-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.preview-frame {
+  width: 100%;
+  min-height: 55vh;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
