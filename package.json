@@ -33,7 +33,7 @@
   "devDependencies": {
     "@types/node": "26.6.12",
     "fake-indexeddb": "6.2.9",
-    "playwright-core": "1.66.0",
+    "playwright-core": "1.66.1",
     "typescript": "7.0.2",
     "wrangler": "4.173.1"
   },
