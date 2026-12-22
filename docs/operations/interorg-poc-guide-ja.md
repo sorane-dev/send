@@ -109,9 +109,18 @@ docker compose up --build
   - `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`（または IAM / Workload Identity）
   - `RELAY_SIGNING_KEY_JWK`（KMS / Secret Manager 経由）
 
-### B. 組織本人確認・宛先解決の有効化
+### B. 組織本人確認・宛先解決の有効化（`soraneSites` 連携対応）
 
-1. 自組織ドメインに `https://<org-domain>/.well-known/sorane-send.json`（`send-client well-known-init` の出力）を配置し、相手組織から `send-client resolve-org <org-domain>` で検証できることを確認。
+1. 自組織ドメインの静的サイト（`soraneSites` 等の静的ディレクトリ）向けに `/.well-known/sorane-send.json`（COSE-Sign1 署名済み）と `/.well-known/webfinger`（RFC 7033 JRD）を出力し、公開配置します：
+   ```bash
+   target/debug/send-client well-known-init ./org-b.key.json \
+     https://relay.org-b.example.jp/api/delivery/v1 \
+     --domain org-b.example.jp \
+     --acct intake@org-b.example.jp \
+     --department intake:<DEPT_KEY_HASH>:総務受付 \
+     --site-dir ./my-sorane-site/static
+   ```
+   相手組織からは `send-client resolve-org org-b.example.jp --department intake` で検証・解決でき、`send-client send-file ./org-a.key.json https://relay.org-a.example.jp/api/delivery/v1 org:org-b.example.jp#intake ./contract.pdf` のようにドメイン＋部署指定で送信できます。
 2. 企業 IdP（Entra ID / Google Workspace / Keycloak）または gBizID と連携する場合は、`OIDC_*` / `TRUSTED_ISSUER_JWKS` を設定し、`corp:jp:<13桁法人番号>` または `oidc:` / `google:` 検証済みエイリアスを発行。
 
 ### C. 受入れ・運用ゲート（PoC 完了判定基準）
@@ -127,4 +136,17 @@ docker compose up --build
      --max-classical-ratio 0
    ```
    が `passed: true`（`classical_ratio === 0`）。
-4. **3層受領証の第三者オフライン検証**: 送受信した代表ファイルについて、`send-client receipt-verify <bundle.json> --profile gov-pqc-2027 --relay-issuer <PINNED_RELAY_DID> --recipient-did <PINNED_RECIPIENT_DID> --doc-sha256 <SHA256> --require-all-layers` が終了コード `0` で成功し、改ざん時に確実に失敗すること。
+4. **3層受領証の第三者オフライン検証と PDF/A-2b 送達証明書（`soraneMark` / `sorane-typeset` 連携）**:
+   - 代表ファイルについて、`send-client receipt-verify <bundle.json> --profile gov-pqc-2027 --relay-issuer <PINNED_RELAY_DID> --recipient-did <PINNED_RECIPIENT_DID> --doc-sha256 <SHA256> --require-all-layers` が終了コード `0` で成功し、改ざん時に確実に失敗すること。
+   - 監査・稟議提出用に `soraneMark` 互換の Markdown 証明書、および `sorane-typeset`（`SORANE_TYPESET_BIN`）による PDF/A-2b を出力可能：
+     ```bash
+     # Node CLI 経由（Markdown + PDF/A-2b）
+     npm run receipt:cert -- --bundle ./evidence-bundle.json --org "Org A" \
+       --out-md ./receipt-certificate.md --out-pdf ./receipt-certificate.pdf --require-all-layers
+
+     # Rust send-client 経由（単体バイナリ運用向け）
+     target/debug/send-client receipt-report ./evidence-bundle.json --org "Org A" \
+       --out-md ./receipt-certificate.md --out-pdf ./receipt-certificate.pdf --require-all-layers
+     ```
+   - Web UI の `🧾 証跡` モーダルからも `Markdown 証明書` ボタンで同じ形式の `.md` を直接保存できます。
+

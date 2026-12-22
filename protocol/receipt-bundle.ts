@@ -271,3 +271,154 @@ export async function verifyReceiptEvidenceBundle(
     layers,
   };
 }
+
+export const RECEIPT_CERTIFICATE_SCHEMA_V1 = 'sorane.delivery.receipt_certificate.v1';
+
+export interface ReceiptCertificateOptions {
+  bundle: ReceiptEvidenceBundle;
+  report: ReceiptBundleVerificationReport;
+  bundleSha256?: string;
+  title?: string;
+  organization?: string;
+  cryptoPosture?: Record<string, unknown>;
+  generatedAtIso?: string;
+}
+
+function escapeMdCell(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '—';
+  return String(value).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+function yamlQuoted(value: string): string {
+  return JSON.stringify(value);
+}
+
+function shortenDid(did?: string | null): string {
+  if (!did) return '—';
+  if (did.length <= 44) return `\`${did}\``;
+  return `\`${did.slice(0, 26)}…${did.slice(-12)}\``;
+}
+
+export async function computeReceiptBundleSha256(bundle: ReceiptEvidenceBundle): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(bundle));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function renderReceiptEvidenceMarkdown(options: ReceiptCertificateOptions): string {
+  const { bundle, report } = options;
+  const title = options.title?.trim() || 'soraneSend 送達・受領証明書（3層 PQC 証跡）';
+  const generatedAt = options.generatedAtIso || new Date().toISOString();
+  const statusBadge = report.allThreeLayersVerified
+    ? '3層すべて検証済み（PASS）'
+    : report.valid
+      ? '一部受領済み（未到達層あり）'
+      : '検証失敗（FAIL）';
+
+  const fmLines = [
+    '---',
+    `title: ${yamlQuoted(title)}`,
+    `schema: ${yamlQuoted(RECEIPT_CERTIFICATE_SCHEMA_V1)}`,
+    `bundle_schema: ${yamlQuoted(bundle.schema)}`,
+    `envelope_id: ${yamlQuoted(bundle.envelope_id)}`,
+    `profile: ${yamlQuoted(report.profile)}`,
+    `valid: ${report.valid}`,
+    `all_three_layers_verified: ${report.allThreeLayersVerified}`,
+    ...(options.organization ? [`organization: ${yamlQuoted(options.organization)}`] : []),
+    ...(options.bundleSha256 ? [`bundle_sha256: ${yamlQuoted(options.bundleSha256)}`] : []),
+    `generated_at: ${yamlQuoted(generatedAt)}`,
+    '---',
+  ];
+
+  const summaryRows: Array<[string, string]> = [
+    ['検証結果', `**${statusBadge}**`],
+    ['検証プロファイル', `\`${escapeMdCell(report.profile)}\``],
+    ['Envelope ID', `\`${escapeMdCell(bundle.envelope_id)}\``],
+    ['文書 SHA-256', bundle.doc_sha256 ? `\`${escapeMdCell(bundle.doc_sha256)}\`` : '—'],
+    ['送信者 DID', shortenDid(bundle.sender_did)],
+    ['受信者 DID', shortenDid(bundle.recipient_did)],
+    ['リレー URL', `\`${escapeMdCell(bundle.relay_base)}\``],
+    ['リレー発行者 DID', shortenDid(bundle.relay_issuer_did)],
+    ['証跡収集時刻', new Date(bundle.collected_at).toISOString()],
+    ...(options.organization ? [['作成組織', escapeMdCell(options.organization)] as [string, string]] : []),
+    ...(options.bundleSha256 ? [['証跡バンドル SHA-256', `\`${escapeMdCell(options.bundleSha256)}\``] as [string, string]] : []),
+  ];
+
+  const layerRows = report.layers.map((layer) => {
+    const state = layer.verified ? 'PASS' : layer.present ? 'FAIL' : '未発行';
+    const tsCol = layer.tsVerified
+      ? `TSA検証済 (${escapeMdCell(layer.tsGenTime || 'OK')})`
+      : '—';
+    const noteParts: string[] = [];
+    if (layer.receiptLevel) noteParts.push(`level=${layer.receiptLevel}`);
+    if (layer.docSha256) noteParts.push(`doc=${layer.docSha256.slice(0, 12)}…`);
+    if (layer.error) noteParts.push(layer.error);
+    return `| ${escapeMdCell(layer.label)} | ${state} | ${escapeMdCell(layer.alg || '—')} | ${shortenDid(layer.issuer)} | ${escapeMdCell(layer.validFrom || '—')} | ${tsCol} | ${escapeMdCell(noteParts.join(' / '))} |`;
+  });
+
+  const sections: string[] = [
+    fmLines.join('\n'),
+    '',
+    `# ${title}`,
+    '',
+    report.allThreeLayersVerified
+      ? '> [!NOTE]\n> L1（受付証明）・L2（リレー引渡証明）・L3（受信者受領証明）の3層すべての暗号署名と整合性が検証されました。'
+      : report.valid
+        ? '> [!WARNING]\n> 存在している受領証跡は検証済みですが、3層すべてが揃っていません。相手側の受領確認後に再取得してください。'
+        : '> [!CAUTION]\n> 1つ以上の受領証跡またはタイムスタンプの検証に失敗しました。詳細は下表を確認してください。',
+    '',
+    '## 1. 送達サマリー',
+    '',
+    '| 項目 | 値 |',
+    '| --- | --- |',
+    ...summaryRows.map(([k, v]) => `| ${k} | ${v} |`),
+    '',
+    '## 2. 3層 PQC 受領証跡の検証結果',
+    '',
+    '| 証跡レイヤー | 状態 | アルゴリズム | 発行者 DID | 発行時刻 | PQC タイムスタンプ | 備考 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    ...layerRows,
+  ];
+
+  if (options.cryptoPosture && Object.keys(options.cryptoPosture).length > 0) {
+    const postureEntries = Object.entries(options.cryptoPosture)
+      .filter(([, v]) => v !== undefined && v !== null && typeof v !== 'object')
+      .map(([k, v]) => `| \`${escapeMdCell(k)}\` | ${escapeMdCell(v)} |`);
+    sections.push(
+      '',
+      '## 3. 暗号ポスチャ監査スナップショット',
+      '',
+      ...(postureEntries.length > 0
+        ? ['| 項目 | 値 |', '| --- | --- |', ...postureEntries]
+        : ['```json', JSON.stringify(options.cryptoPosture, null, 2), '```']),
+    );
+  }
+
+  const verifyCmdParts = [
+    'send-client receipt-verify receipt-bundle.json',
+    `--profile ${report.profile}`,
+    ...(bundle.doc_sha256 ? [`--doc-sha256 ${bundle.doc_sha256}`] : []),
+    '--require-all-layers',
+  ];
+
+  sections.push(
+    '',
+    `## ${options.cryptoPosture && Object.keys(options.cryptoPosture).length > 0 ? '4' : '3'}. オフライン再検証手順`,
+    '',
+    '本証明書は `sorane.delivery.receipt_bundle.v1` JSON バンドルから決定的に生成されています。第三者監査時は JSON バンドルの SHA-256 一致を確認のうえ、以下のコマンドでオフライン再検証できます。',
+    '',
+    '```sh',
+    verifyCmdParts.join(' \\\n  '),
+    '```',
+    '',
+    'PDF/A-2b 形式での長期保存用出力（`soraneMark` / `sorane-typeset` 連携）:',
+    '',
+    '```sh',
+    'sorane-typeset --auto-fonts --page-size A4 --pdf-standard pdf-a2b -o receipt-certificate.pdf receipt-certificate.md',
+    '```',
+    '',
+  );
+
+  return sections.join('\n');
+}
+

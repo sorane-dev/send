@@ -1145,6 +1145,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
         occurrences: [
           { location: 'protocol/cose-envelope.ts', symbol: 'sha256Hex' },
           { location: 'protocol/delivery-client.ts', symbol: 'SHA-256' },
+          { location: 'protocol/receipt-bundle.ts', symbol: 'computeReceiptBundleSha256' },
           { location: 'worker/s3-presign.ts', symbol: 'sha256Hex' },
           { location: 'worker/vc-verifier.ts', symbol: 'sd_hash' },
           { location: 'worker/index.ts', symbol: 'SHA-256' },

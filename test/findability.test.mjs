@@ -146,3 +146,90 @@ test('PWA account creation, manifest signing, seal, and open flow', async () => 
   assert.equal(opened.senderDid, aliceDid);
   assert.equal(opened.payload.body, 'こんにちは');
 });
+
+test('organization .well-known/sorane-send.json & static WebFinger bundle export and verified resolution (ML-DSA-65 + ES256)', async () => {
+  const {
+    buildSignedWellKnownDescriptor,
+    buildStaticWebFingerDocument,
+    exportWellKnownSiteBundle,
+    resolveOrganizationWellKnown,
+    selectDepartmentEndpoint,
+  } = await import('../protocol/findability.js');
+  const { generateSigningKeyPair, keyHashFromDid } = await import('../protocol/delivery-envelope.js');
+
+  const orgKey = await generateSigningKeyPair('ML-DSA-65');
+  const deptKey = await generateSigningKeyPair('ML-DSA-65');
+  const deptKh = await keyHashFromDid(deptKey.did);
+
+  const siteBundle = await exportWellKnownSiteBundle({
+    domain: 'org-b.example.jp',
+    acct: 'intake@org-b.example.jp',
+    signingPrivateJwk: orgKey.privateJwk,
+    signingPublicJwk: orgKey.publicJwk,
+    relays: [{ priority: 1, url: 'https://relay.org-b.example.jp/api/delivery/v1', provider: 'cloudflare' }],
+    departments: [
+      {
+        department: 'intake',
+        display_name: '総務受付',
+        key_hash: deptKh,
+        did: deptKey.did,
+        relays: [{ priority: 1, url: 'https://intake.org-b.example.jp/api/delivery/v1', provider: 'custom' }],
+      },
+    ],
+  });
+
+  assert.ok(siteBundle.files['.well-known/sorane-send.json']);
+  assert.ok(siteBundle.files['.well-known/webfinger']);
+  assert.equal(siteBundle.webfinger.subject, 'acct:intake@org-b.example.jp');
+  assert.equal(siteBundle.webfinger.links?.[0]?.href, 'https://org-b.example.jp/.well-known/sorane-send.json');
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/.well-known/webfinger')) {
+      return new Response(siteBundle.files['.well-known/webfinger'], {
+        status: 200,
+        headers: { 'content-type': 'application/jrd+json' },
+      });
+    }
+    if (String(url).includes('/.well-known/sorane-send.json')) {
+      return new Response(siteBundle.files['.well-known/sorane-send.json'], {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  // WebFinger resolves directly to the signed well-known descriptor
+  const wfResolved = await resolveWebFingerAcct('intake@org-b.example.jp', mockFetch);
+  assert.equal(wfResolved.subject, 'acct:intake@org-b.example.jp');
+  assert.equal(wfResolved.descriptor.did, orgKey.did);
+
+  // Full COSE-Sign1 verification succeeds via resolveOrganizationWellKnown
+  const org = await resolveOrganizationWellKnown('org-b.example.jp', { fetchImpl: mockFetch });
+  assert.equal(org.did, orgKey.did);
+  assert.equal(org.departments.length, 1);
+
+  const rootTarget = selectDepartmentEndpoint(org);
+  assert.equal(rootTarget.keyHash, org.keyHash);
+  assert.equal(rootTarget.relays[0].url, 'https://relay.org-b.example.jp/api/delivery/v1');
+
+  const deptTarget = selectDepartmentEndpoint(org, 'intake');
+  assert.equal(deptTarget.keyHash, deptKh);
+  assert.equal(deptTarget.displayName, '総務受付');
+  assert.equal(deptTarget.relays[0].url, 'https://intake.org-b.example.jp/api/delivery/v1');
+
+  assert.throws(() => selectDepartmentEndpoint(org, 'nonexistent'), /Department not found/);
+  assert.throws(() => buildStaticWebFingerDocument({ domain: 'bad/domain' }), /Invalid domain/);
+
+  // Also test default acct + ES256 descriptor without departments
+  const esKey = await generateSigningKeyPair('ES256');
+  const esDesc = await buildSignedWellKnownDescriptor({
+    signingPrivateJwk: esKey.privateJwk,
+    signingPublicJwk: esKey.publicJwk,
+    relays: [{ priority: 1, url: 'https://relay.example.org', provider: 'custom' }],
+  });
+  assert.equal(esDesc.schema, 'sorane.delivery.wellknown.v1');
+  const defaultWf = buildStaticWebFingerDocument({ domain: 'https://Example.ORG/' });
+  assert.equal(defaultWf.subject, 'acct:send@example.org');
+});
+

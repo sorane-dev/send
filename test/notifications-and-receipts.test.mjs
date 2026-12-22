@@ -27,9 +27,12 @@ import {
 } from '../protocol/delivery-receipt.js';
 import {
   RECEIPT_BUNDLE_SCHEMA_V1,
+  RECEIPT_CERTIFICATE_SCHEMA_V1,
   buildReceiptEvidenceBundle,
   buildRecipientReceiptSubject,
+  computeReceiptBundleSha256,
   didJwkAlgLabel,
+  renderReceiptEvidenceMarkdown,
   resolveReceiptVerifyPolicy,
   verifyReceiptEvidenceBundle,
   verifyReceiptLayer,
@@ -640,5 +643,87 @@ test('receipt-bundle offline verifier validates 3-layer PQC receipts, TSA timest
   });
   assert.equal((await verifyReceiptEvidenceBundle(esBundle, { profileName: 'gov-pqc-2027' })).allThreeLayersVerified, false);
   assert.equal((await verifyReceiptEvidenceBundle(esBundle, { profileName: 'compat-default' })).allThreeLayersVerified, true);
+
+  // Markdown certificate generation across PASS, partial WARNING, FAIL CAUTION, and cryptoPosture
+  const bundleSha = await computeReceiptBundleSha256(bundle);
+  assert.match(bundleSha, /^[0-9a-f]{64}$/);
+  const mdPass = renderReceiptEvidenceMarkdown({
+    bundle,
+    report: ok,
+    bundleSha256: bundleSha,
+    title: '組織間 PQC 送達証明書',
+    organization: 'Org A | 情報政策課',
+    cryptoPosture: { profile: 'gov-pqc-2027', pqc_enforced: true, nested: { skip: true } },
+    generatedAtIso: '2026-12-22T10:05:00Z',
+  });
+  assert.match(mdPass, new RegExp(`schema: "${RECEIPT_CERTIFICATE_SCHEMA_V1}"`));
+  assert.match(mdPass, /3層すべて検証済み（PASS）/);
+  assert.match(mdPass, /Org A \\\| 情報政策課/);
+  assert.match(mdPass, /## 3\. 暗号ポスチャ監査スナップショット/);
+  assert.match(mdPass, /## 4\. オフライン再検証手順/);
+  assert.match(mdPass, /sorane-typeset --auto-fonts --page-size A4 --pdf-standard pdf-a2b/);
+
+  const mdPartial = renderReceiptEvidenceMarkdown({
+    bundle: l1Only,
+    report: partialReport,
+    cryptoPosture: { nestedOnly: { a: 1 } },
+  });
+  assert.match(mdPartial, /> \[!WARNING\]/);
+  assert.match(mdPartial, /```json/);
+
+  const mdFail = renderReceiptEvidenceMarkdown({
+    bundle,
+    report: badDoc,
+  });
+  assert.match(mdFail, /> \[!CAUTION\]/);
+  assert.match(mdFail, /## 3\. オフライン再検証手順/);
+
+  // Test scripts/receipt-certificate.mjs CLI helpers & mocked sorane-typeset PDF export
+  const { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { generateReceiptCertificate, parseArgs } = await import('../scripts/receipt-certificate.mjs');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'sorane-cert-test-'));
+  try {
+    const bundlePath = join(tmp, 'bundle.json');
+    const posturePath = join(tmp, 'posture.json');
+    const outMd = join(tmp, 'cert.md');
+    const outPdf = join(tmp, 'cert.pdf');
+    const fakeTypeset = join(tmp, 'fake-sorane-typeset.sh');
+    writeFileSync(bundlePath, JSON.stringify(bundle, null, 2));
+    writeFileSync(posturePath, JSON.stringify({ profile: 'gov-pqc-2027', pqc_only: true }));
+    writeFileSync(
+      fakeTypeset,
+      '#!/bin/sh\nout=""\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n  shift\ndone\nprintf "%%PDF-1.7 mock" > "$out"\n',
+    );
+    chmodSync(fakeTypeset, 0o755);
+
+    const parsed = parseArgs([
+      '--bundle', bundlePath,
+      '--posture', posturePath,
+      '--profile', 'gov-pqc-2027',
+      '--tsa-did', tsaKey.did,
+      '--org', 'Org A',
+      '--out-md', outMd,
+      '--out-pdf', outPdf,
+      '--pdf-standard', 'pdf-a2b',
+      '--typeset-bin', fakeTypeset,
+      '--require-all-layers',
+    ]);
+    const res = await generateReceiptCertificate(parsed);
+    assert.equal(res.report.allThreeLayersVerified, true);
+    assert.match(readFileSync(outMd, 'utf8'), /3層すべて検証済み（PASS）/);
+    assert.match(readFileSync(outPdf, 'utf8'), /^%PDF-1\.7 mock/);
+
+    assert.throws(() => parseArgs(['--bundle', bundlePath, '--out-pdf', outPdf, '--pdf-standard', 'invalid']));
+    await assert.rejects(
+      () => generateReceiptCertificate({ ...parsed, outMd: '', typesetBin: '/nonexistent/sorane-typeset' }),
+      /sorane-typeset binary not found/,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
+
 

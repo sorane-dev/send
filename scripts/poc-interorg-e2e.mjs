@@ -432,6 +432,74 @@ export async function runInterorgPocE2e(options = {}) {
     assert.ok(auditA.pqcEvents > 0 && auditA.classicalRatio === 0);
     assert.ok(auditB.pqcEvents > 0 && auditB.classicalRatio === 0);
 
+    // =========================================================================
+    // Scenario 4: soraneSites .well-known export (Rust -> TS) & Markdown certificate
+    // =========================================================================
+    const siteDir = join(workDir, 'org-b-site');
+    const wkExport = await runCliJson(clientBin, [
+      'well-known-init', bobKey, orgB.relayBase,
+      '--domain', 'org-b.example.jp',
+      '--acct', 'intake@org-b.example.jp',
+      '--department', `intake:${bob.key_hash}:総務受付`,
+      '--site-dir', siteDir,
+    ]);
+    assert.equal(wkExport.written.length, 2);
+    const { resolveOrganizationWellKnown, selectDepartmentEndpoint } = await import('../protocol/findability.js');
+    const wkJson = await readFile(join(siteDir, '.well-known/sorane-send.json'), 'utf8');
+    const wfJson = await readFile(join(siteDir, '.well-known/webfinger'), 'utf8');
+    const resolvedOrg = await resolveOrganizationWellKnown('org-b.example.jp', {
+      allowInsecureLocalhost: true,
+      fetchImpl: async () => new Response(wkJson, { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const resolvedDept = selectDepartmentEndpoint(resolvedOrg, 'intake');
+    assert.equal(resolvedDept.keyHash, bob.key_hash);
+    assert.equal(JSON.parse(wfJson).subject, 'acct:intake@org-b.example.jp');
+
+    const posturePath = join(workDir, 'org-b-posture.json');
+    await writeFile(posturePath, JSON.stringify({
+      profile: postureB.profile,
+      pqc_events: auditB.pqcEvents,
+      classical_ratio: auditB.classicalRatio,
+    }));
+    const rustCertMd = join(workDir, 'receipt-cert-rust.md');
+    const rustCertRes = await runCliJson(clientBin, [
+      'receipt-report', tsBundlePath,
+      '--posture', posturePath,
+      '--profile', 'gov-pqc-2027',
+      '--relay-issuer', orgB.issuer,
+      '--recipient-did', bob.did,
+      '--doc-sha256', expectedSha256,
+      '--tsa-did', tsa.did,
+      '--org', 'Org A -> Org B PoC',
+      '--out-md', rustCertMd,
+      '--require-timestamp',
+      '--require-all-layers',
+    ]);
+    assert.equal(rustCertRes.all_three_layers_verified, true);
+    const rustCertText = await readFile(rustCertMd, 'utf8');
+    assert.match(rustCertText, /schema: "sorane\.delivery\.receipt_certificate\.v1"/);
+    assert.match(rustCertText, /3層すべて検証済み（PASS）/);
+
+    const { generateReceiptCertificate } = await import('./receipt-certificate.mjs');
+    const nodeCertMd = join(workDir, 'receipt-cert-node.md');
+    const nodeCert = await generateReceiptCertificate({
+      bundlePath: tsBundlePath,
+      posturePath,
+      profile: 'gov-pqc-2027',
+      relayIssuer: orgB.issuer,
+      recipientDid: bob.did,
+      docSha256: expectedSha256,
+      tsaDid: tsa.did,
+      organization: 'Org A -> Org B PoC',
+      outMd: nodeCertMd,
+      outPdf: '',
+      pdfStandard: 'pdf-a2b',
+      typesetBin: process.env.SORANE_TYPESET_BIN || 'sorane-typeset',
+      requireAllLayers: true,
+    });
+    assert.equal(nodeCert.report.allThreeLayersVerified, true);
+    assert.match(nodeCert.markdown, /3層すべて検証済み（PASS）/);
+
     const summary = {
       passed: true,
       profile: 'gov-pqc-2027',
@@ -454,6 +522,12 @@ export async function runInterorgPocE2e(options = {}) {
           org_a_rust: { pqc_events: auditA.pqcEvents, classical_ratio: auditA.classicalRatio },
           org_b_node: { pqc_events: auditB.pqcEvents, classical_ratio: auditB.classicalRatio },
         },
+        well_known_and_certificate: {
+          org_domain: 'org-b.example.jp',
+          department_resolved: resolvedDept.department,
+          rust_certificate_sha256: rustCertRes.bundle_sha256,
+          node_certificate_sha256: nodeCert.bundleSha256,
+        },
       },
     };
 
@@ -461,6 +535,7 @@ export async function runInterorgPocE2e(options = {}) {
       await mkdir(outDir, { recursive: true });
       await writeFile(join(outDir, 'poc-summary.json'), JSON.stringify(summary, null, 2));
       await writeFile(join(outDir, 'receipt-bundle-timestamped.json'), JSON.stringify(bundle, null, 2));
+      await writeFile(join(outDir, 'receipt-certificate.md'), nodeCert.markdown);
       await writeFile(join(outDir, 'org-a-crypto-posture.json'), JSON.stringify(postureA, null, 2));
       await writeFile(join(outDir, 'org-b-crypto-posture.json'), JSON.stringify(postureB, null, 2));
     }
