@@ -62,9 +62,9 @@ struct SignedPart {
 }
 
 impl SendClient {
-    async fn storage_request<T: DeserializeOwned>(
+    async fn storage_request<T: DeserializeOwned, S: CoseSigner + ?Sized>(
         &self,
-        signer: &Es256SigningKeyPair,
+        signer: &S,
         method: Method,
         path: &str,
         body: Option<&Value>,
@@ -188,83 +188,129 @@ impl SendClient {
         if let Some(id) = storage_id {
             input["storage_id"] = json!(id);
         }
-        let reservation: UploadReservation = self
+        let initiate_res: Result<UploadReservation, ClientError> = self
             .storage_request(
                 &sender.signing,
                 Method::POST,
                 "blobs/multipart/initiate",
                 Some(&input),
             )
-            .await?;
-        let upload_id = &reservation.upload_id;
-        let mut grant = reservation.part_grant;
+            .await;
 
-        let transfer = async {
-            let mut encryptor = ChunkEncryptor::new(&doc_id, chunk_size);
-            let mut completed = Vec::new();
-            let mut plain = vec![0; size.min(chunk_size) as usize];
-            let mut remaining = size;
-            for part in 1..=count {
-                let len = remaining.min(chunk_size) as usize;
-                source.read_exact(&mut plain[..len])?;
-                remaining -= len as u64;
-                let ciphertext = encryptor.encrypt_chunk(&plain[..len], part == count)?;
-                let checksum = Base64::encode_string(&Sha256::digest(&ciphertext));
-                let sign_body = json!({
-                    "blob_id": blob_id, "upload_id": upload_id, "part_number": part,
-                    "part_size_bytes": ciphertext.len(), "sha256_base64": checksum,
-                });
-                let etag = self
-                    .put_part(&sender.signing, storage, &sign_body, ciphertext, &mut grant)
-                    .await?;
-                completed.push(json!({"part_number": part, "etag": etag}));
-            }
-            if source.read(&mut [0])? != 0 {
-                return Err(ClientError::Malformed("attachment size changed".into()));
-            }
-            let mut reference = encryptor.finish(filename.into(), mime_type.into());
-            reference.cipher_sha256 = Some(reference.blob_id.0);
-            reference.blob_id = blob_id.parse()?;
-            let completion =
-                json!({"blob_id": blob_id, "upload_id": upload_id, "parts": completed});
-            for attempt in 0..3 {
-                let result = self
-                    .storage_request::<Value>(
-                        &sender.signing,
-                        Method::POST,
-                        "blobs/multipart/complete",
-                        Some(&completion),
-                    )
-                    .await;
-                match result {
-                    Ok(_) => break,
-                    Err(ClientError::RelayStatus { status: 502, .. } | ClientError::Http(_))
-                        if attempt < 2 =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+        let reference = match initiate_res {
+            Ok(reservation) => {
+                let upload_id = &reservation.upload_id;
+                let mut grant = reservation.part_grant;
+                let transfer = async {
+                    let mut encryptor = ChunkEncryptor::new(&doc_id, chunk_size);
+                    let mut completed = Vec::new();
+                    let mut plain = vec![0; size.min(chunk_size) as usize];
+                    let mut remaining = size;
+                    for part in 1..=count {
+                        let len = remaining.min(chunk_size) as usize;
+                        source.read_exact(&mut plain[..len])?;
+                        remaining -= len as u64;
+                        let ciphertext = encryptor.encrypt_chunk(&plain[..len], part == count)?;
+                        let checksum = Base64::encode_string(&Sha256::digest(&ciphertext));
+                        let sign_body = json!({
+                            "blob_id": blob_id, "upload_id": upload_id, "part_number": part,
+                            "part_size_bytes": ciphertext.len(), "sha256_base64": checksum,
+                        });
+                        let etag = self
+                            .put_part(&sender.signing, storage, &sign_body, ciphertext, &mut grant)
+                            .await?;
+                        completed.push(json!({"part_number": part, "etag": etag}));
                     }
-                    Err(error) => return Err(error),
+                    if source.read(&mut [0])? != 0 {
+                        return Err(ClientError::Malformed("attachment size changed".into()));
+                    }
+                    let mut reference = encryptor.finish(filename.into(), mime_type.into());
+                    reference.cipher_sha256 = Some(reference.blob_id.0);
+                    reference.blob_id = blob_id.parse()?;
+                    let completion =
+                        json!({"blob_id": blob_id, "upload_id": upload_id, "parts": completed});
+                    for attempt in 0..3 {
+                        let result = self
+                            .storage_request::<Value, _>(
+                                &sender.signing,
+                                Method::POST,
+                                "blobs/multipart/complete",
+                                Some(&completion),
+                            )
+                            .await;
+                        match result {
+                            Ok(_) => break,
+                            Err(
+                                ClientError::RelayStatus { status: 502, .. } | ClientError::Http(_),
+                            ) if attempt < 2 => {
+                                tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(reference)
+                }
+                .await;
+
+                match transfer {
+                    Ok(reference) => reference,
+                    Err(error) => {
+                        let abort_body = json!({"blob_id": blob_id, "upload_id": upload_id});
+                        let _ = self
+                            .storage_request::<Value, _>(
+                                &sender.signing,
+                                Method::POST,
+                                "blobs/multipart/abort",
+                                Some(&abort_body),
+                            )
+                            .await;
+                        return Err(error);
+                    }
                 }
             }
-            Ok(reference)
-        }
-        .await;
-
-        let reference = match transfer {
-            Ok(reference) => reference,
-            Err(error) => {
-                let abort_body = json!({"blob_id": blob_id, "upload_id": upload_id});
-                let _ = self
-                    .storage_request::<Value>(
-                        &sender.signing,
-                        Method::POST,
-                        "blobs/multipart/abort",
-                        Some(&abort_body),
-                    )
-                    .await;
-                return Err(error);
+            // Fall back to direct encrypted PUT /blobs/{sha256} when relay has no S3 multipart
+            // configured (e.g. local SQLite relay or Cloudflare Workers R2 direct storage).
+            Err(ClientError::RelayStatus {
+                status: 404 | 501, ..
+            }) if storage_id.is_none() && size <= 25 * 1024 * 1024 => {
+                let mut encryptor = ChunkEncryptor::new(&doc_id, chunk_size);
+                let mut ciphertext_all = Vec::with_capacity((size + count * 16) as usize);
+                let mut plain = vec![0; size.min(chunk_size) as usize];
+                let mut remaining = size;
+                for part in 1..=count {
+                    let len = remaining.min(chunk_size) as usize;
+                    source.read_exact(&mut plain[..len])?;
+                    remaining -= len as u64;
+                    let chunk = encryptor.encrypt_chunk(&plain[..len], part == count)?;
+                    ciphertext_all.extend_from_slice(&chunk);
+                }
+                if source.read(&mut [0])? != 0 {
+                    return Err(ClientError::Malformed("attachment size changed".into()));
+                }
+                let reference = encryptor.finish(filename.into(), mime_type.into());
+                let put_url = format!("{}/blobs/{}", self.relay_base, reference.blob_id);
+                let headers = self.auth_headers(&sender.signing).await?;
+                let resp = self
+                    .http
+                    .put(&put_url)
+                    .headers(headers)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header("x-delivery-recipients", recipient.to_string())
+                    .body(ciphertext_all)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(ClientError::RelayStatus {
+                        status: status.as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                reference
             }
+            Err(error) => return Err(error),
         };
+        let plain_sha256_hex = reference.plain_sha256.0.to_hex();
         let payload = DeliveryPayload {
             kind: "document".into(),
             filename: Some(filename.into()),
@@ -309,13 +355,14 @@ impl SendClient {
             .transpose()?;
         Ok(SendResult {
             envelope_id,
+            doc_sha256: Some(plain_sha256_hex),
             submission_receipt,
         })
     }
 
-    async fn put_part(
+    async fn put_part<S: CoseSigner + ?Sized>(
         &self,
-        sender: &Es256SigningKeyPair,
+        sender: &S,
         storage: &reqwest::Client,
         sign_body: &Value,
         ciphertext: Vec<u8>,
@@ -639,7 +686,7 @@ mod tests {
         let opened = open_delivery_envelope(
             &envelope,
             &[&recipient.encryption],
-            &recipient.signing.did,
+            recipient.signing.did(),
             None,
             now_sec(),
         )

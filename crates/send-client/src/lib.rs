@@ -8,6 +8,7 @@ pub use storage::{FileUpload, StorageBucket, StorageBucketRegistration, StorageB
 use base64ct::{Base64UrlUnpadded, Encoding};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use send_crypto::agility::AgilityPolicy;
 use send_crypto::chunked::{ChunkCryptoError, ChunkDecryptor, ChunkEncryptor};
 use send_crypto::cose::{
     CoseError, CoseSigner, DelegatedSigner, EncryptionPrivateKey, Es256SigningKeyPair,
@@ -21,14 +22,17 @@ use send_crypto::mdoc::{
     Oid4vpVerifierSession, StatutoryBasis, VerifiedMdocDocument, validate_dcql_policy,
     verify_oid4vp_request_jwt,
 };
-use send_crypto::receipt::issue_receipt_credential;
+use send_crypto::receipt::{
+    PqcTimestampEvidence, issue_receipt_credential, verify_receipt_credential_with_policy,
+    verify_receipt_timestamp_evidence,
+};
 use send_crypto::vault::{EncryptedVaultEnvelope, decrypt_vault_bytes, encrypt_vault_bytes};
 use send_relay_core::ssrf::{is_forbidden_hostname, is_forbidden_ip, validate_notification_url};
 use send_types::{
     AgentDelegationCredential, AliasBindingRecord, BlobHostingMode, BlobRef, DelegationScope,
     DeliveryBody, DeliveryPayload, DeliveryReceiptCredential, DidJwk, EndpointManifest, EnvelopeId,
-    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, ReceiptLevel,
-    RelayEndpoint, SendUri, SignedContactCard, TrustLevel, WebFingerResponse,
+    KeyHash, KeySuccessionCert, ManifestEncryptionKey, MatrixEndpointBinding, PublicJwk,
+    ReceiptLevel, RelayEndpoint, SendUri, SignedContactCard, TrustLevel, WebFingerResponse,
     WellKnownSendDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -269,15 +273,37 @@ pub struct PullPolicy {
     pub min_trust_level: TrustLevel,
 }
 
+fn deserialize_signing_key_pair<'de, D>(deserializer: D) -> Result<SigningKeyPair, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum CompatSigningKey {
+        Tagged(SigningKeyPair),
+        LegacyEs256(Es256SigningKeyPair),
+    }
+    match CompatSigningKey::deserialize(deserializer)? {
+        CompatSigningKey::Tagged(kp) => Ok(kp),
+        CompatSigningKey::LegacyEs256(es) => Ok(SigningKeyPair::Es256(es)),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct IdentityBundle {
-    pub signing: Es256SigningKeyPair,
+    #[serde(deserialize_with = "deserialize_signing_key_pair")]
+    pub signing: SigningKeyPair,
     pub encryption: EncryptionPrivateKey,
 }
 
 impl IdentityBundle {
+    /// Generates a post-quantum identity bundle (`ML-DSA-65` signing + `X-Wing` hybrid KEM).
     pub fn generate() -> Result<Self, ClientError> {
-        let signing = Es256SigningKeyPair::generate()?;
+        Self::generate_ml_dsa_65()
+    }
+
+    pub fn generate_ml_dsa_65() -> Result<Self, ClientError> {
+        let signing = SigningKeyPair::generate_ml_dsa_65()?;
         let encryption = EncryptionPrivateKey::generate_xwing("#enc-1");
         Ok(Self {
             signing,
@@ -285,8 +311,49 @@ impl IdentityBundle {
         })
     }
 
+    pub fn generate_ml_dsa_87() -> Result<Self, ClientError> {
+        let signing = SigningKeyPair::generate_ml_dsa_87()?;
+        let encryption = EncryptionPrivateKey::generate_xwing("#enc-1");
+        Ok(Self {
+            signing,
+            encryption,
+        })
+    }
+
+    pub fn generate_es256() -> Result<Self, ClientError> {
+        let signing = SigningKeyPair::generate_es256()?;
+        let encryption = EncryptionPrivateKey::generate_xwing("#enc-1");
+        Ok(Self {
+            signing,
+            encryption,
+        })
+    }
+
+    pub fn generate_with_alg(alg: &str) -> Result<Self, ClientError> {
+        match alg.trim().to_ascii_lowercase().as_str() {
+            "ml-dsa-65" | "mldsa65" => Self::generate_ml_dsa_65(),
+            "ml-dsa-87" | "mldsa87" => Self::generate_ml_dsa_87(),
+            "es256" => Self::generate_es256(),
+            other => Err(ClientError::Malformed(format!(
+                "unsupported signing algorithm '{other}' (expected ml-dsa-65, ml-dsa-87, or es256)"
+            ))),
+        }
+    }
+
+    pub fn did(&self) -> &DidJwk {
+        self.signing.did()
+    }
+
+    pub fn public_jwk(&self) -> &PublicJwk {
+        self.signing.public_jwk()
+    }
+
+    pub fn signing_alg(&self) -> &'static str {
+        self.signing.alg_name()
+    }
+
     pub fn key_hash(&self) -> Result<KeyHash, ClientError> {
-        Ok(key_hash_from_did(&self.signing.did)?)
+        Ok(key_hash_from_did(self.did())?)
     }
 
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), ClientError> {
@@ -323,10 +390,273 @@ impl IdentityBundle {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendResult {
     pub envelope_id: EnvelopeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_receipt: Option<DeliveryReceiptCredential>,
+}
+
+/// Self-contained 3-layer eDelivery receipt evidence bundle for offline audit verification.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReceiptEvidenceBundle {
+    pub schema: String,
+    pub envelope_id: EnvelopeId,
+    pub relay_base: String,
+    pub relay_issuer_did: DidJwk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_did: Option<DidJwk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_did: Option<DidJwk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub collected_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_receipt: Option<DeliveryReceiptCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_receipt: Option<DeliveryReceiptCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_receipt: Option<DeliveryReceiptCredential>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReceiptLayerVerification {
+    pub layer: String,
+    pub present: bool,
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_sha256: Option<String>,
+    pub timestamp_present: bool,
+    pub timestamp_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_gen_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReceiptVerificationReport {
+    pub valid: bool,
+    pub all_three_layers_verified: bool,
+    pub envelope_id: EnvelopeId,
+    pub profile: String,
+    pub relay_issuer_did: DidJwk,
+    pub submission: ReceiptLayerVerification,
+    pub delivery: ReceiptLayerVerification,
+    pub recipient: ReceiptLayerVerification,
+}
+
+fn did_jwk_alg_label(did: &DidJwk) -> Option<String> {
+    match did.decode_public_jwk().ok()? {
+        PublicJwk::Ec { crv, .. } if crv == "P-256" => Some("ES256".into()),
+        PublicJwk::Akp { alg, .. } => Some(alg),
+        _ => None,
+    }
+}
+
+pub fn resolve_agility_profile(name: Option<&str>) -> Result<(String, AgilityPolicy), ClientError> {
+    let label = name.unwrap_or("gov-pqc-2027").trim();
+    let policy = AgilityPolicy::parse(label).map_err(|e| ClientError::Malformed(e.to_string()))?;
+    Ok((label.into(), policy))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_one_receipt_layer(
+    layer: &str,
+    expected_vc_type: &str,
+    vc_opt: Option<&DeliveryReceiptCredential>,
+    expected_envelope_id: &EnvelopeId,
+    expected_issuer: Option<&DidJwk>,
+    expected_doc_sha256: Option<&str>,
+    policy: &AgilityPolicy,
+    expected_tsa_did: Option<&DidJwk>,
+    require_timestamp: bool,
+) -> ReceiptLayerVerification {
+    let Some(vc) = vc_opt else {
+        return ReceiptLayerVerification {
+            layer: layer.into(),
+            present: false,
+            verified: false,
+            issuer: None,
+            alg: None,
+            valid_from: None,
+            receipt_level: None,
+            doc_sha256: None,
+            timestamp_present: false,
+            timestamp_verified: false,
+            timestamp_gen_time: None,
+            error: Some("missing_receipt".into()),
+        };
+    };
+    let alg = did_jwk_alg_label(&vc.issuer);
+    let receipt_level = vc
+        .credential_subject
+        .get("receipt_level")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let doc_sha256 = vc
+        .credential_subject
+        .get("doc_sha256")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let has_ts = vc
+        .evidence
+        .as_ref()
+        .and_then(|e| e.get("pqc_timestamp"))
+        .is_some();
+
+    let mut error: Option<String> = None;
+    if vc.vc_type.get(1).map(String::as_str) != Some(expected_vc_type) {
+        error = Some(format!(
+            "unexpected_vc_type: expected {expected_vc_type}, got {:?}",
+            vc.vc_type.get(1)
+        ));
+    } else if vc
+        .credential_subject
+        .get("envelope_id")
+        .and_then(|v| v.as_str())
+        != Some(expected_envelope_id.0.to_hex().as_str())
+    {
+        error = Some("envelope_id_mismatch".into());
+    } else if let Err(e) =
+        verify_receipt_credential_with_policy(vc, expected_issuer, Some(policy), true)
+    {
+        error = Some(format!("receipt_verification_failed: {e}"));
+    } else if let Some(exp_doc) = expected_doc_sha256
+        && doc_sha256.as_deref() != Some(exp_doc)
+    {
+        error = Some(format!(
+            "doc_sha256_mismatch: expected {exp_doc}, got {:?}",
+            doc_sha256
+        ));
+    }
+
+    let mut ts_verified = false;
+    let mut ts_gen_time: Option<String> = None;
+    if error.is_none() && has_ts {
+        match verify_receipt_timestamp_evidence(vc, expected_tsa_did, expected_issuer, Some(policy))
+        {
+            Ok(()) => {
+                ts_verified = true;
+                ts_gen_time = vc
+                    .evidence
+                    .as_ref()
+                    .and_then(|e| e.get("pqc_timestamp"))
+                    .and_then(|v| serde_json::from_value::<PqcTimestampEvidence>(v.clone()).ok())
+                    .map(|ts| ts.gen_time);
+            }
+            Err(e) => {
+                error = Some(format!("timestamp_verification_failed: {e}"));
+            }
+        }
+    } else if error.is_none() && require_timestamp && !has_ts {
+        error = Some("missing_pqc_timestamp".into());
+    }
+
+    ReceiptLayerVerification {
+        layer: layer.into(),
+        present: true,
+        verified: error.is_none(),
+        issuer: Some(vc.issuer.as_str().into()),
+        alg,
+        valid_from: Some(vc.valid_from.clone()),
+        receipt_level,
+        doc_sha256,
+        timestamp_present: has_ts,
+        timestamp_verified: ts_verified,
+        timestamp_gen_time: ts_gen_time,
+        error,
+    }
+}
+
+/// Verifies a 3-layer `ReceiptEvidenceBundle` offline against a pinned relay issuer DID,
+/// optional recipient DID, optional expected plaintext `doc_sha256`, DS-5x1 agility profile,
+/// and optional pinned PQC TSA DID.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_receipt_evidence_bundle(
+    bundle: &ReceiptEvidenceBundle,
+    pinned_relay_issuer: Option<&DidJwk>,
+    expected_recipient_did: Option<&DidJwk>,
+    expected_doc_sha256: Option<&str>,
+    profile_name: Option<&str>,
+    expected_tsa_did: Option<&DidJwk>,
+    require_timestamp: bool,
+) -> Result<ReceiptVerificationReport, ClientError> {
+    if bundle.schema != "sorane.delivery.receipt_bundle.v1" {
+        return Err(ClientError::Malformed(format!(
+            "unsupported receipt bundle schema: {}",
+            bundle.schema
+        )));
+    }
+    let effective_profile = profile_name.or(bundle.profile.as_deref());
+    let (resolved_profile, policy) = resolve_agility_profile(effective_profile)?;
+    let relay_issuer = pinned_relay_issuer.unwrap_or(&bundle.relay_issuer_did);
+    let recipient_did = expected_recipient_did.or(bundle.recipient_did.as_ref());
+    let doc_sha256 = expected_doc_sha256.or(bundle.doc_sha256.as_deref());
+
+    let submission = verify_one_receipt_layer(
+        "L1:SubmissionReceiptCredential",
+        "SubmissionReceiptCredential",
+        bundle.submission_receipt.as_ref(),
+        &bundle.envelope_id,
+        Some(relay_issuer),
+        None,
+        &policy,
+        expected_tsa_did,
+        require_timestamp,
+    );
+    let delivery = verify_one_receipt_layer(
+        "L2:RelayDeliveryReceiptCredential",
+        "RelayDeliveryReceiptCredential",
+        bundle.delivery_receipt.as_ref(),
+        &bundle.envelope_id,
+        Some(relay_issuer),
+        None,
+        &policy,
+        expected_tsa_did,
+        require_timestamp,
+    );
+    let recipient = verify_one_receipt_layer(
+        "L3:RecipientReceiptCredential",
+        "RecipientReceiptCredential",
+        bundle.recipient_receipt.as_ref(),
+        &bundle.envelope_id,
+        recipient_did,
+        doc_sha256,
+        &policy,
+        expected_tsa_did,
+        require_timestamp,
+    );
+
+    let all_three_layers_verified = submission.verified && delivery.verified && recipient.verified;
+    let present_layers_valid = (!submission.present || submission.verified)
+        && (!delivery.present || delivery.verified)
+        && (!recipient.present || recipient.verified);
+    let valid =
+        (submission.present || delivery.present || recipient.present) && present_layers_valid;
+
+    Ok(ReceiptVerificationReport {
+        valid,
+        all_three_layers_verified,
+        envelope_id: bundle.envelope_id,
+        profile: resolved_profile,
+        relay_issuer_did: relay_issuer.clone(),
+        submission,
+        delivery,
+        recipient,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -402,8 +732,8 @@ impl SendClient {
         }
     }
 
-    async fn auth_headers(&self, kp: &Es256SigningKeyPair) -> Result<HeaderMap, ClientError> {
-        let bucket = key_hash_from_did(&kp.did)?;
+    async fn auth_headers<S: CoseSigner + ?Sized>(&self, kp: &S) -> Result<HeaderMap, ClientError> {
+        let bucket = key_hash_from_did(kp.did())?;
         let url = format!("{}/challenge?recipient_bucket={bucket}", self.relay_base);
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
@@ -421,14 +751,14 @@ impl SendClient {
         let sig = sign_cose_sign1(
             payload.as_bytes(),
             kp,
-            &format!("{}#root", kp.did),
+            &format!("{}#root", kp.did()),
             &[],
             vec![],
         )?;
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static("x-delivery-did"),
-            HeaderValue::from_str(kp.did.as_str())
+            HeaderValue::from_str(kp.did().as_str())
                 .map_err(|e| ClientError::Malformed(e.to_string()))?,
         );
         headers.insert(
@@ -453,7 +783,7 @@ impl SendClient {
         let manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: id.signing.did.clone(),
+                subject_did: id.did().clone(),
                 seq,
                 updated_at: now,
                 expires_at: now + 86_400 * 30,
@@ -798,6 +1128,7 @@ impl SendClient {
                             .transpose()?;
                         return Ok(SendResult {
                             envelope_id: eid,
+                            doc_sha256: None,
                             submission_receipt,
                         });
                     }
@@ -857,7 +1188,7 @@ impl SendClient {
                 let opened = open_delivery_envelope(
                     &cose_bytes,
                     &[&recipient.encryption],
-                    &recipient.signing.did,
+                    recipient.did(),
                     None,
                     now,
                 )?;
@@ -893,19 +1224,41 @@ impl SendClient {
         recipient: &IdentityBundle,
         envelope_id: &EnvelopeId,
     ) -> Result<serde_json::Value, ClientError> {
+        self.ack_envelope_with_options(recipient, envelope_id, None, None)
+            .await
+    }
+
+    /// Issues a signed Layer 3 `RecipientReceiptCredential` (optionally binding verified plaintext
+    /// `doc_sha256` and `sender_did`) and posts it to `POST /inbox/ack`.
+    pub async fn ack_envelope_with_options(
+        &self,
+        recipient: &IdentityBundle,
+        envelope_id: &EnvelopeId,
+        doc_sha256: Option<&str>,
+        sender_did: Option<&DidJwk>,
+    ) -> Result<serde_json::Value, ClientError> {
         let headers = self.auth_headers(&recipient.signing).await?;
         let ack_ms = now_ms();
         let now_rfc3339 = send_crypto::delegation::format_rfc3339_utc_ms(ack_ms);
+        let mut subject = serde_json::json!({
+            "id": recipient.did(),
+            "envelope_id": envelope_id.0.to_hex(),
+            "recipient_did": recipient.did(),
+            "verified_at": ack_ms,
+            "status": "received",
+            "receipt_level": ReceiptLevel::PrincipalConfirmed,
+        });
+        if let Some(obj) = subject.as_object_mut() {
+            if let Some(hash) = doc_sha256.filter(|s| !s.trim().is_empty()) {
+                obj.insert("doc_sha256".into(), serde_json::json!(hash));
+            }
+            if let Some(sender) = sender_did {
+                obj.insert("sender_did".into(), serde_json::json!(sender));
+            }
+        }
         let vc = issue_receipt_credential(
             "RecipientReceiptCredential",
-            serde_json::json!({
-                "id": recipient.signing.did,
-                "envelope_id": envelope_id.0.to_hex(),
-                "recipient_did": recipient.signing.did,
-                "verified_at": ack_ms,
-                "status": "received",
-                "receipt_level": ReceiptLevel::PrincipalConfirmed,
-            }),
+            subject,
             &recipient.signing,
             &now_rfc3339,
             None,
@@ -1441,15 +1794,15 @@ impl SendClient {
 
     /// Exchanges an `AgentDelegationCredential` + agent challenge signature for a short-lived
     /// scoped Bearer session on `POST /auth/session` (Profile E).
-    pub async fn exchange_delegated_session(
+    pub async fn exchange_delegated_session<S: CoseSigner + ?Sized>(
         &self,
-        agent: &Es256SigningKeyPair,
+        agent: &S,
         principal_did: &DidJwk,
         delegation_vc: &AgentDelegationCredential,
         requested_scopes: Option<&[DelegationScope]>,
     ) -> Result<DelegatedSessionInfo, ClientError> {
         let bucket = key_hash_from_did(principal_did)?;
-        let actor_bucket = key_hash_from_did(&agent.did)?;
+        let actor_bucket = key_hash_from_did(agent.did())?;
         let ch_url = format!("{}/challenge?recipient_bucket={bucket}", self.relay_base);
         let ch_resp = self.http.get(&ch_url).send().await?;
         if !ch_resp.status().is_success() {
@@ -1470,7 +1823,7 @@ impl SendClient {
         let sig = sign_cose_sign1(payload.as_bytes(), agent, &kid, &[], vec![])?;
         let mut req_body = serde_json::json!({
             "did": principal_did,
-            "actor_did": agent.did,
+            "actor_did": agent.did(),
             "signing_key_id": delegation_vc.credential_subject.signing_key_id,
             "nonce": nonce,
             "sig": Base64UrlUnpadded::encode_string(&sig),
@@ -1570,10 +1923,10 @@ impl SendClient {
 
     /// ACKs an envelope on behalf of Principal using a delegated Bearer token and an
     /// agent-signed `RecipientReceiptCredential` (`receipt_level: "agent_intake"`).
-    pub async fn ack_envelope_as_agent(
+    pub async fn ack_envelope_as_agent<S: CoseSigner + ?Sized>(
         &self,
         access_token: &str,
-        agent: &Es256SigningKeyPair,
+        agent: &S,
         principal_did: &DidJwk,
         delegation_digest: &str,
         envelope_id: &EnvelopeId,
@@ -1585,7 +1938,7 @@ impl SendClient {
                 "envelope_id": envelope_id.0.to_hex(),
                 "recipient_did": principal_did,
                 "acted_on_behalf_of": principal_did,
-                "actor_did": agent.did,
+                "actor_did": agent.did(),
                 "actor_type": "ai_agent",
                 "delegation_digest": delegation_digest,
                 "receipt_level": ReceiptLevel::AgentIntake,
@@ -1617,10 +1970,28 @@ impl SendClient {
         Ok(resp.json().await?)
     }
 
+    /// Fetches the relay's receipt-issuer DID (`GET /receipt-issuer`).
+    pub async fn get_receipt_issuer(&self) -> Result<DidJwk, ClientError> {
+        let url = format!("{}/receipt-issuer", self.relay_base);
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ClientError::RelayStatus {
+                status: status.as_u16(),
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let issuer = body["issuer"]
+            .as_str()
+            .ok_or_else(|| ClientError::Malformed("missing receipt issuer DID".into()))?;
+        Ok(issuer.parse()?)
+    }
+
     /// Retrieves stored eDelivery receipt VCs for an envelope (`GET /receipts/{envelope_id}`).
-    pub async fn get_receipts(
+    pub async fn get_receipts<S: CoseSigner + ?Sized>(
         &self,
-        signer: &Es256SigningKeyPair,
+        signer: &S,
         envelope_id: &EnvelopeId,
     ) -> Result<serde_json::Value, ClientError> {
         self.get_receipts_for_recipient(signer, envelope_id, None)
@@ -1628,9 +1999,9 @@ impl SendClient {
     }
 
     /// Selects a recipient when the envelope was submitted to multiple buckets.
-    pub async fn get_receipts_for_recipient(
+    pub async fn get_receipts_for_recipient<S: CoseSigner + ?Sized>(
         &self,
-        signer: &Es256SigningKeyPair,
+        signer: &S,
         envelope_id: &EnvelopeId,
         recipient_bucket: Option<KeyHash>,
     ) -> Result<serde_json::Value, ClientError> {
@@ -1651,13 +2022,78 @@ impl SendClient {
         Ok(resp.json().await?)
     }
 
-    /// Submits a dual-signed `KeySuccessionCert` to `POST /manifests/{old_key_hash}/succeed`.
-    pub async fn submit_key_succession(
+    /// Fetches stored 3-layer receipts and relay issuer DID into a portable `ReceiptEvidenceBundle`.
+    pub async fn collect_receipt_bundle<S: CoseSigner + ?Sized>(
         &self,
-        old_root: &Es256SigningKeyPair,
+        signer: &S,
+        envelope_id: &EnvelopeId,
+        recipient_bucket: Option<KeyHash>,
+        profile: Option<&str>,
+    ) -> Result<ReceiptEvidenceBundle, ClientError> {
+        let relay_issuer_did = self.get_receipt_issuer().await?;
+        let raw = self
+            .get_receipts_for_recipient(signer, envelope_id, recipient_bucket)
+            .await?;
+        let submission_receipt: Option<DeliveryReceiptCredential> = raw
+            .get("submission_receipt")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let delivery_receipt: Option<DeliveryReceiptCredential> = raw
+            .get("delivery_receipt")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let recipient_receipt: Option<DeliveryReceiptCredential> = raw
+            .get("recipient_receipt")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+        let sender_did = recipient_receipt
+            .as_ref()
+            .and_then(|vc| vc.credential_subject.get("sender_did"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<DidJwk>().ok());
+        let recipient_did = recipient_receipt
+            .as_ref()
+            .and_then(|vc| {
+                vc.credential_subject
+                    .get("recipient_did")
+                    .or_else(|| vc.credential_subject.get("id"))
+            })
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<DidJwk>().ok());
+        let doc_sha256 = recipient_receipt
+            .as_ref()
+            .and_then(|vc| vc.credential_subject.get("doc_sha256"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        Ok(ReceiptEvidenceBundle {
+            schema: "sorane.delivery.receipt_bundle.v1".into(),
+            envelope_id: *envelope_id,
+            relay_base: self.relay_base.clone(),
+            relay_issuer_did,
+            sender_did,
+            recipient_did,
+            doc_sha256,
+            profile: profile.map(str::to_owned),
+            collected_at: now_ms(),
+            submission_receipt,
+            delivery_receipt,
+            recipient_receipt,
+        })
+    }
+
+    /// Submits a dual-signed `KeySuccessionCert` to `POST /manifests/{old_key_hash}/succeed`.
+    pub async fn submit_key_succession<S: CoseSigner + ?Sized>(
+        &self,
+        old_root: &S,
         cert: &KeySuccessionCert,
     ) -> Result<serde_json::Value, ClientError> {
-        let old_bucket = key_hash_from_did(&old_root.did)?;
+        let old_bucket = key_hash_from_did(old_root.did())?;
         let headers = self.auth_headers(old_root).await?;
         let url = format!("{}/manifests/{old_bucket}/succeed", self.relay_base);
         let resp = self
@@ -1726,6 +2162,7 @@ impl SendClient {
             .transpose()?;
         Ok(SendResult {
             envelope_id: eid,
+            doc_sha256: None,
             submission_receipt,
         })
     }
@@ -1748,7 +2185,7 @@ impl SendClient {
         let desc = WellKnownSendDescriptor {
             departments: vec![],
             schema: "sorane.delivery.wellknown.v1".into(),
-            did: id.signing.did.clone(),
+            did: id.did().clone(),
             key_hash: id.key_hash()?,
             relays: effective_relays,
             proof: None,
@@ -1757,7 +2194,7 @@ impl SendClient {
     }
 
     /// Polls pending inbox items once, decrypts file attachments into `quarantine_dir`, runs optional hook command,
-    /// moves approved files into `dest_dir` (if provided), and ACKs processed items.
+    /// moves approved files into `dest_dir` (if provided), and ACKs processed items with bound `doc_sha256`.
     pub async fn watch_inbox_once_with_quarantine(
         &self,
         recipient: &IdentityBundle,
@@ -1772,27 +2209,50 @@ impl SendClient {
         }
         let items = self.fetch_inbox(recipient).await?;
         let mut processed_files = Vec::new();
-        let mut ack_ids = Vec::new();
+        let mut ack_items: Vec<(EnvelopeId, Option<String>, DidJwk)> = Vec::new();
         for item in items {
-            if let DeliveryBody::Blob { ref blob_ref } = item.payload.body {
-                let bytes = self
-                    .download_blob_from_ref(
-                        recipient,
-                        blob_ref,
-                        &item.doc_id,
-                        None,
-                        TrustLevel::IdpVerified,
-                    )
-                    .await?;
-                let actual = hex::encode(Sha256::digest(&bytes));
-                if actual != blob_ref.plain_sha256.0.to_hex() {
-                    return Err(ClientError::Malformed(
-                        "decrypted blob sha256 mismatch".into(),
-                    ));
+            let mut verified_sha256: Option<String> = None;
+            let attachment_opt: Option<(Vec<u8>, String, Option<String>)> = match &item.payload.body
+            {
+                DeliveryBody::Blob { blob_ref } => {
+                    let bytes = self
+                        .download_blob_from_ref(
+                            recipient,
+                            blob_ref,
+                            &item.doc_id,
+                            None,
+                            TrustLevel::IdpVerified,
+                        )
+                        .await?;
+                    let actual = hex::encode(Sha256::digest(&bytes));
+                    if actual != blob_ref.plain_sha256.0.to_hex() {
+                        return Err(ClientError::Malformed(
+                            "decrypted blob sha256 mismatch".into(),
+                        ));
+                    }
+                    Some((
+                        bytes,
+                        blob_ref.filename.clone(),
+                        Some(blob_ref.mime_type.clone()),
+                    ))
                 }
+                DeliveryBody::Inline { bytes_b64 } => {
+                    let bytes = Base64UrlUnpadded::decode_vec(bytes_b64)
+                        .map_err(|_| ClientError::Malformed("invalid inline base64url".into()))?;
+                    let filename = item
+                        .payload
+                        .filename
+                        .clone()
+                        .unwrap_or_else(|| "attachment.bin".into());
+                    Some((bytes, filename, Some(item.content_type.clone())))
+                }
+                _ => None,
+            };
+            if let Some((bytes, filename, mime_type)) = attachment_opt {
+                let actual = hex::encode(Sha256::digest(&bytes));
                 let assessment = file_safety::assess_attachment_safety(
-                    &blob_ref.filename,
-                    Some(&blob_ref.mime_type),
+                    &filename,
+                    mime_type.as_deref(),
                     Some(&bytes),
                 );
                 let q_path = quarantine_dir.join(format!(
@@ -1821,11 +2281,13 @@ impl SendClient {
                     q_path
                 };
                 processed_files.push(final_path.display().to_string());
+                verified_sha256 = Some(actual);
             }
-            ack_ids.push(item.envelope_id);
+            ack_items.push((item.envelope_id, verified_sha256, item.sender_did));
         }
-        for eid in &ack_ids {
-            self.ack_envelope(recipient, eid).await?;
+        for (eid, doc_sha256, sender_did) in &ack_items {
+            self.ack_envelope_with_options(recipient, eid, doc_sha256.as_deref(), Some(sender_did))
+                .await?;
         }
         Ok(processed_files)
     }
@@ -2230,7 +2692,7 @@ mod tests {
         let inbox = client.fetch_inbox(&bob).await.unwrap();
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].envelope_id, sent.envelope_id);
-        assert_eq!(inbox[0].sender_did, alice.signing.did);
+        assert_eq!(&inbox[0].sender_did, alice.did());
         assert!(matches!(
             inbox[0].payload.body,
             DeliveryBody::Text { ref text } if text == "hello strict rust e2e"
@@ -2249,7 +2711,7 @@ mod tests {
             .unwrap();
         assert_eq!(bound.alias_key, "local:alice-cli");
         let resolved = client.resolve_alias("local:alice-cli", None).await.unwrap();
-        assert_eq!(resolved.did, alice.signing.did);
+        assert_eq!(&resolved.did, alice.did());
     }
 
     #[tokio::test]
@@ -2290,7 +2752,7 @@ mod tests {
         let manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: bob.signing.did.clone(),
+                subject_did: bob.signing.did().clone(),
                 seq: 1,
                 updated_at: now,
                 expires_at: now + 3600,
@@ -2442,7 +2904,7 @@ mod tests {
             WellKnownSendDescriptor {
                 departments: vec![],
                 schema: "sorane.delivery.wellknown.v1".into(),
-                did: bob.signing.did.clone(),
+                did: bob.signing.did().clone(),
                 key_hash: bob.key_hash().unwrap(),
                 relays: vec![RelayEndpoint {
                     priority: 1,
@@ -2498,7 +2960,7 @@ mod tests {
             MatrixEndpointBinding {
                 schema: "dev.sorane.send.endpoint.v1".into(),
                 matrix_id: "@bob:matrix.example.org".into(),
-                did: bob.signing.did.clone(),
+                did: bob.signing.did().clone(),
                 key_hash: bob.key_hash().unwrap(),
                 relays: vec![RelayEndpoint {
                     priority: 1,
@@ -2532,7 +2994,7 @@ mod tests {
             MatrixEndpointBinding {
                 schema: "dev.sorane.send.endpoint.v1".into(),
                 matrix_id: "@bob:matrix.example.org".into(),
-                did: bob.signing.did.clone(),
+                did: bob.signing.did().clone(),
                 key_hash: bob.key_hash().unwrap(),
                 relays: vec![RelayEndpoint {
                     priority: 1,
@@ -2589,7 +3051,7 @@ mod tests {
         let err = vault
             .pin_or_verify(
                 "matrix:@bob:matrix.example.org",
-                attacker.signing.did.clone(),
+                attacker.signing.did().clone(),
                 attacker.key_hash().unwrap(),
                 vec![],
             )
@@ -2601,7 +3063,7 @@ mod tests {
         let updated = vault
             .apply_key_succession("matrix:@bob:matrix.example.org", &cert)
             .unwrap();
-        assert_eq!(updated.did, bob_new.signing.did);
+        assert_eq!(&updated.did, bob_new.did());
         let _ = alice;
     }
 
@@ -2623,7 +3085,7 @@ mod tests {
             WellKnownSendDescriptor {
                 departments: vec![],
                 schema: String::new(),
-                did: bob.signing.did.clone(),
+                did: bob.signing.did().clone(),
                 key_hash: bob_kh,
                 relays: relays.clone(),
                 proof: None,
@@ -2674,7 +3136,7 @@ mod tests {
         let card = sign_contact_card(
             SignedContactCard {
                 schema: String::new(),
-                did: bob.signing.did.clone(),
+                did: bob.signing.did().clone(),
                 key_hash: bob_kh,
                 display_name: Some("Bob".into()),
                 relays: relays.clone(),
@@ -2693,7 +3155,7 @@ mod tests {
         // 3. send://v1/ URI resolution + TOFU pin
         let uri = SendUri {
             key_hash: bob_kh,
-            did: Some(bob.signing.did.clone()),
+            did: Some(bob.signing.did().clone()),
             relays: vec!["https://send.sorane.dev".into()],
             display_name: Some("Bob".into()),
         }
@@ -2740,7 +3202,7 @@ mod tests {
         let manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: principal.signing.did.clone(),
+                subject_did: principal.signing.did().clone(),
                 seq: 1,
                 updated_at: now,
                 expires_at: now + 3600,
@@ -2766,11 +3228,11 @@ mod tests {
                 ],
                 signing_keys: vec![ManifestSigningKey {
                     id: "#agent-triage".into(),
-                    alg: "ES256".into(),
-                    public_key_jwk: agent.signing.public_jwk.clone(),
+                    alg: agent.signing_alg().into(),
+                    public_key_jwk: agent.signing.public_jwk().clone(),
                     expires_at: Some(now + 3600),
                     actor_type: Some(ActorType::AiAgent),
-                    actor_did: Some(agent.signing.did.clone()),
+                    actor_did: Some(agent.signing.did().clone()),
                     agent_label: Some("triage-agent".into()),
                     scopes: Some(vec![DelegationScope::InboxRead, DelegationScope::InboxAck]),
                 }],
@@ -2793,8 +3255,8 @@ mod tests {
         let vc = issue_delegation_credential(
             &principal.signing,
             send_types::AgentDelegationSubject {
-                id: agent.signing.did.clone(),
-                principal_did: principal.signing.did.clone(),
+                id: agent.signing.did().clone(),
+                principal_did: principal.signing.did().clone(),
                 signing_key_id: "#agent-triage".into(),
                 encryption_key_id: Some("#enc-agent-1".into()),
                 actor_type: ActorType::AiAgent,
@@ -2822,14 +3284,14 @@ mod tests {
 
         // Agent exchanges delegated session, fetches & decrypts using its own agent_delegate key, and ACKs
         let session = client
-            .exchange_delegated_session(&agent.signing, &principal.signing.did, &vc, None)
+            .exchange_delegated_session(&agent.signing, principal.signing.did(), &vc, None)
             .await
             .unwrap();
         assert!(session.delegated);
         assert_eq!(session.scopes.len(), 2);
 
         let items = client
-            .fetch_inbox_with_token(&session.token, &agent.encryption, &principal.signing.did)
+            .fetch_inbox_with_token(&session.token, &agent.encryption, principal.signing.did())
             .await
             .unwrap();
         assert_eq!(items.len(), 1);
@@ -2839,7 +3301,7 @@ mod tests {
             .ack_envelope_as_agent(
                 &session.token,
                 &agent.signing,
-                &principal.signing.did,
+                principal.signing.did(),
                 &session.delegation_digest,
                 &sent.envelope_id,
             )
@@ -2850,7 +3312,7 @@ mod tests {
         // Principal revokes agent via seq=2 -> subsequent fetch fails with 401
         client.publish_manifest(&principal, 2).await.unwrap();
         let revoked_err = client
-            .fetch_inbox_with_token(&session.token, &agent.encryption, &principal.signing.did)
+            .fetch_inbox_with_token(&session.token, &agent.encryption, principal.signing.did())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2878,7 +3340,7 @@ mod tests {
             .unwrap();
         let restored_id =
             IdentityBundle::load_encrypted_from_file(&id_path, "strong-passphrase-123").unwrap();
-        assert_eq!(restored_id.signing.did, alice.signing.did);
+        assert_eq!(restored_id.signing.did(), alice.signing.did());
         assert!(IdentityBundle::load_encrypted_from_file(&id_path, "wrong").is_err());
 
         #[cfg(unix)]
@@ -2893,7 +3355,7 @@ mod tests {
         vault
             .pin_or_verify(
                 "alice@example.org",
-                alice.signing.did.clone(),
+                alice.signing.did().clone(),
                 alice.key_hash().unwrap(),
                 vec![],
             )
@@ -2902,7 +3364,7 @@ mod tests {
         let updated = vault
             .apply_key_succession("alice@example.org", &cert)
             .unwrap();
-        assert_eq!(updated.did, alice_next.signing.did);
+        assert_eq!(&updated.did, alice_next.did());
         assert_eq!(updated.key_hash, alice_next.key_hash().unwrap());
 
         vault
@@ -2920,7 +3382,7 @@ mod tests {
         let valid_manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: alice.signing.did.clone(),
+                subject_did: alice.signing.did().clone(),
                 seq: 1,
                 updated_at: now_sec(),
                 expires_at: now_sec() + 3600,
@@ -3066,7 +3528,7 @@ mod tests {
         });
 
         let client = SendClient::new(&relay_base);
-        let verifier = IdentityBundle::generate().unwrap();
+        let verifier = IdentityBundle::generate_es256().unwrap();
         let holder = IdentityBundle::generate().unwrap();
         client.publish_manifest(&verifier, 1).await.unwrap();
         client.publish_manifest(&holder, 1).await.unwrap();
@@ -3078,9 +3540,12 @@ mod tests {
         let dcql = build_dcql_query("mdl", "org.iso.18013.5.1.mDL", &claims, None).unwrap();
         let eph = EphemeralP256JweKey::generate("eph-client").unwrap();
         let now = now_sec();
+        let SigningKeyPair::Es256(ref verifier_es) = verifier.signing else {
+            panic!();
+        };
         let jwt = sign_oid4vp_request_jwt(
-            &verifier.signing,
-            verifier.signing.did.as_str(),
+            verifier_es,
+            verifier.signing.did().as_str(),
             "nonce-client-1",
             &dcql,
             &eph.public_jwk,
@@ -3094,7 +3559,7 @@ mod tests {
         let signed_req = Oid4vpRequestPayload {
             protocol: "openid4vp-v1-signed".into(),
             nonce: "nonce-client-1".into(),
-            client_id: verifier.signing.did.as_str().into(),
+            client_id: verifier.signing.did().as_str().into(),
             dcql_query_json: dcql.clone(),
             signed_request_jwt: Some(jwt.clone()),
             ephemeral_public_jwk_json: Some(serde_json::to_string(&eph.public_jwk).unwrap()),
@@ -3131,7 +3596,7 @@ mod tests {
         let unsigned_ok = Oid4vpRequestPayload {
             protocol: "openid4vp-v1-unsigned".into(),
             nonce: "nonce-client-2".into(),
-            client_id: verifier.signing.did.as_str().into(),
+            client_id: verifier.signing.did().as_str().into(),
             dcql_query_json: dcql,
             signed_request_jwt: None,
             ephemeral_public_jwk_json: None,
@@ -3169,10 +3634,10 @@ mod tests {
 
         let mut session = Oid4vpVerifierSession::create(
             "client-sess-1",
-            verifier.signing.did.as_str(),
-            holder.signing.did.as_str(),
+            verifier.signing.did().as_str(),
+            holder.signing.did().as_str(),
             "https://verifier.example",
-            verifier.signing.did.as_str(),
+            verifier.signing.did().as_str(),
             "aabb11",
             claims.clone(),
             None,
@@ -3336,7 +3801,7 @@ mod tests {
 
         let docs = SendClient::verify_oid4vp_session_response_with_iaca_roots(
             &mut session,
-            holder.signing.did.as_str(),
+            holder.signing.did().as_str(),
             &resp_payload,
             std::slice::from_ref(&iaca_der),
             "mdl",
@@ -3349,10 +3814,10 @@ mod tests {
         // Also test raw CBOR JWE, unencrypted string vp_token, and malformed credential_json
         let mut session2 = Oid4vpVerifierSession::create(
             "client-sess-2",
-            verifier.signing.did.as_str(),
-            holder.signing.did.as_str(),
+            verifier.signing.did().as_str(),
+            holder.signing.did().as_str(),
             "https://verifier.example",
-            verifier.signing.did.as_str(),
+            verifier.signing.did().as_str(),
             "ccdd22",
             claims,
             None,
@@ -3376,7 +3841,7 @@ mod tests {
         };
         let docs2 = SendClient::verify_oid4vp_session_response_with_iaca_roots(
             &mut session2,
-            holder.signing.did.as_str(),
+            holder.signing.did().as_str(),
             &plain_resp,
             &[iaca_der],
             "mdl",
@@ -3449,7 +3914,7 @@ mod tests {
         let manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: principal.signing.did.clone(),
+                subject_did: principal.signing.did().clone(),
                 seq: 1,
                 updated_at: now,
                 expires_at: now + 3600,
@@ -3464,11 +3929,11 @@ mod tests {
                 }],
                 signing_keys: vec![ManifestSigningKey {
                     id: "#agent-send".into(),
-                    alg: "ES256".into(),
-                    public_key_jwk: agent.signing.public_jwk.clone(),
+                    alg: agent.signing_alg().into(),
+                    public_key_jwk: agent.signing.public_jwk().clone(),
                     expires_at: Some(now + 3600),
                     actor_type: Some(ActorType::AiAgent),
-                    actor_did: Some(agent.signing.did.clone()),
+                    actor_did: Some(agent.signing.did().clone()),
                     agent_label: Some("sender-bot".into()),
                     scopes: Some(vec![DelegationScope::EnvelopeSend]),
                 }],
@@ -3491,8 +3956,8 @@ mod tests {
         let vc = issue_delegation_credential(
             &principal.signing,
             send_types::AgentDelegationSubject {
-                id: agent.signing.did.clone(),
-                principal_did: principal.signing.did.clone(),
+                id: agent.signing.did().clone(),
+                principal_did: principal.signing.did().clone(),
                 signing_key_id: "#agent-send".into(),
                 encryption_key_id: None,
                 actor_type: ActorType::AiAgent,
@@ -3511,7 +3976,7 @@ mod tests {
         let sess = client
             .exchange_delegated_session(
                 &agent.signing,
-                &principal.signing.did,
+                principal.signing.did(),
                 &vc,
                 Some(&[DelegationScope::EnvelopeSend]),
             )
@@ -3528,9 +3993,9 @@ mod tests {
             call_id: None,
             expires_at: None,
             act: Some(ActorClaim {
-                actor_did: agent.signing.did.clone(),
+                actor_did: agent.signing.did().clone(),
                 actor_type: ActorType::AiAgent,
-                on_behalf_of: principal.signing.did.clone(),
+                on_behalf_of: principal.signing.did().clone(),
                 signing_key_id: "#agent-send".into(),
                 delegation_digest: vc_digest,
                 delegation_vc: Some(vc),
@@ -3539,7 +4004,7 @@ mod tests {
             }),
         };
         let signer = DelegatedSigner {
-            principal_did: &principal.signing.did,
+            principal_did: principal.signing.did(),
             signing_key_id: "#agent-send",
             signing_key: &agent.signing,
         };
@@ -3578,7 +4043,7 @@ mod tests {
             .resolve_with_tofu(&mut vault, "local:recip-tofu")
             .await
             .unwrap();
-        assert_eq!(entry.did, recipient.signing.did);
+        assert_eq!(&entry.did, recipient.did());
 
         let dir = std::env::temp_dir().join(format!("sorane_tofu_plain_{}", random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3587,7 +4052,7 @@ mod tests {
         let loaded = TofuVault::load_from_file(&vpath).unwrap();
         assert_eq!(
             loaded.get("local:recip-tofu").unwrap().did,
-            recipient.signing.did
+            *recipient.did()
         );
         // apply_key_succession error paths: missing alias and mismatched old_did
         assert!(vault.apply_key_succession("unknown", &cert).is_err());
@@ -3662,7 +4127,7 @@ mod tests {
         let bob_manifest = sign_manifest(
             EndpointManifest {
                 schema: "sorane.delivery.manifest.v2".into(),
-                subject_did: bob.signing.did.clone(),
+                subject_did: bob.signing.did().clone(),
                 seq: 1,
                 updated_at: now_sec(),
                 expires_at: now_sec() + 3600,
@@ -3915,7 +4380,7 @@ mod tests {
         let page_items = client.fetch_inbox(&bob).await.unwrap();
         assert_eq!(page_items.len(), 2);
         let tok_items = client
-            .fetch_inbox_with_token("tok", &bob.encryption, &bob.signing.did)
+            .fetch_inbox_with_token("tok", &bob.encryption, bob.signing.did())
             .await
             .unwrap();
         assert_eq!(tok_items.len(), 2);
@@ -4025,7 +4490,7 @@ mod tests {
         ));
         let uri_wrong_did = SendUri {
             key_hash: bob_kh,
-            did: Some(alice.signing.did.clone()),
+            did: Some(alice.signing.did().clone()),
             relays: vec![],
             display_name: None,
         }
@@ -4036,7 +4501,7 @@ mod tests {
         ));
         let uri_default_relays = SendUri {
             key_hash: bob_kh,
-            did: Some(bob.signing.did.clone()),
+            did: Some(bob.signing.did().clone()),
             relays: vec![],
             display_name: None,
         }
@@ -4108,5 +4573,145 @@ mod tests {
                 "expected UnsafeUrl for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_es256_identity_compat_and_pqc_receipt_bundle_verification() {
+        // 1. Legacy ES256 keyfile format still deserializes cleanly into SigningKeyPair::Es256
+        let legacy_es = Es256SigningKeyPair::generate().unwrap();
+        let legacy_enc = EncryptionPrivateKey::generate_xwing("#enc-1");
+        let legacy_json = serde_json::json!({
+            "signing": legacy_es,
+            "encryption": legacy_enc,
+        });
+        let loaded: IdentityBundle = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(loaded.signing_alg(), "ES256");
+
+        // 2. Default IdentityBundle::generate() is ML-DSA-65 + X-Wing
+        let pqc_id = IdentityBundle::generate().unwrap();
+        assert_eq!(pqc_id.signing_alg(), "ML-DSA-65");
+        assert_eq!(pqc_id.encryption.alg_name(), "X-Wing");
+
+        // 3. 3-layer PQC ReceiptEvidenceBundle verifies under gov-pqc-2027 and rejects tampering / ES256
+        let relay = SigningKeyPair::generate_ml_dsa_65().unwrap();
+        let recipient = IdentityBundle::generate_ml_dsa_65().unwrap();
+        let eid = EnvelopeId(send_types::Digest32::from_bytes([0x42u8; 32]));
+        let doc_sha = "a".repeat(64);
+        let ts = "2026-12-22T00:00:00Z";
+
+        let l1 = issue_receipt_credential(
+            "SubmissionReceiptCredential",
+            serde_json::json!({ "envelope_id": eid.0.to_hex(), "submitted_at": 1000 }),
+            &relay,
+            ts,
+            None,
+        )
+        .unwrap();
+        let l2 = issue_receipt_credential(
+            "RelayDeliveryReceiptCredential",
+            serde_json::json!({ "envelope_id": eid.0.to_hex(), "acked_at": 2000 }),
+            &relay,
+            ts,
+            None,
+        )
+        .unwrap();
+        let l3 = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "id": recipient.did(),
+                "envelope_id": eid.0.to_hex(),
+                "recipient_did": recipient.did(),
+                "doc_sha256": doc_sha,
+                "verified_at": 3000,
+                "receipt_level": ReceiptLevel::PrincipalConfirmed,
+            }),
+            &recipient.signing,
+            ts,
+            None,
+        )
+        .unwrap();
+
+        let bundle = ReceiptEvidenceBundle {
+            schema: "sorane.delivery.receipt_bundle.v1".into(),
+            envelope_id: eid,
+            relay_base: "https://relay.example.jp/api/delivery/v1".into(),
+            relay_issuer_did: relay.did().clone(),
+            sender_did: None,
+            recipient_did: Some(recipient.did().clone()),
+            doc_sha256: Some(doc_sha.clone()),
+            profile: Some("gov-pqc-2027".into()),
+            collected_at: 4000,
+            submission_receipt: Some(l1.clone()),
+            delivery_receipt: Some(l2.clone()),
+            recipient_receipt: Some(l3),
+        };
+        let ok = verify_receipt_evidence_bundle(
+            &bundle,
+            Some(relay.did()),
+            Some(recipient.did()),
+            Some(&doc_sha),
+            Some("gov-pqc-2027"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(ok.valid && ok.all_three_layers_verified);
+
+        // Wrong doc_sha256 must fail L3
+        let bad_doc = verify_receipt_evidence_bundle(
+            &bundle,
+            Some(relay.did()),
+            Some(recipient.did()),
+            Some(&"b".repeat(64)),
+            Some("gov-pqc-2027"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!bad_doc.valid && !bad_doc.recipient.verified);
+
+        // Classical ES256 L3 receipt must be rejected under gov-pqc-2027 (require_mint=true)
+        let es_l3 = issue_receipt_credential(
+            "RecipientReceiptCredential",
+            serde_json::json!({
+                "id": loaded.did(),
+                "envelope_id": eid.0.to_hex(),
+                "recipient_did": loaded.did(),
+                "doc_sha256": doc_sha,
+                "verified_at": 3000,
+                "receipt_level": ReceiptLevel::PrincipalConfirmed,
+            }),
+            &loaded.signing,
+            ts,
+            None,
+        )
+        .unwrap();
+        let es_bundle = ReceiptEvidenceBundle {
+            recipient_did: Some(loaded.did().clone()),
+            recipient_receipt: Some(es_l3),
+            ..bundle
+        };
+        let es_gov = verify_receipt_evidence_bundle(
+            &es_bundle,
+            Some(relay.did()),
+            Some(loaded.did()),
+            Some(&doc_sha),
+            Some("gov-pqc-2027"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!es_gov.valid && !es_gov.recipient.verified);
+        let es_compat = verify_receipt_evidence_bundle(
+            &es_bundle,
+            Some(relay.did()),
+            Some(loaded.did()),
+            Some(&doc_sha),
+            Some("compat-default"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(es_compat.valid && es_compat.all_three_layers_verified);
     }
 }

@@ -20,10 +20,20 @@ import {
   unregisterNotificationSubscription,
 } from '../protocol/delivery-client.js';
 import {
+  attachPqcTimestampToReceipt,
   issueDeliveryReceiptCredential,
   issueRecipientReceiptCredential,
   verifyDeliveryReceiptCredential,
 } from '../protocol/delivery-receipt.js';
+import {
+  RECEIPT_BUNDLE_SCHEMA_V1,
+  buildReceiptEvidenceBundle,
+  buildRecipientReceiptSubject,
+  didJwkAlgLabel,
+  resolveReceiptVerifyPolicy,
+  verifyReceiptEvidenceBundle,
+  verifyReceiptLayer,
+} from '../protocol/receipt-bundle.js';
 import {
   NotificationStreamHub,
   createMemoryBlobStore,
@@ -399,3 +409,236 @@ test('receipt verification enforces agilityPolicy and matches Rust alg set (ES25
   assert.equal(fnVer.valid, false);
   assert.equal(fnVer.reason, 'unsupported_receipt_alg');
 });
+
+test('receipt-bundle helpers: didJwkAlgLabel, policy resolution, subject & bundle builders', async () => {
+  const esKey = await generateSigningKeyPair('ES256');
+  const pqcKey = await generateSigningKeyPair('ML-DSA-65');
+  assert.equal(didJwkAlgLabel(esKey.did), 'ES256');
+  assert.equal(didJwkAlgLabel(pqcKey.did), 'ML-DSA-65');
+  assert.equal(didJwkAlgLabel('did:web:example.com'), null);
+  assert.equal(didJwkAlgLabel(null), null);
+  assert.equal(didJwkAlgLabel('did:jwk:%%%invalid%%%'), null);
+  const noAlgDid = `did:jwk:${Buffer.from(JSON.stringify({ kty: 'OKP', crv: 'Ed25519' })).toString('base64url')}`;
+  assert.equal(didJwkAlgLabel(noAlgDid), null);
+
+  assert.equal(resolveReceiptVerifyPolicy().profile, 'gov-pqc-2027');
+  assert.equal(resolveReceiptVerifyPolicy('gov-pqc-2027').profile, 'gov-pqc-2027');
+  assert.equal(resolveReceiptVerifyPolicy('compat-default').profile, 'compat-default');
+
+  const envId = 'd'.repeat(64);
+  const docHash = 'e'.repeat(64);
+  const minimalSub = buildRecipientReceiptSubject({
+    recipientDid: pqcKey.did,
+    envelopeId: envId,
+    verifiedAtMs: 1700000000000,
+  });
+  assert.equal(minimalSub.status, 'received');
+  assert.equal(minimalSub.receipt_level, 'principal_confirmed');
+  assert.equal('sender_did' in minimalSub, false);
+  assert.equal('doc_sha256' in minimalSub, false);
+
+  const fullSub = buildRecipientReceiptSubject({
+    recipientDid: pqcKey.did,
+    envelopeId: envId,
+    verifiedAtMs: 1700000000000,
+    senderDid: esKey.did,
+    docSha256: docHash,
+  });
+  assert.equal(fullSub.sender_did, esKey.did);
+  assert.equal(fullSub.doc_sha256, docHash);
+
+  const partialBundle = buildReceiptEvidenceBundle({
+    envelopeId: envId,
+    relayBase: 'https://relay.example',
+    relayIssuerDid: pqcKey.did,
+  });
+  assert.equal(partialBundle.schema, RECEIPT_BUNDLE_SCHEMA_V1);
+  assert.equal(partialBundle.profile, 'gov-pqc-2027');
+  assert.equal(typeof partialBundle.collected_at, 'number');
+  assert.equal('sender_did' in partialBundle, false);
+  assert.equal('submission_receipt' in partialBundle, false);
+});
+
+test('receipt-bundle offline verifier validates 3-layer PQC receipts, TSA timestamps, and rejects tampering', async () => {
+  const relayKey = await generateSigningKeyPair('ML-DSA-65');
+  const senderKey = await generateSigningKeyPair('ML-DSA-65');
+  const recipientKey = await generateSigningKeyPair('ML-DSA-65');
+  const tsaKey = await generateSigningKeyPair('ML-DSA-65');
+  const esRecipient = await generateSigningKeyPair('ES256');
+  const envelopeId = 'f'.repeat(64);
+  const docSha256 = '1'.repeat(64);
+  const nowMs = Date.UTC(2026, 11, 22, 10, 0, 0);
+
+  // Use Rust-style validFromIso (no .000 ms) and attach a PQC timestamp to confirm validFrom preservation
+  const submissionRaw = await issueDeliveryReceiptCredential({
+    receiptType: 'SubmissionReceiptCredential',
+    subject: {
+      id: senderKey.did,
+      envelope_id: envelopeId,
+      recipient_bucket: 'a'.repeat(64),
+      accepted_at: nowMs,
+      relay_url: 'https://relay.example',
+    },
+    issuerPrivateJwk: relayKey.privateJwk,
+    issuerPublicJwk: relayKey.publicJwk,
+    issuedAtMs: nowMs,
+    validFromIso: '2026-12-22T10:00:00Z',
+  });
+  const submissionReceipt = await attachPqcTimestampToReceipt(submissionRaw, {
+    issuerPrivateJwk: relayKey.privateJwk,
+    issuerPublicJwk: relayKey.publicJwk,
+    tsaPrivateJwk: tsaKey.privateJwk,
+    tsaPublicJwk: tsaKey.publicJwk,
+    genTimeIso: '2026-12-22T10:00:01Z',
+  });
+  assert.equal(submissionReceipt.validFrom, '2026-12-22T10:00:00Z');
+
+  const deliveryReceipt = await issueDeliveryReceiptCredential({
+    receiptType: 'RelayDeliveryReceiptCredential',
+    subject: {
+      id: recipientKey.did,
+      envelope_id: envelopeId,
+      recipient_bucket: 'a'.repeat(64),
+      acked_at: nowMs + 1000,
+      relay_url: 'https://relay.example',
+    },
+    issuerPrivateJwk: relayKey.privateJwk,
+    issuerPublicJwk: relayKey.publicJwk,
+    issuedAtMs: nowMs + 1000,
+  });
+
+  const recipientReceipt = await issueDeliveryReceiptCredential({
+    receiptType: 'RecipientReceiptCredential',
+    subject: buildRecipientReceiptSubject({
+      recipientDid: recipientKey.did,
+      envelopeId,
+      verifiedAtMs: nowMs + 2000,
+      senderDid: senderKey.did,
+      docSha256,
+    }),
+    issuerPrivateJwk: recipientKey.privateJwk,
+    issuerPublicJwk: recipientKey.publicJwk,
+    issuedAtMs: nowMs + 2000,
+  });
+
+  const bundle = buildReceiptEvidenceBundle({
+    envelopeId,
+    relayBase: 'https://relay.example',
+    relayIssuerDid: relayKey.did,
+    senderDid: senderKey.did,
+    recipientDid: recipientKey.did,
+    docSha256,
+    profile: 'gov-pqc-2027',
+    collectedAtMs: nowMs + 3000,
+    submissionReceipt,
+    deliveryReceipt,
+    recipientReceipt,
+  });
+
+  // Full 3-layer verification passes under gov-pqc-2027 including PQC timestamp
+  const ok = await verifyReceiptEvidenceBundle(bundle, { expectedTsaDid: tsaKey.did });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.allThreeLayersVerified, true);
+  assert.equal(ok.profile, 'gov-pqc-2027');
+  assert.equal(ok.layers[0].tsVerified, true);
+  assert.equal(ok.layers[0].tsGenTime, '2026-12-22T10:00:01Z');
+  assert.equal(ok.layers[0].alg, 'ML-DSA-65');
+  assert.equal(ok.layers[2].docSha256, docSha256);
+  assert.equal(ok.layers[2].receiptLevel, 'principal_confirmed');
+
+  // Wrong TSA DID fails timestamp check
+  const wrongTsa = await verifyReceiptEvidenceBundle(bundle, { expectedTsaDid: senderKey.did });
+  assert.equal(wrongTsa.valid, false);
+  assert.equal(wrongTsa.layers[0].verified, false);
+  assert.match(wrongTsa.layers[0].error || '', /タイムスタンプ検証失敗/);
+
+  // Partial bundle (L1 only) is valid=true, allThreeLayersVerified=false
+  const l1Only = buildReceiptEvidenceBundle({
+    envelopeId,
+    relayBase: 'https://relay.example',
+    relayIssuerDid: relayKey.did,
+    submissionReceipt,
+  });
+  const partialReport = await verifyReceiptEvidenceBundle(l1Only);
+  assert.equal(partialReport.valid, true);
+  assert.equal(partialReport.allThreeLayersVerified, false);
+  assert.equal(partialReport.layers[1].present, false);
+  assert.equal(partialReport.layers[2].present, false);
+
+  // Empty bundle is invalid
+  const emptyReport = await verifyReceiptEvidenceBundle(
+    buildReceiptEvidenceBundle({
+      envelopeId,
+      relayBase: 'https://relay.example',
+      relayIssuerDid: relayKey.did,
+    }),
+  );
+  assert.equal(emptyReport.valid, false);
+
+  // Wrong doc_sha256 is rejected on L3
+  const badDoc = await verifyReceiptEvidenceBundle(bundle, { expectedDocSha256: '2'.repeat(64) });
+  assert.equal(badDoc.valid, false);
+  assert.equal(badDoc.layers[2].error, 'doc_sha256 不一致');
+
+  // Direct verifyReceiptLayer edge cases: type confusion, envelope_id mismatch, invalid signature
+  const { agilityPolicy } = resolveReceiptVerifyPolicy('gov-pqc-2027');
+  const wrongType = await verifyReceiptLayer({
+    label: 'L1',
+    expectedType: 'SubmissionReceiptCredential',
+    vc: deliveryReceipt,
+    envelopeId,
+    expectedIssuerDid: relayKey.did,
+    agilityPolicy,
+  });
+  assert.equal(wrongType.verified, false);
+  assert.match(wrongType.error || '', /種別不一致/);
+
+  const wrongEnv = await verifyReceiptLayer({
+    label: 'L2',
+    expectedType: 'RelayDeliveryReceiptCredential',
+    vc: deliveryReceipt,
+    envelopeId: '0'.repeat(64),
+    expectedIssuerDid: relayKey.did,
+    agilityPolicy,
+  });
+  assert.equal(wrongEnv.verified, false);
+  assert.equal(wrongEnv.error, 'envelope_id 不一致');
+
+  const wrongIssuer = await verifyReceiptLayer({
+    label: 'L2',
+    expectedType: 'RelayDeliveryReceiptCredential',
+    vc: deliveryReceipt,
+    envelopeId,
+    expectedIssuerDid: senderKey.did,
+    agilityPolicy,
+  });
+  assert.equal(wrongIssuer.verified, false);
+
+  // Classical ES256 L3 receipt rejected under gov-pqc-2027 (requireMint) but accepted under compat-default
+  const esL3 = await issueDeliveryReceiptCredential({
+    receiptType: 'RecipientReceiptCredential',
+    subject: buildRecipientReceiptSubject({
+      recipientDid: esRecipient.did,
+      envelopeId,
+      verifiedAtMs: nowMs + 2000,
+      senderDid: senderKey.did,
+      docSha256,
+    }),
+    issuerPrivateJwk: esRecipient.privateJwk,
+    issuerPublicJwk: esRecipient.publicJwk,
+    issuedAtMs: nowMs + 2000,
+  });
+  const esBundle = buildReceiptEvidenceBundle({
+    envelopeId,
+    relayBase: 'https://relay.example',
+    relayIssuerDid: relayKey.did,
+    recipientDid: esRecipient.did,
+    docSha256,
+    submissionReceipt,
+    deliveryReceipt,
+    recipientReceipt: esL3,
+  });
+  assert.equal((await verifyReceiptEvidenceBundle(esBundle, { profileName: 'gov-pqc-2027' })).allThreeLayersVerified, false);
+  assert.equal((await verifyReceiptEvidenceBundle(esBundle, { profileName: 'compat-default' })).allThreeLayersVerified, true);
+});
+
