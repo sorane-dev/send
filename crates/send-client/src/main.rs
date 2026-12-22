@@ -2,7 +2,11 @@
 //! Compact CLI for soraneSend (`keygen`, `manifest`, `send`, `inbox`, `ack`, `alias-*`, `delegate-*`, `audit-verify`).
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use send_client::{FileUpload, IdentityBundle, SendClient, StorageBucketRegistration};
+use send_client::{
+    FileUpload, IdentityBundle, ReceiptEvidenceBundle, SendClient, StorageBucketRegistration,
+    verify_receipt_evidence_bundle,
+};
+use send_crypto::cose::CoseSigner;
 use send_crypto::delegation::{
     compute_delegation_digest, format_rfc3339_utc_ms, issue_delegation_credential,
     verify_audit_chain_v2, verify_delegation_credential,
@@ -14,6 +18,7 @@ use send_types::{
     AgentDelegationCredential, DelegationConstraints, DelegationScope, DeliveryBody, DidJwk,
     EnvelopeId, KeyHash, OrgOpenAuditEntryV2, PublicJwk,
 };
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -44,20 +49,29 @@ fn parse_scopes_csv(csv: &str) -> Result<Vec<DelegationScope>, Box<dyn std::erro
     Ok(out)
 }
 
+fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
 fn print_usage() {
     eprintln!(
         "Usage:
-  send-client keygen <keyfile.json>
+  send-client keygen <keyfile.json> [--alg ml-dsa-65|ml-dsa-87|es256]
   send-client manifest <keyfile.json> <relay_base_url> [seq]
   send-client send <keyfile.json> <relay_base_url> <recipient_key_hash> <text>
   send-client send-file <keyfile.json> <relay_base_url> <recipient_key_hash> <file> [storage_id]
-  send-client save-file <keyfile.json> <relay_base_url> <envelope_id> <output>
+  send-client save-file <keyfile.json> <relay_base_url> <envelope_id> <output> [--ack]
   send-client storage-list <keyfile.json> <relay_base_url>
   send-client storage-register <keyfile.json> <relay_base_url> <registration.json>
   send-client storage-default <keyfile.json> <relay_base_url> [storage_id]
   send-client storage-disable <keyfile.json> <relay_base_url> <storage_id>
   send-client inbox <keyfile.json> <relay_base_url>
-  send-client ack <keyfile.json> <relay_base_url> <envelope_id>
+  send-client ack <keyfile.json> <relay_base_url> <envelope_id> [--doc-sha256 <hex>] [--sender-did <did>]
+  send-client receipts <keyfile.json> <relay_base_url> <envelope_id> [--recipient-bucket <key_hash>] [--profile gov-pqc-2027|compat-default] [--relay-issuer <did>] [--recipient-did <did>] [--doc-sha256 <hex>] [--tsa-did <did>] [--require-timestamp] [--require-all-layers] [--out <bundle.json>]
+  send-client receipt-verify <bundle.json> [--profile gov-pqc-2027|compat-default] [--relay-issuer <did>] [--recipient-did <did>] [--doc-sha256 <hex>] [--tsa-did <did>] [--require-timestamp] [--require-all-layers]
   send-client alias-bind <keyfile.json> <relay_base_url> <alias> [display_name]
   send-client alias-resolve <relay_base_url> <alias> [bearer_token]
   send-client well-known-init <keyfile.json> <relay_base_url> [output.json]
@@ -78,14 +92,17 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match args[1].as_str() {
         "keygen" => {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
-            let id = IdentityBundle::generate()?;
+            let alg = parse_flag_value(&args[3..], "--alg").unwrap_or("ml-dsa-65");
+            let id = IdentityBundle::generate_with_alg(alg)?;
             id.save_to_file(path)?;
             println!(
                 "{}",
                 serde_json::json!({
                     "keyfile": path,
-                    "did": id.signing.did,
+                    "did": id.did(),
                     "key_hash": id.key_hash()?,
+                    "signing_alg": id.signing_alg(),
+                    "encryption_alg": id.encryption.alg_name(),
                 })
             );
         }
@@ -137,13 +154,22 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     },
                 )
                 .await?;
-            println!("{}", serde_json::json!({"envelope_id": result.envelope_id}));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "envelope_id": result.envelope_id,
+                    "doc_sha256": result.doc_sha256,
+                    "has_submission_receipt": result.submission_receipt.is_some(),
+                    "submission_receipt": result.submission_receipt,
+                })
+            );
         }
         "save-file" => {
             let identity = IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
             let client = SendClient::new(args.get(3).ok_or("missing relay URL")?);
             let id: EnvelopeId = args.get(4).ok_or("missing envelope ID")?.parse()?;
             let output = Path::new(args.get(5).ok_or("missing output path")?);
+            let do_ack = args[6..].iter().any(|a| a == "--ack");
             let item = client
                 .fetch_inbox(&identity)
                 .await?
@@ -160,8 +186,8 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 options.mode(0o600);
             }
             let mut file = options.open(&temporary)?;
-            let result: Result<(), Box<dyn std::error::Error>> = async {
-                match &item.payload.body {
+            let result: Result<String, Box<dyn std::error::Error>> = async {
+                let expected_sha256 = match &item.payload.body {
                     DeliveryBody::Blob { blob_ref } => {
                         client
                             .download_blob_to_writer(
@@ -172,22 +198,56 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 send_types::TrustLevel::SelfAsserted,
                                 &mut file,
                             )
-                            .await?
+                            .await?;
+                        Some(blob_ref.plain_sha256.0.to_hex())
                     }
                     DeliveryBody::Inline { bytes_b64 } => {
-                        file.write_all(&Base64UrlUnpadded::decode_vec(bytes_b64)?)?
+                        let decoded = Base64UrlUnpadded::decode_vec(bytes_b64)?;
+                        file.write_all(&decoded)?;
+                        None
                     }
                     _ => return Err("envelope has no attachment".into()),
-                }
+                };
                 file.sync_all()?;
+                let saved_bytes = std::fs::read(&temporary)?;
+                let actual_sha256 = hex::encode(Sha256::digest(&saved_bytes));
+                if let Some(exp) = expected_sha256
+                    && actual_sha256 != exp
+                {
+                    return Err("decrypted attachment sha256 mismatch".into());
+                }
                 std::fs::hard_link(&temporary, output)?;
-                Ok(())
+                Ok(actual_sha256)
             }
             .await;
             drop(file);
             let _ = std::fs::remove_file(&temporary);
-            result?;
-            println!("{}", serde_json::json!({"saved": output}));
+            let doc_sha256 = result?;
+            let ack_result = if do_ack {
+                Some(
+                    client
+                        .ack_envelope_with_options(
+                            &identity,
+                            &id,
+                            Some(&doc_sha256),
+                            Some(&item.sender_did),
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "saved": output,
+                    "envelope_id": id,
+                    "sender_did": item.sender_did,
+                    "doc_sha256": doc_sha256,
+                    "acknowledged": do_ack,
+                    "ack_response": ack_result,
+                })
+            );
         }
         "storage-list" | "storage-register" | "storage-default" | "storage-disable" => {
             let identity = IdentityBundle::load_from_file(args.get(2).ok_or("missing keyfile")?)?;
@@ -241,6 +301,10 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                             DeliveryBody::Blob { blob_ref } => Some(blob_ref.size),
                             _ => None,
                         },
+                        "doc_sha256": match &it.payload.body {
+                            DeliveryBody::Blob { blob_ref } => Some(blob_ref.plain_sha256.0.to_hex()),
+                            _ => None,
+                        },
                         "received_at": it.received_at,
                     })
                 })
@@ -251,10 +315,101 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
             let relay = args.get(3).ok_or("missing <relay_base_url>")?;
             let eid: EnvelopeId = args.get(4).ok_or("missing <envelope_id>")?.parse()?;
+            let doc_sha256 = parse_flag_value(&args[5..], "--doc-sha256");
+            let sender_did: Option<DidJwk> = parse_flag_value(&args[5..], "--sender-did")
+                .map(|s| s.parse())
+                .transpose()?;
             let id = IdentityBundle::load_from_file(path)?;
             let client = SendClient::new(relay);
-            let out = client.ack_envelope(&id, &eid).await?;
+            let out = client
+                .ack_envelope_with_options(&id, &eid, doc_sha256, sender_did.as_ref())
+                .await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        "receipts" => {
+            let path = args.get(2).ok_or("missing <keyfile.json>")?;
+            let relay = args.get(3).ok_or("missing <relay_base_url>")?;
+            let eid: EnvelopeId = args.get(4).ok_or("missing <envelope_id>")?.parse()?;
+            let tail = &args[5..];
+            let recipient_bucket: Option<KeyHash> = parse_flag_value(tail, "--recipient-bucket")
+                .map(|s| s.parse())
+                .transpose()?;
+            let profile = parse_flag_value(tail, "--profile");
+            let pinned_issuer: Option<DidJwk> = parse_flag_value(tail, "--relay-issuer")
+                .map(|s| s.parse())
+                .transpose()?;
+            let recipient_did: Option<DidJwk> = parse_flag_value(tail, "--recipient-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let doc_sha256 = parse_flag_value(tail, "--doc-sha256");
+            let tsa_did: Option<DidJwk> = parse_flag_value(tail, "--tsa-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let require_timestamp = tail.iter().any(|a| a == "--require-timestamp");
+            let require_all = tail.iter().any(|a| a == "--require-all-layers");
+            let out_path = parse_flag_value(tail, "--out");
+
+            let id = IdentityBundle::load_from_file(path)?;
+            let client = SendClient::new(relay);
+            let bundle = client
+                .collect_receipt_bundle(&id.signing, &eid, recipient_bucket, profile)
+                .await?;
+            if let Some(dest) = out_path {
+                let json = serde_json::to_string_pretty(&bundle)?;
+                send_client::write_private_file(dest, json.as_bytes())?;
+            }
+            let report = verify_receipt_evidence_bundle(
+                &bundle,
+                pinned_issuer.as_ref(),
+                recipient_did.as_ref(),
+                doc_sha256,
+                profile,
+                tsa_did.as_ref(),
+                require_timestamp,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "bundle": bundle,
+                    "verification": report,
+                }))?
+            );
+            if !report.valid || (require_all && !report.all_three_layers_verified) {
+                return Err("3-layer receipt verification failed".into());
+            }
+        }
+        "receipt-verify" => {
+            let bundle_path = args.get(2).ok_or("missing <bundle.json>")?;
+            let tail = &args[3..];
+            let profile = parse_flag_value(tail, "--profile");
+            let pinned_issuer: Option<DidJwk> = parse_flag_value(tail, "--relay-issuer")
+                .map(|s| s.parse())
+                .transpose()?;
+            let recipient_did: Option<DidJwk> = parse_flag_value(tail, "--recipient-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let doc_sha256 = parse_flag_value(tail, "--doc-sha256");
+            let tsa_did: Option<DidJwk> = parse_flag_value(tail, "--tsa-did")
+                .map(|s| s.parse())
+                .transpose()?;
+            let require_timestamp = tail.iter().any(|a| a == "--require-timestamp");
+            let require_all = tail.iter().any(|a| a == "--require-all-layers");
+
+            let raw = std::fs::read_to_string(bundle_path)?;
+            let bundle: ReceiptEvidenceBundle = serde_json::from_str(&raw)?;
+            let report = verify_receipt_evidence_bundle(
+                &bundle,
+                pinned_issuer.as_ref(),
+                recipient_did.as_ref(),
+                doc_sha256,
+                profile,
+                tsa_did.as_ref(),
+                require_timestamp,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.valid || (require_all && !report.all_three_layers_verified) {
+                return Err("offline receipt bundle verification failed".into());
+            }
         }
         "alias-bind" => {
             let path = args.get(2).ok_or("missing <keyfile.json>")?;
@@ -289,7 +444,7 @@ async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 &principal.signing,
                 send_types::AgentDelegationSubject {
                     id: agent_did,
-                    principal_did: principal.signing.did.clone(),
+                    principal_did: principal.signing.did().clone(),
                     signing_key_id: "#agent-1".into(),
                     encryption_key_id: None,
                     actor_type: send_types::ActorType::AiAgent,
@@ -1120,7 +1275,7 @@ mod tests {
             "send-client",
             "delegate-grant",
             principal_key.to_str().unwrap(),
-            agent.signing.did.as_str(),
+            agent.signing.did().as_str(),
             "inbox:read,envelope:send",
             "2",
             "cli-agent",
@@ -1132,8 +1287,8 @@ mod tests {
         let vc = issue_delegation_credential(
             &principal.signing,
             send_types::AgentDelegationSubject {
-                id: agent.signing.did.clone(),
-                principal_did: principal.signing.did.clone(),
+                id: agent.signing.did().clone(),
+                principal_did: principal.signing.did().clone(),
                 signing_key_id: "#agent-1".into(),
                 encryption_key_id: None,
                 actor_type: ActorType::AiAgent,
@@ -1154,7 +1309,7 @@ mod tests {
             "send-client",
             "delegate-verify",
             vc_path.to_str().unwrap(),
-            principal.signing.did.as_str(),
+            principal.signing.did().as_str(),
         ]))
         .await
         .unwrap();
@@ -1166,10 +1321,10 @@ mod tests {
             OrgOpenAuditAction::Open,
             None,
             Some("d1".into()),
-            principal.signing.did.clone(),
+            principal.signing.did().clone(),
             &agent.signing,
-            format!("{}#agent-1", principal.signing.did),
-            principal.signing.did.clone(),
+            format!("{}#agent-1", principal.signing.did()),
+            principal.signing.did().clone(),
             ActorType::AiAgent,
             None,
             None,
@@ -1184,10 +1339,10 @@ mod tests {
             OrgOpenAuditAction::Ack,
             None,
             Some("d1".into()),
-            principal.signing.did.clone(),
+            principal.signing.did().clone(),
             &agent.signing,
-            format!("{}#agent-1", principal.signing.did),
-            principal.signing.did.clone(),
+            format!("{}#agent-1", principal.signing.did()),
+            principal.signing.did().clone(),
             ActorType::AiAgent,
             None,
             None,
@@ -1209,7 +1364,7 @@ mod tests {
             "send-client",
             "audit-verify",
             audit_path.to_str().unwrap(),
-            agent.signing.did.as_str(),
+            agent.signing.did().as_str(),
         ]))
         .await
         .unwrap();
@@ -1218,7 +1373,7 @@ mod tests {
                 "send-client",
                 "audit-verify",
                 audit_path.to_str().unwrap(),
-                other.signing.did.as_str(),
+                other.signing.did().as_str(),
             ]))
             .await
             .is_err()
@@ -1269,10 +1424,10 @@ mod tests {
         run_cli(&s(&[
             "send-client",
             "oid4vp-session-create",
-            principal.signing.did.as_str(),
-            agent.signing.did.as_str(),
+            principal.signing.did().as_str(),
+            agent.signing.did().as_str(),
             "https://verifier.example",
-            principal.signing.did.as_str(),
+            principal.signing.did().as_str(),
             "org.iso.18013.5.1:family_name",
             "300",
         ]))
@@ -1282,10 +1437,10 @@ mod tests {
             run_cli(&s(&[
                 "send-client",
                 "oid4vp-session-create",
-                principal.signing.did.as_str(),
-                agent.signing.did.as_str(),
+                principal.signing.did().as_str(),
+                agent.signing.did().as_str(),
                 "https://verifier.example",
-                principal.signing.did.as_str(),
+                principal.signing.did().as_str(),
                 "missing_colon",
             ]))
             .await
@@ -1308,10 +1463,10 @@ mod tests {
         }];
         let session_plain = Oid4vpVerifierSession::create(
             "cli-vp-1",
-            principal.signing.did.as_str(),
-            agent.signing.did.as_str(),
+            principal.signing.did().as_str(),
+            agent.signing.did().as_str(),
             "https://verifier.example",
-            principal.signing.did.as_str(),
+            principal.signing.did().as_str(),
             "deadbeef",
             claims.clone(),
             None,
@@ -1345,7 +1500,7 @@ mod tests {
             "send-client",
             "oid4vp-verify",
             sess_plain_path.to_str().unwrap(),
-            agent.signing.did.as_str(),
+            agent.signing.did().as_str(),
             cred_plain_path.to_str().unwrap(),
             issuer_jwk_path.to_str().unwrap(),
             "mdl",
@@ -1356,10 +1511,10 @@ mod tests {
         // JWE-encrypted JSON vp_token path
         let session_jwe = Oid4vpVerifierSession::create(
             "cli-vp-2",
-            principal.signing.did.as_str(),
-            agent.signing.did.as_str(),
+            principal.signing.did().as_str(),
+            agent.signing.did().as_str(),
             "https://verifier.example",
-            principal.signing.did.as_str(),
+            principal.signing.did().as_str(),
             "cafebabe",
             claims.clone(),
             None,
@@ -1396,7 +1551,7 @@ mod tests {
             "send-client",
             "oid4vp-verify",
             sess_jwe_path.to_str().unwrap(),
-            agent.signing.did.as_str(),
+            agent.signing.did().as_str(),
             cred_jwe_path.to_str().unwrap(),
             issuer_jwk_path.to_str().unwrap(),
         ]))
@@ -1406,10 +1561,10 @@ mod tests {
         // JWE-encrypted raw CBOR path
         let session_raw = Oid4vpVerifierSession::create(
             "cli-vp-3",
-            principal.signing.did.as_str(),
-            agent.signing.did.as_str(),
+            principal.signing.did().as_str(),
+            agent.signing.did().as_str(),
             "https://verifier.example",
-            principal.signing.did.as_str(),
+            principal.signing.did().as_str(),
             "11223344",
             claims,
             None,
@@ -1440,7 +1595,7 @@ mod tests {
             "send-client",
             "oid4vp-verify",
             sess_raw_path.to_str().unwrap(),
-            agent.signing.did.as_str(),
+            agent.signing.did().as_str(),
             cred_raw_path.to_str().unwrap(),
             issuer_jwk_path.to_str().unwrap(),
         ]))

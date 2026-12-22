@@ -1102,7 +1102,7 @@ fn build_external_aad(
 /// Delegated signing context for sealing a delivery envelope on behalf of a Principal (Profile E).
 pub struct DelegatedSigner<'a> {
     pub principal_did: &'a DidJwk,
-    pub signing_key: &'a Es256SigningKeyPair,
+    pub signing_key: &'a dyn CoseSigner,
     /// Manifest signing subkey id (e.g. `"#agent-1"` or full `"did:jwk:...#agent-1"`).
     pub signing_key_id: &'a str,
 }

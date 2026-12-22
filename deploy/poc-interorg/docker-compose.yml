@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Local 2-Organization Inter-Org PQC File Transfer PoC
+# - Org A: Rust Relay (send-relay-bin, gov-pqc-2027) on http://localhost:8781
+# - Org B: Node Relay + Browser Web UI (gov-pqc-2027) on http://localhost:8782/app/
+#
+# Usage:
+#   cp .env.example .env
+#   docker compose up --build
+
+services:
+  relay-org-a:
+    build:
+      context: ../..
+      dockerfile: deploy/rust/Dockerfile
+    container_name: sorane-poc-org-a-rust
+    restart: unless-stopped
+    ports:
+      - "${ORG_A_PORT:-8781}:8080"
+    environment:
+      PORT: "8080"
+      RELAY_PUBLIC_URL: "http://127.0.0.1:${ORG_A_PORT:-8781}/api/delivery/v1"
+      DB_PATH: "/data/org-a-relay.sqlite"
+      BLOB_DIR: "/data/blobs"
+      DELIVERY_AGILITY_POLICY: "${DELIVERY_AGILITY_POLICY:-gov-pqc-2027}"
+      ADMIN_AUTH_TOKEN: "${ORG_A_ADMIN_TOKEN:-poc-org-a-admin-token-change-me}"
+    volumes:
+      - org_a_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  relay-org-b:
+    build:
+      context: ../..
+      dockerfile: deploy/container/Dockerfile
+    container_name: sorane-poc-org-b-node-web
+    restart: unless-stopped
+    ports:
+      - "${ORG_B_PORT:-8782}:8080"
+    environment:
+      PORT: "8080"
+      RELAY_PUBLIC_URL: "http://127.0.0.1:${ORG_B_PORT:-8782}/api/delivery/v1"
+      DB_PATH: "/data/org-b-relay.sqlite"
+      BLOB_DIR: "/data/blobs"
+      DELIVERY_AGILITY_POLICY: "${DELIVERY_AGILITY_POLICY:-gov-pqc-2027}"
+      ADMIN_AUTH_TOKEN: "${ORG_B_ADMIN_TOKEN:-poc-org-b-admin-token-change-me}"
+    volumes:
+      - org_b_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  org_a_data:
+  org_b_data:

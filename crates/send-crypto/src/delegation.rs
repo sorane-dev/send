@@ -2,7 +2,9 @@
 //! Profile E: AI Agent Delegation (AgentDelegationCredential), Human-in-the-Loop
 //! ApprovalAttestation, and Tamper-Evident Audit Log Hash Chain (OrgOpenAuditEntry v2).
 
-use crate::cose::{CoseError, Es256SigningKeyPair, sign_cose_sign1, verify_cose_sign1};
+#[cfg(test)]
+use crate::cose::Es256SigningKeyPair;
+use crate::cose::{CoseError, CoseSigner, sign_cose_sign1, verify_cose_sign1};
 use crate::mdoc::{
     DcqlClaimSpec, StatutoryBasis, VerifiedMdocDocument, is_individual_number_claim,
     validate_dcql_policy, verify_oid4vp_request_jwt,
@@ -210,8 +212,8 @@ pub fn matches_allowed_recipient(
     false
 }
 
-pub fn issue_delegation_credential(
-    issuer: &Es256SigningKeyPair,
+pub fn issue_delegation_credential<S: CoseSigner + ?Sized>(
+    issuer: &S,
     subject: AgentDelegationSubject,
     id: Option<String>,
     valid_from_ms: u64,
@@ -229,7 +231,7 @@ pub fn issue_delegation_credential(
     }
     let valid_from = format_rfc3339_utc_ms(valid_from_ms);
     let valid_until = format_rfc3339_utc_ms(valid_until_ms);
-    let verification_method = format!("{}#root", issuer.did);
+    let verification_method = format!("{}#root", issuer.did());
 
     let mut obj = serde_json::Map::new();
     obj.insert(
@@ -243,7 +245,7 @@ pub fn issue_delegation_credential(
     if let Some(ref vc_id) = id {
         obj.insert("id".into(), Value::String(vc_id.clone()));
     }
-    obj.insert("issuer".into(), Value::String(issuer.did.as_str().into()));
+    obj.insert("issuer".into(), Value::String(issuer.did().as_str().into()));
     obj.insert("validFrom".into(), Value::String(valid_from.clone()));
     obj.insert("validUntil".into(), Value::String(valid_until.clone()));
     obj.insert(
@@ -261,7 +263,7 @@ pub fn issue_delegation_credential(
             "AgentDelegationCredential".into(),
         ],
         id,
-        issuer: issuer.did.clone(),
+        issuer: issuer.did().clone(),
         valid_from: valid_from.clone(),
         valid_until,
         credential_subject: subject,
@@ -564,8 +566,8 @@ fn verify_delegation_inner(
     })
 }
 
-pub fn issue_approval_attestation(
-    principal: &Es256SigningKeyPair,
+pub fn issue_approval_attestation<S: CoseSigner + ?Sized>(
+    principal: &S,
     recipient_did: DidJwk,
     doc_sha256: Digest32,
     delegation_digest: Digest32,
@@ -573,18 +575,18 @@ pub fn issue_approval_attestation(
 ) -> Result<ApprovalAttestation, CoseError> {
     let body = serde_json::json!({
         "schema": "sorane.delivery.approval.v1",
-        "approved_by_did": principal.did,
+        "approved_by_did": principal.did(),
         "recipient_did": recipient_did,
         "doc_sha256": doc_sha256,
         "delegation_digest": delegation_digest,
         "approved_at": approved_at,
     });
     let payload = canonical_json_bytes(&body)?;
-    let kid = format!("{}#root", principal.did);
+    let kid = format!("{}#root", principal.did());
     let sig = sign_cose_sign1(&payload, principal, &kid, &[], vec![])?;
     Ok(ApprovalAttestation {
         schema: "sorane.delivery.approval.v1".into(),
-        approved_by_did: principal.did.clone(),
+        approved_by_did: principal.did().clone(),
         recipient_did,
         doc_sha256,
         delegation_digest,
@@ -643,14 +645,14 @@ pub fn compute_audit_entry_hash(entry: &OrgOpenAuditEntryV2) -> Result<Digest32,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn create_audit_entry_v2(
+pub fn create_audit_entry_v2<S: CoseSigner + ?Sized>(
     seq: u64,
     prev_entry_hash: Digest32,
     action: OrgOpenAuditAction,
     envelope_id: Option<EnvelopeId>,
     doc_id: Option<String>,
     recipient_did: DidJwk,
-    signer: &Es256SigningKeyPair,
+    signer: &S,
     opened_by_kid: String,
     on_behalf_of_did: DidJwk,
     actor_type: ActorType,
@@ -670,7 +672,7 @@ pub fn create_audit_entry_v2(
         envelope_id,
         doc_id,
         recipient_did,
-        opened_by_did: signer.did.clone(),
+        opened_by_did: signer.did().clone(),
         opened_by_kid: opened_by_kid.clone(),
         on_behalf_of_did,
         actor_type,

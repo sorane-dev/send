@@ -102,7 +102,7 @@ jobs:
           set -eo pipefail
           test -x target/debug/send-client
           test -x target/debug/send-relay-bin
-          node --test --test-reporter=tap test/interop/relay-parity.mjs test/interop/timestamp.mjs \
+          node --test --test-reporter=tap test/interop/relay-parity.mjs test/interop/interorg-poc.mjs test/interop/timestamp.mjs \
             test/kvs-aws-dynamodb-and-tee.test.mjs test/kvs-stateless-containers.test.mjs \
             test/roster-identity-match.test.mjs | tee "$RUNNER_TEMP/relay.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/relay.tap"

@@ -40,6 +40,7 @@ const ASSETS = [
   './protocol/chat-oid4vp.js',
   './protocol/cose-envelope.js',
   './protocol/crypto-agility.js',
+  './protocol/ds5x1-profile.js',
   './protocol/crypto-primitives-pure.js',
   './protocol/delivery-client.js',
   './protocol/delivery-envelope.js',

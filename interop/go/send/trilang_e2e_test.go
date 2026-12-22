@@ -145,9 +145,9 @@ func runTriLangMatrix(t *testing.T, root, rustClientBin, relayBase string) {
 	}
 
 	// 1. Provision identities in all 3 languages and publish manifests to the relay.
-	// 1a. Rust identity
+	// 1a. Rust identity (ES256 signing for Go SDK compat + X-Wing hybrid KEM)
 	rustKeyFile := filepath.Join(t.TempDir(), "rust-id.json")
-	keygenOut := runRustClient(t, rustClientBin, "keygen", rustKeyFile)
+	keygenOut := runRustClient(t, rustClientBin, "keygen", rustKeyFile, "--alg", "es256")
 	var rustID struct {
 		DID     string `json:"did"`
 		KeyHash string `json:"key_hash"`

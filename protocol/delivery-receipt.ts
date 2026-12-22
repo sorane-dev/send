@@ -223,11 +223,12 @@ export async function issueDeliveryReceiptCredential<TSubject extends object>(pa
   issuerPrivateJwk: ReceiptSigningPrivateJwk | { kty: string; alg?: string; [key: string]: unknown };
   issuerPublicJwk: P256PublicJwk | DeliveryPublicJwk;
   issuedAtMs?: number;
+  validFromIso?: string;
   evidence?: DeliveryReceiptEvidence;
 }): Promise<DeliveryReceiptCredential<TSubject>> {
   const issuedAtMs = params.issuedAtMs ?? Date.now();
   const issuerDid = didJwkFromPublicJwk(params.issuerPublicJwk);
-  const created = new Date(issuedAtMs).toISOString();
+  const created = params.validFromIso ?? new Date(issuedAtMs).toISOString();
   const verificationMethod = `${issuerDid}#root`;
 
   const unsigned: Omit<DeliveryReceiptCredential<TSubject>, 'proof'> = {
@@ -728,7 +729,8 @@ export async function attachPqcTimestampToReceipt<TSubject extends object>(
   const result = await issueDeliveryReceiptCredential({
     subject: vc.credentialSubject, receiptType: original.receiptType,
     issuerPrivateJwk: tsaParams.issuerPrivateJwk, issuerPublicJwk: tsaParams.issuerPublicJwk,
-    issuedAtMs: Date.parse(vc.validFrom), evidence: { ...vc.evidence, pqc_timestamp: pqcTimestamp },
+    issuedAtMs: Date.parse(vc.validFrom), validFromIso: vc.validFrom,
+    evidence: { ...vc.evidence, pqc_timestamp: pqcTimestamp },
   });
   if (!(await verifyDeliveryReceiptCredential(result, issuer)).valid
       || !(await verifyReceiptTimestampEvidence(result, pqcTimestamp.tsa_did, issuer)).valid) {
