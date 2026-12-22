@@ -48,7 +48,7 @@ target/debug/send-client receipt-verify ./poc-artifacts/receipt-bundle-timestamp
 
 ```bash
 cd deploy/poc-interorg
-cp .env.example .env
+cp env.example .env
 docker compose up --build
 ```
 

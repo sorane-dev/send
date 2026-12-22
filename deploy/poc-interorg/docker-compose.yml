@@ -4,7 +4,7 @@
 # - Org B: Node Relay + Browser Web UI (gov-pqc-2027) on http://localhost:8782/app/
 #
 # Usage:
-#   cp .env.example .env
+#   cp env.example .env
 #   docker compose up --build
 
 services:

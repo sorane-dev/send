@@ -21,7 +21,7 @@ npm run poc:interorg -- --out-dir ./poc-artifacts
 
 ```bash
 cd deploy/poc-interorg
-cp .env.example .env
+cp env.example .env
 docker compose up --build
 ```
 
