@@ -1205,7 +1205,33 @@
           <button type="button" id="btn-refresh-receipt-evidence" class="btn small-btn">再検証</button>
           <button type="button" id="btn-download-receipt-bundle" class="btn primary small-btn" disabled>3層証跡 JSON</button>
           <button type="button" id="btn-download-receipt-markdown" class="btn small-btn" disabled>Markdown 証明書</button>
+          <button type="button" id="btn-preview-receipt-markdown" class="btn small-btn" disabled>👁 証明書プレビュー</button>
         </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="modal-attachment-preview" class="modal" aria-labelledby="modal-preview-title">
+    <div class="modal-card preview-modal-card">
+      <div class="modal-head">
+        <h3 id="modal-preview-title">ローカル文書プレビュー（ゼロ知識 WASM）</h3>
+        <button type="button" class="icon-btn" data-close aria-label="閉じる">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="preview-badges">
+          <span class="badge" id="preview-privacy-badge">🔒 完全ローカル処理（サーバー送信なし）</span>
+          <span class="badge" id="preview-engine-badge"></span>
+          <span class="badge" id="preview-format-badge" hidden></span>
+          <span class="badge" id="preview-signature-badge" hidden></span>
+        </div>
+        <div id="preview-status" class="small muted" role="status">復号・解析中...</div>
+        <div class="btn-row mt-sm" id="preview-mode-bar" hidden>
+          <button type="button" id="btn-preview-mode-doc" class="btn small-btn primary">文書プレビュー</button>
+          <button type="button" id="btn-preview-mode-form" class="btn small-btn" hidden>XSLT 様式</button>
+          <button type="button" id="btn-preview-mode-json" class="btn small-btn" hidden>構造化 JSON</button>
+          <button type="button" id="btn-preview-save-printable" class="btn small-btn" hidden>印刷用 HTML 保存</button>
+        </div>
+        <iframe id="preview-sandbox-frame" class="preview-frame mt-sm" sandbox="" title="ローカル文書プレビュー"></iframe>
       </div>
     </div>
   </dialog>
