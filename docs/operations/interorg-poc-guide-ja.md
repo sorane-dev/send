@@ -149,8 +149,8 @@ docker compose up --build
        --out-md ./receipt-certificate.md --out-pdf ./receipt-certificate.pdf --require-all-layers
      ```
    - Web UI の `🧾 証跡` モーダルからも `Markdown 証明書` ボタンで同じ形式の `.md` を直接保存でき、`👁 証明書プレビュー` からブラウザ内ローカル表示も可能です。
-5. **公文書 XML / Markdown のゼロ知識ローカルプレビュー（`@sorane/gov-xml` v0.4.0 / `@sorane/mark` v0.10.2 WASM 連携）**:
-   - Web UI の受信メッセージに添付された公文書 XML / ZIP（e-Gov、e-Tax `.xtx`、eLTAX、JP PINT、法務局登記・地図、EDINET XBRL、法令 XML 等）や `.md` / `.procedure.md` は、**`👁 プレビュー`** ボタンからメモリ内復号・`<iframe sandbox="">` 内でゼロ知識閲覧（XMLDSig 署名検証・XSLT 様式・印刷用 HTML 保存含む）できます。
+5. **公文書 XML / PDF / Markdown のゼロ知識ローカルプレビュー（`@sorane/gov-xml` v0.5.0 / `@sorane/mark` v0.10.3 WASM 連携）**:
+   - Web UI の受信メッセージに添付された公文書 XML / ZIP / PDF（e-Gov、e-Tax `.xtx`、eLTAX、JP PINT、法務局登記・地図、EDINET XBRL、法令 XML、署名付き PDF 等）や `.md` / `.procedure.md` は、**`👁 プレビュー`** ボタンからメモリ内復号・`<iframe sandbox="">` 内でゼロ知識閲覧（XMLDSig / e-Gov ZIP / PDF 電子署名・RFC 3161 タイムスタンプ検証・XSLT 様式・印刷用 HTML 保存含む）できます。
    - 公開ビルドへ WASM パックを同梱する場合は、SHA-256 検証付きステージャを実行してからサイトをビルドします：
      ```bash
      npm run wasm:fetch && npm run build:site
