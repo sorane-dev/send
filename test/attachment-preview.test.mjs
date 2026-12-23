@@ -23,10 +23,12 @@ test('classifyPreviewKind detects official XML/ZIP and Markdown files by extensi
   assert.equal(classifyPreviewKind({ filename: 'return.xtx' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'edinet.xbrl' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'egov-package.zip' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'signed.pdf' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'receipt-cert.md' }), 'markdown');
   assert.equal(classifyPreviewKind({ filename: 'intake.procedure.md' }), 'markdown');
   assert.equal(classifyPreviewKind({ filename: 'blob.bin', mimeType: 'text/markdown' }), 'markdown');
   assert.equal(classifyPreviewKind({ filename: 'blob.bin', mimeType: 'application/vnd.custom+xml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'blob.bin', mimeType: 'application/pdf' }), 'gov-xml');
   assert.equal(
     classifyPreviewKind({ filename: 'unknown.dat', bytes: new TextEncoder().encode('<?xml version="1.0"?><Doc/>') }),
     'gov-xml',
@@ -35,9 +37,13 @@ test('classifyPreviewKind detects official XML/ZIP and Markdown files by extensi
     classifyPreviewKind({ filename: 'unknown.dat', bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00]) }),
     'gov-xml',
   );
+  assert.equal(
+    classifyPreviewKind({ filename: 'unknown.dat', bytes: new TextEncoder().encode('%PDF-1.7\n') }),
+    'gov-xml',
+  );
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
-  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.10.2');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.4.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.10.3');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.5.0');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -192,10 +198,32 @@ test('previewMarkdownAttachment renders via @sorane/mark WASM loader and falls b
   );
 });
 
-test('real @sorane/gov-xml v0.4.0 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('previewGovXmlAttachment inspects PDF signatures and falls back cleanly for PDFs', async () => {
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\n% mock signed pdf\n%%EOF\n');
+  const mockPdfLoader = {
+    async inspectXmlJson() { throw new Error('should not inspect PDF as XML'); },
+    async inspectXmlHtml() { throw new Error('should not inspect PDF as XML'); },
+    async verifyXmlSignaturesJson() {
+      return JSON.stringify({
+        signatures: [{ valid: true, signature_algorithm: 'SHA256withRSA', signer_subject: 'CN=City Hall' }],
+      });
+    },
+  };
+  const res = await previewGovXmlAttachment(pdfBytes, 'certificate.pdf', { loader: mockPdfLoader });
+  assert.equal(res.wasmLoaded, true);
+  assert.equal(res.formatId, 'pdf');
+  assert.equal(res.signatures?.allValid, true);
+  assert.match(res.sandboxHtml, /CN=City Hall/);
+
+  const fbPdf = buildFallbackXmlPreview(pdfBytes, 'certificate.pdf', 'missing');
+  assert.equal(fbPdf.wasmLoaded, false);
+  assert.equal(fbPdf.formatId, 'pdf');
+});
+
+test('real @sorane/gov-xml v0.5.0 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
-    t.skip('sibling @sorane/gov-xml v0.4.0 wasm loader not present in CI');
+    t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
     return;
   }
   const sampleXml = new TextEncoder().encode(
@@ -211,7 +239,7 @@ test('real @sorane/gov-xml v0.4.0 WASM integration smoke test (when local WASM i
     loaderUrl: pathToFileURL(siblingWasmLoader).href,
   });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.4.0');
+  assert.equal(res.engine, '@sorane/gov-xml@0.5.0');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);

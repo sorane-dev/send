@@ -10,19 +10,19 @@
 
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
-  tag: 'v0.10.2',
-  markVersion: '0.10.2',
-  govXmlVersion: '0.4.0',
+  tag: 'v0.10.3',
+  markVersion: '0.10.3',
+  govXmlVersion: '0.5.0',
   typesetVersion: '0.3.0',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.4.0-wasm.tar.gz',
-    markWasm: 'sorane-mark-0.10.2-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.5.0-wasm.tar.gz',
+    markWasm: 'sorane-mark-0.10.3-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.0-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.4.0-wasm.tar.gz': 'f4c3e57878f7f4bbe8ec0cd1872e0d7cff9bf52c830a7cac9c01e3d3e4914321',
-    'sorane-mark-0.10.2-wasm.tar.gz': '40a91bc81b9f13d409aa90aa756875f2ba31ea2e6ec625693fa9d35376c99a50',
-    'sorane-typeset-0.3.0-wasm.tar.gz': '423dec0549b8ee350b402ccf3e7834a0e5fa0eb4d4a596ba92868ce9a25cc657',
+    'sorane-gov-xml-0.5.0-wasm.tar.gz': 'cbcfec5a58598d0e4a9e796da987b0f2e2f3e2c433584574cde344d21d0464c3',
+    'sorane-mark-0.10.3-wasm.tar.gz': '3b0e5cdce275f61cc4fd3d201cf5b700930eb92df1b850b48ba00222878a7488',
+    'sorane-typeset-0.3.0-wasm.tar.gz': 'd68ea14165c3a33776ad4e2973088c144afa07396733cbd873bb878a66545bf8',
   },
 } as const;
 
@@ -76,7 +76,7 @@ export interface AttachmentPreviewResult {
   notice?: string;
 }
 
-const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|zip|xsl|xslt)$/i;
+const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|zip|xsl|xslt|pdf)$/i;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown|mkd)$/i;
 
 export function escapeHtmlText(value: string): string {
@@ -95,6 +95,18 @@ function isZipBytes(bytes?: Uint8Array): boolean {
     && bytes[0] === 0x50
     && bytes[1] === 0x4b
     && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07),
+  );
+}
+
+function isPdfBytes(bytes?: Uint8Array): boolean {
+  return Boolean(
+    bytes
+    && bytes.byteLength >= 5
+    && bytes[0] === 0x25
+    && bytes[1] === 0x50
+    && bytes[2] === 0x44
+    && bytes[3] === 0x46
+    && bytes[4] === 0x2d,
   );
 }
 
@@ -119,13 +131,14 @@ export function classifyPreviewKind(params: {
     GOV_XML_EXT_RE.test(name)
     || mime === 'application/xml'
     || mime === 'text/xml'
+    || mime === 'application/pdf'
     || mime === 'application/zip'
     || mime === 'application/x-zip-compressed'
     || mime.endsWith('+xml')
   ) {
     return 'gov-xml';
   }
-  if (isZipBytes(params.bytes) || looksLikeXmlBytes(params.bytes)) {
+  if (isZipBytes(params.bytes) || isPdfBytes(params.bytes) || looksLikeXmlBytes(params.bytes)) {
     return 'gov-xml';
   }
   return null;
@@ -232,20 +245,22 @@ export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
 
 export function buildFallbackXmlPreview(bytes: Uint8Array, filename: string, reason?: string): AttachmentPreviewResult {
   const zip = isZipBytes(bytes);
+  const pdf = isPdfBytes(bytes);
   const notice =
     `WASM 公文書ビューア (@sorane/gov-xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion}) が未配置のため簡易表示しています`
-    + '（運用側で npm run wasm:fetch && npm run build:site を実行すると様式表示・XMLDSig 検証が有効になります）。'
+    + '（運用側で npm run wasm:fetch && npm run build:site を実行すると様式表示・電子署名検証が有効になります）。'
     + (reason ? ` [${reason}]` : '');
-  if (zip) {
-    const body = `<p>ZIP パッケージ（${bytes.byteLength.toLocaleString('en-US')} bytes）。公文書 ZIP の構造化展開・XSLT 様式表示には <code>@sorane/gov-xml</code> WASM パックが必要です。</p>`;
+  if (zip || pdf) {
+    const label = pdf ? 'PDF 文書' : 'ZIP パッケージ';
+    const body = `<p>${label}（${bytes.byteLength.toLocaleString('en-US')} bytes）。${pdf ? 'PDF 電子署名・RFC 3161 タイムスタンプ検証' : '公文書 ZIP の構造化展開・XSLT 様式表示・e-Gov 署名検証'}には <code>@sorane/gov-xml</code> v${PINNED_SORANE_MARK_RELEASE.govXmlVersion} WASM パックが必要です。</p>`;
     return {
       kind: 'gov-xml',
       filename,
       title: filename,
       engine: 'fallback-local',
       wasmLoaded: false,
-      formatId: 'zip',
-      formatName: 'ZIP パッケージ（簡易表示）',
+      formatId: pdf ? 'pdf' : 'zip',
+      formatName: `${label}（簡易表示）`,
       sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename, notice }),
       notice,
     };
@@ -310,28 +325,49 @@ export async function previewGovXmlAttachment(
   }
 
   const wasmOpts = { variant: 'full', ...(options.wasmOptions ?? {}) };
+  let signatures: XmlSignatureSummary | undefined;
+  let rawSigObj: unknown = undefined;
+  if (typeof loader.verifyXmlSignaturesJson === 'function') {
+    try {
+      const sigJson = await loader.verifyXmlSignaturesJson(bytes, wasmOpts);
+      rawSigObj = JSON.parse(sigJson);
+      signatures = summarizeXmlSignatures(rawSigObj);
+    } catch {
+      signatures = {
+        present: false,
+        count: 0,
+        allValid: true,
+        label: '電子署名検証対象外',
+        details: [],
+      };
+    }
+  }
+
+  if (isPdfBytes(bytes)) {
+    const detailList = signatures?.details?.length
+      ? `<ul>${signatures.details.map((d) => `<li>${escapeHtmlText(d)}</li>`).join('')}</ul>`
+      : '<p>埋め込み電子署名は検出されませんでした。</p>';
+    const body = `<h1>${escapeHtmlText(filename)}</h1><p><strong>${escapeHtmlText(signatures?.label || 'PDF 電子署名検査完了')}</strong>（${bytes.byteLength.toLocaleString('en-US')} bytes）</p>${detailList}`;
+    return {
+      kind: 'gov-xml',
+      filename,
+      title: filename,
+      engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+      wasmLoaded: true,
+      formatId: 'pdf',
+      formatName: 'PDF 電子署名検査',
+      sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename }),
+      ...(rawSigObj !== undefined ? { structuredJson: JSON.stringify(rawSigObj, null, 2) } : {}),
+      ...(signatures ? { signatures } : {}),
+    };
+  }
+
   const docJsonStr = await loader.inspectXmlJson(bytes, wasmOpts);
   const doc = JSON.parse(docJsonStr) as Record<string, unknown>;
   const summaryHtml = await loader.inspectXmlHtml(bytes, wasmOpts);
   const printableHtml = typeof loader.inspectXmlPrintableHtml === 'function'
     ? await loader.inspectXmlPrintableHtml(bytes, wasmOpts)
     : undefined;
-
-  let signatures: XmlSignatureSummary | undefined;
-  if (typeof loader.verifyXmlSignaturesJson === 'function') {
-    try {
-      const sigJson = await loader.verifyXmlSignaturesJson(bytes, wasmOpts);
-      signatures = summarizeXmlSignatures(JSON.parse(sigJson));
-    } catch {
-      signatures = {
-        present: false,
-        count: 0,
-        allValid: true,
-        label: 'XMLDSig 検証対象外',
-        details: [],
-      };
-    }
-  }
 
   let formHtml: string | null = null;
   if (isZipBytes(bytes) && typeof loader.renderPackageJson === 'function') {

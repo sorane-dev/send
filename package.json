@@ -29,6 +29,7 @@
     "poc:interorg": "node scripts/poc-interorg-e2e.mjs",
     "receipt:cert": "node scripts/receipt-certificate.mjs",
     "wasm:fetch": "node scripts/fetch-mark-wasm.mjs",
+    "build:contact-bundle": "npm run build && node scripts/build-site-contact-bundle.mjs",
     "pack:mcp": "npm run build && node scripts/pack-mcp.mjs",
     "send:cli": "node mcp/cli.js",
     "send:mcp": "node mcp/server.js"
@@ -37,8 +38,8 @@
     "@types/node": "26.6.12",
     "fake-indexeddb": "6.2.9",
     "playwright-core": "1.66.1",
-    "typescript": "7.0.2",
-    "wrangler": "4.176.0"
+    "typescript": "7.1.2",
+    "wrangler": "4.177.0"
   },
   "overrides": {
     "miniflare": {
