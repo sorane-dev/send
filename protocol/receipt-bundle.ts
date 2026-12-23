@@ -299,10 +299,15 @@ function shortenDid(did?: string | null): string {
   return `\`${did.slice(0, 26)}…${did.slice(-12)}\``;
 }
 
-export async function computeReceiptBundleSha256(bundle: ReceiptEvidenceBundle): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(bundle));
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+export async function computeBytesSha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', copy));
   return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function computeReceiptBundleSha256(bundle: ReceiptEvidenceBundle): Promise<string> {
+  return computeBytesSha256Hex(new TextEncoder().encode(JSON.stringify(bundle)));
 }
 
 export function renderReceiptEvidenceMarkdown(options: ReceiptCertificateOptions): string {
