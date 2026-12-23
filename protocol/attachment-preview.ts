@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.4.0 (Japanese official XML / ZIP + offline XMLDSig)
- * and `@sorane/mark` v0.10.2 (Markdown / `.procedure.md` / receipt certificates).
+ * `@sorane/gov-xml` v0.7.0 (Japanese official XML / ZIP / GML / KML / GPX + offline XMLDSig)
+ * and `@sorane/mark` v0.11.0 (Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -10,19 +10,19 @@
 
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
-  tag: 'v0.10.3',
-  markVersion: '0.10.3',
-  govXmlVersion: '0.5.0',
+  tag: 'v0.11.0',
+  markVersion: '0.11.0',
+  govXmlVersion: '0.7.0',
   typesetVersion: '0.3.0',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.5.0-wasm.tar.gz',
-    markWasm: 'sorane-mark-0.10.3-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.7.0-wasm.tar.gz',
+    markWasm: 'sorane-mark-0.11.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.0-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.5.0-wasm.tar.gz': 'cbcfec5a58598d0e4a9e796da987b0f2e2f3e2c433584574cde344d21d0464c3',
-    'sorane-mark-0.10.3-wasm.tar.gz': '3b0e5cdce275f61cc4fd3d201cf5b700930eb92df1b850b48ba00222878a7488',
-    'sorane-typeset-0.3.0-wasm.tar.gz': 'd68ea14165c3a33776ad4e2973088c144afa07396733cbd873bb878a66545bf8',
+    'sorane-gov-xml-0.7.0-wasm.tar.gz': '2234bdd4a782d3086957e8cc444d91aa31324cb036c1b69ba7c1cf7af4733b04',
+    'sorane-mark-0.11.0-wasm.tar.gz': '8d684670a6bc32ed25418a2702941c6e9d558dce584d17461cf2efaae7a0f1e7',
+    'sorane-typeset-0.3.0-wasm.tar.gz': 'f8c4727c6fbb4794481b96af478150afdf03c8edd78ebe93d7bd60a4cc43725e',
   },
 } as const;
 
@@ -76,7 +76,7 @@ export interface AttachmentPreviewResult {
   notice?: string;
 }
 
-const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|zip|xsl|xslt|pdf)$/i;
+const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|ixbrl|gml|kml|gpx|zip|xsl|xslt|pdf)$/i;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown|mkd)$/i;
 
 export function escapeHtmlText(value: string): string {
