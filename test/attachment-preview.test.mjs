@@ -15,6 +15,7 @@ import {
   escapeHtmlText,
   previewGovXmlAttachment,
   previewMarkdownAttachment,
+  summarizeXmlSecurityAudit,
   summarizeXmlSignatures,
 } from '../protocol/attachment-preview.js';
 
@@ -24,8 +25,13 @@ test('classifyPreviewKind detects official XML/ZIP and Markdown files by extensi
   assert.equal(classifyPreviewKind({ filename: 'edinet.xbrl' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'edinet.ixbrl' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'plateau.gml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'road.landxml' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'route.kml' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'track.gpx' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'spdx.rdf' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'package.opf' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'model.ifcxml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'feed.atom' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'egov-package.zip' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'signed.pdf' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'receipt-cert.md' }), 'markdown');
@@ -47,8 +53,9 @@ test('classifyPreviewKind detects official XML/ZIP and Markdown files by extensi
   );
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
   assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.11.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'gov-xml-v0.9.0');
   assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.11.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.7.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.9.0');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -225,7 +232,62 @@ test('previewGovXmlAttachment inspects PDF signatures and falls back cleanly for
   assert.equal(fbPdf.formatId, 'pdf');
 });
 
-test('real @sorane/gov-xml v0.7.0 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('summarizeXmlSecurityAudit and previewGovXmlAttachment block XXE and surface non-blocking warnings', async () => {
+  const clean = summarizeXmlSecurityAudit({ safe: true, blocked_by_strict_parser: false, findings: [] });
+  assert.equal(clean.safe, true);
+  assert.equal(clean.highestSeverity, 'none');
+  assert.match(clean.label, /問題なし/);
+
+  const warn = summarizeXmlSecurityAudit({
+    safe: false,
+    blocked_by_strict_parser: false,
+    findings: [{ code: 'xslt_document_call', severity: 'medium', location: 'line 4', message: 'document() call detected' }],
+  });
+  assert.equal(warn.safe, false);
+  assert.equal(warn.blockedByStrictParser, false);
+  assert.equal(warn.highestSeverity, 'medium');
+  assert.match(warn.label, /警告/);
+
+  const xxeBytes = new TextEncoder().encode('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>');
+  const blockingLoader = {
+    async inspectXmlJson() { throw new Error('must not inspect blocked XXE XML'); },
+    async inspectXmlHtml() { throw new Error('must not render blocked XXE XML'); },
+    async auditXmlSecurityJson() {
+      return JSON.stringify({
+        safe: false,
+        blocked_by_strict_parser: true,
+        findings: [
+          { code: 'doctype_internal_subset', severity: 'high', location: 'line 1', message: 'internal DTD subset' },
+          { code: 'external_entity_declaration', severity: 'critical', location: 'line 1', message: 'external SYSTEM entity' },
+        ],
+      });
+    },
+  };
+  const blockedRes = await previewGovXmlAttachment(xxeBytes, 'evil.xml', { loader: blockingLoader });
+  assert.equal(blockedRes.wasmLoaded, true);
+  assert.equal(blockedRes.formatId, 'xml-security-blocked');
+  assert.equal(blockedRes.securityAudit?.blockedByStrictParser, true);
+  assert.equal(blockedRes.securityAudit?.highestSeverity, 'critical');
+  assert.match(blockedRes.sandboxHtml, /external_entity_declaration/);
+
+  const warnLoader = {
+    async inspectXmlJson() { return JSON.stringify({ format_id: 'generic-xml', title: 'Notice' }); },
+    async inspectXmlHtml() { return '<p>Body</p>'; },
+    async auditXmlSecurityJson() {
+      return JSON.stringify({
+        safe: false,
+        blocked_by_strict_parser: false,
+        findings: [{ code: 'xsw_duplicate_id', severity: 'high', location: 'line 2', message: 'duplicate Id attribute' }],
+      });
+    },
+  };
+  const warnRes = await previewGovXmlAttachment(new TextEncoder().encode('<Doc/>'), 'warn.xml', { loader: warnLoader });
+  assert.equal(warnRes.securityAudit?.safe, false);
+  assert.match(warnRes.notice ?? '', /xsw_duplicate_id/);
+  assert.match(warnRes.sandboxHtml, /xsw_duplicate_id/);
+});
+
+test('real @sorane/gov-xml v0.9.0 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
     t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
@@ -244,8 +306,11 @@ test('real @sorane/gov-xml v0.7.0 WASM integration smoke test (when local WASM i
     loaderUrl: pathToFileURL(siblingWasmLoader).href,
   });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.7.0');
+  assert.equal(res.engine, '@sorane/gov-xml@0.9.0');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);
+  if (res.securityAudit) {
+    assert.equal(res.securityAudit.safe, true);
+  }
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.7.0 (Japanese official XML / ZIP / GML / KML / GPX + offline XMLDSig)
+ * `@sorane/gov-xml` v0.9.0 (Japanese official/security/geospatial XML / ZIP + offline XMLDSig & XXE/XSLT/XSW audit)
  * and `@sorane/mark` v0.11.0 (Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
@@ -11,16 +11,17 @@
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
   tag: 'v0.11.0',
+  govXmlTag: 'gov-xml-v0.9.0',
   markVersion: '0.11.0',
-  govXmlVersion: '0.7.0',
+  govXmlVersion: '0.9.0',
   typesetVersion: '0.3.0',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.7.0-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.9.0-wasm.tar.gz',
     markWasm: 'sorane-mark-0.11.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.0-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.7.0-wasm.tar.gz': '2234bdd4a782d3086957e8cc444d91aa31324cb036c1b69ba7c1cf7af4733b04',
+    'sorane-gov-xml-0.9.0-wasm.tar.gz': '5ba8cfc243a82d26feb3d2a43e99adfcee4d03085d05936eb0aa827a6f10e8fc',
     'sorane-mark-0.11.0-wasm.tar.gz': '8d684670a6bc32ed25418a2702941c6e9d558dce584d17461cf2efaae7a0f1e7',
     'sorane-typeset-0.3.0-wasm.tar.gz': 'f8c4727c6fbb4794481b96af478150afdf03c8edd78ebe93d7bd60a4cc43725e',
   },
@@ -39,6 +40,7 @@ export interface GovXmlWasmLoader {
   inspectXmlMarkdown?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
   inspectXmlSvg?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
   verifyXmlSignaturesJson?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
+  auditXmlSecurityJson?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
   renderPackageJson?(input: Uint8Array, options?: Record<string, unknown>): Promise<string>;
 }
 
@@ -60,6 +62,15 @@ export interface XmlSignatureSummary {
   details: string[];
 }
 
+export interface XmlSecurityAuditSummary {
+  safe: boolean;
+  blockedByStrictParser: boolean;
+  findingCount: number;
+  highestSeverity: 'none' | 'info' | 'low' | 'medium' | 'high' | 'critical';
+  label: string;
+  details: string[];
+}
+
 export interface AttachmentPreviewResult {
   kind: AttachmentPreviewKind;
   filename: string;
@@ -73,10 +84,11 @@ export interface AttachmentPreviewResult {
   formHtml?: string | null;
   structuredJson?: string;
   signatures?: XmlSignatureSummary;
+  securityAudit?: XmlSecurityAuditSummary;
   notice?: string;
 }
 
-const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|ixbrl|gml|kml|gpx|zip|xsl|xslt|pdf)$/i;
+const GOV_XML_EXT_RE = /\.(?:xml|xtx|xbrl|ixbrl|gml|landxml|kml|gpx|rdf|opf|ncx|ifcxml|rss|atom|zip|xsl|xslt|pdf)$/i;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown|mkd)$/i;
 
 export function escapeHtmlText(value: string): string {
@@ -305,6 +317,56 @@ async function loadDynamicModule<T>(url: string): Promise<T> {
   return (await import(url)) as T;
 }
 
+const AUDIT_SEVERITY_RANK: Record<XmlSecurityAuditSummary['highestSeverity'], number> = {
+  none: 0,
+  info: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  critical: 5,
+};
+
+export function summarizeXmlSecurityAudit(raw: unknown): XmlSecurityAuditSummary {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const findings = Array.isArray(obj.findings) ? obj.findings : [];
+  const blocked = obj.blocked_by_strict_parser === true;
+  let highest: XmlSecurityAuditSummary['highestSeverity'] = 'none';
+  const details: string[] = [];
+
+  for (const item of findings) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Record<string, unknown>;
+    const rawSev = typeof f.severity === 'string' ? f.severity.toLowerCase() : 'info';
+    const sev: XmlSecurityAuditSummary['highestSeverity'] =
+      rawSev === 'critical' || rawSev === 'high' || rawSev === 'medium' || rawSev === 'low' || rawSev === 'info'
+        ? rawSev
+        : 'info';
+    if (AUDIT_SEVERITY_RANK[sev] > AUDIT_SEVERITY_RANK[highest]) {
+      highest = sev;
+    }
+    const code = typeof f.code === 'string' ? f.code : 'finding';
+    const loc = typeof f.location === 'string' && f.location ? ` (${f.location})` : '';
+    const msg = typeof f.message === 'string' ? f.message : '';
+    details.push(`[${sev.toUpperCase()}] ${code}${loc}: ${msg}`.trim());
+  }
+
+  const safe = obj.safe === true && !blocked && findings.length === 0;
+  const label = blocked
+    ? `XML セキュリティ遮断 (${findings.length}件・最大 ${highest.toUpperCase()})`
+    : safe
+      ? '静的セキュリティ監査: 問題なし (XXE/XSLT/XSW)'
+      : `XML セキュリティ警告 (${findings.length}件・最大 ${highest.toUpperCase()})`;
+
+  return {
+    safe,
+    blockedByStrictParser: blocked,
+    findingCount: findings.length,
+    highestSeverity: highest,
+    label,
+    details,
+  };
+}
+
 export async function previewGovXmlAttachment(
   bytes: Uint8Array,
   filename: string,
@@ -325,6 +387,42 @@ export async function previewGovXmlAttachment(
   }
 
   const wasmOpts = { variant: 'full', ...(options.wasmOptions ?? {}) };
+  let securityAudit: XmlSecurityAuditSummary | undefined;
+  let rawAuditObj: unknown = undefined;
+  if (!isPdfBytes(bytes) && !isZipBytes(bytes) && typeof loader.auditXmlSecurityJson === 'function') {
+    try {
+      const auditJson = await loader.auditXmlSecurityJson(bytes, wasmOpts);
+      rawAuditObj = JSON.parse(auditJson);
+      securityAudit = summarizeXmlSecurityAudit(rawAuditObj);
+    } catch {
+      securityAudit = undefined;
+    }
+  }
+
+  if (securityAudit?.blockedByStrictParser) {
+    const detailItems = securityAudit.details
+      .map((d) => `<li>${escapeHtmlText(d)}</li>`)
+      .join('');
+    const body =
+      `<h1>${escapeHtmlText(filename)}</h1>`
+      + `<p><strong>${escapeHtmlText(securityAudit.label)}</strong></p>`
+      + '<p>危険な XML 構文（XXE / 内部 DTD サブセット等）が検出されたため、厳格パーサによりプレビュー展開を遮断しました。</p>'
+      + (detailItems ? `<ul>${detailItems}</ul>` : '');
+    return {
+      kind: 'gov-xml',
+      filename,
+      title: filename,
+      engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+      wasmLoaded: true,
+      formatId: 'xml-security-blocked',
+      formatName: 'XML セキュリティ監査（遮断）',
+      sandboxHtml: buildSandboxedPreviewDocument(body, { title: filename, notice: securityAudit.label }),
+      structuredJson: JSON.stringify(rawAuditObj, null, 2),
+      securityAudit,
+      notice: securityAudit.label,
+    };
+  }
+
   let signatures: XmlSignatureSummary | undefined;
   let rawSigObj: unknown = undefined;
   if (typeof loader.verifyXmlSignaturesJson === 'function') {
@@ -392,6 +490,9 @@ export async function previewGovXmlAttachment(
       ? doc.title
       : formatId;
   const title = typeof doc.title === 'string' && doc.title.trim().length > 0 ? doc.title : filename;
+  const auditNotice = securityAudit && !securityAudit.safe
+    ? `${securityAudit.label}: ${securityAudit.details.slice(0, 3).join(' / ')}`
+    : undefined;
 
   return {
     kind: 'gov-xml',
@@ -401,11 +502,13 @@ export async function previewGovXmlAttachment(
     wasmLoaded: true,
     formatId,
     formatName,
-    sandboxHtml: buildSandboxedPreviewDocument(summaryHtml, { title }),
+    sandboxHtml: buildSandboxedPreviewDocument(summaryHtml, { title, ...(auditNotice ? { notice: auditNotice } : {}) }),
     ...(printableHtml ? { printableHtml } : {}),
     ...(formHtml ? { formHtml } : {}),
     structuredJson: JSON.stringify(doc, null, 2),
     ...(signatures ? { signatures } : {}),
+    ...(securityAudit ? { securityAudit } : {}),
+    ...(auditNotice ? { notice: auditNotice } : {}),
   };
 }
 
