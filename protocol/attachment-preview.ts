@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.11.0 (Japanese official/security/geospatial XML / SVG / ZIP + offline XMLDSig, XXE/XSLT/XSW audit & CDR disarming)
- * and `@sorane/mark` v0.13.0 (Markdown / `.procedure.md` / receipt certificates).
+ * `@sorane/gov-xml` v0.11.1 (Japanese official/security/geospatial XML / SVG / ZIP + offline XMLDSig, XXE/XSLT/XSW audit & CDR disarming)
+ * and `@sorane/mark` v0.13.1 (Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -10,20 +10,20 @@
 
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
-  tag: 'v0.13.0',
-  govXmlTag: 'v0.13.0',
-  markVersion: '0.13.0',
-  govXmlVersion: '0.11.0',
-  typesetVersion: '0.3.0',
+  tag: 'v0.13.1',
+  govXmlTag: 'v0.13.1',
+  markVersion: '0.13.1',
+  govXmlVersion: '0.11.1',
+  typesetVersion: '0.3.1',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.11.0-wasm.tar.gz',
-    markWasm: 'sorane-mark-0.13.0-wasm.tar.gz',
-    typesetWasm: 'sorane-typeset-0.3.0-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.11.1-wasm.tar.gz',
+    markWasm: 'sorane-mark-0.13.1-wasm.tar.gz',
+    typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.11.0-wasm.tar.gz': '34629b1876aab13e3744e3e40d2151a40c9010057ab3ec1806207a3b60d4ebee',
-    'sorane-mark-0.13.0-wasm.tar.gz': 'b9ad1d9e34b29171aa0ea9d1491fad23807588fe43283e8f79680c34d81ff2d8',
-    'sorane-typeset-0.3.0-wasm.tar.gz': '518ebfb1fe82767ca999e85f1165a6c12d2384f8b656987609b41544fe7efc8a',
+    'sorane-gov-xml-0.11.1-wasm.tar.gz': '5d8977149e207ff67e0adbb4ec5199f51b8f095b899c67b5df0017cbcfb30782',
+    'sorane-mark-0.13.1-wasm.tar.gz': 'cba1de85fce1a15f80b5ac984d4ef2f26d79cdad04bae7c6445448f28a848e0c',
+    'sorane-typeset-0.3.1-wasm.tar.gz': '13b826a8073d7588505e9af650f8172a25da504c2ae8c43bdd316f010350a765',
   },
 } as const;
 
