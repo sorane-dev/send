@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
- * Download, SHA-256 verify, and stage pinned `@sorane/gov-xml` v0.12.0 and
- * `@sorane/mark` v0.14.0 WebAssembly assets into `site/app/wasm/` so
+ * Download, SHA-256 verify, and stage pinned `@sorane/gov-xml` v0.12.1 (`sorane-dev/xml`) and
+ * `@sorane/mark` v0.14.0 (`sorane-dev/mark`) WebAssembly assets into `site/app/wasm/` so
  * `npm run build:site` bundles them into `dist/app/wasm/` for on-demand
  * zero-knowledge attachment previews in the PWA.
  */
@@ -41,7 +41,7 @@ export function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
-async function acquireVerifiedTarball(assetName, releaseTag, destPath, fromDir) {
+async function acquireVerifiedTarball(assetName, repo, releaseTag, destPath, fromDir) {
   const expectedSha = PINNED_SORANE_MARK_RELEASE.sha256[assetName];
   if (!expectedSha) {
     throw new Error(`No pinned SHA-256 hash for asset: ${assetName}`);
@@ -53,7 +53,7 @@ async function acquireVerifiedTarball(assetName, releaseTag, destPath, fromDir) 
     }
     cpSync(localPath, destPath);
   } else {
-    const url = `https://github.com/${PINNED_SORANE_MARK_RELEASE.repo}/releases/download/${releaseTag}/${assetName}`;
+    const url = `https://github.com/${repo}/releases/download/${releaseTag}/${assetName}`;
     const res = await fetch(url);
     if (!res.ok) {
       throw new Error(`Failed to download ${url} (HTTP ${res.status})`);
@@ -101,15 +101,17 @@ export async function fetchMarkWasmAssets(opts) {
 
     if (!opts.markOnly) {
       const asset = PINNED_SORANE_MARK_RELEASE.assets.govXmlWasm;
+      const govXmlRepo = PINNED_SORANE_MARK_RELEASE.govXmlRepo ?? PINNED_SORANE_MARK_RELEASE.repo;
       const tarPath = join(tmp, asset);
       const extractDir = join(tmp, 'gov-xml-extract');
       mkdirSync(extractDir, { recursive: true });
-      await acquireVerifiedTarball(asset, PINNED_SORANE_MARK_RELEASE.govXmlTag, tarPath, opts.fromDir);
+      await acquireVerifiedTarball(asset, govXmlRepo, PINNED_SORANE_MARK_RELEASE.govXmlTag, tarPath, opts.fromDir);
       execFileSync('tar', ['-xzf', tarPath, '-C', extractDir]);
       const dest = join(opts.outDir, 'gov-xml');
       stageExtractedFiles(extractDir, dest, ['loader.mjs', 'full', 'LICENSE-MIT', 'LICENSE-APACHE']);
       staged.push({
         asset,
+        repo: govXmlRepo,
         tag: PINNED_SORANE_MARK_RELEASE.govXmlTag,
         target: dest,
         sha256: PINNED_SORANE_MARK_RELEASE.sha256[asset],
@@ -121,7 +123,7 @@ export async function fetchMarkWasmAssets(opts) {
       const tarPath = join(tmp, asset);
       const extractDir = join(tmp, 'mark-extract');
       mkdirSync(extractDir, { recursive: true });
-      await acquireVerifiedTarball(asset, PINNED_SORANE_MARK_RELEASE.tag, tarPath, opts.fromDir);
+      await acquireVerifiedTarball(asset, PINNED_SORANE_MARK_RELEASE.repo, PINNED_SORANE_MARK_RELEASE.tag, tarPath, opts.fromDir);
       execFileSync('tar', ['-xzf', tarPath, '-C', extractDir]);
       const dest = join(opts.outDir, 'mark');
       const keep = opts.allMarkFences
@@ -130,6 +132,7 @@ export async function fetchMarkWasmAssets(opts) {
       stageExtractedFiles(extractDir, dest, keep);
       staged.push({
         asset,
+        repo: PINNED_SORANE_MARK_RELEASE.repo,
         tag: PINNED_SORANE_MARK_RELEASE.tag,
         target: dest,
         sha256: PINNED_SORANE_MARK_RELEASE.sha256[asset],
@@ -137,6 +140,7 @@ export async function fetchMarkWasmAssets(opts) {
     }
     return {
       release: PINNED_SORANE_MARK_RELEASE.tag,
+      govXmlRepo: PINNED_SORANE_MARK_RELEASE.govXmlRepo ?? PINNED_SORANE_MARK_RELEASE.repo,
       govXmlRelease: PINNED_SORANE_MARK_RELEASE.govXmlTag,
       staged,
     };

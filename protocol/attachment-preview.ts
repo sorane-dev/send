@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.12.0 (Japanese official/security/geospatial XML / SVG / ZIP + offline XMLDSig/XAdES-LTV/PAdES-LTV, XXE/XSLT/XSW audit & CDR disarming)
- * and `@sorane/mark` v0.14.0 (Markdown / `.procedure.md` / receipt certificates).
+ * `@sorane/gov-xml` v0.12.1 (`sorane-dev/xml`: Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, XXE/XSLT/XSW audit & CDR disarming)
+ * and `@sorane/mark` v0.14.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -10,18 +10,19 @@
 
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
+  govXmlRepo: 'sorane-dev/xml',
   tag: 'v0.14.0',
-  govXmlTag: 'v0.14.0',
+  govXmlTag: 'v0.12.1',
   markVersion: '0.14.0',
-  govXmlVersion: '0.12.0',
+  govXmlVersion: '0.12.1',
   typesetVersion: '0.3.1',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.12.0-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.12.1-wasm.tar.gz',
     markWasm: 'sorane-mark-0.14.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.12.0-wasm.tar.gz': '152305c1c0695302dcef48e814a6812d24676b4d85f25331d31c3365ffefc00d',
+    'sorane-gov-xml-0.12.1-wasm.tar.gz': '321bc76a16c24c8770072782b9f91a59147adc0f05706b34a536af08d7dd3268',
     'sorane-mark-0.14.0-wasm.tar.gz': 'd3b80ab3c355f397c1aa5b75109324cc3ea3990706b3b1285f4131ded0cffccc',
     'sorane-typeset-0.3.1-wasm.tar.gz': '27ab952ddc8a0045bbf1a70bbae18e6d415e248757be0fb92db0309603e80f1c',
   },
@@ -142,15 +143,21 @@ function isZipBytes(bytes?: Uint8Array): boolean {
 }
 
 function isPdfBytes(bytes?: Uint8Array): boolean {
-  return Boolean(
-    bytes
-    && bytes.byteLength >= 5
-    && bytes[0] === 0x25
-    && bytes[1] === 0x50
-    && bytes[2] === 0x44
-    && bytes[3] === 0x46
-    && bytes[4] === 0x2d,
-  );
+  if (!bytes || bytes.byteLength < 5) return false;
+  const limit = Math.min(bytes.byteLength, 1024);
+  for (let i = 0; i <= limit - 5; i++) {
+    if (bytes[i] === 0x3c) return false; // XML '<' before any %PDF- header
+    if (
+      bytes[i] === 0x25
+      && bytes[i + 1] === 0x50
+      && bytes[i + 2] === 0x44
+      && bytes[i + 3] === 0x46
+      && bytes[i + 4] === 0x2d
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function looksLikeXmlBytes(bytes?: Uint8Array): boolean {
