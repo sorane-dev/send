@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
- * Download, SHA-256 verify, and stage pinned `@sorane/gov-xml` v0.11.1 and
- * `@sorane/mark` v0.13.1 WebAssembly assets into `site/app/wasm/` so
+ * Download, SHA-256 verify, and stage pinned `@sorane/gov-xml` v0.12.0 and
+ * `@sorane/mark` v0.14.0 WebAssembly assets into `site/app/wasm/` so
  * `npm run build:site` bundles them into `dist/app/wasm/` for on-demand
  * zero-knowledge attachment previews in the PWA.
  */
