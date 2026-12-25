@@ -1785,15 +1785,15 @@ function showPreviewResult(result, source = null) {
   if (secEl) {
     secEl.hidden = !result.securityAudit;
     secEl.textContent = result.securityAudit?.label || '';
+    // Align with soraneMark v0.13.1: static security audit findings are surfaced as caution
+    // (`tone-warn`); red (`tone-danger`) is reserved strictly for signature/authenticity failure.
     applyBadgeTone(
       secEl,
       !result.securityAudit
         ? ''
-        : result.securityAudit.blockedByStrictParser
-          ? 'tone-danger'
-          : result.securityAudit.safe
-            ? 'tone-ok'
-            : 'tone-warn',
+        : result.securityAudit.safe
+          ? 'tone-ok'
+          : 'tone-warn',
     );
   }
   if (cdrEl) {

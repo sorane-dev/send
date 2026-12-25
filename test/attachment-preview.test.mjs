@@ -55,10 +55,10 @@ test('classifyPreviewKind detects official XML/ZIP/SVG and Markdown files by ext
     'gov-xml',
   );
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
-  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.13.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.13.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.11.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.13.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.13.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.11.1');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -401,7 +401,7 @@ test('summarizeXmlCdrReport, one-shot processDocumentJson, and disarmGovXmlAttac
   );
 });
 
-test('real @sorane/gov-xml v0.11.0 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('real @sorane/gov-xml v0.11.1 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
     t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
@@ -419,7 +419,7 @@ test('real @sorane/gov-xml v0.11.0 WASM integration smoke test (when local WASM 
   );
   const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', { loaderUrl });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.11.0');
+  assert.equal(res.engine, '@sorane/gov-xml@0.11.1');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);
