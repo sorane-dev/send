@@ -1352,6 +1352,14 @@ impl RelayStore for MemoryRelayStore {
     }
 }
 
+// Compare by issuance second first. At equal times a disable takes precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignal {
+    pub issued_at: u64,
+    pub disabled: bool,
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2565,12 +2573,4 @@ pub(crate) mod tests {
             "kjson"
         );
     }
-}
-
-// Compare by issuance second first. At equal times a disable takes precedence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountSignal {
-    pub issued_at: u64,
-    pub disabled: bool,
 }
