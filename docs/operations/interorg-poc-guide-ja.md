@@ -149,8 +149,8 @@ docker compose up --build
        --out-md ./receipt-certificate.md --out-pdf ./receipt-certificate.pdf --require-all-layers
      ```
    - Web UI の `🧾 証跡` モーダルからも `Markdown 証明書` ボタンで同じ形式の `.md` を直接保存でき、`👁 証明書プレビュー` からブラウザ内ローカル表示も可能です。
-5. **公文書 XML / SVG / PDF / Markdown のゼロ知識ローカルプレビュー・CDR 無害化（`@sorane/gov-xml` v0.11.1 / `@sorane/mark` v0.13.1 WASM 連携）**:
-   - Web UI の受信メッセージに添付された公文書・セキュリティ・地理空間 XML / SVG / ZIP / PDF（e-Gov、e-Tax `.xtx`、eLTAX、JP PINT / Peppol UBL、法務局登記・地図、EDINET XBRL / iXBRL、PMDA 添付文書、CycloneDX / SPDX / JVN / SCAP、SAML / XACML、JATS / TEI / EPUB OPF、IFCXML、DCAT RDF/XML、ボーリング柱状図、LandXML、基盤地図情報 GML、PLATEAU CityGML、法令 XML、署名付き PDF 等）や `.md` / `.procedure.md` は、**`👁 プレビュー`** ボタンからメモリ内復号・`<iframe sandbox="">` 内でゼロ知識閲覧（統合ワンショット WASM パイプラインによる XXE / XSLT / XSW 静的セキュリティ監査・XMLDSig / e-Gov ZIP / PDF 電子署名・RFC 3161 タイムスタンプ検証・XSLT 様式・印刷用 HTML 保存・**CDR 無害化済みファイルのローカル保存**を含む）できます。
+5. **公文書 XML / SVG / PDF / Markdown のゼロ知識ローカルプレビュー・CDR 無害化（`@sorane/gov-xml` v0.12.0 / `@sorane/mark` v0.14.0 WASM 連携）**:
+   - Web UI の受信メッセージに添付された公文書・セキュリティ・地理空間 XML / SVG / ZIP / PDF（e-Gov、e-Tax `.xtx`、eLTAX、JP PINT / Peppol UBL、法務局登記・地図、EDINET XBRL / iXBRL、PMDA 添付文書、CycloneDX / SPDX / JVN / SCAP、SAML / XACML、JATS / TEI / EPUB OPF、IFCXML、DCAT RDF/XML、ボーリング柱状図、LandXML、基盤地図情報 GML、PLATEAU CityGML、法令 XML、署名付き PDF 等）や `.md` / `.procedure.md` は、**`👁 プレビュー`** ボタンからメモリ内復号・`<iframe sandbox="">` 内でゼロ知識閲覧（統合ワンショット WASM パイプラインによる XXE / XSLT / XSW 静的セキュリティ監査・最大 16 MiB 対応の XMLDSig / XAdES-LTV / PAdES-LTV / e-Gov ZIP / PDF 電子署名・RFC 3161 タイムスタンプ検証・XSLT 様式・印刷用 HTML 保存・**CDR 無害化済みファイルのローカル保存**を含む）できます。
    - 公開ビルドへ WASM パックを同梱する場合は、SHA-256 検証付きステージャを実行してからサイトをビルドします：
      ```bash
      npm run wasm:fetch && npm run build:site

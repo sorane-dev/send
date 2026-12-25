@@ -55,10 +55,10 @@ test('classifyPreviewKind detects official XML/ZIP/SVG and Markdown files by ext
     'gov-xml',
   );
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
-  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.13.1');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.1');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.13.1');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.11.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.14.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.14.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.14.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.12.0');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -106,6 +106,39 @@ test('summarizeXmlSignatures formats empty, valid, and failed XMLDSig verificati
   assert.equal(mixed.allValid, false);
   assert.match(mixed.label, /検証失敗 \(1\/2\)/);
   assert.match(mixed.details[1], /digest mismatch/);
+
+  // Real @sorane/gov-xml v0.12.0 XAdES-LTV and PAdES-LTV report shapes
+  const govXmlLtv = summarizeXmlSignatures([
+    {
+      signature_value: { status: 'match' },
+      references: [{ digest: { status: 'match' } }],
+      timestamps: [{ check: { status: 'match' } }],
+      embedded_certificates: [{ identity: { subject_cn: 'Ministry Signer' } }],
+      xades_ltv: {
+        profile: 'XAdES-A',
+        certificate_values_count: 2,
+        crl_values_count: 1,
+        ocsp_values_count: 1,
+        archive_timestamps_count: 1,
+      },
+    },
+    {
+      signature_value: { status: 'match' },
+      sub_filter: 'ETSI.CAdES.detached',
+      pades_ltv: {
+        profile: 'PAdES-LTA',
+        dss_certs_count: 3,
+        dss_crls_count: 1,
+        dss_ocsps_count: 1,
+        dss_vri_count: 2,
+      },
+    },
+  ]);
+  assert.equal(govXmlLtv.allValid, true);
+  assert.deepEqual(govXmlLtv.ltvProfiles, ['XAdES-A', 'PAdES-LTA']);
+  assert.match(govXmlLtv.label, /XAdES-A\/PAdES-LTA/);
+  assert.match(govXmlLtv.details[0], /XAdES-A.*ArchiveTS 1.*Ministry Signer/);
+  assert.match(govXmlLtv.details[1], /PAdES-LTA.*\/DSS Cert 3/);
 });
 
 test('previewGovXmlAttachment works with WASM loader (including ZIP XSLT + XMLDSig) and falls back cleanly', async () => {
@@ -401,7 +434,7 @@ test('summarizeXmlCdrReport, one-shot processDocumentJson, and disarmGovXmlAttac
   );
 });
 
-test('real @sorane/gov-xml v0.11.1 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('real @sorane/gov-xml v0.12.0 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
     t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
@@ -419,7 +452,7 @@ test('real @sorane/gov-xml v0.11.1 WASM integration smoke test (when local WASM 
   );
   const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', { loaderUrl });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.11.1');
+  assert.equal(res.engine, '@sorane/gov-xml@0.12.0');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);

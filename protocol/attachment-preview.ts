@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.11.1 (Japanese official/security/geospatial XML / SVG / ZIP + offline XMLDSig, XXE/XSLT/XSW audit & CDR disarming)
- * and `@sorane/mark` v0.13.1 (Markdown / `.procedure.md` / receipt certificates).
+ * `@sorane/gov-xml` v0.12.0 (Japanese official/security/geospatial XML / SVG / ZIP + offline XMLDSig/XAdES-LTV/PAdES-LTV, XXE/XSLT/XSW audit & CDR disarming)
+ * and `@sorane/mark` v0.14.0 (Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
  * `<iframe sandbox="">` with scripts, network, and same-origin access disabled.
@@ -10,20 +10,20 @@
 
 export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
-  tag: 'v0.13.1',
-  govXmlTag: 'v0.13.1',
-  markVersion: '0.13.1',
-  govXmlVersion: '0.11.1',
+  tag: 'v0.14.0',
+  govXmlTag: 'v0.14.0',
+  markVersion: '0.14.0',
+  govXmlVersion: '0.12.0',
   typesetVersion: '0.3.1',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.11.1-wasm.tar.gz',
-    markWasm: 'sorane-mark-0.13.1-wasm.tar.gz',
+    govXmlWasm: 'sorane-gov-xml-0.12.0-wasm.tar.gz',
+    markWasm: 'sorane-mark-0.14.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.11.1-wasm.tar.gz': '5d8977149e207ff67e0adbb4ec5199f51b8f095b899c67b5df0017cbcfb30782',
-    'sorane-mark-0.13.1-wasm.tar.gz': 'cba1de85fce1a15f80b5ac984d4ef2f26d79cdad04bae7c6445448f28a848e0c',
-    'sorane-typeset-0.3.1-wasm.tar.gz': '13b826a8073d7588505e9af650f8172a25da504c2ae8c43bdd316f010350a765',
+    'sorane-gov-xml-0.12.0-wasm.tar.gz': '152305c1c0695302dcef48e814a6812d24676b4d85f25331d31c3365ffefc00d',
+    'sorane-mark-0.14.0-wasm.tar.gz': 'd3b80ab3c355f397c1aa5b75109324cc3ea3990706b3b1285f4131ded0cffccc',
+    'sorane-typeset-0.3.1-wasm.tar.gz': '27ab952ddc8a0045bbf1a70bbae18e6d415e248757be0fb92db0309603e80f1c',
   },
 } as const;
 
@@ -62,6 +62,7 @@ export interface XmlSignatureSummary {
   count: number;
   allValid: boolean;
   label: string;
+  ltvProfiles?: string[];
   details: string[];
 }
 
@@ -236,6 +237,48 @@ export function buildSandboxedPreviewDocument(
   ].join('');
 }
 
+function formatLtvSummary(item: Record<string, unknown>): { profile?: string; note?: string } {
+  const xades = item.xades_ltv && typeof item.xades_ltv === 'object'
+    ? (item.xades_ltv as Record<string, unknown>)
+    : null;
+  if (xades && typeof xades.profile === 'string' && xades.profile) {
+    const parts: string[] = [];
+    if (typeof xades.certificate_values_count === 'number' && xades.certificate_values_count > 0) {
+      parts.push(`Cert ${xades.certificate_values_count}`);
+    }
+    if (typeof xades.crl_values_count === 'number' && xades.crl_values_count > 0) {
+      parts.push(`CRL ${xades.crl_values_count}`);
+    }
+    if (typeof xades.ocsp_values_count === 'number' && xades.ocsp_values_count > 0) {
+      parts.push(`OCSP ${xades.ocsp_values_count}`);
+    }
+    if (typeof xades.archive_timestamps_count === 'number' && xades.archive_timestamps_count > 0) {
+      parts.push(`ArchiveTS ${xades.archive_timestamps_count}`);
+    }
+    return { profile: xades.profile, ...(parts.length > 0 ? { note: parts.join('/') } : {}) };
+  }
+  const pades = item.pades_ltv && typeof item.pades_ltv === 'object'
+    ? (item.pades_ltv as Record<string, unknown>)
+    : null;
+  if (pades && typeof pades.profile === 'string' && pades.profile) {
+    const parts: string[] = [];
+    if (typeof pades.dss_certs_count === 'number' && pades.dss_certs_count > 0) {
+      parts.push(`Cert ${pades.dss_certs_count}`);
+    }
+    if (typeof pades.dss_crls_count === 'number' && pades.dss_crls_count > 0) {
+      parts.push(`CRL ${pades.dss_crls_count}`);
+    }
+    if (typeof pades.dss_ocsps_count === 'number' && pades.dss_ocsps_count > 0) {
+      parts.push(`OCSP ${pades.dss_ocsps_count}`);
+    }
+    if (typeof pades.dss_vri_count === 'number' && pades.dss_vri_count > 0) {
+      parts.push(`VRI ${pades.dss_vri_count}`);
+    }
+    return { profile: pades.profile, ...(parts.length > 0 ? { note: `/DSS ${parts.join('/')}` } : {}) };
+  }
+  return {};
+}
+
 export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const list = Array.isArray(obj.signatures)
@@ -254,33 +297,61 @@ export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
   }
   let validCount = 0;
   const details: string[] = [];
+  const ltvProfiles = new Set<string>();
   for (let i = 0; i < list.length; i++) {
     const item = (list[i] && typeof list[i] === 'object' ? list[i] : {}) as Record<string, unknown>;
-    const ok = item.valid === true || item.status === 'valid' || item.verified === true;
+    const sigVal = item.signature_value && typeof item.signature_value === 'object'
+      ? (item.signature_value as Record<string, unknown>)
+      : null;
+    const refs = Array.isArray(item.references) ? item.references : [];
+    const timestamps = Array.isArray(item.timestamps) ? item.timestamps : [];
+    const govXmlOk = sigVal !== null
+      && sigVal.status === 'match'
+      && refs.every((r) => (r as Record<string, Record<string, unknown>>)?.digest?.status === 'match')
+      && timestamps.every((ts) => (ts as Record<string, Record<string, unknown>>)?.check?.status === 'match');
+    const ok = item.valid === true || item.status === 'valid' || item.verified === true || govXmlOk;
     if (ok) validCount++;
     const alg = typeof item.signature_algorithm === 'string'
       ? item.signature_algorithm
       : typeof item.algorithm === 'string'
         ? item.algorithm
-        : 'XMLDSig';
+        : typeof item.sub_filter === 'string'
+          ? item.sub_filter
+          : 'XMLDSig';
+    const embeddedCerts = Array.isArray(item.embedded_certificates) ? item.embedded_certificates : [];
+    const firstCn = (embeddedCerts[0] as Record<string, Record<string, unknown>> | undefined)?.identity?.subject_cn;
     const subject = typeof item.signer_subject === 'string'
       ? item.signer_subject
       : typeof item.subject === 'string'
         ? item.subject
-        : '';
-    const err = typeof item.error === 'string' ? item.error : typeof item.reason === 'string' ? item.reason : '';
+        : typeof firstCn === 'string'
+          ? firstCn
+          : '';
+    const err = typeof item.error === 'string'
+      ? item.error
+      : typeof item.reason === 'string'
+        ? item.reason
+        : typeof sigVal?.reason === 'string'
+          ? sigVal.reason
+          : '';
+    const ltv = formatLtvSummary(item);
+    if (ltv.profile) ltvProfiles.add(ltv.profile);
+    const ltvPart = ltv.profile ? ` · ${ltv.profile}${ltv.note ? ` (${ltv.note})` : ''}` : '';
     details.push(
-      `#${i + 1} ${ok ? 'PASS' : 'FAIL'} (${alg}${subject ? ` · ${subject}` : ''}${err ? ` · ${err}` : ''})`,
+      `#${i + 1} ${ok ? 'PASS' : 'FAIL'} (${alg}${ltvPart}${subject ? ` · ${subject}` : ''}${err ? ` · ${err}` : ''})`,
     );
   }
   const allValid = validCount === list.length;
+  const profileList = [...ltvProfiles];
+  const ltvTag = profileList.length > 0 ? ` · ${profileList.join('/')}` : '';
   return {
     present: true,
     count: list.length,
     allValid,
     label: allValid
-      ? `✅ XMLDSig 署名検証済 (${validCount}/${list.length})`
-      : `❌ XMLDSig 署名検証失敗 (${validCount}/${list.length})`,
+      ? `✅ XMLDSig 署名検証済 (${validCount}/${list.length}${ltvTag})`
+      : `❌ XMLDSig 署名検証失敗 (${validCount}/${list.length}${ltvTag})`,
+    ...(profileList.length > 0 ? { ltvProfiles: profileList } : {}),
     details,
   };
 }
