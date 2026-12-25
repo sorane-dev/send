@@ -1222,6 +1222,8 @@
           <span class="badge" id="preview-privacy-badge">🔒 完全ローカル処理（サーバー送信なし）</span>
           <span class="badge" id="preview-engine-badge"></span>
           <span class="badge" id="preview-format-badge" hidden></span>
+          <span class="badge" id="preview-security-badge" hidden></span>
+          <span class="badge" id="preview-cdr-badge" hidden></span>
           <span class="badge" id="preview-signature-badge" hidden></span>
         </div>
         <div id="preview-status" class="small muted" role="status">復号・解析中...</div>
@@ -1230,6 +1232,7 @@
           <button type="button" id="btn-preview-mode-form" class="btn small-btn" hidden>XSLT 様式</button>
           <button type="button" id="btn-preview-mode-json" class="btn small-btn" hidden>構造化 JSON</button>
           <button type="button" id="btn-preview-save-printable" class="btn small-btn" hidden>印刷用 HTML 保存</button>
+          <button type="button" id="btn-preview-save-disarmed" class="btn small-btn" hidden>🛡 無害化 (CDR) 済みを保存</button>
         </div>
         <iframe id="preview-sandbox-frame" class="preview-frame mt-sm" sandbox="" title="ローカル文書プレビュー"></iframe>
       </div>

@@ -297,6 +297,269 @@ pub fn verify_receipt_credential_with_policy(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqcTimestampEvidence {
+    pub token: String,
+    pub hash_alg: String,
+    pub gen_time: String,
+    pub tsa_did: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfc3161_req_b64u: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_oid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqcTimestampPayload {
+    pub schema: String,
+    pub hash_alg: String,
+    pub message_imprint_hex: String,
+    pub gen_time: String,
+    pub tsa_did: String,
+    pub rfc3161_req_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_oid: Option<String>,
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + content.len());
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// Encodes an RFC 3161 `TimeStampReq` (`SEQUENCE { version 1, MessageImprint, nonce?, certReq TRUE }`) in DER.
+pub fn build_rfc3161_timestamp_req(
+    digest: &[u8],
+    hash_alg: &str,
+    nonce: Option<&[u8]>,
+) -> Result<Vec<u8>, CoseError> {
+    let (oid, expected_len): (&[u8], usize) = match hash_alg {
+        "sha-256" => (
+            &[
+                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+            ],
+            32,
+        ),
+        "sha-384" => (
+            &[
+                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+            ],
+            48,
+        ),
+        other => return Err(CoseError::UnsupportedAlg(other.into())),
+    };
+    if digest.len() != expected_len {
+        return Err(CoseError::Malformed(format!(
+            "expected {expected_len}-byte digest for {hash_alg}, got {}",
+            digest.len()
+        )));
+    }
+    let mut alg_inner = Vec::with_capacity(oid.len() + 2);
+    alg_inner.extend_from_slice(oid);
+    alg_inner.extend_from_slice(&[0x05, 0x00]); // NULL
+    let alg_id = der_tlv(0x30, &alg_inner);
+
+    let mut imprint_inner = Vec::new();
+    imprint_inner.extend_from_slice(&alg_id);
+    imprint_inner.extend_from_slice(&der_tlv(0x04, digest));
+    let msg_imprint = der_tlv(0x30, &imprint_inner);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
+    body.extend_from_slice(&msg_imprint);
+    if let Some(n) = nonce
+        && !n.is_empty()
+    {
+        let n = &n[n.iter().position(|b| *b != 0).unwrap_or(n.len() - 1)..];
+        let mut int_bytes = Vec::with_capacity(n.len() + 1);
+        if (n[0] & 0x80) != 0 {
+            int_bytes.push(0x00);
+        }
+        int_bytes.extend_from_slice(n);
+        body.extend_from_slice(&der_tlv(0x02, &int_bytes));
+    }
+    body.extend_from_slice(&[0x01, 0x01, 0xff]); // certReq = TRUE
+    Ok(der_tlv(0x30, &body))
+}
+
+pub fn compute_receipt_canonical_digest(
+    context: &[String],
+    vc_type: &[String],
+    issuer: &DidJwk,
+    valid_from: &str,
+    subject: &Value,
+    hash_alg: &str,
+) -> Result<Vec<u8>, CoseError> {
+    let target = serde_json::json!({
+        "@context": context,
+        "type": vc_type,
+        "issuer": issuer,
+        "validFrom": valid_from,
+        "credentialSubject": subject,
+    });
+    let bytes = serde_json::to_vec(&canonicalize_json(&target))
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    match hash_alg {
+        "sha-256" => Ok(Sha256::digest(&bytes).to_vec()),
+        "sha-384" => Ok(Sha384::digest(&bytes).to_vec()),
+        other => Err(CoseError::UnsupportedAlg(other.into())),
+    }
+}
+
+fn check_tsa_time(value: &str) -> Result<u64, CoseError> {
+    let invalid = || CoseError::Malformed("invalid TSA time".into());
+    if !value.is_ascii() || !matches!(value.len(), 20 | 22..=24) || !value.ends_with('Z') {
+        return Err(invalid());
+    }
+    let ms = crate::delegation::parse_rfc3339_utc_ms(value)?;
+    let canonical = crate::delegation::format_rfc3339_utc_ms(ms);
+    if canonical[..19] != value[..19] || (value.len() > 20 && value.as_bytes()[19] != b'.') {
+        return Err(invalid());
+    }
+    Ok(ms)
+}
+
+pub fn issue_pqc_timestamp_token<S: CoseSigner + ?Sized>(
+    message_imprint: &[u8],
+    hash_alg: &str,
+    tsa: &S,
+    gen_time: &str,
+    policy_oid: Option<&str>,
+) -> Result<PqcTimestampEvidence, CoseError> {
+    check_tsa_time(gen_time)?;
+    let rfc3161_req = build_rfc3161_timestamp_req(message_imprint, hash_alg, None)?;
+    let req_sha256 = hex::encode(Sha256::digest(&rfc3161_req));
+    let payload_obj = PqcTimestampPayload {
+        schema: "sorane.timestamp.pqc.v1".into(),
+        hash_alg: hash_alg.into(),
+        message_imprint_hex: hex::encode(message_imprint),
+        gen_time: gen_time.into(),
+        tsa_did: tsa.did().as_str().to_string(),
+        rfc3161_req_sha256: req_sha256,
+        policy_oid: policy_oid.map(ToString::to_string),
+    };
+    let val =
+        serde_json::to_value(&payload_obj).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let bytes = serde_json::to_vec(&canonicalize_json(&val))
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let kid = format!("{}#tsa", tsa.did());
+    let cose = sign_cose_sign1(&bytes, tsa, &kid, &[], vec![])?;
+    Ok(PqcTimestampEvidence {
+        token: Base64UrlUnpadded::encode_string(&cose),
+        hash_alg: hash_alg.into(),
+        gen_time: gen_time.into(),
+        tsa_did: tsa.did().as_str().to_string(),
+        rfc3161_req_b64u: Some(Base64UrlUnpadded::encode_string(&rfc3161_req)),
+        policy_oid: policy_oid.map(ToString::to_string),
+    })
+}
+
+pub fn verify_pqc_timestamp_token(
+    evidence: &PqcTimestampEvidence,
+    expected_digest: &[u8],
+    expected_tsa_did: Option<&DidJwk>,
+) -> Result<(), CoseError> {
+    verify_pqc_timestamp_token_with_policy(evidence, expected_digest, expected_tsa_did, None)
+}
+
+pub fn verify_pqc_timestamp_token_with_policy(
+    evidence: &PqcTimestampEvidence,
+    expected_digest: &[u8],
+    expected_tsa_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+) -> Result<(), CoseError> {
+    let tsa_did: DidJwk = evidence
+        .tsa_did
+        .parse()
+        .map_err(|_| CoseError::InvalidSignature)?;
+    check_tsa_time(&evidence.gen_time)?;
+    if expected_tsa_did != Some(&tsa_did) {
+        return Err(CoseError::InvalidSignature);
+    }
+    if let Some(policy) = agility_policy {
+        let strict_pqc = !policy.effective_algorithm_state("ES256").can_mint()
+            || policy.min_quantum_security_level >= 3;
+        if strict_pqc && evidence.hash_alg != "sha-384" {
+            return Err(CoseError::UnsupportedAlg(format!(
+                "timestamp digest {} denied by active agility policy",
+                evidence.hash_alg
+            )));
+        }
+    }
+    let pub_jwk = tsa_did.decode_public_jwk()?;
+    let cose =
+        Base64UrlUnpadded::decode_vec(&evidence.token).map_err(|_| CoseError::InvalidSignature)?;
+    let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
+    let alg_name = receipt_alg_name(verified.alg)
+        .ok_or_else(|| CoseError::UnsupportedAlg(format!("alg {}", verified.alg)))?;
+    if let Some(policy) = agility_policy
+        && !policy.effective_algorithm_state(alg_name).can_mint()
+    {
+        return Err(CoseError::UnsupportedAlg(format!(
+            "timestamp signing algorithm {alg_name} denied by active agility policy"
+        )));
+    }
+    let payload: PqcTimestampPayload = serde_json::from_slice(&verified.payload)
+        .map_err(|e| CoseError::Malformed(e.to_string()))?;
+    let request = build_rfc3161_timestamp_req(expected_digest, &evidence.hash_alg, None)?;
+    if evidence.rfc3161_req_b64u.as_deref() != Some(&Base64UrlUnpadded::encode_string(&request))
+        || payload.rfc3161_req_sha256 != hex::encode(Sha256::digest(&request))
+        || payload.policy_oid != evidence.policy_oid
+        || payload.schema != "sorane.timestamp.pqc.v1"
+        || payload.tsa_did != evidence.tsa_did
+        || payload.gen_time != evidence.gen_time
+        || payload.hash_alg != evidence.hash_alg
+        || payload.message_imprint_hex != hex::encode(expected_digest)
+    {
+        return Err(CoseError::InvalidSignature);
+    }
+    Ok(())
+}
+
+pub fn verify_receipt_timestamp_evidence(
+    vc: &DeliveryReceiptCredential,
+    expected_tsa_did: Option<&DidJwk>,
+    expected_issuer_did: Option<&DidJwk>,
+    agility_policy: Option<&AgilityPolicy>,
+) -> Result<(), CoseError> {
+    let ts_val = vc
+        .evidence
+        .as_ref()
+        .and_then(|e| e.get("pqc_timestamp"))
+        .ok_or_else(|| CoseError::Malformed("missing pqc_timestamp".into()))?;
+    let ts: PqcTimestampEvidence =
+        serde_json::from_value(ts_val.clone()).map_err(|e| CoseError::Malformed(e.to_string()))?;
+    verify_receipt_credential_with_policy(vc, expected_issuer_did, agility_policy, false)?;
+    let tsa_ms = check_tsa_time(&ts.gen_time)?;
+    let valid_from_ms = crate::delegation::parse_rfc3339_utc_ms(&vc.valid_from)?;
+    if tsa_ms < valid_from_ms {
+        return Err(CoseError::Malformed(
+            "timestamp gen_time predates receipt validFrom".into(),
+        ));
+    }
+    let digest = compute_receipt_canonical_digest(
+        &vc.context,
+        &vc.vc_type,
+        &vc.issuer,
+        &vc.valid_from,
+        &vc.credential_subject,
+        &ts.hash_alg,
+    )?;
+    verify_pqc_timestamp_token_with_policy(&ts, &digest, expected_tsa_did, agility_policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,267 +828,4 @@ mod tests {
         wrong_digest[0] ^= 0xff;
         assert!(verify_pqc_timestamp_token(&ts, &wrong_digest, Some(tsa.did())).is_err());
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PqcTimestampEvidence {
-    pub token: String,
-    pub hash_alg: String,
-    pub gen_time: String,
-    pub tsa_did: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rfc3161_req_b64u: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_oid: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PqcTimestampPayload {
-    pub schema: String,
-    pub hash_alg: String,
-    pub message_imprint_hex: String,
-    pub gen_time: String,
-    pub tsa_did: String,
-    pub rfc3161_req_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_oid: Option<String>,
-}
-
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + content.len());
-    out.push(tag);
-    let len = content.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.push(((len >> 8) & 0xff) as u8);
-        out.push((len & 0xff) as u8);
-    }
-    out.extend_from_slice(content);
-    out
-}
-
-/// Encodes an RFC 3161 `TimeStampReq` (`SEQUENCE { version 1, MessageImprint, nonce?, certReq TRUE }`) in DER.
-pub fn build_rfc3161_timestamp_req(
-    digest: &[u8],
-    hash_alg: &str,
-    nonce: Option<&[u8]>,
-) -> Result<Vec<u8>, CoseError> {
-    let (oid, expected_len): (&[u8], usize) = match hash_alg {
-        "sha-256" => (
-            &[
-                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
-            ],
-            32,
-        ),
-        "sha-384" => (
-            &[
-                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
-            ],
-            48,
-        ),
-        other => return Err(CoseError::UnsupportedAlg(other.into())),
-    };
-    if digest.len() != expected_len {
-        return Err(CoseError::Malformed(format!(
-            "expected {expected_len}-byte digest for {hash_alg}, got {}",
-            digest.len()
-        )));
-    }
-    let mut alg_inner = Vec::with_capacity(oid.len() + 2);
-    alg_inner.extend_from_slice(oid);
-    alg_inner.extend_from_slice(&[0x05, 0x00]); // NULL
-    let alg_id = der_tlv(0x30, &alg_inner);
-
-    let mut imprint_inner = Vec::new();
-    imprint_inner.extend_from_slice(&alg_id);
-    imprint_inner.extend_from_slice(&der_tlv(0x04, digest));
-    let msg_imprint = der_tlv(0x30, &imprint_inner);
-
-    let mut body = Vec::new();
-    body.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
-    body.extend_from_slice(&msg_imprint);
-    if let Some(n) = nonce
-        && !n.is_empty()
-    {
-        let n = &n[n.iter().position(|b| *b != 0).unwrap_or(n.len() - 1)..];
-        let mut int_bytes = Vec::with_capacity(n.len() + 1);
-        if (n[0] & 0x80) != 0 {
-            int_bytes.push(0x00);
-        }
-        int_bytes.extend_from_slice(n);
-        body.extend_from_slice(&der_tlv(0x02, &int_bytes));
-    }
-    body.extend_from_slice(&[0x01, 0x01, 0xff]); // certReq = TRUE
-    Ok(der_tlv(0x30, &body))
-}
-
-pub fn compute_receipt_canonical_digest(
-    context: &[String],
-    vc_type: &[String],
-    issuer: &DidJwk,
-    valid_from: &str,
-    subject: &Value,
-    hash_alg: &str,
-) -> Result<Vec<u8>, CoseError> {
-    let target = serde_json::json!({
-        "@context": context,
-        "type": vc_type,
-        "issuer": issuer,
-        "validFrom": valid_from,
-        "credentialSubject": subject,
-    });
-    let bytes = serde_json::to_vec(&canonicalize_json(&target))
-        .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    match hash_alg {
-        "sha-256" => Ok(Sha256::digest(&bytes).to_vec()),
-        "sha-384" => Ok(Sha384::digest(&bytes).to_vec()),
-        other => Err(CoseError::UnsupportedAlg(other.into())),
-    }
-}
-
-fn check_tsa_time(value: &str) -> Result<u64, CoseError> {
-    let invalid = || CoseError::Malformed("invalid TSA time".into());
-    if !value.is_ascii() || !matches!(value.len(), 20 | 22..=24) || !value.ends_with('Z') {
-        return Err(invalid());
-    }
-    let ms = crate::delegation::parse_rfc3339_utc_ms(value)?;
-    let canonical = crate::delegation::format_rfc3339_utc_ms(ms);
-    if canonical[..19] != value[..19] || (value.len() > 20 && value.as_bytes()[19] != b'.') {
-        return Err(invalid());
-    }
-    Ok(ms)
-}
-
-pub fn issue_pqc_timestamp_token<S: CoseSigner + ?Sized>(
-    message_imprint: &[u8],
-    hash_alg: &str,
-    tsa: &S,
-    gen_time: &str,
-    policy_oid: Option<&str>,
-) -> Result<PqcTimestampEvidence, CoseError> {
-    check_tsa_time(gen_time)?;
-    let rfc3161_req = build_rfc3161_timestamp_req(message_imprint, hash_alg, None)?;
-    let req_sha256 = hex::encode(Sha256::digest(&rfc3161_req));
-    let payload_obj = PqcTimestampPayload {
-        schema: "sorane.timestamp.pqc.v1".into(),
-        hash_alg: hash_alg.into(),
-        message_imprint_hex: hex::encode(message_imprint),
-        gen_time: gen_time.into(),
-        tsa_did: tsa.did().as_str().to_string(),
-        rfc3161_req_sha256: req_sha256,
-        policy_oid: policy_oid.map(ToString::to_string),
-    };
-    let val =
-        serde_json::to_value(&payload_obj).map_err(|e| CoseError::Malformed(e.to_string()))?;
-    let bytes = serde_json::to_vec(&canonicalize_json(&val))
-        .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    let kid = format!("{}#tsa", tsa.did());
-    let cose = sign_cose_sign1(&bytes, tsa, &kid, &[], vec![])?;
-    Ok(PqcTimestampEvidence {
-        token: Base64UrlUnpadded::encode_string(&cose),
-        hash_alg: hash_alg.into(),
-        gen_time: gen_time.into(),
-        tsa_did: tsa.did().as_str().to_string(),
-        rfc3161_req_b64u: Some(Base64UrlUnpadded::encode_string(&rfc3161_req)),
-        policy_oid: policy_oid.map(ToString::to_string),
-    })
-}
-
-pub fn verify_pqc_timestamp_token(
-    evidence: &PqcTimestampEvidence,
-    expected_digest: &[u8],
-    expected_tsa_did: Option<&DidJwk>,
-) -> Result<(), CoseError> {
-    verify_pqc_timestamp_token_with_policy(evidence, expected_digest, expected_tsa_did, None)
-}
-
-pub fn verify_pqc_timestamp_token_with_policy(
-    evidence: &PqcTimestampEvidence,
-    expected_digest: &[u8],
-    expected_tsa_did: Option<&DidJwk>,
-    agility_policy: Option<&AgilityPolicy>,
-) -> Result<(), CoseError> {
-    let tsa_did: DidJwk = evidence
-        .tsa_did
-        .parse()
-        .map_err(|_| CoseError::InvalidSignature)?;
-    check_tsa_time(&evidence.gen_time)?;
-    if expected_tsa_did != Some(&tsa_did) {
-        return Err(CoseError::InvalidSignature);
-    }
-    if let Some(policy) = agility_policy {
-        let strict_pqc = !policy.effective_algorithm_state("ES256").can_mint()
-            || policy.min_quantum_security_level >= 3;
-        if strict_pqc && evidence.hash_alg != "sha-384" {
-            return Err(CoseError::UnsupportedAlg(format!(
-                "timestamp digest {} denied by active agility policy",
-                evidence.hash_alg
-            )));
-        }
-    }
-    let pub_jwk = tsa_did.decode_public_jwk()?;
-    let cose =
-        Base64UrlUnpadded::decode_vec(&evidence.token).map_err(|_| CoseError::InvalidSignature)?;
-    let verified = verify_cose_sign1(&cose, &pub_jwk, &[])?;
-    let alg_name = receipt_alg_name(verified.alg)
-        .ok_or_else(|| CoseError::UnsupportedAlg(format!("alg {}", verified.alg)))?;
-    if let Some(policy) = agility_policy
-        && !policy.effective_algorithm_state(alg_name).can_mint()
-    {
-        return Err(CoseError::UnsupportedAlg(format!(
-            "timestamp signing algorithm {alg_name} denied by active agility policy"
-        )));
-    }
-    let payload: PqcTimestampPayload = serde_json::from_slice(&verified.payload)
-        .map_err(|e| CoseError::Malformed(e.to_string()))?;
-    let request = build_rfc3161_timestamp_req(expected_digest, &evidence.hash_alg, None)?;
-    if evidence.rfc3161_req_b64u.as_deref() != Some(&Base64UrlUnpadded::encode_string(&request))
-        || payload.rfc3161_req_sha256 != hex::encode(Sha256::digest(&request))
-        || payload.policy_oid != evidence.policy_oid
-        || payload.schema != "sorane.timestamp.pqc.v1"
-        || payload.tsa_did != evidence.tsa_did
-        || payload.gen_time != evidence.gen_time
-        || payload.hash_alg != evidence.hash_alg
-        || payload.message_imprint_hex != hex::encode(expected_digest)
-    {
-        return Err(CoseError::InvalidSignature);
-    }
-    Ok(())
-}
-
-pub fn verify_receipt_timestamp_evidence(
-    vc: &DeliveryReceiptCredential,
-    expected_tsa_did: Option<&DidJwk>,
-    expected_issuer_did: Option<&DidJwk>,
-    agility_policy: Option<&AgilityPolicy>,
-) -> Result<(), CoseError> {
-    let ts_val = vc
-        .evidence
-        .as_ref()
-        .and_then(|e| e.get("pqc_timestamp"))
-        .ok_or_else(|| CoseError::Malformed("missing pqc_timestamp".into()))?;
-    let ts: PqcTimestampEvidence =
-        serde_json::from_value(ts_val.clone()).map_err(|e| CoseError::Malformed(e.to_string()))?;
-    verify_receipt_credential_with_policy(vc, expected_issuer_did, agility_policy, false)?;
-    let tsa_ms = check_tsa_time(&ts.gen_time)?;
-    let valid_from_ms = crate::delegation::parse_rfc3339_utc_ms(&vc.valid_from)?;
-    if tsa_ms < valid_from_ms {
-        return Err(CoseError::Malformed(
-            "timestamp gen_time predates receipt validFrom".into(),
-        ));
-    }
-    let digest = compute_receipt_canonical_digest(
-        &vc.context,
-        &vc.vc_type,
-        &vc.issuer,
-        &vc.valid_from,
-        &vc.credential_subject,
-        &ts.hash_alg,
-    )?;
-    verify_pqc_timestamp_token_with_policy(&ts, &digest, expected_tsa_did, agility_policy)
 }

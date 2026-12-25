@@ -12,20 +12,29 @@ import {
   buildFallbackXmlPreview,
   buildSandboxedPreviewDocument,
   classifyPreviewKind,
+  disarmGovXmlAttachment,
   escapeHtmlText,
   previewGovXmlAttachment,
   previewMarkdownAttachment,
+  summarizeXmlCdrReport,
+  summarizeXmlSecurityAudit,
   summarizeXmlSignatures,
 } from '../protocol/attachment-preview.js';
 
-test('classifyPreviewKind detects official XML/ZIP and Markdown files by extension, MIME, and magic bytes', () => {
+test('classifyPreviewKind detects official XML/ZIP/SVG and Markdown files by extension, MIME, and magic bytes', () => {
   assert.equal(classifyPreviewKind({ filename: 'notice.xml' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'return.xtx' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'edinet.xbrl' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'edinet.ixbrl' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'plateau.gml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'road.landxml' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'route.kml' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'track.gpx' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'spdx.rdf' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'package.opf' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'model.ifcxml' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'feed.atom' }), 'gov-xml');
+  assert.equal(classifyPreviewKind({ filename: 'diagram.svg' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'egov-package.zip' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'signed.pdf' }), 'gov-xml');
   assert.equal(classifyPreviewKind({ filename: 'receipt-cert.md' }), 'markdown');
@@ -46,9 +55,10 @@ test('classifyPreviewKind detects official XML/ZIP and Markdown files by extensi
     'gov-xml',
   );
   assert.equal(classifyPreviewKind({ filename: 'photo.png', mimeType: 'image/png' }), null);
-  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.11.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.11.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.7.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.13.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.13.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.11.0');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -225,12 +235,179 @@ test('previewGovXmlAttachment inspects PDF signatures and falls back cleanly for
   assert.equal(fbPdf.formatId, 'pdf');
 });
 
-test('real @sorane/gov-xml v0.7.0 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('summarizeXmlSecurityAudit and previewGovXmlAttachment block XXE and surface non-blocking warnings', async () => {
+  const clean = summarizeXmlSecurityAudit({ safe: true, blocked_by_strict_parser: false, findings: [] });
+  assert.equal(clean.safe, true);
+  assert.equal(clean.highestSeverity, 'none');
+  assert.match(clean.label, /問題なし/);
+
+  const warn = summarizeXmlSecurityAudit({
+    safe: false,
+    blocked_by_strict_parser: false,
+    findings: [{ code: 'xslt_document_call', severity: 'medium', location: 'line 4', message: 'document() call detected' }],
+  });
+  assert.equal(warn.safe, false);
+  assert.equal(warn.blockedByStrictParser, false);
+  assert.equal(warn.highestSeverity, 'medium');
+  assert.match(warn.label, /警告/);
+
+  const xxeBytes = new TextEncoder().encode('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>');
+  const blockingLoader = {
+    async inspectXmlJson() { throw new Error('must not inspect blocked XXE XML'); },
+    async inspectXmlHtml() { throw new Error('must not render blocked XXE XML'); },
+    async auditXmlSecurityJson() {
+      return JSON.stringify({
+        safe: false,
+        blocked_by_strict_parser: true,
+        findings: [
+          { code: 'doctype_internal_subset', severity: 'high', location: 'line 1', message: 'internal DTD subset' },
+          { code: 'external_entity_declaration', severity: 'critical', location: 'line 1', message: 'external SYSTEM entity' },
+        ],
+      });
+    },
+  };
+  const blockedRes = await previewGovXmlAttachment(xxeBytes, 'evil.xml', { loader: blockingLoader });
+  assert.equal(blockedRes.wasmLoaded, true);
+  assert.equal(blockedRes.formatId, 'xml-security-blocked');
+  assert.equal(blockedRes.securityAudit?.blockedByStrictParser, true);
+  assert.equal(blockedRes.securityAudit?.highestSeverity, 'critical');
+  assert.match(blockedRes.sandboxHtml, /external_entity_declaration/);
+
+  const warnLoader = {
+    async inspectXmlJson() { return JSON.stringify({ format_id: 'generic-xml', title: 'Notice' }); },
+    async inspectXmlHtml() { return '<p>Body</p>'; },
+    async auditXmlSecurityJson() {
+      return JSON.stringify({
+        safe: false,
+        blocked_by_strict_parser: false,
+        findings: [{ code: 'xsw_duplicate_id', severity: 'high', location: 'line 2', message: 'duplicate Id attribute' }],
+      });
+    },
+  };
+  const warnRes = await previewGovXmlAttachment(new TextEncoder().encode('<Doc/>'), 'warn.xml', { loader: warnLoader });
+  assert.equal(warnRes.securityAudit?.safe, false);
+  assert.match(warnRes.notice ?? '', /xsw_duplicate_id/);
+  assert.match(warnRes.sandboxHtml, /xsw_duplicate_id/);
+});
+
+test('summarizeXmlCdrReport, one-shot processDocumentJson, and disarmGovXmlAttachment work end-to-end', async () => {
+  const cleanCdr = summarizeXmlCdrReport({
+    profile: 'gov_document',
+    output_safe: true,
+    stripped_count: 0,
+    rewritten_count: 0,
+    signature_present: true,
+    signature_invalidated: false,
+    input_sha256: 'aaaa',
+    output_sha256: 'bbbb',
+  }, { outputMime: 'application/xml', outputExtension: 'xml' });
+  assert.equal(cleanCdr.outputSafe, true);
+  assert.equal(cleanCdr.signaturePresent, true);
+  assert.match(cleanCdr.label, /除去不要/);
+  assert.match(cleanCdr.label, /署名保持可/);
+
+  const strippedCdr = summarizeXmlCdrReport({
+    profile: 'strict',
+    output_safe: true,
+    stripped_count: 2,
+    rewritten_count: 1,
+    signature_present: true,
+    signature_invalidated: true,
+    actions: [
+      { kind: 'stripped', rule_id: 'CDR-SVG-ELEMENT', location: 'script', detail: 'removed <script>' },
+    ],
+  });
+  assert.equal(strippedCdr.strippedCount, 2);
+  assert.equal(strippedCdr.signatureInvalidated, true);
+  assert.match(strippedCdr.label, /除去 2件・書換 1件・署名無効化あり/);
+  assert.match(strippedCdr.details[0], /CDR-SVG-ELEMENT/);
+
+  const unsafeCdr = summarizeXmlCdrReport({ output_safe: false });
+  assert.match(unsafeCdr.label, /要確認/);
+
+  // One-shot processDocumentJson avoids a separate inspectXmlJson call
+  let inspectCalled = false;
+  const pipelineLoader = {
+    async processDocumentJson() {
+      return JSON.stringify({
+        sha256: 'deadbeef',
+        kind: 'xml',
+        security_audit: { safe: true, blocked_by_strict_parser: false, findings: [] },
+        document: { format_id: 'egov-law', title: '統合パイプライン法' },
+        disarm_report: {
+          profile: 'gov_document',
+          output_safe: true,
+          stripped_count: 1,
+          rewritten_count: 0,
+          signature_present: false,
+          signature_invalidated: false,
+        },
+        disarm_output_mime: 'application/xml',
+        disarm_output_extension: 'xml',
+      });
+    },
+    async inspectXmlJson() {
+      inspectCalled = true;
+      return JSON.stringify({ format_id: 'fallback' });
+    },
+    async inspectXmlHtml() {
+      return '<h1>統合パイプライン法</h1>';
+    },
+    async disarmDocumentJson() {
+      return JSON.stringify({
+        kind: 'xml',
+        mime_type: 'application/xml',
+        extension: 'xml',
+        output_base64: Buffer.from('<Law/>', 'utf8').toString('base64'),
+        report: {
+          profile: 'gov_document',
+          output_safe: true,
+          stripped_count: 1,
+          rewritten_count: 0,
+          signature_present: false,
+          signature_invalidated: false,
+        },
+        sarif_json: '{"version":"2.1.0","runs":[]}',
+      });
+    },
+  };
+
+  const xmlBytes = new TextEncoder().encode('<Law/>');
+  const pipeRes = await previewGovXmlAttachment(xmlBytes, 'law.xml', { loader: pipelineLoader });
+  assert.equal(inspectCalled, false);
+  assert.equal(pipeRes.title, '統合パイプライン法');
+  assert.equal(pipeRes.securityAudit?.safe, true);
+  assert.equal(pipeRes.cdr?.strippedCount, 1);
+  assert.match(pipeRes.notice ?? '', /CDR 無害化可/);
+
+  const disarmed = await disarmGovXmlAttachment(xmlBytes, 'law.xml', { loader: pipelineLoader, profile: 'strict' });
+  assert.equal(disarmed.filename, 'law.disarmed.xml');
+  assert.equal(disarmed.mimeType, 'application/xml');
+  assert.equal(new TextDecoder().decode(disarmed.bytes), '<Law/>');
+  assert.equal(disarmed.summary.strippedCount, 1);
+  assert.ok(disarmed.sarifJson?.includes('2.1.0'));
+
+  await assert.rejects(
+    () => disarmGovXmlAttachment(new TextEncoder().encode('%PDF-1.7\n'), 'doc.pdf', { loader: pipelineLoader }),
+    /CDR 無害化の対象外/,
+  );
+  await assert.rejects(
+    () => disarmGovXmlAttachment(xmlBytes, 'law.xml', { loader: { inspectXmlJson: async () => '{}', inspectXmlHtml: async () => '' } }),
+    /CDR 無害化には/,
+  );
+  await assert.rejects(
+    () => disarmGovXmlAttachment(new Uint8Array(MAX_PREVIEW_ATTACHMENT_BYTES + 1), 'huge.xml', { loader: pipelineLoader }),
+    /プレビュー上限/,
+  );
+});
+
+test('real @sorane/gov-xml v0.11.0 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
     t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
     return;
   }
+  const loaderUrl = pathToFileURL(siblingWasmLoader).href;
   const sampleXml = new TextEncoder().encode(
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     + '<Law Era="Reiwa" Lang="ja" LawType="Act" Num="1" Year="1">'
@@ -240,12 +417,29 @@ test('real @sorane/gov-xml v0.7.0 WASM integration smoke test (when local WASM i
     + '<Paragraph Num="1"><ParagraphSentence><Sentence>本法はテストを目的とする。</Sentence></ParagraphSentence></Paragraph>'
     + '</Article></MainProvision></LawBody></Law>',
   );
-  const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', {
-    loaderUrl: pathToFileURL(siblingWasmLoader).href,
-  });
+  const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', { loaderUrl });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.7.0');
+  assert.equal(res.engine, '@sorane/gov-xml@0.11.0');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);
+  assert.equal(res.securityAudit?.safe, true);
+  assert.equal(res.cdr?.outputSafe, true);
+
+  // Live XXE block via one-shot processDocumentJson
+  const xxeXml = new TextEncoder().encode(
+    '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',
+  );
+  const xxeRes = await previewGovXmlAttachment(xxeXml, 'evil.xml', { loaderUrl });
+  assert.equal(xxeRes.formatId, 'xml-security-blocked');
+  assert.equal(xxeRes.securityAudit?.blockedByStrictParser, true);
+
+  // Live SVG CDR disarming strips <script>
+  const dirtySvg = new TextEncoder().encode(
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="10" height="10"/></svg>',
+  );
+  const disarmedSvg = await disarmGovXmlAttachment(dirtySvg, 'chart.svg', { loaderUrl });
+  assert.equal(disarmedSvg.filename, 'chart.disarmed.svg');
+  assert.equal(disarmedSvg.summary.strippedCount, 1);
+  assert.doesNotMatch(new TextDecoder().decode(disarmedSvg.bytes), /<script/i);
 });

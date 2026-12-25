@@ -38,6 +38,7 @@ import {
   MAX_PREVIEW_ATTACHMENT_BYTES,
   buildSandboxedPreviewDocument,
   classifyPreviewKind,
+  disarmGovXmlAttachment,
   escapeHtmlText,
   previewGovXmlAttachment,
   previewMarkdownAttachment,
@@ -1732,6 +1733,13 @@ async function openReceiptEvidenceModal(msg, peer) {
 }
 
 let activePreviewResult = null;
+let activePreviewSource = null;
+
+function applyBadgeTone(el, tone) {
+  if (!el) return;
+  el.classList.remove('tone-ok', 'tone-warn', 'tone-danger');
+  if (tone) el.classList.add(tone);
+}
 
 async function readAttachmentBytes(attachment) {
   const identity = state.identity;
@@ -1754,28 +1762,79 @@ async function readAttachmentBytes(attachment) {
   return Uint8Array.from(atob(attachment.inline.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
 }
 
-function showPreviewResult(result) {
+function showPreviewResult(result, source = null) {
   activePreviewResult = result;
+  activePreviewSource = source;
   const modal = $('modal-attachment-preview');
   const titleEl = $('modal-preview-title');
   const statusEl = $('preview-status');
   const engineEl = $('preview-engine-badge');
   const fmtEl = $('preview-format-badge');
+  const secEl = $('preview-security-badge');
+  const cdrEl = $('preview-cdr-badge');
   const sigEl = $('preview-signature-badge');
   const barEl = $('preview-mode-bar');
   const formBtn = $('btn-preview-mode-form');
   const jsonBtn = $('btn-preview-mode-json');
   const printBtn = $('btn-preview-save-printable');
+  const disarmBtn = $('btn-preview-save-disarmed');
   const frame = $('preview-sandbox-frame');
   if (titleEl) titleEl.textContent = `ローカルプレビュー: ${result.title}`;
   if (engineEl) engineEl.textContent = result.engine;
   if (fmtEl) { fmtEl.hidden = !result.formatName; fmtEl.textContent = result.formatName || ''; }
-  if (sigEl) { sigEl.hidden = !result.signatures; sigEl.textContent = result.signatures?.label || ''; }
+  if (secEl) {
+    secEl.hidden = !result.securityAudit;
+    secEl.textContent = result.securityAudit?.label || '';
+    applyBadgeTone(
+      secEl,
+      !result.securityAudit
+        ? ''
+        : result.securityAudit.blockedByStrictParser
+          ? 'tone-danger'
+          : result.securityAudit.safe
+            ? 'tone-ok'
+            : 'tone-warn',
+    );
+  }
+  if (cdrEl) {
+    cdrEl.hidden = !result.cdr;
+    cdrEl.textContent = result.cdr?.label || '';
+    applyBadgeTone(
+      cdrEl,
+      !result.cdr
+        ? ''
+        : result.cdr.signatureInvalidated || !result.cdr.outputSafe || result.cdr.strippedCount > 0 || result.cdr.rewrittenCount > 0
+          ? 'tone-warn'
+          : 'tone-ok',
+    );
+  }
+  if (sigEl) {
+    sigEl.hidden = !result.signatures;
+    sigEl.textContent = result.signatures?.label || '';
+    applyBadgeTone(
+      sigEl,
+      !result.signatures || !result.signatures.present
+        ? ''
+        : result.signatures.allValid
+          ? 'tone-ok'
+          : 'tone-danger',
+    );
+  }
   if (statusEl) statusEl.textContent = result.notice || '✅ ブラウザ内で復号・解析が完了しました（外部送信なし）';
   if (barEl) barEl.hidden = false;
   if (formBtn) formBtn.hidden = !result.formHtml;
   if (jsonBtn) jsonBtn.hidden = !result.structuredJson;
   if (printBtn) printBtn.hidden = !result.printableHtml;
+  if (disarmBtn) {
+    const canDisarm = Boolean(
+      source?.bytes
+      && result.kind === 'gov-xml'
+      && result.wasmLoaded
+      && result.formatId !== 'pdf'
+      && !result.securityAudit?.blockedByStrictParser,
+    );
+    disarmBtn.hidden = !canDisarm;
+  }
   if (frame) frame.srcdoc = result.sandboxHtml;
   if (modal && !modal.open) modal.showModal();
 }
@@ -1789,10 +1848,11 @@ async function openAttachmentPreviewModal(attachment) {
   if (modal && !modal.open) modal.showModal();
   const bytes = await readAttachmentBytes(attachment);
   const kind = classifyPreviewKind({ filename: attachment.name, mimeType: attachment.ref?.mime_type, bytes });
+  const filename = attachment.name || (kind === 'markdown' ? 'document.md' : 'document.xml');
   const result = kind === 'markdown'
-    ? await previewMarkdownAttachment(bytes, attachment.name || 'document.md')
-    : await previewGovXmlAttachment(bytes, attachment.name || 'document.xml');
-  showPreviewResult(result);
+    ? await previewMarkdownAttachment(bytes, filename)
+    : await previewGovXmlAttachment(bytes, filename);
+  showPreviewResult(result, kind === 'gov-xml' ? { bytes, filename } : null);
 }
 
 async function checkInbox(quiet = false) {
@@ -4897,6 +4957,27 @@ function initAiAndWalletModes() {
     const base = String(activePreviewResult.filename || 'document').replace(/\.[^.]+$/, '');
     downloadFile(new Blob([activePreviewResult.printableHtml], { type: 'text/html;charset=utf-8' }), `${base}-printable.html`);
     toast('印刷用 HTML を保存しました');
+  });
+  $('btn-preview-save-disarmed')?.addEventListener('click', async () => {
+    if (!activePreviewSource?.bytes) return;
+    const btn = $('btn-preview-save-disarmed');
+    if (btn) btn.disabled = true;
+    try {
+      const disarmed = await disarmGovXmlAttachment(activePreviewSource.bytes, activePreviewSource.filename);
+      downloadFile(new Blob([disarmed.bytes], { type: disarmed.mimeType }), disarmed.filename);
+      const extra = disarmed.summary.signatureInvalidated
+        ? '（注: 無害化に伴い元の電子署名は無効化されます）'
+        : '';
+      toast(`${disarmed.summary.label} — ${disarmed.filename} を保存しました${extra}`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), 'err');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $('modal-attachment-preview')?.addEventListener('close', () => {
+    activePreviewSource = null;
+    activePreviewResult = null;
   });
 
   if (state.identity) handleGitHubOAuthCallbackIfPresent().catch(() => {});
