@@ -40,6 +40,8 @@ import {
   materializeRosterEntries,
   openRestrictedRosterFields,
   validateRosterFieldConditions,
+  validateRosterFieldDefinition,
+  validateRosterFieldValue,
   validateRosterValues,
 } from '../protocol/roster.js';
 import {
@@ -802,4 +804,454 @@ test('Step 2.4: Reinspection supersede workflow revokes initial 半壊 VC and is
 
   // Guard against unused helper warning
   assert.ok(relay);
+});
+
+test('Step 2.5: Spot form-view.js dynamic visible_when, repeatable_group rows, multi-photo blob staging, and preview', async () => {
+  const {
+    checkApplicantAnswers,
+    checkedFieldAnswer,
+    formatApplicantAnswer,
+    isPendingBlobUpload,
+    readFieldControl,
+    renderAnswerSummary,
+    renderApplicantPreview,
+    renderFieldControl,
+    syncFieldVisibility,
+  } = await import('../dist/spot/form-view.js');
+
+  function makeDomNode(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      type: '',
+      name: '',
+      id: '',
+      value: '',
+      files: [],
+      multiple: false,
+      checked: false,
+      required: false,
+      disabled: false,
+      hidden: false,
+      className: '',
+      textContent: '',
+      dataset: {},
+      children: [],
+      options: [],
+      parentNode: null,
+      get childElementCount() {
+        return this.children.filter((c) => c && typeof c === 'object' && c.tagName !== '#TEXT').length;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      replaceChildren(...items) {
+        this.children.length = 0;
+        if (this.tagName === 'SELECT') this.options.length = 0;
+        this.append(...items);
+      },
+      replaceWith(other) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) {
+          other.parentNode = this.parentNode;
+          this.parentNode.children[idx] = other;
+        }
+      },
+      append(...items) {
+        for (const it of items) {
+          if (typeof it === 'string') {
+            this.children.push({ textContent: it, children: [], tagName: '#TEXT' });
+          } else if (it) {
+            it.parentNode = this;
+            this.children.push(it);
+            if (this.tagName === 'SELECT' && it.tagName === 'OPTION') this.options.push(it);
+          }
+        }
+      },
+      appendChild(it) { this.append(it); return it; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async dispatchEventAsync(type) {
+        for (const fn of listeners.get(type) ?? []) {
+          await fn({ type, target: this });
+        }
+      },
+      dispatchEvent(ev) {
+        const type = typeof ev === 'string' ? ev : ev?.type;
+        for (const fn of listeners.get(type) ?? []) {
+          fn(ev);
+        }
+        if (ev?.bubbles && this.parentNode) this.parentNode.dispatchEvent(ev);
+      },
+      click() { this.dispatchEvent({ type: 'click', bubbles: true, target: this }); },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel) {
+        const selectors = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const matchesOne = (el, s) => {
+          if (s.startsWith('#')) return el.id === s.slice(1);
+          if (s.startsWith('.')) return String(el.className || '').split(/\s+/).includes(s.slice(1));
+          const attrMatch = /^\[data-field-id="([^"]+)"\]$/.exec(s);
+          if (attrMatch) return el.dataset?.fieldId === attrMatch[1];
+          if (s.includes('name=')) {
+            const m = s.match(/name="([^"]+)"/);
+            const checkedOnly = s.includes(':checked');
+            return Boolean(m && el.name === m[1] && (!checkedOnly || el.checked));
+          }
+          return el.tagName === s.toUpperCase();
+        };
+        const out = [];
+        const walk = (el) => {
+          for (const c of el.children || []) {
+            if (!c || typeof c !== 'object' || c.tagName === '#TEXT') continue;
+            if (selectors.some((s) => matchesOne(c, s))) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => makeDomNode(tag),
+    createTextNode: (text) => ({ textContent: String(text), children: [], tagName: '#TEXT' }),
+  };
+
+  try {
+    const md = await readFile(new URL('../docs/templates/risai-shomei-field.procedure.md', import.meta.url), 'utf8');
+    const parsed = parseProcedureTemplateMarkdown(md);
+    const signing = await generateSigningKeyPair();
+    const compiled = compileProcedureTemplate(parsed, {
+      ownerAnchorDid: didJwkFromPublicJwk(signing.publicJwk),
+      relayUrl: RELAY_BASE,
+    });
+
+    const container = makeDomNode('div');
+    for (const f of compiled.spotFormV2.fields) {
+      container.append(renderFieldControl(f, true, { explicitBoolean: true }));
+    }
+
+    // 1. visible_when dynamic show/hide
+    const applicantSel = container.querySelector('#answer-applicant_type');
+    applicantSel.value = '本人（世帯主）';
+    syncFieldVisibility(container, compiled.spotFormV2.fields);
+    const proxyRow = container.querySelector('[data-field-id="proxy_name"]');
+    const poaRow = container.querySelector('[data-field-id="proxy_power_of_attorney"]');
+    const photosRow = container.querySelector('[data-field-id="damage_photos"]');
+    assert.equal(proxyRow.hidden, true);
+    assert.equal(poaRow.hidden, true);
+    assert.equal(photosRow.hidden, true);
+
+    applicantSel.value = '代理人（委任状あり）';
+    syncFieldVisibility(container, compiled.spotFormV2.fields);
+    assert.equal(proxyRow.hidden, false);
+    assert.equal(poaRow.hidden, false);
+    assert.equal(container.querySelector('#answer-proxy_name').required, true);
+    assert.equal(container.querySelector('#answer-proxy_name').disabled, false);
+
+    const methodSel = container.querySelector('#answer-assessment_method');
+    methodSel.value = '自己判定方式（一部損壊・写真提出）';
+    syncFieldVisibility(container, compiled.spotFormV2.fields);
+    assert.equal(photosRow.hidden, false);
+
+    // 2. repeatable_group (household_members): add 2 rows, fill, read, remove 1 row
+    const membersField = compiled.spotFormV2.fields.find((f) => f.id === 'household_members');
+    const membersGroup = container.querySelector('#answer-household_members');
+    const addBtn = membersGroup.querySelector('button');
+    addBtn.click();
+    addBtn.click();
+    const rowEls = membersGroup.querySelectorAll('.repeatable-row');
+    assert.equal(rowEls.length, 2);
+    rowEls[0].querySelector('#answer-household_members-r0-member_name').value = '山田 花子';
+    rowEls[0].querySelector('#answer-household_members-r0-relationship').value = '配偶者';
+    rowEls[0].querySelector('#answer-household_members-r0-member_birth_date').value = '1982-06-15';
+    rowEls[1].querySelector('#answer-household_members-r1-member_name').value = '山田 健太';
+    rowEls[1].querySelector('#answer-household_members-r1-relationship').value = '子';
+
+    const readRows = readFieldControl(container, membersField);
+    assert.equal(readRows.length, 2);
+    assert.match(formatApplicantAnswer(readRows), /山田 花子/);
+    assert.match(formatApplicantAnswer(readRows), /配偶者/);
+
+    // Remove second row via button
+    const rmBtn = rowEls[1].querySelectorAll('button')[0];
+    rmBtn.click();
+    assert.equal(readFieldControl(container, membersField).length, 1);
+
+    // 3. multi-file blob staging (damage_photos)
+    const photosField = compiled.spotFormV2.fields.find((f) => f.id === 'damage_photos');
+    const photosInput = container.querySelector('#answer-damage_photos');
+    const makeMockFile = (name, type, bytes) => ({
+      name,
+      type,
+      size: bytes.byteLength,
+      async arrayBuffer() { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); },
+    });
+    const jpg1 = createFakeJpegBytes(2048, 'IMG1');
+    const jpg2 = createFakeJpegBytes(3072, 'IMG2');
+    const huge = createFakeJpegBytes(11 * 1024 * 1024, 'HUGE');
+    const exe = new Uint8Array([0x4d, 0x5a, 0x90, 0x00]); // MZ header
+
+    photosInput.files = [
+      makeMockFile('roof1.jpg', 'image/jpeg', jpg1),
+      makeMockFile('roof2.jpg', 'image/jpeg', jpg2),
+      makeMockFile('malware.exe', 'application/x-msdownload', exe),
+      makeMockFile('evil.jpg', 'image/jpeg', exe),
+      makeMockFile('too_big.jpg', 'image/jpeg', huge),
+    ];
+    await photosInput.dispatchEventAsync('change');
+
+    const staged = readFieldControl(container, photosField);
+    assert.equal(Array.isArray(staged), true);
+    assert.equal(staged.length, 2);
+    assert.equal(isPendingBlobUpload(staged[0]), true);
+    assert.equal(isPendingBlobUpload(staged[1]), true);
+    assert.match(formatApplicantAnswer(staged), /roof1\.jpg/);
+    assert.match(formatApplicantAnswer(staged[0]), /roof1\.jpg/);
+
+    // Validate pending blob values via checkedFieldAnswer / checkApplicantAnswers
+    assert.equal(checkedFieldAnswer(photosField, staged), staged);
+    assert.doesNotThrow(() => checkApplicantAnswers(compiled.spotFormV2.fields, {
+      applicant_type: '本人（世帯主）',
+      full_name: '山田 太郎',
+      birth_date: '1980-03-10',
+      pre_disaster_address: '石川県輪島市河井町1-2-3',
+      disaster_name: '令和8年能登半島地震',
+      disaster_date: '2026-01-01',
+      assessment_method: '自己判定方式（一部損壊・写真提出）',
+      damage_photos: staged,
+      household_members: readRows.slice(0, 1),
+    }));
+
+    // Delete 1 staged photo via its delete button
+    const fileList = photosRow.querySelector('.file-selection-list');
+    const firstDeleteBtn = fileList.querySelectorAll('button')[0];
+    firstDeleteBtn.click();
+    assert.equal(readFieldControl(container, photosField).length, 1);
+
+    // Trigger max_files cap (6 max; 1 already staged -> add 6 more -> capped at 6)
+    photosInput.files = [1, 2, 3, 4, 5, 6].map((i) => makeMockFile(`p${i}.jpg`, 'image/jpeg', jpg1));
+    await photosInput.dispatchEventAsync('change');
+    assert.equal(readFieldControl(container, photosField).length, 6);
+
+    // Render answer summary with edit callback & renderApplicantPreview
+    let editedId = null;
+    const summaryEl = renderAnswerSummary(
+      compiled.spotFormV2.fields,
+      { applicant_type: '本人（世帯主）', full_name: '山田 太郎', damage_photos: staged },
+      { householdId: 'hh-1', proxyBy: { relation: '家族' }, replyTarget: { did: 'did:jwk:test' } },
+      (fid) => { editedId = fid; },
+    );
+    const editBtn = summaryEl.querySelector('button');
+    assert.ok(editBtn);
+    editBtn.click();
+    assert.equal(editedId, 'applicant_type');
+
+    const previewEl = renderApplicantPreview({
+      fields: [
+        { id: 'mode', label: '区分', type: 'select', options: ['A', 'B'], required: true, sensitivity: 'general' },
+        { id: 'detail', label: '詳細', type: 'text', required: true, sensitivity: 'general', visible_when: { field: 'mode', equals: 'B' } },
+      ],
+      procedure: { guidance: { overview: '概要テスト', faq: [{ question: 'Q1', answer: 'A1' }] } },
+    });
+    const previewModeSel = previewEl.querySelector('#preview-answer-mode');
+    previewModeSel.value = 'A';
+    const previewBtn = previewEl.querySelector('button');
+    previewBtn.click();
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('Step 2.6: RosterField, ProcedureTemplate, Spot blob & LGWAN CSV fail-closed edge cases', async () => {
+  // RosterField definition guards
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'bad_store', label: 'Bad', type: 'file', accept: ['image/jpeg'], storage_mode: 's3', required: false, sensitivity: 'general',
+  }), /storage_mode/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'bad_cnt', label: 'Bad', type: 'file', accept: ['image/jpeg'], max_files: 99, required: false, sensitivity: 'general',
+  }), /max_files/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'bad_grp', label: 'Bad', type: 'repeatable_group', subfields: [], required: false, sensitivity: 'general',
+  }), /subfields/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'nested',
+    label: 'Nested',
+    type: 'repeatable_group',
+    subfields: [{
+      id: 'inner',
+      label: 'Inner',
+      type: 'repeatable_group',
+      subfields: [{ id: 'x', label: 'X', type: 'text', required: false, sensitivity: 'general' }],
+      required: false,
+      sensitivity: 'general',
+    }],
+    required: false,
+    sensitivity: 'general',
+  }), /Nested repeatable_group/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'rest_grp',
+    label: 'Rest',
+    type: 'repeatable_group',
+    subfields: [{ id: 'x', label: 'X', type: 'text', required: false, sensitivity: 'restricted', allowed_roles: ['med'] }],
+    required: false,
+    sensitivity: 'general',
+  }), /Restricted subfields/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'bad_max_i',
+    label: 'Max',
+    type: 'repeatable_group',
+    subfields: [{ id: 'x', label: 'X', type: 'text', required: false, sensitivity: 'general' }],
+    max_items: 99,
+    required: false,
+    sensitivity: 'general',
+  }), /max_items/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'self_ref', label: 'Self', type: 'text', required: false, sensitivity: 'general', visible_when: { field: 'self_ref', equals: 'x' },
+  }), /Self-referencing/);
+  assert.throws(() => validateRosterFieldDefinition({
+    id: 'both_cond', label: 'Both', type: 'text', required: false, sensitivity: 'general', visible_when: { field: 'other', equals: 'x', in: ['x'] },
+  }), /exactly one/);
+  assert.throws(() => validateRosterFieldConditions([
+    { id: 'orphan', label: 'Orphan', type: 'text', required: false, sensitivity: 'general', visible_when: { field: 'missing_field', equals: 'x' } },
+  ]), /unknown field/);
+
+  // Blob ref rejected on inline file field & plain_sha256 mismatch rejected on blob field
+  const sampleSha = 'a'.repeat(64);
+  const sampleBlob = {
+    name: 'photo.jpg',
+    mime_type: 'image/jpeg',
+    size: 100,
+    sha256: sampleSha,
+    doc_id: 'satt_1',
+    blob_ref: {
+      blob_id: 'b'.repeat(64),
+      plain_sha256: 'c'.repeat(64),
+      blob_key: 'abc',
+      blob_iv: 'def',
+      filename: 'photo.jpg',
+      mime_type: 'image/jpeg',
+      size: 100,
+    },
+  };
+  assert.throws(() => validateRosterFieldValue({
+    id: 'inl', label: 'Inline', type: 'file', accept: ['image/jpeg'], required: false, sensitivity: 'general',
+  }, sampleBlob), /not allowed for inline/);
+  assert.throws(() => validateRosterFieldValue({
+    id: 'blb', label: 'Blob', type: 'file', accept: ['image/jpeg'], storage_mode: 'blob', required: false, sensitivity: 'general',
+  }, sampleBlob), /plain_sha256 mismatch/);
+
+  // prepareProcedureSdJwtEntry rejects repeatable_group as VC claim source
+  const badTpl = parseProcedureTemplateMarkdown(`---
+schema: sorane.procedure.template.v1
+id: bad-vc-group
+version: "1.0.0"
+title: Test
+intake_fields:
+  - id: members
+    label: Members
+    type: repeatable_group
+    required: false
+    subfields:
+      - id: mname
+        label: Name
+        type: text
+        required: true
+credential:
+  template_id: t1
+  formats: [dc+sd-jwt]
+  sd_jwt:
+    vct: https://example.jp/vct/t1
+  claims:
+    - name: members
+      source_field: members
+---
+# Guide
+`);
+  const sign = await generateSigningKeyPair();
+  const entry = {
+    entry_id: 'e1',
+    roster_id: 'r1',
+    trust_level: 'self_asserted',
+    status: 'active',
+    general_values: {},
+    restricted_envelopes: {},
+    dedup_digests: [],
+    vc_attested_fields: [],
+    checkins: [],
+    issued_credentials: [],
+    created_at: 1,
+    updated_at: 1,
+  };
+  assert.throws(() => prepareProcedureSdJwtEntry(badTpl, entry, {}), /含められません/);
+
+  // uploadSpotAttachmentBlob error paths
+  const fakeManifest = {
+    schema: 'sorane.delivery.manifest.v2',
+    subject_did: didJwkFromPublicJwk(sign.publicJwk),
+    relays: [{ url: RELAY_BASE, provider: 'custom', priority: 1 }],
+  };
+  const fakeForm = { receiverDid: fakeManifest.subject_did, relay: RELAY_BASE };
+  await assert.rejects(uploadSpotAttachmentBlob(
+    { form: { ...fakeForm, receiverDid: 'did:jwk:other' }, manifest: fakeManifest },
+    { name: 'a.jpg', mimeType: 'image/jpeg', bytes: new Uint8Array([0xff, 0xd8]) },
+  ), /does not match/);
+  await assert.rejects(uploadSpotAttachmentBlob(
+    { form: fakeForm, manifest: fakeManifest },
+    { name: 'a.exe', mimeType: 'application/x-msdownload', bytes: new Uint8Array([0x4d, 0x5a]) },
+  ), /Disallowed blob attachment MIME/);
+  await assert.rejects(uploadSpotAttachmentBlob(
+    { form: fakeForm, manifest: fakeManifest },
+    { name: 'a.jpg', mimeType: 'image/jpeg', bytes: new Uint8Array(0) },
+  ), /out of bounds/);
+  await assert.rejects(uploadSpotAttachmentBlob(
+    { form: fakeForm, manifest: fakeManifest },
+    { name: 'malware.jpg', mimeType: 'image/jpeg', bytes: new Uint8Array([0x4d, 0x5a, 0x90, 0x00]) },
+  ), /High-risk/);
+
+  // CSV BOM, quoted commas/escaped quotes, CRLF, formula-injection neutralization
+  const bomCsv = '\ufeff宛名番号,氏名,住所,世帯番号\r\n"R01","山田, ""太郎""","輪島市, 1-2","HH1"\r\n\r\n';
+  const rows = parseResidentRegistryCsv(bomCsv);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].full_name, '山田, "太郎"');
+  assert.equal(rows[0].address, '輪島市, 1-2');
+  assert.throws(() => parseResidentRegistryCsv('foo,bar\n1,2\n'), /requires resident_id/);
+  assert.deepEqual(parseResidentRegistryCsv('宛名番号,氏名\n'), []);
+
+  const neutralized = formatReconciliationWorksheetCsv({
+    schema: 'sorane.lgwan.reconciliation.v1',
+    generated_at: Date.now(),
+    variant_data_revision: 'v1',
+    summary: { total_entries: 1, auto_matched: 0, hitl_review_required: 0, unmatched: 1, review_reason_counts: {} },
+    results: [{ entry_id: '=CMD|calc', decision: 'unmatched', review_reasons: [], candidates: [], error: '@err' }],
+  });
+  assert.match(neutralized, /"'=CMD\|calc"/);
+  assert.match(neutralized, /"'@err"/);
+
+  // createReinspectionSupersedeEvents rejects removed entry
+  const orgEnc = await generateEncryptionKeyPair('#e1', 'X-Wing');
+  const removedEntry = { ...entry, status: 'removed' };
+  const dummyRoster = compileProcedureTemplate(badTpl, { ownerAnchorDid: fakeManifest.subject_did, relayUrl: RELAY_BASE }).roster;
+  await assert.rejects(createReinspectionSupersedeEvents({
+    roster: dummyRoster,
+    entry: removedEntry,
+    updatedGeneralValues: {},
+    newCredential: { credential_id: 'c2', template_id: 't1', format: 'dc+sd-jwt', issued_at: 1, expires_at: 2 },
+    actorSigning: sign,
+  }), /removed/);
+  assert.ok(orgEnc);
 });

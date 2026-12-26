@@ -23,6 +23,7 @@ import {
 import {
   bindVerifiedIdentityToRosterEntry,
   createProcedureOid4vpRequest,
+  mapVerifiedClaimsToIdentityRecord,
 } from '../protocol/jpki-intake-bridge.js';
 import { createReinspectionSupersedeEvents } from '../protocol/lgwan-reconcile.js';
 import {
@@ -48,6 +49,7 @@ import {
 } from '../protocol/sdjwt-issuer.js';
 import {
   buildRosterStatusListJwt,
+  fetchStatusListFromRelay,
   publishStatusListToRelay,
   STATUS_LIST_JWT_CONTENT_TYPE,
   verifySdJwtPresentationWithStatusList,
@@ -608,4 +610,266 @@ test('Step 3.3: JPKI/OID4VP request builder and fail-closed HITL roster binding 
     }
     await runBindingChecks(createRustCliIdentityMatcher({ binaryPath: bin }));
   });
+});
+
+test('Step 3.4: Status List JWT, Municipal Audit Chain, and JPKI/OID4VP fail-closed error paths', async () => {
+  const orgSign = await generateSigningKeyPair();
+  const otherSign = await generateSigningKeyPair();
+  const holderSign = await generateSigningKeyPair();
+  const orgDid = didJwkFromPublicJwk(orgSign.publicJwk);
+  const otherDid = didJwkFromPublicJwk(otherSign.publicJwk);
+  const sdJwtSigner = createLocalWebCryptoSdJwtSigner(orgDid, orgSign.privateJwk);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const statusListUrl = `${RELAY_BASE}/status-lists/${'a'.repeat(64)}/edge-test`;
+
+  const md = await readFile(new URL('../docs/templates/risai-shomei-field.procedure.md', import.meta.url), 'utf8');
+  const parsed = parseProcedureTemplateMarkdown(md);
+  const compiled = compileProcedureTemplate(parsed, {
+    ownerAnchorDid: orgDid,
+    relayUrl: RELAY_BASE,
+    statusListUrl,
+  });
+
+  // Invalid ttlSec & auto_revoke_on_statuses marking checked_out credential revoked
+  await assert.rejects(buildRosterStatusListJwt({
+    signer: sdJwtSigner,
+    roster: compiled.roster,
+    entries: [],
+    statusListUrl,
+    ttlSec: 0,
+  }), /ttlSec/);
+
+  const checkedOutEntry = {
+    entry_id: 'e_auto',
+    roster_id: compiled.roster.roster_id,
+    trust_level: 'vc_attested',
+    status: 'checked_out',
+    general_values: {},
+    restricted_envelopes: {},
+    dedup_digests: [],
+    vc_attested_fields: [],
+    checkins: [],
+    issued_credentials: [{
+      credential_id: 'c_auto',
+      template_id: 'risai-certificate-v1',
+      format: 'dc+sd-jwt',
+      status: 'active',
+      status_list_url: statusListUrl,
+      status_list_index: 5,
+      issued_at: nowSec * 1000,
+      expires_at: (nowSec + 3600) * 1000,
+    }],
+    created_at: 1,
+    updated_at: 2,
+  };
+  const autoSl = await buildRosterStatusListJwt({
+    signer: sdJwtSigner,
+    roster: compiled.roster,
+    entries: [checkedOutEntry],
+    statusListUrl,
+    nowSec,
+  });
+  assert.deepEqual(autoSl.revokedIndices, [5]);
+
+  // verifyStatusListJwt error paths
+  await assert.rejects(verifyStatusListJwt({ jwt: autoSl.jwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: -1 }), /statusIndex/);
+  await assert.rejects(verifyStatusListJwt({ jwt: 'not.a.valid.jwt', expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0 }), /Malformed/);
+  await assert.rejects(verifyStatusListJwt({ jwt: autoSl.jwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 9999 }), /out of range/);
+  await assert.rejects(verifyStatusListJwt({ jwt: autoSl.jwt, expectedStatusListUrl: 'https://other.example.jp/sl', expectedIssuerDid: orgDid, statusIndex: 0, nowSec }), /subject URI/);
+  await assert.rejects(verifyStatusListJwt({ jwt: autoSl.jwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec: nowSec + 7200 }), /expired/);
+  await assert.rejects(verifyStatusListJwt({ jwt: autoSl.jwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec: nowSec - 120 }), /timestamp/);
+
+  const makeCustomSlJwt = async (header, payload, signer = sdJwtSigner) => {
+    const enc = new TextEncoder();
+    const h = base64UrlEncode(enc.encode(JSON.stringify(header)));
+    const p = base64UrlEncode(enc.encode(JSON.stringify(payload)));
+    const sig = await signer.signEs256(enc.encode(`${h}.${p}`));
+    return `${h}.${p}.${base64UrlEncode(sig)}`;
+  };
+  const badHeaderJwt = await makeCustomSlJwt({ alg: 'ES256', typ: 'JWT' }, { iss: orgDid, sub: statusListUrl, iat: nowSec, exp: nowSec + 60 });
+  await assert.rejects(verifyStatusListJwt({ jwt: badHeaderJwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec }), /header/);
+  const wrongIssJwt = await makeCustomSlJwt({ alg: 'ES256', typ: 'statuslist+jwt' }, { iss: otherDid, sub: statusListUrl, iat: nowSec, exp: nowSec + 60 });
+  await assert.rejects(verifyStatusListJwt({ jwt: wrongIssJwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec }), /issuer mismatch/);
+  const missingSlJwt = await makeCustomSlJwt({ alg: 'ES256', typ: 'statuslist+jwt' }, { iss: orgDid, sub: statusListUrl, iat: nowSec, exp: nowSec + 60 });
+  await assert.rejects(verifyStatusListJwt({ jwt: missingSlJwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec }), /Missing status_list/);
+  const badBitsJwt = await makeCustomSlJwt({ alg: 'ES256', typ: 'statuslist+jwt' }, { iss: orgDid, sub: statusListUrl, iat: nowSec, exp: nowSec + 60, status_list: { bits: 2, lst: 'abc' } });
+  await assert.rejects(verifyStatusListJwt({ jwt: badBitsJwt, expectedStatusListUrl: statusListUrl, expectedIssuerDid: orgDid, statusIndex: 0, nowSec }), /Unsupported status_list/);
+
+  // publishStatusListToRelay & fetchStatusListFromRelay error paths
+  await assert.rejects(publishStatusListToRelay({
+    relayBaseUrl: RELAY_BASE,
+    ownerDid: orgDid,
+    listId: 'bad id!',
+    contentType: STATUS_LIST_JWT_CONTENT_TYPE,
+    body: autoSl.jwt,
+    auth: { rootPrivateJwk: orgSign.privateJwk, rootPublicJwk: orgSign.publicJwk },
+  }), /Invalid status list id/);
+  const failFetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/challenge')) {
+      return new Response(JSON.stringify({ nonce: 'n1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('err', { status: 500 });
+  };
+  await assert.rejects(publishStatusListToRelay({
+    relayBaseUrl: RELAY_BASE,
+    ownerDid: orgDid,
+    listId: 'ok-id',
+    contentType: STATUS_LIST_JWT_CONTENT_TYPE,
+    body: autoSl.jwt,
+    auth: { rootPrivateJwk: orgSign.privateJwk, rootPublicJwk: orgSign.publicJwk },
+    fetchImpl: failFetch,
+  }), /HTTP 500/);
+  await assert.rejects(fetchStatusListFromRelay({
+    statusListUrl,
+    fetchImpl: async () => new Response('missing', { status: 404 }),
+  }), /HTTP 404/);
+
+  // verifySdJwtPresentationWithStatusList error paths & inline statusListJwt
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: 'single', expectedIssuerDid: orgDid, expectedAudience: 'a', expectedNonce: 'n',
+  }), /Malformed/);
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: 'a.b.c~', expectedIssuerDid: orgDid, expectedAudience: 'a', expectedNonce: 'n',
+  }), /requires issuer JWT/);
+
+  const validEntry = {
+    ...checkedOutEntry,
+    status: 'active',
+    general_values: {
+      disaster_name: '地震',
+      disaster_date: '2026-01-01',
+      damage_level: '半壊',
+      inspection_date: '2026-01-10',
+      certificate_no: 'C1',
+      issuing_municipality: '市長',
+      full_name: '山田 太郎',
+      pre_disaster_address: '石川県輪島市1-1',
+    },
+  };
+  const vc = await issueSdJwtFromRosterEntry(sdJwtSigner, {
+    roster: compiled.roster,
+    entry: validEntry,
+    templateId: 'risai-certificate-v1',
+    holderPublicJwk: holderSign.publicJwk,
+    statusListIndex: 0,
+    nowMs: nowSec * 1000,
+  });
+  const pres = await createSdJwtPresentation({
+    issued: vc,
+    discloseClaims: ['damage_level'],
+    holderPrivateJwk: holderSign.privateJwk,
+    aud: 'https://rp.example.jp',
+    nonce: 'nonce-1',
+    iat: nowSec,
+  });
+  const okInline = await verifySdJwtPresentationWithStatusList({
+    presentation: pres,
+    expectedIssuerDid: orgDid,
+    expectedAudience: 'https://rp.example.jp',
+    expectedNonce: 'nonce-1',
+    statusListJwt: autoSl.jwt,
+    nowSec,
+  });
+  assert.equal(okInline.valid, true);
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: pres, expectedIssuerDid: otherDid, expectedAudience: 'https://rp.example.jp', expectedNonce: 'nonce-1', statusListJwt: autoSl.jwt, nowSec,
+  }), /signature/);
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: pres, expectedIssuerDid: orgDid, expectedAudience: 'https://wrong.example.jp', expectedNonce: 'nonce-1', statusListJwt: autoSl.jwt, nowSec,
+  }), /audience/);
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: pres, expectedIssuerDid: orgDid, expectedAudience: 'https://rp.example.jp', expectedNonce: 'wrong-nonce', statusListJwt: autoSl.jwt, nowSec,
+  }), /nonce/);
+  await assert.rejects(verifySdJwtPresentationWithStatusList({
+    presentation: pres, expectedIssuerDid: orgDid, expectedAudience: 'https://rp.example.jp', expectedNonce: 'nonce-1', statusListJwt: autoSl.jwt, nowSec: nowSec + 600,
+  }), /window/);
+
+  // Audit chain edge cases: invalid previousHeadHash, chained continuation, wrong signer/schema/prev_hash/seq
+  await assert.rejects(buildMunicipalAuditChain({
+    roster: compiled.roster,
+    events: [],
+    actorSigning: orgSign,
+    previousHeadHash: 'not-hex',
+  }), /64-character/);
+  const ev1 = await createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId: 'e1',
+    actorSigning: orgSign,
+    hlc: 1000,
+    body: { kind: 'entry.status_changed', status: 'active' },
+  });
+  const forged = { ...ev1, entry_id: 'tampered' };
+  await assert.rejects(buildMunicipalAuditChain({
+    roster: compiled.roster,
+    events: [forged],
+    actorSigning: orgSign,
+  }), /Invalid signature/);
+  const chain1 = await buildMunicipalAuditChain({ roster: compiled.roster, events: [ev1], actorSigning: orgSign });
+  const chain2 = await buildMunicipalAuditChain({
+    roster: compiled.roster,
+    events: [ev1],
+    actorSigning: orgSign,
+    previousHeadHash: chain1.chain_head_hash,
+  });
+  assert.equal((await verifyMunicipalAuditChain(chain2, orgDid)).valid, true);
+  await assert.rejects(verifyMunicipalAuditChain({ ...chain1, schema: 'bad' }, orgDid), /schema/);
+  await assert.rejects(verifyMunicipalAuditChain(chain1, otherDid), /signer_did/);
+  const brokenSeq = structuredClone(chain1);
+  brokenSeq.records[0].seq = 9;
+  await assert.rejects(verifyMunicipalAuditChain(brokenSeq, orgDid), /sequence/);
+
+  // JPKI / OID4VP bridge edge cases
+  const noClaimsCompiled = { ...compiled, oid4vpSpec: { ...compiled.oid4vpSpec, dcql_claims: [] } };
+  await assert.rejects(createProcedureOid4vpRequest({
+    compiled: noClaimsCompiled,
+    verifierDid: orgDid,
+    expectedHolderDid: didJwkFromPublicJwk(holderSign.publicJwk),
+    expectedOrigin: 'https://municipality.example.jp',
+    clientId: 'https://municipality.example.jp',
+    authorizedVerifierId: 'lg-1',
+  }), /no OID4VP dcql_claims/);
+  const myNumNoBasis = {
+    ...compiled,
+    oid4vpSpec: {
+      ...compiled.oid4vpSpec,
+      statutory_basis: undefined,
+      dcql_claims: [{ id: 'mn', doctype: 'org.iso.18013.5.1.mDL', namespace: 'org.iso.18013.5.1', element: 'individual_number', required: true }],
+    },
+  };
+  await assert.rejects(createProcedureOid4vpRequest({
+    compiled: myNumNoBasis,
+    verifierDid: orgDid,
+    expectedHolderDid: didJwkFromPublicJwk(holderSign.publicJwk),
+    expectedOrigin: 'https://municipality.example.jp',
+    clientId: 'https://municipality.example.jp',
+    authorizedVerifierId: 'lg-1',
+  }), /statutory_basis/);
+  await assert.rejects(bindVerifiedIdentityToRosterEntry({
+    compiled,
+    entry: { ...validEntry, status: 'removed' },
+    verifiedClaims: {},
+    matcher: { async compare() { throw new Error('unused'); }, async findCandidates() { return { variant_data_revision: 'v1', candidates: [] }; } },
+    actorSigning: orgSign,
+  }), /removed/);
+
+  const mapped = mapVerifiedClaimsToIdentityRecord({
+    ...compiled,
+    oid4vpSpec: {
+      ...compiled.oid4vpSpec,
+      dcql_claims: [
+        { id: 'kana', doctype: 'd', namespace: 'ns', element: 'kana', required: false },
+        { id: 'former_name', doctype: 'd', namespace: 'ns', element: 'former', required: false },
+      ],
+    },
+    template: {
+      ...compiled.template,
+      intake_fields: [
+        { id: 'kana', label: 'カナ', type: 'text', required: false, sensitivity: 'general', from_id_claim: 'kana' },
+        { id: 'former_name', label: '旧姓', type: 'text', required: false, sensitivity: 'general', from_id_claim: 'former_name' },
+      ],
+    },
+  }, { ns: { kana: 'ヤマダ', former: 'サトウ' } });
+  assert.equal(mapped.documentRecord.kana, 'ヤマダ');
+  assert.equal(mapped.documentRecord.former_name, 'サトウ');
 });
