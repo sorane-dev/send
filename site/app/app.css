@@ -1699,6 +1699,56 @@ button.chat-item.system-item {
   body.printing-roster-qr .muted {
     color: #333;
   }
+
+  body.printing-evacuee-pass {
+    background: #fff;
+    color: #111;
+  }
+  body.printing-evacuee-pass .workspace-header,
+  body.printing-evacuee-pass .sidebar,
+  body.printing-evacuee-pass .roster-header,
+  body.printing-evacuee-pass #procedure-builder-card,
+  body.printing-evacuee-pass #procedure-import,
+  body.printing-evacuee-pass .roster-card:not(#roster-evacuee-pass-card),
+  body.printing-evacuee-pass .roster-kpi-grid,
+  body.printing-evacuee-pass .roster-alert,
+  body.printing-evacuee-pass .roster-decrypted,
+  body.printing-evacuee-pass #roster-evacuee-pass-card .roster-card-head,
+  body.printing-evacuee-pass .toast {
+    display: none !important;
+  }
+  body.printing-evacuee-pass .shell {
+    display: block;
+    height: auto;
+  }
+  body.printing-evacuee-pass #roster-evacuee-pass-card {
+    border: 1px dashed #333;
+    background: #fff;
+    color: #111;
+    max-width: 76mm;
+    margin: 0 auto;
+    padding: 8mm 4mm;
+    text-align: center;
+  }
+  body.printing-evacuee-pass #evac-pass-qr {
+    width: 180px;
+    height: 180px;
+  }
+}
+
+.evac-pass-sheet {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: center;
+  padding: 0.75rem 0;
+}
+.evac-pass-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 /* Mobile UX Polish: Safe-area, Touch Targets, Bottom-Sheet Modals, Card Table & Anti-Zoom */

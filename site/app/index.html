@@ -501,6 +501,23 @@
           <!-- Decrypted Medical Notes Panel (role_restricted + audit log) -->
           <div id="roster-decrypted-box" class="roster-decrypted hidden" role="region" aria-label="復号済み要配慮情報"></div>
 
+          <!-- Printable PII-free EVAC1 Paper Pass Card (No-Smartphone Evacuees) -->
+          <article class="roster-card hidden" id="roster-evacuee-pass-card" aria-label="簡易避難者証（紙QR）">
+            <div class="roster-card-head">
+              <h3>🪪 簡易避難者証（紙 QR・PII なし）</h3>
+              <div class="btn-row">
+                <button type="button" id="btn-evac-pass-print" class="btn primary small-btn">🖨 受付票 QR を印刷</button>
+                <button type="button" id="btn-evac-pass-close" class="btn small-btn">閉じる</button>
+              </div>
+            </div>
+            <div class="evac-pass-sheet">
+              <strong id="evac-pass-shelter-title"></strong>
+              <div id="evac-pass-receipt-code" class="evac-pass-code"></div>
+              <canvas id="evac-pass-qr" aria-label="簡易避難者証 QR コード"></canvas>
+              <p class="small muted">※ QR には氏名・住所等の個人情報は含まれません。物資配給や安否確認時にスタッフへ提示してください。</p>
+            </div>
+          </article>
+
           <!-- QR Intake & Collection -->
           <!-- Staff Proxy / Household Direct Registration (No-Smartphone Evacuees) -->
           <article class="roster-card" id="roster-manual-card">
@@ -620,12 +637,12 @@
             </div>
 
             <div id="roster-offline-intake" class="roster-offline-intake">
-              <label class="small muted" for="roster-offline-input">オフライン受付（カメラ連続スキャン / <code>SPOT1:</code> 貼付 / QR 画像読取）</label>
+              <label class="small muted" for="roster-offline-input">オフライン受付・配給スキャン（カメラ連続スキャン / <code>SPOT1:</code>・<code>EVAC1:</code> 貼付 / QR 画像読取）</label>
               <div class="roster-create-row">
                 <button type="button" id="btn-roster-cam-scan" class="btn primary small-btn">📷 カメラ連続スキャン</button>
                 <button type="button" id="btn-roster-cam-stop" class="btn small-btn hidden">カメラ停止</button>
-                <input id="roster-offline-input" type="text" placeholder="SPOT1:... または sdd1:..." spellcheck="false">
-                <button type="button" id="btn-roster-ingest-text" class="btn small-btn">復号して登載</button>
+                <input id="roster-offline-input" type="text" placeholder="SPOT1:... / EVAC1:... / sdd1:..." spellcheck="false">
+                <button type="button" id="btn-roster-ingest-text" class="btn small-btn">読取・処理</button>
                 <label class="btn small-btn">
                   QR 画像読取
                   <input id="input-roster-qr-image" type="file" accept="image/*" hidden>
@@ -653,6 +670,19 @@
           <!-- KPI Summary (PII-free) -->
             <details class="roster-tools">
               <summary>詳細設定</summary>
+          <article class="roster-card" id="roster-bcp-keys-card">
+            <div class="roster-card-head">
+              <h3>🛡 災害 BCP 鍵設定（本部エスクロー・外部救護班・複数端末同期）</h3>
+              <button type="button" id="btn-roster-save-bcp-keys" class="btn primary small-btn">BCP 鍵設定を保存</button>
+            </div>
+            <p id="roster-bcp-keys-status" class="small muted"></p>
+            <div class="roster-manual-grid">
+              <textarea id="roster-hq-escrow-jwk" rows="2" placeholder="本部エスクロー暗号化公開鍵 JWK（例: {&quot;kty&quot;:&quot;AKP&quot;,...} または {&quot;kty&quot;:&quot;OKP&quot;,...} / 端末紛失時の復旧用）" spellcheck="false"></textarea>
+              <textarea id="roster-external-medical-jwk" rows="2" placeholder="外部救護班（medical_officer）公開鍵 JWK（設定すると一般受付端末は暗号化専用・復号不可）" spellcheck="false"></textarea>
+              <textarea id="roster-sync-peer-dids" rows="2" placeholder="同期ピア職員・本部の DID 一覧（改行またはカンマ区切り、例: did:jwk:...）" spellcheck="false"></textarea>
+            </div>
+          </article>
+
           <article class="roster-card" id="roster-vc-card">
             <div class="roster-card-head">
               <h3>🪪 資格証明（社員証 / 避難者証 / 参加証 VC）発行・失効</h3>
@@ -699,10 +729,10 @@
               <div class="btn-row">
                 <button type="button" id="btn-roster-relay-sync" class="btn primary small-btn">☁ リレー同期 (Push/Pull)</button>
                 <button type="button" id="btn-roster-s3-sync" class="btn small-btn">🗄 S3 スナップショット同期</button>
-                <button type="button" id="btn-roster-export-bundle" class="btn small-btn">オフラインバンドル書出</button>
+                <button type="button" id="btn-roster-export-bundle" class="btn small-btn">暗号化バンドル書出 (.sroster.cose)</button>
                 <label class="btn small-btn">
-                  オフラインバンドル取込
-                  <input id="input-roster-import-bundle" type="file" accept="application/json" hidden>
+                  同期バンドル取込
+                  <input id="input-roster-import-bundle" type="file" accept=".cose,.json,application/json,text/plain" hidden>
                 </label>
               </div>
             </div>

@@ -96,6 +96,7 @@ export function answerProcedureQuestion(question: string, guide: ProcedureGuidan
       select: '選択肢から1つ選んでください。',
       multiselect: '当てはまる選択肢を選んでください。複数選べます。',
       file: '指定された形式・サイズ上限のファイルを選んでください。端末内で暗号化して送信します。',
+      repeatable_group: '「行を追加」ボタンで必要な人数・件数分を追加して入力してください。',
     };
     return [
       `${field.label}（${field.required ? '必須' : '任意'}）`,

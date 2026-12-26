@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Reference municipal production Docker Compose deployment for soraneSend Relay + PQC TLS proxy.
+# Designed for Government Cloud (AWS/Azure/GCP/OCI/Sakura) or municipal DMZ environments.
+#
+# Usage:
+#   cp env.municipal.example .env.municipal
+#   # Edit .env.municipal with production tokens, issuer JWKS, and bucket allowlist
+#   npm run build:site   # generates ../../dist static PWA assets
+#   docker compose -f municipal-compose.yml --env-file .env.municipal up -d
+
+services:
+  send-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/rust/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    env_file:
+      - .env.municipal
+    environment:
+      BIND_ADDR: "0.0.0.0:8080"
+      DB_PATH: "/data/relay.sqlite"
+      STATIC_SITE_DIR: "/srv/site"
+      TRUST_PROXY: "true"
+    volumes:
+      - relay_data:/data
+      - ../../dist:/srv/site:ro
+    networks:
+      - dmz_internal
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  nginx-pqc:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      send-relay:
+        condition: service_healthy
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx-pqc-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_PATH:-/etc/ssl/certs/send-server.fullchain.pem}:/etc/ssl/certs/send-server.fullchain.pem:ro
+      - ${TLS_KEY_PATH:-/etc/ssl/private/send-server.key}:/etc/ssl/private/send-server.key:ro
+    networks:
+      - dmz_internal
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,size=32m
+      - /var/run:rw,noexec,nosuid,size=8m
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  dmz_internal:
+    driver: bridge
+
+volumes:
+  relay_data:
