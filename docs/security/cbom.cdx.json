@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:58a38d13-2484-5aff-839b-0cff3e538154",
+  "serialNumber": "urn:uuid:5448217f-9a83-5c76-a711-b0ced486e937",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -6001,6 +6001,9 @@
           },
           {
             "location": "protocol/sdjwt-issuer.ts"
+          },
+          {
+            "location": "protocol/status-list.ts"
           },
           {
             "location": "protocol/spot-intake.ts"

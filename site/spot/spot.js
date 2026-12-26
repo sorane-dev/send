@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import {
   inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
-  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse, submitSpotResponseV2,
+  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse,
+  submitSpotResponseV2, uploadSpotAttachmentBlob,
 } from '../app/protocol/spot-intake.js';
+import { isRosterFieldVisible } from '../app/protocol/roster.js';
 import { loadOnlineForm, ONLINE_FORM_PAGE } from '../app/protocol/online-form.js';
 import { parseOnlineFormFragment } from '../app/protocol/online-form-link.js';
 import { DEFAULT_PUBLIC_RELAY_URL, formatSendUri } from '../app/protocol/findability.js';
@@ -10,8 +12,9 @@ import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
 import {
-  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, readFieldControl, readLocalPublicAccount,
-  renderAnswerSummary, renderApplicantGuidance, renderFieldControl, renderV2Options,
+  checkApplicantAnswers, checkedFieldAnswer, formatApplicantAnswer, isPendingBlobUpload,
+  readFieldControl, readLocalPublicAccount, renderAnswerSummary, renderApplicantGuidance,
+  renderFieldControl, renderV2Options, syncFieldVisibility,
 } from './form-view.js';
 
 const element = (id) => document.getElementById(id);
@@ -45,15 +48,24 @@ function isV2Form(openForm) {
 
 function relayFetch(input, options) {
   const url = new URL(input);
-  if (url.origin !== DEFAULT_PUBLIC_RELAY_URL) throw new Error('この帳票のリレーには接続できません。');
-  const target = local ? new URL(url.pathname + url.search, location.origin) : url;
+  const allowedOrigin = url.origin === DEFAULT_PUBLIC_RELAY_URL || url.origin === location.origin;
+  if (!allowedOrigin) throw new Error('この帳票のリレーには接続できません。');
+  const target = local && url.origin === DEFAULT_PUBLIC_RELAY_URL
+    ? new URL(url.pathname + url.search, location.origin)
+    : url;
   return fetch(target, { ...options, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
 }
 
 function collectV2FormValues(form, validate = true) {
-  const values = Object.create(null);
+  const rawValues = Object.create(null);
   for (const field of form.fields) {
     const raw = readFieldControl(fields, field);
+    if (raw !== undefined) rawValues[field.id] = raw;
+  }
+  const values = Object.create(null);
+  for (const field of form.fields) {
+    if (!isRosterFieldVisible(field, rawValues)) continue;
+    const raw = rawValues[field.id];
     const value = validate ? checkedFieldAnswer(field, raw) : raw;
     if (value !== undefined) values[field.id] = value;
   }
@@ -68,10 +80,39 @@ function collectV2FormValues(form, validate = true) {
   return { values, options };
 }
 
+function visibleFieldIndices(form, values = draft.values) {
+  const out = [];
+  for (let i = 0; i < form.fields.length; i++) {
+    if (isRosterFieldVisible(form.fields[i], values)) out.push(i);
+  }
+  return out;
+}
+
+function findNextVisibleIndex(form, fromIndex, values = draft.values) {
+  for (let i = fromIndex + 1; i < form.fields.length; i++) {
+    if (isRosterFieldVisible(form.fields[i], values)) return i;
+  }
+  return -1;
+}
+
+function findPrevVisibleIndex(form, fromIndex, values = draft.values) {
+  for (let i = fromIndex - 1; i >= 0; i--) {
+    if (isRosterFieldVisible(form.fields[i], values)) return i;
+  }
+  return -1;
+}
+
 function openReview(answers) {
   const form = state.openForm.form;
-  checkApplicantAnswers(form.fields, answers.values);
-  draft = answers;
+  const pruned = Object.create(null);
+  for (const field of form.fields) {
+    if (isRosterFieldVisible(field, answers.values) && Object.hasOwn(answers.values, field.id)) {
+      pruned[field.id] = answers.values[field.id];
+    }
+  }
+  const cleanAnswers = { ...answers, values: pruned };
+  checkApplicantAnswers(form.fields, cleanAnswers.values);
+  draft = cleanAnswers;
   reviewed = { invitation: state.invitation, ...structuredClone(draft) };
   element('review-procedure').textContent = `${form.title} · 版 ${form.procedure.version}`;
   const purpose = form.procedure.guidance?.purpose;
@@ -122,22 +163,29 @@ function focusChatField() {
 }
 
 function renderChatQuestion(form) {
+  const vis = visibleFieldIndices(form, draft.values);
+  if (vis.length && !vis.includes(questionIndex)) {
+    questionIndex = vis[0];
+  }
   const field = form.fields[questionIndex];
-  element('chat-progress').textContent = `${questionIndex + 1} / ${form.fields.length} 項目`;
+  const stepPos = Math.max(0, vis.indexOf(questionIndex));
+  const totalVisible = Math.max(1, vis.length);
+  element('chat-progress').textContent = `${stepPos + 1} / ${totalVisible} 項目`;
   const progressBar = element('chat-progress-bar');
   if (progressBar) {
-    progressBar.max = Math.max(1, form.fields.length);
-    progressBar.value = questionIndex + 1;
+    progressBar.max = totalVisible;
+    progressBar.value = stepPos + 1;
   }
   const requirement = field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
   element('chat-prompt').textContent = `「${field.label}」を教えてください。${requirement}`;
   element('chat-field').replaceChildren(renderFieldControl(field, true, {
     prefix: chatFieldPrefix, value: draft.values[field.id], explicitBoolean: true,
   }));
-  element('chat-back').hidden = questionIndex === 0 || editingFromReview;
+  element('chat-back').hidden = findPrevVisibleIndex(form, questionIndex, draft.values) < 0 || editingFromReview;
   element('chat-skip').hidden = field.required;
+  const hasNext = findNextVisibleIndex(form, questionIndex, draft.values) >= 0;
   element('chat-next').textContent = editingFromReview ? '修正して確認に戻る'
-    : questionIndex === form.fields.length - 1 ? '入力内容を確認' : '次の項目';
+    : !hasNext ? '入力内容を確認' : '次の項目';
 }
 
 function appendChat(text, speaker) {
@@ -167,8 +215,13 @@ function proceedFromChat(skip = false) {
   try {
     const value = checkedFieldAnswer(field, skip ? undefined : readFieldControl(element('chat-field'), field, chatFieldPrefix));
     storeChatField(field, value);
-    if (editingFromReview || questionIndex === form.fields.length - 1) {
+    const nextIdx = findNextVisibleIndex(form, questionIndex, draft.values);
+    if (editingFromReview || nextIdx < 0) {
       for (const [index, item] of form.fields.entries()) {
+        if (!isRosterFieldVisible(item, draft.values)) {
+          delete draft.values[item.id];
+          continue;
+        }
         try {
           checkedFieldAnswer(item, draft.values[item.id]);
         } catch (error) {
@@ -179,7 +232,7 @@ function proceedFromChat(skip = false) {
       openReview(draft);
     } else {
       appendChat(`${field.label}　${formatApplicantAnswer(value)}`, 'applicant');
-      questionIndex++;
+      questionIndex = nextIdx;
       status.textContent = '次の項目を入力してください。';
       renderChatQuestion(form);
       focusChatField();
@@ -268,9 +321,17 @@ function render() {
         if (optPanel) nodes.push(optPanel);
       }
       fields.replaceChildren(...nodes);
+      if (v2) syncFieldVisibility(fields, form.fields);
     }
   }
 }
+
+fields.addEventListener('change', () => {
+  if (state && isV2Form(state.openForm)) syncFieldVisibility(fields, state.openForm.form.fields);
+});
+fields.addEventListener('input', () => {
+  if (state && isV2Form(state.openForm)) syncFieldVisibility(fields, state.openForm.form.fields);
+});
 
 async function sendPending() {
   if (!navigator.onLine) {
@@ -436,9 +497,41 @@ if (location.hash.startsWith('#invite=')) {
   }
 }
 
+async function uploadPendingBlobFields(openForm, values) {
+  const resolved = { ...values };
+  const fieldById = new Map(openForm.form.fields.map((f) => [f.id, f]));
+  const uploadOne = async (item, field) => {
+    if (!isPendingBlobUpload(item)) return item;
+    status.textContent = `添付ファイル「${item.name}」を端末内で暗号化してアップロードしています…`;
+    return uploadSpotAttachmentBlob(openForm, {
+      name: item.name,
+      mimeType: item.mime_type,
+      bytes: item.bytes,
+      capturedAt: item.captured_at,
+    }, {
+      fetchImpl: relayFetch,
+      maxBytes: field?.max_file_bytes,
+    });
+  };
+  for (const [k, v] of Object.entries(resolved)) {
+    const field = fieldById.get(k);
+    if (isPendingBlobUpload(v)) {
+      resolved[k] = await uploadOne(v, field);
+    } else if (Array.isArray(v) && v.some(isPendingBlobUpload)) {
+      const uploaded = [];
+      for (const item of v) uploaded.push(await uploadOne(item, field));
+      resolved[k] = uploaded;
+    }
+  }
+  return resolved;
+}
+
 async function encryptAndSend(answers, invitation = state.invitation) {
+  const preparedValues = isV2Form(state.openForm)
+    ? await uploadPendingBlobFields(state.openForm, answers.values)
+    : answers;
   const pending = isV2Form(state.openForm)
-    ? (await prepareSpotResponseV2(state.openForm, answers.values, {
+    ? (await prepareSpotResponseV2(state.openForm, preparedValues, {
       ...answers.options, correctionRequestId: onlineLink?.correctionRequestId,
     })).envelope
     : await prepareSpotResponse(state.openForm, answers);
@@ -514,10 +607,12 @@ element('chat-answer').addEventListener('submit', (event) => {
 element('chat-skip').addEventListener('click', () => proceedFromChat(true));
 element('chat-back').addEventListener('click', () => {
   const form = activeProcedureForm();
-  if (!form || questionIndex === 0) return;
+  if (!form) return;
   const field = form.fields[questionIndex];
   storeChatField(field, readFieldControl(element('chat-field'), field, chatFieldPrefix));
-  questionIndex--;
+  const prevIdx = findPrevVisibleIndex(form, questionIndex, draft.values);
+  if (prevIdx < 0) return;
+  questionIndex = prevIdx;
   renderChatQuestion(form);
   focusChatField();
 });

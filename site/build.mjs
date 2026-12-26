@@ -819,7 +819,7 @@ await Promise.all([
     : []),
   output('app/site-entry.procedure.md', (target) => copyFile(new URL('docs/templates/site-entry.procedure.md', root), target)),
   output('app/employee-onboarding.procedure.md', (target) => copyFile(new URL('docs/templates/employee-onboarding.procedure.md', root), target)),
-  ...['study-session', 'social-gathering', 'shelter-registration'].map((id) => output(
+  ...['study-session', 'social-gathering', 'shelter-registration', 'shelter-evacuee-bcp', 'risai-shomei-field'].map((id) => output(
     `app/${id}.procedure.md`,
     (target) => copyFile(new URL(`docs/templates/${id}.procedure.md`, root), target),
   )),

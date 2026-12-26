@@ -306,6 +306,7 @@ struct ParsedServerConfig {
     notification_hosts: std::collections::HashSet<String>,
     custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
     custom_storage_origins: std::collections::HashSet<String>,
+    static_site_dir: Option<std::path::PathBuf>,
 }
 
 fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConfig {
@@ -466,7 +467,7 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         allowed_git_hosts,
         rate_limit_per_min,
         trust_proxy,
-        organization_policy: send_relay_bin::org_alias::OrganizationPolicy::from_env(get)
+        organization_policy: send_relay_bin::org_alias::OrganizationPolicy::from_env(&get)
             .expect("invalid organization authorization configuration"),
         oidc_keys,
         ssf,
@@ -476,6 +477,10 @@ fn parse_server_config(get: impl Fn(&str) -> Option<String>) -> ParsedServerConf
         notification_hosts,
         custom_storage_cipher,
         custom_storage_origins,
+        static_site_dir: get("STATIC_SITE_DIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from),
     }
 }
 
@@ -546,6 +551,7 @@ fn build_app_state_and_options(
         trust_proxy: cfg.trust_proxy,
         custom_storage_cipher: cfg.custom_storage_cipher,
         custom_storage_origins: cfg.custom_storage_origins,
+        static_site_dir: cfg.static_site_dir,
         ..default_opts
     };
     let state = AppState {

@@ -2,20 +2,24 @@
 import { base64UrlDecode, base64UrlEncode, sha256Hex, toArrayBuffer } from './cose-envelope.js';
 import { isCorrectionRequestId } from './online-form-link.js';
 import {
-  collectInboxFromRelays, deliverEnvelopeToRelays, validateSafeHttpsUrl, type FetchLike,
+  collectInboxFromRelays, deliverEnvelopeToRelays, downloadBlobToWritable,
+  uploadEncryptedBlobViaPresign, validateSafeHttpsUrl, type FetchLike,
 } from './delivery-client.js';
 import {
-  didJwkFromPublicJwk, generateSigningKeyPair, keyHashFromDid, openDeliveryEnvelope,
+  didJwkFromPublicJwk, encryptBlobBytes, generateSigningKeyPair, keyHashFromDid, openDeliveryEnvelope,
   publicJwkFromDidJwk, sealDeliveryEnvelope, signCoseSign1, verifyCoseSign1, verifySignedManifest,
   type DeliveryPrivateJwk, type DeliverySigningPrivateJwk, type DeliverySigningPublicJwk,
-  type EndpointManifest, type OpenedDeliveryEnvelope,
+  type EndpointManifest, type OpenedDeliveryEnvelope, type RelayEndpoint,
 } from './delivery-envelope.js';
+import { assessAttachmentSafety, type FileSafetyAssessment } from './file-safety.js';
 import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance, type ProcedureInputHint } from './procedure-guidance.js';
 import {
-  computeDedupDigests, createSignedRosterEvent, isRosterFileValue, sealRestrictedRosterFields,
+  MAX_ROSTER_BLOB_FILE_BYTES, SAFE_ROSTER_FILE_MIMES,
+  computeDedupDigests, createSignedRosterEvent, isRosterBlobFileValue, isRosterFileListValue,
+  isRosterFileValue, sealRestrictedRosterFields, validateRosterFieldConditions,
   validateRosterFieldDefinition, validateRosterValues,
-  type ProxyRegistrationMeta, type ReplyTarget, type Roster, type RosterField,
-  type RosterFieldValue, type RosterTrustLevel, type SignedRosterEvent,
+  type ProxyRegistrationMeta, type ReplyTarget, type Roster, type RosterBlobFileValue,
+  type RosterField, type RosterFieldValue, type RosterTrustLevel, type SignedRosterEvent,
 } from './roster.js';
 
 const INVITE_PREFIX = 'sorane-spot:';
@@ -399,17 +403,23 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     throw new Error('Invalid Spot v2 expiresAt');
   }
   const ids = new Set<string>();
-  const parsedFields = fields.map((f) => {
+  const parseSpotField = (f: unknown, depth = 0): SpotFormV2['fields'][number] => {
     const rawField = object(f);
-    const { input_help: inputHelp, input_hint: inputHint, ...rosterField } = rawField;
+    const { input_help: inputHelp, input_hint: inputHint, subfields: rawSubfields, ...rosterField } = rawField;
+    const parsedSubfields = Array.isArray(rawSubfields)
+      ? rawSubfields.map((sf) => parseSpotField(sf, depth + 1))
+      : undefined;
     const normalizedInput: RosterField = {
       ...(rosterField as unknown as RosterField),
+      ...(parsedSubfields ? { subfields: parsedSubfields } : {}),
       required: typeof rawField.required === 'boolean' ? rawField.required : false,
       sensitivity: rawField.sensitivity === 'restricted' ? 'restricted' : 'general',
     };
-    const validated = validateRosterFieldDefinition(normalizedInput);
-    if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
-    ids.add(validated.id);
+    const validated = validateRosterFieldDefinition(normalizedInput, depth);
+    if (depth === 0) {
+      if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
+      ids.add(validated.id);
+    }
     if (procedure === undefined) return validated;
     if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
       throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
@@ -422,7 +432,9 @@ function parseFormV2(raw: unknown): SpotFormV2 {
       ...(isProcedureFieldHelp(inputHelp) ? { input_help: inputHelp.trim() } : {}),
       ...(inputHint === 'name' || inputHint === 'tel' ? { input_hint: inputHint } : {}),
     };
-  });
+  };
+  const parsedFields = fields.map((f) => parseSpotField(f, 0));
+  validateRosterFieldConditions(parsedFields);
   let procedureInfo: SpotFormV2['procedure'];
   if (procedure !== undefined) {
     const info = object(procedure);
@@ -449,21 +461,30 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   };
 }
 
+function compactFieldForWire(f: SpotFormV2['fields'][number]): Record<string, unknown> {
+  return {
+    id: f.id,
+    label: f.label,
+    type: f.type,
+    ...(f.options ? { options: f.options } : {}),
+    ...(f.accept ? { accept: f.accept } : {}),
+    ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
+    ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
+    ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
+    ...(f.subfields ? { subfields: f.subfields.map((sf) => compactFieldForWire(sf as SpotFormV2['fields'][number])) } : {}),
+    ...(f.max_items !== undefined ? { max_items: f.max_items } : {}),
+    ...(f.visible_when ? { visible_when: f.visible_when } : {}),
+    ...(f.required ? { required: true } : {}),
+    ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
+    ...(f.input_help ? { input_help: f.input_help } : {}),
+    ...(f.input_hint ? { input_hint: f.input_hint } : {}),
+  };
+}
+
 function compactFormV2ForWire(form: SpotFormV2): Record<string, unknown> {
   return {
     ...form,
-    fields: form.fields.map((f) => ({
-      id: f.id,
-      label: f.label,
-      type: f.type,
-      ...(f.options ? { options: f.options } : {}),
-      ...(f.accept ? { accept: f.accept } : {}),
-      ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
-      ...(f.required ? { required: true } : {}),
-      ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
-      ...(f.input_help ? { input_help: f.input_help } : {}),
-      ...(f.input_hint ? { input_hint: f.input_hint } : {}),
-    })),
+    fields: form.fields.map(compactFieldForWire),
   };
 }
 
@@ -484,7 +505,7 @@ export function spotFormV2FromRoster(
     expiresAt?: number;
   } = {},
 ): Omit<SpotFormV2, 'schema' | 'receiverDid'> {
-  const fields: RosterField[] = roster.fields.map((f) => ({
+  const copyField = (f: RosterField): RosterField => ({
     id: f.id,
     label: f.label,
     type: f.type,
@@ -493,8 +514,14 @@ export function spotFormV2FromRoster(
     ...(f.options ? { options: f.options } : {}),
     ...(f.accept ? { accept: f.accept } : {}),
     ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
+    ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
+    ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
+    ...(f.subfields ? { subfields: f.subfields.map(copyField) } : {}),
+    ...(f.max_items !== undefined ? { max_items: f.max_items } : {}),
+    ...(f.visible_when ? { visible_when: f.visible_when } : {}),
     ...(f.allowed_roles ? { allowed_roles: f.allowed_roles } : {}),
-  }));
+  });
+  const fields: RosterField[] = roster.fields.map(copyField);
   return {
     id: options.formId ?? `${roster.roster_id}-intake`,
     rosterId: roster.roster_id,
@@ -639,14 +666,24 @@ export async function openSignedSpotFormV2(
 }
 
 const MAX_V2_FILES_TOTAL_BYTES = 327_680; // 320 KiB total raw file bytes across inline file fields
+const MAX_V2_BLOB_REFS_TOTAL = 32; // Maximum E2EE blob attachment references per Spot v2 submission
+const SAFE_BLOB_MIME_SET = new Set<string>(SAFE_ROSTER_FILE_MIMES);
 
 export function validateSpotResponseV2Values(fields: readonly RosterField[], values: Record<string, unknown>) {
   const normalized = validateRosterValues(fields, values);
   const nonFileGeneral: Record<string, RosterFieldValue> = {};
-  let totalFileBytes = 0;
+  let totalInlineFileBytes = 0;
+  let totalBlobRefs = 0;
   for (const [k, v] of Object.entries(normalized.general)) {
     if (isRosterFileValue(v)) {
-      totalFileBytes += v.size;
+      totalInlineFileBytes += v.size;
+    } else if (isRosterBlobFileValue(v)) {
+      totalBlobRefs += 1;
+    } else if (isRosterFileListValue(v)) {
+      for (const item of v) {
+        if (isRosterBlobFileValue(item)) totalBlobRefs += 1;
+        else totalInlineFileBytes += item.size;
+      }
     } else {
       nonFileGeneral[k] = v;
     }
@@ -654,10 +691,126 @@ export function validateSpotResponseV2Values(fields: readonly RosterField[], val
   if (encoder.encode(JSON.stringify(nonFileGeneral)).length > MAX_V2_ANSWER_BYTES) {
     throw new SpotV2AnswerSizeError();
   }
-  if (totalFileBytes > MAX_V2_FILES_TOTAL_BYTES) {
+  if (totalInlineFileBytes > MAX_V2_FILES_TOTAL_BYTES || totalBlobRefs > MAX_V2_BLOB_REFS_TOTAL) {
     throw new SpotV2AnswerSizeError();
   }
   return normalized;
+}
+
+/**
+ * Encrypts a large applicant attachment (e.g. damage photos for 罹災証明書) with AES-256-GCM
+ * and uploads the ciphertext to the organizer's relay/object storage using the Claim Check pattern.
+ * The returned `RosterBlobFileValue` carries the per-file key and integrity digests and is meant
+ * to be embedded inside a COSE-encrypted Spot v2 response envelope.
+ */
+export async function uploadSpotAttachmentBlob(
+  { form, manifest }: Pick<OpenSpotFormV2, 'form' | 'manifest'>,
+  file: { name: string; mimeType: string; bytes: Uint8Array; capturedAt?: string },
+  options: {
+    sender?: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
+    fetchImpl?: FetchLike;
+    maxBytes?: number;
+  } = {},
+): Promise<RosterBlobFileValue> {
+  if (manifest.subject_did !== form.receiverDid) {
+    throw new Error('Spot v2 manifest does not match the form');
+  }
+  const mime = file.mimeType.trim().toLowerCase();
+  if (!SAFE_BLOB_MIME_SET.has(mime)) {
+    throw new Error(`Disallowed blob attachment MIME type: ${mime}`);
+  }
+  const maxBytes = Math.min(options.maxBytes ?? MAX_ROSTER_BLOB_FILE_BYTES, MAX_ROSTER_BLOB_FILE_BYTES);
+  if (file.bytes.byteLength < 1 || file.bytes.byteLength > maxBytes) {
+    throw new Error(`Blob attachment size out of bounds (${file.bytes.byteLength} bytes, limit ${maxBytes})`);
+  }
+  const safety = assessAttachmentSafety({
+    filename: file.name,
+    declaredMimeType: mime,
+    headBytes: file.bytes.subarray(0, Math.min(file.bytes.byteLength, 512)),
+  });
+  if (safety.risk === 'high') {
+    throw new Error(`High-risk attachment rejected: ${safety.reasons.join(', ')}`);
+  }
+
+  const { encryptedBytes, ref } = await encryptBlobBytes(file.bytes, {
+    filename: safety.sanitizedFilename,
+    mimeType: mime,
+  });
+  const sender = options.sender ?? await generateSigningKeyPair();
+  const recipientBucket = await keyHashFromDid(form.receiverDid);
+  const relay: RelayEndpoint = manifest.relays[0] ?? {
+    url: form.relay,
+    provider: 'custom',
+    priority: 1,
+  };
+  await uploadEncryptedBlobViaPresign(relay, ref.blob_id, encryptedBytes, {
+    fetchImpl: options.fetchImpl,
+    auth: { rootPrivateJwk: sender.privateJwk, rootPublicJwk: sender.publicJwk },
+    recipientBuckets: [recipientBucket],
+  });
+
+  const docId = `satt_${base64UrlEncode(crypto.getRandomValues(new Uint8Array(12)))}`;
+  return {
+    name: safety.sanitizedFilename,
+    mime_type: mime,
+    size: file.bytes.byteLength,
+    sha256: ref.plain_sha256,
+    blob_ref: ref,
+    doc_id: docId,
+    ...(file.capturedAt ? { captured_at: file.capturedAt } : {}),
+  };
+}
+
+/**
+ * Downloads, decrypts, integrity-verifies (ciphertext blob_id + plaintext SHA-256),
+ * and safety-scans a `RosterBlobFileValue` attachment for organizer review.
+ */
+export async function downloadSpotAttachmentBlob(
+  relays: RelayEndpoint[],
+  file: RosterBlobFileValue,
+  auth: { rootPrivateJwk: DeliverySigningPrivateJwk; rootPublicJwk: DeliverySigningPublicJwk },
+  options: { fetchImpl?: FetchLike } = {},
+): Promise<{ bytes: Uint8Array; filename: string; mimeType: string; sha256: string; safety: FileSafetyAssessment }> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const sink = new WritableStream<Uint8Array>({
+    write(chunk) {
+      chunks.push(new Uint8Array(chunk));
+      total += chunk.byteLength;
+    },
+  });
+  await downloadBlobToWritable(relays, file.blob_ref, file.doc_id, sink, {
+    fetchImpl: options.fetchImpl,
+    auth,
+  });
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  if (bytes.byteLength !== file.size) {
+    throw new Error(`Decrypted blob size mismatch: expected ${file.size}, got ${bytes.byteLength}`);
+  }
+  const actualSha = await sha256Hex(bytes);
+  if (actualSha !== file.sha256) {
+    throw new Error('Decrypted blob SHA-256 mismatch');
+  }
+  const safety = assessAttachmentSafety({
+    filename: file.name,
+    declaredMimeType: file.mime_type,
+    headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+  });
+  if (safety.risk === 'high') {
+    throw new Error(`High-risk attachment blocked on download: ${safety.reasons.join(', ')}`);
+  }
+  return {
+    bytes,
+    filename: safety.sanitizedFilename,
+    mimeType: file.mime_type,
+    sha256: actualSha,
+    safety,
+  };
 }
 
 export async function prepareSpotResponseV2(
@@ -694,6 +847,7 @@ export async function prepareSpotResponseV2(
       rosterId: form.rosterId,
       entryId,
       allowedRoles: roleKey.split(','),
+      includeHqEscrow: true,
       values: restrictedValues,
     });
   }

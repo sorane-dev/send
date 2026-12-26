@@ -2,9 +2,59 @@
 
 import { base64UrlEncode, sha256Hex } from '../app/protocol/cose-envelope.js';
 import { assessAttachmentSafety } from '../app/protocol/file-safety.js';
-import { isRosterFileValue, MAX_ROSTER_FILE_BYTES, validateRosterFieldValue } from '../app/protocol/roster.js';
+import {
+  isRosterAnyFileValue, isRosterBlobFileValue, isRosterFieldVisible, isRosterFileListValue,
+  isRosterFileValue, isRosterGroupValue, MAX_ROSTER_BLOB_FILE_BYTES, MAX_ROSTER_FILE_BYTES,
+  validateRosterFieldValue,
+} from '../app/protocol/roster.js';
 import { PROCEDURE_GUIDANCE_HEADINGS } from '../app/protocol/procedure-guidance.js';
 import { SpotV2AnswerSizeError, validateSpotResponseV2Values } from '../app/protocol/spot-intake.js';
+
+export function isPendingBlobUpload(value) {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && value._pendingBlob === true
+    && value.bytes instanceof Uint8Array
+    && typeof value.name === 'string'
+    && typeof value.mime_type === 'string',
+  );
+}
+
+function isFileLikeItem(value) {
+  return isRosterAnyFileValue(value) || isPendingBlobUpload(value);
+}
+
+function isFileLikeList(value) {
+  return Array.isArray(value) && value.length > 0 && value.every(isFileLikeItem);
+}
+
+function normalizeForPreUploadValidation(field, value) {
+  if (field.type !== 'file') return value;
+  const toMockBlob = (item) => {
+    if (!isPendingBlobUpload(item)) return item;
+    return {
+      name: item.name,
+      mime_type: item.mime_type,
+      size: item.size,
+      sha256: item.sha256,
+      doc_id: 'pending_upload',
+      blob_ref: {
+        blob_id: '0'.repeat(64),
+        plain_sha256: item.sha256,
+        blob_key: 'pending',
+        blob_iv: 'pending',
+        filename: item.name,
+        mime_type: item.mime_type,
+        size: item.size,
+      },
+      ...(item.captured_at ? { captured_at: item.captured_at } : {}),
+    };
+  };
+  if (Array.isArray(value)) return value.map(toMockBlob);
+  return toMockBlob(value);
+}
 
 const MIME_FRIENDLY = {
   'application/pdf': 'PDF',
@@ -79,6 +129,7 @@ async function compressImageToLimit(file, acceptList, maxBytes) {
 export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false } = {}) {
   const type = isV2 ? field.type : 'textarea';
   const row = document.createElement('div');
+  row.dataset.fieldId = field.id;
   const id = prefix + field.id;
   const help = isV2 && field.input_help ? document.createElement('p') : null;
   if (help) {
@@ -94,115 +145,247 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
       })
     : null;
 
+  if (type === 'repeatable_group') {
+    const fieldset = document.createElement('fieldset');
+    fieldset.className = 'repeatable-group';
+    fieldset.id = id;
+    fieldset.dataset.fieldId = field.id;
+    const legend = document.createElement('legend');
+    legend.textContent = field.label + (field.required ? '（必須）' : '');
+    if (badge) legend.append(badge);
+    fieldset.append(legend);
+    if (help) {
+      fieldset.setAttribute('aria-describedby', help.id);
+      fieldset.append(help);
+    }
+
+    const maxItems = field.max_items ?? 10;
+    const rowsWrap = document.createElement('div');
+    rowsWrap.className = 'repeatable-rows';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'button secondary small-btn';
+    addBtn.textContent = `＋ ${field.label}を追加`;
+
+    let rowSeq = 0;
+    const syncAddState = () => {
+      addBtn.disabled = rowsWrap.childElementCount >= maxItems;
+    };
+    const appendGroupRow = (rowVal = {}) => {
+      if (rowsWrap.childElementCount >= maxItems) return;
+      const idx = rowSeq++;
+      const itemWrap = document.createElement('div');
+      itemWrap.className = 'repeatable-row';
+      itemWrap.dataset.rowIndex = String(idx);
+      const subPrefix = `${id}-r${idx}-`;
+      for (const sf of field.subfields || []) {
+        itemWrap.append(renderFieldControl(sf, true, {
+          prefix: subPrefix,
+          value: rowVal && typeof rowVal === 'object' ? rowVal[sf.id] : undefined,
+          explicitBoolean: true,
+        }));
+      }
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'button secondary small-btn';
+      removeBtn.textContent = 'この行を削除';
+      removeBtn.addEventListener('click', () => {
+        itemWrap.remove();
+        syncAddState();
+        fieldset.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      itemWrap.append(removeBtn);
+      rowsWrap.append(itemWrap);
+      syncAddState();
+    };
+
+    const initialRows = Array.isArray(value) ? value : [];
+    if (initialRows.length > 0) {
+      for (const item of initialRows) appendGroupRow(item);
+    } else if (field.required) {
+      appendGroupRow();
+    }
+
+    addBtn.addEventListener('click', () => {
+      appendGroupRow();
+      fieldset.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    fieldset.append(rowsWrap, addBtn);
+    row.append(fieldset);
+    return row;
+  }
+
   if (type === 'file') {
     const label = document.createElement('label');
     label.htmlFor = id;
     label.textContent = field.label + (field.required ? '（必須）' : '');
     if (badge) label.append(badge);
 
-    const maxBytes = Math.min(field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES, MAX_ROSTER_FILE_BYTES);
+    const isBlobMode = field.storage_mode === 'blob';
+    const maxFiles = field.max_files ?? 1;
+    const maxCap = isBlobMode ? MAX_ROSTER_BLOB_FILE_BYTES : MAX_ROSTER_FILE_BYTES;
+    const defaultMax = isBlobMode ? 10 * 1024 * 1024 : MAX_ROSTER_FILE_BYTES;
+    const maxBytes = Math.min(field.max_file_bytes ?? defaultMax, maxCap);
     const acceptList = (field.accept || []).map((m) => m.trim().toLowerCase());
     const constraint = document.createElement('p');
     constraint.className = 'hint';
-    constraint.textContent = `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)}（大きい画像は自動圧縮します）`;
+    constraint.textContent = isBlobMode
+      ? `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)} / 枚${maxFiles > 1 ? `（最大 ${maxFiles} 枚）` : ''}（E2EE暗号化Blob送信）`
+      : `🔒 許可形式: ${formatMimeList(acceptList)} · 最大 ${formatFileLimit(maxBytes)}${maxFiles > 1 ? `（最大 ${maxFiles} ファイル）` : ''}（大きい画像は自動圧縮します）`;
 
     const input = document.createElement('input');
     input.type = 'file';
     input.id = id;
     input.name = field.id;
     input.accept = acceptList.join(',');
-    input.required = !!field.required && !isRosterFileValue(value);
+    input.multiple = maxFiles > 1;
+
+    const existingList = isFileLikeList(value) ? [...value] : isFileLikeItem(value) ? [value] : [];
+    input.required = !!field.required && existingList.length === 0;
 
     const statusNote = document.createElement('p');
     statusNote.className = 'hint';
     statusNote.setAttribute?.('role', 'status');
-    if (isRosterFileValue(value)) {
-      input._fileValue = value;
-      statusNote.textContent = `✓ 選択済み: ${value.name} (${formatFileLimit(value.size)})`;
+
+    const fileListEl = document.createElement('ul');
+    fileListEl.className = 'file-selection-list';
+
+    const syncFileList = (items) => {
+      if (maxFiles > 1) {
+        input._fileValue = items.length ? [...items] : undefined;
+      } else {
+        input._fileValue = items[0];
+      }
+      input.required = !!field.required && items.length === 0;
+      if (typeof fileListEl.replaceChildren === 'function') fileListEl.replaceChildren();
+      else if (Array.isArray(fileListEl.children)) fileListEl.children.length = 0;
+      for (const [idx, item] of items.entries()) {
+        const li = document.createElement('li');
+        li.textContent = `📎 ${item.name} (${formatFileLimit(item.size)}) `;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'button secondary small-btn';
+        rm.textContent = '削除';
+        rm.addEventListener('click', () => {
+          items.splice(idx, 1);
+          syncFileList(items);
+          statusNote.textContent = items.length ? `✓ ${items.length} 件選択中` : '';
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        li.append(rm);
+        fileListEl.append(li);
+      }
+    };
+
+    const currentItems = [...existingList];
+    if (currentItems.length > 0) {
+      syncFileList(currentItems);
+      statusNote.textContent = currentItems.length === 1
+        ? `✓ 選択済み: ${currentItems[0].name} (${formatFileLimit(currentItems[0].size)})`
+        : `✓ 選択済み: ${currentItems.length} 件`;
     }
 
     input.addEventListener('change', async () => {
-      const file = input.files?.[0];
-      input._fileValue = undefined;
-      input._fileNotReady = Boolean(file);
-      if (!file) {
-        statusNote.textContent = '';
+      const selectedFiles = [...(input.files || [])];
+      if (!selectedFiles.length) {
+        if (maxFiles === 1) {
+          currentItems.length = 0;
+          syncFileList(currentItems);
+          statusNote.textContent = '';
+        }
         return;
       }
-      let mime = (file.type || '').trim().toLowerCase();
-      let fileName = file.name;
-      let bytes;
-      let compressedFrom = null;
-
-      if (!acceptList.includes(mime) && !COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
-        input._fileValue = undefined;
-        input.value = '';
-        statusNote.textContent = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
-        return;
+      if (maxFiles === 1) {
+        currentItems.length = 0;
       }
+      input._fileNotReady = true;
+      let addedCount = 0;
+      let lastNote = '';
 
-      try {
-        if (file.size > maxBytes || !acceptList.includes(mime)) {
-          if (COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
-            statusNote.textContent = '画像を端末内で自動圧縮しています…';
-            const compressed = await compressImageToLimit(file, acceptList, maxBytes);
-            if (compressed) {
-              compressedFrom = file.size;
-              bytes = compressed.bytes;
-              mime = compressed.mime;
-              fileName = compressed.name;
+      for (const file of selectedFiles) {
+        if (currentItems.length >= maxFiles) {
+          lastNote = `⚠ 最大 ${maxFiles} ファイルまで添付できます。`;
+          break;
+        }
+        let mime = (file.type || '').trim().toLowerCase();
+        let fileName = file.name;
+        let bytes;
+        let compressedFrom = null;
+
+        if (!acceptList.includes(mime) && !COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
+          lastNote = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
+          continue;
+        }
+
+        try {
+          if (file.size > maxBytes || !acceptList.includes(mime)) {
+            if (COMPRESSIBLE_IMAGE_MIMES.has(mime)) {
+              statusNote.textContent = '画像を端末内で自動圧縮しています…';
+              const compressed = await compressImageToLimit(file, acceptList, maxBytes);
+              if (compressed) {
+                compressedFrom = file.size;
+                bytes = compressed.bytes;
+                mime = compressed.mime;
+                fileName = compressed.name;
+              }
             }
           }
-        }
-        if (input.files?.[0] !== file) return;
-        if (!bytes) {
-          if (!acceptList.includes(mime)) {
-            input._fileValue = undefined;
-            input.value = '';
-            statusNote.textContent = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
-            return;
+          if (!bytes) {
+            if (!acceptList.includes(mime)) {
+              lastNote = `⚠ この形式（${mime || '不明'}）は提出できません。許可形式: ${formatMimeList(acceptList)}`;
+              continue;
+            }
+            if (file.size < 1 || file.size > maxBytes) {
+              lastNote = `⚠ ファイルサイズが大きすぎます（最大 ${formatFileLimit(maxBytes)}）。`;
+              continue;
+            }
+            bytes = new Uint8Array(await file.arrayBuffer());
           }
-          if (file.size < 1 || file.size > maxBytes) {
-            input._fileValue = undefined;
-            input.value = '';
-            statusNote.textContent = `⚠ ファイルサイズが大きすぎます（最大 ${formatFileLimit(maxBytes)}）。`;
-            return;
-          }
-          bytes = new Uint8Array(await file.arrayBuffer());
-        }
 
-        if (input.files?.[0] !== file) return;
-        const safety = assessAttachmentSafety({
-          filename: fileName,
-          declaredMimeType: mime,
-          headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
-        });
-        if (safety.risk === 'high') {
-          input._fileValue = undefined;
-          input.value = '';
-          statusNote.textContent = `⚠ 安全性の確認でブロックされました（${safety.reasons.join(', ')}）。`;
-          return;
+          const safety = assessAttachmentSafety({
+            filename: fileName,
+            declaredMimeType: mime,
+            headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+          });
+          if (safety.risk === 'high') {
+            lastNote = `⚠ 安全性の確認でブロックされました（${safety.reasons.join(', ')}）。`;
+            continue;
+          }
+          const sha256 = await sha256Hex(bytes);
+          const item = isBlobMode
+            ? {
+                _pendingBlob: true,
+                name: safety.sanitizedFilename,
+                mime_type: mime,
+                size: bytes.byteLength,
+                sha256,
+                bytes,
+                captured_at: new Date().toISOString(),
+              }
+            : {
+                name: safety.sanitizedFilename,
+                mime_type: mime,
+                size: bytes.byteLength,
+                sha256,
+                data_b64u: base64UrlEncode(bytes),
+              };
+          currentItems.push(item);
+          addedCount++;
+          lastNote = compressedFrom
+            ? `✓ 画像を自動最適化しました: ${safety.sanitizedFilename} (${formatFileLimit(compressedFrom)} → ${formatFileLimit(bytes.byteLength)})`
+            : `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
+        } catch {
+          lastNote = '⚠ ファイルを読み込めませんでした。別のファイルを選び直してください。';
         }
-        const sha256 = await sha256Hex(bytes);
-        if (input.files?.[0] !== file) return;
-        input._fileValue = {
-          name: safety.sanitizedFilename,
-          mime_type: mime,
-          size: bytes.byteLength,
-          sha256,
-          data_b64u: base64UrlEncode(bytes),
-        };
-        input._fileNotReady = false;
-        input.required = false;
-        statusNote.textContent = compressedFrom
-          ? `✓ 画像を自動最適化しました: ${safety.sanitizedFilename} (${formatFileLimit(compressedFrom)} → ${formatFileLimit(bytes.byteLength)})`
-          : `✓ 暗号化送信の準備完了: ${safety.sanitizedFilename} (${formatFileLimit(bytes.byteLength)})`;
-      } catch {
-        if (input.files?.[0] !== file) return;
-        input._fileValue = undefined;
-        input.value = '';
-        statusNote.textContent = '⚠ ファイルを読み込めませんでした。別のファイルを選び直してください。';
       }
+
+      input._fileNotReady = false;
+      syncFileList(currentItems);
+      if (maxFiles > 1) input.value = '';
+      else if (addedCount === 0) input.value = '';
+      statusNote.textContent = maxFiles > 1 && addedCount > 1
+        ? `✓ ${currentItems.length} 件のファイルを暗号化送信向けに準備しました。`
+        : lastNote;
     });
 
     row.append(label, constraint);
@@ -210,7 +393,7 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
       input.setAttribute?.('aria-describedby', help.id);
       row.append(help);
     }
-    row.append(input, statusNote);
+    row.append(input, statusNote, fileListEl);
     return row;
   }
 
@@ -300,6 +483,26 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
 }
 
 export function readFieldControl(container, field, prefix = 'answer-') {
+  if (field.type === 'repeatable_group') {
+    const groupEl = container.querySelector(`#${prefix}${field.id}`);
+    if (!groupEl) return undefined;
+    const rows = [];
+    for (const rowEl of groupEl.querySelectorAll('.repeatable-row')) {
+      const idx = rowEl.dataset.rowIndex;
+      const subPrefix = `${prefix}${field.id}-r${idx}-`;
+      const rowData = {};
+      let hasAny = false;
+      for (const sf of field.subfields || []) {
+        const sv = readFieldControl(rowEl, sf, subPrefix);
+        if (sv !== undefined) {
+          rowData[sf.id] = sv;
+          hasAny = true;
+        }
+      }
+      if (hasAny) rows.push(rowData);
+    }
+    return rows.length ? rows : undefined;
+  }
   if (field.type === 'multiselect') {
     const selected = [...container.querySelectorAll(`input[name="${field.id}"]:checked`)].map((input) => input.value);
     return selected.length || field.required ? selected : undefined;
@@ -317,9 +520,34 @@ export function readFieldControl(container, field, prefix = 'answer-') {
   return field.type === 'number' ? Number(raw) : raw;
 }
 
+export function syncFieldVisibility(container, fields, prefix = 'answer-') {
+  const values = Object.create(null);
+  for (const field of fields) {
+    const val = readFieldControl(container, field, prefix);
+    if (val !== undefined) values[field.id] = val;
+  }
+  for (const field of fields) {
+    if (!field.visible_when) continue;
+    const row = container.querySelector(`[data-field-id="${field.id}"]`);
+    if (!row) continue;
+    const visible = isRosterFieldVisible(field, values);
+    row.hidden = !visible;
+    for (const el of row.querySelectorAll('input, select, textarea')) {
+      if (el.dataset.origRequired === undefined) {
+        el.dataset.origRequired = el.required ? '1' : '0';
+      }
+      el.required = visible && el.dataset.origRequired === '1';
+      el.disabled = !visible;
+    }
+  }
+  return values;
+}
+
 export function checkedFieldAnswer(field, value) {
   try {
-    return validateRosterFieldValue(field, value);
+    const normalized = normalizeForPreUploadValidation(field, value);
+    validateRosterFieldValue(field, normalized);
+    return value;
   } catch {
     if (field.required && (value === undefined || (typeof value === 'string' && !value.trim())
       || (Array.isArray(value) && !value.length))) {
@@ -333,7 +561,13 @@ export function checkedFieldAnswer(field, value) {
 
 export function checkApplicantAnswers(fields, values) {
   try {
-    validateSpotResponseV2Values(fields, values);
+    const normalizedValues = Object.create(null);
+    for (const field of fields) {
+      if (Object.hasOwn(values, field.id)) {
+        normalizedValues[field.id] = normalizeForPreUploadValidation(field, values[field.id]);
+      }
+    }
+    validateSpotResponseV2Values(fields, normalizedValues);
   } catch (error) {
     if (error instanceof SpotV2AnswerSizeError) {
       throw new Error('回答の合計が長すぎます。前の項目に戻るかフォーム入力に切り替え、文章を短くしてください。');
@@ -427,7 +661,12 @@ export function renderV2Options(form, values = {}) {
 
 export function formatApplicantAnswer(value) {
   if (typeof value === 'boolean') return value ? 'はい' : 'いいえ';
-  if (isRosterFileValue(value)) return `📎 ${value.name} (${formatFileLimit(value.size)})`;
+  if (isFileLikeItem(value)) return `📎 ${value.name} (${formatFileLimit(value.size)})`;
+  if (isFileLikeList(value)) return value.map((item) => `📎 ${item.name} (${formatFileLimit(item.size)})`).join('、');
+  if (isRosterGroupValue(value)) {
+    if (!value.length) return '未入力';
+    return value.map((row, i) => `${i + 1}) ${Object.values(row).map((v) => formatApplicantAnswer(v)).join(' / ')}`).join('；');
+  }
   if (Array.isArray(value)) return value.join('、') || '未入力';
   return value === undefined || value === '' ? '未入力' : String(value);
 }
@@ -453,7 +692,10 @@ export function renderAnswerSummary(fields, values, options = {}, editField) {
     }
     list.append(row);
   };
-  for (const field of fields) add(field.label, Object.hasOwn(values, field.id) ? values[field.id] : undefined, field.id);
+  for (const field of fields) {
+    if (!isRosterFieldVisible(field, values)) continue;
+    add(field.label, Object.hasOwn(values, field.id) ? values[field.id] : undefined, field.id);
+  }
   if (options.householdId) add('世帯・グループ ID', options.householdId);
   if (options.proxyBy) add('代理登録の続柄・担当', options.proxyBy.relation);
   if (options.replyTarget) add('返信先 DID', options.replyTarget.did);
@@ -500,11 +742,25 @@ export function renderApplicantPreview(form) {
   result.setAttribute('aria-live', 'polite');
   const prefix = 'preview-answer-';
   fields.append(...form.fields.map((field) => renderFieldControl(field, true, { prefix, explicitBoolean: true })));
-  fields.addEventListener('input', () => result.replaceChildren());
+  const refreshVisibility = () => syncFieldVisibility(fields, form.fields, prefix);
+  refreshVisibility();
+  fields.addEventListener('input', () => {
+    refreshVisibility();
+    result.replaceChildren();
+  });
+  fields.addEventListener('change', () => {
+    refreshVisibility();
+    result.replaceChildren();
+  });
   button.addEventListener('click', () => {
     try {
-      const values = Object.fromEntries(form.fields.map((field) =>
-        [field.id, checkedFieldAnswer(field, readFieldControl(fields, field, prefix))]));
+      const rawValues = syncFieldVisibility(fields, form.fields, prefix);
+      const values = Object.create(null);
+      for (const field of form.fields) {
+        if (!isRosterFieldVisible(field, rawValues)) continue;
+        const checked = checkedFieldAnswer(field, rawValues[field.id]);
+        if (checked !== undefined) values[field.id] = checked;
+      }
       checkApplicantAnswers(form.fields, values);
       result.replaceChildren(renderAnswerSummary(form.fields, values));
     } catch (error) {
