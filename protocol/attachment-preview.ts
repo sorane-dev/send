@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /**
  * Zero-knowledge, lazy-loaded WebAssembly attachment preview helpers for
- * `@sorane/gov-xml` v0.12.1 (`sorane-dev/xml`: Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, XXE/XSLT/XSW audit & CDR disarming)
+ * `@sorane/xml` v0.13.0 (`sorane-dev/xml`: consolidated from `@sorane/gov-xml`; Japanese official/security/geospatial XML / SVG / ZIP / PDF + offline XMLDSig/XAdES-LTV/PAdES-LTV, ZIP-embedded PDF verification, XXE/XSLT/XSW audit & CDR disarming)
  * and `@sorane/mark` v0.14.0 (`sorane-dev/mark`: Markdown / `.procedure.md` / receipt certificates).
  *
  * All document bytes stay strictly inside browser memory and render inside a
@@ -12,17 +12,17 @@ export const PINNED_SORANE_MARK_RELEASE = {
   repo: 'sorane-dev/mark',
   govXmlRepo: 'sorane-dev/xml',
   tag: 'v0.14.0',
-  govXmlTag: 'v0.12.1',
+  govXmlTag: 'v0.13.0',
   markVersion: '0.14.0',
-  govXmlVersion: '0.12.1',
+  govXmlVersion: '0.13.0',
   typesetVersion: '0.3.1',
   assets: {
-    govXmlWasm: 'sorane-gov-xml-0.12.1-wasm.tar.gz',
+    govXmlWasm: 'sorane-xml-0.13.0-wasm.tar.gz',
     markWasm: 'sorane-mark-0.14.0-wasm.tar.gz',
     typesetWasm: 'sorane-typeset-0.3.1-wasm.tar.gz',
   },
   sha256: {
-    'sorane-gov-xml-0.12.1-wasm.tar.gz': '321bc76a16c24c8770072782b9f91a59147adc0f05706b34a536af08d7dd3268',
+    'sorane-xml-0.13.0-wasm.tar.gz': '73f29cb5851826e77a0583c68fd3adf9d80a08a076143cef15a4098ce72bbadf',
     'sorane-mark-0.14.0-wasm.tar.gz': 'd3b80ab3c355f397c1aa5b75109324cc3ea3990706b3b1285f4131ded0cffccc',
     'sorane-typeset-0.3.1-wasm.tar.gz': '27ab952ddc8a0045bbf1a70bbae18e6d415e248757be0fb92db0309603e80f1c',
   },
@@ -288,11 +288,27 @@ function formatLtvSummary(item: Record<string, unknown>): { profile?: string; no
 
 export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const list = Array.isArray(obj.signatures)
-    ? obj.signatures
-    : Array.isArray(raw)
-      ? raw
-      : [];
+  let list: unknown[];
+  if (Array.isArray(obj.signatures)) {
+    list = obj.signatures;
+  } else if (Array.isArray(raw)) {
+    list = raw;
+  } else if (Array.isArray(obj.sources) || Array.isArray(obj.pdf_sources)) {
+    list = [];
+    for (const src of Array.isArray(obj.sources) ? obj.sources : []) {
+      const s = (src && typeof src === 'object' ? src : {}) as Record<string, unknown>;
+      if (Array.isArray(s.signatures)) list.push(...s.signatures);
+    }
+    for (const pdfSrc of Array.isArray(obj.pdf_sources) ? obj.pdf_sources : []) {
+      const p = (pdfSrc && typeof pdfSrc === 'object' ? pdfSrc : {}) as Record<string, unknown>;
+      if (typeof p.error === 'string' && p.error) {
+        list.push({ valid: false, sub_filter: 'PDF', error: `${typeof p.entry === 'string' ? `${p.entry}: ` : ''}${p.error}` });
+      }
+      if (Array.isArray(p.signatures)) list.push(...p.signatures);
+    }
+  } else {
+    list = [];
+  }
   if (list.length === 0) {
     return {
       present: false,
@@ -310,13 +326,22 @@ export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
     const sigVal = item.signature_value && typeof item.signature_value === 'object'
       ? (item.signature_value as Record<string, unknown>)
       : null;
+    const pdfCheck = item.check && typeof item.check === 'object'
+      ? (item.check as Record<string, unknown>)
+      : null;
     const refs = Array.isArray(item.references) ? item.references : [];
     const timestamps = Array.isArray(item.timestamps) ? item.timestamps : [];
+    const pdfTs = item.timestamp && typeof item.timestamp === 'object'
+      ? (item.timestamp as Record<string, Record<string, unknown>>)
+      : null;
     const govXmlOk = sigVal !== null
       && sigVal.status === 'match'
       && refs.every((r) => (r as Record<string, Record<string, unknown>>)?.digest?.status === 'match')
       && timestamps.every((ts) => (ts as Record<string, Record<string, unknown>>)?.check?.status === 'match');
-    const ok = item.valid === true || item.status === 'valid' || item.verified === true || govXmlOk;
+    const pdfOk = pdfCheck !== null
+      && pdfCheck.status === 'match'
+      && (pdfTs === null || pdfTs.check?.status === 'match');
+    const ok = item.valid === true || item.status === 'valid' || item.verified === true || govXmlOk || pdfOk;
     if (ok) validCount++;
     const alg = typeof item.signature_algorithm === 'string'
       ? item.signature_algorithm
@@ -333,19 +358,31 @@ export function summarizeXmlSignatures(raw: unknown): XmlSignatureSummary {
         ? item.subject
         : typeof firstCn === 'string'
           ? firstCn
-          : '';
+          : typeof item.signer_name === 'string'
+            ? item.signer_name
+            : '';
+    const isPdfReport = pdfCheck !== null || typeof item.sub_filter === 'string';
+    const pdfMeta: string[] = [];
+    if (isPdfReport) {
+      if (typeof item.doc_mdp_permission === 'number') pdfMeta.push(`DocMDP P=${item.doc_mdp_permission}`);
+      if (typeof item.reason === 'string' && item.reason) pdfMeta.push(item.reason);
+      if (typeof item.location === 'string' && item.location) pdfMeta.push(item.location);
+    }
     const err = typeof item.error === 'string'
       ? item.error
-      : typeof item.reason === 'string'
-        ? item.reason
+      : typeof pdfCheck?.reason === 'string'
+        ? pdfCheck.reason
         : typeof sigVal?.reason === 'string'
           ? sigVal.reason
-          : '';
+          : !isPdfReport && typeof item.reason === 'string'
+            ? item.reason
+            : '';
     const ltv = formatLtvSummary(item);
     if (ltv.profile) ltvProfiles.add(ltv.profile);
     const ltvPart = ltv.profile ? ` · ${ltv.profile}${ltv.note ? ` (${ltv.note})` : ''}` : '';
+    const metaPart = pdfMeta.length > 0 ? ` · ${pdfMeta.join(' / ')}` : '';
     details.push(
-      `#${i + 1} ${ok ? 'PASS' : 'FAIL'} (${alg}${ltvPart}${subject ? ` · ${subject}` : ''}${err ? ` · ${err}` : ''})`,
+      `#${i + 1} ${ok ? 'PASS' : 'FAIL'} (${alg}${ltvPart}${subject ? ` · ${subject}` : ''}${metaPart}${err ? ` · ${err}` : ''})`,
     );
   }
   const allValid = validCount === list.length;
@@ -367,12 +404,12 @@ export function buildFallbackXmlPreview(bytes: Uint8Array, filename: string, rea
   const zip = isZipBytes(bytes);
   const pdf = isPdfBytes(bytes);
   const notice =
-    `WASM 公文書ビューア (@sorane/gov-xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion}) が未配置のため簡易表示しています`
+    `WASM 公文書ビューア (@sorane/xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion}) が未配置のため簡易表示しています`
     + '（運用側で npm run wasm:fetch && npm run build:site を実行すると様式表示・電子署名検証が有効になります）。'
     + (reason ? ` [${reason}]` : '');
   if (zip || pdf) {
     const label = pdf ? 'PDF 文書' : 'ZIP パッケージ';
-    const body = `<p>${label}（${bytes.byteLength.toLocaleString('en-US')} bytes）。${pdf ? 'PDF 電子署名・RFC 3161 タイムスタンプ検証' : '公文書 ZIP の構造化展開・XSLT 様式表示・e-Gov 署名検証'}には <code>@sorane/gov-xml</code> v${PINNED_SORANE_MARK_RELEASE.govXmlVersion} WASM パックが必要です。</p>`;
+    const body = `<p>${label}（${bytes.byteLength.toLocaleString('en-US')} bytes）。${pdf ? 'PDF 電子署名・RFC 3161 タイムスタンプ検証' : '公文書 ZIP の構造化展開・XSLT 様式表示・e-Gov 署名検証'}には <code>@sorane/xml</code> v${PINNED_SORANE_MARK_RELEASE.govXmlVersion} WASM パックが必要です。</p>`;
     return {
       kind: 'gov-xml',
       filename,
@@ -555,7 +592,7 @@ export async function disarmGovXmlAttachment(
   }
   const loader = options.loader ?? await loadDynamicModule<GovXmlWasmLoader>(options.loaderUrl ?? DEFAULT_GOV_XML_LOADER_URL);
   if (typeof loader.disarmDocumentJson !== 'function') {
-    throw new Error(`CDR 無害化には @sorane/gov-xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion} WASM が必要です`);
+    throw new Error(`CDR 無害化には @sorane/xml v${PINNED_SORANE_MARK_RELEASE.govXmlVersion} WASM が必要です`);
   }
   const profile: XmlCdrProfile = options.profile ?? 'gov_document';
   const wasmOpts = { variant: 'full', ...(options.wasmOptions ?? {}), disarm: { profile } };
@@ -654,7 +691,7 @@ export async function previewGovXmlAttachment(
       kind: 'gov-xml',
       filename,
       title: filename,
-      engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+      engine: `@sorane/xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
       wasmLoaded: true,
       formatId: 'xml-security-blocked',
       formatName: 'XML セキュリティ監査（遮断）',
@@ -692,7 +729,7 @@ export async function previewGovXmlAttachment(
       kind: 'gov-xml',
       filename,
       title: filename,
-      engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+      engine: `@sorane/xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
       wasmLoaded: true,
       formatId: 'pdf',
       formatName: 'PDF 電子署名検査',
@@ -744,7 +781,7 @@ export async function previewGovXmlAttachment(
     kind: 'gov-xml',
     filename,
     title,
-    engine: `@sorane/gov-xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
+    engine: `@sorane/xml@${PINNED_SORANE_MARK_RELEASE.govXmlVersion}`,
     wasmLoaded: true,
     formatId,
     formatName,
