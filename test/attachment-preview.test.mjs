@@ -62,9 +62,10 @@ test('classifyPreviewKind detects official XML/ZIP/SVG and Markdown files by ext
   assert.equal(PINNED_SORANE_MARK_RELEASE.repo, 'sorane-dev/mark');
   assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlRepo, 'sorane-dev/xml');
   assert.equal(PINNED_SORANE_MARK_RELEASE.tag, 'v0.14.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.12.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlTag, 'v0.13.0');
   assert.equal(PINNED_SORANE_MARK_RELEASE.markVersion, '0.14.0');
-  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.12.1');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.govXmlVersion, '0.13.0');
+  assert.equal(PINNED_SORANE_MARK_RELEASE.assets.govXmlWasm, 'sorane-xml-0.13.0-wasm.tar.gz');
   assert.equal(DEFAULT_GOV_XML_LOADER_URL, './wasm/gov-xml/loader.mjs');
   assert.equal(DEFAULT_MARK_LOADER_URL, './wasm/mark/loader.mjs');
 });
@@ -145,6 +146,50 @@ test('summarizeXmlSignatures formats empty, valid, and failed XMLDSig verificati
   assert.match(govXmlLtv.label, /XAdES-A\/PAdES-LTA/);
   assert.match(govXmlLtv.details[0], /XAdES-A.*ArchiveTS 1.*Ministry Signer/);
   assert.match(govXmlLtv.details[1], /PAdES-LTA.*\/DSS Cert 3/);
+
+  // @sorane/xml v0.13.0 EgovZipVerification (XML sources + embedded PDF pdf_sources) & PDF metadata
+  const egovZip = summarizeXmlSignatures({
+    sources: [
+      {
+        entry: 'shinsei.xml',
+        signatures: [
+          {
+            signature_value: { status: 'match' },
+            references: [{ digest: { status: 'match' } }],
+            timestamps: [],
+          },
+        ],
+      },
+    ],
+    pdf_sources: [
+      {
+        entry: 'notice.pdf',
+        signatures: [
+          {
+            sub_filter: 'ETSI.CAdES.detached',
+            check: { status: 'match' },
+            timestamp: { check: { status: 'match' } },
+            signer_name: '総務省大臣官房',
+            reason: '公文書発行承認',
+            location: 'Tokyo',
+            doc_mdp_permission: 1,
+            pades_ltv: { profile: 'PAdES-LT', dss_certs_count: 2 },
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(egovZip.allValid, true);
+  assert.equal(egovZip.count, 2);
+  assert.deepEqual(egovZip.ltvProfiles, ['PAdES-LT']);
+  assert.match(egovZip.details[1], /PASS.*ETSI\.CAdES\.detached.*PAdES-LT.*総務省大臣官房.*DocMDP P=1.*公文書発行承認.*Tokyo/);
+
+  const egovZipErr = summarizeXmlSignatures({
+    sources: [],
+    pdf_sources: [{ entry: 'locked.pdf', error: 'PDF is password-protected', signatures: [] }],
+  });
+  assert.equal(egovZipErr.allValid, false);
+  assert.match(egovZipErr.details[0], /FAIL.*locked\.pdf: PDF is password-protected/);
 });
 
 test('previewGovXmlAttachment works with WASM loader (including ZIP XSLT + XMLDSig) and falls back cleanly', async () => {
@@ -440,10 +485,10 @@ test('summarizeXmlCdrReport, one-shot processDocumentJson, and disarmGovXmlAttac
   );
 });
 
-test('real @sorane/gov-xml v0.12.1 WASM integration smoke test (when local WASM is available)', async (t) => {
+test('real @sorane/xml v0.13.0 WASM integration smoke test (when local WASM is available)', async (t) => {
   const siblingWasmLoader = '/home/antigravity/sorane-dev/sites/packages/core/assets/gov-xml-viewer/wasm/loader.mjs';
   if (!existsSync(siblingWasmLoader)) {
-    t.skip('sibling @sorane/gov-xml wasm loader not present in CI');
+    t.skip('sibling @sorane/xml wasm loader not present in CI');
     return;
   }
   const loaderUrl = pathToFileURL(siblingWasmLoader).href;
@@ -458,7 +503,7 @@ test('real @sorane/gov-xml v0.12.1 WASM integration smoke test (when local WASM 
   );
   const res = await previewGovXmlAttachment(sampleXml, 'test-law.xml', { loaderUrl });
   assert.equal(res.wasmLoaded, true);
-  assert.equal(res.engine, '@sorane/gov-xml@0.12.1');
+  assert.equal(res.engine, '@sorane/xml@0.13.0');
   assert.match(res.sandboxHtml, /デジタル手続テスト法/);
   assert.ok(res.printableHtml && res.printableHtml.length > 0);
   assert.equal(res.signatures?.present, false);
