@@ -7321,8 +7321,16 @@ async fn status_list_publish_and_public_fetch_flow() {
     .await;
     assert_eq!(st_owner, StatusCode::FORBIDDEN);
 
-    // 2. Tampered JWT signature -> 400
-    let tampered = format!("{}A", &jwt_v1[..jwt_v1.len() - 1]);
+    // 2. Tampered JWT signature -> 400 (deterministically flip a byte so it never collides)
+    let jwt_parts: Vec<&str> = jwt_v1.split('.').collect();
+    let mut bad_sig_bytes = Base64UrlUnpadded::decode_vec(jwt_parts[2]).unwrap();
+    bad_sig_bytes[0] ^= 0x01;
+    let tampered = format!(
+        "{}.{}.{}",
+        jwt_parts[0],
+        jwt_parts[1],
+        Base64UrlUnpadded::encode_string(&bad_sig_bytes)
+    );
     let owner_hdrs = auth_headers(&app, &owner).await;
     let mut bad_sig_req = Request::builder()
         .method("PUT")

@@ -13,7 +13,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 
 import { createRustCliIdentityMatcher, resolveSendClientBinary } from '../mcp/identity-match-bridge.js';
-import { base64UrlEncode, sha256Hex } from '../protocol/cose-envelope.js';
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from '../protocol/cose-envelope.js';
 import {
   didJwkFromPublicJwk,
   generateEncryptionKeyPair,
@@ -214,8 +214,11 @@ test('Step 3.1: Token Status List JWT publish, selective-disclosure verification
   assert.equal(verifiedV1.claims.dwelling_address, undefined);
   assert.equal(verifiedV1.statusCheck?.statusValue, 0);
 
-  // Tampered status list JWT signature MUST fail closed
-  const badJwt = `${slV1.jwt.slice(0, -2)}AA`;
+  // Tampered status list JWT signature MUST fail closed (deterministically flip a byte)
+  const slParts = slV1.jwt.split('.');
+  const badSigBytes = base64UrlDecode(slParts[2]);
+  badSigBytes[0] ^= 0x01;
+  const badJwt = `${slParts[0]}.${slParts[1]}.${base64UrlEncode(badSigBytes)}`;
   await assert.rejects(verifyStatusListJwt({
     jwt: badJwt,
     expectedStatusListUrl: statusListUrl,
