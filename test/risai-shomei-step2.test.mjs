@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
-import { createRustCliIdentityMatcher } from '../mcp/identity-match-bridge.js';
+import { createRustCliIdentityMatcher, resolveSendClientBinary } from '../mcp/identity-match-bridge.js';
 import { base64UrlEncode, sha256Hex } from '../protocol/cose-envelope.js';
 import {
   didJwkFromPublicJwk,
@@ -383,7 +383,156 @@ test('Step 2.2: Large multi-photo (>256 KiB) E2EE Blob Claim Check upload, Spot 
   );
 });
 
-test('Step 2.3: Air-gapped LGWAN resident-registry reconciliation with real send-client & offline CLI (.sroster.cose)', async () => {
+test('Step 2.3: Air-gapped LGWAN resident-registry reconciliation protocol classification & worksheet CSV', async () => {
+  const md = await readFile(new URL('../docs/templates/risai-shomei-field.procedure.md', import.meta.url), 'utf8');
+  const parsed = parseProcedureTemplateMarkdown(md);
+  const orgSign = await generateSigningKeyPair();
+  const orgDid = didJwkFromPublicJwk(orgSign.publicJwk);
+  const compiled = compileProcedureTemplate(parsed, { ownerAnchorDid: orgDid, relayUrl: RELAY_BASE });
+
+  const makeEntryEvent = async (entryId, values) => createSignedRosterEvent({
+    rosterId: compiled.roster.roster_id,
+    entryId,
+    actorSigning: orgSign,
+    body: {
+      kind: 'entry.created',
+      trust_level: 'self_asserted',
+      status: 'active',
+      general_values: {
+        applicant_type: '本人（世帯主）',
+        disaster_name: '令和8年能登半島地震',
+        disaster_date: '2026-01-01',
+        assessment_method: '現地調査を希望',
+        ...values,
+      },
+      restricted_envelopes: {},
+      dedup_digests: [],
+      vc_attested_fields: [],
+    },
+  });
+
+  const events = [
+    await makeEntryEvent('ent_exact', {
+      full_name: '山田 太郎',
+      birth_date: '1980-03-10',
+      pre_disaster_address: '石川県輪島市河井町1-2-3',
+    }),
+    await makeEntryEvent('ent_variant', {
+      full_name: '髙橋 花子', // GJS variant character (髙 vs 高)
+      birth_date: '1985-04-15',
+      pre_disaster_address: '石川県輪島市河井町2-5-8',
+    }),
+    await makeEntryEvent('ent_addr_diff', {
+      full_name: '鈴木 一郎',
+      birth_date: '1975-11-20',
+      pre_disaster_address: '石川県珠洲市飯田町10番1号', // 10-1 vs 10番1号
+    }),
+    await makeEntryEvent('ent_unmatched', {
+      full_name: '未登録 健太',
+      birth_date: '1999-12-31',
+      pre_disaster_address: '石川県金沢市広坂1-1-1',
+    }),
+  ];
+
+  const registryCsv = [
+    '宛名番号,氏名,旧姓,フリガナ,生年月日,住所,世帯番号',
+    'R001,山田 太郎,,ヤマダ タロウ,1980-03-10,石川県輪島市河井町1-2-3,HH-001',
+    'R002,高橋 花子,佐藤,タカハシ ハナコ,1985-04-15,石川県輪島市河井町2-5-8,HH-002',
+    'R003,鈴木 一郎,,スズキ イチロウ,1975-11-20,石川県珠洲市飯田町10-1,HH-003',
+  ].join('\n');
+
+  const registryRows = parseResidentRegistryCsv(registryCsv);
+  assert.equal(registryRows.length, 3);
+
+  const mockMatcher = {
+    async compare() {
+      throw new Error('not used in findCandidates flow');
+    },
+    async findCandidates(subject) {
+      if (subject.name === '山田 太郎') {
+        return {
+          variant_data_revision: 'dict20261129d/full',
+          candidates: [{
+            row_index: 0,
+            has_exact_core: true,
+            comparison: {
+              name: { status: 'exact' },
+              kana: { status: 'unavailable', reason: 'Missing' },
+              birth_date: { status: 'exact' },
+              address: { status: 'exact' },
+            },
+          }],
+        };
+      }
+      if (subject.name === '髙橋 花子') {
+        return {
+          variant_data_revision: 'dict20261129d/full',
+          candidates: [{
+            row_index: 1,
+            has_exact_core: false,
+            comparison: {
+              name: { status: 'review', reason: 'VariantCharacter' },
+              kana: { status: 'unavailable', reason: 'Missing' },
+              birth_date: { status: 'exact' },
+              address: { status: 'exact' },
+            },
+          }],
+        };
+      }
+      if (subject.name === '鈴木 一郎') {
+        return {
+          variant_data_revision: 'dict20261129d/full',
+          candidates: [{
+            row_index: 2,
+            has_exact_core: false,
+            comparison: {
+              name: { status: 'exact' },
+              kana: { status: 'unavailable', reason: 'Missing' },
+              birth_date: { status: 'exact' },
+              address: { status: 'different' },
+            },
+          }],
+        };
+      }
+      return { variant_data_revision: 'dict20261129d/full', candidates: [] };
+    },
+  };
+
+  const entries = materializeRosterEntries(compiled.roster, events);
+  const report = await reconcileRosterWithResidentRegistry(entries, registryRows, mockMatcher, {
+    rosterId: compiled.roster.roster_id,
+  });
+
+  assert.equal(report.summary.total_entries, 4);
+  assert.equal(report.summary.auto_matched, 1);
+  assert.equal(report.summary.hitl_review_required, 2);
+  assert.equal(report.summary.unmatched, 1);
+
+  const byId = new Map(report.results.map((r) => [r.entry_id, r]));
+  assert.equal(byId.get('ent_exact')?.decision, 'auto_matched');
+  assert.equal(byId.get('ent_exact')?.matched_resident_id, 'R001');
+  assert.equal(byId.get('ent_exact')?.matched_household_id, 'HH-001');
+
+  assert.equal(byId.get('ent_variant')?.decision, 'hitl_review_required');
+  assert.equal(byId.get('ent_variant')?.review_reasons.includes('VariantCharacter'), true);
+
+  assert.equal(byId.get('ent_addr_diff')?.decision, 'hitl_review_required');
+  assert.equal(byId.get('ent_addr_diff')?.candidates[0]?.comparison.address.status, 'different');
+
+  assert.equal(byId.get('ent_unmatched')?.decision, 'unmatched');
+
+  const worksheetCsv = formatReconciliationWorksheetCsv(report);
+  assert.match(worksheetCsv, /ent_variant/);
+  assert.match(worksheetCsv, /VariantCharacter/);
+});
+
+test('Step 2.3b: Live Rust send-client match-identity & offline CLI scripts/risai-reconcile.mjs (.sroster.cose)', async (t) => {
+  const bin = resolveSendClientBinary();
+  if (!bin) {
+    t.skip('send-client Rust binary not built; run `cargo build -p send-client` to enable live Rust matcher test');
+    return;
+  }
+
   const md = await readFile(new URL('../docs/templates/risai-shomei-field.procedure.md', import.meta.url), 'utf8');
   const parsed = parseProcedureTemplateMarkdown(md);
   const orgSign = await generateSigningKeyPair();
@@ -443,9 +592,7 @@ test('Step 2.3: Air-gapped LGWAN resident-registry reconciliation with real send
   ].join('\n');
 
   const registryRows = parseResidentRegistryCsv(registryCsv);
-  assert.equal(registryRows.length, 3);
-
-  const matcher = createRustCliIdentityMatcher();
+  const matcher = createRustCliIdentityMatcher({ binaryPath: bin });
   const entries = materializeRosterEntries(compiled.roster, events);
   const report = await reconcileRosterWithResidentRegistry(entries, registryRows, matcher, {
     rosterId: compiled.roster.roster_id,
@@ -460,18 +607,11 @@ test('Step 2.3: Air-gapped LGWAN resident-registry reconciliation with real send
   assert.equal(byId.get('ent_exact')?.decision, 'auto_matched');
   assert.equal(byId.get('ent_exact')?.matched_resident_id, 'R001');
   assert.equal(byId.get('ent_exact')?.matched_household_id, 'HH-001');
-
   assert.equal(byId.get('ent_variant')?.decision, 'hitl_review_required');
   assert.equal(byId.get('ent_variant')?.review_reasons.includes('VariantCharacter'), true);
-
   assert.equal(byId.get('ent_addr_diff')?.decision, 'hitl_review_required');
   assert.equal(byId.get('ent_addr_diff')?.candidates[0]?.comparison.address.status, 'different');
-
   assert.equal(byId.get('ent_unmatched')?.decision, 'unmatched');
-
-  const worksheetCsv = formatReconciliationWorksheetCsv(report);
-  assert.match(worksheetCsv, /ent_variant/);
-  assert.match(worksheetCsv, /VariantCharacter/);
 
   // Exercise offline CLI `scripts/risai-reconcile.mjs` against an encrypted `.sroster.cose` bundle
   const manifest = await buildShelterRecipientManifest({
@@ -507,6 +647,7 @@ test('Step 2.3: Air-gapped LGWAN resident-registry reconciliation with real send
       '--recipient-did', orgDid,
       '--out-json', outJsonPath,
       '--out-csv', outCsvPath,
+      '--send-client', bin,
     ], { cwd: process.cwd() });
 
     const cliSummary = JSON.parse(stdout);

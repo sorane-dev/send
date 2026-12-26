@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
-import { createRustCliIdentityMatcher } from '../mcp/identity-match-bridge.js';
+import { createRustCliIdentityMatcher, resolveSendClientBinary } from '../mcp/identity-match-bridge.js';
 import { base64UrlEncode, sha256Hex } from '../protocol/cose-envelope.js';
 import {
   didJwkFromPublicJwk,
@@ -427,7 +427,7 @@ test('Step 3.2: Tamper-evident PII-free municipal audit log chain, NDJSON export
   }
 });
 
-test('Step 3.3: JPKI/OID4VP request builder and fail-closed HITL roster binding bridge with real send-client', async () => {
+test('Step 3.3: JPKI/OID4VP request builder and fail-closed HITL roster binding bridge', async (t) => {
   const md = await readFile(new URL('../docs/templates/risai-shomei-field.procedure.md', import.meta.url), 'utf8');
   const parsed = parseProcedureTemplateMarkdown(md);
   const orgSign = await generateSigningKeyPair();
@@ -450,8 +450,6 @@ test('Step 3.3: JPKI/OID4VP request builder and fail-closed HITL roster binding 
   assert.equal(request.statutory_basis?.authorized_verifier_id, 'lg-code:172043');
   const dcql = JSON.parse(request.dcql_query_json);
   assert.equal(dcql.credentials[0].claims.length, 3);
-
-  const matcher = createRustCliIdentityMatcher();
 
   const makeEntry = async (entryId, fullName, birthDate, address) => {
     const ev = await createSignedRosterEvent({
@@ -480,76 +478,131 @@ test('Step 3.3: JPKI/OID4VP request builder and fail-closed HITL roster binding 
     return { ev, entry: materializeRosterEntries(compiled.roster, [ev])[0] };
   };
 
-  // Case A: exact match -> auto elevates to vc_attested
-  const exactCase = await makeEntry('ent_jpki_exact', '山田 太郎', '1980-03-10', '石川県輪島市河井町1-2-3');
-  const exactBind = await bindVerifiedIdentityToRosterEntry({
-    compiled,
-    entry: exactCase.entry,
-    verifiedClaims: {
-      'org.iso.18013.5.1': {
-        family_name: '山田 太郎',
-        birth_date: '1980-03-10',
-        resident_address: '石川県輪島市河井町1-2-3',
+  const runBindingChecks = async (matcher) => {
+    // Case A: exact match -> auto elevates to vc_attested
+    const exactCase = await makeEntry('ent_jpki_exact', '山田 太郎', '1980-03-10', '石川県輪島市河井町1-2-3');
+    const exactBind = await bindVerifiedIdentityToRosterEntry({
+      compiled,
+      entry: exactCase.entry,
+      verifiedClaims: {
+        'org.iso.18013.5.1': {
+          family_name: '山田 太郎',
+          birth_date: '1980-03-10',
+          resident_address: '石川県輪島市河井町1-2-3',
+        },
       },
-    },
-    matcher,
-    actorSigning: orgSign,
-  });
-  assert.equal(exactBind.decision, 'exact');
-  assert.equal(exactBind.requiresStaffApproval, false);
-  assert.ok(exactBind.event);
-  const exactAfter = materializeRosterEntries(compiled.roster, [exactCase.ev, exactBind.event])[0];
-  assert.equal(exactAfter.trust_level, 'vc_attested');
-  assert.deepEqual(exactAfter.vc_attested_fields.sort(), ['birth_date', 'full_name', 'pre_disaster_address']);
+      matcher,
+      actorSigning: orgSign,
+    });
+    assert.equal(exactBind.decision, 'exact');
+    assert.equal(exactBind.requiresStaffApproval, false);
+    assert.ok(exactBind.event);
+    const exactAfter = materializeRosterEntries(compiled.roster, [exactCase.ev, exactBind.event])[0];
+    assert.equal(exactAfter.trust_level, 'vc_attested');
+    assert.deepEqual(exactAfter.vc_attested_fields.sort(), ['birth_date', 'full_name', 'pre_disaster_address']);
 
-  // Case B: GJS variant character (髙橋 vs 高橋) -> HITL required, NO event emitted without override
-  const variantCase = await makeEntry('ent_jpki_var', '髙橋 花子', '1985-04-15', '石川県輪島市河井町2-5-8');
-  const variantClaims = {
-    'org.iso.18013.5.1': {
-      family_name: '高橋 花子',
-      birth_date: '1985-04-15',
-      resident_address: '石川県輪島市河井町2-5-8',
+    // Case B: GJS variant character (髙橋 vs 高橋) -> HITL required, NO event emitted without override
+    const variantCase = await makeEntry('ent_jpki_var', '髙橋 花子', '1985-04-15', '石川県輪島市河井町2-5-8');
+    const variantClaims = {
+      'org.iso.18013.5.1': {
+        family_name: '高橋 花子',
+        birth_date: '1985-04-15',
+        resident_address: '石川県輪島市河井町2-5-8',
+      },
+    };
+    const variantBlocked = await bindVerifiedIdentityToRosterEntry({
+      compiled,
+      entry: variantCase.entry,
+      verifiedClaims: variantClaims,
+      matcher,
+      actorSigning: orgSign,
+    });
+    assert.equal(variantBlocked.decision, 'hitl_review_required');
+    assert.equal(variantBlocked.requiresStaffApproval, true);
+    assert.equal(variantBlocked.event, undefined);
+    assert.equal(variantBlocked.verdict.review_reasons.includes('VariantCharacter'), true);
+
+    // After explicit staff override, emits signed event elevating to vc_attested
+    const variantApproved = await bindVerifiedIdentityToRosterEntry({
+      compiled,
+      entry: variantCase.entry,
+      verifiedClaims: variantClaims,
+      matcher,
+      actorSigning: orgSign,
+      staffOverrideReason: '窓口でマイナンバーカード原本と照合確認済み',
+    });
+    assert.equal(variantApproved.decision, 'hitl_review_required');
+    assert.equal(variantApproved.requiresStaffApproval, false);
+    assert.ok(variantApproved.event);
+
+    // Case C: completely different person -> mismatch, never emits event
+    const mismatchRes = await bindVerifiedIdentityToRosterEntry({
+      compiled,
+      entry: exactCase.entry,
+      verifiedClaims: {
+        'org.iso.18013.5.1': {
+          family_name: '別人 太郎',
+          birth_date: '1999-09-09',
+          resident_address: '東京都千代田区1-1-1',
+        },
+      },
+      matcher,
+      actorSigning: orgSign,
+    });
+    assert.equal(mismatchRes.decision, 'mismatch');
+    assert.equal(mismatchRes.event, undefined);
+  };
+
+  const mockMatcher = {
+    async compare(left, right) {
+      if (left.name === right.name && left.birth_date === right.birth_date && left.address === right.address) {
+        return {
+          variant_data_revision: 'dict20261129d/full',
+          has_exact_core: true,
+          comparison: {
+            name: { status: 'exact' },
+            kana: { status: 'unavailable', reason: 'Missing' },
+            birth_date: { status: 'exact' },
+            address: { status: 'exact' },
+          },
+        };
+      }
+      if (left.name === '高橋 花子' && right.name === '髙橋 花子') {
+        return {
+          variant_data_revision: 'dict20261129d/full',
+          has_exact_core: false,
+          comparison: {
+            name: { status: 'review', reason: 'VariantCharacter' },
+            kana: { status: 'unavailable', reason: 'Missing' },
+            birth_date: { status: 'exact' },
+            address: { status: 'exact' },
+          },
+        };
+      }
+      return {
+        variant_data_revision: 'dict20261129d/full',
+        has_exact_core: false,
+        comparison: {
+          name: { status: 'different' },
+          kana: { status: 'unavailable', reason: 'Missing' },
+          birth_date: { status: 'different' },
+          address: { status: 'different' },
+        },
+      };
+    },
+    async findCandidates() {
+      return { variant_data_revision: 'dict20261129d/full', candidates: [] };
     },
   };
-  const variantBlocked = await bindVerifiedIdentityToRosterEntry({
-    compiled,
-    entry: variantCase.entry,
-    verifiedClaims: variantClaims,
-    matcher,
-    actorSigning: orgSign,
-  });
-  assert.equal(variantBlocked.decision, 'hitl_review_required');
-  assert.equal(variantBlocked.requiresStaffApproval, true);
-  assert.equal(variantBlocked.event, undefined);
-  assert.equal(variantBlocked.verdict.review_reasons.includes('VariantCharacter'), true);
 
-  // After explicit staff override, emits signed event elevating to vc_attested
-  const variantApproved = await bindVerifiedIdentityToRosterEntry({
-    compiled,
-    entry: variantCase.entry,
-    verifiedClaims: variantClaims,
-    matcher,
-    actorSigning: orgSign,
-    staffOverrideReason: '窓口でマイナンバーカード原本と照合確認済み',
-  });
-  assert.equal(variantApproved.decision, 'hitl_review_required');
-  assert.equal(variantApproved.requiresStaffApproval, false);
-  assert.ok(variantApproved.event);
+  await runBindingChecks(mockMatcher);
 
-  // Case C: completely different person -> mismatch, never emits event
-  const mismatchRes = await bindVerifiedIdentityToRosterEntry({
-    compiled,
-    entry: exactCase.entry,
-    verifiedClaims: {
-      'org.iso.18013.5.1': {
-        family_name: '別人 太郎',
-        birth_date: '1999-09-09',
-        resident_address: '東京都千代田区1-1-1',
-      },
-    },
-    matcher,
-    actorSigning: orgSign,
+  await t.test('live Rust send-client match-identity wiring', async (st) => {
+    const bin = resolveSendClientBinary();
+    if (!bin) {
+      st.skip('send-client Rust binary not built; run `cargo build -p send-client` to enable live Rust matcher test');
+      return;
+    }
+    await runBindingChecks(createRustCliIdentityMatcher({ binaryPath: bin }));
   });
-  assert.equal(mismatchRes.decision, 'mismatch');
-  assert.equal(mismatchRes.event, undefined);
 });
