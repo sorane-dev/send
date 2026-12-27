@@ -19,6 +19,7 @@ import { compileProcedureTemplate, parseProcedureTemplateMarkdown, prepareProced
 import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
 import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
+import { parseExternalRoleKeysJson, validateRoleKeyIsolation } from './protocol/eapp-suite.js';
 import {
   buildShelterRecipientManifest,
   checkSupplyRoundDuplicate,
@@ -236,13 +237,20 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
     const restrictedFields = template.intake_fields.filter((field) => field.sensitivity === 'restricted');
     if (restrictedFields.length > 0) {
-      const allRolesReady = Boolean(rec) && restrictedFields.every((field) => (
-        Array.isArray(field.allowed_roles)
-        && field.allowed_roles.length > 0
-        && field.allowed_roles.some((role) => hasConfiguredRoleKey(rec, role))
-      ));
-      if (!allRolesReady) {
-        return '限定閲覧の入力項目があります。担当者の鍵を設定できる受付環境で招待を発行してください。';
+      const missingSet = new Set();
+      for (const field of restrictedFields) {
+        const roles = Array.isArray(field.allowed_roles) ? field.allowed_roles : [];
+        if (roles.length === 0) {
+          missingSet.add(field.id);
+          continue;
+        }
+        if (!rec || !roles.some((role) => hasConfiguredRoleKey(rec, role))) {
+          for (const role of roles) missingSet.add(role);
+        }
+      }
+      if (missingSet.size > 0) {
+        const missingRoles = [...missingSet].sort();
+        return `限定閲覧の入力項目があります。不足している担当鍵: ${missingRoles.join(', ')}（詳細設定の「役割分離・BCP 鍵設定」で公開鍵 JWK を登録してください）`;
       }
     }
     return '';
@@ -1621,6 +1629,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const statusEl = $('roster-bcp-keys-status');
     const escrowInput = $('roster-hq-escrow-jwk');
     const extMedInput = $('roster-external-medical-jwk');
+    const extRolesInput = $('roster-external-role-keys-json');
     const peersInput = $('roster-sync-peer-dids');
     if (escrowInput && (typeof document === 'undefined' || document.activeElement !== escrowInput)) {
       escrowInput.value = rec.hqEscrowKey?.publicKeyJwk ? JSON.stringify(rec.hqEscrowKey.publicKeyJwk) : '';
@@ -1628,6 +1637,14 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (extMedInput && (typeof document === 'undefined' || document.activeElement !== extMedInput)) {
       extMedInput.value = rec.externalRoleKeys?.medical_officer?.publicKeyJwk
         ? JSON.stringify(rec.externalRoleKeys.medical_officer.publicKeyJwk) : '';
+    }
+    const extraRoles = Object.fromEntries(
+      Object.entries(rec.externalRoleKeys || {})
+        .filter(([role, spec]) => role !== 'medical_officer' && spec?.publicKeyJwk)
+        .map(([role, spec]) => [role, spec.publicKeyJwk]),
+    );
+    if (extRolesInput && (typeof document === 'undefined' || document.activeElement !== extRolesInput)) {
+      extRolesInput.value = Object.keys(extraRoles).length > 0 ? JSON.stringify(extraRoles, null, 2) : '';
     }
     if (peersInput && (typeof document === 'undefined' || document.activeElement !== peersInput)) {
       peersInput.value = (rec.syncPeerDids || []).join('\n');
@@ -1637,8 +1654,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const medTxt = rec.externalRoleKeys?.medical_officer
         ? `外部公開鍵 (${rec.externalRoleKeys.medical_officer.alg}・暗号化専用)`
         : (rec.medicalKey ? `ローカル鍵 (${rec.medicalKey.alg})` : '未設定');
+      const extraRoleNames = Object.keys(extraRoles).sort();
+      const extraTxt = extraRoleNames.length > 0 ? extraRoleNames.join(', ') : '未設定';
       const peerCount = (rec.syncPeerDids || []).length;
-      statusEl.textContent = `本部エスクロー: ${escrowTxt} / 救護班鍵: ${medTxt} / 同期ピア: ${peerCount} 件`;
+      statusEl.textContent = `本部エスクロー: ${escrowTxt} / 救護班鍵: ${medTxt} / 追加ロール鍵: ${extraTxt} / 同期ピア: ${peerCount} 件`;
     }
   }
 
@@ -2579,6 +2598,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     try {
       const escrowSpec = parsePublicEncryptionJwkInput($('roster-hq-escrow-jwk')?.value, '本部エスクロー公開鍵');
       const extMedSpec = parsePublicEncryptionJwkInput($('roster-external-medical-jwk')?.value, '外部救護班公開鍵');
+      const extraRoleKeys = parseExternalRoleKeysJson($('roster-external-role-keys-json')?.value || '');
       const peersRaw = ($('roster-sync-peer-dids')?.value || '')
         .split(/[\s,]+/)
         .map((s) => s.trim())
@@ -2588,12 +2608,27 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
           throw new Error(`同期ピア DID は did:jwk: 形式で指定してください: ${did}`);
         }
       }
-      rec.hqEscrowKey = escrowSpec ? { id: '#hq_escrow', ...escrowSpec } : null;
-      rec.externalRoleKeys = extMedSpec ? { medical_officer: { id: '#medical_officer_ext', ...extMedSpec } } : {};
+      const nextEscrowKey = escrowSpec ? { id: '#hq_escrow', ...escrowSpec } : null;
+      const nextExternalRoleKeys = { ...extraRoleKeys };
+      if (extMedSpec) {
+        nextExternalRoleKeys.medical_officer = { id: '#medical_officer_ext', ...extMedSpec };
+      }
+      if (state.identity?.encryption) {
+        validateRoleKeyIsolation({
+          generalKey: {
+            id: state.identity.encryption.id,
+            publicKeyJwk: state.identity.encryption.publicJwk,
+          },
+          roleKeys: nextExternalRoleKeys,
+          hqEscrowKey: nextEscrowKey,
+        });
+      }
+      rec.hqEscrowKey = nextEscrowKey;
+      rec.externalRoleKeys = nextExternalRoleKeys;
       rec.syncPeerDids = [...new Set(peersRaw)];
       saveState();
       renderRosterView();
-      toast('災害 BCP 鍵設定（本部エスクロー・救護班・同期ピア）を保存しました');
+      toast('役割分離・BCP 鍵設定（本部エスクロー・外部担当ロール鍵・同期ピア）を保存しました');
     } catch (err) {
       toast(err.message || 'BCP 鍵設定の保存に失敗しました', 'err');
     }

@@ -672,13 +672,14 @@
               <summary>詳細設定</summary>
           <article class="roster-card" id="roster-bcp-keys-card">
             <div class="roster-card-head">
-              <h3>🛡 災害 BCP 鍵設定（本部エスクロー・外部救護班・複数端末同期）</h3>
+              <h3>🛡 役割分離・BCP 鍵設定（本部エスクロー・外部担当ロール鍵・複数端末同期）</h3>
               <button type="button" id="btn-roster-save-bcp-keys" class="btn primary small-btn">BCP 鍵設定を保存</button>
             </div>
             <p id="roster-bcp-keys-status" class="small muted"></p>
             <div class="roster-manual-grid">
               <textarea id="roster-hq-escrow-jwk" rows="2" placeholder="本部エスクロー暗号化公開鍵 JWK（例: {&quot;kty&quot;:&quot;AKP&quot;,...} または {&quot;kty&quot;:&quot;OKP&quot;,...} / 端末紛失時の復旧用）" spellcheck="false"></textarea>
               <textarea id="roster-external-medical-jwk" rows="2" placeholder="外部救護班（medical_officer）公開鍵 JWK（設定すると一般受付端末は暗号化専用・復号不可）" spellcheck="false"></textarea>
+              <textarea id="roster-external-role-keys-json" rows="3" placeholder="外部担当ロール公開鍵マップ JSON（例: {&quot;compliance_officer&quot;:{...},&quot;finance_officer&quot;:{...}} / my_number_officer・payroll_officer・damage_inspector 等）" spellcheck="false"></textarea>
               <textarea id="roster-sync-peer-dids" rows="2" placeholder="同期ピア職員・本部の DID 一覧（改行またはカンマ区切り、例: did:jwk:...）" spellcheck="false"></textarea>
             </div>
           </article>
