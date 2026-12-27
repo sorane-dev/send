@@ -4,7 +4,7 @@ title: soraneSend 取扱説明書（利用者・現場運用者マニュアル�
 status: active
 topic: Manual
 audience: ["user", "operator", "developer"]
-updated_at: "2026-12-15"
+updated_at: "2026-12-27"
 tags:
   - soraneSend
   - manual
@@ -149,16 +149,36 @@ npm run send:cli -- pqc migrate --principal alice --profile cnsa-2.0 --publish
 
 ---
 
-## 5. 宣言的手続きテンプレート（罹災証明リファレンス）
+## 5. 宣言的手続きテンプレート・3 領域電子申請・文選明朝プレビュー
 
-行政手続きや申請受付の項目定義・審査ルール・必要書類・名簿連携を、Markdown + YAML フロントマターで宣言的に記述できます。
+行政手続き・企業人事・B2B 高機密申請の項目定義・役割分離暗号化・条件分岐（`visible_when`）・繰り返し入力（`repeatable_group`）・大容量 E2EE 添付（`storage_mode: blob`）・VC 発行ルールを Markdown + YAML フロントマターで宣言的に記述できます。
 
-* リファレンス定義: [`docs/templates/risai-shomei.procedure.md`](../templates/risai-shomei.procedure.md)
-* コンパイラ／モデル: [`protocol/procedure-template.ts`](../../protocol/procedure-template.ts)
+### 5.1 実務テンプレート一覧（全 3 領域・4 本）
+| 領域 | テンプレート | 主な外部担当ロール | 設計書 |
+| :--- | :--- | :--- | :--- |
+| **Domain 1: 自治体・災害 BCP（避難所）** | [`shelter-evacuee-bcp.procedure.md`](../templates/shelter-evacuee-bcp.procedure.md) | `medical_officer` | [`shelter-bcp-step1-ja.md`](../design/shelter-bcp-step1-ja.md) |
+| **Domain 1: 自治体・災害 BCP（罹災証明）** | [`risai-shomei-field.procedure.md`](../templates/risai-shomei-field.procedure.md) | `damage_inspector` | [`risai-shomei-step2-ja.md`](../design/risai-shomei-step2-ja.md) |
+| **Domain 2: 企業人事・マイナンバー収集** | [`hr-mynumber-onboarding.procedure.md`](../templates/hr-mynumber-onboarding.procedure.md) | `my_number_officer`, `payroll_officer` | [`enterprise-hr-mynumber-ja.md`](../design/enterprise-hr-mynumber-ja.md) |
+| **Domain 3: B2B 高機密・取引先審査** | [`b2b-vendor-screening.procedure.md`](../templates/b2b-vendor-screening.procedure.md) | `compliance_officer`, `finance_officer` | [`b2b-vendor-screening-ja.md`](../design/b2b-vendor-screening-ja.md) |
 
-テンプレートをコンパイルすることで、名簿スキーマ・`soraneSpot` フォーム・審査チェックリストを一貫生成できます。
+* 統合アーキテクチャ設計書: [`docs/design/electronic-application-suite-ja.md`](../design/electronic-application-suite-ja.md)
+* 既存サンプル（[`risai-shomei.procedure.md`](../templates/risai-shomei.procedure.md) / [`employee-onboarding.procedure.md`](../templates/employee-onboarding.procedure.md) / [`site-entry.procedure.md`](../templates/site-entry.procedure.md)）も後方互換のまま維持しています。
 
+### 5.2 Web アプリでのマルチロール鍵設定
+1. 名簿・受付画面でテンプレートを選択後、**「詳細設定 → 役割分離・BCP 鍵設定」** を開きます。
+2. 必要に応じて本部エスクロー公開鍵（`hq_escrow`）および外部救護班公開鍵（`medical_officer`）を入力します。
+3. 人事・B2B テンプレート等の追加ロールは **外部担当ロール公開鍵マップ JSON** 欄へ `{ "compliance_officer": { ... }, "finance_officer": { ... } }` の形式で公開鍵 JWK のみを入力し保存します（秘密鍵や予約ロール `general` / `hq_escrow`、同一鍵の使い回しは自動拒否されます）。
+4. 必須ロール鍵が不足したまま招待発行を押すと、不足しているロール名が明示されてブロックされます。
+
+### 5.3 差戻しと再提出
 Web 版では、回答一覧から理由を記録して差し戻し、再提出を原回答と照合して受理できます。[差戻しと再提出の手順](../procedure-template-ja.md#差戻しと再提出)を参照してください。
+
+### 5.4 文選明朝（Bunsen Mincho）による IVS / 行政事務標準文字プレビュー
+添付文書（公文書 XML / PDF / Markdown / 受領証プレビュー）モーダルは [`protocol/bunsen-font.ts`](../../protocol/bunsen-font.ts) を統合しており、氏名・住所に含まれる IVS / 異体字 / 外字（`葛󠄂`・`辻󠄃`・`𠮷`・`髙`・`﨑` 等）を自動検出します。
+
+1. IVS / 外字を検出すると **「IVS/外字 N 件（文選明朝推奨）」** バッジが表示されます。
+2. **「文選明朝モード」** ボタンで文書全体に統一明朝体スタック（`Bunsen Mincho` / `文選明朝` / `IPAmjMincho`）を適用します。
+3. **「フォント読込 (.woff2/.ttf)」** から手元の文選明朝フォントファイルを読み込むと、完全オフライン環境（LGWAN 等）でも `script-src 'none'` / `connect-src 'none'` を維持したままサンドボックス内に埋め込み表示できます。印刷用 HTML 保存にも選択中のフォント設定が引き継がれます。
 
 ---
 
@@ -191,11 +211,14 @@ npm run send:cli -- mcp serve --profile triage-bot
 ```
 
 * 名簿向け MCP ツール（`roster_draft_form` / `roster_summarize` / `roster_triage_entries` / `roster_reconcile_subject` / `roster_draft_vc_batch`（`mso_mdoc` / `dc+sd-jwt` 両対応） / `roster_commit_draft`）は制限カラムを復号せず、申請者入力を常に `untrusted_external_input` として隔離します。
+* 全 3 領域統合ツール（`roster:read_summary` スコープ・完全 PII レス）:
+  * `roster_eapp_catalog`: 3 領域 4 本の実務テンプレートカタログを返却
+  * `roster_check_lifecycle`: 保存済み名簿の法定保存期間満了判定（`enterprise_hr`）または年次再審査期限判定（`b2b_procurement`）を実行
 * 監査ログの改ざん検証: `npm run send:cli -- audit verify --profile triage-bot`
 
 ---
 
-## 8. 法務・コンプライアンス運用 CLI
+## 8. 法務・コンプライアンス・電子申請オフライン運用 CLI
 
 開示請求・権利侵害申告（DMCA / DSA / 情報流通プラットフォーム対処法）・CSAM/NCMEC 通報およびアクセス監査ログのオフライン運用には、[`scripts/compliance-ops.mjs`](../../scripts/compliance-ops.mjs) を使用します。リレー側公開鍵（`DELIVERY_AUDIT_PUBLIC_KEY_JWK`）は `P-256` ECIES に加え **PQC 公開鍵（`X-Wing` / `ML-KEM-1024`）による Write-Only 封緘** に対応し、管理者監査チェーンは `sha-256` / `sha-384` / `sha-512` / `sha3-256` のエポック遷移を検証できます。詳細な手順は [`docs/operations/compliance-runbook-ja.md`](../operations/compliance-runbook-ja.md) に従ってください。
 
@@ -213,6 +236,15 @@ node scripts/compliance-ops.mjs verify-chain --input ./audit-log.ndjson
 node scripts/compliance-ops.mjs transparency-report --input ./compliance-export.json
 ```
 
+### 電子申請スイート（Domain 1–3 / Phase 4）オフライン CLI
+| スクリプト | 用途 |
+| :--- | :--- |
+| [`scripts/risai-reconcile.mjs`](../../scripts/risai-reconcile.mjs) | エアギャップ LGWAN 住基台帳 CSV 照合・突合ワークシート出力 |
+| [`scripts/municipal-audit-export.mjs`](../../scripts/municipal-audit-export.mjs) | 自治体 PII レス監査チェーン生成・独立検証 |
+| [`scripts/hr-mynumber-ops.mjs`](../../scripts/hr-mynumber-ops.mjs) | 権限確認済み給与/税務 CSV 出力・法定保存期間判定・暗号化シュレッディング廃棄証明 |
+| [`scripts/b2b-vendor-ops.mjs`](../../scripts/b2b-vendor-ops.mjs) | 反社/制裁ウォッチリスト照合・2 名承認検証・年次再審査・ERP マスタ CSV 出力 |
+| [`scripts/eapp-verify.mjs`](../../scripts/eapp-verify.mjs) | 全テンプレート一括検査（`--mode catalog`）・3 領域統合監査検証（`--mode verify-audit`）・Manifest 鍵分離検証（`--mode check-manifest`） |
+
 ---
 
 ## 9. テスト・E2E・soraneDocs 変換・トラブルシューティング
@@ -227,6 +259,9 @@ npm run build:site
 
 # 実ブラウザ E2E テスト（Headless Chrome / CDP：/app/・PQC 移行・オフライン SW・/spot/）
 npm run test:e2e
+
+# 手続き受付・B2B マルチロール鍵・文選明朝プレビュー実ブラウザ E2E（Playwright）
+npm run test:procedure-browser
 
 # Rust ワークスペース検証（フォーマット・Lint・テスト）
 cargo fmt --all -- --check

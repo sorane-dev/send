@@ -229,28 +229,30 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     return Boolean(rec.externalRoleKeys?.[role]?.publicKeyJwk);
   }
 
-  function intakeBlock(template, rec = null) {
+  function intakeBlock(template, rec = null, { allowMissingRoleKeys = false } = {}) {
     const identity = template.identity_verification;
     if (identity?.required || identity?.require_identity_match || identity?.claims?.some((claim) => claim.required)
       || template.intake_fields.some((field) => field.from_id_claim)) {
       return 'この手続きでは本人確認が必須です。Web 受付の本人確認が利用可能になるまで招待は発行できません。';
     }
-    const restrictedFields = template.intake_fields.filter((field) => field.sensitivity === 'restricted');
-    if (restrictedFields.length > 0) {
-      const missingSet = new Set();
-      for (const field of restrictedFields) {
-        const roles = Array.isArray(field.allowed_roles) ? field.allowed_roles : [];
-        if (roles.length === 0) {
-          missingSet.add(field.id);
-          continue;
+    if (!allowMissingRoleKeys) {
+      const restrictedFields = template.intake_fields.filter((field) => field.sensitivity === 'restricted');
+      if (restrictedFields.length > 0) {
+        const missingSet = new Set();
+        for (const field of restrictedFields) {
+          const roles = Array.isArray(field.allowed_roles) ? field.allowed_roles : [];
+          if (roles.length === 0) {
+            missingSet.add(field.id);
+            continue;
+          }
+          if (!rec || !roles.some((role) => hasConfiguredRoleKey(rec, role))) {
+            for (const role of roles) missingSet.add(role);
+          }
         }
-        if (!rec || !roles.some((role) => hasConfiguredRoleKey(rec, role))) {
-          for (const role of roles) missingSet.add(role);
+        if (missingSet.size > 0) {
+          const missingRoles = [...missingSet].sort();
+          return `限定閲覧の入力項目があります。不足している担当鍵: ${missingRoles.join(', ')}（詳細設定の「役割分離・BCP 鍵設定」で公開鍵 JWK を登録してください）`;
         }
-      }
-      if (missingSet.size > 0) {
-        const missingRoles = [...missingSet].sort();
-        return `限定閲覧の入力項目があります。不足している担当鍵: ${missingRoles.join(', ')}（詳細設定の「役割分離・BCP 鍵設定」で公開鍵 JWK を登録してください）`;
       }
     }
     return '';
@@ -493,7 +495,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const source = await loadSource();
       if (reading !== eventReading || screen !== 'new' || state.identity !== identity) return;
       const template = parseProcedureTemplateMarkdown(source);
-      const blocked = intakeBlock(template);
+      const blocked = intakeBlock(template, null, { allowMissingRoleKeys: true });
       if (blocked) throw new Error(blocked);
       editNewEvent(source, template);
     } catch (error) {
@@ -996,7 +998,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         || !current || current.updated_at !== entry.updated_at || procedureCredential(rec, current)) {
         throw new Error('回答が更新されました。一覧から確認し直してください。');
       }
-      const blocked = intakeBlock(template);
+      const blocked = intakeBlock(template, rec);
       if (blocked) throw new Error(blocked);
       const values = rec.reviewValues || {};
       const reviewed = prepareProcedureSdJwtEntry(template, current,
@@ -1061,7 +1063,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const artifacts = rec.procedureCredentials || {};
     const artifact = issued && Object.hasOwn(artifacts, issued.credential_id) && artifacts[issued.credential_id];
     if (issued && !artifact) return;
-    if (!issued && (!template.workflow.issue_allowed_statuses.includes(entry.status) || intakeBlock(template))) return;
+    if (!issued && (!template.workflow.issue_allowed_statuses.includes(entry.status) || intakeBlock(template, rec))) return;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'btn small-btn';
