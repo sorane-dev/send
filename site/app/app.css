@@ -1185,6 +1185,7 @@ dialog.modal .modal-card { max-height: 88vh; overflow-y: auto; }
 .roster-detail-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .7rem; }
 .procedure-responses .roster-verification-column,
 .procedure-responses .roster-sensitive-column { display: none; }
+.procedure-responses.has-identity-verification .roster-verification-column { display: table-cell; }
 .roster-body {
   padding: 1rem;
   overflow-y: auto;

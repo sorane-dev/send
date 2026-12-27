@@ -780,6 +780,7 @@ const eappGuideJa = page('電子申請スイート・文選明朝ガイド | sor
             <tr><td>B2B 高機密・取引先審査</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
           </tbody>
         </table>
+        <p>罹災証明書・入社手続き/マイナンバー収集を含む<strong>全 4 本の実務テンプレート</strong>が Web Spot（<code>/spot/</code> / <code>/app/form/</code>）で利用可能です。本人確認必須テンプレートでは、主催者設定に登録した IACA ルート証明書（DER / PEM）に基づく署名付き <code>openid4vp-v1-signed</code> JAR を発行し、申請者は W3C Digital Credentials API（OS ウォレット / マイナンバーカード mdoc）で暗号化提示できます。<code>from_id_claim</code> 項目は空欄での自動転記および手入力との照合（異体字・表記揺れは fail-closed 要人手確認）に対応しています。</p>
       </section>
       <section>
         <h2>2. 文選明朝（Bunsen Mincho）4 層フォントプロバイダー</h2>
@@ -830,6 +831,7 @@ const eappGuideEn = page('Electronic Application Suite & Bunsen Mincho | soraneS
             <tr><td>B2B High-Confidentiality Vendor Screening</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
           </tbody>
         </table>
+        <p><strong>All four production templates</strong> — including Risai Shomei and HR My Number onboarding — run end-to-end in Web Spot (<code>/spot/</code> and <code>/app/form/</code>). Identity-gated templates emit signed <code>openid4vp-v1-signed</code> JAR requests pinned to organizer-registered IACA root certificates (DER/PEM), verify W3C Digital Credentials API mdoc presentations with replay protection, and auto-transcribe or fail-closed match <code>from_id_claim</code> fields.</p>
       </section>
       <section>
         <h2>2. Bunsen Mincho 4-Tier Font Provider</h2>

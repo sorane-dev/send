@@ -44,6 +44,15 @@
       <h1 id="form-title"></h1>
       <p id="resubmission-note" class="hint" hidden>再提出用のフォームです。前回の回答は表示されません。訂正箇所以外も含めて入力し、送信先と内容を確認してください。</p>
       <div id="applicant-guidance"></div>
+      <section id="spot-identity-panel" class="spot-identity-panel" aria-label="本人確認" hidden>
+        <h2>🪪 本人確認（マイナンバーカード / OS ウォレット）</h2>
+        <p id="spot-id-basis" class="hint" hidden></p>
+        <p id="spot-id-claims" class="hint"></p>
+        <p id="spot-id-status" class="spot-id-status" role="status"></p>
+        <div class="response-actions">
+          <button class="button" id="btn-spot-verify-id" type="button">🪪 マイナンバーカード / OS ウォレットで本人確認</button>
+        </div>
+      </section>
       <div id="input-modes" class="response-actions" aria-label="申請の入力方法" hidden>
         <button class="button secondary" id="mode-chat" type="button" aria-pressed="true">チャットで入力</button>
         <button class="button secondary" id="mode-form" type="button" aria-pressed="false">フォームで入力</button>

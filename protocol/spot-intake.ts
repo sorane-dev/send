@@ -13,6 +13,8 @@ import {
 } from './delivery-envelope.js';
 import { assessAttachmentSafety, type FileSafetyAssessment } from './file-safety.js';
 import { isProcedureFieldHelp, validateProcedureGuidance, type ProcedureGuidance, type ProcedureInputHint } from './procedure-guidance.js';
+import type { Oid4vpResponsePayload } from './oid4vp-mdoc.js';
+import type { SpotIdentityVerificationSpec } from './spot-oid4vp.js';
 import {
   MAX_ROSTER_BLOB_FILE_BYTES, SAFE_ROSTER_FILE_MIMES,
   computeDedupDigests, createSignedRosterEvent, isRosterBlobFileValue, isRosterFileListValue,
@@ -330,8 +332,9 @@ export interface SpotFormV2 {
   title: string;
   receiverDid: string;
   relay: string;
-  fields: Array<RosterField & { input_help?: string; input_hint?: ProcedureInputHint }>;
+  fields: Array<RosterField & { input_help?: string; input_hint?: ProcedureInputHint; from_id_claim?: string }>;
   procedure?: { id: string; version: string; guidance?: ProcedureGuidance };
+  identityVerification?: SpotIdentityVerificationSpec;
   allowReplyChannel?: boolean;
   allowProxy?: boolean;
   allowOid4vp?: boolean;
@@ -367,6 +370,7 @@ export interface SpotResponseV2Options {
   householdId?: string;
   proxyBy?: ProxyRegistrationMeta;
   vcAttestedFields?: string[];
+  oid4vpPresentation?: Oid4vpResponsePayload;
   singleQrOnly?: boolean;
 }
 
@@ -379,14 +383,86 @@ export interface SpotRosterRowV2 {
   replyTarget?: ReplyTarget;
   householdId?: string;
   proxyBy?: ProxyRegistrationMeta;
+  oid4vpPresentation?: Oid4vpResponsePayload;
   trustLevel: RosterTrustLevel;
   vcAttestedFields: string[];
   submittedAt: number;
 }
 
+function parseIdentityVerificationSpec(raw: unknown): SpotIdentityVerificationSpec {
+  const obj = object(raw);
+  if (typeof obj.required !== 'boolean' || typeof obj.require_identity_match !== 'boolean') {
+    throw new Error('Invalid Spot v2 identityVerification flags');
+  }
+  if (!Array.isArray(obj.accepted_documents)
+    || !obj.accepted_documents.every((d) => typeof d === 'string' && d.trim().length > 0 && d.length <= 64)) {
+    throw new Error('Invalid Spot v2 identityVerification accepted_documents');
+  }
+  let statutoryBasis: { law: string; purpose: string } | undefined;
+  if (obj.statutory_basis !== undefined) {
+    const sb = object(obj.statutory_basis);
+    if (typeof sb.law !== 'string' || !sb.law.trim() || typeof sb.purpose !== 'string' || !sb.purpose.trim()) {
+      throw new Error('Invalid Spot v2 identityVerification statutory_basis');
+    }
+    statutoryBasis = { law: sb.law, purpose: sb.purpose };
+  }
+  if (!Array.isArray(obj.claims)) {
+    throw new Error('Invalid Spot v2 identityVerification claims');
+  }
+  const claims = obj.claims.map((rawClaim) => {
+    const c = object(rawClaim);
+    if (typeof c.id !== 'string' || !c.id.trim()
+      || typeof c.doctype !== 'string' || !c.doctype.trim()
+      || typeof c.namespace !== 'string' || !c.namespace.trim()
+      || typeof c.element !== 'string' || !c.element.trim()
+      || typeof c.required !== 'boolean'
+      || !Array.isArray(c.field_ids) || !c.field_ids.every((fid) => typeof fid === 'string' && fid.trim())) {
+      throw new Error('Invalid Spot v2 identityVerification claim mapping');
+    }
+    return {
+      id: c.id,
+      doctype: c.doctype,
+      namespace: c.namespace,
+      element: c.element,
+      required: c.required,
+      field_ids: [...(c.field_ids as string[])],
+    };
+  });
+  let oid4vpRequest: SpotIdentityVerificationSpec['oid4vp_request'];
+  if (obj.oid4vp_request !== undefined) {
+    const req = object(obj.oid4vp_request);
+    if (typeof req.protocol !== 'string' || !req.protocol.trim()
+      || typeof req.nonce !== 'string' || !req.nonce.trim()
+      || typeof req.client_id !== 'string' || !req.client_id.trim()
+      || typeof req.dcql_query_json !== 'string' || !req.dcql_query_json.trim()) {
+      throw new Error('Invalid Spot v2 identityVerification oid4vp_request');
+    }
+    oid4vpRequest = obj.oid4vp_request as SpotIdentityVerificationSpec['oid4vp_request'];
+  }
+  return {
+    required: obj.required,
+    accepted_documents: [...(obj.accepted_documents as SpotIdentityVerificationSpec['accepted_documents'])],
+    require_identity_match: obj.require_identity_match,
+    ...(statutoryBasis ? { statutory_basis: statutoryBasis } : {}),
+    claims,
+    ...(oid4vpRequest ? { oid4vp_request: oid4vpRequest } : {}),
+    ...(typeof obj.expected_origin === 'string' && obj.expected_origin.trim() ? { expected_origin: obj.expected_origin } : {}),
+    ...(typeof obj.query_id === 'string' && obj.query_id.trim() ? { query_id: obj.query_id } : {}),
+  };
+}
+
+function parseOid4vpPresentation(raw: unknown): Oid4vpResponsePayload {
+  const obj = object(raw);
+  if (typeof obj.protocol !== 'string' || !obj.protocol.trim()
+    || typeof obj.credential_json !== 'string' || !obj.credential_json.trim()) {
+    throw new Error('Invalid OID4VP presentation payload');
+  }
+  return { protocol: obj.protocol, credential_json: obj.credential_json };
+}
+
 function parseFormV2(raw: unknown): SpotFormV2 {
   const data = object(raw);
-  const { schema, id, rosterId, title, receiverDid, relay, fields, procedure, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
+  const { schema, id, rosterId, title, receiverDid, relay, fields, procedure, identityVerification, allowReplyChannel, allowProxy, allowOid4vp, expiresAt } = data;
   if (schema !== INVITE_V2_SCHEMA
     || typeof id !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(id)
     || typeof rosterId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(rosterId)
@@ -405,7 +481,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
   const ids = new Set<string>();
   const parseSpotField = (f: unknown, depth = 0): SpotFormV2['fields'][number] => {
     const rawField = object(f);
-    const { input_help: inputHelp, input_hint: inputHint, subfields: rawSubfields, ...rosterField } = rawField;
+    const { input_help: inputHelp, input_hint: inputHint, from_id_claim: fromIdClaim, subfields: rawSubfields, ...rosterField } = rawField;
     const parsedSubfields = Array.isArray(rawSubfields)
       ? rawSubfields.map((sf) => parseSpotField(sf, depth + 1))
       : undefined;
@@ -420,7 +496,11 @@ function parseFormV2(raw: unknown): SpotFormV2 {
       if (ids.has(validated.id)) throw new Error(`Repeated Spot v2 field: ${validated.id}`);
       ids.add(validated.id);
     }
-    if (procedure === undefined) return validated;
+    if (fromIdClaim !== undefined && (typeof fromIdClaim !== 'string' || !fromIdClaim.trim())) {
+      throw new Error(`Invalid Spot v2 from_id_claim: ${validated.id}`);
+    }
+    const idClaimProp = typeof fromIdClaim === 'string' && fromIdClaim.trim() ? { from_id_claim: fromIdClaim.trim() } : {};
+    if (procedure === undefined) return { ...validated, ...idClaimProp };
     if (inputHelp !== undefined && !isProcedureFieldHelp(inputHelp)) {
       throw new Error(`Invalid Spot v2 field help: ${validated.id}`);
     }
@@ -431,6 +511,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
       ...validated,
       ...(isProcedureFieldHelp(inputHelp) ? { input_help: inputHelp.trim() } : {}),
       ...(inputHint === 'name' || inputHint === 'tel' ? { input_hint: inputHint } : {}),
+      ...idClaimProp,
     };
   };
   const parsedFields = fields.map((f) => parseSpotField(f, 0));
@@ -445,6 +526,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     const guidance = info.guidance === undefined ? undefined : validateProcedureGuidance(info.guidance);
     procedureInfo = { id: info.id, version: info.version, ...(guidance ? { guidance } : {}) };
   }
+  const parsedIdVer = identityVerification === undefined ? undefined : parseIdentityVerificationSpec(identityVerification);
   return {
     schema,
     id,
@@ -454,6 +536,7 @@ function parseFormV2(raw: unknown): SpotFormV2 {
     relay: relayUrl.href,
     fields: parsedFields,
     ...(procedureInfo ? { procedure: procedureInfo } : {}),
+    ...(parsedIdVer ? { identityVerification: parsedIdVer } : {}),
     ...(allowReplyChannel !== undefined ? { allowReplyChannel: Boolean(allowReplyChannel) } : {}),
     ...(allowProxy !== undefined ? { allowProxy: Boolean(allowProxy) } : {}),
     ...(allowOid4vp !== undefined ? { allowOid4vp: Boolean(allowOid4vp) } : {}),
@@ -478,6 +561,7 @@ function compactFieldForWire(f: SpotFormV2['fields'][number]): Record<string, un
     ...(f.sensitivity === 'restricted' ? { sensitivity: 'restricted', allowed_roles: f.allowed_roles } : {}),
     ...(f.input_help ? { input_help: f.input_help } : {}),
     ...(f.input_hint ? { input_hint: f.input_hint } : {}),
+    ...(f.from_id_claim ? { from_id_claim: f.from_id_claim } : {}),
   };
 }
 
@@ -669,8 +753,15 @@ const MAX_V2_FILES_TOTAL_BYTES = 327_680; // 320 KiB total raw file bytes across
 const MAX_V2_BLOB_REFS_TOTAL = 32; // Maximum E2EE blob attachment references per Spot v2 submission
 const SAFE_BLOB_MIME_SET = new Set<string>(SAFE_ROSTER_FILE_MIMES);
 
-export function validateSpotResponseV2Values(fields: readonly RosterField[], values: Record<string, unknown>) {
-  const normalized = validateRosterValues(fields, values);
+export function validateSpotResponseV2Values(
+  fields: readonly RosterField[],
+  values: Record<string, unknown>,
+  options: { deferIdClaimFields?: boolean } = {},
+) {
+  const effectiveFields = options.deferIdClaimFields
+    ? fields.map((f) => ((f as { from_id_claim?: string }).from_id_claim ? { ...f, required: false } : f))
+    : fields;
+  const normalized = validateRosterValues(effectiveFields, values);
   const nonFileGeneral: Record<string, RosterFieldValue> = {};
   let totalInlineFileBytes = 0;
   let totalBlobRefs = 0;
@@ -821,7 +912,18 @@ export async function prepareSpotResponseV2(
   if (manifest.subject_did !== form.receiverDid) {
     throw new Error('Spot v2 manifest does not match the form');
   }
-  const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values);
+  const oid4vpPresentation = options.oid4vpPresentation !== undefined
+    ? parseOid4vpPresentation(options.oid4vpPresentation)
+    : undefined;
+  if (form.identityVerification?.required && form.identityVerification.oid4vp_request && !oid4vpPresentation) {
+    throw new Error('OID4VP identity verification presentation is required for this Spot v2 form');
+  }
+  if (oid4vpPresentation && form.allowOid4vp === false) {
+    throw new Error('OID4VP attestation is not enabled for this Spot v2 form');
+  }
+  const { general, restrictedByRoleGroup } = validateSpotResponseV2Values(form.fields, values, {
+    deferIdClaimFields: Boolean(oid4vpPresentation),
+  });
   if (options.correctionRequestId !== undefined && (!form.procedure || !isCorrectionRequestId(options.correctionRequestId))) {
     throw new Error('Invalid correction request reference');
   }
@@ -869,6 +971,7 @@ export async function prepareSpotResponseV2(
       ...(options.replyTarget ? { reply_target: options.replyTarget } : {}),
       ...(options.householdId ? { household_id: options.householdId } : {}),
       ...(options.proxyBy ? { proxy_by: options.proxyBy } : {}),
+      ...(oid4vpPresentation ? { oid4vp_presentation: oid4vpPresentation } : {}),
       ...(options.vcAttestedFields?.length ? { vc_attested_fields: [...new Set(options.vcAttestedFields)] } : {}),
     },
   });
@@ -917,8 +1020,16 @@ export function readSpotRosterRowV2(
     || (relayId !== undefined && opened.envelopeId !== relayId)) {
     throw new Error('Spot v2 response does not match this form');
   }
+  const oid4vpPresentation = payload.oid4vp_presentation !== undefined
+    ? parseOid4vpPresentation(payload.oid4vp_presentation)
+    : undefined;
+  if (form.identityVerification?.required && form.identityVerification.oid4vp_request && !oid4vpPresentation) {
+    throw new Error('Spot v2 response missing required OID4VP identity presentation');
+  }
   const generalRaw = object(payload.general_values);
-  const generalFields = form.fields.filter((f) => f.sensitivity === 'general');
+  const generalFields = form.fields
+    .filter((f) => f.sensitivity === 'general')
+    .map((f) => (oid4vpPresentation && f.from_id_claim ? { ...f, required: false } : f));
   const { general } = validateRosterValues(generalFields, generalRaw);
 
   const restrictedEnvelopes: Record<string, string> = {};
@@ -939,6 +1050,7 @@ export function readSpotRosterRowV2(
     replyTarget: payload.reply_target as ReplyTarget | undefined,
     householdId: typeof payload.household_id === 'string' ? payload.household_id : undefined,
     proxyBy: payload.proxy_by as ProxyRegistrationMeta | undefined,
+    ...(oid4vpPresentation ? { oid4vpPresentation } : {}),
     // The envelope authenticates its sender. Applicant-provided field hints are not VC proof.
     trustLevel: 'self_asserted',
     vcAttestedFields: [],

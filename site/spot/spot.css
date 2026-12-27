@@ -30,6 +30,32 @@ textarea { resize: vertical; }
   background: #ffedd5;
   border-radius: .3rem;
 }
+.id-claim-badge {
+  display: inline-block;
+  margin-left: .4rem;
+  padding: .1rem .45rem;
+  font-size: .78rem;
+  font-weight: 600;
+  color: #0c4a6e;
+  background: #e0f2fe;
+  border-radius: .3rem;
+}
+.spot-identity-panel {
+  margin-block: 1rem;
+  padding: .9rem 1rem;
+  border: 1px solid #93c5fd;
+  border-radius: .5rem;
+  background: #eff6ff;
+}
+.spot-identity-panel h2 {
+  margin: 0 0 .45rem;
+  font-size: 1.05rem;
+}
+.spot-identity-panel .spot-id-status {
+  margin-block: .5rem;
+  font-weight: 600;
+  color: #1e3a8a;
+}
 .spot-options { margin-block: 1.25rem; padding: .75rem; border: 1px solid #cbd5e1; border-radius: .4rem; background: #f8fafc; }
 .spot-options summary { cursor: pointer; font-weight: 650; }
 button, a.button { margin: .4rem .4rem .35rem 0; font-family: inherit; font-size: inherit; }

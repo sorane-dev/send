@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'sorane-send-app-';
-const CACHE_NAME = `${CACHE_PREFIX}v36`;
+const CACHE_NAME = `${CACHE_PREFIX}v37`;
 const ASSETS = [
   './',
   './index.html',
@@ -73,6 +73,7 @@ const ASSETS = [
   './protocol/sdjwt-issuer.js',
   './protocol/social-graph.js',
   './protocol/spot-intake.js',
+  './protocol/spot-oid4vp.js',
   './protocol/online-form.js',
   './protocol/online-form-link.js',
   './protocol/vendor/fn-dsa.mjs',

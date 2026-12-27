@@ -805,6 +805,7 @@ export function compileProcedureTemplate(
     relayUrl: string;
     rosterId?: string;
     statusListUrl?: string;
+    includeIdentityVerification?: boolean;
   },
 ): CompiledProcedureArtifacts {
   const now = Date.now();
@@ -920,7 +921,9 @@ export function compileProcedureTemplate(
     ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
     ...(f.input_help ? { input_help: f.input_help } : {}),
     ...(f.input_hint ? { input_hint: f.input_hint } : {}),
+    ...(options.includeIdentityVerification && f.from_id_claim ? { from_id_claim: f.from_id_claim } : {}),
   });
+  const idVer = template.identity_verification;
   const spotFormV2: Omit<SpotFormV2, 'schema' | 'receiverDid'> = {
     id: template.id.length <= 57 ? `${template.id}-intake` : template.id,
     rosterId,
@@ -934,7 +937,23 @@ export function compileProcedureTemplate(
     fields: template.intake_fields.map(toSpotField),
     allowReplyChannel: true,
     allowProxy: true,
-    allowOid4vp: Boolean(template.identity_verification?.required),
+    allowOid4vp: Boolean(idVer?.required),
+    ...(options.includeIdentityVerification && idVer ? {
+      identityVerification: {
+        required: Boolean(idVer.required),
+        accepted_documents: [...idVer.accepted_documents],
+        require_identity_match: Boolean(idVer.require_identity_match),
+        ...(idVer.statutory_basis ? { statutory_basis: { ...idVer.statutory_basis } } : {}),
+        claims: idVer.claims.map((c) => ({
+          id: c.id,
+          doctype: c.doctype,
+          namespace: c.namespace,
+          element: c.element,
+          required: Boolean(c.required),
+          field_ids: template.intake_fields.filter((f) => f.from_id_claim === c.id).map((f) => f.id),
+        })),
+      },
+    } : {}),
   };
 
   // Mechanically generate ISO mdoc schema
