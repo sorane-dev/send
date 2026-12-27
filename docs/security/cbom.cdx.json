@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:5448217f-9a83-5c76-a711-b0ced486e937",
+  "serialNumber": "urn:uuid:7bc0cdae-09c1-5657-84b3-6b50f379b823",
   "version": 1,
   "metadata": {
     "lifecycles": [
@@ -6004,6 +6004,9 @@
           },
           {
             "location": "protocol/status-list.ts"
+          },
+          {
+            "location": "protocol/mynumber-compliance.ts"
           },
           {
             "location": "protocol/spot-intake.ts"
