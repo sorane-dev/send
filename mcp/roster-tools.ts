@@ -11,7 +11,10 @@ import {
   type ApprovalAttestation,
   type DelegationScope,
 } from '../protocol/agent-delegation.js';
+import { evaluateVendorReviewExpiry } from '../protocol/b2b-vendor-screening.js';
+import { EAPP_DOMAIN_CATALOG } from '../protocol/eapp-suite.js';
 import { extractMdocClaimsFromRosterEntry } from '../protocol/mdoc-issuer.js';
+import { evaluateEntryRetention } from '../protocol/mynumber-compliance.js';
 import { SD_JWT_VC_CONTENT_TYPE } from '../protocol/sdjwt-issuer.js';
 import {
   createAttendeeRosterTemplate,
@@ -207,6 +210,32 @@ export const ROSTER_MCP_TOOLS: RosterMcpToolDef[] = [
       properties: {
         draft_id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
         approval_attestation: { type: 'object' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'roster_eapp_catalog',
+    description: 'Return the canonical catalog of production electronic application templates across Municipal BCP, Enterprise HR / My Number, and B2B Vendor Screening domains (strictly PII-free).',
+    requiredScope: 'roster:read_summary',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'roster_check_lifecycle',
+    description: 'Evaluate PII-free statutory retention deadlines (enterprise_hr) or annual vendor review expiry (b2b_procurement) for a stored roster.',
+    requiredScope: 'roster:read_summary',
+    inputSchema: {
+      type: 'object',
+      required: ['roster_id', 'domain', 'as_of_date'],
+      properties: {
+        roster_id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,64}$' },
+        domain: { type: 'string', enum: ['enterprise_hr', 'b2b_procurement'] },
+        as_of_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+        warning_days: { type: 'integer', minimum: 1, maximum: 365 },
       },
       additionalProperties: false,
     },
@@ -459,6 +488,37 @@ export async function handleRosterToolCall(
       kind: draft.kind,
       roster_id: draft.roster_id,
     });
+  }
+
+  if (toolName === 'roster_eapp_catalog') {
+    await ctx.appendAudit('roster_eapp_catalog', 'ok', `Returned ${EAPP_DOMAIN_CATALOG.length} e-application domain templates`);
+    return jsonToolResponse({ domains: [...EAPP_DOMAIN_CATALOG] });
+  }
+
+  if (toolName === 'roster_check_lifecycle') {
+    const rosterId = assertSafeId(String(args.roster_id ?? ''), 'roster_id');
+    const domain = String(args.domain ?? '');
+    const asOfDate = String(args.as_of_date ?? '');
+    if (domain !== 'enterprise_hr' && domain !== 'b2b_procurement') {
+      return jsonToolResponse({ error: 'unsupported_lifecycle_domain', domain }, true);
+    }
+    const stored = loadProfileRoster(ctx.baseDir, ctx.profileName, rosterId);
+    const entries = materializeRosterEntries(stored.roster, stored.events);
+    try {
+      const report = domain === 'enterprise_hr'
+        ? evaluateEntryRetention(entries, { asOfDate })
+        : evaluateVendorReviewExpiry(entries, {
+            asOfDate,
+            warningDays: typeof args.warning_days === 'number' ? args.warning_days : 30,
+          });
+      await ctx.appendAudit('roster_check_lifecycle', 'ok', `Checked ${domain} lifecycle for ${rosterId} as of ${asOfDate}`);
+      return jsonToolResponse({ roster_id: rosterId, domain, ...report });
+    } catch (err) {
+      return jsonToolResponse({
+        error: 'lifecycle_check_failed',
+        message: err instanceof Error ? err.message : String(err),
+      }, true);
+    }
   }
 
   return jsonToolResponse({ error: `Unknown roster tool: ${toolName}` }, true);
