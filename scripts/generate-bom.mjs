@@ -454,6 +454,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/mdoc-issuer.ts' },
           { location: 'protocol/sdjwt-issuer.ts' },
           { location: 'protocol/status-list.ts' },
+          { location: 'protocol/mynumber-compliance.ts' },
           { location: 'protocol/spot-intake.ts' },
           { location: 'protocol/social-graph.ts' },
           { location: 'protocol/agent-delegation.ts' },
