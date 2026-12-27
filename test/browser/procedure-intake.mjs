@@ -18,7 +18,7 @@ const dist = new URL('../../dist/', import.meta.url);
 const sample = new URL('../../docs/templates/site-entry.procedure.md', import.meta.url);
 const types = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm', '.woff2': 'font/woff2',
 };
 
 async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormReadFault } = {}) {
@@ -1367,6 +1367,139 @@ test('Govbot shows local summary chunks above sources and discards interrupted t
         ? '要約を生成できませんでした。下の参照元で回答をご確認ください。' : '転入先で申請してください。[1]');
       assert.match(await page.locator('.ai-ref-body').last().textContent(), /転入先の市区町村/);
     }
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('B2B vendor screening enforces multi-role external key isolation and renders dynamic visible_when fields in Spot', { timeout: 90_000 }, async (t) => {
+  const { browser, enroll, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('調達 窓口');
+    await owner.locator('#btn-mode-roster').click();
+    await prepareEvent(owner, '取引先審査・反社/コンプラ申告（B2B高機密版）', 'E2E 取引先審査');
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#btn-event-publish').click();
+
+    // Without compliance_officer / finance_officer keys, publishing MUST fail listing both missing roles
+    await owner.locator('#roster-share-status').getByText(/compliance_officer/).waitFor();
+    const statusText = await owner.locator('#roster-share-status').textContent();
+    assert.match(statusText, /compliance_officer/);
+    assert.match(statusText, /finance_officer/);
+
+    // Navigate from share panel -> responses -> settings to configure external role keys
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-settings-panel').click();
+
+    // Generate two distinct X-Wing public JWKs inside browser context and configure them in 詳細設定
+    const roleKeysJson = await owner.evaluate(async () => {
+      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const comp = await generateEncryptionKeyPair('#comp_e2e', 'X-Wing');
+      const fin = await generateEncryptionKeyPair('#fin_e2e', 'X-Wing');
+      return JSON.stringify({
+        compliance_officer: comp.publicJwk,
+        finance_officer: fin.publicJwk,
+      });
+    });
+
+    await owner.locator('#roster-settings details.roster-tools summary').click();
+    await owner.locator('#roster-external-role-keys-json').fill(roleKeysJson);
+    await owner.locator('#btn-roster-save-bcp-keys').click();
+    await owner.waitForFunction(() =>
+      document.querySelector('#roster-bcp-keys-status')?.textContent?.includes('compliance_officer'),
+    );
+    const bcpStatus = await owner.locator('#roster-bcp-keys-status').textContent();
+    assert.match(bcpStatus, /compliance_officer/);
+    assert.match(bcpStatus, /finance_officer/);
+
+    // Return to share panel and retry publishing now that all required external role keys are isolated & configured
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-share-panel').click();
+    await owner.locator('#btn-roster-gen-qr').click();
+    const inviteLink = owner.locator('#link-roster-spot-open');
+    await inviteLink.waitFor();
+    const inviteUrl = await inviteLink.getAttribute('href');
+    assert.ok(inviteUrl);
+
+    // Open Spot form in applicant tab and verify dynamic visible_when toggling
+    const spot = await openForm(owner, inviteUrl);
+    await spot.locator('#answer-invoice_registered').waitFor();
+    const invRow = spot.locator('[data-field-id="invoice_registration_number"]');
+    assert.equal(await invRow.isVisible(), false);
+    await spot.locator('#answer-invoice_registered').selectOption('適格請求書発行事業者（登録済）');
+    assert.equal(await invRow.isVisible(), true);
+    await spot.locator('#answer-invoice_registered').selectOption('免税事業者・未登録');
+    assert.equal(await invRow.isVisible(), false);
+
+    const subRow = spot.locator('div[data-field-id="subcontractors"]');
+    assert.equal(await subRow.isVisible(), false);
+    await spot.locator('#answer-subcontract_planned').selectOption('あり（再委託先あり）');
+    assert.equal(await subRow.isVisible(), true);
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local WOFF2 safely under strict CSP', { timeout: 60_000 }, async (t) => {
+  const { browser, enroll, pageErrors } = await procedureBrowser(t);
+  try {
+    const page = await enroll('審査 担当');
+    const previewState = await page.evaluate(async () => {
+      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
+      const { extractDocumentFontCoverage, createBunsenFontProvider, injectFontCssIntoSandboxedHtml } =
+        await import('./protocol/bunsen-font.js');
+      const sampleHtml = buildSandboxedPreviewDocument(
+        '<p>申請者: 葛\u{E0102}飾 太郎 / 辻\u{E0103} 花子 / 𠮷田 髙橋 﨑山</p>',
+        { title: 'IVS確認サンプル' },
+      );
+      const coverage = extractDocumentFontCoverage(sampleHtml, { isHtml: true });
+      const provider = createBunsenFontProvider();
+      const sysResolved = await provider.resolveCssForHtml(sampleHtml);
+      const sysDoc = injectFontCssIntoSandboxedHtml(sampleHtml, sysResolved.css, sysResolved.usesDataFont);
+      return {
+        ivsTotal: coverage.ivs_analysis.total_occurrences,
+        sequences: coverage.unique_variation_sequences,
+        sysDoc,
+      };
+    });
+
+    assert.ok(previewState.ivsTotal >= 3);
+    assert.ok(previewState.sequences.includes('845B-E0102'));
+    assert.ok(previewState.sequences.includes('8FBB-E0103'));
+    assert.match(previewState.sysDoc, /data-bunsen-font="true"/);
+    assert.match(previewState.sysDoc, /font-src 'none'/);
+
+    // Exercise real modal UI controls: toggle button & local .woff2 file upload via setInputFiles
+    await page.locator('#modal-attachment-preview').evaluate((modal, doc) => {
+      document.querySelector('#preview-mode-bar').hidden = false;
+      document.querySelector('#preview-sandbox-frame').srcdoc = doc;
+      modal.showModal();
+    }, previewState.sysDoc);
+    await page.locator('#btn-preview-toggle-bunsen').waitFor();
+    await page.locator('#btn-preview-toggle-bunsen').click();
+    await page.locator('#preview-font-file').setInputFiles({
+      name: 'bunsen-subset.woff2',
+      mimeType: 'font/woff2',
+      buffer: Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00]),
+    });
+
+    const injectedCheck = await page.evaluate(async () => {
+      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
+      const { createBunsenFontProvider, injectFontCssIntoSandboxedHtml } = await import('./protocol/bunsen-font.js');
+      const html = buildSandboxedPreviewDocument('<p>葛\u{E0102}飾区</p>', { title: 'LocalFont' });
+      const p = createBunsenFontProvider();
+      p.setLocalFontBytes(new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01]), 'bunsen-subset.woff2');
+      const res = await p.resolveCssForHtml(html);
+      return injectFontCssIntoSandboxedHtml(html, res.css, res.usesDataFont);
+    });
+    assert.match(injectedCheck, /data:font\/woff2;base64,/);
+    assert.match(injectedCheck, /font-src data:/);
+    assert.match(injectedCheck, /script-src 'none'/);
+    assert.match(injectedCheck, /connect-src 'none'/);
+
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser.close();

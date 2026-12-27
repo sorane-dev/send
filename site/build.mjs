@@ -50,6 +50,8 @@ const llms = `# soraneSend
 - [開発者ガイド](${siteOrigin}/ja/developers/): 合成文書で送受信と受領確認を試す。
 - [Runnable JavaScript example](${quickstartSource})
 - [Send COSE A2A extension](${siteOrigin}/developers/spec/send-cose-a2a-v1.md): encrypted synthetic employment intake.
+- [Electronic Application Suite](${siteOrigin}/developers/e-application/): municipal BCP, HR/My Number, B2B vendor screening, and Bunsen Mincho IVS font rendering.
+- [電子申請スイートガイド](${siteOrigin}/ja/developers/e-application/): 自治体災害BCP・企業人事/マイナンバー・B2B取引先審査と文選明朝プレビュー。
 - [Agent delegation and MCP](${repository}/blob/main/docs/design/agent-delegation-and-mcp.md): set up a scoped agent.
 `;
 const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -60,7 +62,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   const nav = (path, label) => `<a href="${route(path)}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
   const ja = locale === 'ja';
   if (ja) {
-    content = content.replace(/href="(\/(?:|developers\/|developers\/phase4\/|developers\/reference\/|android\/privacy\/|legal\/terms\/|legal\/privacy\/|legal\/abuse\/))"/g,
+    content = content.replace(/href="(\/(?:|developers\/|developers\/phase4\/|developers\/e-application\/|developers\/reference\/|android\/privacy\/|legal\/terms\/|legal\/privacy\/|legal\/abuse\/))"/g,
       (_, path) => `href="${route(path)}"`);
   }
   return `<!doctype html>
@@ -140,6 +142,7 @@ function landing(locale, copy) {
       <p>${copy.integration}</p>
       <ul class="doc-links">
         <li><a href="/developers/phase4/">${copy.integrationGuide}</a></li>
+        <li><a href="/developers/e-application/">${locale === 'ja' ? '電子申請スイート・文選明朝ガイド' : 'E-Application Suite &amp; Bunsen Mincho'}</a></li>
         <li><a href="/developers/reference/">${copy.api}</a></li>
         <li><a href="${design('distributed-document-delivery')}">${copy.protocol}</a></li>
         <li><a href="${design('ai-assistant-and-byoai')}">${copy.ai}</a></li>
@@ -758,11 +761,101 @@ const securityTxt = [
   '',
 ].join('\n');
 
+const eappGuideJa = page('電子申請スイート・文選明朝ガイド | soraneSend', '自治体災害BCP・企業人事/マイナンバー・B2B高機密取引先審査の3領域電子申請と、文選明朝（Bunsen Mincho）によるIVS/外字統一表示。', `
+  <main id="main" class="shell">
+    <header class="doc-head">
+      <h1>電子申請スイート &amp; 文選明朝（Bunsen Mincho）ガイド</h1>
+      <p>soraneSend は、役割分離暗号化（E2EE）・大容量 Claim Check Blob・Token Status List 失効連携・改ざん検知可能な <code>COSE_Sign1</code> ハッシュチェーン監査ログを共通基盤に、3 領域の実務テンプレートと文選明朝（<code>soraneXml</code> 互換）による IVS / 行政事務標準文字の統一表示を提供します。</p>
+    </header>
+    <div class="doc">
+      ${evaluationNotice}
+      <section>
+        <h2>1. 対応 3 領域・4 本の実務テンプレート</h2>
+        <table>
+          <thead><tr><th>領域</th><th>テンプレート</th><th>外部担当ロール</th><th>発行 VC</th><th>運用 CLI</th></tr></thead>
+          <tbody>
+            <tr><td>自治体・災害 BCP（避難所）</td><td><code>shelter-evacuee-bcp.procedure.md</code></td><td><code>medical_officer</code></td><td><code>shelter-evacuee-pass-v1</code></td><td><code>scripts/municipal-audit-export.mjs</code></td></tr>
+            <tr><td>自治体・災害 BCP（罹災証明）</td><td><code>risai-shomei-field.procedure.md</code></td><td><code>damage_inspector</code></td><td><code>risai-certificate-v1</code></td><td><code>scripts/risai-reconcile.mjs</code></td></tr>
+            <tr><td>企業人事・マイナンバー収集</td><td><code>hr-mynumber-onboarding.procedure.md</code></td><td><code>my_number_officer</code>, <code>payroll_officer</code></td><td><code>hr-employee-id-v1</code></td><td><code>scripts/hr-mynumber-ops.mjs</code></td></tr>
+            <tr><td>B2B 高機密・取引先審査</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section>
+        <h2>2. 文選明朝（Bunsen Mincho）4 層フォントプロバイダー</h2>
+        <p><code>protocol/bunsen-font.ts</code> は <code>sorane-dev/xml</code> と同一設計の文書全体統一フォント適用を提供します。外字・IVS（<code>葛󠄂</code> / <code>辻󠄃</code> / <code>𠮷</code> / <code>髙</code> / <code>﨑</code>）部分だけ別フォントが混ざることを防ぎ、サンドボックスプレビュー（<code>script-src 'none'</code> / <code>connect-src 'none'</code> 維持）内で安全に表示します。</p>
+        <ol class="steps">
+          <li><strong>ローカル読込 / 埋込</strong>: プレビューモーダルの「フォント読込 (.woff2/.ttf)」から完全オフライン適用（LGWAN 環境対応）。</li>
+          <li><strong>動的サブセットプロキシ</strong>: 同一オリジン <code>POST /api/font-subset</code> へソート済みコードポイント・IVS 集合のみ送信し、文書全体に WOFF2 を適用。</li>
+          <li><strong>静的 WOFF2 チャンクバンドル</strong>: <code>unicode-range</code> + SHA-384 SRI 検証付きチャンクをオンデマンド取得。</li>
+          <li><strong>OS ローカルフォールバック</strong>: 端末に導入済みの <code>Bunsen Mincho</code> / <code>文選明朝</code> / <code>IPAmjMincho</code> を優先利用。</li>
+        </ol>
+      </section>
+      <section>
+        <h2>3. 統合検証・設計書リンク</h2>
+        <pre><code># 全テンプレートのパース・コンパイル・VC 漏えい・Spot v2 項目数上限を一括検査
+node scripts/eapp-verify.mjs --mode catalog
+
+# Domain 1 / 2 / 3 いずれかの監査チェーン JSON を独立検証
+node scripts/eapp-verify.mjs --mode verify-audit --verify audit.json --signer-did "did:jwk:..."
+
+# Manifest 署名・ペアワイズ鍵分離・テンプレート必須ロール充足性を検証
+node scripts/eapp-verify.mjs --mode check-manifest --manifest manifest.json --template docs/templates/b2b-vendor-screening.procedure.md</code></pre>
+        <ul class="doc-links">
+          <li><a href="${repository}/blob/main/docs/design/electronic-application-suite-ja.md">電子申請スイート統合アーキテクチャ設計書</a></li>
+          <li><a href="${repository}/blob/main/docs/design/enterprise-hr-mynumber-ja.md">企業人事・マイナンバー収集設計書</a></li>
+          <li><a href="${repository}/blob/main/docs/design/b2b-vendor-screening-ja.md">B2B 取引先審査・職務分掌設計書</a></li>
+          <li><a href="${repository}/blob/main/docs/manual/user-manual-ja.md">利用者・現場運用者マニュアル</a></li>
+        </ul>
+      </section>
+    </div>
+  </main>`, '/developers/e-application/', 'ja');
+
+const eappGuideEn = page('Electronic Application Suite & Bunsen Mincho | soraneSend', 'Role-isolated E2EE electronic applications across Municipal BCP, Enterprise HR/My Number, and B2B Vendor Screening, with unified Bunsen Mincho IVS font rendering.', `
+  <main id="main" class="shell">
+    <header class="doc-head">
+      <h1>Electronic Application Suite &amp; Bunsen Mincho</h1>
+      <p>Built on role-isolated E2EE envelopes, encrypted Claim Check blobs, Token Status List revocation, and tamper-evident <code>COSE_Sign1</code> hash-chained audit logs, soraneSend provides three production electronic application domains alongside unified full-document Bunsen Mincho (文選明朝) IVS/MJ+ font rendering compatible with <code>sorane-dev/xml</code>.</p>
+    </header>
+    <div class="doc">
+      ${noticeEn}
+      <section>
+        <h2>1. Production Domains &amp; Templates</h2>
+        <table>
+          <thead><tr><th>Domain</th><th>Template</th><th>External Role Keys</th><th>VC Template</th><th>Offline CLI</th></tr></thead>
+          <tbody>
+            <tr><td>Municipal Disaster BCP (Shelter)</td><td><code>shelter-evacuee-bcp.procedure.md</code></td><td><code>medical_officer</code></td><td><code>shelter-evacuee-pass-v1</code></td><td><code>scripts/municipal-audit-export.mjs</code></td></tr>
+            <tr><td>Municipal Disaster BCP (Damage Cert)</td><td><code>risai-shomei-field.procedure.md</code></td><td><code>damage_inspector</code></td><td><code>risai-certificate-v1</code></td><td><code>scripts/risai-reconcile.mjs</code></td></tr>
+            <tr><td>Enterprise HR &amp; My Number</td><td><code>hr-mynumber-onboarding.procedure.md</code></td><td><code>my_number_officer</code>, <code>payroll_officer</code></td><td><code>hr-employee-id-v1</code></td><td><code>scripts/hr-mynumber-ops.mjs</code></td></tr>
+            <tr><td>B2B High-Confidentiality Vendor Screening</td><td><code>b2b-vendor-screening.procedure.md</code></td><td><code>compliance_officer</code>, <code>finance_officer</code></td><td><code>b2b-qualified-vendor-v1</code></td><td><code>scripts/b2b-vendor-ops.mjs</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+      <section>
+        <h2>2. Bunsen Mincho 4-Tier Font Provider</h2>
+        <p><code>protocol/bunsen-font.ts</code> extracts full-document codepoints and IVS/SVS/CJK Extension sequences and applies a single font family across the entire sandboxed preview (preserving <code>script-src 'none'</code> and <code>connect-src 'none'</code>):</p>
+        <ol class="steps">
+          <li><strong>Local / Embedded Font</strong>: Load <code>.woff2</code> / <code>.ttf</code> / <code>.otf</code> directly in the browser for air-gapped offline rendering.</li>
+          <li><strong>Dynamic Subset Proxy</strong>: Same-origin <code>POST /api/font-subset</code> accepting sorted codepoints &amp; IVS sequences only.</li>
+          <li><strong>Static WOFF2 Chunk Bundle</strong>: On-demand chunks verified with SHA-384 Subresource Integrity.</li>
+          <li><strong>System Local Fallback</strong>: Prefers OS-installed <code>Bunsen Mincho</code> / <code>文選明朝</code> / <code>IPAmjMincho</code>.</li>
+        </ol>
+      </section>
+      <section>
+        <h2>3. Unified Verification CLI</h2>
+        <pre><code>node scripts/eapp-verify.mjs --mode catalog
+node scripts/eapp-verify.mjs --mode verify-audit --verify audit.json --signer-did "did:jwk:..."
+node scripts/eapp-verify.mjs --mode check-manifest --manifest manifest.json --template docs/templates/b2b-vendor-screening.procedure.md</code></pre>
+      </section>
+    </div>
+  </main>`, '/developers/e-application/', 'en');
+
 await Promise.all([
   ...Object.entries({
     'index.html': homeEn,
     'developers/index.html': guideEn,
     'developers/phase4/index.html': phase4En,
+    'developers/e-application/index.html': eappGuideEn,
     'developers/reference/index.html': referenceEn,
     '404.html': notFoundEn,
     [apiCatalogPath.slice(1)]: JSON.stringify(apiCatalog, null, 2) + '\n',
@@ -771,7 +864,7 @@ await Promise.all([
     'llms.txt': llms,
     'sitemap.xml': '<?xml version="1.0" encoding="UTF-8"?>\n'
       + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-      + ['/', '/developers/', '/developers/phase4/', '/developers/reference/', '/legal/terms/', '/legal/privacy/', '/legal/abuse/'].flatMap(
+      + ['/', '/developers/', '/developers/phase4/', '/developers/e-application/', '/developers/reference/', '/legal/terms/', '/legal/privacy/', '/legal/abuse/'].flatMap(
         (route) => [route, '/ja' + route].map((pagePath) => `  <url><loc>${siteOrigin}${pagePath}</loc></url>\n`),
       ).join('') + '</urlset>\n',
     'android/privacy/index.html': androidPrivacyEn,
@@ -781,6 +874,7 @@ await Promise.all([
     'ja/index.html': home,
     'ja/developers/index.html': guide,
     'ja/developers/phase4/index.html': phase4Guide,
+    'ja/developers/e-application/index.html': eappGuideJa,
     'ja/developers/reference/index.html': reference,
     'ja/android/privacy/index.html': androidPrivacy,
     'ja/legal/terms/index.html': legalTerms,
@@ -809,7 +903,7 @@ await Promise.all([
       '/assets/*\n' +
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
-      "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self' data:; connect-src 'self' https: wss:; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/spot/*\n' +
       `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${siteOrigin}; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n`,
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),

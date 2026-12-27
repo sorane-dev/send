@@ -10,7 +10,10 @@
   --bubble-in: #27292e;
   --ok: #34d399;
   --danger: #f87171;
+  --font-official-serif: "Bunsen Mincho", "文選明朝", "IPAmjMincho", "Hiragino Mincho ProN", "Yu Mincho", serif;
 }
+
+.bunsen-official-text { font-family: var(--font-official-serif); }
 
 * { box-sizing: border-box; }
 

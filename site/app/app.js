@@ -44,6 +44,11 @@ import {
   previewMarkdownAttachment,
 } from './protocol/attachment-preview.js';
 import {
+  createBunsenFontProvider,
+  extractDocumentFontCoverage,
+  injectFontCssIntoSandboxedHtml,
+} from './protocol/bunsen-font.js';
+import {
   assessAttachmentSafety,
   sanitizeAttachmentFilename,
 } from './protocol/file-safety.js';
@@ -1762,9 +1767,52 @@ async function readAttachmentBytes(attachment) {
   return Uint8Array.from(atob(attachment.inline.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
 }
 
+const bunsenFontProvider = createBunsenFontProvider();
+let previewBunsenEnabled = false;
+let activePreviewHtmlMode = 'doc';
+
+async function renderActivePreviewFrame() {
+  const frame = $('preview-sandbox-frame');
+  const fontBadge = $('preview-font-badge');
+  const bunsenBtn = $('btn-preview-toggle-bunsen');
+  if (!activePreviewResult || !frame) return;
+  const baseHtml = activePreviewHtmlMode === 'form' && activePreviewResult.formHtml
+    ? activePreviewResult.formHtml
+    : activePreviewResult.sandboxHtml;
+  const coverage = extractDocumentFontCoverage(baseHtml, { isHtml: true });
+  const ivsCount = coverage.ivs_analysis.total_occurrences;
+  if (bunsenBtn) {
+    bunsenBtn.classList.toggle('primary', previewBunsenEnabled);
+  }
+  if (previewBunsenEnabled) {
+    const resolved = await bunsenFontProvider.resolveCssForHtml(baseHtml);
+    frame.srcdoc = injectFontCssIntoSandboxedHtml(baseHtml, resolved.css, resolved.usesDataFont);
+    if (fontBadge) {
+      fontBadge.hidden = false;
+      const modeLabel = resolved.mode === 'local-file'
+        ? 'ローカル読込'
+        : resolved.mode === 'embedded'
+          ? '埋込'
+          : resolved.mode === 'dynamic-subset-proxy'
+            ? '動的サブセット'
+            : resolved.mode === 'static-woff2-bundle'
+              ? '静的チャンク'
+              : 'システム';
+      fontBadge.textContent = `文選明朝 (${modeLabel}) · IVS/外字 ${ivsCount} 件`;
+    }
+    return;
+  }
+  frame.srcdoc = baseHtml;
+  if (fontBadge) {
+    fontBadge.hidden = ivsCount === 0;
+    fontBadge.textContent = ivsCount > 0 ? `IVS/外字 ${ivsCount} 件（文選明朝推奨）` : '';
+  }
+}
+
 function showPreviewResult(result, source = null) {
   activePreviewResult = result;
   activePreviewSource = source;
+  activePreviewHtmlMode = 'doc';
   const modal = $('modal-attachment-preview');
   const titleEl = $('modal-preview-title');
   const statusEl = $('preview-status');
@@ -1835,7 +1883,11 @@ function showPreviewResult(result, source = null) {
     );
     disarmBtn.hidden = !canDisarm;
   }
-  if (frame) frame.srcdoc = result.sandboxHtml;
+  if (frame) {
+    void renderActivePreviewFrame().catch((err) => {
+      toast(err instanceof Error ? err.message : 'フォント適用に失敗しました', 'err');
+    });
+  }
   if (modal && !modal.open) modal.showModal();
 }
 
@@ -4937,12 +4989,17 @@ function initAiAndWalletModes() {
     showPreviewResult(await previewMarkdownAttachment(md, `sorane-receipt-${shortId}.md`));
   });
   $('btn-preview-mode-doc')?.addEventListener('click', () => {
-    const frame = $('preview-sandbox-frame');
-    if (frame && activePreviewResult) frame.srcdoc = activePreviewResult.sandboxHtml;
+    activePreviewHtmlMode = 'doc';
+    void renderActivePreviewFrame().catch((err) => {
+      toast(err instanceof Error ? err.message : 'フォント適用に失敗しました', 'err');
+    });
   });
   $('btn-preview-mode-form')?.addEventListener('click', () => {
-    const frame = $('preview-sandbox-frame');
-    if (frame && activePreviewResult?.formHtml) frame.srcdoc = activePreviewResult.formHtml;
+    if (!activePreviewResult?.formHtml) return;
+    activePreviewHtmlMode = 'form';
+    void renderActivePreviewFrame().catch((err) => {
+      toast(err instanceof Error ? err.message : 'フォント適用に失敗しました', 'err');
+    });
   });
   $('btn-preview-mode-json')?.addEventListener('click', () => {
     const frame = $('preview-sandbox-frame');
@@ -4952,10 +5009,39 @@ function initAiAndWalletModes() {
       });
     }
   });
-  $('btn-preview-save-printable')?.addEventListener('click', () => {
+  $('btn-preview-toggle-bunsen')?.addEventListener('click', () => {
+    previewBunsenEnabled = !previewBunsenEnabled;
+    void renderActivePreviewFrame().catch((err) => {
+      toast(err instanceof Error ? err.message : '文選明朝モードの切替に失敗しました', 'err');
+    });
+  });
+  $('btn-preview-load-font')?.addEventListener('click', () => {
+    $('preview-font-file')?.click();
+  });
+  $('preview-font-file')?.addEventListener('change', async (event) => {
+    const file = event.target?.files?.[0];
+    if (!file) return;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      bunsenFontProvider.setLocalFontBytes(buf, file.name);
+      previewBunsenEnabled = true;
+      await renderActivePreviewFrame();
+      toast(`ローカルフォント「${file.name}」を読み込みました（完全オフライン適用）`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'フォントファイルの読み込みに失敗しました', 'err');
+    } finally {
+      event.target.value = '';
+    }
+  });
+  $('btn-preview-save-printable')?.addEventListener('click', async () => {
     if (!activePreviewResult?.printableHtml) return;
+    let htmlOut = activePreviewResult.printableHtml;
+    if (previewBunsenEnabled) {
+      const resolved = await bunsenFontProvider.resolveCssForHtml(htmlOut);
+      htmlOut = injectFontCssIntoSandboxedHtml(htmlOut, resolved.css, resolved.usesDataFont);
+    }
     const base = String(activePreviewResult.filename || 'document').replace(/\.[^.]+$/, '');
-    downloadFile(new Blob([activePreviewResult.printableHtml], { type: 'text/html;charset=utf-8' }), `${base}-printable.html`);
+    downloadFile(new Blob([htmlOut], { type: 'text/html;charset=utf-8' }), `${base}-printable.html`);
     toast('印刷用 HTML を保存しました');
   });
   $('btn-preview-save-disarmed')?.addEventListener('click', async () => {

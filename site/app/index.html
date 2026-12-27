@@ -1256,12 +1256,16 @@
           <span class="badge" id="preview-security-badge" hidden></span>
           <span class="badge" id="preview-cdr-badge" hidden></span>
           <span class="badge" id="preview-signature-badge" hidden></span>
+          <span class="badge" id="preview-font-badge" hidden></span>
         </div>
         <div id="preview-status" class="small muted" role="status">復号・解析中...</div>
         <div class="btn-row mt-sm" id="preview-mode-bar" hidden>
           <button type="button" id="btn-preview-mode-doc" class="btn small-btn primary">文書プレビュー</button>
           <button type="button" id="btn-preview-mode-form" class="btn small-btn" hidden>XSLT 様式</button>
           <button type="button" id="btn-preview-mode-json" class="btn small-btn" hidden>構造化 JSON</button>
+          <button type="button" id="btn-preview-toggle-bunsen" class="btn small-btn">文選明朝モード</button>
+          <button type="button" id="btn-preview-load-font" class="btn small-btn">フォント読込 (.woff2/.ttf)</button>
+          <input type="file" id="preview-font-file" accept=".woff2,.ttf,.otf" hidden>
           <button type="button" id="btn-preview-save-printable" class="btn small-btn" hidden>印刷用 HTML 保存</button>
           <button type="button" id="btn-preview-save-disarmed" class="btn small-btn" hidden>🛡 無害化 (CDR) 済みを保存</button>
         </div>

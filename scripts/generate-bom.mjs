@@ -456,6 +456,7 @@ function buildCbomPayload(rootDir, rootMeta, vendoredComponents) {
           { location: 'protocol/status-list.ts' },
           { location: 'protocol/mynumber-compliance.ts' },
           { location: 'protocol/b2b-vendor-screening.ts' },
+          { location: 'protocol/bunsen-font.ts' },
           { location: 'protocol/spot-intake.ts' },
           { location: 'protocol/social-graph.ts' },
           { location: 'protocol/agent-delegation.ts' },

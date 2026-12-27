@@ -1,3 +1,5 @@
+:root { --font-official-serif: "Bunsen Mincho", "文選明朝", "IPAmjMincho", "Hiragino Mincho ProN", "Yu Mincho", serif; }
+.bunsen-official-text { font-family: var(--font-official-serif); }
 main.shell { max-width: 42rem; padding-block: 2rem 4rem; }
 [hidden] { display: none !important; }
 section, form { margin-block: 1rem; }

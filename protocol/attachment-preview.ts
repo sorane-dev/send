@@ -212,16 +212,22 @@ const SANDBOX_BASE_CSS = [
 
 export function buildSandboxedPreviewDocument(
   bodyOrHtml: string,
-  options: { title?: string; notice?: string; isFullDocument?: boolean } = {},
+  options: { title?: string; notice?: string; isFullDocument?: boolean; fontCss?: string; allowDataFontCsp?: boolean } = {},
 ): string {
   const title = escapeHtmlText(options.title || 'soraneSend ローカルプレビュー');
   const noticeHtml = options.notice
     ? `<div class="sorane-preview-notice" role="note">${escapeHtmlText(options.notice)}</div>`
     : '';
+  const cspContent = options.allowDataFontCsp
+    ? SANDBOX_META_CSP.replace("font-src 'none'", 'font-src data:')
+    : SANDBOX_META_CSP;
+  const fontStyleTag = options.fontCss
+    ? `<style data-bunsen-font="true">${options.fontCss}</style>`
+    : '';
   if (options.isFullDocument && /<html[\s>]/i.test(bodyOrHtml)) {
     // Strip any <script> tags defensively and inject strict meta CSP into <head>
     const stripped = bodyOrHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
-    const cspTag = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_META_CSP}">`;
+    const cspTag = `<meta http-equiv="Content-Security-Policy" content="${cspContent}">${fontStyleTag}`;
     if (/<head[\s>]/i.test(stripped)) {
       return stripped.replace(/<head([^>]*)>/i, `<head$1>${cspTag}`);
     }
@@ -232,9 +238,10 @@ export function buildSandboxedPreviewDocument(
     '<html lang="ja">',
     '<head>',
     '<meta charset="utf-8">',
-    `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_META_CSP}">`,
+    `<meta http-equiv="Content-Security-Policy" content="${cspContent}">`,
     `<title>${title}</title>`,
     `<style>${SANDBOX_BASE_CSS}</style>`,
+    fontStyleTag,
     '</head>',
     '<body>',
     noticeHtml,
