@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Organizer Roster UI controller for soraneSend Web PWA (Field-Ready Shelter Edition).
 
-import { base64UrlDecode, sha256Hex } from './protocol/cose-envelope.js';
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from './protocol/cose-envelope.js';
 import { ackInboxEnvelopes, deliverEnvelopeToRelays } from './protocol/delivery-client.js';
 import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
 import { getOnlineFormLinkStatus, ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
@@ -20,6 +20,12 @@ import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
 import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
 import { parseExternalRoleKeysJson, validateRoleKeyIsolation } from './protocol/eapp-suite.js';
+import {
+  buildSpotIdentityVerificationSpec,
+  createSpotOid4vpConfig,
+  parseIacaCertificateInput,
+  verifySpotResponseIdentity,
+} from './protocol/spot-oid4vp.js';
 import {
   buildShelterRecipientManifest,
   checkSupplyRoundDuplicate,
@@ -231,11 +237,22 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
   function intakeBlock(template, rec = null, { allowMissingRoleKeys = false } = {}) {
     const identity = template.identity_verification;
-    if (identity?.required || identity?.require_identity_match || identity?.claims?.some((claim) => claim.required)
-      || template.intake_fields.some((field) => field.from_id_claim)) {
-      return 'この手続きでは本人確認が必須です。Web 受付の本人確認が利用可能になるまで招待は発行できません。';
-    }
+    const requiresIdentity = Boolean(
+      identity?.required
+      || identity?.require_identity_match
+      || identity?.claims?.some((claim) => claim.required)
+      || template.intake_fields.some((field) => field.from_id_claim),
+    );
     if (!allowMissingRoleKeys) {
+      const reasons = [];
+      if (requiresIdentity) {
+        if (state.identity?.signing?.publicJwk?.kty !== 'EC') {
+          reasons.push('Web の署名付き本人確認要求には P-256 のアカウントが必要です。');
+        }
+        if (!rec?.iacaRoots?.length) {
+          reasons.push('信頼する IACA ルート証明書（DER / PEM）が未登録です（詳細設定の「役割分離・BCP 鍵設定」で登録してください）');
+        }
+      }
       const restrictedFields = template.intake_fields.filter((field) => field.sensitivity === 'restricted');
       if (restrictedFields.length > 0) {
         const missingSet = new Set();
@@ -251,9 +268,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         }
         if (missingSet.size > 0) {
           const missingRoles = [...missingSet].sort();
-          return `限定閲覧の入力項目があります。不足している担当鍵: ${missingRoles.join(', ')}（詳細設定の「役割分離・BCP 鍵設定」で公開鍵 JWK を登録してください）`;
+          reasons.push(`限定閲覧の入力項目があります。不足している担当鍵: ${missingRoles.join(', ')}（詳細設定の「役割分離・BCP 鍵設定」で公開鍵 JWK を登録してください）`);
         }
       }
+      if (reasons.length > 0) return reasons.join(' / ');
     }
     return '';
   }
@@ -294,12 +312,58 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   }
 
   async function createRosterInvitation(rec, identity) {
-    const definition = intakeDefinition(rec, identity);
+    let definition = intakeDefinition(rec, identity);
     if (!rec.procedure) return createSpotInvitationV2(definition, identity.signing);
+
+    let pendingVerifierState = null;
+    const baseIdVer = definition.identityVerification
+      ?? buildSpotIdentityVerificationSpec(rec.procedure.template);
+    if (baseIdVer?.required
+      || (baseIdVer?.claims?.length > 0 && rec.iacaRoots?.length > 0)) {
+      const idClaimByFieldId = new Map(
+        (rec.procedure.template.intake_fields || [])
+          .filter((f) => f.from_id_claim)
+          .map((f) => [f.id, f.from_id_claim]),
+      );
+      const fieldsWithClaims = definition.fields.map((f) => (
+        !f.from_id_claim && idClaimByFieldId.has(f.id)
+          ? { ...f, from_id_claim: idClaimByFieldId.get(f.id) }
+          : f
+      ));
+      const trustedIacaRootsDer = (rec.iacaRoots || []).map((r) => base64UrlDecode(r.b64));
+      const cfg = await createSpotOid4vpConfig({
+        signing: identity.signing,
+        verifierDid: identity.did,
+        expectedOrigin: location.origin,
+        formId: definition.id,
+        rosterId: definition.rosterId,
+        identityVerification: baseIdVer,
+        trustedIacaRootsDer,
+      });
+      definition = {
+        ...definition,
+        fields: fieldsWithClaims,
+        identityVerification: {
+          ...baseIdVer,
+          oid4vp_request: cfg.oid4vpRequest,
+          expected_origin: cfg.expectedOrigin,
+          query_id: cfg.queryId,
+        },
+      };
+      pendingVerifierState = cfg.verifierState;
+    }
 
     const signed = await createSignedSpotFormV2(definition, identity.signing);
     const previous = rec.invitation;
-    const snapshot = previous?.mode === 'online' && previous.formSha256 === signed.formSha256 ? previous : signed;
+    const reusePrevious = !pendingVerifierState && previous?.mode === 'online' && previous.formSha256 === signed.formSha256;
+    const snapshot = reusePrevious ? previous : signed;
+    if (pendingVerifierState) {
+      rec.oid4vpState = pendingVerifierState;
+      rec.oid4vpStatesByFormSha256 = {
+        ...(rec.oid4vpStatesByFormSha256 || {}),
+        [snapshot.formSha256]: pendingVerifierState,
+      };
+    }
     await ensureManifest(identity, definition.relay);
     if (rec.medicalKey || rec.hqEscrowKey || (rec.externalRoleKeys && Object.keys(rec.externalRoleKeys).length > 0)) {
       const shelterManifest = await buildIntakeManifest(rec);
@@ -1236,7 +1300,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       tdTrust.className = 'roster-verification-column';
       const trustBadge = document.createElement('span');
       trustBadge.className = `roster-pill trust-${entry.trust_level}`;
-      trustBadge.textContent = TRUST_LABEL[entry.trust_level] || entry.trust_level;
+      const baseTrustLabel = TRUST_LABEL[entry.trust_level] || entry.trust_level;
+      trustBadge.textContent = entry.trust_level === 'vc_attested' && entry.vc_attested_fields?.length
+        ? `${baseTrustLabel} (${entry.vc_attested_fields.length}項目)`
+        : baseTrustLabel;
       tdTrust.append(trustBadge);
       const consent = entry.general_values.consent_safety_disclosure;
       if (consent) {
@@ -1571,6 +1638,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     }
     $('roster-supply-round').classList.toggle('hidden', Boolean(procedure) && !isShelterProcedure);
     $('roster-entries-card').classList.toggle('procedure-responses', Boolean(rec.eventInfo) && !isShelterProcedure);
+    $('roster-entries-card').classList.toggle(
+      'has-identity-verification',
+      Boolean(procedure?.template?.identity_verification?.required),
+    );
     $('roster-entries-heading').textContent = (procedure && !isShelterProcedure)
       ? `回答 ${entries.filter((entry) => entry.status !== 'removed').length} 件` : '名簿一覧・物資配給打刻';
     $('procedure-active')?.classList.toggle('hidden', !procedure);
@@ -1659,7 +1730,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const extraRoleNames = Object.keys(extraRoles).sort();
       const extraTxt = extraRoleNames.length > 0 ? extraRoleNames.join(', ') : '未設定';
       const peerCount = (rec.syncPeerDids || []).length;
-      statusEl.textContent = `本部エスクロー: ${escrowTxt} / 救護班鍵: ${medTxt} / 追加ロール鍵: ${extraTxt} / 同期ピア: ${peerCount} 件`;
+      const iacaTxt = rec.iacaRoots?.length
+        ? `設定済 (${rec.iacaRoots.length}件・${rec.iacaRoots[0].sha256.slice(0, 12)})`
+        : '未設定';
+      statusEl.textContent = `本部エスクロー: ${escrowTxt} / 救護班鍵: ${medTxt} / 追加ロール鍵: ${extraTxt} / 同期ピア: ${peerCount} 件 / 本人確認 IACA: ${iacaTxt}`;
     }
   }
 
@@ -1792,13 +1866,48 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const existingEnvelopeIds = new Set(existingEntries.map((e) => e.source_envelope_id).filter(Boolean));
     const savedIds = collected.relayEnvelopeIds.filter(id => existingEnvelopeIds.has(id));
     const newEvents = [];
+    const digestByEntryId = new Map();
+    const seenBatchDigests = new Set(rec.consumedVpDigests || []);
     const duplicates = [];
 
-    for (const row of collected.rows) {
-      if (existingEnvelopeIds.has(row.envelopeId)) continue;
-      if (entryIds.has(row.entryId)) {
+    for (const rawRow of collected.rows) {
+      if (existingEnvelopeIds.has(rawRow.envelopeId)) continue;
+      if (entryIds.has(rawRow.entryId)) {
         collected.rejected++;
         continue;
+      }
+      let row = rawRow;
+      if (rec.invitation?.form?.identityVerification?.required || rawRow.oid4vpPresentation) {
+        const verifierState = rec.oid4vpStatesByFormSha256?.[rec.invitation?.formSha256] ?? rec.oid4vpState;
+        if (!verifierState) {
+          collected.rejected++;
+          continue;
+        }
+        try {
+          const idResult = await verifySpotResponseIdentity({
+            form: rec.invitation.form,
+            generalValues: rawRow.generalValues,
+            oid4vpPresentation: rawRow.oid4vpPresentation,
+            verifierState,
+            consumedVpDigests: [...seenBatchDigests],
+          });
+          if (!stillCurrent()) return 0;
+          if (rec.invitation.form.identityVerification?.require_identity_match && idResult.decision === 'mismatch') {
+            collected.rejected++;
+            continue;
+          }
+          seenBatchDigests.add(idResult.deviceResponseDigest);
+          digestByEntryId.set(rawRow.entryId, idResult.deviceResponseDigest);
+          row = {
+            ...rawRow,
+            generalValues: idResult.mergedGeneralValues,
+            trustLevel: idResult.trustLevel,
+            vcAttestedFields: idResult.vcAttestedFields,
+          };
+        } catch {
+          collected.rejected++;
+          continue;
+        }
       }
       const ev = await spotRowV2ToRosterCreatedEvent(rec.roster, row, identity.signing);
       if (!stillCurrent()) return 0;
@@ -1848,6 +1957,11 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         renderRosterView();
         toast(warning, 'err');
         throw new Error(warning, { cause: error });
+      }
+      const committedDigests = batch.map(ev => digestByEntryId.get(ev.entry_id)).filter(Boolean);
+      if (committedDigests.length > 0) {
+        rec.consumedVpDigests = [...new Set([...(rec.consumedVpDigests || []), ...committedDigests])];
+        saveState();
       }
       saved += batch.length;
       if (!stillCurrent()) return 0;
@@ -2591,6 +2705,25 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       await handleScannedOrPastedToken(rec, token);
     } catch (err) {
       toast(err.message || 'QR 画像の読取に失敗しました', 'err');
+    }
+  });
+
+  $('roster-iaca-root-file')?.addEventListener('change', async (event) => {
+    const file = event.target?.files?.[0];
+    if (event.target) event.target.value = '';
+    const rec = currentRecord();
+    if (!file || !rec) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const der = parseIacaCertificateInput(bytes);
+      const sha256 = await sha256Hex(der);
+      const entry = { filename: file.name, b64: base64UrlEncode(der), sha256 };
+      rec.iacaRoots = [entry];
+      saveState();
+      renderRosterView();
+      toast(`本人確認用 IACA ルート証明書を登録しました（${file.name} / ${sha256.slice(0, 12)}）`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'IACA ルート証明書の読込に失敗しました', 'err');
     }
   });
 

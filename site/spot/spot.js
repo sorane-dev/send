@@ -9,6 +9,8 @@ import { loadOnlineForm, ONLINE_FORM_PAGE } from '../app/protocol/online-form.js
 import { parseOnlineFormFragment } from '../app/protocol/online-form-link.js';
 import { DEFAULT_PUBLIC_RELAY_URL, formatSendUri } from '../app/protocol/findability.js';
 import { keyHashFromDid } from '../app/protocol/delivery-envelope.js';
+import { presentDigitalCredentialBrowser } from '../app/protocol/oid4vp-mdoc.js';
+import { verifySpotOid4vpRequest } from '../app/protocol/spot-oid4vp.js';
 import { answerProcedureQuestion } from '../app/protocol/procedure-guidance.js';
 import { openSpotStorage, spotState } from './storage.js';
 import {
@@ -35,7 +37,7 @@ let db;
 let state;
 let actionInProgress = false;
 let downloadUrl;
-let draft = { values: Object.create(null), options: {} };
+let draft = { values: Object.create(null), options: {}, oid4vpPresentation: null };
 let reviewed = null;
 let inputMode = 'chat';
 let questionIndex = 0;
@@ -57,6 +59,7 @@ function relayFetch(input, options) {
 }
 
 function collectV2FormValues(form, validate = true) {
+  const deferIdClaim = Boolean(draft.oid4vpPresentation);
   const rawValues = Object.create(null);
   for (const field of form.fields) {
     const raw = readFieldControl(fields, field);
@@ -66,7 +69,7 @@ function collectV2FormValues(form, validate = true) {
   for (const field of form.fields) {
     if (!isRosterFieldVisible(field, rawValues)) continue;
     const raw = rawValues[field.id];
-    const value = validate ? checkedFieldAnswer(field, raw) : raw;
+    const value = validate ? checkedFieldAnswer(field, raw, { deferIdClaim }) : raw;
     if (value !== undefined) values[field.id] = value;
   }
   const householdId = element('opt-household-id')?.value?.trim() || undefined;
@@ -77,7 +80,7 @@ function collectV2FormValues(form, validate = true) {
     ...(proxyRelation ? { proxyBy: { relation: proxyRelation } } : {}),
     ...(replyDid ? { replyTarget: { did: replyDid } } : {}),
   };
-  return { values, options };
+  return { values, options, oid4vpPresentation: draft.oid4vpPresentation };
 }
 
 function visibleFieldIndices(form, values = draft.values) {
@@ -104,14 +107,19 @@ function findPrevVisibleIndex(form, fromIndex, values = draft.values) {
 
 function openReview(answers) {
   const form = state.openForm.form;
+  const oid4vpPresentation = answers.oid4vpPresentation ?? draft.oid4vpPresentation ?? null;
+  if (form.identityVerification?.required && !oid4vpPresentation) {
+    throw new Error('先に「マイナンバーカード / OS ウォレットで本人確認」を完了してください。');
+  }
+  const deferIdClaim = Boolean(oid4vpPresentation);
   const pruned = Object.create(null);
   for (const field of form.fields) {
     if (isRosterFieldVisible(field, answers.values) && Object.hasOwn(answers.values, field.id)) {
       pruned[field.id] = answers.values[field.id];
     }
   }
-  const cleanAnswers = { ...answers, values: pruned };
-  checkApplicantAnswers(form.fields, cleanAnswers.values);
+  const cleanAnswers = { ...answers, values: pruned, oid4vpPresentation };
+  checkApplicantAnswers(form.fields, cleanAnswers.values, { deferIdClaim });
   draft = cleanAnswers;
   reviewed = { invitation: state.invitation, ...structuredClone(draft) };
   element('review-procedure').textContent = `${form.title} · 版 ${form.procedure.version}`;
@@ -127,7 +135,7 @@ function openReview(answers) {
     status.textContent = '回答を修正できます。';
     render();
     focusChatField();
-  }));
+  }, { deferIdClaim }));
   status.textContent = '送信先と回答内容を確認し、承認してください。';
   render();
   element('review-title').focus();
@@ -139,6 +147,7 @@ function resetDraft() {
   draft = {
     values: Object.create(null),
     options: localAccount ? { replyTarget: { did: localAccount.did } } : {},
+    oid4vpPresentation: null,
   };
   reviewed = null;
   inputMode = 'chat';
@@ -163,6 +172,7 @@ function focusChatField() {
 }
 
 function renderChatQuestion(form) {
+  const deferIdClaim = Boolean(draft.oid4vpPresentation);
   const vis = visibleFieldIndices(form, draft.values);
   if (vis.length && !vis.includes(questionIndex)) {
     questionIndex = vis[0];
@@ -176,13 +186,15 @@ function renderChatQuestion(form) {
     progressBar.max = totalVisible;
     progressBar.value = stepPos + 1;
   }
-  const requirement = field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
+  const isDeferred = deferIdClaim && Boolean(field.from_id_claim);
+  const requirement = isDeferred ? '本人確認カードから自動転記できます（手入力で照合も可）。'
+    : field.required ? '必須です。' : '任意です。後から確認画面でも修正できます。';
   element('chat-prompt').textContent = `「${field.label}」を教えてください。${requirement}`;
   element('chat-field').replaceChildren(renderFieldControl(field, true, {
-    prefix: chatFieldPrefix, value: draft.values[field.id], explicitBoolean: true,
+    prefix: chatFieldPrefix, value: draft.values[field.id], explicitBoolean: true, deferIdClaim,
   }));
   element('chat-back').hidden = findPrevVisibleIndex(form, questionIndex, draft.values) < 0 || editingFromReview;
-  element('chat-skip').hidden = field.required;
+  element('chat-skip').hidden = field.required && !isDeferred;
   const hasNext = findNextVisibleIndex(form, questionIndex, draft.values) >= 0;
   element('chat-next').textContent = editingFromReview ? '修正して確認に戻る'
     : !hasNext ? '入力内容を確認' : '次の項目';
@@ -211,9 +223,10 @@ function activeProcedureForm() {
 function proceedFromChat(skip = false) {
   const form = activeProcedureForm();
   if (!form) return;
+  const deferIdClaim = Boolean(draft.oid4vpPresentation);
   const field = form.fields[questionIndex];
   try {
-    const value = checkedFieldAnswer(field, skip ? undefined : readFieldControl(element('chat-field'), field, chatFieldPrefix));
+    const value = checkedFieldAnswer(field, skip ? undefined : readFieldControl(element('chat-field'), field, chatFieldPrefix), { deferIdClaim });
     storeChatField(field, value);
     const nextIdx = findNextVisibleIndex(form, questionIndex, draft.values);
     if (editingFromReview || nextIdx < 0) {
@@ -223,7 +236,7 @@ function proceedFromChat(skip = false) {
           continue;
         }
         try {
-          checkedFieldAnswer(item, draft.values[item.id]);
+          checkedFieldAnswer(item, draft.values[item.id], { deferIdClaim });
         } catch (error) {
           questionIndex = index;
           throw error;
@@ -257,6 +270,43 @@ function render() {
   element('form-title').textContent = form.title;
   element('resubmission-note').hidden = !onlineLink?.correctionRequestId;
   element('applicant-guidance').hidden = !guided;
+  const idVer = form.identityVerification;
+  const idPanel = element('spot-identity-panel');
+  const showIdPanel = editing && !reviewed && Boolean(idVer?.required || idVer?.oid4vp_request);
+  if (idPanel) {
+    idPanel.hidden = !showIdPanel;
+    if (showIdPanel) {
+      const basisEl = element('spot-id-basis');
+      if (basisEl) {
+        if (idVer?.statutory_basis) {
+          basisEl.textContent = `法定根拠: ${idVer.statutory_basis.law}（${idVer.statutory_basis.purpose}）`;
+          basisEl.hidden = false;
+        } else {
+          basisEl.textContent = '';
+          basisEl.hidden = true;
+        }
+      }
+      const claimsEl = element('spot-id-claims');
+      if (claimsEl) {
+        const claimLabels = form.fields.filter((f) => f.from_id_claim).map((f) => f.label);
+        claimsEl.textContent = claimLabels.length > 0
+          ? `提示・自動転記対象: ${claimLabels.join('、')}`
+          : '';
+      }
+      const idStatusEl = element('spot-id-status');
+      if (idStatusEl) {
+        idStatusEl.textContent = draft.oid4vpPresentation
+          ? '🪪 本人確認済み（OS ウォレット mdoc 暗号化提示を添付済み・該当項目は自動転記/照合されます）'
+          : 'この手続きには本人確認が必要です。下のボタンからウォレットで提示してください。';
+      }
+      const verifyBtn = element('btn-spot-verify-id');
+      if (verifyBtn) {
+        verifyBtn.textContent = draft.oid4vpPresentation
+          ? '🪪 本人確認をやり直す'
+          : '🪪 マイナンバーカード / OS ウォレットで本人確認';
+      }
+    }
+  }
   element('input-modes').hidden = !guided;
   element('procedure-draft-note').hidden = !guided;
   element('mode-chat').setAttribute('aria-pressed', String(chat));
@@ -313,8 +363,9 @@ function render() {
     if (chat) {
       renderChatQuestion(form);
     } else if (!responseForm.hidden) {
+      const deferIdClaim = Boolean(draft.oid4vpPresentation);
       const nodes = form.fields.map((field) => renderFieldControl(field, v2, {
-        value: draft.values[field.id], explicitBoolean: Boolean(form.procedure),
+        value: draft.values[field.id], explicitBoolean: Boolean(form.procedure), deferIdClaim,
       }));
       if (v2) {
         const optPanel = renderV2Options(form, draft.options);
@@ -527,12 +578,15 @@ async function uploadPendingBlobFields(openForm, values) {
 }
 
 async function encryptAndSend(answers, invitation = state.invitation) {
+  const oid4vpPresentation = answers.oid4vpPresentation ?? draft.oid4vpPresentation ?? undefined;
   const preparedValues = isV2Form(state.openForm)
     ? await uploadPendingBlobFields(state.openForm, answers.values)
     : answers;
   const pending = isV2Form(state.openForm)
     ? (await prepareSpotResponseV2(state.openForm, preparedValues, {
-      ...answers.options, correctionRequestId: onlineLink?.correctionRequestId,
+      ...answers.options,
+      ...(oid4vpPresentation ? { oid4vpPresentation } : {}),
+      correctionRequestId: onlineLink?.correctionRequestId,
     })).envelope
     : await prepareSpotResponse(state.openForm, answers);
   state = await readIntakeState((current) => {
@@ -547,6 +601,23 @@ async function encryptAndSend(answers, invitation = state.invitation) {
   await sendPending();
 }
 
+element('btn-spot-verify-id')?.addEventListener('click', () => {
+  if (!state?.openForm?.form || actionInProgress) return;
+  void act(async () => {
+    const form = state.openForm.form;
+    if (!responseForm.hidden && isV2Form(state.openForm)) {
+      draft = { ...draft, ...collectV2FormValues(form, false), oid4vpPresentation: draft.oid4vpPresentation };
+    } else if (!element('intake-chat').hidden && form.fields[questionIndex]) {
+      storeChatField(form.fields[questionIndex], readFieldControl(element('chat-field'), form.fields[questionIndex], chatFieldPrefix));
+    }
+    const req = await verifySpotOid4vpRequest(form, location.origin);
+    const presentation = await presentDigitalCredentialBrowser(req);
+    draft.oid4vpPresentation = presentation;
+    status.textContent = '🪪 本人確認が完了しました（該当項目は空欄のままでもカードから自動転記されます）。';
+    render();
+  }, '本人確認を完了できませんでした。OS ウォレットまたはブラウザ対応状況を確認してください。');
+});
+
 responseForm.addEventListener('submit', (event) => {
   event.preventDefault();
   if (!state || reviewed || state.sent || state.pending || actionInProgress) return;
@@ -557,6 +628,9 @@ responseForm.addEventListener('submit', (event) => {
     if (state.openForm.form.procedure) {
       openReview(answers);
       return;
+    }
+    if (state.openForm.form.identityVerification?.required && !draft.oid4vpPresentation) {
+      throw new Error('先に「マイナンバーカード / OS ウォレットで本人確認」を完了してください。');
     }
   } catch (error) {
     status.textContent = error.message;

@@ -1505,3 +1505,230 @@ test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local
     await browser.close();
   }
 });
+
+test('Risai Shomei requires IACA root and damage_inspector key, verifies synthetic OS wallet mdoc via Digital Credentials API, and auto-transcribes from_id_claim fields', { timeout: 90_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'send-pwa-risai-vp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pki = generateTestIacaAndDsCerts(dir);
+  const { browser, origin, enroll, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('自治体 災害担当');
+    await owner.locator('#btn-mode-roster').click();
+    await prepareEvent(owner, '罹災証明書交付申請（写真・世帯構成・再調査対応）', 'E2E 罹災証明申請');
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#btn-event-publish').click();
+
+    // Publishing without IACA root AND damage_inspector key MUST be blocked listing both
+    await owner.locator('#roster-share-status').getByText(/damage_inspector/).waitFor();
+    const blockedText = await owner.locator('#roster-share-status').textContent();
+    assert.match(blockedText, /IACA/);
+    assert.match(blockedText, /damage_inspector/);
+
+    // Configure damage_inspector X-Wing external key and upload trusted IACA root DER
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-settings-panel').click();
+    const roleKeysJson = await owner.evaluate(async () => {
+      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const insp = await generateEncryptionKeyPair('#inspector_e2e', 'X-Wing');
+      return JSON.stringify({ damage_inspector: insp.publicJwk });
+    });
+    await owner.locator('#roster-settings details.roster-tools summary').click();
+    await owner.locator('#roster-external-role-keys-json').fill(roleKeysJson);
+    await owner.locator('#btn-roster-save-bcp-keys').click();
+    await owner.locator('#roster-iaca-root-file').setInputFiles({
+      name: 'iaca-root.der',
+      mimeType: 'application/x-x509-ca-cert',
+      buffer: Buffer.from(pki.rootCertDer),
+    });
+    await owner.waitForFunction(() => {
+      const text = document.querySelector('#roster-bcp-keys-status')?.textContent || '';
+      return text.includes('damage_inspector') && text.includes('設定済');
+    });
+
+    // Publish invite now that both IACA root and external role key are configured
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-share-panel').click();
+    await owner.locator('#btn-roster-gen-qr').click();
+    const inviteLink = owner.locator('#link-roster-spot-open');
+    await inviteLink.waitFor();
+    const inviteUrl = await inviteLink.getAttribute('href');
+    assert.ok(inviteUrl);
+
+    // Open Spot form with synthetic OS wallet mdoc responder
+    const spot = await openForm(owner, inviteUrl);
+    await spot.exposeFunction('presentRisaiMdoc', async (jwt) =>
+      presentTestMdoc(jwt, origin, pki, {
+        family_name: '葛飾 太郎',
+        birth_date: '1985-04-12',
+        resident_address: '東京都葛飾区立石1-1-1',
+      }));
+    await spot.evaluate(() => {
+      window.DigitalCredential ??= class {};
+      Object.defineProperty(navigator, 'credentials', {
+        value: { get: ({ digital }) => window.presentRisaiMdoc(digital.requests[0].data.request) },
+      });
+    });
+
+    await spot.locator('#spot-identity-panel').waitFor();
+    await spot.locator('#answer-applicant_type').selectOption('本人（世帯主）');
+    await spot.locator('#answer-full_name').fill('葛飾 太郎');
+    await spot.locator('#answer-birth_date').fill('1985-04-12');
+    await spot.locator('#answer-pre_disaster_address').fill('東京都葛飾区立石1-1-1');
+    await spot.locator('#answer-disaster_name').fill('令和8年テスト水害');
+    await spot.locator('#answer-disaster_date').fill('2026-10-01');
+    await spot.locator('#answer-assessment_method').selectOption('現地調査を希望');
+
+    // Submitting BEFORE OS wallet verification MUST be rejected
+    await spot.locator('#response-next').click();
+    await spot.locator('#status').getByText(/本人確認/).waitFor();
+
+    // Verify via synthetic OS wallet, clear auto-transcribed fields, and submit
+    await spot.locator('#btn-spot-verify-id').click();
+    await spot.locator('#spot-id-status').getByText(/本人確認済み/).waitFor();
+    await spot.locator('#answer-full_name').fill('');
+    await spot.locator('#answer-birth_date').fill('');
+    await spot.locator('#answer-pre_disaster_address').fill('');
+    await spot.locator('#response-next').click();
+    await spot.locator('#review-answers').getByText(/自動転記/).first().waitFor();
+    await spot.locator('#review-approve').click();
+    await spot.locator('#queue-title').getByText('送信済み').waitFor();
+
+    // Organizer reloads browser (proving oid4vpState + iacaRoots persist in vault), unlocks, and collects
+    await owner.reload();
+    await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
+    await owner.locator('#btn-onboard-passkey').click();
+    await owner.locator('#app-shell').waitFor();
+    await owner.locator('#btn-mode-roster').click();
+    await owner.locator('#roster-event-list').getByText('E2E 罹災証明申請', { exact: true }).click();
+    await owner.locator('#btn-roster-collect-online').click();
+    const tbody = owner.locator('#roster-entries-tbody');
+    await tbody.getByText('葛飾 太郎', { exact: false }).waitFor();
+    await tbody.getByText(/VC確認済/).waitFor();
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('HR My Number onboarding verifies OS wallet mdoc with exact match and enforces dual external role key isolation', { timeout: 90_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'send-pwa-hr-vp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pki = generateTestIacaAndDsCerts(dir);
+  const { browser, origin, enroll, openForm, pageErrors } = await procedureBrowser(t);
+  try {
+    const owner = await enroll('人事 採用担当');
+    await owner.locator('#btn-mode-roster').click();
+    await prepareEvent(owner, '入社手続き・マイナンバー収集（特定個人情報分離版）', 'E2E 入社マイナンバー');
+    await owner.locator('#event-details-step').getByRole('button', { name: '内容を確認' }).click();
+    await owner.locator('#btn-event-publish').click();
+
+    await owner.locator('#roster-share-status').getByText(/my_number_officer/).waitFor();
+    const blockedText = await owner.locator('#roster-share-status').textContent();
+    assert.match(blockedText, /IACA/);
+    assert.match(blockedText, /my_number_officer/);
+    assert.match(blockedText, /payroll_officer/);
+
+    // Configure both my_number_officer & payroll_officer external keys + IACA root
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-settings-panel').click();
+    const roleKeysJson = await owner.evaluate(async () => {
+      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const myNum = await generateEncryptionKeyPair('#mynum_e2e', 'X-Wing');
+      const payroll = await generateEncryptionKeyPair('#payroll_e2e', 'X-Wing');
+      return JSON.stringify({
+        my_number_officer: myNum.publicJwk,
+        payroll_officer: payroll.publicJwk,
+      });
+    });
+    await owner.locator('#roster-settings details.roster-tools summary').click();
+    await owner.locator('#roster-external-role-keys-json').fill(roleKeysJson);
+    await owner.locator('#btn-roster-save-bcp-keys').click();
+    await owner.locator('#roster-iaca-root-file').setInputFiles({
+      name: 'iaca-root.der',
+      mimeType: 'application/x-x509-ca-cert',
+      buffer: Buffer.from(pki.rootCertDer),
+    });
+    await owner.waitForFunction(() => {
+      const text = document.querySelector('#roster-bcp-keys-status')?.textContent || '';
+      return text.includes('my_number_officer') && text.includes('payroll_officer') && text.includes('設定済');
+    });
+
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-share-panel').click();
+    await owner.locator('#btn-roster-gen-qr').click();
+    const inviteLink = owner.locator('#link-roster-spot-open');
+    await inviteLink.waitFor();
+    const inviteUrl = await inviteLink.getAttribute('href');
+    assert.ok(inviteUrl);
+
+    const spot = await openForm(owner, inviteUrl);
+    await spot.exposeFunction('presentHrMdoc', async (jwt) =>
+      presentTestMdoc(jwt, origin, pki, {
+        family_name: '山田 花子',
+        birth_date: '1993-08-20',
+        resident_address: '東京都千代田区霞が関1-1-1',
+      }));
+    await spot.evaluate(() => {
+      window.DigitalCredential ??= class {};
+      Object.defineProperty(navigator, 'credentials', {
+        value: { get: ({ digital }) => window.presentHrMdoc(digital.requests[0].data.request) },
+      });
+    });
+
+    await spot.locator('#btn-spot-verify-id').click();
+    await spot.locator('#spot-id-status').getByText(/本人確認済み/).waitFor();
+
+    // Enter exact-matching identity values + required general and restricted HR fields
+    await spot.locator('#answer-full_name').fill('山田 花子');
+    await spot.locator('#answer-birth_date').fill('1993-08-20');
+    await spot.locator('#answer-resident_address').fill('東京都千代田区霞が関1-1-1');
+    await spot.locator('#answer-hire_date').fill('2027-04-01');
+    await spot.locator('#answer-employment_type').selectOption('正社員');
+    await spot.locator('#answer-commute_method').selectOption('フルリモート');
+    await spot.locator('#answer-has_dependents').selectOption('なし');
+    await spot.locator('#answer-foreign_national').selectOption('該当しない');
+
+    await spot.locator('#answer-bank_name').fill('テスト銀行');
+    await spot.locator('#answer-bank_branch_name').fill('本店営業部');
+    await spot.locator('#answer-bank_account_type').selectOption('普通');
+    await spot.locator('#answer-bank_account_number').fill('7654321');
+    await spot.locator('#answer-bank_account_holder_kana').fill('ヤマダ ハナコ');
+    await spot.locator('#answer-individual_number').fill('123456789012');
+
+    const fakePdf = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
+    await spot.locator('#answer-number_verification_doc').setInputFiles({
+      name: 'mynum-back.pdf',
+      mimeType: 'application/pdf',
+      buffer: fakePdf,
+    });
+    await spot.locator('#answer-identity_verification_doc').setInputFiles({
+      name: 'id-front.pdf',
+      mimeType: 'application/pdf',
+      buffer: fakePdf,
+    });
+    await spot.waitForFunction(() => {
+      const n = document.querySelector('#answer-number_verification_doc');
+      const i = document.querySelector('#answer-identity_verification_doc');
+      return n && i && !n._fileNotReady && !i._fileNotReady;
+    });
+
+    await spot.locator('#response-next').click();
+    await spot.locator('#review-approve').click();
+    await spot.locator('#queue-title').getByText('送信済み').waitFor();
+
+    await owner.bringToFront();
+    await owner.locator('#btn-roster-back-responses').click();
+    await owner.locator('#btn-roster-collect-online').click();
+    const tbody = owner.locator('#roster-entries-tbody');
+    await tbody.getByText('山田 花子', { exact: false }).waitFor();
+    await tbody.getByText(/VC確認済/).waitFor();
+    const tableText = await tbody.textContent();
+    assert.doesNotMatch(tableText, /123456789012/);
+    assert.doesNotMatch(tableText, /7654321/);
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close();
+  }
+});

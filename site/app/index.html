@@ -681,6 +681,8 @@
               <textarea id="roster-external-medical-jwk" rows="2" placeholder="外部救護班（medical_officer）公開鍵 JWK（設定すると一般受付端末は暗号化専用・復号不可）" spellcheck="false"></textarea>
               <textarea id="roster-external-role-keys-json" rows="3" placeholder="外部担当ロール公開鍵マップ JSON（例: {&quot;compliance_officer&quot;:{...},&quot;finance_officer&quot;:{...}} / my_number_officer・payroll_officer・damage_inspector 等）" spellcheck="false"></textarea>
               <textarea id="roster-sync-peer-dids" rows="2" placeholder="同期ピア職員・本部の DID 一覧（改行またはカンマ区切り、例: did:jwk:...）" spellcheck="false"></textarea>
+              <label class="small muted" for="roster-iaca-root-file">本人確認用 IACA ルート証明書（DER / PEM・マイナンバーカード / mDL 検証用）</label>
+              <input id="roster-iaca-root-file" type="file" accept=".der,.cer,.crt,.pem,application/x-x509-ca-cert,application/pkix-cert">
             </div>
           </article>
 

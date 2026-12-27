@@ -126,7 +126,7 @@ async function compressImageToLimit(file, acceptList, maxBytes) {
   }
 }
 
-export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false } = {}) {
+export function renderFieldControl(field, isV2, { prefix = 'answer-', value, explicitBoolean = false, deferIdClaim = false } = {}) {
   const type = isV2 ? field.type : 'textarea';
   const row = document.createElement('div');
   row.dataset.fieldId = field.id;
@@ -142,6 +142,12 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
     ? Object.assign(document.createElement('span'), {
         className: 'role-badge',
         textContent: `🔒 限定閲覧 (${(field.allowed_roles || []).join(', ')})`,
+      })
+    : null;
+  const idClaimBadge = isV2 && field.from_id_claim
+    ? Object.assign(document.createElement('span'), {
+        className: 'id-claim-badge',
+        textContent: '🪪 証明書から自動転記',
       })
     : null;
 
@@ -439,8 +445,9 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
 
   const label = document.createElement('label');
   label.htmlFor = id;
-  label.textContent = field.label + (field.required ? '（必須）' : '');
+  label.textContent = field.label + (field.required && !(deferIdClaim && field.from_id_claim) ? '（必須）' : '');
   if (badge) label.append(badge);
+  if (idClaimBadge) label.append(idClaimBadge);
 
   let input;
   if (type === 'select' || type === 'boolean') {
@@ -470,7 +477,10 @@ export function renderFieldControl(field, isV2, { prefix = 'answer-', value, exp
   }
   input.id = id;
   input.name = field.id;
-  input.required = !!field.required;
+  input.required = !!field.required && !(deferIdClaim && field.from_id_claim);
+  if (deferIdClaim && field.from_id_claim && !input.placeholder) {
+    input.placeholder = '本人確認カードから自動転記（手入力で照合も可）';
+  }
   input.spellcheck = false;
   if (value !== undefined) input.value = String(value);
   row.append(label);
@@ -543,7 +553,11 @@ export function syncFieldVisibility(container, fields, prefix = 'answer-') {
   return values;
 }
 
-export function checkedFieldAnswer(field, value) {
+export function checkedFieldAnswer(field, value, { deferIdClaim = false } = {}) {
+  if (deferIdClaim && field.from_id_claim
+    && (value === undefined || (typeof value === 'string' && !value.trim()))) {
+    return undefined;
+  }
   try {
     const normalized = normalizeForPreUploadValidation(field, value);
     validateRosterFieldValue(field, normalized);
@@ -559,7 +573,7 @@ export function checkedFieldAnswer(field, value) {
   }
 }
 
-export function checkApplicantAnswers(fields, values) {
+export function checkApplicantAnswers(fields, values, { deferIdClaim = false } = {}) {
   try {
     const normalizedValues = Object.create(null);
     for (const field of fields) {
@@ -567,7 +581,7 @@ export function checkApplicantAnswers(fields, values) {
         normalizedValues[field.id] = normalizeForPreUploadValidation(field, values[field.id]);
       }
     }
-    validateSpotResponseV2Values(fields, normalizedValues);
+    validateSpotResponseV2Values(fields, normalizedValues, { deferIdClaimFields: deferIdClaim });
   } catch (error) {
     if (error instanceof SpotV2AnswerSizeError) {
       throw new Error('回答の合計が長すぎます。前の項目に戻るかフォーム入力に切り替え、文章を短くしてください。');
@@ -671,15 +685,15 @@ export function formatApplicantAnswer(value) {
   return value === undefined || value === '' ? '未入力' : String(value);
 }
 
-export function renderAnswerSummary(fields, values, options = {}, editField) {
+export function renderAnswerSummary(fields, values, options = {}, editField, { deferIdClaim = false } = {}) {
   const list = document.createElement('dl');
   list.className = 'answer-summary';
-  const add = (label, value, fieldId) => {
+  const add = (label, value, fieldId, displayOverride) => {
     const row = document.createElement('div');
     const header = document.createElement('dt');
     header.textContent = label;
     const answer = document.createElement('dd');
-    answer.textContent = formatApplicantAnswer(value);
+    answer.textContent = displayOverride ?? formatApplicantAnswer(value);
     row.append(header, answer);
     if (editField && fieldId) {
       const button = document.createElement('button');
@@ -694,7 +708,12 @@ export function renderAnswerSummary(fields, values, options = {}, editField) {
   };
   for (const field of fields) {
     if (!isRosterFieldVisible(field, values)) continue;
-    add(field.label, Object.hasOwn(values, field.id) ? values[field.id] : undefined, field.id);
+    const hasVal = Object.hasOwn(values, field.id);
+    const val = hasVal ? values[field.id] : undefined;
+    const autoText = deferIdClaim && field.from_id_claim && (val === undefined || val === '')
+      ? '🪪 本人確認カードから自動転記'
+      : undefined;
+    add(field.label, val, field.id, autoText);
   }
   if (options.householdId) add('世帯・グループ ID', options.householdId);
   if (options.proxyBy) add('代理登録の続柄・担当', options.proxyBy.relation);

@@ -164,11 +164,14 @@ npm run send:cli -- pqc migrate --principal alice --profile cnsa-2.0 --publish
 * 統合アーキテクチャ設計書: [`docs/design/electronic-application-suite-ja.md`](../design/electronic-application-suite-ja.md)
 * 既存サンプル（[`risai-shomei.procedure.md`](../templates/risai-shomei.procedure.md) / [`employee-onboarding.procedure.md`](../templates/employee-onboarding.procedure.md) / [`site-entry.procedure.md`](../templates/site-entry.procedure.md)）も後方互換のまま維持しています。
 
-### 5.2 Web アプリでのマルチロール鍵設定
+### 5.2 Web アプリでのマルチロール鍵・本人確認（IACA ルート証明書）設定
 1. 名簿・受付画面でテンプレートを選択後、**「詳細設定 → 役割分離・BCP 鍵設定」** を開きます。
 2. 必要に応じて本部エスクロー公開鍵（`hq_escrow`）および外部救護班公開鍵（`medical_officer`）を入力します。
 3. 人事・B2B テンプレート等の追加ロールは **外部担当ロール公開鍵マップ JSON** 欄へ `{ "compliance_officer": { ... }, "finance_officer": { ... } }` の形式で公開鍵 JWK のみを入力し保存します（秘密鍵や予約ロール `general` / `hq_escrow`、同一鍵の使い回しは自動拒否されます）。
-4. 必須ロール鍵が不足したまま招待発行を押すと、不足しているロール名が明示されてブロックされます。
+4. 本人確認必須テンプレート（罹災証明書・入社手続き/マイナンバー収集）では、同パネルの **「本人確認用 IACA ルート証明書（DER / PEM）」** に検証元の IACA ルート証明書を登録します（P-256 署名アカウント必須）。
+5. 必須ロール鍵や IACA ルート証明書が不足したまま招待発行を押すと、不足している項目名が明示されてブロックされます。
+6. 申請者側の Web Spot 画面（`/spot/` または `/app/form/`）では **「マイナンバーカード / OS ウォレットで本人確認」**（W3C Digital Credentials API / `openid4vp-v1-signed`）から提示でき、`from_id_claim` 項目は空欄でもカード情報から自動転記（手入力した場合は照合・異体字は fail-closed の要人手確認）されます。
+7. 受領時に署名・X.509 `x5chain`・リプレイ検知・`require_identity_match` を自動検証し、完全一致・自動転記項目には **`🪪 VC確認済`** バッジが付与されます。
 
 ### 5.3 差戻しと再提出
 Web 版では、回答一覧から理由を記録して差し戻し、再提出を原回答と照合して受理できます。[差戻しと再提出の手順](../procedure-template-ja.md#差戻しと再提出)を参照してください。
