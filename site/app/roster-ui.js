@@ -20,21 +20,31 @@ import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
 import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
 import { assessAttachmentSafety } from './protocol/file-safety.js';
 import {
+  buildShelterRecipientManifest,
+  checkSupplyRoundDuplicate,
   computeDedupDigests,
   createAttendeeRosterTemplate,
   createEmployeeRosterTemplate,
+  createEvacueePassToken,
   createEvacueeRosterTemplate,
   createRelayEnvelopeRosterSyncAdapter,
   createS3SnapshotRosterSyncAdapter,
   createSignedRosterEvent,
+  EVACUEE_PASS_PREFIX,
+  exportEncryptedRosterEventsBundle,
   exportRosterEventsBundle,
   filterForSafetyInquiry,
   findDuplicateCandidates,
   formatRosterCsv,
   generateShelterSituationReport,
   hasReceivedSupplyRound,
-  importRosterEventsBundle,
+  HQ_ESCROW_ROLE,
+  importAnyRosterEventsBundle,
+  isRosterAnyFileValue,
+  isRosterBlobFileValue,
+  isRosterFileListValue,
   isRosterFileValue,
+  isRosterGroupValue,
   listCredentialsRequiringRevocation,
   materializeRosterEntries,
   mergeRosterEvents,
@@ -44,6 +54,7 @@ import {
   sealRestrictedRosterFields,
   summarizeRoster,
   validateRosterFieldDefinition,
+  verifyEvacueePassToken,
 } from './protocol/roster.js';
 import {
   createLocalWebCryptoSdJwtSigner,
@@ -51,6 +62,7 @@ import {
 } from './protocol/sdjwt-issuer.js';
 import {
   collectSpotRosterV2,
+  downloadSpotAttachmentBlob,
   readSpotRosterRowV2,
   createSignedSpotFormV2,
   createSpotInvitationV2,
@@ -98,12 +110,15 @@ const EVENT_TEMPLATES = [
   { id: 'study-session', title: '勉強会の参加登録' },
   { id: 'social-gathering', title: '飲み会の参加登録' },
   { id: 'shelter-registration', title: '避難所登録' },
+  { id: 'shelter-evacuee-bcp', title: '避難所入所・要配慮・安否登録（BCP実務版）' },
+  { id: 'risai-shomei-field', title: '罹災証明書交付申請（写真・世帯構成・再調査対応）' },
   { id: 'employee-onboarding', title: '入社時届出' },
 ];
 
 function getStatusOptions(rec) {
   if (!rec.procedure) return STATUS_OPTIONS;
   const id = rec.procedure.template.id;
+  if (id === 'shelter-evacuee-bcp-v1') return STATUS_OPTIONS;
   return ['sample-study-session', 'sample-social-gathering', 'sample-shelter-registration'].includes(id)
     ? REGISTRATION_STATUS_OPTIONS : PROCEDURE_STATUS_OPTIONS;
 }
@@ -205,32 +220,65 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     container.replaceChildren(...elements);
   }
 
-  function intakeBlock(template) {
+  function hasConfiguredRoleKey(rec, role) {
+    if (!rec || !role) return false;
+    if (role === 'medical_officer' && (rec.medicalKey?.publicJwk || rec.medicalKey?.publicKeyJwk)) return true;
+    return Boolean(rec.externalRoleKeys?.[role]?.publicKeyJwk);
+  }
+
+  function intakeBlock(template, rec = null) {
     const identity = template.identity_verification;
     if (identity?.required || identity?.require_identity_match || identity?.claims?.some((claim) => claim.required)
       || template.intake_fields.some((field) => field.from_id_claim)) {
       return 'この手続きでは本人確認が必須です。Web 受付の本人確認が利用可能になるまで招待は発行できません。';
     }
-    if (template.intake_fields.some((field) => field.sensitivity === 'restricted')) {
-      return '限定閲覧の入力項目があります。担当者の鍵を設定できる受付環境で招待を発行してください。';
+    const restrictedFields = template.intake_fields.filter((field) => field.sensitivity === 'restricted');
+    if (restrictedFields.length > 0) {
+      const allRolesReady = Boolean(rec) && restrictedFields.every((field) => (
+        Array.isArray(field.allowed_roles)
+        && field.allowed_roles.length > 0
+        && field.allowed_roles.some((role) => hasConfiguredRoleKey(rec, role))
+      ));
+      if (!allRolesReady) {
+        return '限定閲覧の入力項目があります。担当者の鍵を設定できる受付環境で招待を発行してください。';
+      }
     }
     return '';
+  }
+
+  function isAllowedOnlineFormRelay(relay) {
+    if (relay === `${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`) return true;
+    if (typeof location === 'object' && location?.origin && /^https?:\/\//.test(location.origin)) {
+      if (relay === `${location.origin}/api/delivery/v1`) return true;
+    }
+    return false;
   }
 
   function intakeDefinition(rec, identity) {
     const relay = getRelayApiBase(identity.relayUrl);
     if (!rec.procedure) return spotFormV2FromRoster(rec.roster, relay);
-    const blocked = intakeBlock(parseProcedureTemplateMarkdown(rec.procedure.source));
+    const blocked = intakeBlock(parseProcedureTemplateMarkdown(rec.procedure.source), rec);
     if (blocked) throw new Error(blocked);
     if (rec.roster.owner_anchor_did !== identity.did) throw new Error('申請台帳の作成者として開いてください。');
-    if (relay !== `${DEFAULT_PUBLIC_RELAY_URL}/api/delivery/v1`) {
-      throw new Error('Web の申請受付には send.sorane.dev のリレーを指定してください。');
+    if (!isAllowedOnlineFormRelay(relay)) {
+      throw new Error('Web の申請受付には send.sorane.dev または同一オリジンのリレーを指定してください。');
     }
     const relays = identity.manifest?.relays;
     if (relays?.length !== 1 || relays[0].url !== relay || !['cloudflare', 'custom'].includes(relays[0].provider)) {
       throw new Error('受付に使うリレーで送信者情報を再公開してください。');
     }
     return { ...rec.procedure.form, relay };
+  }
+
+  async function publishManifestToRelay(relayBase, manifest) {
+    const kh = await keyHashFromDid(manifest.subject_did);
+    const res = await fetch(`${relayBase}/manifests/${kh}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(manifest),
+      redirect: 'error',
+    });
+    if (!res.ok) throw new Error(`マニフェストの公開に失敗しました（HTTP ${res.status}）`);
   }
 
   async function createRosterInvitation(rec, identity) {
@@ -241,6 +289,11 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const previous = rec.invitation;
     const snapshot = previous?.mode === 'online' && previous.formSha256 === signed.formSha256 ? previous : signed;
     await ensureManifest(identity, definition.relay);
+    if (rec.medicalKey || rec.hqEscrowKey || (rec.externalRoleKeys && Object.keys(rec.externalRoleKeys).length > 0)) {
+      const shelterManifest = await buildIntakeManifest(rec);
+      await publishManifestToRelay(definition.relay, shelterManifest);
+      identity.manifest = shelterManifest;
+    }
     const id = await publishOnlineForm(definition.relay, snapshot.signedFormToken, identity.signing, identity.keyHash);
     return { ...snapshot, mode: 'online', id };
   }
@@ -1018,18 +1071,36 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
   }
 
   async function downloadRosterAttachment(value) {
-    const bytes = base64UrlDecode(value.data_b64u);
-    const actualHash = await sha256Hex(bytes);
-    if (actualHash !== value.sha256) {
-      throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
-    }
-    const safety = assessAttachmentSafety({
-      filename: value.name,
-      declaredMimeType: value.mime_type,
-      headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
-    });
-    if (safety.risk === 'high') {
-      throw new Error(`高リスクファイルのため保存をブロックしました (${safety.reasons.join(', ')})`);
+    let bytes;
+    let safety;
+    if (isRosterBlobFileValue(value)) {
+      if (!state.identity?.signing || !state.identity?.manifest?.relays?.length) {
+        throw new Error('暗号化添付Blobを復号・取得するにはアカウントのリレー設定が必要です');
+      }
+      const downloaded = await downloadSpotAttachmentBlob(
+        state.identity.manifest.relays,
+        value,
+        {
+          rootPrivateJwk: state.identity.signing.privateJwk,
+          rootPublicJwk: state.identity.signing.publicJwk,
+        },
+      );
+      bytes = downloaded.bytes;
+      safety = downloaded.safety;
+    } else {
+      bytes = base64UrlDecode(value.data_b64u);
+      const actualHash = await sha256Hex(bytes);
+      if (actualHash !== value.sha256) {
+        throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
+      }
+      safety = assessAttachmentSafety({
+        filename: value.name,
+        declaredMimeType: value.mime_type,
+        headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+      });
+      if (safety.risk === 'high') {
+        throw new Error(`高リスクファイルのため保存をブロックしました (${safety.reasons.join(', ')})`);
+      }
     }
     const blob = new Blob([bytes], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
@@ -1038,7 +1109,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     a.download = safety.sanitizedFilename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast(`「${safety.sanitizedFilename}」を検証して保存しました`);
+    toast(`「${safety.sanitizedFilename}」を復号・検証して保存しました`);
   }
 
   function renderEntries(rec, entries) {
@@ -1055,7 +1126,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         const hay = [
           entry.entry_id,
           entry.household_id || '',
-          ...Object.values(entry.general_values).map((v) => Array.isArray(v) ? v.join(' ') : String(v)),
+          ...Object.values(entry.general_values).map((v) => Array.isArray(v) ? JSON.stringify(v) : String(v)),
         ].join(' ').toLowerCase();
         if (!hay.includes(query)) return false;
       }
@@ -1089,11 +1160,15 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const subParts = rec.procedure ? rec.roster.fields.flatMap((field) => {
         const value = entry.general_values[field.id];
         if (value === undefined || (['full_name', 'name'].includes(field.id) && value === primaryName)) return [];
-        const formatted = isRosterFileValue(value)
+        const formatted = isRosterAnyFileValue(value)
           ? `📎 ${value.name}`
-          : Array.isArray(value)
-            ? value.join('、')
-            : value;
+          : isRosterFileListValue(value)
+            ? `📎 ${value.length}件 (${value.map((f) => f.name).join(', ')})`
+            : isRosterGroupValue(value)
+              ? `${value.length}件`
+              : Array.isArray(value)
+                ? value.join('、')
+                : value;
         return [`${field.label} ${formatted}`];
       }) : [
         entry.general_values.shelter_type,
@@ -1248,20 +1323,24 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
       for (const field of rec.roster.fields) {
         const val = entry.general_values[field.id];
-        if (!isRosterFileValue(val)) continue;
-        const btnDl = document.createElement('button');
-        btnDl.type = 'button';
-        btnDl.className = 'btn small-btn';
-        btnDl.textContent = `📎 ${val.name}`;
-        btnDl.title = 'SHA-256 と安全性を検証して保存';
-        btnDl.addEventListener('click', async () => {
-          try {
-            await downloadRosterAttachment(val);
-          } catch (err) {
-            toast(err.message || 'ファイルの保存に失敗しました', 'err');
-          }
-        });
-        actWrap.append(btnDl);
+        const files = isRosterFileListValue(val) ? val : isRosterAnyFileValue(val) ? [val] : [];
+        for (const fileItem of files) {
+          const btnDl = document.createElement('button');
+          btnDl.type = 'button';
+          btnDl.className = 'btn small-btn';
+          btnDl.textContent = `${isRosterBlobFileValue(fileItem) ? '🔐' : '📎'} ${fileItem.name}`;
+          btnDl.title = isRosterBlobFileValue(fileItem)
+            ? 'E2EE暗号化Blobを取得・復号し SHA-256 と安全性を検証して保存'
+            : 'SHA-256 と安全性を検証して保存';
+          btnDl.addEventListener('click', async () => {
+            try {
+              await downloadRosterAttachment(fileItem);
+            } catch (err) {
+              toast(err.message || 'ファイルの保存に失敗しました', 'err');
+            }
+          });
+          actWrap.append(btnDl);
+        }
       }
 
       // Medical officer restricted field decryption button
@@ -1305,9 +1384,24 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         actWrap.append(btnMed);
       }
 
+      // Printable PII-free EVAC1 Paper Pass QR button (shelter mode)
+      const isShelterRow = (!rec.procedure && rec.roster.template_kind === 'evacuee')
+        || rec.procedure?.template?.id === 'shelter-evacuee-bcp-v1';
+      if (isShelterRow && entry.status !== 'removed') {
+        const btnPass = document.createElement('button');
+        btnPass.type = 'button';
+        btnPass.className = 'btn small-btn';
+        btnPass.textContent = '🪪 紙QR';
+        btnPass.title = 'スマホ非所持者向けの PII なし簡易避難者証 QR を表示・印刷します';
+        btnPass.addEventListener('click', () => {
+          void showEvacueePassCard(rec, entry);
+        });
+        actWrap.append(btnPass);
+      }
+
       tdAct.append(actWrap);
       tr.append(tdMain, tdStatus, tdTrust, tdMeta, tdCheckin, tdAct);
-      if (rec.procedure) {
+      if (rec.procedure && rec.procedure.template.id !== 'shelter-evacuee-bcp-v1') {
         tdCheckin.hidden = true;
       }
       return tr;
@@ -1455,27 +1549,28 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
     const summary = summarizeRoster(rec.roster, entries);
     const procedure = rec.procedure;
-    const isEvacuee = !procedure && rec.roster.template_kind === 'evacuee';
+    const isShelterProcedure = procedure?.template?.id === 'shelter-evacuee-bcp-v1';
+    const isEvacuee = (!procedure && rec.roster.template_kind === 'evacuee') || isShelterProcedure;
     for (const id of ['roster-manual-card', 'roster-hq-card', 'btn-roster-enable-medical']) {
       $(id)?.classList.toggle('hidden', !isEvacuee);
     }
     for (const id of ['roster-summary-grid', 'roster-vc-card']) {
-      $(id)?.classList.toggle('hidden', Boolean(procedure));
+      $(id)?.classList.toggle('hidden', Boolean(procedure) && !isShelterProcedure);
     }
-    $('roster-supply-round').classList.toggle('hidden', Boolean(procedure));
-    $('roster-entries-card').classList.toggle('procedure-responses', Boolean(rec.eventInfo));
-    $('roster-entries-heading').textContent = procedure
+    $('roster-supply-round').classList.toggle('hidden', Boolean(procedure) && !isShelterProcedure);
+    $('roster-entries-card').classList.toggle('procedure-responses', Boolean(rec.eventInfo) && !isShelterProcedure);
+    $('roster-entries-heading').textContent = (procedure && !isShelterProcedure)
       ? `回答 ${entries.filter((entry) => entry.status !== 'removed').length} 件` : '名簿一覧・物資配給打刻';
     $('procedure-active')?.classList.toggle('hidden', !procedure);
-    $('roster-checkin-heading').hidden = Boolean(procedure);
+    $('roster-checkin-heading').hidden = Boolean(procedure) && !isShelterProcedure;
     $('roster-actions-heading').hidden = false;
     const filters = $('roster-filter-status').options;
-    filters[0].textContent = procedure ? 'すべて（取り消し除く）' : 'すべて（抹消除く）';
+    filters[0].textContent = (procedure && !isShelterProcedure) ? 'すべて（取り消し除く）' : 'すべて（抹消除く）';
     for (const [value, label] of getStatusOptions(rec)) {
       const option = [...filters].find((filter) => filter.value === value);
-      if (option) option.textContent = procedure ? label : `${label} (${value})`;
+      if (option) option.textContent = (procedure && !isShelterProcedure) ? label : `${label} (${value})`;
     }
-    const blocked = procedure && intakeBlock(procedure.template);
+    const blocked = procedure && intakeBlock(procedure.template, rec);
     if (procedure) {
       renderProcedure($('procedure-active-content'), procedure.template);
       $('procedure-intake-status').textContent = blocked || '';
@@ -1491,17 +1586,21 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     } else if (!$('roster-refresh-status').textContent) {
       $('roster-refresh-status').textContent = procedure && !rec.invitation ? '下書きです。リンクを発行すると回答を受け取れます。' : '';
     }
-    if (!procedure) renderSummary(rec.roster, entries);
+    if (!procedure || isShelterProcedure) renderSummary(rec.roster, entries);
     renderDuplicateBanner(rec);
     $('roster-invite-heading').textContent = procedure ? '回答リンクとQR' : '回答の招待・回収（soraneSpot v2）';
     $('btn-roster-gen-qr').textContent = rec?.procedure ? '回答リンクを発行' : '招待 URL・QR を生成';
-    $('roster-offline-intake').classList.toggle('hidden', Boolean(rec?.procedure && rec.invitation?.mode !== 'inline' && rec.invitation?.mode !== 'reference'));
+    $('roster-offline-intake').classList.toggle(
+      'hidden',
+      Boolean(rec?.procedure && !isShelterProcedure && rec.invitation?.mode !== 'inline' && rec.invitation?.mode !== 'reference'),
+    );
     if (detailPanel === 'share') {
       renderInviteBox(rec);
       renderOnlineLinkStatus(rec);
     }
     renderEntries(rec, entries);
     if (isEvacuee) renderHqReport(rec.roster, entries);
+    renderBcpKeysStatus(rec);
 
     const vcStatusEl = $('roster-vc-status');
     if (vcStatusEl) {
@@ -1510,31 +1609,77 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
 
     const medBtn = $('btn-roster-enable-medical');
     if (medBtn) {
-      medBtn.textContent = rec.medicalKey ? '🩺 救護班鍵 有効済' : '🩺 救護班鍵を有効化';
+      medBtn.textContent = rec.externalRoleKeys?.medical_officer
+        ? '🩺 外部救護班鍵 設定済'
+        : (rec.medicalKey ? '🩺 救護班鍵 有効済' : '🩺 救護班鍵を有効化');
+    }
+  }
+
+  function renderBcpKeysStatus(rec) {
+    const statusEl = $('roster-bcp-keys-status');
+    const escrowInput = $('roster-hq-escrow-jwk');
+    const extMedInput = $('roster-external-medical-jwk');
+    const peersInput = $('roster-sync-peer-dids');
+    if (escrowInput && (typeof document === 'undefined' || document.activeElement !== escrowInput)) {
+      escrowInput.value = rec.hqEscrowKey?.publicKeyJwk ? JSON.stringify(rec.hqEscrowKey.publicKeyJwk) : '';
+    }
+    if (extMedInput && (typeof document === 'undefined' || document.activeElement !== extMedInput)) {
+      extMedInput.value = rec.externalRoleKeys?.medical_officer?.publicKeyJwk
+        ? JSON.stringify(rec.externalRoleKeys.medical_officer.publicKeyJwk) : '';
+    }
+    if (peersInput && (typeof document === 'undefined' || document.activeElement !== peersInput)) {
+      peersInput.value = (rec.syncPeerDids || []).join('\n');
+    }
+    if (statusEl) {
+      const escrowTxt = rec.hqEscrowKey ? `設定済 (${rec.hqEscrowKey.alg})` : '未設定';
+      const medTxt = rec.externalRoleKeys?.medical_officer
+        ? `外部公開鍵 (${rec.externalRoleKeys.medical_officer.alg}・暗号化専用)`
+        : (rec.medicalKey ? `ローカル鍵 (${rec.medicalKey.alg})` : '未設定');
+      const peerCount = (rec.syncPeerDids || []).length;
+      statusEl.textContent = `本部エスクロー: ${escrowTxt} / 救護班鍵: ${medTxt} / 同期ピア: ${peerCount} 件`;
     }
   }
 
   async function buildIntakeManifest(rec) {
-    if (!rec.medicalKey) return state.identity.manifest;
-    return createSignedManifest({
-      rootPrivateJwk: state.identity.signing.privateJwk,
-      rootPublicJwk: state.identity.signing.publicJwk,
-      seq: (state.identity.manifest?.seq || 1) + 1,
-      encryptionKeys: [
-        {
-          id: state.identity.encryption.id,
-          alg: state.identity.encryption.alg,
-          publicKeyJwk: state.identity.encryption.publicJwk,
-          role: 'general',
-        },
-        {
-          id: rec.medicalKey.id,
-          alg: rec.medicalKey.alg,
-          publicKeyJwk: rec.medicalKey.publicJwk,
-          role: 'medical_officer',
-        },
-      ],
+    const roleKeys = [];
+    if (rec.externalRoleKeys?.medical_officer) {
+      roleKeys.push({
+        id: rec.externalRoleKeys.medical_officer.id || '#medical_officer_ext',
+        alg: rec.externalRoleKeys.medical_officer.alg,
+        publicKeyJwk: rec.externalRoleKeys.medical_officer.publicKeyJwk,
+        role: 'medical_officer',
+      });
+    } else if (rec.medicalKey) {
+      roleKeys.push({
+        id: rec.medicalKey.id,
+        alg: rec.medicalKey.alg,
+        publicKeyJwk: rec.medicalKey.publicJwk,
+        role: 'medical_officer',
+      });
+    }
+    if (rec.externalRoleKeys) {
+      for (const [role, spec] of Object.entries(rec.externalRoleKeys)) {
+        if (role === 'medical_officer' || !spec?.publicKeyJwk) continue;
+        roleKeys.push({
+          id: spec.id || `#role_${role}`,
+          alg: spec.alg,
+          publicKeyJwk: spec.publicKeyJwk,
+          role,
+        });
+      }
+    }
+    if (roleKeys.length === 0 && !rec.hqEscrowKey) return state.identity.manifest;
+    return buildShelterRecipientManifest({
+      rootSigning: state.identity.signing,
+      generalKey: {
+        id: state.identity.encryption.id,
+        alg: state.identity.encryption.alg,
+        publicKeyJwk: state.identity.encryption.publicJwk,
+      },
+      roleKeys,
+      hqEscrowKey: rec.hqEscrowKey || undefined,
       relays: state.identity.manifest.relays,
+      seq: (state.identity.manifest?.seq || 1) + 1,
     });
   }
 
@@ -2230,6 +2375,148 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (rec) return refreshResponses(rec);
   });
 
+  function parsePublicEncryptionJwkInput(rawText, label) {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`${label} の JSON 形式が正しくありません`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`${label} は JWK オブジェクトを指定してください`);
+    }
+    if ('d' in parsed || 'seed' in parsed || 'priv' in parsed || 'k' in parsed) {
+      throw new Error(`${label} には秘密鍵ではなく公開鍵 JWK のみを貼り付けてください`);
+    }
+    let alg = null;
+    if (parsed.kty === 'AKP' && (parsed.alg === 'X-Wing' || parsed.alg === 'ML-KEM-1024')) {
+      alg = parsed.alg;
+    } else if (parsed.kty === 'OKP' && parsed.crv === 'X-Wing') {
+      alg = 'X-Wing';
+    } else if (parsed.kty === 'EC' && parsed.crv === 'P-256') {
+      alg = 'ECDH-ES+HKDF-256';
+    } else if (typeof parsed.alg === 'string' && ['X-Wing', 'ML-KEM-1024', 'ECDH-ES+HKDF-256'].includes(parsed.alg)) {
+      alg = parsed.alg;
+    }
+    if (!alg) {
+      throw new Error(`${label} は X-Wing / ML-KEM-1024 / P-256 の公開鍵 JWK を指定してください`);
+    }
+    return { alg, publicKeyJwk: parsed };
+  }
+
+  async function resolveSyncPeerManifests(rec) {
+    const peerDids = Array.isArray(rec.syncPeerDids) ? rec.syncPeerDids : [];
+    const manifests = [];
+    const relayBase = getRelayApiBase(state.identity?.relayUrl);
+    for (const did of peerDids) {
+      if (!did || did === state.identity?.did) continue;
+      try {
+        const kh = await keyHashFromDid(did);
+        const res = await fetch(`${relayBase}/manifests/${kh}`, { redirect: 'error' });
+        if (!res.ok) continue;
+        const verified = await verifySignedManifest(await res.json());
+        manifests.push(verified);
+      } catch {
+        // Ignore unreachable peer during offline/partial connectivity.
+      }
+    }
+    return manifests;
+  }
+
+  async function showEvacueePassCard(rec, entry) {
+    if (!state.identity?.signing || !rec || !entry) return;
+    const card = $('roster-evacuee-pass-card');
+    if (!card) return;
+    const shortCode = entry.entry_id.replace(/^ent_(?:staff_)?/, '').slice(-6).toUpperCase();
+    const receiptCode = `受付番号: ${shortCode}`;
+    const { token } = await createEvacueePassToken({
+      rosterId: rec.roster.roster_id,
+      entryId: entry.entry_id,
+      issuerSigning: state.identity.signing,
+      receiptCode: shortCode,
+    });
+    const titleEl = $('evac-pass-shelter-title');
+    if (titleEl) titleEl.textContent = rec.roster.title;
+    const codeEl = $('evac-pass-receipt-code');
+    if (codeEl) codeEl.textContent = receiptCode;
+    const canvas = $('evac-pass-qr');
+    if (canvas) {
+      const { drawQrCode } = await import('../spot/qr.js');
+      drawQrCode(canvas, token, { moduleSize: 5, quietZone: 4 });
+    }
+    card.classList.remove('hidden');
+  }
+
+  $('btn-evac-pass-close')?.addEventListener('click', () => {
+    $('roster-evacuee-pass-card')?.classList.add('hidden');
+  });
+
+  $('btn-evac-pass-print')?.addEventListener('click', () => {
+    const cleanup = () => document.body?.classList?.remove('printing-evacuee-pass');
+    document.body?.classList?.add('printing-evacuee-pass');
+    window.addEventListener?.('afterprint', cleanup, { once: true });
+    window.print?.();
+    setTimeout(cleanup, 1500);
+  });
+
+  async function handleScannedOrPastedToken(rec, rawToken) {
+    const trimmed = String(rawToken || '').trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith(EVACUEE_PASS_PREFIX)) {
+      if (!state.identity?.signing) {
+        toast('先にアカウントを作成・復号してください', 'err');
+        return;
+      }
+      const allowedIssuers = [
+        rec.roster.owner_anchor_did,
+        state.identity.did,
+        ...(rec.syncPeerDids || []),
+      ].filter(Boolean);
+      const verified = await verifyEvacueePassToken(trimmed, {
+        expectedRosterId: rec.roster.roster_id,
+        allowedIssuerDids: allowedIssuers,
+      });
+      const entries = materializeRosterEntries(rec.roster, rec.events || []);
+      const entry = entries.find((e) => e.entry_id === verified.entryId);
+      if (!entry || entry.status === 'removed') {
+        toast('該当する有効な避難者レコードが見つかりません（未同期または抹消済み）', 'err');
+        return;
+      }
+      const roundId = ($('roster-supply-round')?.value || 'supply:配給1回目').trim() || 'supply:配給1回目';
+      const dup = checkSupplyRoundDuplicate(entry, entries, roundId);
+      const displayName = String(entry.general_values.full_name || entry.entry_id);
+      if (dup.duplicate) {
+        const scopeLabel = dup.scope === 'household'
+          ? `同一世帯（${dup.matchedName}）が受領済み`
+          : '本人が受領済み';
+        toast(`⚠ 重複受給ブロック: ${displayName} は「${roundId}」を${scopeLabel}です`, 'err');
+        return;
+      }
+      const ev = await createSignedRosterEvent({
+        rosterId: rec.roster.roster_id,
+        entryId: entry.entry_id,
+        actorSigning: state.identity.signing,
+        body: {
+          kind: 'entry.checkin',
+          checkin: {
+            checkin_id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: roundId,
+            recorded_at: Date.now(),
+            note: verified.receiptCode ? `EVAC1:${verified.receiptCode}` : 'EVAC1',
+          },
+        },
+      });
+      rec.events = mergeRosterEvents(rec.events || [], [ev]);
+      saveState();
+      renderRosterView();
+      toast(`✓ 紙QR確認: ${displayName} に「${roundId}」を打刻しました`);
+      return;
+    }
+    await ingestSpotEnvelopes(rec, [trimmed], { offlineOnly: true });
+  }
+
   $('btn-roster-cam-scan')?.addEventListener('click', async () => {
     const rec = currentRecord();
     if (!rec) return;
@@ -2239,11 +2526,11 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       const video = $('roster-cam-video');
       video?.classList.remove('hidden');
       $('btn-roster-cam-stop')?.classList.remove('hidden');
-      toast('カメラ連続スキャンを開始しました。回答 QR（SPOT1:）を映してください。');
+      toast('カメラ連続スキャンを開始しました。回答 QR（SPOT1:）または避難者証 QR（EVAC1:）を映してください。');
       cameraScanner = await startCameraQrScanner(video, {
-        acceptPrefixes: ['SPOT1:', 'sdd1:'],
+        acceptPrefixes: ['SPOT1:', EVACUEE_PASS_PREFIX, 'sdd1:'],
         onDetect: async (token) => {
-          await ingestSpotEnvelopes(rec, [token], { offlineOnly: true });
+          await handleScannedOrPastedToken(rec, token);
         },
       });
     } catch (err) {
@@ -2263,10 +2550,10 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const raw = input?.value?.trim();
     if (!rec || !raw) return;
     try {
-      await ingestSpotEnvelopes(rec, [raw], { offlineOnly: true });
+      await handleScannedOrPastedToken(rec, raw);
       input.value = '';
     } catch (err) {
-      toast(err.message || 'オフライン回答の復号に失敗しました', 'err');
+      toast(err.message || 'オフラインコードの処理に失敗しました', 'err');
     }
   });
 
@@ -2278,9 +2565,35 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     try {
       const { readResponseQrImage } = await import('../spot/qr.js');
       const token = await readResponseQrImage(file);
-      await ingestSpotEnvelopes(rec, [token], { offlineOnly: true });
+      await handleScannedOrPastedToken(rec, token);
     } catch (err) {
-      toast(err.message || '回答 QR 画像の読取に失敗しました', 'err');
+      toast(err.message || 'QR 画像の読取に失敗しました', 'err');
+    }
+  });
+
+  $('btn-roster-save-bcp-keys')?.addEventListener('click', () => {
+    const rec = currentRecord();
+    if (!rec) return;
+    try {
+      const escrowSpec = parsePublicEncryptionJwkInput($('roster-hq-escrow-jwk')?.value, '本部エスクロー公開鍵');
+      const extMedSpec = parsePublicEncryptionJwkInput($('roster-external-medical-jwk')?.value, '外部救護班公開鍵');
+      const peersRaw = ($('roster-sync-peer-dids')?.value || '')
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const did of peersRaw) {
+        if (!did.startsWith('did:jwk:')) {
+          throw new Error(`同期ピア DID は did:jwk: 形式で指定してください: ${did}`);
+        }
+      }
+      rec.hqEscrowKey = escrowSpec ? { id: '#hq_escrow', ...escrowSpec } : null;
+      rec.externalRoleKeys = extMedSpec ? { medical_officer: { id: '#medical_officer_ext', ...extMedSpec } } : {};
+      rec.syncPeerDids = [...new Set(peersRaw)];
+      saveState();
+      renderRosterView();
+      toast('災害 BCP 鍵設定（本部エスクロー・救護班・同期ピア）を保存しました');
+    } catch (err) {
+      toast(err.message || 'BCP 鍵設定の保存に失敗しました', 'err');
     }
   });
 
@@ -2315,7 +2628,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const entryId = `ent_staff_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const restrictedEnvelopes = {};
     if (medicalNotes) {
-      if (!rec.medicalKey) {
+      if (!rec.externalRoleKeys?.medical_officer && !rec.medicalKey) {
         rec.medicalKey = await generateEncryptionKeyPair('#medical_officer', 'X-Wing');
       }
       const intakeManifest = await buildIntakeManifest(rec);
@@ -2326,6 +2639,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         rosterId: rec.roster.roster_id,
         entryId,
         allowedRoles: ['medical_officer'],
+        includeHqEscrow: true,
         values: { medical_notes: medicalNotes },
       });
     }
@@ -2372,7 +2686,9 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
       $('manual-zone').value = '';
     }
     renderRosterView();
-    toast(`「${fullName}」をスタッフ代理登録しました`);
+    const createdEntry = materializeRosterEntries(rec.roster, rec.events || []).find((e) => e.entry_id === entryId);
+    if (createdEntry) void showEvacueePassCard(rec, createdEntry);
+    toast(`「${fullName}」をスタッフ代理登録し、紙QR避難者証を生成しました`);
   }
 
   $('roster-manual-form')?.addEventListener('submit', (e) => {
@@ -2410,10 +2726,13 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const rec = currentRecord();
     if (!rec || !state.identity?.signing || !state.identity?.encryption || !state.identity?.manifest) return;
     try {
+      const peerManifests = await resolveSyncPeerManifests(rec);
+      const syncManifest = await buildIntakeManifest(rec);
       const adapter = createRelayEnvelopeRosterSyncAdapter({
         rosterId: rec.roster.roster_id,
         senderSigning: state.identity.signing,
-        syncRecipientManifest: state.identity.manifest,
+        syncRecipientManifest: syncManifest,
+        peerManifests,
         syncRecipientKeys: {
           signing: state.identity.signing,
           encryption: state.identity.encryption.privateJwk,
@@ -2426,7 +2745,8 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         saveState();
         renderRosterView();
       }
-      toast(`リレー同期完了: 送信 ${pushed.pushed} 件 / 受信 ${pulled.events.length} 件`);
+      const peerInfo = peerManifests.length > 0 ? `（ピア ${peerManifests.length} 件へ配信）` : '';
+      toast(`リレー同期完了${peerInfo}: 送信 ${pushed.pushed} 件 / 受信 ${pulled.events.length} 件`);
     } catch (err) {
       toast(err.message || 'リレー同期に失敗しました', 'err');
     }
@@ -2441,12 +2761,30 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     toast('マスク済み CSV を出力しました');
   });
 
-  $('btn-roster-export-bundle')?.addEventListener('click', () => {
+  $('btn-roster-export-bundle')?.addEventListener('click', async () => {
     const rec = currentRecord();
     if (!rec) return;
-    const bundle = exportRosterEventsBundle(rec.roster.roster_id, rec.events || []);
-    downloadText(`${rec.roster.roster_id}-sync-bundle.json`, bundle, 'application/json;charset=utf-8');
-    toast('オフライン同期バンドルを書き出しました');
+    try {
+      if (state.identity?.signing && state.identity?.encryption && state.identity?.manifest) {
+        const manifest = await buildIntakeManifest(rec);
+        const encrypted = await exportEncryptedRosterEventsBundle({
+          rosterId: rec.roster.roster_id,
+          events: rec.events || [],
+          senderSigning: state.identity.signing,
+          recipientManifest: manifest,
+          allowedRoles: ['general', HQ_ESCROW_ROLE],
+        });
+        downloadText(`${rec.roster.roster_id}-sync-bundle.sroster.cose`, encrypted, 'text/plain;charset=utf-8');
+        const escrowLabel = rec.hqEscrowKey ? '（本部エスクロー鍵にも多重暗号化）' : '';
+        toast(`暗号化オフライン同期バンドルを書き出しました${escrowLabel}`);
+        return;
+      }
+      const bundle = exportRosterEventsBundle(rec.roster.roster_id, rec.events || []);
+      downloadText(`${rec.roster.roster_id}-sync-bundle.json`, bundle, 'application/json;charset=utf-8');
+      toast('オフライン同期バンドルを書き出しました');
+    } catch (err) {
+      toast(err.message || '同期バンドルの書き出しに失敗しました', 'err');
+    }
   });
 
   $('input-roster-import-bundle')?.addEventListener('change', async (e) => {
@@ -2456,13 +2794,15 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     if (!file || !rec) return;
     try {
       const text = await file.text();
-      const { accepted, rejected } = await importRosterEventsBundle(text, {
+      const { accepted, rejected, encrypted } = await importAnyRosterEventsBundle(text, {
         expectedRosterId: rec.roster.roster_id,
+        recipientPrivateJwk: state.identity?.encryption?.privateJwk,
+        recipientDid: state.identity?.did,
       });
       rec.events = mergeRosterEvents(rec.events || [], accepted);
       saveState();
       renderRosterView();
-      toast(`同期バンドルを取込: 有効 ${accepted.length} 件 / 拒否 ${rejected} 件`);
+      toast(`${encrypted ? '暗号化' : ''}同期バンドルを取込: 有効 ${accepted.length} 件 / 拒否 ${rejected} 件`);
     } catch (err) {
       toast(err.message || '同期バンドルの取込に失敗しました', 'err');
     }
@@ -2665,10 +3005,13 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     const rec = currentRecord();
     if (!rec || !state.identity?.signing || !state.identity?.encryption || !state.identity?.manifest) return;
     try {
+      const peerManifests = await resolveSyncPeerManifests(rec);
+      const syncManifest = await buildIntakeManifest(rec);
       const adapter = createS3SnapshotRosterSyncAdapter({
         rosterId: rec.roster.roster_id,
         senderSigning: state.identity.signing,
-        syncRecipientManifest: state.identity.manifest,
+        syncRecipientManifest: syncManifest,
+        peerManifests,
         syncRecipientKeys: {
           signing: state.identity.signing,
           encryption: state.identity.encryption.privateJwk,
@@ -2682,7 +3025,8 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
         saveState();
         renderRosterView();
       }
-      toast(`S3 スナップショット同期完了 (${pushed.tier}): 送信 ${pushed.pushed} 件 / 受信 ${pulled.events.length} 件`);
+      const peerInfo = peerManifests.length > 0 ? ` / ピア ${peerManifests.length} 件` : '';
+      toast(`S3 スナップショット同期完了 (${pushed.tier}${peerInfo}): 送信 ${pushed.pushed} 件 / 受信 ${pulled.events.length} 件`);
     } catch (err) {
       toast(err.message || 'S3 スナップショット同期に失敗しました', 'err');
     }

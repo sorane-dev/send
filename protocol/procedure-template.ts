@@ -10,6 +10,8 @@
 import { base64UrlEncode } from './cose-envelope.js';
 import {
   ROSTER_SCHEMA,
+  isRosterFieldVisible,
+  validateRosterFieldConditions,
   validateRosterFieldDefinition,
   validateRosterFieldValue,
   type CredentialTemplate,
@@ -18,8 +20,10 @@ import {
   type RosterEntryStatus,
   type RosterExportMask,
   type RosterField,
+  type RosterFieldCondition,
   type RosterFieldType,
   type RosterFieldValue,
+  type RosterFileStorageMode,
 } from './roster.js';
 import type { SpotFormV2 } from './spot-intake.js';
 import {
@@ -55,6 +59,11 @@ export interface ProcedureFieldSpec {
   options?: string[];
   accept?: string[];
   max_file_bytes?: number;
+  max_files?: number;
+  storage_mode?: RosterFileStorageMode;
+  subfields?: ProcedureFieldSpec[];
+  max_items?: number;
+  visible_when?: RosterFieldCondition;
   required: boolean;
   sensitivity: 'general' | 'restricted';
   allowed_roles?: string[];
@@ -349,9 +358,11 @@ function parseMarkdownSections(md: string): Array<{ heading: string; content: st
   return sections;
 }
 
-function normalizeFieldSpec(input: unknown, path: string, applicant = false): ProcedureFieldSpec {
+function normalizeFieldSpec(input: unknown, path: string, applicant = false, depth = 0): ProcedureFieldSpec {
   const raw = procedureMapping(input, path, [
-    'id', 'label', 'type', 'options', 'accept', 'max_file_bytes', 'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
+    'id', 'label', 'type', 'options', 'accept', 'max_file_bytes', 'max_files', 'storage_mode',
+    'subfields', 'max_items', 'visible_when',
+    'required', 'sensitivity', 'allowed_roles', 'dedup_key', 'export_mask', 'from_id_claim',
     ...(applicant ? ['input_help', 'input_hint'] : []),
   ]);
   if (typeof raw.id !== 'string' || typeof raw.label !== 'string') {
@@ -385,6 +396,40 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     || String(raw.type) !== 'file')) {
     invalidSetting(raw, 'max_file_bytes', `${path}.max_file_bytes requires an integer byte limit and type file`);
   }
+  const maxFiles = raw.max_files;
+  if (maxFiles !== undefined && (typeof maxFiles !== 'number' || !Number.isSafeInteger(maxFiles)
+    || String(raw.type) !== 'file')) {
+    invalidSetting(raw, 'max_files', `${path}.max_files requires an integer file count limit and type file`);
+  }
+  const storageMode = raw.storage_mode;
+  if (storageMode !== undefined && ((storageMode !== 'inline' && storageMode !== 'blob')
+    || String(raw.type) !== 'file')) {
+    invalidSetting(raw, 'storage_mode', `${path}.storage_mode must be inline or blob on a file field`);
+  }
+  let subfields: ProcedureFieldSpec[] | undefined;
+  if (raw.subfields !== undefined) {
+    if (String(raw.type) !== 'repeatable_group' || depth > 0 || !Array.isArray(raw.subfields) || raw.subfields.length === 0) {
+      invalidSetting(raw, 'subfields', `${path}.subfields requires a non-empty list on a top-level repeatable_group`);
+    }
+    subfields = raw.subfields.map((sf, idx) => normalizeFieldSpec(sf, `${path}.subfields[${idx}]`, applicant, depth + 1));
+  }
+  const maxItems = raw.max_items;
+  if (maxItems !== undefined && (typeof maxItems !== 'number' || !Number.isSafeInteger(maxItems)
+    || String(raw.type) !== 'repeatable_group')) {
+    invalidSetting(raw, 'max_items', `${path}.max_items requires an integer limit on a repeatable_group field`);
+  }
+  let visibleWhen: RosterFieldCondition | undefined;
+  if (raw.visible_when !== undefined) {
+    const condRaw = procedureMapping(raw.visible_when, `${path}.visible_when`, ['field', 'equals', 'in']);
+    if (typeof condRaw.field !== 'string' || !condRaw.field.trim()) {
+      invalidSetting(condRaw, 'field', `${path}.visible_when.field must be a field id`);
+    }
+    visibleWhen = {
+      field: condRaw.field,
+      ...(condRaw.equals !== undefined ? { equals: condRaw.equals as string | number | boolean } : {}),
+      ...(condRaw.in !== undefined ? { in: condRaw.in as Array<string | number | boolean> } : {}),
+    };
+  }
   const roles = raw.allowed_roles;
   if (roles !== undefined && (raw.sensitivity !== 'restricted' || !Array.isArray(roles)
     || roles.some((role) => typeof role !== 'string' || !role.trim()))) {
@@ -410,6 +455,11 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     ...(Array.isArray(options) ? { options } : {}),
     ...(Array.isArray(accept) ? { accept: accept.map((m) => m.trim().toLowerCase()) } : {}),
     ...(typeof maxFileBytes === 'number' ? { max_file_bytes: maxFileBytes } : {}),
+    ...(typeof maxFiles === 'number' ? { max_files: maxFiles } : {}),
+    ...(storageMode === 'inline' || storageMode === 'blob' ? { storage_mode: storageMode } : {}),
+    ...(subfields ? { subfields } : {}),
+    ...(typeof maxItems === 'number' ? { max_items: maxItems } : {}),
+    ...(visibleWhen ? { visible_when: visibleWhen } : {}),
     ...(Array.isArray(roles) ? { allowed_roles: roles } : {}),
     ...(raw.dedup_key ? { dedup_key: true } : {}),
     ...(mask !== undefined ? { export_mask: mask } : {}),
@@ -417,7 +467,7 @@ function normalizeFieldSpec(input: unknown, path: string, applicant = false): Pr
     ...(inputHelp !== undefined ? { input_help: inputHelp.trim() } : {}),
     ...(inputHint === 'name' || inputHint === 'tel' ? { input_hint: inputHint } : {}),
   };
-  validateRosterFieldDefinition(spec);
+  validateRosterFieldDefinition(spec, depth);
   return spec;
 }
 
@@ -522,6 +572,9 @@ export function parseProcedureTemplateMarkdown(markdownText: string): ParsedProc
     if (allFieldIds.has(f.id)) throw new Error(`Duplicate procedure field id: ${f.id}`);
     allFieldIds.add(f.id);
   }
+  // Ensure applicant-facing intake_fields never reference internal review_fields, and full field graph is a DAG.
+  validateRosterFieldConditions(intakeFields);
+  validateRosterFieldConditions([...intakeFields, ...reviewFields]);
 
   const credRaw = fm.credential === undefined ? {} : procedureMapping(fm.credential, 'credential', [
     'template_id', 'formats', 'validity_days', 'mdoc', 'sd_jwt', 'claims',
@@ -648,19 +701,51 @@ function fieldTypeToJsonSchema(field: ProcedureFieldSpec): Record<string, unknow
       return { type: 'string', enum: field.options ?? [], title: field.label };
     case 'multiselect':
       return { type: 'array', items: { type: 'string', enum: field.options ?? [] }, title: field.label };
-    case 'file':
+    case 'file': {
+      const isBlob = field.storage_mode === 'blob';
+      const itemSchema: Record<string, unknown> = isBlob
+        ? {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              mime_type: { type: 'string', enum: field.accept ?? [] },
+              size: { type: 'integer', minimum: 1, maximum: field.max_file_bytes ?? 10 * 1024 * 1024 },
+              sha256: { type: 'string' },
+              doc_id: { type: 'string' },
+              blob_ref: { type: 'object' },
+            },
+            required: ['name', 'mime_type', 'size', 'sha256', 'doc_id', 'blob_ref'],
+          }
+        : {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              mime_type: { type: 'string', enum: field.accept ?? [] },
+              size: { type: 'integer', minimum: 1, maximum: field.max_file_bytes ?? 262144 },
+              sha256: { type: 'string' },
+              data_b64u: { type: 'string' },
+            },
+            required: ['name', 'mime_type', 'size', 'sha256', 'data_b64u'],
+          };
+      if ((field.max_files ?? 1) > 1) {
+        return { type: 'array', title: field.label, maxItems: field.max_files, items: itemSchema };
+      }
+      return { ...itemSchema, title: field.label };
+    }
+    case 'repeatable_group': {
+      const props: Record<string, Record<string, unknown>> = Object.create(null);
+      const req: string[] = [];
+      for (const sf of field.subfields ?? []) {
+        props[sf.id] = fieldTypeToJsonSchema(sf);
+        if (sf.required) req.push(sf.id);
+      }
       return {
-        type: 'object',
+        type: 'array',
         title: field.label,
-        properties: {
-          name: { type: 'string' },
-          mime_type: { type: 'string', enum: field.accept ?? [] },
-          size: { type: 'integer', minimum: 1, maximum: field.max_file_bytes ?? 262144 },
-          sha256: { type: 'string' },
-          data_b64u: { type: 'string' },
-        },
-        required: ['name', 'mime_type', 'size', 'sha256', 'data_b64u'],
+        maxItems: field.max_items ?? 10,
+        items: { type: 'object', properties: props, required: req, additionalProperties: false },
       };
+    }
     default:
       return { type: 'string', title: field.label };
   }
@@ -682,6 +767,7 @@ export function prepareProcedureSdJwtEntry(
 
   const review = new Map(template.review_fields.map(field => [field.id, field]));
   const intake = new Map(template.intake_fields.map(field => [field.id, field]));
+  const combinedValues: Record<string, unknown> = { ...entry.general_values, ...reviewValues };
   const read = (field: ProcedureFieldSpec, values: Readonly<Record<string, unknown>>) => {
     const value = Object.hasOwn(values, field.id) ? values[field.id] : undefined;
     try {
@@ -691,7 +777,7 @@ export function prepareProcedureSdJwtEntry(
     }
   };
   for (const field of review.values()) {
-    if (field.required) read(field, reviewValues);
+    if (field.required && isRosterFieldVisible(field, combinedValues)) read(field, reviewValues);
   }
 
   const projected = new Map<string, RosterFieldValue>();
@@ -699,7 +785,7 @@ export function prepareProcedureSdJwtEntry(
     const reviewField = review.get(id);
     const field = reviewField ?? intake.get(id);
     if (!field) throw new Error(`証明書の項目に対応する定義がありません（${id}）。`);
-    if (field.sensitivity === 'restricted' || field.type === 'file') {
+    if (field.sensitivity === 'restricted' || field.type === 'file' || field.type === 'repeatable_group') {
       throw new Error(`「${field.label}」はこの画面から証明書に含められません。`);
     }
     const value = read(field, reviewField ? reviewValues : entry.general_values);
@@ -736,6 +822,11 @@ export function compileProcedureTemplate(
       ...(f.options ? { options: [...f.options] } : {}),
       ...(f.accept ? { accept: [...f.accept] } : {}),
       ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
+      ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
+      ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
+      ...(f.subfields ? { subfields: f.subfields.map(toRosterField) } : {}),
+      ...(f.max_items !== undefined ? { max_items: f.max_items } : {}),
+      ...(f.visible_when ? { visible_when: { ...f.visible_when, ...(f.visible_when.in ? { in: [...f.visible_when.in] } : {}) } } : {}),
       ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
       ...(f.dedup_key ? { dedup_key: true } : {}),
       ...(f.export_mask ? { export_mask: f.export_mask } : {}),
@@ -812,6 +903,24 @@ export function compileProcedureTemplate(
   };
 
   // Applicant-only SpotFormV2 (strictly excludes internal review_fields!)
+  const toSpotField = (f: ProcedureFieldSpec): SpotFormV2['fields'][number] => ({
+    id: f.id,
+    label: f.label,
+    type: f.type,
+    required: f.required,
+    sensitivity: f.sensitivity,
+    ...(f.options ? { options: [...f.options] } : {}),
+    ...(f.accept ? { accept: [...f.accept] } : {}),
+    ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
+    ...(f.max_files !== undefined ? { max_files: f.max_files } : {}),
+    ...(f.storage_mode ? { storage_mode: f.storage_mode } : {}),
+    ...(f.subfields ? { subfields: f.subfields.map(toSpotField) } : {}),
+    ...(f.max_items !== undefined ? { max_items: f.max_items } : {}),
+    ...(f.visible_when ? { visible_when: { ...f.visible_when, ...(f.visible_when.in ? { in: [...f.visible_when.in] } : {}) } } : {}),
+    ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
+    ...(f.input_help ? { input_help: f.input_help } : {}),
+    ...(f.input_hint ? { input_hint: f.input_hint } : {}),
+  });
   const spotFormV2: Omit<SpotFormV2, 'schema' | 'receiverDid'> = {
     id: template.id.length <= 57 ? `${template.id}-intake` : template.id,
     rosterId,
@@ -822,19 +931,7 @@ export function compileProcedureTemplate(
       version: template.version,
       ...(template.applicant_guide ? { guidance: template.applicant_guide } : {}),
     },
-    fields: template.intake_fields.map((f) => ({
-      id: f.id,
-      label: f.label,
-      type: f.type,
-      required: f.required,
-      sensitivity: f.sensitivity,
-      ...(f.options ? { options: [...f.options] } : {}),
-      ...(f.accept ? { accept: [...f.accept] } : {}),
-      ...(f.max_file_bytes !== undefined ? { max_file_bytes: f.max_file_bytes } : {}),
-      ...(f.allowed_roles ? { allowed_roles: [...f.allowed_roles] } : {}),
-      ...(f.input_help ? { input_help: f.input_help } : {}),
-      ...(f.input_hint ? { input_hint: f.input_hint } : {}),
-    })),
+    fields: template.intake_fields.map(toSpotField),
     allowReplyChannel: true,
     allowProxy: true,
     allowOid4vp: Boolean(template.identity_verification?.required),

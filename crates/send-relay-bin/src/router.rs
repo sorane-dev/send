@@ -118,6 +118,7 @@ pub struct RouterOptions {
     pub custom_storage_cipher: Option<Arc<StorageCredentialCipher>>,
     pub custom_storage_origins: HashSet<String>,
     pub audit_log: Arc<CryptoAuditLog>,
+    pub static_site_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for RouterOptions {
@@ -154,6 +155,7 @@ impl Default for RouterOptions {
             custom_storage_cipher: None,
             custom_storage_origins: HashSet::new(),
             audit_log: Arc::new(CryptoAuditLog::default()),
+            static_site_dir: None,
         }
     }
 }
@@ -6585,6 +6587,511 @@ async fn delete_self(
     .into_response()
 }
 
+const ONLINE_FORM_TOKEN_MAX_BYTES: usize = 64 * 1024;
+const ONLINE_FORMS_PER_PUBLISHER: usize = 64;
+const ONLINE_FORM_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone)]
+struct PublishedOnlineForm {
+    did: String,
+    token: String,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct OnlineFormStore {
+    by_owner: std::sync::Mutex<HashMap<String, HashMap<String, PublishedOnlineForm>>>,
+}
+
+impl OnlineFormStore {
+    fn put(&self, owner: &str, digest: &str, form: PublishedOnlineForm, now: u64) -> bool {
+        let mut guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let forms = guard.entry(owner.to_string()).or_default();
+        forms.retain(|_, v| v.expires_at > now);
+        if forms.contains_key(digest) {
+            return true;
+        }
+        if forms.len() >= ONLINE_FORMS_PER_PUBLISHER {
+            return false;
+        }
+        forms.insert(digest.to_string(), form);
+        true
+    }
+
+    fn get(&self, owner: &str, digest: &str, now: u64) -> Option<PublishedOnlineForm> {
+        let mut guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let forms = guard.get_mut(owner)?;
+        if let Some(found) = forms.get(digest)
+            && found.expires_at > now
+        {
+            return Some(found.clone());
+        }
+        forms.remove(digest);
+        if forms.is_empty() {
+            guard.remove(owner);
+        }
+        None
+    }
+}
+
+fn parse_online_form_id(id: &str) -> Option<(String, String)> {
+    if id.len() != 86
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let decoded = base64ct::Base64UrlUnpadded::decode_vec(id).ok()?;
+    if decoded.len() != 64 || base64ct::Base64UrlUnpadded::encode_string(&decoded) != id {
+        return None;
+    }
+    Some((hex::encode(&decoded[..32]), hex::encode(&decoded[32..])))
+}
+
+async fn get_online_form(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(forms): Extension<Arc<OnlineFormStore>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some((owner, digest)) = parse_online_form_id(&id) else {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    };
+    if let Some(resp) = check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &owner) {
+        return resp;
+    }
+    let Some(published) = forms.get(&owner, &digest, now_ms()) else {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    };
+    Json(serde_json::json!({
+        "did": published.did,
+        "token": published.token,
+        "expires_at": published.expires_at,
+    }))
+    .into_response()
+}
+
+async fn put_online_form(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(forms): Extension<Arc<OnlineFormStore>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some((owner, digest)) = parse_online_form_id(&id) else {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    };
+    if let Some(resp) = check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &owner) {
+        return resp;
+    }
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if auth.delegated.is_some() {
+        return err_json(StatusCode::FORBIDDEN, "root_auth_required");
+    }
+    if auth.bucket.to_string() != owner {
+        return err_json(StatusCode::FORBIDDEN, "wrong_form_owner");
+    }
+    if body.len() > ONLINE_FORM_TOKEN_MAX_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    }
+    let Ok(token) = std::str::from_utf8(&body) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    let actual_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()));
+    if actual_digest != digest {
+        return err_json(StatusCode::BAD_REQUEST, "form_digest_mismatch");
+    }
+    let Some(encoded_cose) = token.strip_prefix("sorane-spot:") else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    if encoded_cose.is_empty()
+        || !encoded_cose
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    }
+    let Ok(cose_bytes) = base64ct::Base64UrlUnpadded::decode_vec(encoded_cose) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    let Ok(pub_jwk) = auth.did.decode_public_jwk() else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    let Ok(verified) = verify_cose_sign1(&cose_bytes, &pub_jwk, &[]) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    let Ok(form) = serde_json::from_slice::<serde_json::Value>(&verified.payload) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_signed_form");
+    };
+    let Ok(Some(manifest)) = state.store.get_manifest(&auth.bucket).await else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_form_recipient");
+    };
+    let expected_kid = format!("{}#root", auth.did.as_str());
+    let form_relay = form.get("relay").and_then(|v| v.as_str()).unwrap_or("");
+    let valid_recipient = verified.kid.as_deref() == Some(expected_kid.as_str())
+        && form.get("schema").and_then(|v| v.as_str()) == Some("sorane.spot.form.v2")
+        && form.get("receiverDid").and_then(|v| v.as_str()) == Some(auth.did.as_str())
+        && form.get("procedure").is_some_and(|v| v.is_object())
+        && manifest.subject_did.as_str() == auth.did.as_str()
+        && manifest.relays.len() == 1
+        && manifest.relays[0].url == form_relay
+        && matches!(
+            manifest.relays[0].provider.as_str(),
+            "cloudflare" | "custom"
+        );
+    if !valid_recipient {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_form_recipient");
+    }
+    let ms = now_ms();
+    let now_sec = ms / 1000;
+    let form_expires_ms = match form.get("expiresAt") {
+        None | Some(serde_json::Value::Null) => u64::MAX,
+        Some(v) => {
+            let Some(sec) = v.as_u64() else {
+                return err_json(StatusCode::BAD_REQUEST, "expired_form");
+            };
+            if sec <= now_sec {
+                return err_json(StatusCode::BAD_REQUEST, "expired_form");
+            }
+            sec.saturating_mul(1000)
+        }
+    };
+    let expires_at = ms.saturating_add(ONLINE_FORM_TTL_MS).min(form_expires_ms);
+    if expires_at <= ms {
+        return err_json(StatusCode::BAD_REQUEST, "expired_form");
+    }
+    let stored = forms.put(
+        &owner,
+        &digest,
+        PublishedOnlineForm {
+            did: auth.did.to_string(),
+            token: token.to_string(),
+            expires_at,
+        },
+        ms,
+    );
+    if !stored {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "online_form_quota_exceeded");
+    }
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": id, "expires_at": expires_at })),
+    )
+        .into_response()
+}
+
+fn static_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("webmanifest") => "application/manifest+json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("wasm") => "application/wasm",
+        Some("md") | Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_static_site(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    req: HttpRequest<axum::body::Body>,
+) -> Response {
+    let Some(ref root) = opts.static_site_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let method = req.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let raw_path = req.uri().path();
+    if raw_path.starts_with("/api/")
+        || raw_path.starts_with("/internal/")
+        || raw_path.starts_with("/.well-known/")
+    {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    }
+    let rel = raw_path.trim_start_matches('/');
+    if rel.contains('\0') || rel.contains('\\') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut candidate = root.clone();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." || seg.starts_with('.') {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        candidate.push(seg);
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if candidate.is_dir() {
+        if !raw_path.ends_with('/') {
+            let mut location = format!("{raw_path}/");
+            if let Some(q) = req.uri().query() {
+                location.push('?');
+                location.push_str(q);
+            }
+            if let Ok(val) = HeaderValue::from_str(&location) {
+                return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, val)]).into_response();
+            }
+        }
+        candidate.push("index.html");
+    }
+    let Ok(canonical_file) = std::fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canonical_file.starts_with(&canonical_root) || !canonical_file.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(&canonical_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_type = static_content_type(&canonical_file);
+    let mut resp = if method == Method::HEAD {
+        StatusCode::OK.into_response()
+    } else {
+        (StatusCode::OK, bytes).into_response()
+    };
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+const STATUS_LISTS_PER_OWNER: usize = 32;
+const STATUS_LIST_MAX_BYTES: usize = 256 * 1024;
+const STATUS_LIST_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const STATUS_LIST_JWT_CT: &str = "application/statuslist+jwt";
+const STATUS_LIST_CWT_CT: &str = "application/statuslist+cwt";
+
+#[derive(Clone)]
+struct PublishedStatusList {
+    content_type: String,
+    body: Vec<u8>,
+    sha256: String,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct StatusListStore {
+    by_owner: std::sync::Mutex<HashMap<String, HashMap<String, PublishedStatusList>>>,
+}
+
+impl StatusListStore {
+    fn put(&self, owner: &str, list_id: &str, item: PublishedStatusList, now: u64) -> bool {
+        let mut guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let lists = guard.entry(owner.to_string()).or_default();
+        lists.retain(|_, v| v.expires_at > now);
+        if !lists.contains_key(list_id) && lists.len() >= STATUS_LISTS_PER_OWNER {
+            return false;
+        }
+        lists.insert(list_id.to_string(), item);
+        true
+    }
+
+    fn get(&self, owner: &str, list_id: &str, now: u64) -> Option<PublishedStatusList> {
+        let mut guard = self.by_owner.lock().unwrap_or_else(|e| e.into_inner());
+        let lists = guard.get_mut(owner)?;
+        if let Some(found) = lists.get(list_id)
+            && found.expires_at > now
+        {
+            return Some(found.clone());
+        }
+        lists.remove(list_id);
+        if lists.is_empty() {
+            guard.remove(owner);
+        }
+        None
+    }
+}
+
+fn valid_status_list_key(owner_bucket: &str, list_id: &str) -> bool {
+    owner_bucket.len() == 64
+        && owner_bucket
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && !list_id.is_empty()
+        && list_id.len() <= 64
+        && list_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn get_status_list(
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(status_lists): Extension<Arc<StatusListStore>>,
+    Path((owner_bucket, list_id)): Path<(String, String)>,
+) -> Response {
+    if !valid_status_list_key(&owner_bucket, &list_id) {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    }
+    if let Some(resp) =
+        check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &owner_bucket)
+    {
+        return resp;
+    }
+    let Some(published) = status_lists.get(&owner_bucket, &list_id, now_ms()) else {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    };
+    let mut headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(&published.content_type) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", published.sha256)) {
+        headers.insert(header::ETAG, etag);
+    }
+    (StatusCode::OK, headers, published.body).into_response()
+}
+
+async fn put_status_list(
+    State(state): State<AppState>,
+    Extension(opts): Extension<Arc<RouterOptions>>,
+    Extension(delegated_sessions): Extension<Arc<DelegatedSessionStore>>,
+    Extension(status_lists): Extension<Arc<StatusListStore>>,
+    headers: HeaderMap,
+    Path((owner_bucket, list_id)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !valid_status_list_key(&owner_bucket, &list_id) {
+        return err_json(StatusCode::NOT_FOUND, "not_found");
+    }
+    if let Some(resp) =
+        check_suspended_response(&opts, ComplianceTargetKind::KeyHash, &owner_bucket)
+    {
+        return resp;
+    }
+    let auth = match authenticate_headers(&state, &delegated_sessions, &headers, None).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    if auth.delegated.is_some() {
+        return err_json(StatusCode::FORBIDDEN, "root_auth_required");
+    }
+    if auth.bucket.to_string() != owner_bucket {
+        return err_json(StatusCode::FORBIDDEN, "wrong_status_list_owner");
+    }
+    if body.is_empty() || body.len() > STATUS_LIST_MAX_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "invalid_status_list_size");
+    }
+    let raw_ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let now = now_ms();
+    let now_sec = now / 1000;
+    let expires_at = if raw_ct == STATUS_LIST_JWT_CT {
+        let Ok(jwt) = std::str::from_utf8(&body) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        };
+        let parts: Vec<&str> = jwt.trim().split('.').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        }
+        let Ok(hdr_raw) = Base64UrlUnpadded::decode_vec(parts[0]) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        };
+        let Ok(hdr) = serde_json::from_slice::<serde_json::Value>(&hdr_raw) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        };
+        if hdr.get("alg").and_then(|v| v.as_str()) != Some("ES256")
+            || hdr.get("typ").and_then(|v| v.as_str()) != Some("statuslist+jwt")
+        {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_header");
+        }
+        let Ok(pub_jwk) = auth.did.decode_public_jwk() else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_issuer_key");
+        };
+        let Ok(sig_bytes) = Base64UrlUnpadded::decode_vec(parts[2]) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_signature");
+        };
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        if verify_es256_jwk(&pub_jwk, signing_input.as_bytes(), &sig_bytes).is_err() {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_signature");
+        }
+        let Ok(payload_raw) = Base64UrlUnpadded::decode_vec(parts[1]) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload_raw) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_jwt");
+        };
+        if payload.get("iss").and_then(|v| v.as_str()) != Some(auth.did.as_str()) {
+            return err_json(StatusCode::BAD_REQUEST, "status_list_issuer_mismatch");
+        }
+        let Some(exp_sec) = payload.get("exp").and_then(|v| v.as_u64()) else {
+            return err_json(StatusCode::BAD_REQUEST, "invalid_status_list_exp");
+        };
+        if exp_sec <= now_sec {
+            return err_json(StatusCode::BAD_REQUEST, "status_list_expired");
+        }
+        exp_sec
+            .saturating_mul(1000)
+            .min(now.saturating_add(STATUS_LIST_MAX_TTL_MS))
+    } else if raw_ct == STATUS_LIST_CWT_CT {
+        now.saturating_add(24 * 60 * 60 * 1000)
+    } else {
+        return err_json(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_status_list_type",
+        );
+    };
+
+    let sha256 = hex::encode(Sha256::digest(&body));
+    let item = PublishedStatusList {
+        content_type: raw_ct.clone(),
+        body: body.to_vec(),
+        sha256: sha256.clone(),
+        expires_at,
+    };
+    if !status_lists.put(&owner_bucket, &list_id, item, now) {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "status_list_quota_exceeded");
+    }
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "ok": true,
+            "owner_bucket": owner_bucket,
+            "list_id": list_id,
+            "content_type": raw_ct,
+            "sha256": sha256,
+            "expires_at": expires_at,
+        })),
+    )
+        .into_response()
+}
+
 pub fn build_router(state: AppState) -> Router {
     build_router_with_options(state, RouterOptions::default())
 }
@@ -6593,6 +7100,9 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
     let rate_limit_state = state.clone();
     let limiter = Arc::new(RateLimiter::new(options.rate_limit_per_min.max(1), 60_000));
     let delegated_sessions = Arc::new(DelegatedSessionStore);
+    let online_forms = Arc::new(OnlineFormStore::default());
+    let status_lists = Arc::new(StatusListStore::default());
+    let has_static_site = options.static_site_dir.is_some();
     let options = Arc::new(options);
     let fallback_blob_router = Router::new()
         .route(
@@ -6603,7 +7113,7 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         )
         .layer(DefaultBodyLimit::max(MAX_FALLBACK_BLOB_BYTES + 1024 * 1024));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route(
             "/internal/maintenance/storage",
@@ -6643,6 +7153,14 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         .route("/api/delivery/v1/attestation", get(get_attestation))
         .route("/api/delivery/v1/challenge", get(get_challenge))
         .route("/api/delivery/v1/auth/session", post(post_auth_session))
+        .route(
+            "/api/delivery/v1/forms/{id}",
+            get(get_online_form).put(put_online_form),
+        )
+        .route(
+            "/api/delivery/v1/status-lists/{owner_bucket}/{list_id}",
+            get(get_status_list).put(put_status_list),
+        )
         .route(
             "/api/delivery/v1/manifests/{key_hash}",
             get(get_manifest).put(put_manifest),
@@ -6726,7 +7244,13 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
             "/api/delivery/v1/aliases/bind",
             post(post_bind_alias).delete(delete_bind_alias),
         )
-        .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias))
+        .route("/api/delivery/v1/aliases/resolve", get(get_resolve_alias));
+
+    if has_static_site {
+        router = router.fallback(serve_static_site);
+    }
+
+    router
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
             api_rate_limit,
@@ -6734,6 +7258,8 @@ pub fn build_router_with_options(state: AppState, options: RouterOptions) -> Rou
         .layer(middleware::from_fn(cors_and_security_headers))
         .layer(Extension(limiter))
         .layer(Extension(delegated_sessions))
+        .layer(Extension(online_forms))
+        .layer(Extension(status_lists))
         .layer(Extension(Arc::new(CryptoAlgorithmTelemetry::default())))
         .layer(Extension(options))
         .with_state(state)

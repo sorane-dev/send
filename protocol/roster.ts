@@ -12,6 +12,7 @@ import {
   type FetchLike,
 } from './delivery-client.js';
 import {
+  createSignedManifest,
   didJwkFromPublicJwk,
   openDeliveryEnvelope,
   publicJwkFromDidJwk,
@@ -31,8 +32,16 @@ export const ROSTER_EVENT_SCHEMA = 'sorane.roster.event.v1';
 export const ROSTER_EVENT_BUNDLE_SCHEMA = 'sorane.roster.event-bundle.v1';
 export const ROSTER_EVENT_CONTENT_TYPE = 'application/vnd.sorane.roster-event-v1+json';
 export const ROSTER_RESTRICTED_CONTENT_TYPE = 'application/vnd.sorane.roster-restricted-v1+json';
+export const HQ_ESCROW_ROLE = 'hq_escrow';
+export const EVACUEE_PASS_PREFIX = 'EVAC1:';
+export const EVACUEE_PASS_SCHEMA = 'sorane.evacuee.pass.v1';
+export const EVACUEE_PASS_AAD_CONTEXT = 'sorane.evacuee.pass.v1';
 
 export const MAX_ROSTER_FILE_BYTES = 262_144; // 256 KiB per inline schema-bound file
+export const MAX_ROSTER_BLOB_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB per E2EE blob attachment (e.g. damage photos)
+export const MAX_ROSTER_MULTI_FILES = 10;
+export const MAX_ROSTER_REPEATABLE_ITEMS = 32;
+export const MAX_ROSTER_SUBFIELDS = 8;
 export const SAFE_ROSTER_FILE_MIMES = [
   'application/pdf',
   'image/jpeg',
@@ -54,6 +63,20 @@ export interface RosterFileValue {
   data_b64u: string;
 }
 
+export interface RosterBlobFileValue {
+  name: string;
+  mime_type: string;
+  size: number;
+  sha256: string;
+  blob_ref: DeliveryBlobRef;
+  doc_id: string;
+  captured_at?: string;
+}
+
+export type RosterAnyFileValue = RosterFileValue | RosterBlobFileValue;
+export type RosterScalarValue = string | number | boolean | string[];
+export type RosterGroupRow = Record<string, RosterScalarValue | RosterAnyFileValue | RosterAnyFileValue[]>;
+
 export function isRosterFileValue(value: unknown): value is RosterFileValue {
   return Boolean(
     value
@@ -67,13 +90,69 @@ export function isRosterFileValue(value: unknown): value is RosterFileValue {
   );
 }
 
+export function isRosterBlobFileValue(value: unknown): value is RosterBlobFileValue {
+  const v = value as Partial<RosterBlobFileValue> | null;
+  return Boolean(
+    v
+    && typeof v === 'object'
+    && !Array.isArray(v)
+    && typeof v.name === 'string'
+    && typeof v.mime_type === 'string'
+    && typeof v.size === 'number'
+    && typeof v.sha256 === 'string'
+    && typeof v.doc_id === 'string'
+    && v.blob_ref
+    && typeof v.blob_ref === 'object'
+    && typeof v.blob_ref.blob_id === 'string'
+    && typeof v.blob_ref.blob_key === 'string'
+    && typeof v.blob_ref.blob_iv === 'string',
+  );
+}
+
+export function isRosterAnyFileValue(value: unknown): value is RosterAnyFileValue {
+  return isRosterFileValue(value) || isRosterBlobFileValue(value);
+}
+
+export function isRosterFileListValue(value: unknown): value is RosterAnyFileValue[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => isRosterAnyFileValue(item));
+}
+
+export function isRosterGroupValue(value: unknown): value is RosterGroupRow[] {
+  return Array.isArray(value)
+    && value.every((row) => Boolean(row) && typeof row === 'object' && !Array.isArray(row) && !isRosterAnyFileValue(row));
+}
+
 export type RosterTemplateKind = 'evacuee' | 'attendee' | 'employee' | 'custom';
-export type RosterFieldType = 'text' | 'textarea' | 'select' | 'multiselect' | 'boolean' | 'number' | 'date' | 'file';
+export type RosterFieldType =
+  | 'text'
+  | 'textarea'
+  | 'select'
+  | 'multiselect'
+  | 'boolean'
+  | 'number'
+  | 'date'
+  | 'file'
+  | 'repeatable_group';
+export type RosterFileStorageMode = 'inline' | 'blob';
 export type RosterFieldSensitivity = 'general' | 'restricted';
 export type RosterExportMask = 'none' | 'partial' | 'omit';
 export type RosterTrustLevel = 'self_asserted' | 'staff_verified' | 'vc_attested';
 export type RosterEntryStatus = 'pending' | 'active' | 'temporarily_away' | 'checked_out' | 'removed';
-export type RosterFieldValue = string | number | boolean | string[] | RosterFileValue;
+export type RosterFieldValue =
+  | string
+  | number
+  | boolean
+  | string[]
+  | RosterFileValue
+  | RosterBlobFileValue
+  | RosterAnyFileValue[]
+  | RosterGroupRow[];
+
+export interface RosterFieldCondition {
+  field: string;
+  equals?: string | number | boolean;
+  in?: Array<string | number | boolean>;
+}
 
 export interface Oid4vpClaimHint {
   doctype?: string;
@@ -89,6 +168,11 @@ export interface RosterField {
   options?: string[];
   accept?: string[];
   max_file_bytes?: number;
+  max_files?: number;
+  storage_mode?: RosterFileStorageMode;
+  subfields?: RosterField[];
+  max_items?: number;
+  visible_when?: RosterFieldCondition;
   required: boolean;
   sensitivity: RosterFieldSensitivity;
   allowed_roles?: string[];
@@ -303,7 +387,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true });
 const FIELD_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_FIELD_TYPES = new Set<RosterFieldType>([
-  'text', 'textarea', 'select', 'multiselect', 'boolean', 'number', 'date', 'file',
+  'text', 'textarea', 'select', 'multiselect', 'boolean', 'number', 'date', 'file', 'repeatable_group',
 ]);
 
 function randomId(prefix: string): string {
@@ -343,7 +427,83 @@ export function roleGroupKey(allowedRoles: readonly string[]): string {
   return normalized.join(',');
 }
 
-export function validateRosterFieldDefinition(field: RosterField): RosterField {
+function isConditionScalar(v: unknown): v is string | number | boolean {
+  return typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean';
+}
+
+function validateConditionDefinition(cond: RosterFieldCondition, ownerFieldId: string): RosterFieldCondition {
+  if (!cond || typeof cond !== 'object' || Array.isArray(cond)) {
+    throw new Error(`Invalid visible_when condition for ${ownerFieldId}`);
+  }
+  if (typeof cond.field !== 'string' || !FIELD_ID_RE.test(cond.field)) {
+    throw new Error(`Invalid visible_when.field for ${ownerFieldId}`);
+  }
+  if (cond.field === ownerFieldId) {
+    throw new Error(`Self-referencing visible_when is not allowed for ${ownerFieldId}`);
+  }
+  const hasEquals = cond.equals !== undefined;
+  const hasIn = cond.in !== undefined;
+  if (hasEquals === hasIn) {
+    throw new Error(`visible_when for ${ownerFieldId} requires exactly one of equals or in`);
+  }
+  if (hasEquals) {
+    if (!isConditionScalar(cond.equals)) {
+      throw new Error(`visible_when.equals for ${ownerFieldId} must be string, number, or boolean`);
+    }
+    return { field: cond.field, equals: cond.equals };
+  }
+  if (!Array.isArray(cond.in) || cond.in.length === 0 || cond.in.length > 32 || !cond.in.every(isConditionScalar)) {
+    throw new Error(`visible_when.in for ${ownerFieldId} must be a non-empty list of scalars`);
+  }
+  return { field: cond.field, in: [...cond.in] };
+}
+
+/** Validates that all `visible_when` references exist and form an acyclic DAG (fail-closed). */
+export function validateRosterFieldConditions(fields: readonly RosterField[]): void {
+  const byId = new Map(fields.map((f) => [f.id, f]));
+  for (const field of fields) {
+    if (!field.visible_when) continue;
+    validateConditionDefinition(field.visible_when, field.id);
+    if (!byId.has(field.visible_when.field)) {
+      throw new Error(`visible_when in field ${field.id} references unknown field ${field.visible_when.field}`);
+    }
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  function visit(id: string) {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) {
+      throw new Error(`Cycle detected in visible_when conditions involving ${id}`);
+    }
+    visiting.add(id);
+    const dep = byId.get(id)?.visible_when?.field;
+    if (dep) visit(dep);
+    visiting.delete(id);
+    visited.add(id);
+  }
+  for (const field of fields) {
+    if (field.visible_when) visit(field.id);
+  }
+}
+
+/** Pure declarative visibility check for a field given current form values. */
+export function isRosterFieldVisible(field: RosterField, values: Record<string, unknown>): boolean {
+  const cond = field.visible_when;
+  if (!cond) return true;
+  const actual = Object.hasOwn(values, cond.field) ? values[cond.field] : undefined;
+  if (actual === undefined || actual === null) return false;
+  if (cond.equals !== undefined) {
+    return Array.isArray(actual) ? actual.includes(cond.equals) : actual === cond.equals;
+  }
+  if (Array.isArray(cond.in)) {
+    return Array.isArray(actual)
+      ? actual.some((item) => cond.in!.includes(item as string | number | boolean))
+      : cond.in.includes(actual as string | number | boolean);
+  }
+  return false;
+}
+
+export function validateRosterFieldDefinition(field: RosterField, depth = 0): RosterField {
   if (!FIELD_ID_RE.test(field.id)) {
     throw new Error(`Invalid roster field id: ${field.id}`);
   }
@@ -363,26 +523,84 @@ export function validateRosterFieldDefinition(field: RosterField): RosterField {
       || field.accept.some((m) => typeof m !== 'string' || !SAFE_ROSTER_FILE_MIME_SET.has(m.trim().toLowerCase()))) {
       throw new Error(`Invalid accept MIME allowlist for file field ${field.id}`);
     }
-    const maxBytes = field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES;
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_ROSTER_FILE_BYTES) {
+    const storageMode: RosterFileStorageMode = field.storage_mode ?? 'inline';
+    if (storageMode !== 'inline' && storageMode !== 'blob') {
+      throw new Error(`Invalid storage_mode for file field ${field.id}`);
+    }
+    const maxCap = storageMode === 'blob' ? MAX_ROSTER_BLOB_FILE_BYTES : MAX_ROSTER_FILE_BYTES;
+    const defaultMax = storageMode === 'blob' ? 10 * 1024 * 1024 : MAX_ROSTER_FILE_BYTES;
+    const maxBytes = field.max_file_bytes ?? defaultMax;
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > maxCap) {
       throw new Error(`Invalid max_file_bytes for file field ${field.id}`);
     }
-  } else if (field.accept !== undefined || field.max_file_bytes !== undefined) {
-    throw new Error(`accept and max_file_bytes are only allowed for file fields (${field.id})`);
+    const maxFiles = field.max_files ?? 1;
+    if (!Number.isSafeInteger(maxFiles) || maxFiles < 1 || maxFiles > MAX_ROSTER_MULTI_FILES) {
+      throw new Error(`Invalid max_files for file field ${field.id}`);
+    }
+  } else if (
+    field.accept !== undefined
+    || field.max_file_bytes !== undefined
+    || field.max_files !== undefined
+    || field.storage_mode !== undefined
+  ) {
+    throw new Error(`accept, max_file_bytes, max_files and storage_mode are only allowed for file fields (${field.id})`);
   }
+
+  let validatedSubfields: RosterField[] | undefined;
+  let validatedMaxItems: number | undefined;
+  if (field.type === 'repeatable_group') {
+    if (depth > 0) {
+      throw new Error(`Nested repeatable_group is not allowed (${field.id})`);
+    }
+    if (!Array.isArray(field.subfields) || field.subfields.length === 0 || field.subfields.length > MAX_ROSTER_SUBFIELDS) {
+      throw new Error(`repeatable_group ${field.id} requires 1..${MAX_ROSTER_SUBFIELDS} subfields`);
+    }
+    const subIds = new Set<string>();
+    validatedSubfields = field.subfields.map((sf) => {
+      if (sf.type === 'repeatable_group') {
+        throw new Error(`Nested repeatable_group is not allowed inside ${field.id}`);
+      }
+      if (sf.sensitivity === 'restricted') {
+        throw new Error(`Restricted subfields are not allowed inside repeatable_group ${field.id}`);
+      }
+      const checked = validateRosterFieldDefinition(sf, depth + 1);
+      if (subIds.has(checked.id)) {
+        throw new Error(`Duplicate subfield id ${checked.id} in repeatable_group ${field.id}`);
+      }
+      subIds.add(checked.id);
+      return checked;
+    });
+    validatedMaxItems = field.max_items ?? 10;
+    if (!Number.isSafeInteger(validatedMaxItems) || validatedMaxItems < 1 || validatedMaxItems > MAX_ROSTER_REPEATABLE_ITEMS) {
+      throw new Error(`Invalid max_items for repeatable_group ${field.id}`);
+    }
+  } else if (field.subfields !== undefined || field.max_items !== undefined) {
+    throw new Error(`subfields and max_items are only allowed for repeatable_group fields (${field.id})`);
+  }
+
+  const validatedCondition = field.visible_when
+    ? validateConditionDefinition(field.visible_when, field.id)
+    : undefined;
+
   if (field.sensitivity !== 'general' && field.sensitivity !== 'restricted') {
     throw new Error(`Invalid sensitivity for roster field ${field.id}`);
   }
   if (field.sensitivity === 'restricted') {
     roleGroupKey(field.allowed_roles ?? []);
   }
+  const storageMode = field.type === 'file' ? (field.storage_mode ?? 'inline') : undefined;
+  const defaultMax = storageMode === 'blob' ? 10 * 1024 * 1024 : MAX_ROSTER_FILE_BYTES;
   return {
     ...field,
     ...(field.options ? { options: [...field.options] } : {}),
     ...(field.type === 'file' ? {
       accept: [...new Set((field.accept ?? []).map((m) => m.trim().toLowerCase()))],
-      max_file_bytes: field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES,
+      max_file_bytes: field.max_file_bytes ?? defaultMax,
+      ...(storageMode === 'blob' ? { storage_mode: 'blob' as const } : {}),
+      ...(field.max_files !== undefined ? { max_files: field.max_files } : {}),
     } : {}),
+    ...(validatedSubfields ? { subfields: validatedSubfields, max_items: validatedMaxItems } : {}),
+    ...(validatedCondition ? { visible_when: validatedCondition } : {}),
     ...(field.allowed_roles ? { allowed_roles: [...new Set(field.allowed_roles.map((r) => r.trim()).filter(Boolean))].sort() } : {}),
   };
 }
@@ -391,6 +609,85 @@ function isValidIsoDate(value: string): boolean {
   if (!DATE_RE.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function validateSingleRosterFileValue(field: RosterField, raw: unknown): RosterAnyFileValue {
+  const allowedMimes = (field.accept ?? []).map((m) => m.trim().toLowerCase());
+  const storageMode: RosterFileStorageMode = field.storage_mode ?? 'inline';
+  const maxCap = storageMode === 'blob' ? MAX_ROSTER_BLOB_FILE_BYTES : MAX_ROSTER_FILE_BYTES;
+  const maxBytes = Math.min(field.max_file_bytes ?? maxCap, maxCap);
+
+  if (isRosterBlobFileValue(raw)) {
+    if (storageMode !== 'blob') {
+      throw new Error(`Blob file reference is not allowed for inline file field ${field.id}`);
+    }
+    const mime = raw.mime_type.trim().toLowerCase();
+    if (!allowedMimes.includes(mime) || !SAFE_ROSTER_FILE_MIME_SET.has(mime)) {
+      throw new Error(`Disallowed file MIME type for ${field.id}: ${mime}`);
+    }
+    if (!Number.isSafeInteger(raw.size) || raw.size < 1 || raw.size > maxBytes) {
+      throw new Error(`File size out of bounds for ${field.id}`);
+    }
+    if (!HEX_SHA256_RE.test(raw.sha256) || !raw.doc_id.trim()) {
+      throw new Error(`Invalid blob file integrity metadata for ${field.id}`);
+    }
+    if (!HEX_SHA256_RE.test(raw.blob_ref.blob_id) || !B64U_RE.test(raw.blob_ref.blob_key) || !B64U_RE.test(raw.blob_ref.blob_iv)) {
+      throw new Error(`Invalid blob_ref metadata for ${field.id}`);
+    }
+    if (raw.blob_ref.plain_sha256 && raw.blob_ref.plain_sha256 !== raw.sha256) {
+      throw new Error(`Blob plain_sha256 mismatch for ${field.id}`);
+    }
+    const safety = assessAttachmentSafety({
+      filename: raw.name,
+      declaredMimeType: mime,
+    });
+    if (safety.risk === 'high') {
+      throw new Error(`High-risk file rejected for ${field.id}: ${safety.reasons.join(', ')}`);
+    }
+    return {
+      name: safety.sanitizedFilename,
+      mime_type: mime,
+      size: raw.size,
+      sha256: raw.sha256,
+      blob_ref: raw.blob_ref,
+      doc_id: raw.doc_id,
+      ...(typeof raw.captured_at === 'string' && raw.captured_at.trim() ? { captured_at: raw.captured_at.trim() } : {}),
+    };
+  }
+
+  if (!isRosterFileValue(raw)) {
+    throw new Error(`Invalid file value for ${field.id}`);
+  }
+  const mime = raw.mime_type.trim().toLowerCase();
+  if (!allowedMimes.includes(mime) || !SAFE_ROSTER_FILE_MIME_SET.has(mime)) {
+    throw new Error(`Disallowed file MIME type for ${field.id}: ${mime}`);
+  }
+  const inlineLimit = Math.min(maxBytes, MAX_ROSTER_FILE_BYTES);
+  if (!Number.isSafeInteger(raw.size) || raw.size < 1 || raw.size > inlineLimit) {
+    throw new Error(`File size out of bounds for ${field.id}`);
+  }
+  if (!HEX_SHA256_RE.test(raw.sha256) || !B64U_RE.test(raw.data_b64u)) {
+    throw new Error(`Invalid file integrity metadata for ${field.id}`);
+  }
+  const bytes = base64UrlDecode(raw.data_b64u);
+  if (bytes.byteLength !== raw.size) {
+    throw new Error(`File byte length mismatch for ${field.id}`);
+  }
+  const safety = assessAttachmentSafety({
+    filename: raw.name,
+    declaredMimeType: mime,
+    headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+  });
+  if (safety.risk === 'high') {
+    throw new Error(`High-risk file rejected for ${field.id}: ${safety.reasons.join(', ')}`);
+  }
+  return {
+    name: safety.sanitizedFilename,
+    mime_type: mime,
+    size: raw.size,
+    sha256: raw.sha256,
+    data_b64u: raw.data_b64u,
+  };
 }
 
 export function validateRosterFieldValue(field: RosterField, raw: unknown): RosterFieldValue | undefined {
@@ -441,40 +738,60 @@ export function validateRosterFieldValue(field: RosterField, raw: unknown): Rost
       return raw;
     }
     case 'file': {
-      if (!isRosterFileValue(raw)) {
-        throw new Error(`Invalid file value for ${field.id}`);
+      const maxFiles = field.max_files ?? 1;
+      if (Array.isArray(raw)) {
+        if (maxFiles <= 1 && raw.length > 1) {
+          throw new Error(`Multiple files are not allowed for ${field.id}`);
+        }
+        if (raw.length === 0) {
+          if (field.required) throw new Error(`Missing required roster field: ${field.id}`);
+          return undefined;
+        }
+        if (raw.length > maxFiles) {
+          throw new Error(`Too many files for ${field.id} (max ${maxFiles})`);
+        }
+        const validatedList = raw.map((item) => validateSingleRosterFileValue(field, item));
+        return maxFiles > 1 ? validatedList : validatedList[0];
       }
-      const allowedMimes = (field.accept ?? []).map((m) => m.trim().toLowerCase());
-      const mime = raw.mime_type.trim().toLowerCase();
-      if (!allowedMimes.includes(mime) || !SAFE_ROSTER_FILE_MIME_SET.has(mime)) {
-        throw new Error(`Disallowed file MIME type for ${field.id}: ${mime}`);
+      const validatedSingle = validateSingleRosterFileValue(field, raw);
+      return maxFiles > 1 ? [validatedSingle] : validatedSingle;
+    }
+    case 'repeatable_group': {
+      if (!Array.isArray(raw)) {
+        throw new Error(`Invalid repeatable_group value for ${field.id}`);
       }
-      const maxBytes = Math.min(field.max_file_bytes ?? MAX_ROSTER_FILE_BYTES, MAX_ROSTER_FILE_BYTES);
-      if (!Number.isSafeInteger(raw.size) || raw.size < 1 || raw.size > maxBytes) {
-        throw new Error(`File size out of bounds for ${field.id}`);
+      if (raw.length === 0) {
+        if (field.required) throw new Error(`Missing required roster field: ${field.id}`);
+        return undefined;
       }
-      if (!HEX_SHA256_RE.test(raw.sha256) || !B64U_RE.test(raw.data_b64u)) {
-        throw new Error(`Invalid file integrity metadata for ${field.id}`);
+      const maxItems = field.max_items ?? 10;
+      if (raw.length > maxItems) {
+        throw new Error(`Too many items in repeatable_group ${field.id} (max ${maxItems})`);
       }
-      const bytes = base64UrlDecode(raw.data_b64u);
-      if (bytes.byteLength !== raw.size) {
-        throw new Error(`File byte length mismatch for ${field.id}`);
+      const subfields = field.subfields ?? [];
+      const subById = new Map(subfields.map((sf) => [sf.id, sf]));
+      const outRows: RosterGroupRow[] = [];
+      for (const rawRow of raw) {
+        if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) {
+          throw new Error(`Invalid row object in repeatable_group ${field.id}`);
+        }
+        const rowObj = rawRow as Record<string, unknown>;
+        for (const k of Object.keys(rowObj)) {
+          if (!subById.has(k)) {
+            throw new Error(`Unknown subfield ${k} in repeatable_group ${field.id}`);
+          }
+        }
+        const cleanRow: RosterGroupRow = {};
+        for (const sf of subfields) {
+          if (!isRosterFieldVisible(sf, rowObj)) continue;
+          const val = validateRosterFieldValue(sf, Object.hasOwn(rowObj, sf.id) ? rowObj[sf.id] : undefined);
+          if (val !== undefined) {
+            cleanRow[sf.id] = val as RosterGroupRow[string];
+          }
+        }
+        outRows.push(cleanRow);
       }
-      const safety = assessAttachmentSafety({
-        filename: raw.name,
-        declaredMimeType: mime,
-        headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
-      });
-      if (safety.risk === 'high') {
-        throw new Error(`High-risk file rejected for ${field.id}: ${safety.reasons.join(', ')}`);
-      }
-      return {
-        name: safety.sanitizedFilename,
-        mime_type: mime,
-        size: raw.size,
-        sha256: raw.sha256,
-        data_b64u: raw.data_b64u,
-      };
+      return outRows;
     }
   }
 }
@@ -495,6 +812,7 @@ export function validateRosterValues(
   const restrictedByRoleGroup: Record<string, Record<string, RosterFieldValue>> = {};
 
   for (const field of fields) {
+    if (!isRosterFieldVisible(field, values)) continue;
     const hasOwn = Object.hasOwn(values, field.id);
     if (options.partial && !hasOwn) continue;
     const validated = validateRosterFieldValue(field, hasOwn ? values[field.id] : undefined);
@@ -512,7 +830,13 @@ export function validateRosterValues(
 
 function normalizeForDedup(value: RosterFieldValue): string {
   if (Array.isArray(value)) {
-    return value.map((v) => v.normalize('NFKC').trim().toLowerCase()).sort().join('|');
+    return value
+      .map((v) => (typeof v === 'string' ? v : JSON.stringify(sortJsonValue(v))).normalize('NFKC').trim().toLowerCase())
+      .sort()
+      .join('|');
+  }
+  if (isRosterAnyFileValue(value)) {
+    return value.sha256.toLowerCase();
   }
   return String(value).normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 }
@@ -568,7 +892,7 @@ export function findDuplicateCandidates(
   return matches.sort((a, b) => b.score - a.score);
 }
 
-/** Encrypts restricted roster fields strictly to manifest keys matching `allowedRoles`. */
+/** Encrypts restricted roster fields strictly to manifest keys matching `allowedRoles` (and optional HQ escrow key). */
 export async function sealRestrictedRosterFields(input: {
   senderPrivateJwk: DeliverySigningPrivateJwk;
   senderPublicJwk: DeliverySigningPublicJwk;
@@ -576,16 +900,22 @@ export async function sealRestrictedRosterFields(input: {
   rosterId: string;
   entryId: string;
   allowedRoles: readonly string[];
+  includeHqEscrow?: boolean;
   values: Record<string, RosterFieldValue>;
 }): Promise<string> {
   const roles = roleGroupKey(input.allowedRoles).split(',');
+  const hasEscrowKey = Boolean(
+    input.includeHqEscrow
+    && input.recipientManifest.encryption_keys.some((k) => k.role === HQ_ESCROW_ROLE && k.status !== 'retiring'),
+  );
+  const wrapRoles = hasEscrowKey && !roles.includes(HQ_ESCROW_ROLE) ? [...roles, HQ_ESCROW_ROLE] : roles;
   const sealed = await sealDeliveryEnvelope({
     senderPrivateJwk: input.senderPrivateJwk,
     senderPublicJwk: input.senderPublicJwk,
     recipientManifest: input.recipientManifest,
     docId: `${input.rosterId}:${input.entryId}:${roles.join(',')}`,
     contentType: ROSTER_RESTRICTED_CONTENT_TYPE,
-    allowedRoles: roles,
+    allowedRoles: wrapRoles,
     payload: {
       roster_id: input.rosterId,
       entry_id: input.entryId,
@@ -959,11 +1289,18 @@ export function formatRosterCsv(
           ? restricted?.[field.id]
           : entry.general_values[field.id];
         if (val === undefined) return '';
-        const text = isRosterFileValue(val)
-          ? `${val.name} (${val.size}B, sha256:${val.sha256.slice(0, 8)})`
-          : Array.isArray(val)
-            ? val.join('; ')
-            : String(val);
+        let text: string;
+        if (isRosterAnyFileValue(val)) {
+          text = `${val.name} (${val.size}B, sha256:${val.sha256.slice(0, 8)})`;
+        } else if (isRosterFileListValue(val)) {
+          text = val.map((f) => `${f.name} (${f.size}B, sha256:${f.sha256.slice(0, 8)})`).join('; ');
+        } else if (field.type === 'repeatable_group' && isRosterGroupValue(val)) {
+          text = val.map((r) => Object.values(r).map((v) => String(v)).join('/')).join('; ');
+        } else if (Array.isArray(val)) {
+          text = val.join('; ');
+        } else {
+          text = String(val);
+        }
         return applyMask && field.export_mask === 'partial' ? maskPartialValue(text) : text;
       });
       return [
@@ -1015,6 +1352,8 @@ export function createRelayEnvelopeRosterSyncAdapter(config: {
   rosterId: string;
   senderSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
   syncRecipientManifest: EndpointManifest;
+  /** Additional peer manifests (other shelter lanes, shift replacements, HQ escrow) to fan out signed events to. */
+  peerManifests?: readonly EndpointManifest[];
   syncRecipientKeys?: {
     signing: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
     encryption: DeliveryPrivateJwk;
@@ -1022,32 +1361,60 @@ export function createRelayEnvelopeRosterSyncAdapter(config: {
   allowedActorDids?: readonly string[];
   fetchImpl?: FetchLike;
 }): RosterSyncAdapter {
+  function targetManifests(): EndpointManifest[] {
+    const seen = new Set<string>([config.syncRecipientManifest.subject_did]);
+    const list: EndpointManifest[] = [config.syncRecipientManifest];
+    for (const peer of config.peerManifests ?? []) {
+      if (peer?.subject_did && !seen.has(peer.subject_did)) {
+        seen.add(peer.subject_did);
+        list.push(peer);
+      }
+    }
+    return list;
+  }
+
   return {
     kind: 'relay-envelope',
     async pushEvents(events) {
       if (events.length === 0) return { pushed: 0, errors: [] };
-      const sealed = await sealDeliveryEnvelope({
-        senderPrivateJwk: config.senderSigning.privateJwk,
-        senderPublicJwk: config.senderSigning.publicJwk,
-        recipientManifest: config.syncRecipientManifest,
-        docId: `${config.rosterId}:${randomId('sync')}`,
-        contentType: ROSTER_EVENT_CONTENT_TYPE,
-        payload: {
-          schema: ROSTER_EVENT_BUNDLE_SCHEMA,
-          roster_id: config.rosterId,
-          events,
-        },
-      });
-      const bytes = base64UrlDecode(sealed.envelope.slice('sdd1:'.length));
-      const envelopeId = await sha256Hex(bytes);
-      const delivered = await deliverEnvelopeToRelays(
-        config.syncRecipientManifest,
-        { envelope: sealed.envelope, envelopeId, bytes },
-        { binary: true, fetchImpl: config.fetchImpl },
-      );
+      const targets = targetManifests();
+      const errors: Array<{ target: string; error: string }> = [];
+      let anySucceeded = false;
+      for (const manifest of targets) {
+        try {
+          const sealed = await sealDeliveryEnvelope({
+            senderPrivateJwk: config.senderSigning.privateJwk,
+            senderPublicJwk: config.senderSigning.publicJwk,
+            recipientManifest: manifest,
+            docId: `${config.rosterId}:${randomId('sync')}`,
+            contentType: ROSTER_EVENT_CONTENT_TYPE,
+            payload: {
+              schema: ROSTER_EVENT_BUNDLE_SCHEMA,
+              roster_id: config.rosterId,
+              events,
+            },
+          });
+          const bytes = base64UrlDecode(sealed.envelope.slice('sdd1:'.length));
+          const envelopeId = await sha256Hex(bytes);
+          const delivered = await deliverEnvelopeToRelays(
+            manifest,
+            { envelope: sealed.envelope, envelopeId, bytes },
+            { binary: true, fetchImpl: config.fetchImpl },
+          );
+          if (delivered.succeeded.length > 0) anySucceeded = true;
+          for (const f of delivered.failed) {
+            errors.push({ target: f.url, error: f.error ?? 'delivery_failed' });
+          }
+        } catch (err) {
+          errors.push({
+            target: manifest.subject_did,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       return {
-        pushed: delivered.succeeded.length > 0 ? events.length : 0,
-        errors: delivered.failed.map((f) => ({ target: f.url, error: f.error ?? 'delivery_failed' })),
+        pushed: anySucceeded ? events.length : 0,
+        errors,
       };
     },
     async pullEvents() {
@@ -1121,6 +1488,8 @@ export function createS3SnapshotRosterSyncAdapter(config: {
   rosterId: string;
   senderSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
   syncRecipientManifest: EndpointManifest;
+  /** Additional peer manifests (e.g. HQ escrow or relief staff) that also receive snapshot pointers. */
+  peerManifests?: readonly EndpointManifest[];
   syncRecipientKeys?: {
     signing: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
     encryption: DeliveryPrivateJwk;
@@ -1144,27 +1513,58 @@ export function createS3SnapshotRosterSyncAdapter(config: {
       return { pushed: 0, tier: 'inline' as const, errors: [] };
     }
     const bundleBytes = textEncoder.encode(exportRosterEventsBundle(config.rosterId, events));
-    const docId = `${config.rosterId}:${randomId('snap')}`;
-    const delivered = await sealAndDeliverDocumentAuto(
-      {
-        senderPrivateJwk: config.senderSigning.privateJwk,
-        senderPublicJwk: config.senderSigning.publicJwk,
-        recipientManifest: config.syncRecipientManifest,
-        docId,
-        filename: `${config.rosterId}-snapshot.json`,
-        mimeType: ROSTER_SNAPSHOT_MIME_TYPE,
-        kind: 'roster.snapshot',
-        bytes: bundleBytes,
-        oneShotLimitBytes: config.inlineThresholdBytes ?? 64 * 1024,
-        ...(config.storageBucketId ? { storageBucketId: config.storageBucketId } : {}),
-      },
-      { binary: true, fetchImpl: config.fetchImpl },
-    );
+    const seen = new Set<string>([config.syncRecipientManifest.subject_did]);
+    const targets: EndpointManifest[] = [config.syncRecipientManifest];
+    for (const peer of config.peerManifests ?? []) {
+      if (peer?.subject_did && !seen.has(peer.subject_did)) {
+        seen.add(peer.subject_did);
+        targets.push(peer);
+      }
+    }
+    const errors: Array<{ target: string; error: string }> = [];
+    let primaryTier: 'inline' | 'presign_single' | 'multipart' = 'inline';
+    let primaryBlobRef: DeliveryBlobRef | undefined;
+    let anySucceeded = false;
+
+    for (let i = 0; i < targets.length; i++) {
+      const manifest = targets[i];
+      try {
+        const docId = `${config.rosterId}:${randomId('snap')}`;
+        const delivered = await sealAndDeliverDocumentAuto(
+          {
+            senderPrivateJwk: config.senderSigning.privateJwk,
+            senderPublicJwk: config.senderSigning.publicJwk,
+            recipientManifest: manifest,
+            docId,
+            filename: `${config.rosterId}-snapshot.json`,
+            mimeType: ROSTER_SNAPSHOT_MIME_TYPE,
+            kind: 'roster.snapshot',
+            bytes: bundleBytes,
+            oneShotLimitBytes: config.inlineThresholdBytes ?? 64 * 1024,
+            ...(config.storageBucketId ? { storageBucketId: config.storageBucketId } : {}),
+          },
+          { binary: true, fetchImpl: config.fetchImpl },
+        );
+        if (i === 0) {
+          primaryTier = delivered.tier;
+          primaryBlobRef = delivered.blobRef;
+        }
+        if (delivered.result.succeeded.length > 0) anySucceeded = true;
+        for (const f of delivered.result.failed) {
+          errors.push({ target: f.url, error: f.error ?? 'delivery_failed' });
+        }
+      } catch (err) {
+        errors.push({
+          target: manifest.subject_did,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return {
-      pushed: delivered.result.succeeded.length > 0 ? events.length : 0,
-      tier: delivered.tier,
-      blobRef: delivered.blobRef,
-      errors: delivered.result.failed.map((f) => ({ target: f.url, error: f.error ?? 'delivery_failed' })),
+      pushed: anySucceeded ? events.length : 0,
+      tier: primaryTier,
+      blobRef: primaryBlobRef,
+      errors,
     };
   }
 
@@ -1337,7 +1737,9 @@ export function generateShelterSituationReport(
     if (entry.general_values.needs_assistance === true) needsAssistanceCount++;
     if (Array.isArray(entry.general_values.assistance_categories)) {
       for (const cat of entry.general_values.assistance_categories) {
-        byAssistance[cat] = (byAssistance[cat] ?? 0) + 1;
+        if (typeof cat === 'string') {
+          byAssistance[cat] = (byAssistance[cat] ?? 0) + 1;
+        }
       }
     }
     if (Object.keys(entry.restricted_envelopes).length > 0) restrictedMedicalCount++;
@@ -1580,4 +1982,332 @@ export function createEmployeeRosterTemplate(params: {
     created_at: now,
     updated_at: now,
   };
+}
+
+// ============================================================================
+// Shelter BCP Step 1: HQ Escrow Manifest, Encrypted Offline Bundle, EVAC1 Pass
+// ============================================================================
+
+export type RosterEncryptionKeyEntry = EndpointManifest['encryption_keys'][number];
+
+export interface ShelterKeySpec {
+  id: string;
+  alg: RosterEncryptionKeyEntry['alg'];
+  publicKeyJwk: RosterEncryptionKeyEntry['publicKeyJwk'];
+  role: string;
+}
+
+/**
+ * Builds a signed manifest combining the shelter operator's general key with optional
+ * role-restricted keys (e.g. `medical_officer`) and an HQ disaster-recovery escrow key (`hq_escrow`).
+ */
+export async function buildShelterRecipientManifest(input: {
+  rootSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
+  generalKey: { id: string; alg: RosterEncryptionKeyEntry['alg']; publicKeyJwk: RosterEncryptionKeyEntry['publicKeyJwk'] };
+  roleKeys?: readonly ShelterKeySpec[];
+  hqEscrowKey?: { id?: string; alg: RosterEncryptionKeyEntry['alg']; publicKeyJwk: RosterEncryptionKeyEntry['publicKeyJwk'] };
+  relays: EndpointManifest['relays'];
+  seq?: number;
+}): Promise<EndpointManifest> {
+  const encryptionKeys: RosterEncryptionKeyEntry[] = [
+    {
+      id: input.generalKey.id,
+      alg: input.generalKey.alg,
+      publicKeyJwk: input.generalKey.publicKeyJwk,
+      role: 'general',
+    },
+  ];
+  const seenIds = new Set<string>([input.generalKey.id]);
+  for (const rk of input.roleKeys ?? []) {
+    if (!rk?.id || !rk.role || seenIds.has(rk.id)) continue;
+    seenIds.add(rk.id);
+    encryptionKeys.push({
+      id: rk.id,
+      alg: rk.alg,
+      publicKeyJwk: rk.publicKeyJwk,
+      role: rk.role,
+    });
+  }
+  if (input.hqEscrowKey) {
+    const escrowId = input.hqEscrowKey.id?.trim() || '#hq_escrow';
+    if (!seenIds.has(escrowId)) {
+      seenIds.add(escrowId);
+      encryptionKeys.push({
+        id: escrowId,
+        alg: input.hqEscrowKey.alg,
+        publicKeyJwk: input.hqEscrowKey.publicKeyJwk,
+        role: HQ_ESCROW_ROLE,
+      });
+    }
+  }
+  return createSignedManifest({
+    rootPrivateJwk: input.rootSigning.privateJwk,
+    rootPublicJwk: input.rootSigning.publicJwk,
+    seq: input.seq ?? 1,
+    encryptionKeys,
+    relays: input.relays,
+  });
+}
+
+/**
+ * Exports a signed roster event bundle sealed inside a multi-recipient COSE envelope (`sdd1:...`)
+ * so USB/AirDrop offline handoff never exposes plaintext PII and remains recoverable by HQ escrow keys.
+ */
+export async function exportEncryptedRosterEventsBundle(input: {
+  rosterId: string;
+  events: readonly SignedRosterEvent[];
+  senderSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
+  recipientManifest: EndpointManifest;
+  /** Restrict wrapping to specific roles (defaults to `['general', 'hq_escrow']` if present, else all keys). */
+  allowedRoles?: readonly string[];
+}): Promise<string> {
+  const filtered = input.events.filter((e) => e.roster_id === input.rosterId);
+  const rolesToUse = input.allowedRoles
+    ?? (input.recipientManifest.encryption_keys.some((k) => k.role === 'general' || k.role === HQ_ESCROW_ROLE)
+      ? ['general', HQ_ESCROW_ROLE]
+      : undefined);
+  const sealed = await sealDeliveryEnvelope({
+    senderPrivateJwk: input.senderSigning.privateJwk,
+    senderPublicJwk: input.senderSigning.publicJwk,
+    recipientManifest: input.recipientManifest,
+    docId: `${input.rosterId}:bundle:${randomId('off')}`,
+    contentType: ROSTER_EVENT_CONTENT_TYPE,
+    allowedRoles: rolesToUse,
+    payload: {
+      schema: ROSTER_EVENT_BUNDLE_SCHEMA,
+      roster_id: input.rosterId,
+      exported_at: Date.now(),
+      events: filtered,
+    },
+  });
+  return sealed.envelope;
+}
+
+/**
+ * Opens an encrypted offline sync bundle (`sdd1:...`) using either the shelter staff key
+ * or an HQ escrow recovery key and verifies all embedded SignedRosterEvent proofs.
+ */
+export async function importEncryptedRosterEventsBundle(
+  envelope: string,
+  options: {
+    expectedRosterId: string;
+    recipientPrivateJwk: DeliveryPrivateJwk;
+    recipientDid: string;
+    allowedActorDids?: readonly string[];
+  },
+): Promise<{ accepted: SignedRosterEvent[]; rejected: number; senderDid: string }> {
+  const trimmed = envelope.trim();
+  if (!trimmed.startsWith('sdd1:')) {
+    throw new Error('Encrypted roster bundle must start with sdd1:');
+  }
+  const opened = await openDeliveryEnvelope<Record<string, unknown>>(trimmed, {
+    recipientPrivateJwk: options.recipientPrivateJwk,
+    recipientDid: options.recipientDid,
+  });
+  if (opened.contentType !== ROSTER_EVENT_CONTENT_TYPE || !opened.payload || typeof opened.payload !== 'object') {
+    throw new Error('Invalid encrypted roster bundle content type');
+  }
+  const { accepted, rejected } = await importRosterEventsBundle(JSON.stringify(opened.payload), {
+    expectedRosterId: options.expectedRosterId,
+    allowedActorDids: options.allowedActorDids,
+  });
+  return { accepted, rejected, senderDid: opened.senderDid };
+}
+
+/**
+ * Auto-detects encrypted (`sdd1:...`) or legacy signed-JSON offline sync bundles.
+ */
+export async function importAnyRosterEventsBundle(
+  rawText: string,
+  options: {
+    expectedRosterId: string;
+    recipientPrivateJwk?: DeliveryPrivateJwk;
+    recipientDid?: string;
+    allowedActorDids?: readonly string[];
+  },
+): Promise<{ accepted: SignedRosterEvent[]; rejected: number; encrypted: boolean }> {
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('sdd1:')) {
+    if (!options.recipientPrivateJwk || !options.recipientDid) {
+      throw new Error('暗号化同期バンドルの復号には受信者秘密鍵が必要です');
+    }
+    const res = await importEncryptedRosterEventsBundle(trimmed, {
+      expectedRosterId: options.expectedRosterId,
+      recipientPrivateJwk: options.recipientPrivateJwk,
+      recipientDid: options.recipientDid,
+      allowedActorDids: options.allowedActorDids,
+    });
+    return { accepted: res.accepted, rejected: res.rejected, encrypted: true };
+  }
+  const res = await importRosterEventsBundle(trimmed, {
+    expectedRosterId: options.expectedRosterId,
+    allowedActorDids: options.allowedActorDids,
+  });
+  return { ...res, encrypted: false };
+}
+
+export interface EvacueePassPayload {
+  s: typeof EVACUEE_PASS_SCHEMA;
+  r: string; // roster_id
+  e: string; // entry_id (PII-free opaque reference)
+  i: number; // issued_at unix seconds
+  c?: string; // optional short human-readable receipt code (e.g. "A-0042")
+}
+
+export interface VerifiedEvacueePass {
+  rosterId: string;
+  entryId: string;
+  issuedAt: number;
+  receiptCode?: string;
+  issuerDid: string;
+}
+
+/**
+ * Creates a compact, PII-free signed paper-QR evacuee pass (`EVAC1:...`) for no-smartphone
+ * evacuees so supply distribution and roll-call check-ins work offline without leaking PII if dropped.
+ */
+export async function createEvacueePassToken(input: {
+  rosterId: string;
+  entryId: string;
+  issuerSigning: { privateJwk: DeliverySigningPrivateJwk; publicJwk: DeliverySigningPublicJwk };
+  receiptCode?: string;
+  issuedAtSec?: number;
+}): Promise<{ token: string; payload: EvacueePassPayload }> {
+  if (!input.rosterId.trim() || !input.entryId.trim()) {
+    throw new Error('rosterId and entryId are required for EVAC1 pass');
+  }
+  const receiptCode = input.receiptCode?.trim();
+  if (receiptCode && receiptCode.length > 32) {
+    throw new Error('receiptCode must be <= 32 characters');
+  }
+  const issuerDid = didJwkFromPublicJwk(input.issuerSigning.publicJwk);
+  const payload: EvacueePassPayload = {
+    s: EVACUEE_PASS_SCHEMA,
+    r: input.rosterId,
+    e: input.entryId,
+    i: input.issuedAtSec ?? Math.floor(Date.now() / 1000),
+    ...(receiptCode ? { c: receiptCode } : {}),
+  };
+  const payloadBytes = textEncoder.encode(JSON.stringify(payload));
+  const signed = await signCoseSign1(payloadBytes, input.issuerSigning.privateJwk, {
+    kid: `${issuerDid}#root`,
+    externalAad: textEncoder.encode(EVACUEE_PASS_AAD_CONTEXT),
+  });
+  return {
+    token: `${EVACUEE_PASS_PREFIX}${base64UrlEncode(signed)}`,
+    payload,
+  };
+}
+
+/**
+ * Verifies an `EVAC1:...` paper-QR evacuee pass against allowed shelter/HQ issuer DIDs and expected roster ID.
+ */
+export async function verifyEvacueePassToken(
+  token: string,
+  options: {
+    expectedRosterId: string;
+    allowedIssuerDids: readonly string[];
+  },
+): Promise<VerifiedEvacueePass> {
+  const trimmed = token.trim();
+  if (!trimmed.startsWith(EVACUEE_PASS_PREFIX)) {
+    throw new Error('Invalid evacuee pass prefix');
+  }
+  if (!options.allowedIssuerDids.length) {
+    throw new Error('At least one allowed issuer DID is required');
+  }
+  const rawBytes = base64UrlDecode(trimmed.slice(EVACUEE_PASS_PREFIX.length));
+  const externalAad = textEncoder.encode(EVACUEE_PASS_AAD_CONTEXT);
+
+  let verifiedPayload: Uint8Array | null = null;
+  let matchedIssuerDid: string | null = null;
+  for (const issuerDid of options.allowedIssuerDids) {
+    try {
+      const pubJwk = publicJwkFromDidJwk(issuerDid);
+      const res = await verifyCoseSign1(rawBytes, pubJwk, externalAad);
+      if (res.kid === `${issuerDid}#root`) {
+        verifiedPayload = res.payload;
+        matchedIssuerDid = issuerDid;
+        break;
+      }
+    } catch {
+      // Try next allowed issuer DID.
+    }
+  }
+  if (!verifiedPayload || !matchedIssuerDid) {
+    throw new Error('Evacuee pass signature verification failed');
+  }
+  const parsed = JSON.parse(textDecoder.decode(verifiedPayload)) as Partial<EvacueePassPayload>;
+  if (
+    parsed.s !== EVACUEE_PASS_SCHEMA
+    || typeof parsed.r !== 'string'
+    || typeof parsed.e !== 'string'
+    || typeof parsed.i !== 'number'
+    || !Number.isFinite(parsed.i)
+  ) {
+    throw new Error('Malformed evacuee pass payload');
+  }
+  if (parsed.r !== options.expectedRosterId) {
+    throw new Error('Evacuee pass belongs to a different roster');
+  }
+  return {
+    rosterId: parsed.r,
+    entryId: parsed.e,
+    issuedAt: parsed.i,
+    receiptCode: typeof parsed.c === 'string' ? parsed.c : undefined,
+    issuerDid: matchedIssuerDid,
+  };
+}
+
+export interface SupplyRoundDuplicateResult {
+  duplicate: boolean;
+  scope?: 'entry' | 'household';
+  matchedEntryId?: string;
+  matchedName?: string;
+  recordedAt?: number;
+}
+
+/**
+ * Checks whether an evacuee or any member sharing the same `household_id` has already
+ * received supplies for `roundId` (prevents duplicate distribution across lanes).
+ */
+export function checkSupplyRoundDuplicate(
+  targetEntry: RosterEntry,
+  allEntries: readonly RosterEntry[],
+  roundId: string,
+): SupplyRoundDuplicateResult {
+  const normalizedRound = roundId.trim();
+  if (!normalizedRound) return { duplicate: false };
+  const selfHit = targetEntry.checkins.find((c) => c.kind === normalizedRound);
+  if (selfHit) {
+    return {
+      duplicate: true,
+      scope: 'entry',
+      matchedEntryId: targetEntry.entry_id,
+      matchedName: typeof targetEntry.general_values.full_name === 'string'
+        ? targetEntry.general_values.full_name
+        : targetEntry.entry_id,
+      recordedAt: selfHit.recorded_at,
+    };
+  }
+  const hh = targetEntry.household_id?.trim();
+  if (hh) {
+    for (const other of allEntries) {
+      if (other.entry_id === targetEntry.entry_id || other.status === 'removed') continue;
+      if (other.household_id?.trim() !== hh) continue;
+      const hhHit = other.checkins.find((c) => c.kind === normalizedRound);
+      if (hhHit) {
+        return {
+          duplicate: true,
+          scope: 'household',
+          matchedEntryId: other.entry_id,
+          matchedName: typeof other.general_values.full_name === 'string'
+            ? other.general_values.full_name
+            : other.entry_id,
+          recordedAt: hhHit.recorded_at,
+        };
+      }
+    }
+  }
+  return { duplicate: false };
 }
