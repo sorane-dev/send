@@ -113,6 +113,7 @@ const EVENT_TEMPLATES = [
   { id: 'shelter-evacuee-bcp', title: '避難所入所・要配慮・安否登録（BCP実務版）' },
   { id: 'risai-shomei-field', title: '罹災証明書交付申請（写真・世帯構成・再調査対応）' },
   { id: 'hr-mynumber-onboarding', title: '入社手続き・マイナンバー収集（特定個人情報分離版）' },
+  { id: 'b2b-vendor-screening', title: '取引先審査・反社/コンプラ申告（B2B高機密版）' },
   { id: 'employee-onboarding', title: '入社時届出' },
 ];
 
