@@ -108,9 +108,9 @@ function createMockElement(id = '') {
 }
 
 test('PWA static security invariants: strict CSP, zero inline styles, and service worker precaching', async () => {
-  const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
-  const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
-  const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../site/lab/index.html', import.meta.url), 'utf8');
+  const appJs = await readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8');
+  const swJs = await readFile(new URL('../site/lab/sw.js', import.meta.url), 'utf8');
   const buildMjs = await readFile(new URL('../site/build.mjs', import.meta.url), 'utf8');
 
   // 1. No inline style="..." attributes in index.html and no .style. assignments in app.js
@@ -126,36 +126,36 @@ test('PWA static security invariants: strict CSP, zero inline styles, and servic
 
   // The service worker precaches branding and the runtime modules needed offline.
   assert.match(swJs, /\.\.\/assets\/sorane-send\.svg/);
-  assert.match(swJs, /\.\/protocol\/crypto-agility\.js/);
-  assert.match(swJs, /\.\/protocol\/delivery-envelope\.js/);
-  assert.match(swJs, /\.\/protocol\/delivery-client\.js/);
-  assert.match(swJs, /\.\/protocol\/agent-workflow\.js/);
-  assert.match(swJs, /\.\/protocol\/vendor\/xwing\.mjs/);
-  assert.match(swJs, /\.\/protocol\/vendor\/slh-dsa\.mjs/);
-  assert.match(swJs, /\.\/protocol\/vendor\/fn-dsa\.mjs/);
-  assert.match(swJs, /\.\/protocol\/vendor\/ml-dsa\.mjs/);
+  assert.match(swJs, /\.\.\/app\/protocol\/crypto-agility\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/delivery-envelope\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/delivery-client\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/agent-workflow\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/vendor\/xwing\.mjs/);
+  assert.match(swJs, /\.\.\/app\/protocol\/vendor\/slh-dsa\.mjs/);
+  assert.match(swJs, /\.\.\/app\/protocol\/vendor\/fn-dsa\.mjs/);
+  assert.match(swJs, /\.\.\/app\/protocol\/vendor\/ml-dsa\.mjs/);
   assert.match(swJs, /\.\/roster-ui\.js/);
   assert.match(swJs, /\.\/pqc-ui\.js/);
-  assert.match(swJs, /\.\/protocol\/pqc-migration\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/pqc-migration\.js/);
 
-  // Verify every statically or dynamically imported local module from site/app/app.js
-  // (transitively across app/, spot/, and protocol/) is precached by site/app/sw.js.
+  // Verify every statically or dynamically imported local module from site/lab/app.js
+  // (transitively across lab/, app/protocol/, and spot/) is precached by site/lab/sw.js.
   const cachedAssets = new Set(
     [...swJs.matchAll(/'(\.[^']+)'/g)].map((m) => m[1]),
   );
   const visited = new Set();
-  const queue = ['/app/app.js'];
+  const queue = ['/lab/app.js'];
   const importRe = /(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+\.(?:js|mjs))['"]/g;
   while (queue.length > 0) {
     const pathname = queue.shift();
     if (visited.has(pathname)) continue;
     visited.add(pathname);
-    const swRel = pathname.startsWith('/app/') ? `.${pathname.slice('/app'.length)}` : `..${pathname}`;
-    assert.ok(cachedAssets.has(swRel), `site/app/sw.js ASSETS is missing transitive runtime module ${swRel}`);
+    const swRel = pathname.startsWith('/lab/') ? `.${pathname.slice('/lab'.length)}` : `..${pathname}`;
+    assert.ok(cachedAssets.has(swRel), `site/lab/sw.js ASSETS is missing transitive runtime module ${swRel}`);
     let diskRel;
     if (pathname.startsWith('/app/protocol/')) {
       diskRel = `../${pathname.slice('/app/'.length).replace(/\.js$/, '.ts')}`;
-    } else if (pathname.startsWith('/app/')) {
+    } else if (pathname.startsWith('/lab/')) {
       diskRel = `../site${pathname}`;
     } else if (pathname.startsWith('/spot/') && !pathname.startsWith('/spot/vendor/')) {
       diskRel = `../site${pathname}`;
@@ -184,11 +184,11 @@ test('PWA static security invariants: strict CSP, zero inline styles, and servic
 
 test('PWA runtime security behaviors: passkey vault strips privateJwk & fails closed, manifest keyHash & seq rollback, paginated inbox sync with subkey open/ACK/approval guard, safe backup import, and manifest republish', async () => {
   // Always exercise the current source, even if an earlier site build is present.
-  const distAppPath = new URL('../dist/app/app.js', import.meta.url);
+  const distAppPath = new URL('../dist/lab/app.js', import.meta.url);
   execFileSync(process.execPath, [fileURLToPath(new URL('../site/build.mjs', import.meta.url))], {
     stdio: 'pipe',
   });
-  assert.ok(existsSync(distAppPath), 'dist/app/app.js must be built via npm run build:site');
+  assert.ok(existsSync(distAppPath), 'dist/lab/app.js must be built via npm run build:site');
 
   // Set up minimal browser globals for importing dist/app/app.js
   const elements = new Map();

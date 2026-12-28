@@ -1,12 +1,12 @@
 {
   "name": "soraneSend",
   "short_name": "soraneSend",
-  "description": "Encrypted messaging, attachments, and credential sharing",
+  "description": "暗号化 受付・申請フォーム・被災者台帳（オフライン QR 対応）",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#0b1120",
-  "theme_color": "#1b1c1f",
+  "background_color": "#f4f7fb",
+  "theme_color": "#14264a",
   "icons": [
     { "src": "../assets/sorane-send-512.png", "sizes": "512x512", "type": "image/png" },
     { "src": "../assets/sorane-send.svg", "sizes": "any", "type": "image/svg+xml" }

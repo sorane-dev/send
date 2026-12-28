@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { inspectVault } from '../fixtures/vault.mjs';
 import { chromium } from 'playwright-core';
 
-const appUrl = new URL('http://localhost/app/');
+const appUrl = new URL('http://localhost/lab/');
 const dist = new URL('../../dist/', import.meta.url);
 const mimeTypes = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',

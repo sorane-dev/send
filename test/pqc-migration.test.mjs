@@ -148,7 +148,7 @@ test('CLI pqc audit and pqc migrate rotate a principal profile to ML-DSA-65 + X-
 });
 
 test('PWA pqc-ui.js renders readiness states and executes one-click migration (online and offline)', async () => {
-  const { initPqcUi } = await import('../dist/app/pqc-ui.js');
+  const { initPqcUi } = await import('../dist/lab/pqc-ui.js');
   const elements = new Map();
   const makeEl = (id) => {
     const listeners = new Map();

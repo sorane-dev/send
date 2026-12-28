@@ -103,7 +103,7 @@ async function procedureBrowser(t, { firstSubmissionFault, nowMs, onlineFormRead
     return page;
   }
 
-  async function enroll(name, path = '/app/', options) {
+  async function enroll(name, path = '/lab/', options) {
     const page = await openPage(options);
     await page.goto(origin + path);
     await page.locator('#onboard-name').fill(name);
@@ -153,7 +153,7 @@ test('a mobile applicant can revise and approve a response before it reaches the
   const { browser, origin, openPage, enroll, pageErrors, submissions } = await procedureBrowser(t, { firstSubmissionFault: 'before-commit' });
   try {
     const owner = await openPage();
-    await owner.goto(origin + '/app/#procedure-template');
+    await owner.goto(origin + '/lab/#procedure-template');
     await owner.locator('#onboard-name').fill('テスト受付');
     await owner.locator('.onboard-advanced summary').click();
     await owner.locator('#onboard-vault-passphrase').fill('local synthetic test passphrase');
@@ -232,7 +232,7 @@ credential:
     const link = await owner.locator('#link-roster-spot-open').getAttribute('href');
     assert.equal(link, issuedLink);
 
-    const applicant = await enroll('試験 申請者', '/app/', mobile);
+    const applicant = await enroll('試験 申請者', '/lab/', mobile);
     const holderDid = await applicant.evaluate(() =>
       JSON.parse(localStorage.getItem('sorane_send_public_did_v1')).did);
     await applicant.goto(new URL(link, owner.url()).href);
@@ -337,7 +337,7 @@ credential:
     await owner.locator('#modal-settings').press('Escape');
     assert.doesNotMatch(await readFile(backup, 'utf8'), /合成試験の内部審査メモ/);
     const restored = await openPage();
-    await restored.goto(origin + '/app/');
+    await restored.goto(origin + '/lab/');
     await restored.locator('.onboard-advanced summary').click();
     await restored.locator('#onboard-vault-passphrase').fill(backupPassphrase);
     await restored.locator('#input-onboard-import').setInputFiles(backup);
@@ -399,8 +399,8 @@ credential:
     assert.doesNotMatch(JSON.stringify(payload), /審査メモ|review.txt|staff_note|staff_document/);
     assert.equal(await issueButton(restored).count(), 0);
     await restored.context().close();
-    await owner.goto(origin + '/app/#');
-    await owner.goto(origin + '/app/#procedure-template');
+    await owner.goto(origin + '/lab/#');
+    await owner.goto(origin + '/lab/#procedure-template');
     await uploadControl.waitFor();
     await upload(source);
     await preview.waitFor();
@@ -425,7 +425,7 @@ test('the header tabs stay on one row and the guide opens as a Home thread', { t
   try {
     for (const width of [320, 1280]) {
       const options = width === 320 ? { ...mobile, viewport: { width, height: 720 } } : { viewport: { width, height: 800 } };
-      const owner = await enroll('試験 利用者', '/app/', options);
+      const owner = await enroll('試験 利用者', '/lab/', options);
       const header = owner.locator('.workspace-header');
       const tabs = header.locator('#mode-nav').getByRole('button');
       const toast = owner.locator('#toast');
@@ -467,7 +467,7 @@ test('the organizer can check a link expiry and renew the same URL after it expi
     nowMs: () => now, onlineFormReadFault: () => readFault,
   });
   try {
-    const owner = await enroll('試験 主催者', '/app/', mobile);
+    const owner = await enroll('試験 主催者', '/lab/', mobile);
     await prepareEvent(owner, '勉強会の参加登録', '有効期限の試験', { fromTalk: true });
     const link = await publishEvent(owner);
     const status = owner.locator('#roster-link-status');
@@ -502,7 +502,7 @@ test('the organizer can check a link expiry and renew the same URL after it expi
 test('an organizer can resume a draft and manage two events from one template in the mobile talk list', { timeout: 90_000 }, async (t) => {
   const { browser, enroll, openPage, openForm, submissions, pageErrors } = await procedureBrowser(t);
   try {
-    const owner = await enroll('試験 主催者', '/app/', mobile);
+    const owner = await enroll('試験 主催者', '/lab/', mobile);
     await prepareEvent(owner, '勉強会の参加登録', '第1回 勉強会', { fromTalk: true });
     await owner.locator('#event-when').fill('1月16日 19時（日本時間）');
     await owner.locator('#event-where').fill('試験会場 A室');
@@ -629,7 +629,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await prepareEvent(owner, '入社時届出', '試験 入社時届出');
     const link = await publishEvent(owner);
     await owner.locator('#btn-roster-back-responses').click();
-    const applicant = await enroll('試験 太郎', '/app/', mobile);
+    const applicant = await enroll('試験 太郎', '/lab/', mobile);
     const spot = await openForm(applicant, link);
     await spot.locator('#answer-full_name').fill('試験 太郎');
     await spot.locator('#answer-start_date').fill('2027-01-07');
@@ -939,7 +939,7 @@ test('a signed chat request verifies a synthetic OS wallet mdoc after the verifi
 async function openAnotherTab(owner, origin) {
   const tab = await owner.context().newPage();
   tab.setDefaultTimeout(12_000);
-  await tab.goto(origin + '/app/');
+  await tab.goto(origin + '/lab/');
   await tab.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
   await tab.locator('#btn-onboard-passkey').click();
   await tab.locator('#app-shell').waitFor();
@@ -1021,7 +1021,7 @@ test('continuity: a backup restores the event and collected answer along with th
     const passphrase = 'synthetic test backup phrase';
     const file = await downloadBackup(owner, passphrase);
     const restored = await openPage();
-    await restored.goto(origin + '/app/');
+    await restored.goto(origin + '/lab/');
     await restored.locator('.onboard-advanced summary').click();
     await restored.locator('#onboard-vault-passphrase').fill(passphrase);
     await restored.locator('#input-onboard-import').setInputFiles(file);
@@ -1107,7 +1107,7 @@ test('capacity: encrypted attachments survive collection, reopening, backup and 
       owner = await context.newPage();
       owner.setDefaultTimeout(60_000);
       owner.on('pageerror', error => pageErrors.push(error.message));
-      await owner.goto(origin + '/app/');
+      await owner.goto(origin + '/lab/');
       await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
       await owner.locator('#btn-onboard-passkey').click();
       await openSubmissions(owner);
@@ -1136,7 +1136,7 @@ test('capacity: encrypted attachments survive collection, reopening, backup and 
     const file = await downloadBackup(owner, passphrase);
     restored = await openPage(undefined, profile);
     restored.setDefaultTimeout(60_000);
-    await restored.goto(origin + '/app/');
+    await restored.goto(origin + '/lab/');
     await restored.locator('.onboard-advanced summary').click();
     await restored.locator('#onboard-vault-passphrase').fill(passphrase);
     await restored.locator('#input-onboard-import').setInputFiles(file);
@@ -1145,7 +1145,7 @@ test('capacity: encrypted attachments survive collection, reopening, backup and 
     await restored.context().close();
     restored = await openPage(undefined, profile);
     restored.setDefaultTimeout(60_000);
-    await restored.goto(origin + '/app/');
+    await restored.goto(origin + '/lab/');
     await restored.locator('#onboard-unlock-passphrase').fill(passphrase);
     await restored.locator('#btn-onboard-passkey').click();
     await openSubmissions(restored);
@@ -1184,7 +1184,7 @@ test('storage pressure: partial commit only ACKs saved files, retries safely and
     for (let n = 1; n <= 5; n++) await submitPdf(harness, href, n);
     const owner = await context.newPage();
     owner.on('pageerror', error => pageErrors.push(error.message));
-    await owner.goto(origin + '/app/');
+    await owner.goto(origin + '/lab/');
     const unlock = async () => {
       await owner.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
       await owner.locator('#btn-onboard-passkey').click();
@@ -1298,6 +1298,10 @@ test('offline: an existing account unlocks and the answer page keeps its base st
     await page.evaluate(async () => { await navigator.serviceWorker.ready; });
     await page.reload();
     assert.ok(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)));
+    const appPage = await page.context().newPage();
+    await appPage.goto(origin + '/app/');
+    await appPage.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await appPage.close();
     await page.context().setOffline(true);
     await page.reload();
     await page.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
@@ -1316,7 +1320,7 @@ test('offline: an existing account unlocks and the answer page keeps its base st
 test('Govbot shows local summary chunks above sources and discards interrupted text', async (t) => {
   const { browser, enroll, pageErrors } = await procedureBrowser(t);
   try {
-    const page = await enroll('試験 利用者', '/app/', mobile);
+    const page = await enroll('試験 利用者', '/lab/', mobile);
     await page.evaluate(async () => {
       const { saveKnowledgePack } = await import('./knowledge-pack-store.js');
       await saveKnowledgePack({
@@ -1394,7 +1398,7 @@ test('B2B vendor screening enforces multi-role external key isolation and render
 
     // Generate two distinct X-Wing public JWKs inside browser context and configure them in 詳細設定
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const comp = await generateEncryptionKeyPair('#comp_e2e', 'X-Wing');
       const fin = await generateEncryptionKeyPair('#fin_e2e', 'X-Wing');
       return JSON.stringify({
@@ -1448,9 +1452,9 @@ test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local
   try {
     const page = await enroll('審査 担当');
     const previewState = await page.evaluate(async () => {
-      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
+      const { buildSandboxedPreviewDocument } = await import('../app/protocol/attachment-preview.js');
       const { extractDocumentFontCoverage, createBunsenFontProvider, injectFontCssIntoSandboxedHtml } =
-        await import('./protocol/bunsen-font.js');
+        await import('../app/protocol/bunsen-font.js');
       const sampleHtml = buildSandboxedPreviewDocument(
         '<p>申請者: 葛\u{E0102}飾 太郎 / 辻\u{E0103} 花子 / 𠮷田 髙橋 﨑山</p>',
         { title: 'IVS確認サンプル' },
@@ -1487,8 +1491,8 @@ test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local
     });
 
     const injectedCheck = await page.evaluate(async () => {
-      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
-      const { createBunsenFontProvider, injectFontCssIntoSandboxedHtml } = await import('./protocol/bunsen-font.js');
+      const { buildSandboxedPreviewDocument } = await import('../app/protocol/attachment-preview.js');
+      const { createBunsenFontProvider, injectFontCssIntoSandboxedHtml } = await import('../app/protocol/bunsen-font.js');
       const html = buildSandboxedPreviewDocument('<p>葛\u{E0102}飾区</p>', { title: 'LocalFont' });
       const p = createBunsenFontProvider();
       p.setLocalFontBytes(new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01]), 'bunsen-subset.woff2');
@@ -1528,7 +1532,7 @@ test('Risai Shomei requires IACA root and damage_inspector key, verifies synthet
     await owner.locator('#btn-roster-back-responses').click();
     await owner.locator('#btn-roster-settings-panel').click();
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const insp = await generateEncryptionKeyPair('#inspector_e2e', 'X-Wing');
       return JSON.stringify({ damage_inspector: insp.publicJwk });
     });
@@ -1633,7 +1637,7 @@ test('HR My Number onboarding verifies OS wallet mdoc with exact match and enfor
     await owner.locator('#btn-roster-back-responses').click();
     await owner.locator('#btn-roster-settings-panel').click();
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const myNum = await generateEncryptionKeyPair('#mynum_e2e', 'X-Wing');
       const payroll = await generateEncryptionKeyPair('#payroll_e2e', 'X-Wing');
       return JSON.stringify({

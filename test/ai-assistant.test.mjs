@@ -268,9 +268,9 @@ test('GitHub App PKCE helpers enforce HTTPS and produce S256 authorize URL', asy
 });
 
 test('PWA exposes Home, Intake, and Wallet tabs with the guide in conversations', async () => {
-  const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
-  const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
-  const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../site/lab/index.html', import.meta.url), 'utf8');
+  const appJs = await readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8');
+  const swJs = await readFile(new URL('../site/lab/sw.js', import.meta.url), 'utf8');
 
   assert.match(html, /id="btn-mode-chat"/);
   assert.match(html, /id="btn-mode-roster"/);
@@ -285,7 +285,7 @@ test('PWA exposes Home, Intake, and Wallet tabs with the guide in conversations'
   assert.match(appJs, /LocalHelpSearchProvider/);
   assert.match(appJs, /OnDeviceLanguageModelProvider/);
   assert.match(appJs, /GitHubModelsProvider/);
-  assert.match(swJs, /\.\/protocol\/ai-assistant\.js/);
+  assert.match(swJs, /\.\.\/app\/protocol\/ai-assistant\.js/);
 });
 
 test('Relay stateless GitHub App OAuth exchange & refresh endpoints enforce config, allowlist, PKCE, and no-store', async () => {

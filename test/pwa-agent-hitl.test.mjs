@@ -209,8 +209,8 @@ test('PWA agent workflow: grant delegation -> HITL Passkey/root approval -> E2EE
 });
 
 test('PWA HTML & JS expose Agent Delegation & HITL Approval UI elements', async () => {
-  const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
-  const js = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../site/lab/index.html', import.meta.url), 'utf8');
+  const js = await readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8');
   assert.match(html, /id="btn-open-agents"/);
   assert.match(html, /id="modal-agents"/);
   assert.match(html, /id="form-grant-agent"/);
