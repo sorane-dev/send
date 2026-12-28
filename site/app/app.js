@@ -196,6 +196,31 @@ let cameraScanner = null;
 let toastTimer = null;
 let correctionEntryId = null;
 let activeDetailBlobUrls = new Set();
+const TIME_ONLY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const AUTO_SYNC_INTERVAL_MS = 30_000;
+const lastSyncedAtByRoster = new Map();
+let syncInFlight = false;
+
+const DEFAULT_SUPPLY_LABEL = '食料・水 1回目';
+
+function normalizeSupplyRoundId(raw) {
+  const trimmed = String(raw || '').trim() || DEFAULT_SUPPLY_LABEL;
+  return trimmed.startsWith('supply:') ? trimmed : `supply:${trimmed}`;
+}
+
+function formatSupplyLabel(kind) {
+  const s = String(kind || '').trim();
+  return s.startsWith('supply:') ? s.slice('supply:'.length) : s;
+}
+
+function setSupplyRoundLabel(label) {
+  const input = $('ws-supply-round');
+  if (input) input.value = formatSupplyLabel(label);
+  renderWorkspace();
+}
 
 function toast(message, kind = '') {
   const el = $('toast');
@@ -1095,10 +1120,13 @@ function getActiveRecord() {
 }
 
 function openWorkspace(rosterId, initialTab = 'distribute') {
-  if (!state.rosters[rosterId]) return showView('home');
+  const rec = state.rosters[rosterId];
+  if (!rec) return showView('home');
   activeRosterId = rosterId;
   showView('workspace');
   setWorkspaceTab(initialTab);
+  updateLastSyncLabel(rec);
+  void maybeAutoSyncActiveRecord();
 }
 
 async function buildShareTarget(rec) {
@@ -1322,9 +1350,20 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
   // Filter & render rows
   const statusFilter = $('ws-filter-status').value;
   const searchQuery = $('ws-filter-search').value.trim().toLowerCase();
-  const roundId = ($('ws-supply-round')?.value || 'supply:配給1回目').trim();
+  const rawRound = ($('ws-supply-round')?.value || DEFAULT_SUPPLY_LABEL).trim();
+  const roundId = normalizeSupplyRoundId(rawRound);
+  const roundLabel = formatSupplyLabel(roundId);
   const statusOptions = getStatusOptions(rec);
   const reviews = buildReviewIndex(rec, entries);
+
+  if (isEvacuee) {
+    for (const btn of document.querySelectorAll('[data-supply-preset]')) {
+      btn.setAttribute('aria-pressed', btn.dataset.supplyPreset === roundLabel ? 'true' : 'false');
+    }
+    const receivedCount = entries.filter((e) => e.status !== 'removed' && hasReceivedSupplyRound(e, roundId)).length;
+    const progressEl = $('ws-supply-progress');
+    if (progressEl) progressEl.textContent = `受給済: ${receivedCount} / ${nonRemovedTotal} 名`;
+  }
 
   const filtered = entries.filter((entry) => {
     if (statusFilter === 'all' && entry.status === 'removed') return false;
@@ -1335,6 +1374,13 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
     }
     return true;
   });
+
+  const printTitleEl = $('ws-list-print-title');
+  if (printTitleEl) printTitleEl.textContent = rec.roster.title;
+  const printSummaryEl = $('ws-list-print-summary');
+  if (printSummaryEl) {
+    printSummaryEl.textContent = `出力日時: ${EXPIRY_FORMAT.format(new Date())} / 表示件数: ${filtered.length} 件（全 ${nonRemovedTotal} 件）`;
+  }
 
   const hasRows = filtered.length > 0;
   $('ws-entries-empty').classList.toggle('hidden', hasRows);
@@ -1358,6 +1404,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
 
     // Col 1: Name, meta & correction/resubmission badges
     const tdName = document.createElement('td');
+    tdName.dataset.label = '氏名・主要項目';
     const nameSpan = document.createElement('span');
     nameSpan.className = 'entry-name bunsen-official-text';
     nameSpan.textContent = entryPrimaryName(entry);
@@ -1420,6 +1467,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
 
     // Col 2: Status selector
     const tdStatus = document.createElement('td');
+    tdStatus.dataset.label = 'ステータス';
     const sel = document.createElement('select');
     sel.className = 'status-select';
     sel.setAttribute('aria-label', `${entryPrimaryName(entry)}のステータス`);
@@ -1431,17 +1479,22 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
     }
     sel.value = entry.status;
     sel.addEventListener('change', () => updateEntryStatus(rec, entry.entry_id, sel.value));
-    tdStatus.append(sel);
+    const statusLabel = statusOptions.find(([v]) => v === entry.status)?.[1] || entry.status;
+    const printStatus = document.createElement('span');
+    printStatus.className = 'print-only print-status-text';
+    printStatus.textContent = statusLabel;
+    tdStatus.append(sel, printStatus);
 
     // Col 3: Extra summary
     const tdExtra = document.createElement('td');
+    tdExtra.dataset.label = '内容の要約';
     const summaryBits = [];
     if (isEvacuee) {
       if (entry.general_values.needs_assistance === true) summaryBits.push('⚠ 要配慮あり');
       const consent = entry.general_values.consent_safety_disclosure;
       if (consent === SAFETY_DISCLOSURE_PROTECTED) summaryBits.push('🔒 支援措置（厳格非公開）');
       else if (consent === SAFETY_DISCLOSURE_ALLOW) summaryBits.push('安否公開可');
-      if (hasReceivedSupplyRound(entry, roundId)) summaryBits.push(`✓ ${roundId}済`);
+      if (hasReceivedSupplyRound(entry, roundId)) summaryBits.push(`✓ ${roundLabel}済`);
     } else {
       if (review?.correctionRequest?.body?.reason) {
         summaryBits.push(`差戻し理由: ${String(review.correctionRequest.body.reason).slice(0, 40)}`);
@@ -1455,6 +1508,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
 
     // Col 4: Actions
     const tdActions = document.createElement('td');
+    tdActions.dataset.label = '操作';
     const btnRow = document.createElement('div');
     btnRow.className = 'btn-row';
 
@@ -1556,20 +1610,33 @@ async function mergeDuplicateEntries(rec, sourceEntryId, targetEntryId) {
 }
 
 async function recordSupplyCheckin(rec, entry, allEntries, roundId) {
-  const check = checkSupplyRoundDuplicate(entry, allEntries, roundId);
+  const normalizedRound = normalizeSupplyRoundId(roundId);
+  const roundLabel = formatSupplyLabel(normalizedRound);
+  const check = checkSupplyRoundDuplicate(entry, allEntries, normalizedRound);
   if (check.duplicate) {
-    toast(`二重配給を防止しました: ${check.reason || 'すでに受給済みです'}`, 'err');
+    const reason = check.scope === 'household'
+      ? `同一世帯（${check.matchedName || check.matchedEntryId}）が受給済みです`
+      : 'すでに受給済みです';
+    toast(`二重配給を防止しました: ${reason}`, 'err');
     return;
   }
   const ev = await createSignedRosterEvent({
     rosterId: rec.roster.roster_id,
     entryId: entry.entry_id,
     actorSigning: state.identity.signing,
-    body: { kind: 'entry.checkin', checkin_kind: roundId },
+    body: {
+      kind: 'entry.checkin',
+      checkin: {
+        checkin_id: `chk_${crypto.randomUUID().slice(0, 12)}`,
+        kind: normalizedRound,
+        recorded_at: Date.now(),
+        actor_did: state.identity.did,
+      },
+    },
   });
   rec.events.push(ev);
   await saveState();
-  toast(`「${entryPrimaryName(entry)}」の ${roundId} を記録しました`, 'ok');
+  toast(`「${entryPrimaryName(entry)}」の ${roundLabel} を記録しました`, 'ok');
   renderWorkspace();
 }
 
@@ -1600,13 +1667,15 @@ function triggerPrint(classes) {
 }
 
 async function showEvacueePass(rec, entry) {
+  const receiptCode = entry.entry_id.replace(/^evac-/i, '').slice(0, 8).toUpperCase();
   const { token, payload } = await createEvacueePassToken({
     rosterId: rec.roster.roster_id,
     entryId: entry.entry_id,
     issuerSigning: state.identity.signing,
+    receiptCode,
   });
   $('evac-pass-shelter').textContent = rec.roster.title;
-  $('evac-pass-code').textContent = `受付番号: ${payload.receipt_code}`;
+  $('evac-pass-code').textContent = `受付番号: ${payload.c || receiptCode}`;
   $('evac-pass-issued').textContent = `発行日時: ${EXPIRY_FORMAT.format(new Date())}`;
   setPassPrintSize(selectedPassPrintSize);
   drawQrCode($('evac-pass-qr'), token);
@@ -2060,7 +2129,7 @@ function openEntryDetail(rec, entry, reviewsArg = null) {
 
   const checkins = entry.checkins || [];
   $('detail-checkins').textContent = checkins.length
-    ? `記録履歴: ${checkins.map((c) => `${c.kind} (${EXPIRY_FORMAT.format(new Date(c.at))})`).join(' / ')}`
+    ? `記録履歴: ${checkins.map((c) => `${formatSupplyLabel(c.kind)} (${EXPIRY_FORMAT.format(new Date(c.recorded_at || c.at))})`).join(' / ')}`
     : '';
 
   // Review / Status history
@@ -2214,21 +2283,47 @@ async function collectForRecord(rec, offlineTokens = [], { offlineOnly = false }
   return { added, errors: result.relayErrors };
 }
 
-async function syncActiveRecord() {
+function updateLastSyncLabel(rec = getActiveRecord()) {
+  const el = $('ws-last-sync');
+  if (!el) return;
+  const ts = rec ? lastSyncedAtByRoster.get(rec.roster.roster_id) : null;
+  el.textContent = ts ? `最終確認: ${TIME_ONLY_FORMAT.format(new Date(ts))}` : '';
+}
+
+async function maybeAutoSyncActiveRecord() {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (currentView !== 'workspace' || syncInFlight) return;
   const rec = getActiveRecord();
-  if (!rec) return;
+  if (!rec || !rec.onlineForm?.id) return;
+  const last = lastSyncedAtByRoster.get(rec.roster.roster_id) || 0;
+  if (Date.now() - last < AUTO_SYNC_INTERVAL_MS) return;
+  await syncActiveRecord({ quiet: true });
+}
+
+async function syncActiveRecord({ quiet = false } = {}) {
+  const rec = getActiveRecord();
+  if (!rec || syncInFlight) return;
+  syncInFlight = true;
   try {
     const { added, errors } = await collectForRecord(rec);
+    if (errors.length === 0) {
+      lastSyncedAtByRoster.set(rec.roster.roster_id, Date.now());
+    }
+    updateLastSyncLabel(rec);
     renderWorkspace();
     if (added > 0) {
       toast(`${added} 件の新しい回答を受信・復号しました`, 'ok');
-    } else if (errors.length > 0) {
-      toast('リレーに接続できませんでした（オフライン時は QR 読取をご利用ください）', 'err');
-    } else {
-      toast('新しい回答はありませんでした');
+    } else if (!quiet) {
+      if (errors.length > 0) {
+        toast('リレーに接続できませんでした（オフライン時は QR 読取をご利用ください）', 'err');
+      } else {
+        toast('新しい回答はありませんでした');
+      }
     }
   } catch (err) {
-    toast(err.message || '新着の取得に失敗しました', 'err');
+    if (!quiet) toast(err.message || '新着の取得に失敗しました', 'err');
+  } finally {
+    syncInFlight = false;
   }
 }
 
@@ -2260,9 +2355,9 @@ async function ingestOfflineToken(rawToken) {
       allowedIssuerDids: [state.identity.did],
     });
     const entries = materializeRosterEntries(rec.roster, rec.events || []);
-    const target = entries.find((e) => e.entry_id === verified.entry_id && e.status !== 'removed');
+    const target = entries.find((e) => e.entry_id === verified.entryId && e.status !== 'removed');
     if (!target) throw new Error('該当する避難者レコードが見つかりません。');
-    const roundId = ($('ws-supply-round')?.value || 'supply:配給1回目').trim();
+    const roundId = normalizeSupplyRoundId($('ws-supply-round')?.value);
     await recordSupplyCheckin(rec, target, entries, roundId);
     return;
   }
@@ -2440,7 +2535,10 @@ function bindEvents() {
 
   // Workspace Header & Tabs
   $('btn-ws-back').addEventListener('click', () => showView('home'));
-  $('btn-ws-refresh').addEventListener('click', syncActiveRecord);
+  $('btn-ws-refresh').addEventListener('click', () => syncActiveRecord({ quiet: false }));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void maybeAutoSyncActiveRecord();
+  });
   $('tab-distribute').addEventListener('click', () => setWorkspaceTab('distribute'));
   $('tab-responses').addEventListener('click', () => setWorkspaceTab('responses'));
   $('tab-manage').addEventListener('click', () => setWorkspaceTab('manage'));
@@ -2477,6 +2575,13 @@ function bindEvents() {
   $('ws-filter-search').addEventListener('input', () => renderWorkspace());
   $('ws-filter-status').addEventListener('change', () => renderWorkspace());
   $('ws-supply-round').addEventListener('input', () => renderWorkspace());
+  for (const presetBtn of document.querySelectorAll('[data-supply-preset]')) {
+    presetBtn.addEventListener('click', () => setSupplyRoundLabel(presetBtn.dataset.supplyPreset));
+  }
+  $('btn-ws-print-list').addEventListener('click', () => {
+    renderWorkspace();
+    triggerPrint(['printing-list']);
+  });
   $('btn-ws-export-csv').addEventListener('click', () => {
     const rec = getActiveRecord();
     if (!rec) return;

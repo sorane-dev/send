@@ -47,6 +47,17 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(appJs, /function buildReviewIndex/);
   assert.match(appJs, /storage_mode: blob/);
 
+  // Field UX: friendly supply tracking, A4 printable list, mobile card layout, and auto-sync
+  assert.match(html, /id="ws-list-print-header"/);
+  assert.match(html, /id="ws-supply-progress"/);
+  assert.match(html, /data-supply-preset="/);
+  assert.match(html, /id="ws-last-sync"/);
+  assert.match(css, /@media print[\s\S]*body\.printing-list/);
+  assert.match(css, /@media \(max-width: 44rem\)/);
+  assert.match(appJs, /checkin_id:/);
+  assert.match(appJs, /recorded_at:/);
+  assert.doesNotMatch(appJs, /checkin_kind:/);
+
   // Complex lab features are kept out of the focused /app/ UI
   assert.doesNotMatch(html, /id="wallet-pane"/);
   assert.doesNotMatch(html, /id="ai-pane"/);

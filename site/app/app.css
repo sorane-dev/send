@@ -615,8 +615,29 @@ textarea { resize: vertical; }
 }
 .toolbar-filters input[type="search"] { max-width: 15rem; }
 .toolbar-filters select { width: auto; min-width: 11rem; }
-.supply-round-wrap { display: inline-flex; align-items: center; gap: 0.35rem; }
+.sync-meta { white-space: nowrap; }
+.supply-round-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
 .supply-round-wrap input { width: 10.5rem; }
+.supply-presets { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
+.chip-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--white);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.chip-btn:hover { background: #eef3fb; color: var(--ink); }
+.chip-btn[aria-pressed="true"] {
+  border-color: #0f766e;
+  background: #ccfbf1;
+  color: #115e59;
+}
 
 .empty-inline { text-align: center; padding: 2rem 1rem; margin: 0; }
 .table-wrap { overflow-x: auto; }
@@ -1202,5 +1223,126 @@ dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
   body.printing-pass-thermal-58 #evac-pass-qr {
     width: 36mm;
     height: 36mm;
+  }
+
+  /* A4 Printable Roster / Response List */
+  body.printing-list .topbar,
+  body.printing-list .ws-header,
+  body.printing-list .next-banner,
+  body.printing-list .ws-tabs,
+  body.printing-list #ws-kpi-grid,
+  body.printing-list #ws-dup-alert,
+  body.printing-list .toolbar,
+  body.printing-list #card-shelter-report,
+  body.printing-list #ws-col-actions,
+  body.printing-list #ws-entries-tbody td:last-child,
+  body.printing-list .status-select,
+  body.printing-list .inline-link-btn {
+    display: none !important;
+  }
+  body.printing-list #ws-list-print-header {
+    display: block !important;
+    margin-bottom: 4mm;
+    padding-bottom: 2.5mm;
+    border-bottom: 1.5pt solid #111;
+  }
+  body.printing-list #ws-list-print-header h2 {
+    margin: 0 0 1mm;
+    font-size: 16pt;
+    color: #000;
+  }
+  body.printing-list #ws-list-print-header p {
+    margin: 0;
+    color: #222;
+  }
+  body.printing-list .print-status-text {
+    display: inline !important;
+    font-weight: 700;
+    color: #000;
+  }
+  body.printing-list .container {
+    max-width: none;
+    padding: 0;
+  }
+  body.printing-list #panel-responses .card {
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    background: #fff;
+  }
+  body.printing-list .table-wrap {
+    overflow: visible;
+  }
+  body.printing-list .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9.5pt;
+  }
+  body.printing-list .data-table thead {
+    display: table-header-group;
+  }
+  body.printing-list .data-table th,
+  body.printing-list .data-table td {
+    border: 0.6pt solid #444;
+    padding: 2mm 2.5mm;
+    color: #000;
+    background: #fff;
+  }
+  body.printing-list .data-table th {
+    background: #f0f0f0;
+  }
+  body.printing-list .data-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+
+/* Smartphone card layout for ledger / responses table */
+@media (max-width: 44rem) {
+  .table-wrap { overflow-x: visible; }
+  .data-table,
+  .data-table tbody,
+  .data-table tr,
+  .data-table td {
+    display: block;
+    width: 100%;
+  }
+  .data-table thead { display: none; }
+  .data-table tbody tr {
+    border: 1px solid var(--line);
+    border-radius: 0.65rem;
+    padding: 0.65rem 0.8rem;
+    margin-bottom: 0.65rem;
+    background: var(--white);
+    box-shadow: var(--shadow);
+  }
+  .data-table tbody tr.row-correction-open {
+    border-left: 4px solid #ea580c;
+  }
+  .data-table tbody tr.row-resubmission {
+    border-left: 4px solid var(--blue);
+  }
+  .data-table tbody td {
+    border: none;
+    padding: 0.3rem 0;
+  }
+  .data-table tbody tr.row-correction-open td:first-child,
+  .data-table tbody tr.row-resubmission td:first-child {
+    border-left: none;
+    padding-left: 0;
+  }
+  .data-table tbody td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 0.74rem;
+    font-weight: 700;
+    color: var(--muted);
+    margin-bottom: 0.12rem;
+  }
+  .toolbar-filters input[type="search"],
+  .toolbar-filters select,
+  .supply-round-wrap input {
+    max-width: none;
+    width: 100%;
   }
 }
