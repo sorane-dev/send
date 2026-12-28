@@ -43,6 +43,11 @@
     <section id="response-panel" hidden>
       <h1 id="form-title"></h1>
       <p id="resubmission-note" class="hint" hidden>再提出用のフォームです。前回の回答は表示されません。訂正箇所以外も含めて入力し、送信先と内容を確認してください。</p>
+      <ol id="spot-stepper" class="spot-stepper" aria-label="回答の手順">
+        <li data-step="input">1. 入力</li>
+        <li data-step="review">2. 内容確認</li>
+        <li data-step="done">3. 送信完了</li>
+      </ol>
       <div id="applicant-guidance"></div>
       <section id="spot-identity-panel" class="spot-identity-panel" aria-label="本人確認" hidden>
         <h2>🪪 本人確認（マイナンバーカード / OS ウォレット）</h2>
@@ -106,16 +111,30 @@
       <section id="queued-panel" hidden>
         <h2 id="queue-title">送信待ち</h2>
         <p id="queue-details"></p>
-        <div id="connect-organizer-box" class="hint" hidden>
-          <p>補正のやり取りや主催者からのお知らせを暗号化チャットで受け取る場合は、アプリで主催者とつながることができます。</p>
-          <a class="button" id="connect-organizer-app" href="../app/">💬 主催者と暗号化チャットでつながる</a>
+        <div id="queue-receipt" class="queue-receipt" hidden>
+          <dl class="receipt-meta">
+            <div><dt>フォーム名</dt><dd id="queue-form-title"></dd></div>
+            <div><dt>受付控え番号</dt><dd><code id="queue-receipt-code" class="receipt-code"></code></dd></div>
+            <div><dt>送信・保存日時</dt><dd id="queue-timestamp"></dd></div>
+          </dl>
+          <p id="queue-receipt-note" class="hint"></p>
         </div>
-        <button class="button" id="retry" type="button">送信を再試行</button>
-        <button class="button secondary" id="show-qr" type="button">回答 QR を表示</button>
-        <a class="button secondary" id="download" download="spot-response.txt">暗号化済み回答を保存</a>
+        <div class="response-actions">
+          <button class="button" id="retry" type="button">送信を再試行</button>
+          <button class="button secondary" id="show-qr" type="button">回答 QR を表示</button>
+          <a class="button secondary" id="download" download="spot-response.txt">暗号化済み回答を保存</a>
+        </div>
         <figure id="qr-panel" hidden>
           <canvas id="qr" role="img" aria-label="暗号化された回答の QR コード"></canvas>
+          <figcaption class="hint">受付スタッフのカメラにこの QR を見せてください。</figcaption>
         </figure>
+        <details class="spot-extra-details" id="connect-organizer-details" hidden>
+          <summary>その他（実験版アプリで主催者と連絡）</summary>
+          <div id="connect-organizer-box" class="hint" hidden>
+            <p>補正のやり取りや主催者からのお知らせを暗号化チャットで受け取る場合は、実験版アプリで主催者とつながることができます。</p>
+            <a class="button secondary" id="connect-organizer-app" href="../lab/">💬 主催者と暗号化チャットでつながる</a>
+          </div>
+        </details>
       </section>
       <button id="switch" class="button secondary" type="button">別の帳票を開く</button>
     </section>

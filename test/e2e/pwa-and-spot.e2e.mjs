@@ -11,6 +11,8 @@ import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+import { createMemoryOnlineFormStore } from '../../worker/online-forms.js';
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const DIST_DIR = join(ROOT, 'dist');
@@ -41,12 +43,30 @@ function findChromeBinary() {
   return null;
 }
 
-function startStaticServer() {
+function startStaticServer({ relayHandler } = {}) {
   return new Promise((resolveServer, reject) => {
-    const server = createServer((req, res) => {
+    const server = createServer(async (req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       // Return 200 OK JSON for mock relay calls during local E2E so offline/mock flows stay deterministic.
       if (reqUrl.pathname.startsWith('/api/')) {
+        if (relayHandler) {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const body = chunks.length > 0 && !['GET', 'HEAD'].includes(req.method || 'GET')
+            ? Buffer.concat(chunks)
+            : undefined;
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (typeof v === 'string') headers.set(k, v);
+          }
+          const webReq = new Request(reqUrl.href, { method: req.method || 'GET', headers, body });
+          const webRes = await relayHandler(webReq);
+          const outHeaders = {};
+          webRes.headers.forEach((val, key) => { outHeaders[key] = val; });
+          res.writeHead(webRes.status, outHeaders);
+          res.end(Buffer.from(await webRes.arrayBuffer()));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, items: [], next_cursor: null }));
         return;
@@ -397,4 +417,187 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     server.close();
   }
 });
+
+test('Real browser E2E: /app/ <-> /spot/ invite fragment handoff, receipt card, SPOT1 QR round-trip, and decryption in /app/', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+  assert.ok(existsSync(join(DIST_DIR, 'spot', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const relayStore = createMemoryDeliveryRelayStore();
+  const onlineForms = createMemoryOnlineFormStore();
+  const relayHandler = async (webReq) => {
+    const u = new URL(webReq.url);
+    // Keep /forms/ and /submit offline so this test exercises the offline #invite=...&recipient=...
+    // URL handoff and the offline SPOT1: QR round-trip end-to-end.
+    if (u.pathname.startsWith('/api/delivery/v1/forms/') || u.pathname.endsWith('/submit')) {
+      return new Response(JSON.stringify({ error: 'simulated_offline' }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return dispatchDeliveryRelay(webReq, relayStore, { onlineForms });
+  };
+
+  const { server, origin } = await startStaticServer({ relayHandler });
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+  const failedLocalAssets = [];
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: 'https://send.sorane.dev/api/*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', async (params) => {
+      try {
+        const reqUrl = params.request.url;
+        const method = params.request.method || 'GET';
+        if (method === 'OPTIONS') {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: params.requestId,
+            responseCode: 204,
+            responseHeaders: [
+              { name: 'access-control-allow-origin', value: '*' },
+              { name: 'access-control-allow-methods', value: 'GET, POST, PUT, DELETE, OPTIONS' },
+              { name: 'access-control-allow-headers', value: '*' },
+            ],
+          });
+          return;
+        }
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(params.request.headers || {})) {
+          if (typeof v === 'string') headers.set(k, v);
+        }
+        const hasBody = !['GET', 'HEAD'].includes(method) && params.request.postData;
+        const webReq = new Request(reqUrl, { method, headers, body: hasBody ? params.request.postData : undefined });
+        const webRes = await relayHandler(webReq);
+        const bodyBuf = Buffer.from(await webRes.arrayBuffer());
+        const responseHeaders = [
+          { name: 'access-control-allow-origin', value: '*' },
+          { name: 'access-control-allow-headers', value: '*' },
+        ];
+        webRes.headers.forEach((val, key) => {
+          if (!key.toLowerCase().startsWith('access-control-')) responseHeaders.push({ name: key, value: val });
+        });
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: webRes.status,
+          responseHeaders,
+          body: bodyBuf.toString('base64'),
+        });
+      } catch {
+        await cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Failed' }).catch(() => {});
+      }
+    });
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      if (params.response.url.startsWith(origin) && !params.response.url.includes('/api/delivery/v1/submit')
+        && !params.response.url.includes('/api/delivery/v1/forms/') && params.response.status >= 400) {
+        failedLocalAssets.push(`${params.response.status} ${params.response.url}`);
+      }
+    });
+
+    // 1. Create an organizer account and a shelter evacuee ledger in /app/
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('view-onboarding').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = '避難所 本部';
+      document.getElementById('onboard-passphrase').value = 'roundtrip-test-passphrase-1234';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    await cdp.evaluate(`document.querySelector('[data-start-preset="shelter"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = '往復検証 避難所台帳';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('ws-share-url').value.includes('/spot/#invite=')`);
+
+    const shareUrl = await cdp.evaluate(`document.getElementById('ws-share-url').value`);
+    assert.match(shareUrl, /\/spot\/#invite=sorane-spot/);
+    assert.match(shareUrl, /&recipient=did%3Ajwk%3A/);
+
+    // 2. Navigate to the exact /spot/#invite=...&recipient=... URL
+    await cdp.send('Page.navigate', { url: shareUrl });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('invitation-panel').hidden && document.getElementById('invitation').value.length > 0 && document.getElementById('recipient').value.startsWith('did:jwk:')`);
+
+    const parsedInvite = await cdp.evaluate(`document.getElementById('invitation').value`);
+    const parsedRecipient = await cdp.evaluate(`document.getElementById('recipient').value`);
+    assert.equal(parsedInvite.includes('&recipient='), false, '#invite token must not include trailing &recipient=');
+    assert.match(parsedRecipient, /^did:jwk:/);
+    await cdp.waitFor(`!document.getElementById('organizer-fingerprint').hidden`);
+
+    // 3. Open form, verify stepper starts on input, switch to form mode, fill answers, review, approve
+    await cdp.evaluate(`document.querySelector('#invitation-form button[type="submit"]').click()`);
+    await cdp.waitFor(`!document.getElementById('response-panel').hidden && document.querySelector('#spot-stepper [data-step="input"]').classList.contains('active')`);
+    await cdp.evaluate(`document.getElementById('mode-form').click()`);
+    await cdp.waitFor(`!document.getElementById('response-form').hidden`);
+    await cdp.evaluate(`
+      document.getElementById('answer-full_name').value = '往復 太郎';
+      document.getElementById('answer-shelter_type').value = '避難所内';
+      document.getElementById('answer-zone_or_room').value = '体育館 B班';
+      document.getElementById('answer-consent_safety_disclosure').value = '公開可';
+      document.getElementById('response-next').click();
+    `);
+    await cdp.waitFor(`!document.getElementById('review-panel').hidden && document.querySelector('#spot-stepper [data-step="review"]').classList.contains('active')`);
+    await cdp.evaluate(`document.getElementById('review-approve').click()`);
+    await cdp.waitFor(`!document.getElementById('queued-panel').hidden && document.querySelector('#spot-stepper [data-step="done"]').classList.contains('active') && !document.getElementById('queue-receipt').hidden`);
+
+    const receiptCode = await cdp.evaluate(`document.getElementById('queue-receipt-code').textContent.trim()`);
+    assert.ok(receiptCode.length >= 6, 'Receipt code must be rendered in #queue-receipt-code');
+
+    // 4. Show offline SPOT1: QR code and decode it back from the rendered canvas with jsQR
+    await cdp.evaluate(`document.getElementById('show-qr').click()`);
+    await cdp.waitFor(`!document.getElementById('qr-panel').hidden && document.getElementById('qr').width > 0`);
+    const spotToken = await cdp.evaluate(`
+      (async () => {
+        await import('/spot/vendor/jsQR.js');
+        const canvas = document.getElementById('qr');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        return globalThis.jsQR(img.data, img.width, img.height)?.data || '';
+      })()
+    `);
+    assert.match(spotToken, /^SPOT1:/, 'Rendered response QR canvas must decode cleanly to a SPOT1: token');
+
+    // 5. Return to /app/, unlock vault, open ledger, ingest SPOT1: token, verify decryption & detail modal
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-unlock').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-unlock-passphrase').value = 'roundtrip-test-passphrase-1234';
+      document.getElementById('form-onboard-unlock').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && document.getElementById('home-intake-list').textContent.includes('往復検証 避難所台帳')`);
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('ws-offline-text').value = ${JSON.stringify(spotToken)};
+      document.getElementById('btn-ws-ingest-text').click();
+    `);
+    await cdp.waitFor(`document.getElementById('tab-responses-count').textContent.trim() === '1'`);
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('往復 太郎')`);
+
+    await cdp.evaluate(`document.querySelector('#ws-entries-tbody button').click()`);
+    await cdp.waitFor(`document.getElementById('modal-entry-detail').open && document.getElementById('detail-fields').textContent.includes('体育館 B班')`);
+
+    assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
 

@@ -202,9 +202,31 @@ export async function submitSpotResponse(
 }
 
 /** Encode the same COSE bytes in QR alphanumeric mode for a smaller symbol. */
+function base45QrLength(byteLength: number): number {
+  return RESPONSE_QR_PREFIX.length + Math.floor(byteLength / 2) * 3 + (byteLength % 2 ? 2 : 0);
+}
+
+/** Returns true when a `sdd1:` response envelope fits inside a single Base45 Alphanumeric `SPOT1:` QR code. */
+export function canEncodeSpotResponseQr(envelope: string): boolean {
+  if (!envelope.startsWith(ENVELOPE_PREFIX) || !/^[A-Za-z0-9_-]+$/.test(envelope.slice(ENVELOPE_PREFIX.length))) {
+    return false;
+  }
+  try {
+    const bytes = base64UrlDecode(envelope.slice(ENVELOPE_PREFIX.length));
+    return bytes.length > 0 && base45QrLength(bytes.length) <= MAX_ALPHANUMERIC_QR_LENGTH;
+  } catch {
+    return false;
+  }
+}
+
 export function spotResponseToQr(envelope: string): string {
-  qrValue(envelope, ENVELOPE_PREFIX);
+  if (!envelope.startsWith(ENVELOPE_PREFIX) || !/^[A-Za-z0-9_-]+$/.test(envelope.slice(ENVELOPE_PREFIX.length))) {
+    throw new Error('Invalid Spot token');
+  }
   const bytes = base64UrlDecode(envelope.slice(ENVELOPE_PREFIX.length));
+  if (bytes.length === 0 || base45QrLength(bytes.length) > MAX_ALPHANUMERIC_QR_LENGTH) {
+    throw new Error('Spot token exceeds single-QR capacity; shorten the form or answer');
+  }
   let encoded = RESPONSE_QR_PREFIX;
   for (let i = 0; i < bytes.length; i += 2) {
     const hasPair = i + 1 < bytes.length;
@@ -234,7 +256,7 @@ export function spotResponseFromQr(value: string): string {
     if (hasPair) bytes.push(group >> 8);
     bytes.push(group & 255);
   }
-  return qrValue(ENVELOPE_PREFIX + base64UrlEncode(Uint8Array.from(bytes)), ENVELOPE_PREFIX);
+  return ENVELOPE_PREFIX + base64UrlEncode(Uint8Array.from(bytes));
 }
 
 // QR data reaches the receiver directly. Relay data is fetched with the receiver's challenge proof.
@@ -976,7 +998,7 @@ export async function prepareSpotResponseV2(
     },
   });
 
-  const fitsSingleQr = sealed.envelope.length <= SPOT_QR_MAX_BYTES;
+  const fitsSingleQr = canEncodeSpotResponseQr(sealed.envelope);
   if (options.singleQrOnly && !fitsSingleQr) {
     throw new Error('Spot v2 response exceeds single-QR capacity');
   }
