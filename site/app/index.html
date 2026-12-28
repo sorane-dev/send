@@ -315,9 +315,20 @@
 
             <!-- Offline QR Scan & Shelter Proxy Registration -->
             <div class="stack-md">
-              <article class="card">
+              <article class="card" id="card-qr-scan">
                 <h2>オフライン QR 読取・受付</h2>
                 <p id="ws-scan-help" class="small muted">圏外の回答画面で表示された回答 QR（<code>SPOT1:</code>）を読み取ってそのまま取り込めます。</p>
+                <div id="ws-scan-supply-bar" class="scan-supply-bar hidden">
+                  <div class="scan-supply-head">
+                    <span class="small muted">現在の配給回: <strong id="ws-scan-supply-label">食料・水 1回目</strong></span>
+                    <span id="ws-scan-supply-progress" class="pill pill-shelter"></span>
+                  </div>
+                  <div class="supply-presets" aria-label="スキャン時の配給回切替">
+                    <button type="button" class="chip-btn" data-supply-preset="食料・水 1回目">食料・水 1回目</button>
+                    <button type="button" class="chip-btn" data-supply-preset="食料・水 2回目">食料・水 2回目</button>
+                    <button type="button" class="chip-btn" data-supply-preset="毛布・寝具">毛布・寝具</button>
+                  </div>
+                </div>
                 <div class="btn-row">
                   <button type="button" id="btn-ws-cam-start" class="btn primary small-btn">📷 カメラでスキャン</button>
                   <button type="button" id="btn-ws-cam-stop" class="btn small-btn hidden">カメラ停止</button>
@@ -326,7 +337,16 @@
                     <input id="input-ws-qr-image" type="file" accept="image/*" hidden>
                   </label>
                 </div>
+                <label class="check-row small mt-xs">
+                  <input id="ws-scan-sound" type="checkbox" checked>
+                  <span>読取音・バイブで通知</span>
+                </label>
                 <video id="ws-cam-video" class="cam-video hidden" muted playsinline></video>
+                <div id="ws-scan-feedback" class="scan-feedback hidden" role="status" aria-live="assertive">
+                  <strong id="ws-scan-feedback-title"></strong>
+                  <span id="ws-scan-feedback-detail" class="small"></span>
+                  <span id="ws-scan-feedback-meta" class="small muted"></span>
+                </div>
                 <details class="details-box mt-sm">
                   <summary>コードを直接貼り付けて取り込む</summary>
                   <div class="copy-row mt-sm">
@@ -445,6 +465,7 @@
                     <button type="button" class="chip-btn" data-supply-preset="毛布・寝具">毛布・寝具</button>
                   </div>
                   <span id="ws-supply-progress" class="pill pill-shelter"></span>
+                  <button type="button" id="btn-ws-go-supply-scan" class="btn small-btn">📷 紙パスをスキャン</button>
                 </div>
               </div>
               <div class="btn-row">
