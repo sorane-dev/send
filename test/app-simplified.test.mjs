@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 
 test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI, and complete SW precaching', async () => {
   const html = await readFile(new URL('../site/app/index.html', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../site/app/app.css', import.meta.url), 'utf8');
   const appJs = await readFile(new URL('../site/app/app.js', import.meta.url), 'utf8');
   const swJs = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
   const headers = await readFile(new URL('../dist/_headers', import.meta.url), 'utf8');
@@ -24,6 +25,17 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(html, /id="tab-responses"/);
   assert.match(html, /id="tab-manage"/);
   assert.match(html, /href="\.\.\/lab\/"/);
+
+  // Print-ready A4 QR poster, thermal evacuee pass layouts, backup reminders & shift handoff
+  assert.match(html, /id="ws-qr-print-header"/);
+  assert.match(html, /id="ws-qr-print-footer"/);
+  assert.match(html, /id="backup-reminder-banner"/);
+  assert.match(html, /class="handoff-steps"/);
+  assert.match(html, /data-pass-print-size="thermal-58"/);
+  assert.match(css, /@media print[\s\S]*body\.printing-qr/);
+  assert.match(css, /@media print[\s\S]*body\.printing-pass/);
+  assert.match(css, /@media print[\s\S]*body\.printing-pass-thermal-80/);
+  assert.match(css, /@media print[\s\S]*body\.printing-pass-thermal-58/);
 
   // Complex lab features are kept out of the focused /app/ UI
   assert.doesNotMatch(html, /id="wallet-pane"/);
