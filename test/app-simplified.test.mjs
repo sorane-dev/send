@@ -58,6 +58,15 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(appJs, /recorded_at:/);
   assert.doesNotMatch(appJs, /checkin_kind:/);
 
+  // Continuous scan UX & 390px mobile modal scrolling
+  assert.match(html, /id="ws-scan-feedback"/);
+  assert.match(html, /id="ws-scan-supply-bar"/);
+  assert.match(html, /id="ws-scan-sound"/);
+  assert.match(html, /id="btn-ws-go-supply-scan"/);
+  assert.match(appJs, /function playScanFeedbackTone/);
+  assert.match(appJs, /readResponseQrImage\(file, \{ acceptPrefixes \}\)/);
+  assert.match(css, /max-height:\s*calc\(100dvh/);
+
   // Complex lab features are kept out of the focused /app/ UI
   assert.doesNotMatch(html, /id="wallet-pane"/);
   assert.doesNotMatch(html, /id="ai-pane"/);

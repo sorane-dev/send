@@ -484,7 +484,7 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     await cdp.waitFor(`document.getElementById('toast').textContent.includes('二重配給を防止しました') && document.getElementById('toast').textContent.includes('同一世帯')`);
     assert.equal(await cdp.evaluate(`document.getElementById('ws-supply-progress').textContent`), '受給済: 1 / 2 名');
 
-    // Switch supply preset chip to 毛布・寝具 -> verify 0 / 2 -> ingest EVAC1 pass -> verify 1 / 2
+    // Switch supply preset chip to 毛布・寝具 -> verify 0 / 2 -> ingest EVAC1 pass -> verify 1 / 2 & scan feedback banner
     await cdp.evaluate(`document.querySelector('[data-supply-preset="毛布・寝具"]').click()`);
     await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 0 / 2 名'`);
     await cdp.evaluate(`
@@ -492,9 +492,42 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
       document.getElementById('ws-offline-text').value = ${JSON.stringify(evacPassToken)};
       document.getElementById('btn-ws-ingest-text').click();
     `);
-    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 1 / 2 名'`);
+    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 1 / 2 名' && document.getElementById('ws-scan-feedback').classList.contains('is-ok')`);
+    const okFeedback = await cdp.evaluate(`({
+      text: document.getElementById('ws-scan-feedback').textContent,
+      progress: document.getElementById('ws-scan-supply-progress').textContent,
+    })`);
+    assert.match(okFeedback.text, /空音 花子/);
+    assert.match(okFeedback.text, /毛布・寝具/);
+    assert.equal(okFeedback.progress, '受給済: 1 / 2 名');
+
+    // Re-ingest same EVAC1 pass -> verify prominent duplicate warning banner
+    await cdp.evaluate(`
+      document.getElementById('ws-offline-text').value = ${JSON.stringify(evacPassToken)};
+      document.getElementById('btn-ws-ingest-text').click();
+    `);
+    await cdp.waitFor(`document.getElementById('ws-scan-feedback').classList.contains('is-warn') && document.getElementById('ws-scan-feedback').textContent.includes('二重配給を防止')`);
+
+    // Tab 2 shortcut button returns directly to Tab 1 scan card with synced supply label
     await cdp.evaluate(`document.getElementById('tab-responses').click()`);
     await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-ws-go-supply-scan').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-distribute').classList.contains('hidden') && document.getElementById('ws-scan-supply-label').textContent === '毛布・寝具'`);
+
+    // Verify 390x844 mobile viewport has zero horizontal overflow on Tab 1 and Tab 2
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    const tab1Overflow = await cdp.evaluate(`({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth })`);
+    assert.ok(tab1Overflow.scroll <= tab1Overflow.inner, `Tab 1 horizontal overflow at 390px: ${tab1Overflow.scroll} > ${tab1Overflow.inner}`);
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden')`);
+    const tab2Overflow = await cdp.evaluate(`({ scroll: document.documentElement.scrollWidth, inner: window.innerWidth })`);
+    assert.ok(tab2Overflow.scroll <= tab2Overflow.inner, `Tab 2 horizontal overflow at 390px: ${tab2Overflow.scroll} > ${tab2Overflow.inner}`);
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
 
     // 4b. Verify backup reminder banner appears, exporting encrypted backup clears it, and new update re-surfaces it
     await cdp.waitFor(`!document.getElementById('backup-reminder-banner').classList.contains('hidden')`);

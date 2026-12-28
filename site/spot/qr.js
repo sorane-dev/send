@@ -53,10 +53,14 @@ export async function readInvitationImage(file) {
   return data;
 }
 
-export async function readResponseQrImage(file) {
+export async function readResponseQrImage(file, { acceptPrefixes = ['SPOT1:', 'sdd1:'] } = {}) {
   const data = await decodeQrImage(file);
-  if (!data.startsWith('SPOT1:') && !data.startsWith('sdd1:')) {
-    throw new Error('回答 QR を読み取れませんでした。');
+  if (!acceptPrefixes.some((p) => data.startsWith(p))) {
+    throw new Error(
+      acceptPrefixes.includes('EVAC1:')
+        ? '回答 QR または紙 QR 避難者証を読み取れませんでした。'
+        : '回答 QR を読み取れませんでした。',
+    );
   }
   return data;
 }

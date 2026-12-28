@@ -200,9 +200,16 @@ const TIME_ONLY_FORMAT = new Intl.DateTimeFormat('ja-JP', {
   hour: '2-digit',
   minute: '2-digit',
 });
+const TIME_WITH_SEC_FORMAT = new Intl.DateTimeFormat('ja-JP', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 const lastSyncedAtByRoster = new Map();
 let syncInFlight = false;
+let scanSessionCount = 0;
+let scanAudioCtx = null;
 
 const DEFAULT_SUPPLY_LABEL = '食料・水 1回目';
 
@@ -220,6 +227,57 @@ function setSupplyRoundLabel(label) {
   const input = $('ws-supply-round');
   if (input) input.value = formatSupplyLabel(label);
   renderWorkspace();
+}
+
+function playScanFeedbackTone(kind) {
+  if (!$('ws-scan-sound')?.checked) return;
+  try {
+    navigator.vibrate?.(kind === 'ok' ? 40 : [80, 60, 120]);
+  } catch { /* ignore */ }
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!scanAudioCtx) scanAudioCtx = new AudioCtx();
+    if (scanAudioCtx.state === 'suspended') scanAudioCtx.resume().catch(() => {});
+    const now = scanAudioCtx.currentTime;
+    const playBeep = (freq, startOffset, duration, type, peakGain) => {
+      const osc = scanAudioCtx.createOscillator();
+      const gain = scanAudioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(peakGain, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(scanAudioCtx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration);
+    };
+    if (kind === 'ok') {
+      playBeep(880, 0, 0.07, 'sine', 0.08);
+      playBeep(1175, 0.075, 0.09, 'sine', 0.08);
+    } else {
+      playBeep(260, 0, 0.08, 'triangle', 0.1);
+      playBeep(260, 0.14, 0.11, 'triangle', 0.1);
+    }
+  } catch { /* ignore */ }
+}
+
+function clearScanFeedback() {
+  scanSessionCount = 0;
+  const box = $('ws-scan-feedback');
+  if (box) box.className = 'scan-feedback hidden';
+}
+
+function showScanFeedback({ kind, title, detail = '' }) {
+  if (kind === 'ok') scanSessionCount += 1;
+  const box = $('ws-scan-feedback');
+  if (box) {
+    $('ws-scan-feedback-title').textContent = title;
+    $('ws-scan-feedback-detail').textContent = detail;
+    $('ws-scan-feedback-meta').textContent = `${TIME_WITH_SEC_FORMAT.format(new Date())} · 今回の連続読取: ${scanSessionCount} 件`;
+    box.className = `scan-feedback is-${kind}`;
+  }
+  playScanFeedbackTone(kind);
 }
 
 function toast(message, kind = '') {
@@ -1123,6 +1181,7 @@ function openWorkspace(rosterId, initialTab = 'distribute') {
   const rec = state.rosters[rosterId];
   if (!rec) return showView('home');
   activeRosterId = rosterId;
+  clearScanFeedback();
   showView('workspace');
   setWorkspaceTab(initialTab);
   updateLastSyncLabel(rec);
@@ -1356,13 +1415,20 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
   const statusOptions = getStatusOptions(rec);
   const reviews = buildReviewIndex(rec, entries);
 
+  const scanSupplyBar = $('ws-scan-supply-bar');
+  if (scanSupplyBar) scanSupplyBar.classList.toggle('hidden', !isEvacuee);
   if (isEvacuee) {
     for (const btn of document.querySelectorAll('[data-supply-preset]')) {
       btn.setAttribute('aria-pressed', btn.dataset.supplyPreset === roundLabel ? 'true' : 'false');
     }
     const receivedCount = entries.filter((e) => e.status !== 'removed' && hasReceivedSupplyRound(e, roundId)).length;
+    const progressText = `受給済: ${receivedCount} / ${nonRemovedTotal} 名`;
     const progressEl = $('ws-supply-progress');
-    if (progressEl) progressEl.textContent = `受給済: ${receivedCount} / ${nonRemovedTotal} 名`;
+    if (progressEl) progressEl.textContent = progressText;
+    const scanLabelEl = $('ws-scan-supply-label');
+    if (scanLabelEl) scanLabelEl.textContent = roundLabel;
+    const scanProgressEl = $('ws-scan-supply-progress');
+    if (scanProgressEl) scanProgressEl.textContent = progressText;
   }
 
   const filtered = entries.filter((entry) => {
@@ -1612,13 +1678,14 @@ async function mergeDuplicateEntries(rec, sourceEntryId, targetEntryId) {
 async function recordSupplyCheckin(rec, entry, allEntries, roundId) {
   const normalizedRound = normalizeSupplyRoundId(roundId);
   const roundLabel = formatSupplyLabel(normalizedRound);
+  const name = entryPrimaryName(entry);
   const check = checkSupplyRoundDuplicate(entry, allEntries, normalizedRound);
   if (check.duplicate) {
     const reason = check.scope === 'household'
       ? `同一世帯（${check.matchedName || check.matchedEntryId}）が受給済みです`
       : 'すでに受給済みです';
     toast(`二重配給を防止しました: ${reason}`, 'err');
-    return;
+    return { ok: false, duplicate: true, reason, name, roundLabel };
   }
   const ev = await createSignedRosterEvent({
     rosterId: rec.roster.roster_id,
@@ -1636,8 +1703,9 @@ async function recordSupplyCheckin(rec, entry, allEntries, roundId) {
   });
   rec.events.push(ev);
   await saveState();
-  toast(`「${entryPrimaryName(entry)}」の ${roundLabel} を記録しました`, 'ok');
+  toast(`「${name}」の ${roundLabel} を記録しました`, 'ok');
   renderWorkspace();
+  return { ok: true, duplicate: false, name, roundLabel };
 }
 
 function setPassPrintSize(size) {
@@ -2350,22 +2418,57 @@ async function ingestOfflineToken(rawToken) {
   if (!token) return;
 
   if (token.startsWith(EVACUEE_PASS_PREFIX)) {
-    const verified = await verifyEvacueePassToken(token, {
-      expectedRosterId: rec.roster.roster_id,
-      allowedIssuerDids: [state.identity.did],
-    });
-    const entries = materializeRosterEntries(rec.roster, rec.events || []);
-    const target = entries.find((e) => e.entry_id === verified.entryId && e.status !== 'removed');
-    if (!target) throw new Error('該当する避難者レコードが見つかりません。');
-    const roundId = normalizeSupplyRoundId($('ws-supply-round')?.value);
-    await recordSupplyCheckin(rec, target, entries, roundId);
-    return;
+    try {
+      const verified = await verifyEvacueePassToken(token, {
+        expectedRosterId: rec.roster.roster_id,
+        allowedIssuerDids: [state.identity.did],
+      });
+      const entries = materializeRosterEntries(rec.roster, rec.events || []);
+      const target = entries.find((e) => e.entry_id === verified.entryId && e.status !== 'removed');
+      if (!target) throw new Error('該当する避難者レコードが見つかりません。');
+      const roundId = normalizeSupplyRoundId($('ws-supply-round')?.value);
+      const result = await recordSupplyCheckin(rec, target, entries, roundId);
+      if (result?.ok) {
+        showScanFeedback({
+          kind: 'ok',
+          title: `✓ ${result.name} — ${result.roundLabel} を記録`,
+          detail: '続けて次の紙 QR 避難者証をスキャンできます。',
+        });
+      } else if (result?.duplicate) {
+        showScanFeedback({
+          kind: 'warn',
+          title: `⚠ 二重配給を防止: ${result.name}`,
+          detail: `${result.roundLabel} — ${result.reason}`,
+        });
+      }
+      return;
+    } catch (err) {
+      showScanFeedback({
+        kind: 'err',
+        title: '✕ 紙 QR 避難者証を読み取れませんでした',
+        detail: err.message || '別の台帳または無効な QR です。',
+      });
+      throw err;
+    }
   }
 
   const { added } = await collectForRecord(rec, [token], { offlineOnly: true });
   renderWorkspace();
-  if (added > 0) toast('オフライン回答 QR を復号して取り込みました', 'ok');
-  else toast('この回答はすでに取り込み済みか、別の受付用 QR です', 'err');
+  if (added > 0) {
+    toast('オフライン回答 QR を復号して取り込みました', 'ok');
+    showScanFeedback({
+      kind: 'ok',
+      title: '✓ オフライン回答 QR を取り込みました',
+      detail: '暗号化データを復号し、回答一覧へ追加しました。',
+    });
+  } else {
+    toast('この回答はすでに取り込み済みか、別の受付用 QR です', 'err');
+    showScanFeedback({
+      kind: 'warn',
+      title: '⚠ 取り込み済み、または別の受付の QR です',
+      detail: '重複データは自動的にスキップされました。',
+    });
+  }
 }
 
 function stopCamera() {
@@ -2562,10 +2665,19 @@ function bindEvents() {
     e.target.value = '';
     if (!file) return;
     try {
-      const token = await readResponseQrImage(file);
+      const rec = getActiveRecord();
+      const acceptPrefixes = rec && isEvacueeRecord(rec)
+        ? ['SPOT1:', 'sdd1:', EVACUEE_PASS_PREFIX]
+        : ['SPOT1:', 'sdd1:'];
+      const token = await readResponseQrImage(file, { acceptPrefixes });
       await ingestOfflineToken(token);
     } catch (err) {
       toast(err.message || 'QR 画像を読み取れませんでした', 'err');
+      showScanFeedback({
+        kind: 'err',
+        title: '✕ QR 画像を読み取れませんでした',
+        detail: err.message || '',
+      });
     }
   });
   $('form-shelter-proxy').addEventListener('submit', (e) => handleShelterProxySubmit(e, { keepHousehold: false }));
@@ -2578,6 +2690,11 @@ function bindEvents() {
   for (const presetBtn of document.querySelectorAll('[data-supply-preset]')) {
     presetBtn.addEventListener('click', () => setSupplyRoundLabel(presetBtn.dataset.supplyPreset));
   }
+  $('btn-ws-go-supply-scan').addEventListener('click', () => {
+    setWorkspaceTab('distribute');
+    $('card-qr-scan')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    $('btn-ws-cam-start')?.focus();
+  });
   $('btn-ws-print-list').addEventListener('click', () => {
     renderWorkspace();
     triggerPrint(['printing-list']);
