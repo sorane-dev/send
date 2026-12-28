@@ -6,7 +6,7 @@
 capability-based document delivery.** It is not production-ready. Use synthetic
 data and test keys when evaluating the public demo, clients, and relays.
 
-[Open the web app](https://send.sorane.dev/app/) · [Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/) · [Protocol design](docs/design/distributed-document-delivery.md) · [DID & Social Graph design](docs/design/did-management-and-social-graph.md)
+[Open the web app](https://send.sorane.dev/app/) · [Full prototype (Lab)](https://send.sorane.dev/lab/) · [Project site and developer guides](https://send.sorane.dev) · [日本語サイト](https://send.sorane.dev/ja/) · [Protocol design](docs/design/distributed-document-delivery.md) · [DID & Social Graph design](docs/design/did-management-and-social-graph.md)
 
 ---
 
@@ -106,7 +106,7 @@ optional profiles independently:
 | **Go interop SDK & CLI** | [`interop/go/`](interop/go) | Stdlib-only crypto (`crypto/mlkem`, `crypto/ecdh`, `crypto/sha3`), Core, Multipart/S3, OID4VP, Social Graph, Profile E delegation |
 | **Android / Kotlin SDK & App** | [`sdk/android/`](sdk/android) | Kotlin/Coroutines SDK, Compose app, NFC physical ID/passport reader, Passkey PRF vault, OID4VP/DC API, Social Graph, Profile E HITL |
 | **iOS / macOS Swift SDK & App** | [`sdk/ios/SendKit/`](sdk/ios/SendKit) | Swift `SendKit` + SwiftUI `SendApp` via UniFFI XCFramework, NFC physical card reader, OID4VP, Social Graph, Profile E HITL |
-| **Web PWA** | [`site/app/`](site/app/index.html), [`site/spot/`](site/spot/index.html) | Static browser client built to `dist/app/` and `dist/spot/` with Passkey PRF vault, S3 bucket management, HITL delegation modal, Roster & shelter ops UI (camera QR scan, proxy intake, DV safety consent, supply rounds, HQ reports, VC issuance/auto-revocation, S3 sync), and APPI/GDPR & E2EE abuse report UI |
+| **Web PWA** | [`site/app/`](site/app/index.html), [`site/spot/`](site/spot/index.html), [`site/lab/`](site/lab/index.html) | Focused civic light-mode app at `/app/` (3-screen, 3-tab encrypted intake forms & disaster evacuee ledger with A4/thermal print sheets, safe inline image/PDF preview, correction/resubmission linking, backup reminders & 3-step shift handoff), account-free respondent pages at `/app/form/` & `/spot/` (3-step guide, receipt card, offline `SPOT1:` QR), and full experimental prototype at `/lab/` (chat, wallet, AI/BYOAI, Profile E HITL, S3 buckets, PQC audit/migration, full multi-role roster UI, APPI/GDPR & abuse reports) sharing the same `sorane-send-vault` IndexedDB store |
 | **AI Agent CLI, MCP & Skills** | [`mcp/`](mcp), [`skills/`](skills) | Zero-dependency MCP server (`send_*` 13 tools + `roster_*` 6 tools, OAuth-protected HTTP transport), principal/agent/delegation CLI, 7 operational Agent Skills |
 | **Lean 4 formal models** | [`docs/formal/delivery/`](docs/formal/delivery/README.md) | 17 executable specification modules with zero-`sorry` / zero-`axiom` proofs |
 
@@ -200,11 +200,21 @@ authenticates its ephemeral key, so a name entered in the form is
 self-reported. Use short text fields for the QR path. The SDK checks the
 actual encoded size against the capacity of one byte-mode version 40-L QR.
 
-The organizer PWA at `/app/` migrates the previous localStorage vault at
-unlock. A single IndexedDB transaction commits the encrypted account and
-the encrypted COSE bytes of large signed roster events. The app verifies
-the embedded event on read and reuses the stored bytes across review
-updates. Portable backups still contain complete events and inline files.
+The organizer PWA at `/app/` focuses on encrypted intake forms and disaster
+evacuee ledgers (while `/lab/` preserves the full experimental prototype) and
+both share the same encrypted IndexedDB vault (`sorane-send-vault`). The vault
+migrates the previous localStorage format at unlock. A single IndexedDB
+transaction commits the encrypted account and the encrypted COSE bytes of large
+signed roster events. The app verifies the embedded event on read and reuses
+the stored bytes across review updates. Portable backups still contain complete
+events and inline files.
+
+Run `npm run test:e2e` for the 5 zero-dependency headless Chromium E2E checks
+covering `/lab/`, `/app/`, `/app/` ↔ `/spot/` `SPOT1:` QR round-trip, E2EE
+image/PDF inline preview with correction/resubmission linking, and Passkey PRF
+unlock / fresh-terminal backup restore / `/lab/` vault interoperability. Run
+`node --test test/browser/local-passkey.mjs` (Playwright) to exercise Passkey
+PRF and passphrase fallback on both `/lab/` and `/app/`.
 
 To exercise storage limits locally, run the following with a Playwright
 Chromium installation or set `SEND_TEST_CHROMIUM` to a Chrome executable.
