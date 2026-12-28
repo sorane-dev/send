@@ -14,7 +14,8 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   // Strict CSP compliance: no inline styles in HTML or JS
   assert.equal(/style\s*=/.test(html), false, 'site/app/index.html must not contain inline style attributes');
   assert.equal(/\.style\./.test(appJs), false, 'site/app/app.js must not assign inline element.style properties');
-  assert.match(headers, /\/app\/\*\n\s+Content-Security-Policy:/);
+  assert.match(headers, /\/app\/\*\n\s+Content-Security-Policy:[^\n]*img-src 'self' data: blob:/);
+  assert.match(headers, /\/app\/\*\n\s+Content-Security-Policy:[^\n]*frame-src 'self' blob:/);
   assert.match(headers, /\/lab\/\*\n\s+Content-Security-Policy:/);
 
   // Focused 3-scenario, 3-tab product surface + Lab link
@@ -36,6 +37,15 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.match(css, /@media print[\s\S]*body\.printing-pass/);
   assert.match(css, /@media print[\s\S]*body\.printing-pass-thermal-80/);
   assert.match(css, /@media print[\s\S]*body\.printing-pass-thermal-58/);
+
+  // Application review: safe inline image/PDF preview & correction/resubmission linking
+  assert.match(html, /id="modal-entry-detail" class="modal modal-wide"/);
+  assert.match(html, /id="detail-relation-box"/);
+  assert.match(html, /id="detail-history"/);
+  assert.match(appJs, /assessAttachmentSafety/);
+  assert.match(appJs, /detectMagicFileType/);
+  assert.match(appJs, /function buildReviewIndex/);
+  assert.match(appJs, /storage_mode: blob/);
 
   // Complex lab features are kept out of the focused /app/ UI
   assert.doesNotMatch(html, /id="wallet-pane"/);

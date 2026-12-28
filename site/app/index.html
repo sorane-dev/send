@@ -509,16 +509,18 @@
     </main>
   </div>
 
-  <!-- Modal: Entry Detail & Attachment Download -->
-  <dialog id="modal-entry-detail" class="modal" aria-labelledby="detail-title">
+  <!-- Modal: Entry Detail, Attachment Preview & Review History -->
+  <dialog id="modal-entry-detail" class="modal modal-wide" aria-labelledby="detail-title">
     <div class="modal-card">
       <header class="modal-head">
         <h2 id="detail-title">回答の詳細</h2>
         <button type="button" class="icon-btn" data-close="modal-entry-detail" aria-label="閉じる">✕</button>
       </header>
       <div id="detail-meta" class="small muted mb-sm"></div>
+      <div id="detail-relation-box" class="relation-box hidden" role="status"></div>
       <dl id="detail-fields" class="detail-list"></dl>
       <div id="detail-checkins" class="small muted mt-sm"></div>
+      <div id="detail-history" class="detail-history hidden"></div>
       <div class="modal-actions mt-md">
         <button type="button" class="btn full" data-close="modal-entry-detail">閉じる</button>
       </div>

@@ -657,6 +657,9 @@ dialog.modal {
   background: var(--white);
   color: var(--ink);
 }
+dialog.modal.modal-wide {
+  max-width: min(46rem, calc(100vw - 1.5rem));
+}
 dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
 .modal-card { padding: 1.35rem; }
 .modal-head {
@@ -671,10 +674,186 @@ dialog.modal::backdrop { background: rgba(20, 38, 74, 0.5); }
 .setting-block:first-of-type { border-top: none; padding-top: 0; }
 .lab-link-block { margin-top: 0.75rem; }
 
+/* Correction & Resubmission Visual Linking */
+.pill-resub {
+  background: #e0e7ff;
+  color: #312e81;
+}
+.row-correction-open td:first-child {
+  border-left: 3px solid #ea580c;
+  padding-left: calc(0.65rem - 3px);
+}
+.row-resubmission td:first-child {
+  border-left: 3px solid var(--blue);
+  padding-left: calc(0.65rem - 3px);
+}
+.entry-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.3rem;
+}
+.inline-link-btn {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--blue);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+  cursor: pointer;
+  text-align: left;
+}
+.inline-link-btn:hover { color: var(--blue-hover); }
+
+.relation-box {
+  padding: 0.75rem 0.9rem;
+  margin-bottom: 0.85rem;
+  border-radius: 0.65rem;
+  border: 1px solid #bfd4fa;
+  background: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.relation-box.is-warn {
+  background: var(--warn-bg);
+  border-color: #fdba74;
+  color: var(--warn-ink);
+}
+.relation-box.is-info {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #312e81;
+}
+.relation-box-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+.relation-box-reason {
+  margin: 0;
+  font-size: 0.84rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .detail-list { margin: 0; border-top: 1px solid var(--line); }
 .detail-row { padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
 .detail-row dt { font-size: 0.82rem; font-weight: 700; color: var(--muted); }
 .detail-row dd { margin: 0.15rem 0 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+.detail-history {
+  margin-top: 0.9rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--line);
+}
+.detail-history h3 {
+  font-size: 0.88rem;
+  color: var(--muted);
+  margin: 0 0 0.45rem;
+}
+.detail-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.detail-history-item {
+  font-size: 0.82rem;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  padding: 0.38rem 0.6rem;
+  overflow-wrap: anywhere;
+}
+
+/* Safe Inline Attachment Preview */
+.attachment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-top: 0.2rem;
+  white-space: normal;
+}
+.attachment-card {
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 0.7rem 0.85rem;
+  background: #f8fafd;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+.attachment-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+.attachment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font-size: 0.88rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.attachment-mime-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  background: #e2eaf8;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.attachment-preview-box {
+  border-top: 1px solid var(--line);
+  padding-top: 0.55rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.attachment-preview-img {
+  display: block;
+  max-width: 100%;
+  max-height: 28rem;
+  width: auto;
+  height: auto;
+  border-radius: 0.45rem;
+  border: 1px solid var(--line);
+  margin-inline: auto;
+  background: var(--paper);
+}
+.attachment-pdf-frame {
+  display: block;
+  width: 100%;
+  height: 32rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: var(--white);
+}
+.attachment-error {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--danger);
+  font-weight: 600;
+}
 
 /* Backup Guidance & Shift Handoff */
 .backup-dot {
