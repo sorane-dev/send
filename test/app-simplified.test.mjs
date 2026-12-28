@@ -68,3 +68,33 @@ test('Simplified /app/ enforces strict CSP, zero inline styles, focused 3-tab UI
   assert.ok(existsSync(new URL('../dist/lab/index.html', import.meta.url)));
   assert.ok(existsSync(new URL('../dist/lab/app.js', import.meta.url)));
 });
+
+test('/spot/ enforces strict CSP, readable light-mode button contrast, stepper/receipt UI, and URLSearchParams fragment parsing', async () => {
+  const html = await readFile(new URL('../site/spot/index.html', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../site/spot/spot.css', import.meta.url), 'utf8');
+  const js = await readFile(new URL('../site/spot/spot.js', import.meta.url), 'utf8');
+
+  // Strict CSP compliance: no inline styles in HTML or JS
+  assert.equal(/style\s*=/.test(html), false, 'site/spot/index.html must not contain inline style attributes');
+  assert.equal(/\.style\./.test(js), false, 'site/spot/spot.js must not assign inline element.style properties');
+
+  // Unified 3-step indicator, receipt confirmation card, and collapsed Lab link
+  assert.match(html, /id="spot-stepper"/);
+  assert.match(html, /data-step="input"/);
+  assert.match(html, /data-step="review"/);
+  assert.match(html, /data-step="done"/);
+  assert.match(html, /id="queue-receipt"/);
+  assert.match(html, /id="queue-receipt-code"/);
+  assert.match(html, /id="connect-organizer-details"/);
+  assert.match(html, /id="connect-organizer-app" href="\.\.\/lab\/"/);
+
+  // Readable contrast on light civic background and clean empty status handling
+  assert.match(css, /\.button\.secondary\s*\{[^}]*color:\s*#172a49/);
+  assert.match(css, /#status:empty\s*\{\s*display:\s*none;\s*\}/);
+
+  // URLSearchParams-based fragment parsing so &recipient=... does not corrupt #invite=...
+  assert.match(js, /new URLSearchParams\(location\.hash\.slice\(1\)\)/);
+  assert.match(js, /new URLSearchParams\(hash\)/);
+  assert.match(js, /entryId\s*=\s*prepared\.entryId/);
+});
+

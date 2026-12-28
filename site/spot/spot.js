@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import {
-  inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
-  prepareSpotResponseV2, SPOT_QR_MAX_BYTES, spotOrganizerCode, spotResponseToQr, submitSpotResponse,
+  canEncodeSpotResponseQr, inspectSpotInvitationUnverified, loadSpotForm, loadSpotFormV2, prepareSpotResponse,
+  prepareSpotResponseV2, spotOrganizerCode, spotResponseToQr, submitSpotResponse,
   submitSpotResponseV2, uploadSpotAttachmentBlob,
 } from '../app/protocol/spot-intake.js';
 import { isRosterFieldVisible } from '../app/protocol/roster.js';
@@ -257,6 +257,26 @@ function proceedFromChat(skip = false) {
   }
 }
 
+const RECEIPT_TIME_FORMAT = new Intl.DateTimeFormat('ja-JP', {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
+function updateStepper(stage) {
+  const stepper = element('spot-stepper');
+  if (!stepper) return;
+  const order = ['input', 'review', 'done'];
+  const activeIdx = order.indexOf(stage);
+  for (const item of stepper.querySelectorAll('[data-step]')) {
+    const idx = order.indexOf(item.dataset.step);
+    item.classList.toggle('active', idx === activeIdx);
+    item.classList.toggle('done', idx >= 0 && idx < activeIdx);
+  }
+}
+
 function render() {
   invitationPanel.hidden = online || !!state;
   responsePanel.hidden = !state;
@@ -267,6 +287,7 @@ function render() {
   const editing = !state.pending && !state.sent;
   const guided = editing && !reviewed && Boolean(form.procedure);
   const chat = guided && inputMode === 'chat';
+  updateStepper(!editing ? 'done' : reviewed ? 'review' : 'input');
   element('form-title').textContent = form.title;
   element('resubmission-note').hidden = !onlineLink?.correctionRequestId;
   element('applicant-guidance').hidden = !guided;
@@ -318,7 +339,7 @@ function render() {
   element('queued-panel').hidden = !state.pending && !state.sent;
   element('switch').hidden = online || !!state.pending;
   element('queue-title').textContent = state.sent ? '送信済み' : '送信待ち';
-  const fitsQr = !online && !!state.pending && state.pending.length <= SPOT_QR_MAX_BYTES;
+  const fitsQr = !online && !!state.pending && canEncodeSpotResponseQr(state.pending);
   element('queue-details').textContent = state.sent
     ? '暗号化した回答をリレーが受け付けました。'
     : online
@@ -326,14 +347,35 @@ function render() {
       : fitsQr
         ? '暗号化した回答をこの端末に保存しました。接続が戻ると再送でき、回答 QR の提示にも対応しています。'
         : '暗号化した回答をこの端末に保存しました。オンライン送信または暗号化ファイル保存で提出してください。';
+  const receiptBox = element('queue-receipt');
+  if (receiptBox) {
+    const hasReceipt = Boolean((state.sent || state.pending) && state.entryId);
+    receiptBox.hidden = !hasReceipt;
+    if (hasReceipt) {
+      element('queue-form-title').textContent = form.title || '受付フォーム';
+      element('queue-receipt-code').textContent = String(state.entryId).slice(0, 12).toUpperCase();
+      const ts = typeof state.submittedAt === 'number' ? state.submittedAt : null;
+      element('queue-timestamp').textContent = ts ? RECEIPT_TIME_FORMAT.format(new Date(ts)) : '—';
+      element('queue-receipt-note').textContent = state.sent
+        ? 'この画面のスクリーンショットや控え番号を手元に残してください。'
+        : fitsQr
+          ? 'オフライン時は「回答 QR を表示」を押して、受付スタッフのカメラに見せてください。'
+          : 'オンラインになったら「送信を再試行」を押すか、暗号化済み回答をファイル保存して提出してください。';
+    }
+  }
   element('retry').hidden = !state.pending;
   element('download').hidden = online || !state.pending;
-  element('show-qr').hidden = !fitsQr;
+  const showQrBtn = element('show-qr');
+  showQrBtn.hidden = !fitsQr;
+  showQrBtn.classList.toggle('secondary', !fitsQr);
+  const connectDetails = element('connect-organizer-details');
   const connectBox = element('connect-organizer-box');
   const connectLink = element('connect-organizer-app');
   if (connectBox && connectLink) {
-    connectBox.hidden = !state.sent || !form.receiverDid;
-    if (state.sent && form.receiverDid) {
+    const showConnect = Boolean(state.sent && form.receiverDid);
+    if (connectDetails) connectDetails.hidden = !showConnect;
+    connectBox.hidden = !showConnect;
+    if (showConnect) {
       const targetDid = form.receiverDid;
       const targetRelay = form.relay ? new URL(form.relay).origin : DEFAULT_PUBLIC_RELAY_URL;
       void keyHashFromDid(targetDid).then((keyHash) => {
@@ -345,6 +387,7 @@ function render() {
         });
         connectLink.href = `/lab/#${new URLSearchParams({ contact: uri }).toString()}`;
       }).catch(() => {
+        if (connectDetails) connectDetails.hidden = true;
         connectBox.hidden = true;
       });
     }
@@ -466,24 +509,40 @@ function stopInviteCamera() {
   if (stopBtn) stopBtn.hidden = true;
 }
 
-function extractInvitationToken(raw) {
+function extractInvitationParts(raw) {
   const text = String(raw || '').trim();
-  if (text.startsWith('sorane-spot:') || text.startsWith('sorane-spot-ref:')) return text;
+  if (text.startsWith('sorane-spot:') || text.startsWith('sorane-spot-ref:')) {
+    return { invite: text, recipient: '' };
+  }
   try {
     const url = new URL(text);
-    if (url.hash.startsWith('#invite=')) {
-      const inner = decodeURIComponent(url.hash.slice('#invite='.length)).trim();
-      if (inner.startsWith('sorane-spot:') || inner.startsWith('sorane-spot-ref:')) return inner;
+    const hash = url.hash.startsWith('#') ? url.hash.slice(1) : '';
+    if (hash) {
+      const params = new URLSearchParams(hash);
+      const invite = (params.get('invite') || '').trim();
+      const recipient = (params.get('recipient') || '').trim();
+      if (invite.startsWith('sorane-spot:') || invite.startsWith('sorane-spot-ref:')) {
+        return { invite, recipient };
+      }
     }
   } catch {
     // not a URL
   }
-  return text;
+  return { invite: text, recipient: '' };
 }
 
-async function applyInvitationToken(rawToken) {
-  const token = extractInvitationToken(rawToken);
+function extractInvitationToken(raw) {
+  return extractInvitationParts(raw).invite;
+}
+
+async function applyInvitationToken(rawToken, explicitRecipient = '') {
+  const parts = extractInvitationParts(rawToken);
+  const token = parts.invite;
+  const recipient = (explicitRecipient || parts.recipient || '').trim();
   element('invitation').value = token;
+  if (recipient && !element('recipient').value.trim()) {
+    element('recipient').value = recipient;
+  }
   const fpEl = element('organizer-fingerprint');
   const manualDetails = element('invitation-manual-details');
   try {
@@ -515,10 +574,10 @@ element('btn-invite-camera')?.addEventListener('click', () => {
     inviteScanner = await startCameraQrScanner(video, {
       acceptPrefixes: ['sorane-spot:', 'sorane-spot-ref:', 'https://', 'http://'],
       onDetect: async (data) => {
-        const extracted = extractInvitationToken(data);
-        if (!extracted.startsWith('sorane-spot:') && !extracted.startsWith('sorane-spot-ref:')) return;
+        const parts = extractInvitationParts(data);
+        if (!parts.invite.startsWith('sorane-spot:') && !parts.invite.startsWith('sorane-spot-ref:')) return;
         stopInviteCamera();
-        await applyInvitationToken(extracted);
+        await applyInvitationToken(parts.invite, parts.recipient);
       },
     });
   }, 'カメラを起動できませんでした。権限を確認するか、画像ファイルを選択してください。');
@@ -540,11 +599,13 @@ element('invite-image').addEventListener('change', (event) => {
   }, '招待 QR を読み取れませんでした。画像を選び直すか、招待コードを入力してください。');
 });
 
-// Support one-scan URL fragment: /spot/#invite=sorane-spot:...
-if (location.hash.startsWith('#invite=')) {
-  const raw = decodeURIComponent(location.hash.slice('#invite='.length)).trim();
-  if (raw.startsWith('sorane-spot:') || raw.startsWith('sorane-spot-ref:')) {
-    void applyInvitationToken(raw);
+// Support one-scan URL fragment: /spot/#invite=sorane-spot:...&recipient=did:...
+if (location.hash.includes('invite=')) {
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  const rawInvite = (hashParams.get('invite') || '').trim();
+  const rawRecipient = (hashParams.get('recipient') || '').trim();
+  if (rawInvite.startsWith('sorane-spot:') || rawInvite.startsWith('sorane-spot-ref:')) {
+    void applyInvitationToken(rawInvite, rawRecipient);
   }
 }
 
@@ -582,18 +643,25 @@ async function encryptAndSend(answers, invitation = state.invitation) {
   const preparedValues = isV2Form(state.openForm)
     ? await uploadPendingBlobFields(state.openForm, answers.values)
     : answers;
-  const pending = isV2Form(state.openForm)
-    ? (await prepareSpotResponseV2(state.openForm, preparedValues, {
+  let pending;
+  let entryId = null;
+  if (isV2Form(state.openForm)) {
+    const prepared = await prepareSpotResponseV2(state.openForm, preparedValues, {
       ...answers.options,
       ...(oid4vpPresentation ? { oid4vpPresentation } : {}),
       correctionRequestId: onlineLink?.correctionRequestId,
-    })).envelope
-    : await prepareSpotResponse(state.openForm, answers);
+    });
+    pending = prepared.envelope;
+    entryId = prepared.entryId || null;
+  } else {
+    pending = await prepareSpotResponse(state.openForm, answers);
+  }
+  const submittedAt = Date.now();
   state = await readIntakeState((current) => {
     if (current?.invitation !== invitation || current.pending || current.sent) {
       throw new Error('Intake state changed');
     }
-    return { ...current, pending };
+    return { ...current, pending, entryId, submittedAt };
   });
   resetDraft();
   fields.replaceChildren();

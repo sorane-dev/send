@@ -1449,10 +1449,8 @@ async function collectForRecord(rec, offlineTokens = [], { offlineOnly = false }
   const result = await collectSpotRosterV2(
     { form, formSha256, manifest: state.identity.manifest },
     {
-      signingPrivateJwk: state.identity.signing.privateJwk,
-      signingPublicJwk: state.identity.signing.publicJwk,
-      encryptionPrivateJwk: state.identity.encryption.privateJwk,
-      encryptionPublicJwk: state.identity.encryption.publicJwk,
+      signing: state.identity.signing,
+      encryption: state.identity.encryption.privateJwk,
     },
     offlineTokens,
     { offlineOnly },
@@ -1475,8 +1473,11 @@ async function collectForRecord(rec, offlineTokens = [], { offlineOnly = false }
 
   if (result.relayEnvelopeIds.length > 0 && !offlineOnly) {
     try {
+      const relays = state.identity.manifest?.relays?.length
+        ? state.identity.manifest.relays
+        : [{ priority: 1, url: relayApi, provider: 'cloudflare' }];
       await ackInboxEnvelopes(
-        relayApi,
+        relays,
         state.identity.signing.privateJwk,
         state.identity.signing.publicJwk,
         result.relayEnvelopeIds,
