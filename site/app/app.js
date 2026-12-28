@@ -10,6 +10,7 @@ import {
   generateSigningKeyPair,
   keyHashFromDid,
 } from './protocol/delivery-envelope.js';
+import { assessAttachmentSafety, detectMagicFileType } from './protocol/file-safety.js';
 import {
   createPasskeyWithPrf,
   DEFAULT_PUBLIC_RELAY_URL,
@@ -194,6 +195,7 @@ let importedMarkdownSource = null;
 let cameraScanner = null;
 let toastTimer = null;
 let correctionEntryId = null;
+let activeDetailBlobUrls = new Set();
 
 function toast(message, kind = '') {
   const el = $('toast');
@@ -313,6 +315,29 @@ async function publishManifest(identity) {
   if (!res.ok) throw new Error(`公開鍵の登録に失敗しました（HTTP ${res.status}）`);
 }
 
+async function fetchPublishedManifest(identity) {
+  const apiBase = getRelayApiBase(identity.relayUrl);
+  const res = await fetch(`${apiBase}/manifests/${identity.keyHash}`);
+  if (res.status === 404) return null;
+  if (!res.ok) return null;
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function ensureManifestPublished(identity) {
+  const published = await fetchPublishedManifest(identity);
+  if (
+    published?.subject_did === identity.did
+    && Number(published?.seq) >= Number(identity.manifest?.seq || 1)
+  ) {
+    return;
+  }
+  await publishManifest(identity);
+}
+
 function isEvacueeRecord(rec) {
   if (!rec) return false;
   const tplId = rec.procedure?.template?.id || '';
@@ -353,10 +378,10 @@ function entryPrimaryName(entry) {
 function formatValueForSummary(val) {
   if (val === undefined || val === null || val === '') return '';
   if (typeof val === 'boolean') return val ? 'はい' : 'いいえ';
+  if (isRosterFileListValue(val)) return `📎 ${val.length} 件のファイル`;
+  if (isRosterAnyFileValue(val)) return `📎 ${val.name || '添付ファイル'}`;
+  if (isRosterGroupValue(val)) return `${val.length} 件`;
   if (Array.isArray(val)) return val.join(', ');
-  if (isRosterFileListValue(val)) return `📎 ${val.files.length} 件のファイル`;
-  if (isRosterAnyFileValue(val)) return `📎 ${val.filename || '添付ファイル'}`;
-  if (isRosterGroupValue(val)) return `${val.items.length} 件`;
   return String(val);
 }
 
@@ -983,6 +1008,7 @@ function buildProcedureMarkdownFromCreateForm() {
       const accept = parseAcceptList(extraInput.value);
       lines.push('    accept:');
       for (const mime of accept) lines.push(`      - ${yamlQuote(mime)}`);
+      lines.push('    storage_mode: blob');
       lines.push('    max_file_bytes: 5242880');
       lines.push('    max_files: 3');
     } else if (extraInput.value.trim()) {
@@ -1032,7 +1058,7 @@ async function handleCreateSubmit(event) {
 
     let publishedOnline = false;
     try {
-      await publishManifest(state.identity);
+      await ensureManifestPublished(state.identity);
       const id = await publishOnlineForm(relayApi, signedFormToken, state.identity.signing, state.identity.keyHash);
       rec.onlineForm = { id, formSha256, publishedAt: Date.now() };
       publishedOnline = true;
@@ -1207,7 +1233,7 @@ async function republishOnlineLink() {
     if (!rec.procedure?.form) throw new Error('この形式の台帳はオフライン QR で運用してください。');
     const formDef = { ...rec.procedure.form, relay: relayApi };
     const { signedFormToken, formSha256 } = await createSignedSpotFormV2(formDef, state.identity.signing);
-    await publishManifest(state.identity);
+    await ensureManifestPublished(state.identity);
     const id = await publishOnlineForm(relayApi, signedFormToken, state.identity.signing, state.identity.keyHash);
     rec.onlineForm = { id, formSha256, publishedAt: Date.now() };
     rec.organizerCode = await spotOrganizerCode(state.identity.did);
@@ -1298,6 +1324,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
   const searchQuery = $('ws-filter-search').value.trim().toLowerCase();
   const roundId = ($('ws-supply-round')?.value || 'supply:配給1回目').trim();
   const statusOptions = getStatusOptions(rec);
+  const reviews = buildReviewIndex(rec, entries);
 
   const filtered = entries.filter((entry) => {
     if (statusFilter === 'all' && entry.status === 'removed') return false;
@@ -1316,9 +1343,20 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
   const tbody = $('ws-entries-tbody');
   tbody.replaceChildren();
   for (const entry of filtered) {
-    const tr = document.createElement('tr');
+    const review = reviews.get(entry.entry_id);
+    const isOpenResub = Boolean(
+      review?.referenceId
+      && review.originalReview?.correctionRequest?.event_id === review.referenceId
+      && entry.status !== 'checked_out'
+      && entry.status !== 'removed',
+    );
+    const isAcceptedResub = Boolean(review?.replacesEntryId);
 
-    // Col 1: Name & meta
+    const tr = document.createElement('tr');
+    if (review?.referenceId && entry.status !== 'removed') tr.classList.add('row-resubmission');
+    else if (review?.correctionRequest) tr.classList.add('row-correction-open');
+
+    // Col 1: Name, meta & correction/resubmission badges
     const tdName = document.createElement('td');
     const nameSpan = document.createElement('span');
     nameSpan.className = 'entry-name bunsen-official-text';
@@ -1332,6 +1370,53 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
     if (entry.trust_level === 'staff_verified') subParts.push('スタッフ代理登録');
     subSpan.textContent = subParts.join(' · ') || `ID: ${entry.entry_id.slice(0, 12)}`;
     tdName.append(nameSpan, subSpan);
+
+    if (review && (review.correctionRequest || review.referenceId || review.replacesEntryId || review.resubmissions.length > 0)) {
+      const badges = document.createElement('div');
+      badges.className = 'entry-badges';
+      if (isOpenResub) {
+        const pill = document.createElement('span');
+        pill.className = 'pill pill-resub';
+        pill.textContent = '再提出';
+        badges.append(pill);
+        const jump = document.createElement('button');
+        jump.type = 'button';
+        jump.className = 'inline-link-btn';
+        jump.textContent = `元の回答「${entryPrimaryName(review.originalReview.entry)}」を見る`;
+        jump.addEventListener('click', () => openEntryDetail(rec, review.originalReview.entry, reviews));
+        badges.append(jump);
+      } else if (isAcceptedResub) {
+        const pill = document.createElement('span');
+        pill.className = 'pill pill-ok';
+        pill.textContent = '再提出・受理済';
+        badges.append(pill);
+      } else if (review.referenceId) {
+        const pill = document.createElement('span');
+        pill.className = 'pill';
+        pill.textContent = '再提出リンク経由';
+        badges.append(pill);
+      }
+      if (review.correctionRequest) {
+        const pill = document.createElement('span');
+        pill.className = 'pill pill-warn';
+        pill.textContent = '差戻し中';
+        badges.append(pill);
+        if (review.resubmissions.length > 0) {
+          const resubPill = document.createElement('span');
+          resubPill.className = 'pill pill-resub';
+          resubPill.textContent = `再提出あり (${review.resubmissions.length}件)`;
+          badges.append(resubPill);
+          const latestResub = review.resubmissions[review.resubmissions.length - 1];
+          const jump = document.createElement('button');
+          jump.type = 'button';
+          jump.className = 'inline-link-btn';
+          jump.textContent = '再提出を見る';
+          jump.addEventListener('click', () => openEntryDetail(rec, latestResub.entry, reviews));
+          badges.append(jump);
+        }
+      }
+      tdName.append(badges);
+    }
 
     // Col 2: Status selector
     const tdStatus = document.createElement('td');
@@ -1358,6 +1443,9 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
       else if (consent === SAFETY_DISCLOSURE_ALLOW) summaryBits.push('安否公開可');
       if (hasReceivedSupplyRound(entry, roundId)) summaryBits.push(`✓ ${roundId}済`);
     } else {
+      if (review?.correctionRequest?.body?.reason) {
+        summaryBits.push(`差戻し理由: ${String(review.correctionRequest.body.reason).slice(0, 40)}`);
+      }
       for (const field of rec.roster.fields.slice(1, 4)) {
         const txt = formatValueForSummary(entry.general_values[field.id]);
         if (txt) summaryBits.push(`${field.label}: ${txt.slice(0, 40)}`);
@@ -1374,7 +1462,7 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
     detailBtn.type = 'button';
     detailBtn.className = 'btn small-btn';
     detailBtn.textContent = '詳細';
-    detailBtn.addEventListener('click', () => openEntryDetail(rec, entry));
+    detailBtn.addEventListener('click', () => openEntryDetail(rec, entry, reviews));
     btnRow.append(detailBtn);
 
     if (isEvacuee) {
@@ -1394,12 +1482,21 @@ function renderResponsesPanel(rec, entries, isEvacuee) {
       passBtn.addEventListener('click', () => showEvacueePass(rec, entry));
       btnRow.append(passBtn);
     } else if (rec.onlineForm?.id) {
-      const corrBtn = document.createElement('button');
-      corrBtn.type = 'button';
-      corrBtn.className = 'btn small-btn';
-      corrBtn.textContent = '差戻し';
-      corrBtn.addEventListener('click', () => openCorrectionModal(rec, entry));
-      btnRow.append(corrBtn);
+      if (isOpenResub) {
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn primary small-btn';
+        acceptBtn.textContent = '再提出を受理';
+        acceptBtn.addEventListener('click', () => acceptResubmission(rec, review));
+        btnRow.append(acceptBtn);
+      } else if (entry.status !== 'removed' && entry.status !== 'checked_out') {
+        const corrBtn = document.createElement('button');
+        corrBtn.type = 'button';
+        corrBtn.className = 'btn small-btn';
+        corrBtn.textContent = review?.correctionRequest ? '再提出リンク' : '差戻し';
+        corrBtn.addEventListener('click', () => openCorrectionModal(rec, entry, review?.correctionRequest || null));
+        btnRow.append(corrBtn);
+      }
     }
 
     tdActions.append(btnRow);
@@ -1516,9 +1613,422 @@ async function showEvacueePass(rec, entry) {
   $('modal-evac-pass').showModal();
 }
 
-function openEntryDetail(rec, entry) {
+function revokeDetailBlobUrls() {
+  for (const url of activeDetailBlobUrls) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  activeDetailBlobUrls.clear();
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function formatFileSize(size) {
+  if (!Number.isFinite(size) || size < 0) return '';
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function detectWebpMagic(bytes) {
+  if (!bytes || bytes.byteLength < 12) return false;
+  return bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+}
+
+function isDeclaredPreviewableMime(mime) {
+  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+  return clean === 'image/png'
+    || clean === 'image/jpeg'
+    || clean === 'image/gif'
+    || clean === 'image/webp'
+    || clean === 'application/pdf';
+}
+
+function getSafePreviewKind(bytes, fileVal, safety) {
+  if (safety?.risk !== 'safe') return { kind: 'none', mime: 'application/octet-stream' };
+  const head = bytes.subarray(0, Math.min(bytes.byteLength, 512));
+  const magic = detectMagicFileType(head);
+  const declared = String(fileVal.mime_type || '').split(';')[0].trim().toLowerCase();
+  if (magic === 'image/png' || magic === 'image/jpeg' || magic === 'image/gif') {
+    return { kind: 'image', mime: magic };
+  }
+  if (declared === 'image/webp' && detectWebpMagic(head)) {
+    return { kind: 'image', mime: 'image/webp' };
+  }
+  if (magic === 'application/pdf' && declared === 'application/pdf') {
+    return { kind: 'pdf', mime: 'application/pdf' };
+  }
+  return { kind: 'none', mime: 'application/octet-stream' };
+}
+
+async function resolveRosterAttachment(fileVal) {
+  if (isRosterBlobFileValue(fileVal)) {
+    const relays = state.identity.manifest?.relays?.length
+      ? state.identity.manifest.relays
+      : [{ priority: 1, url: getRelayApiBase(state.identity.relayUrl), provider: 'cloudflare' }];
+    const downloaded = await downloadSpotAttachmentBlob(relays, fileVal, {
+      rootPrivateJwk: state.identity.signing.privateJwk,
+      rootPublicJwk: state.identity.signing.publicJwk,
+    });
+    if (downloaded.safety?.risk === 'high') {
+      throw new Error(`高リスクファイルのため表示・保存をブロックしました (${downloaded.safety.reasons.join(', ')})`);
+    }
+    return {
+      bytes: downloaded.bytes,
+      safety: downloaded.safety,
+      preview: getSafePreviewKind(downloaded.bytes, fileVal, downloaded.safety),
+    };
+  }
+  if (isRosterFileValue(fileVal)) {
+    const bytes = base64UrlDecode(fileVal.data_b64u);
+    const actualHash = await sha256Hex(bytes);
+    if (actualHash !== fileVal.sha256) {
+      throw new Error('ファイルの整合性（SHA-256）検証に失敗しました');
+    }
+    const safety = assessAttachmentSafety({
+      filename: fileVal.name,
+      declaredMimeType: fileVal.mime_type,
+      headBytes: bytes.subarray(0, Math.min(bytes.byteLength, 512)),
+    });
+    if (safety.risk === 'high') {
+      throw new Error(`高リスクファイルのため表示・保存をブロックしました (${safety.reasons.join(', ')})`);
+    }
+    return {
+      bytes,
+      safety,
+      preview: getSafePreviewKind(bytes, fileVal, safety),
+    };
+  }
+  throw new Error('未対応の添付ファイル形式です');
+}
+
+function buildAttachmentCard(fileVal) {
+  const card = document.createElement('div');
+  card.className = 'attachment-card';
+
+  const head = document.createElement('div');
+  head.className = 'attachment-card-head';
+
+  const meta = document.createElement('div');
+  meta.className = 'attachment-meta';
+  const nameEl = document.createElement('span');
+  nameEl.textContent = `📎 ${fileVal.name || '添付ファイル'}`;
+  meta.append(nameEl);
+  if (fileVal.size) {
+    const sizeEl = document.createElement('span');
+    sizeEl.className = 'small muted';
+    sizeEl.textContent = formatFileSize(fileVal.size);
+    meta.append(sizeEl);
+  }
+  if (fileVal.mime_type) {
+    const mimeEl = document.createElement('span');
+    mimeEl.className = 'attachment-mime-badge';
+    mimeEl.textContent = fileVal.mime_type;
+    meta.append(mimeEl);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'btn-row';
+
+  const previewBox = document.createElement('div');
+  previewBox.className = 'attachment-preview-box hidden';
+
+  let cached = null;
+  const ensureResolved = async () => {
+    if (!cached) cached = await resolveRosterAttachment(fileVal);
+    return cached;
+  };
+
+  if (isDeclaredPreviewableMime(fileVal.mime_type)) {
+    const previewBtn = document.createElement('button');
+    previewBtn.type = 'button';
+    previewBtn.className = 'btn small-btn';
+    previewBtn.textContent = 'プレビューを表示';
+    previewBtn.addEventListener('click', async () => {
+      if (!previewBox.classList.contains('hidden')) {
+        previewBox.classList.add('hidden');
+        previewBtn.textContent = 'プレビューを表示';
+        return;
+      }
+      previewBtn.disabled = true;
+      previewBtn.textContent = '復号・検証中...';
+      try {
+        const resolved = await ensureResolved();
+        previewBox.replaceChildren();
+        if (resolved.preview.kind === 'image') {
+          const url = URL.createObjectURL(new Blob([resolved.bytes], { type: resolved.preview.mime }));
+          activeDetailBlobUrls.add(url);
+          const img = document.createElement('img');
+          img.className = 'attachment-preview-img';
+          img.src = url;
+          img.alt = resolved.safety.sanitizedFilename || '添付画像プレビュー';
+          previewBox.append(img);
+        } else if (resolved.preview.kind === 'pdf') {
+          const url = URL.createObjectURL(new Blob([resolved.bytes], { type: 'application/pdf' }));
+          activeDetailBlobUrls.add(url);
+          const frame = document.createElement('iframe');
+          frame.className = 'attachment-pdf-frame';
+          frame.src = url;
+          frame.title = resolved.safety.sanitizedFilename || '添付 PDF プレビュー';
+          const openRow = document.createElement('div');
+          openRow.className = 'btn-row';
+          const openLink = document.createElement('a');
+          openLink.className = 'btn small-btn';
+          openLink.href = url;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener';
+          openLink.textContent = '別タブで開く ↗';
+          openRow.append(openLink);
+          previewBox.append(frame, openRow);
+        } else {
+          const msg = document.createElement('p');
+          msg.className = 'attachment-error';
+          msg.textContent = 'このファイルは安全上の理由によりインラインプレビューできません。「復号して保存」をご利用ください。';
+          previewBox.append(msg);
+        }
+        previewBox.classList.remove('hidden');
+        previewBtn.textContent = 'プレビューを隠す';
+      } catch (err) {
+        previewBox.replaceChildren();
+        const msg = document.createElement('p');
+        msg.className = 'attachment-error';
+        msg.textContent = err.message || 'プレビューを読み込めませんでした';
+        previewBox.append(msg);
+        previewBox.classList.remove('hidden');
+        previewBtn.textContent = 'プレビューを表示';
+      } finally {
+        previewBtn.disabled = false;
+      }
+    });
+    actions.append(previewBtn);
+  }
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'btn small-btn';
+  saveBtn.textContent = '復号して保存';
+  saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = true;
+    try {
+      const resolved = await ensureResolved();
+      downloadBlobFile(
+        resolved.safety.sanitizedFilename || fileVal.name || 'attachment',
+        new Blob([resolved.bytes], { type: 'application/octet-stream' }),
+      );
+      toast(`「${resolved.safety.sanitizedFilename || fileVal.name}」を復号・検証して保存しました`, 'ok');
+    } catch (err) {
+      toast(err.message || '添付ファイルを取得できませんでした', 'err');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+  actions.append(saveBtn);
+
+  head.append(meta, actions);
+  card.append(head, previewBox);
+  return card;
+}
+
+function buildReviewIndex(rec, entries) {
+  const reviews = new Map(entries.map((entry) => [entry.entry_id, {
+    entry,
+    history: [],
+    correctionRequest: null,
+    referenceId: null,
+    originalReview: null,
+    resubmissions: [],
+    replacesEntryId: null,
+    replacedByEntryId: null,
+  }]));
+  const requests = new Map();
+  const events = [...(rec.events || [])].sort((a, b) => (a.hlc || 0) - (b.hlc || 0));
+
+  for (const ev of events) {
+    const review = reviews.get(ev.entry_id);
+    if (!review || ev.roster_id !== rec.roster.roster_id) continue;
+    if (ev.body.kind === 'entry.created') {
+      if (isCorrectionRequestId(ev.body.correction_request_id)) {
+        review.referenceId = ev.body.correction_request_id;
+      }
+    } else if (ev.body.kind === 'entry.status_changed' || ev.body.kind === 'entry.removed') {
+      review.history.push(ev);
+      if (ev.body.replaces_entry_id) review.replacesEntryId = ev.body.replaces_entry_id;
+      if (ev.body.replaced_by_entry_id) review.replacedByEntryId = ev.body.replaced_by_entry_id;
+      if (
+        ev.body.kind === 'entry.status_changed'
+        && ev.body.correction_requested
+        && ev.body.status === 'temporarily_away'
+        && ev.actor_did === rec.roster.owner_anchor_did
+        && isCorrectionRequestId(ev.event_id)
+      ) {
+        requests.set(ev.event_id, review);
+      }
+    }
+  }
+
+  for (const review of reviews.values()) {
+    const last = review.history.at(-1);
+    if (review.entry.status === 'temporarily_away' && last && requests.get(last.event_id) === review) {
+      review.correctionRequest = last;
+    }
+    if (review.referenceId) {
+      const original = requests.get(review.referenceId);
+      if (original && original !== review) {
+        review.originalReview = original;
+        original.resubmissions.push(review);
+      }
+    }
+  }
+  return reviews;
+}
+
+function buildCorrectionUrl(rec, eventId) {
+  const origin = location.origin.startsWith('http') ? location.origin : DEFAULT_PUBLIC_RELAY_URL;
+  return isCorrectionRequestId(eventId)
+    ? `${origin}${ONLINE_FORM_PAGE}#${rec.onlineForm.id}~${eventId}`
+    : `${origin}${ONLINE_FORM_PAGE}#${rec.onlineForm.id}`;
+}
+
+async function acceptResubmission(rec, resubReview) {
+  const original = resubReview?.originalReview;
+  if (!original?.correctionRequest || original.correctionRequest.event_id !== resubReview.referenceId) {
+    toast('対応する差戻し状態が見つかりません。一覧から確認し直してください。', 'err');
+    return;
+  }
+  const origName = entryPrimaryName(original.entry);
+  if (!window.confirm(`この再提出を受理し、元の回答「${origName}」を差し替えますか？`)) return;
+
+  const removeEv = await createSignedRosterEvent({
+    rosterId: rec.roster.roster_id,
+    entryId: original.entry.entry_id,
+    actorSigning: state.identity.signing,
+    hlc: Math.max(Date.now(), original.entry.updated_at + 1),
+    body: {
+      kind: 'entry.removed',
+      reason: '再提出を受理して差し替え',
+      replaced_by_entry_id: resubReview.entry.entry_id,
+    },
+  });
+  const acceptEv = await createSignedRosterEvent({
+    rosterId: rec.roster.roster_id,
+    entryId: resubReview.entry.entry_id,
+    actorSigning: state.identity.signing,
+    hlc: Math.max(Date.now(), resubReview.entry.updated_at + 1),
+    body: {
+      kind: 'entry.status_changed',
+      status: 'checked_out',
+      reason: '再提出を受理',
+      replaces_entry_id: original.entry.entry_id,
+    },
+  });
+  rec.events.push(removeEv, acceptEv);
+  await saveState();
+  if ($('modal-entry-detail').open) $('modal-entry-detail').close();
+  toast('再提出を受理し、元の回答を差し替えました', 'ok');
+  renderWorkspace();
+}
+
+function openEntryDetail(rec, entry, reviewsArg = null) {
+  revokeDetailBlobUrls();
+  const entries = materializeRosterEntries(rec.roster, rec.events || []);
+  const reviews = reviewsArg || buildReviewIndex(rec, entries);
+  const review = reviews.get(entry.entry_id);
+
   $('detail-title').textContent = entryPrimaryName(entry);
   $('detail-meta').textContent = `受付 ID: ${entry.entry_id} / 登録日時: ${EXPIRY_FORMAT.format(new Date(entry.created_at))}`;
+
+  // Relation box (correction request <-> resubmission)
+  const relBox = $('detail-relation-box');
+  relBox.replaceChildren();
+  relBox.className = 'relation-box hidden';
+
+  if (review) {
+    const isOpenResub = Boolean(
+      review.referenceId
+      && review.originalReview?.correctionRequest?.event_id === review.referenceId
+      && entry.status !== 'checked_out'
+      && entry.status !== 'removed',
+    );
+    if (isOpenResub) {
+      relBox.className = 'relation-box is-info';
+      const head = document.createElement('div');
+      head.className = 'relation-box-head';
+      head.textContent = `差戻しに対する再提出（元: ${entryPrimaryName(review.originalReview.entry)}）`;
+      relBox.append(head);
+      if (review.originalReview.correctionRequest?.body?.reason) {
+        const reasonEl = document.createElement('p');
+        reasonEl.className = 'relation-box-reason';
+        reasonEl.textContent = `差戻し理由: ${review.originalReview.correctionRequest.body.reason}`;
+        relBox.append(reasonEl);
+      }
+      const btnRow = document.createElement('div');
+      btnRow.className = 'btn-row';
+      const jumpBtn = document.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'btn small-btn';
+      jumpBtn.textContent = '元の回答を確認';
+      jumpBtn.addEventListener('click', () => openEntryDetail(rec, review.originalReview.entry, reviews));
+      const acceptBtn = document.createElement('button');
+      acceptBtn.type = 'button';
+      acceptBtn.className = 'btn primary small-btn';
+      acceptBtn.textContent = 'この再提出を受理（差し替え）';
+      acceptBtn.addEventListener('click', () => acceptResubmission(rec, review));
+      btnRow.append(jumpBtn, acceptBtn);
+      relBox.append(btnRow);
+    } else if (review.correctionRequest) {
+      relBox.className = 'relation-box is-warn';
+      const head = document.createElement('div');
+      head.className = 'relation-box-head';
+      head.textContent = review.resubmissions.length > 0
+        ? `差戻し中 · 再提出が ${review.resubmissions.length} 件届いています`
+        : '差戻し中（再提出待ち）';
+      relBox.append(head);
+      if (review.correctionRequest.body?.reason) {
+        const reasonEl = document.createElement('p');
+        reasonEl.className = 'relation-box-reason';
+        reasonEl.textContent = `差戻し理由: ${review.correctionRequest.body.reason}`;
+        relBox.append(reasonEl);
+      }
+      const btnRow = document.createElement('div');
+      btnRow.className = 'btn-row';
+      if (review.resubmissions.length > 0) {
+        const latestResub = review.resubmissions[review.resubmissions.length - 1];
+        const jumpBtn = document.createElement('button');
+        jumpBtn.type = 'button';
+        jumpBtn.className = 'btn primary small-btn';
+        jumpBtn.textContent = '届いた再提出を見る';
+        jumpBtn.addEventListener('click', () => openEntryDetail(rec, latestResub.entry, reviews));
+        btnRow.append(jumpBtn);
+      }
+      if (rec.onlineForm?.id) {
+        const linkBtn = document.createElement('button');
+        linkBtn.type = 'button';
+        linkBtn.className = 'btn small-btn';
+        linkBtn.textContent = '再提出用リンクを表示';
+        linkBtn.addEventListener('click', () => {
+          $('modal-entry-detail').close();
+          openCorrectionModal(rec, entry, review.correctionRequest);
+        });
+        btnRow.append(linkBtn);
+      }
+      if (btnRow.children.length > 0) relBox.append(btnRow);
+    } else if (review.replacesEntryId) {
+      relBox.className = 'relation-box is-info';
+      const head = document.createElement('div');
+      head.className = 'relation-box-head';
+      head.textContent = `再提出を受理済み（差し替え元 ID: ${review.replacesEntryId}）`;
+      relBox.append(head);
+    } else if (review.referenceId) {
+      relBox.className = 'relation-box';
+      const head = document.createElement('div');
+      head.className = 'relation-box-head';
+      head.textContent = '再提出用リンクからの回答（対応する差戻しが終了または不明）';
+      relBox.append(head);
+    }
+  }
 
   const dl = $('detail-fields');
   dl.replaceChildren();
@@ -1532,9 +2042,15 @@ function openEntryDetail(rec, entry) {
     dd.className = 'bunsen-official-text';
 
     if (isRosterFileListValue(val)) {
-      for (const fileItem of val.files) dd.append(buildFileDownloadButton(fileItem));
+      const list = document.createElement('div');
+      list.className = 'attachment-list';
+      for (const fileItem of val) list.append(buildAttachmentCard(fileItem));
+      dd.append(list);
     } else if (isRosterAnyFileValue(val)) {
-      dd.append(buildFileDownloadButton(val));
+      const list = document.createElement('div');
+      list.className = 'attachment-list';
+      list.append(buildAttachmentCard(val));
+      dd.append(list);
     } else {
       dd.textContent = formatValueForSummary(val) || '（未入力）';
     }
@@ -1546,45 +2062,65 @@ function openEntryDetail(rec, entry) {
   $('detail-checkins').textContent = checkins.length
     ? `記録履歴: ${checkins.map((c) => `${c.kind} (${EXPIRY_FORMAT.format(new Date(c.at))})`).join(' / ')}`
     : '';
-  $('modal-entry-detail').showModal();
-}
 
-function buildFileDownloadButton(fileVal) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'btn small-btn';
-  btn.textContent = `📎 ${fileVal.filename || '添付ファイル'} を保存`;
-  btn.addEventListener('click', async () => {
-    try {
-      if (isRosterFileValue(fileVal)) {
-        const bytes = base64UrlDecode(fileVal.data_b64url);
-        downloadBlobFile(fileVal.filename || 'attachment', new Blob([bytes], { type: fileVal.mime_type || 'application/octet-stream' }));
-      } else if (isRosterBlobFileValue(fileVal)) {
-        const relays = state.identity.manifest?.relays || [{ priority: 1, url: getRelayApiBase(state.identity.relayUrl), provider: 'cloudflare' }];
-        const res = await downloadSpotAttachmentBlob(relays, fileVal, {
-          rootPrivateJwk: state.identity.signing.privateJwk,
-          rootPublicJwk: state.identity.signing.publicJwk,
-        });
-        downloadBlobFile(res.filename || fileVal.filename || 'attachment', new Blob([res.bytes], { type: res.mimeType || 'application/octet-stream' }));
-      }
-      toast('添付ファイルを復号して保存しました', 'ok');
-    } catch (err) {
-      toast(err.message || '添付ファイルを取得できませんでした', 'err');
+  // Review / Status history
+  const histWrap = $('detail-history');
+  histWrap.replaceChildren();
+  if (review && review.history.length > 0) {
+    const heading = document.createElement('h3');
+    heading.textContent = '審査・更新履歴';
+    const ul = document.createElement('ul');
+    ul.className = 'detail-history-list';
+    const statusMap = new Map(getStatusOptions(rec));
+    for (const ev of review.history) {
+      const li = document.createElement('li');
+      li.className = 'detail-history-item';
+      const ts = EXPIRY_FORMAT.format(new Date(ev.hlc));
+      const label = ev.body.correction_requested
+        ? '差戻し'
+        : ev.body.kind === 'entry.removed'
+          ? '取り消し・差替'
+          : (statusMap.get(ev.body.status) || ev.body.status);
+      const parts = [ts, label];
+      if (ev.body.reason) parts.push(ev.body.reason);
+      if (ev.body.replaces_entry_id) parts.push(`(元: ${ev.body.replaces_entry_id})`);
+      if (ev.body.replaced_by_entry_id) parts.push(`(先: ${ev.body.replaced_by_entry_id})`);
+      li.textContent = parts.join(' — ');
+      ul.append(li);
     }
-  });
-  return btn;
+    histWrap.append(heading, ul);
+    histWrap.classList.remove('hidden');
+  } else {
+    histWrap.classList.add('hidden');
+  }
+
+  if (!$('modal-entry-detail').open) $('modal-entry-detail').showModal();
 }
 
 // ============================================================================
 // Correction Request Modal
 // ============================================================================
 
-function openCorrectionModal(rec, entry) {
+function openCorrectionModal(rec, entry, existingRequest = null) {
   correctionEntryId = entry.entry_id;
   $('correction-entry-label').textContent = `対象: ${entryPrimaryName(entry)}（${entry.entry_id}）`;
-  $('correction-reason').value = '';
-  $('correction-result').classList.add('hidden');
-  $('correction-status').textContent = '';
+  const reasonInput = $('correction-reason');
+  const saveBtn = $('btn-save-correction');
+  if (existingRequest) {
+    reasonInput.value = existingRequest.body?.reason || '';
+    reasonInput.readOnly = true;
+    saveBtn.classList.add('hidden');
+    $('correction-url').value = buildCorrectionUrl(rec, existingRequest.event_id);
+    $('correction-result').classList.remove('hidden');
+    $('correction-status').textContent = '発行済みの再提出用 URL です。コピーして申請者へ案内してください。';
+  } else {
+    reasonInput.value = '';
+    reasonInput.readOnly = false;
+    saveBtn.classList.remove('hidden');
+    saveBtn.disabled = false;
+    $('correction-result').classList.add('hidden');
+    $('correction-status').textContent = '';
+  }
   $('modal-correction').showModal();
 }
 
@@ -1594,29 +2130,34 @@ async function handleCorrectionSubmit(event) {
   if (!rec || !correctionEntryId || !rec.onlineForm?.id) return;
   const reason = $('correction-reason').value.trim();
   if (!reason) return;
+  const saveBtn = $('btn-save-correction');
+  saveBtn.disabled = true;
 
-  const ev = await createSignedRosterEvent({
-    rosterId: rec.roster.roster_id,
-    entryId: correctionEntryId,
-    actorSigning: state.identity.signing,
-    body: {
-      kind: 'entry.status_changed',
-      status: 'temporarily_away',
-      note: reason,
-      correction_requested: true,
-    },
-  });
-  rec.events.push(ev);
-  await saveState();
+  try {
+    const ev = await createSignedRosterEvent({
+      rosterId: rec.roster.roster_id,
+      entryId: correctionEntryId,
+      actorSigning: state.identity.signing,
+      body: {
+        kind: 'entry.status_changed',
+        status: 'temporarily_away',
+        reason,
+        correction_requested: true,
+      },
+    });
+    rec.events.push(ev);
+    await saveState();
 
-  const origin = location.origin.startsWith('http') ? location.origin : DEFAULT_PUBLIC_RELAY_URL;
-  const correctionUrl = isCorrectionRequestId(ev.event_id)
-    ? `${origin}${ONLINE_FORM_PAGE}#${rec.onlineForm.id}&correction=${ev.event_id}`
-    : `${origin}${ONLINE_FORM_PAGE}#${rec.onlineForm.id}`;
-  $('correction-url').value = correctionUrl;
-  $('correction-result').classList.remove('hidden');
-  $('correction-status').textContent = '差戻しを記録しました。上の再提出用 URL をコピーして申請者へお送りください。';
-  renderWorkspace();
+    $('correction-reason').readOnly = true;
+    saveBtn.classList.add('hidden');
+    $('correction-url').value = buildCorrectionUrl(rec, ev.event_id);
+    $('correction-result').classList.remove('hidden');
+    $('correction-status').textContent = '差戻しを記録しました。上の再提出用 URL をコピーして申請者へお送りください。';
+    renderWorkspace();
+  } catch (err) {
+    $('correction-status').textContent = err.message || '差戻しの記録に失敗しました。';
+    saveBtn.disabled = false;
+  }
 }
 
 // ============================================================================
@@ -1987,6 +2528,7 @@ function bindEvents() {
   for (const closeBtn of document.querySelectorAll('[data-close]')) {
     closeBtn.addEventListener('click', () => $(closeBtn.dataset.close)?.close());
   }
+  $('modal-entry-detail').addEventListener('close', revokeDetailBlobUrls);
   for (const sizeBtn of document.querySelectorAll('[data-pass-print-size]')) {
     sizeBtn.addEventListener('click', () => setPassPrintSize(sizeBtn.dataset.passPrintSize));
   }
@@ -2012,7 +2554,22 @@ function bindEvents() {
   });
   $('btn-settings-republish').addEventListener('click', async () => {
     try {
+      const published = await fetchPublishedManifest(state.identity);
+      const nextSeq = Math.max(Number(published?.seq || 0), Number(state.identity.manifest?.seq || 0)) + 1;
+      const relayApi = getRelayApiBase(state.identity.relayUrl);
+      state.identity.manifest = await createSignedManifest({
+        rootPrivateJwk: state.identity.signing.privateJwk,
+        rootPublicJwk: state.identity.signing.publicJwk,
+        encryptionKeys: [{
+          id: state.identity.encryption.id,
+          alg: state.identity.encryption.alg,
+          publicKeyJwk: state.identity.encryption.publicJwk,
+        }],
+        relays: [{ priority: 1, url: relayApi, provider: 'cloudflare' }],
+        seq: nextSeq,
+      });
       await publishManifest(state.identity);
+      await saveState({ reportError: false });
       toast('公開鍵をリレーへ再登録しました', 'ok');
     } catch (err) {
       toast(err.message || '再登録に失敗しました', 'err');

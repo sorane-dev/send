@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
+import { createMemoryBlobStore, createMemoryDeliveryRelayStore, dispatchDeliveryRelay } from '../../worker/delivery-relay.js';
 import { createMemoryOnlineFormStore } from '../../worker/online-forms.js';
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -86,7 +86,10 @@ function startStaticServer({ relayHandler } = {}) {
         'content-type': MIME_TYPES[ext] || 'application/octet-stream',
         'cache-control': 'no-cache',
       };
-      if (reqUrl.pathname.startsWith('/app/') || reqUrl.pathname.startsWith('/lab/')) {
+      if (reqUrl.pathname.startsWith('/app/')) {
+        headers['content-security-policy'] =
+          "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss: http://127.0.0.1:*; img-src 'self' data: blob:; frame-src 'self' blob:; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+      } else if (reqUrl.pathname.startsWith('/lab/')) {
         headers['content-security-policy'] =
           "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss: http://127.0.0.1:*; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
       }
@@ -640,6 +643,251 @@ test('Real browser E2E: /app/ <-> /spot/ invite fragment handoff, receipt card, 
 
     await cdp.evaluate(`document.querySelector('#ws-entries-tbody button').click()`);
     await cdp.waitFor(`document.getElementById('modal-entry-detail').open && document.getElementById('detail-fields').textContent.includes('体育館 B班')`);
+
+    assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('Real browser E2E: application form E2EE image/PDF inline preview and correction resubmission linking in /app/', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'form', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const relayStore = createMemoryDeliveryRelayStore();
+  const onlineForms = createMemoryOnlineFormStore();
+  const blobStore = createMemoryBlobStore();
+  const relayHandler = (webReq) => dispatchDeliveryRelay(webReq, relayStore, { onlineForms, blobStore });
+
+  const { server, origin } = await startStaticServer({ relayHandler });
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+  const failedLocalAssets = [];
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: 'https://send.sorane.dev/api/*', requestStage: 'Request' }],
+    });
+    cdp.on('Fetch.requestPaused', async (params) => {
+      try {
+        const reqUrl = params.request.url;
+        const method = params.request.method || 'GET';
+        if (method === 'OPTIONS') {
+          await cdp.send('Fetch.fulfillRequest', {
+            requestId: params.requestId,
+            responseCode: 204,
+            responseHeaders: [
+              { name: 'access-control-allow-origin', value: '*' },
+              { name: 'access-control-allow-methods', value: 'GET, POST, PUT, DELETE, OPTIONS' },
+              { name: 'access-control-allow-headers', value: '*, authorization, content-type, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-subkey' },
+            ],
+          });
+          return;
+        }
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(params.request.headers || {})) {
+          if (typeof v === 'string') headers.set(k, v);
+        }
+        let body;
+        if (!['GET', 'HEAD'].includes(method)) {
+          if (Array.isArray(params.request.postDataEntries) && params.request.postDataEntries.length > 0) {
+            const parts = params.request.postDataEntries
+              .filter((e) => typeof e.bytes === 'string')
+              .map((e) => Buffer.from(e.bytes, 'base64'));
+            body = parts.length > 0 ? Buffer.concat(parts) : undefined;
+          } else if (params.request.postData) {
+            body = params.request.postData;
+          }
+        }
+        const webReq = new Request(reqUrl, { method, headers, body });
+        const webRes = await relayHandler(webReq);
+        const bodyBuf = Buffer.from(await webRes.arrayBuffer());
+        const responseHeaders = [
+          { name: 'access-control-allow-origin', value: '*' },
+          { name: 'access-control-allow-headers', value: '*, authorization, content-type, x-delivery-did, x-delivery-nonce, x-delivery-sig, x-delivery-subkey' },
+        ];
+        webRes.headers.forEach((val, key) => {
+          if (!key.toLowerCase().startsWith('access-control-')) responseHeaders.push({ name: key, value: val });
+        });
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: webRes.status,
+          responseHeaders,
+          ...(bodyBuf.length > 0 ? { body: bodyBuf.toString('base64') } : {}),
+        });
+      } catch {
+        await cdp.send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'Failed' }).catch(() => {});
+      }
+    });
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      const url = params.response.url;
+      const isExpectedPresignProbe = params.response.status === 501
+        && (url.includes('/api/delivery/v1/blobs/presign-upload') || url.includes('/presign-download'));
+      if (url.startsWith(origin) && params.response.status >= 400 && !isExpectedPresignProbe) {
+        failedLocalAssets.push(`${params.response.status} ${url}`);
+      }
+    });
+
+    // 1. Onboard in /app/ and create an application preset form (with blob file field)
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('view-onboarding').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = '申請審査 窓口';
+      document.getElementById('onboard-passphrase').value = 'preview-test-passphrase-1234';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    await cdp.evaluate(`document.querySelector('[data-start-preset="application"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = 'E2E 申請・添付プレビュー検証';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('ws-share-url').value.includes('/app/form/#')`);
+
+    const formUrl = await cdp.evaluate(`document.getElementById('ws-share-url').value`);
+    assert.match(formUrl, /\/app\/form\/#/);
+
+    // 2. Open online form, attach valid 1x1 PNG + minimal %PDF-1.4 file, and submit
+    await cdp.send('Page.navigate', { url: formUrl });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('response-panel').hidden`);
+    await cdp.evaluate(`document.getElementById('mode-form').click()`);
+    await cdp.waitFor(`!document.getElementById('response-form').hidden && Boolean(document.getElementById('answer-attachment'))`);
+
+    const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const pdfB64 = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'ascii').toString('base64');
+
+    await cdp.evaluate(`
+      (async () => {
+        document.getElementById('answer-full_name').value = '申請 花子';
+        document.getElementById('answer-contact_info').value = 'hanako@example.test';
+        document.getElementById('answer-application_details').value = '証明書類の提出テスト';
+        const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const pngFile = new File([b64ToBytes(${JSON.stringify(pngB64)})], 'receipt.png', { type: 'image/png' });
+        const pdfFile = new File([b64ToBytes(${JSON.stringify(pdfB64)})], 'evidence.pdf', { type: 'application/pdf' });
+        const dt = new DataTransfer();
+        dt.items.add(pngFile);
+        dt.items.add(pdfFile);
+        const input = document.getElementById('answer-attachment');
+        input.files = dt.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      })()
+    `);
+    await cdp.waitFor(`document.querySelector('#response-form').textContent.includes('receipt.png') && document.querySelector('#response-form').textContent.includes('evidence.pdf')`);
+    await cdp.evaluate(`document.getElementById('response-next').click()`);
+    await cdp.waitFor(`!document.getElementById('review-panel').hidden`);
+    await cdp.evaluate(`document.getElementById('review-approve').click()`);
+    await cdp.waitFor(`!document.getElementById('queued-panel').hidden && !document.getElementById('queue-receipt').hidden`);
+
+    // 3. Return to /app/, sync online, verify PNG & PDF inline previews inside #modal-entry-detail
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-unlock').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-unlock-passphrase').value = 'preview-test-passphrase-1234';
+      document.getElementById('form-onboard-unlock').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && document.getElementById('home-intake-list').textContent.includes('E2E 申請・添付プレビュー検証')`);
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-ws-refresh').click()`);
+    await cdp.waitFor(`document.getElementById('tab-responses-count').textContent.trim() === '1'`);
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('申請 花子')`);
+
+    // Open detail modal and verify both PNG img and PDF iframe inline previews
+    await cdp.evaluate(`document.querySelector('#ws-entries-tbody button').click()`);
+    await cdp.waitFor(`document.getElementById('modal-entry-detail').open && document.querySelectorAll('#detail-fields .attachment-card').length === 2`);
+    await cdp.evaluate(`
+      for (const btn of document.querySelectorAll('#detail-fields .attachment-card button')) {
+        if (btn.textContent.includes('プレビューを表示')) btn.click();
+      }
+    `);
+    await cdp.waitFor(`Boolean(document.querySelector('#detail-fields img.attachment-preview-img')) && Boolean(document.querySelector('#detail-fields iframe.attachment-pdf-frame'))`);
+    const previewChecks = await cdp.evaluate(`({
+      imgSrc: document.querySelector('#detail-fields img.attachment-preview-img').src,
+      imgLoaded: document.querySelector('#detail-fields img.attachment-preview-img').complete && document.querySelector('#detail-fields img.attachment-preview-img').naturalWidth > 0,
+      pdfSrc: document.querySelector('#detail-fields iframe.attachment-pdf-frame').src,
+    })`);
+    assert.match(previewChecks.imgSrc, /^blob:/);
+    assert.equal(previewChecks.imgLoaded, true, 'Decrypted PNG inline preview must load with naturalWidth > 0');
+    assert.match(previewChecks.pdfSrc, /^blob:/);
+
+    await cdp.evaluate(`document.getElementById('modal-entry-detail').close()`);
+
+    // 4. Issue correction request and capture correction URL
+    await cdp.evaluate(`
+      const btns = [...document.querySelectorAll('#ws-entries-tbody button')];
+      btns.find((b) => b.textContent.trim() === '差戻し').click();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-correction').open`);
+    await cdp.evaluate(`
+      document.getElementById('correction-reason').value = '写真が不鮮明です';
+      document.getElementById('form-correction').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('correction-result').classList.contains('hidden') && document.getElementById('correction-url').value.includes('~rev_')`);
+    const correctionUrl = await cdp.evaluate(`document.getElementById('correction-url').value`);
+    await cdp.evaluate(`document.getElementById('modal-correction').close()`);
+    await cdp.waitFor(`document.getElementById('ws-entries-tbody').textContent.includes('差戻し中')`);
+
+    // 5. Submit resubmission via correction URL
+    await cdp.send('Page.navigate', { url: correctionUrl });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('response-panel').hidden && !document.getElementById('resubmission-note').hidden`);
+    await cdp.evaluate(`document.getElementById('mode-form').click()`);
+    await cdp.waitFor(`!document.getElementById('response-form').hidden`);
+    await cdp.evaluate(`
+      document.getElementById('answer-full_name').value = '申請 花子（再提出）';
+      document.getElementById('answer-contact_info').value = 'hanako@example.test';
+      document.getElementById('answer-application_details').value = '再撮影した書類で再提出';
+      document.getElementById('response-next').click();
+    `);
+    await cdp.waitFor(`!document.getElementById('review-panel').hidden`);
+    await cdp.evaluate(`document.getElementById('review-approve').click()`);
+    await cdp.waitFor(`!document.getElementById('queued-panel').hidden`);
+
+    // 6. Return to /app/, sync online, verify linking pills, relation box, and accept resubmission
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-unlock').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-unlock-passphrase').value = 'preview-test-passphrase-1234';
+      document.getElementById('form-onboard-unlock').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-ws-refresh').click()`);
+    await cdp.waitFor(`document.getElementById('tab-responses-count').textContent.trim() === '2'`);
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`document.getElementById('ws-entries-tbody').textContent.includes('再提出あり') && document.getElementById('ws-entries-tbody').textContent.includes('元の回答「申請 花子」を見る')`);
+
+    // Open resubmission detail via the original row's "再提出を見る" link and verify relation box
+    await cdp.evaluate(`
+      const link = [...document.querySelectorAll('#ws-entries-tbody .inline-link-btn')].find((b) => b.textContent.trim() === '再提出を見る');
+      link.click();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-entry-detail').open && !document.getElementById('detail-relation-box').classList.contains('hidden') && document.getElementById('detail-relation-box').textContent.includes('写真が不鮮明です')`);
+
+    // Accept resubmission from detail relation box
+    await cdp.evaluate(`
+      window.confirm = () => true;
+      const btn = [...document.querySelectorAll('#detail-relation-box button')].find((b) => b.textContent.includes('受理'));
+      btn.click();
+    `);
+    await cdp.waitFor(`document.getElementById('tab-responses-count').textContent.trim() === '1' && document.getElementById('ws-entries-tbody').textContent.includes('再提出・受理済')`);
 
     assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
     assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
