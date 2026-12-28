@@ -213,9 +213,7 @@ test('simplified /app/ creates and unlocks a local account with a registered pas
   await page.evaluate(() => sessionStorage.setItem('cancel-next-passkey', '1'));
   await page.reload();
   await unlockBtn.click();
-  await page.locator('#onboard-unlock-status').waitFor();
-  const cancelStatus = await page.locator('#onboard-unlock-status').textContent();
-  assert.ok(cancelStatus && cancelStatus.length > 0 && !cancelStatus.includes('ロックを解除しています'));
+  await page.locator('#onboard-unlock-status').getByText(/Cancelled|解除に失敗/).waitFor();
   assert.equal(await shell.isVisible(), false);
   assert.equal(await getVault(), originalVault);
   await unlockBtn.click();

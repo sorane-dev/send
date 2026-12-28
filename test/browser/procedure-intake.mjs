@@ -646,7 +646,7 @@ test('employee onboarding accepts and reviews structured commute details', { tim
     await review.getByRole('button', { name: '片道運賃（円）を修正' }).click();
     await spot.locator('#chat-answer-commute_fare_yen').fill('240');
     await spot.locator('#chat-next').click();
-    await review.locator('dd').getByText('240', { exact: false }).waitFor();
+    await review.locator('dd').getByText(/^240\b/).waitFor();
     await review.locator('dd').getByText('試験中央駅 → 試験北駅', { exact: false }).waitFor();
     assert.equal(submissions.length, 0);
 
