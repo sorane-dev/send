@@ -390,6 +390,25 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     `);
     await cdp.waitFor(`document.getElementById('modal-evac-pass').open && document.getElementById('evac-pass-code').textContent.includes('受付番号')`);
 
+    // 4a. Verify A4 QR poster print fields, PII-free pass issuance timestamp, and thermal 58mm toggle
+    const qrPrintTitle = await cdp.evaluate(`document.getElementById('ws-qr-print-title').textContent`);
+    const qrPrintUrl = await cdp.evaluate(`document.getElementById('ws-qr-print-url').textContent`);
+    assert.match(qrPrintTitle, /E2E 第一小学校 避難所/);
+    assert.ok(qrPrintUrl.length > 0, 'A4 QR poster URL must be populated');
+
+    const passIssued = await cdp.evaluate(`document.getElementById('evac-pass-issued').textContent`);
+    const passSheetText = await cdp.evaluate(`document.querySelector('#modal-evac-pass .evac-pass-sheet').textContent`);
+    assert.match(passIssued, /発行日時:/);
+    assert.equal(passSheetText.includes('空音 花子'), false, 'Evacuee paper pass must not contain PII');
+
+    await cdp.evaluate(`document.querySelector('[data-pass-print-size="thermal-58"]').click()`);
+    const passToggleState = await cdp.evaluate(`({
+      pressed: document.querySelector('[data-pass-print-size="thermal-58"]').getAttribute('aria-pressed'),
+      hasClass: document.querySelector('#modal-evac-pass .evac-pass-sheet').classList.contains('pass-size-thermal-58'),
+    })`);
+    assert.equal(passToggleState.pressed, 'true');
+    assert.equal(passToggleState.hasClass, true);
+
     // Close pass modal, switch to Responses tab, confirm evacuee & HQ summary rendered
     await cdp.evaluate(`
       document.getElementById('modal-evac-pass').close();
@@ -398,6 +417,37 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('空音 花子')`);
     const hqText = await cdp.evaluate(`document.getElementById('ws-hq-summary').textContent`);
     assert.match(hqText, /1 名/);
+
+    // 4b. Verify backup reminder banner appears, exporting encrypted backup clears it, and new update re-surfaces it
+    await cdp.waitFor(`!document.getElementById('backup-reminder-banner').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-backup-banner-open').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open && document.getElementById('settings-backup-status').textContent.includes('未保存')`);
+
+    await cdp.evaluate(`
+      window.__exportedBlobs = [];
+      const origCreate = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        window.__exportedBlobs.push(blob);
+        return origCreate(blob);
+      };
+      document.getElementById('settings-backup-pass').value = 'e2e-backup-passphrase-1234';
+      document.getElementById('btn-settings-export').click();
+    `);
+    await cdp.waitFor(`window.__exportedBlobs.length === 1 && document.getElementById('settings-backup-status').textContent.includes('最新の状態') && document.getElementById('backup-reminder-banner').classList.contains('hidden')`);
+    const exportedJson = await cdp.evaluate(`window.__exportedBlobs[0].text()`);
+    const exportedEnvelope = JSON.parse(exportedJson);
+    assert.equal(exportedEnvelope.schema, 'sorane.send.wrapped-vault.v1');
+
+    // Close settings, change status -> new event triggers update backup reminder -> dismiss hides it
+    await cdp.evaluate(`
+      document.getElementById('modal-settings').close();
+      const sel = document.querySelector('#ws-entries-tbody .status-select');
+      sel.value = 'temporarily_away';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await cdp.waitFor(`!document.getElementById('backup-reminder-banner').classList.contains('hidden') && document.getElementById('backup-banner-title').textContent.includes('前回のバックアップ')`);
+    await cdp.evaluate(`document.getElementById('btn-backup-banner-dismiss').click()`);
+    await cdp.waitFor(`document.getElementById('backup-reminder-banner').classList.contains('hidden')`);
 
     // 5. True offline reload on /app/
     await cdp.send('Network.emulateNetworkConditions', {

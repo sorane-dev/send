@@ -81,12 +81,23 @@
         </button>
         <div class="topbar-actions">
           <button type="button" id="btn-top-new" class="btn primary small-btn">＋ 新しい受付</button>
-          <button type="button" id="btn-top-settings" class="btn ghost small-btn">⚙ 設定・バックアップ</button>
+          <button type="button" id="btn-top-settings" class="btn ghost small-btn">⚙ 設定・バックアップ<span id="top-backup-badge" class="backup-dot hidden" aria-hidden="true"></span></button>
         </div>
       </div>
     </header>
 
     <main class="container">
+      <aside id="backup-reminder-banner" class="backup-banner hidden" role="status" aria-live="polite">
+        <div class="backup-banner-body">
+          <strong id="backup-banner-title">バックアップをおすすめします</strong>
+          <p id="backup-banner-text" class="small"></p>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btn-backup-banner-open" class="btn primary small-btn">バックアップを保存</button>
+          <button type="button" id="btn-backup-banner-dismiss" class="btn ghost small-btn">あとで</button>
+        </div>
+      </aside>
+
       <!-- Screen A: Home (Intake List & Guided Quick Start) -->
       <section id="view-home" class="view" aria-labelledby="home-heading">
         <div class="page-head">
@@ -255,12 +266,30 @@
           <div class="two-col">
             <!-- Share Link & Printable QR -->
             <article class="card" id="card-share-link">
+              <div id="ws-qr-print-header" class="print-only qr-print-header">
+                <p class="qr-print-kicker">暗号化 受付フォーム</p>
+                <h2 id="ws-qr-print-title" class="qr-print-title"></h2>
+                <p id="ws-qr-print-overview" class="qr-print-overview"></p>
+                <ol class="qr-print-steps">
+                  <li>スマートフォンのカメラで下の QR コードを読み取る</li>
+                  <li>画面の案内にそって必要事項を入力・確認する</li>
+                  <li>受付完了（圏外時は表示された QR を受付スタッフへ提示）</li>
+                </ol>
+              </div>
               <h2>回答用リンクと掲示用 QR</h2>
               <p class="small muted">回答者はアカウント不要で、スマホの標準カメラやリンクからそのまま暗号化回答できます。</p>
 
               <div class="qr-stage">
                 <canvas id="ws-invite-qr" aria-label="受付用 QR コード"></canvas>
                 <p id="ws-qr-caption" class="small muted">カメラで読み取って回答できます</p>
+              </div>
+
+              <div id="ws-qr-print-footer" class="print-only qr-print-footer">
+                <p class="qr-print-url-label">回答用 URL</p>
+                <p id="ws-qr-print-url" class="mono qr-print-url"></p>
+                <p id="ws-qr-print-code" class="qr-print-meta"></p>
+                <p id="ws-qr-print-org" class="qr-print-meta"></p>
+                <p class="qr-print-note">※ アカウント登録は不要です。入力内容は受付担当の端末のみで復号されます。</p>
               </div>
 
               <div class="field mt-sm">
@@ -459,6 +488,15 @@
             </article>
 
             <article class="card">
+              <h2>端末のバックアップ・スタッフ交代</h2>
+              <p id="ws-manage-backup-status" class="small"></p>
+              <p class="small muted">端末の故障や交代スタッフへの引き継ぎに備えて、暗号化バックアップファイルを保存できます。</p>
+              <div class="btn-row mt-sm">
+                <button type="button" id="btn-manage-open-backup" class="btn primary small-btn">バックアップを保存・引き継ぎ手順</button>
+              </div>
+            </article>
+
+            <article class="card">
               <h2>この受付の削除</h2>
               <p class="small muted">この端末に保存されている受付と回答データを削除します。必要に応じて先に CSV または設定画面の暗号化バックアップを保存してください。</p>
               <div class="btn-row mt-sm">
@@ -494,11 +532,19 @@
         <h2 id="evac-pass-title">簡易避難者証（紙 QR・個人情報なし）</h2>
         <button type="button" class="icon-btn" data-close="modal-evac-pass" aria-label="閉じる">✕</button>
       </header>
-      <div class="evac-pass-sheet">
-        <strong id="evac-pass-shelter"></strong>
+      <div class="pass-size-controls" role="radiogroup" aria-label="印刷用紙サイズ">
+        <span class="small muted">印刷サイズ:</span>
+        <button type="button" class="btn small-btn pass-size-btn" data-pass-print-size="a4" aria-pressed="true">A4 切り取りカード</button>
+        <button type="button" class="btn small-btn pass-size-btn" data-pass-print-size="thermal-80" aria-pressed="false">サーマル 80mm</button>
+        <button type="button" class="btn small-btn pass-size-btn" data-pass-print-size="thermal-58" aria-pressed="false">サーマル 58mm</button>
+      </div>
+      <div class="evac-pass-sheet pass-size-a4">
+        <span class="evac-pass-badge">簡易避難者証（個人情報なし）</span>
+        <strong id="evac-pass-shelter" class="evac-pass-shelter"></strong>
         <div id="evac-pass-code" class="evac-pass-code"></div>
         <canvas id="evac-pass-qr" aria-label="簡易避難者証 QR コード"></canvas>
-        <p class="small muted">※ QR には氏名・住所などの個人情報は含まれません。物資配給や受付確認時にスタッフへ提示してください。</p>
+        <p id="evac-pass-issued" class="evac-pass-issued"></p>
+        <p class="evac-pass-note">物資配給・安否確認の際にスタッフへ提示してください。<br>※ QR に氏名・住所などの個人情報は含まれません。</p>
       </div>
       <div class="btn-row mt-md">
         <button type="button" id="btn-evac-pass-print" class="btn primary flex-1">🖨 印刷する</button>
@@ -552,7 +598,14 @@
 
       <div class="setting-block">
         <h3>バックアップと別端末への引継ぎ</h3>
+        <p id="settings-backup-status" class="backup-status-pill small" role="status"></p>
         <p class="small muted">暗号化鍵・受付台帳・すべての回答をパスワードで暗号化してファイルに保存します。端末の故障や交代に備えて定期的に保存してください。</p>
+        <ol class="handoff-steps" aria-label="交代・別端末への引き継ぎ手順">
+          <li><strong>1. この端末で保存</strong><span>パスフレーズを決めて「バックアップを保存」を押し、USB や共有先へ退避</span></li>
+          <li><strong>2. 交代端末で開く</strong><span>引き継ぎ先で <code>/app/</code> を開き、「バックアップファイルから復元」を選択</span></li>
+          <li><strong>3. そのまま運用継続</strong><span>同じパスフレーズで復元すると、同じ受付 URL・QR・台帳を継続できます</span></li>
+        </ol>
+        <p class="small muted">※ パスフレーズは暗号化ファイルとは別の方法（メモ・口頭など）で交代スタッフへ共有してください。</p>
         <div class="field mt-xs">
           <label for="settings-backup-pass">バックアップ用パスフレーズ</label>
           <input id="settings-backup-pass" type="password" placeholder="任意のパスフレーズを入力">

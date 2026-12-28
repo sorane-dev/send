@@ -168,6 +168,11 @@ const state = {
   identity: null,
   rosters: {},
   procedureTemplates: [],
+  backupMeta: {
+    lastBackupAt: null,
+    lastBackupRosterCount: 0,
+    lastBackupEventCount: 0,
+  },
   // Preserved transparently when sharing the vault with /lab/
   contacts: {},
   messages: {},
@@ -183,6 +188,8 @@ let currentView = 'home';
 let currentTab = 'distribute';
 let activeRosterId = null;
 let selectedPreset = 'shelter';
+let selectedPassPrintSize = 'a4';
+let backupBannerDismissedSignature = null;
 let importedMarkdownSource = null;
 let cameraScanner = null;
 let toastTimer = null;
@@ -226,12 +233,22 @@ function parseLocalVault(raw) {
   }
 }
 
+function normalizeBackupMeta(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    lastBackupAt: typeof src.lastBackupAt === 'number' && Number.isFinite(src.lastBackupAt) ? src.lastBackupAt : null,
+    lastBackupRosterCount: typeof src.lastBackupRosterCount === 'number' && Number.isFinite(src.lastBackupRosterCount) ? src.lastBackupRosterCount : 0,
+    lastBackupEventCount: typeof src.lastBackupEventCount === 'number' && Number.isFinite(src.lastBackupEventCount) ? src.lastBackupEventCount : 0,
+  };
+}
+
 function snapshot({ backup = false } = {}) {
   return {
     identity: state.identity,
     contacts: state.contacts,
     rosters: state.rosters,
     procedureTemplates: state.procedureTemplates,
+    backupMeta: state.backupMeta,
     ...(!backup ? { mdocSessions: state.mdocSessions } : {}),
     messages: state.messages,
     pendingApprovals: state.pendingApprovals,
@@ -242,6 +259,7 @@ function applySnapshot(parsed) {
   state.identity = parsed.identity;
   state.rosters = parsed.rosters && typeof parsed.rosters === 'object' ? parsed.rosters : {};
   state.procedureTemplates = Array.isArray(parsed.procedureTemplates) ? parsed.procedureTemplates : [];
+  state.backupMeta = normalizeBackupMeta(parsed.backupMeta);
   state.contacts = parsed.contacts && typeof parsed.contacts === 'object' ? parsed.contacts : {};
   state.messages = parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {};
   state.mdocSessions = parsed.mdocSessions && typeof parsed.mdocSessions === 'object' ? parsed.mdocSessions : {};
@@ -434,6 +452,11 @@ async function handleOnboardCreate(event) {
       },
       rosters: {},
       procedureTemplates: [],
+      backupMeta: {
+        lastBackupAt: null,
+        lastBackupRosterCount: 0,
+        lastBackupEventCount: 0,
+      },
       contacts: {},
       messages: {},
       pendingApprovals: [],
@@ -519,6 +542,113 @@ async function handleOnboardUnlock(event) {
   }
 }
 
+function computeVaultDataStats(rosters = state.rosters) {
+  const records = Object.values(rosters || {});
+  const rosterCount = records.length;
+  const eventCount = records.reduce((sum, rec) => sum + (Array.isArray(rec?.events) ? rec.events.length : 0), 0);
+  return { rosterCount, eventCount };
+}
+
+function formatBackupFileStamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}`;
+}
+
+function getBackupStatusInfo() {
+  const { rosterCount, eventCount } = computeVaultDataStats();
+  const meta = normalizeBackupMeta(state.backupMeta);
+  const signature = `${meta.lastBackupAt ?? 'none'}:${rosterCount}:${eventCount}`;
+
+  if (rosterCount === 0) {
+    return {
+      needsBackup: false,
+      isUpToDate: true,
+      level: 'info',
+      title: '',
+      message: '',
+      settingsText: '受付を作成するとバックアップ対象になります',
+      signature,
+    };
+  }
+
+  if (meta.lastBackupAt === null) {
+    return {
+      needsBackup: true,
+      isUpToDate: false,
+      level: eventCount > 0 ? 'warn' : 'info',
+      title: eventCount > 0
+        ? '台帳データがまだバックアップされていません'
+        : '受付を作成しました（バックアップをおすすめします）',
+      message: eventCount > 0
+        ? `現在 ${rosterCount} 件の受付・${eventCount} 件の記録がこの端末のみに保存されています。端末故障やスタッフ交代に備えて暗号化バックアップを保存してください。`
+        : '端末の故障や交代スタッフへの引き継ぎに備えて、暗号化バックアップを 1 度保存しておくと安心です。',
+      settingsText: '最終バックアップ: 未保存（この端末のみに保存中）',
+      signature,
+    };
+  }
+
+  const formatted = EXPIRY_FORMAT.format(new Date(meta.lastBackupAt));
+  const deltaEvents = Math.max(0, eventCount - meta.lastBackupEventCount);
+  const deltaRosters = Math.max(0, rosterCount - meta.lastBackupRosterCount);
+
+  if (deltaEvents > 0 || deltaRosters > 0) {
+    const changeText = deltaEvents > 0
+      ? `${deltaEvents} 件の記録`
+      : `${deltaRosters} 件の受付`;
+    return {
+      needsBackup: true,
+      isUpToDate: false,
+      level: 'warn',
+      title: '前回のバックアップ以降に更新があります',
+      message: `最終保存（${formatted}）から ${changeText} が追加・更新されています。交代前や区切りのタイミングで再保存してください。`,
+      settingsText: `最終バックアップ: ${formatted}（以降に更新あり）`,
+      signature,
+    };
+  }
+
+  return {
+    needsBackup: false,
+    isUpToDate: true,
+    level: 'info',
+    title: '',
+    message: '',
+    settingsText: `最終バックアップ: ${formatted}（最新の状態）`,
+    signature,
+  };
+}
+
+function renderBackupStatus() {
+  const info = getBackupStatusInfo();
+  const banner = $('backup-reminder-banner');
+  if (banner) {
+    const showBanner = Boolean(state.identity)
+      && currentView !== 'create'
+      && info.needsBackup
+      && backupBannerDismissedSignature !== info.signature;
+    banner.classList.toggle('hidden', !showBanner);
+    banner.className = `backup-banner backup-banner-${info.level}${showBanner ? '' : ' hidden'}`;
+    if (showBanner) {
+      $('backup-banner-title').textContent = info.title;
+      $('backup-banner-text').textContent = info.message;
+    }
+  }
+
+  const dot = $('top-backup-badge');
+  if (dot) dot.classList.toggle('hidden', !state.identity || !info.needsBackup);
+
+  const settingsStatus = $('settings-backup-status');
+  if (settingsStatus) {
+    settingsStatus.textContent = info.settingsText;
+    settingsStatus.className = `backup-status-pill small ${info.isUpToDate ? 'is-ok' : 'is-warn'}`;
+  }
+
+  const manageStatus = $('ws-manage-backup-status');
+  if (manageStatus) {
+    manageStatus.textContent = info.settingsText;
+    manageStatus.className = `backup-status-pill small ${info.isUpToDate ? 'is-ok' : 'is-warn'}`;
+  }
+}
+
 async function importBackupFile(file) {
   const { raw: expectedVault } = await readVault();
   const envelope = JSON.parse(await file.text());
@@ -533,32 +663,50 @@ async function importBackupFile(file) {
   if (!parsed?.identity?.did || !parsed.identity.signing?.privateJwk || !parsed.identity.encryption?.privateJwk) {
     throw new Error('バックアップ内の鍵情報が不正です。');
   }
-  const count = Object.keys(parsed.rosters || {}).length;
-  if (expectedVault !== null && !window.confirm(`バックアップ内の受付（${count} 件）でこの端末のデータを置き換えます。よろしいですか？`)) {
+  const stats = computeVaultDataStats(parsed.rosters);
+  if (expectedVault !== null && !window.confirm(`バックアップ内の受付（${stats.rosterCount} 件）でこの端末のデータを置き換えます。よろしいですか？`)) {
     return;
   }
   parsed.identity.passkeyProtected = envelope.kdf === 'webauthn-prf-hkdf-sha256';
+  parsed.backupMeta = {
+    lastBackupAt: parsed.backupMeta?.lastBackupAt || Date.now(),
+    lastBackupRosterCount: stats.rosterCount,
+    lastBackupEventCount: stats.eventCount,
+  };
   delete parsed.mdocSessions;
   await writeVault(parsed, session, expectedVault);
   applySnapshot(parsed);
+  backupBannerDismissedSignature = null;
   if ($('settings-backup-pass')) $('settings-backup-pass').value = '';
   $('modal-settings')?.close();
   toast('バックアップから復元しました', 'ok');
   enterApp();
+  renderBackupStatus();
 }
 
 async function exportBackupFile() {
   const pass = $('settings-backup-pass').value;
   if (!pass) throw new Error('バックアップ用のパスフレーズを入力してください。');
   await vaultWrites.catch(() => {});
-  const payload = JSON.stringify(snapshot({ backup: true }));
-  const envelope = await wrapVaultWithPassphrase(pass, payload);
+  const stats = computeVaultDataStats();
+  const savedAt = Date.now();
+  const nextMeta = {
+    lastBackupAt: savedAt,
+    lastBackupRosterCount: stats.rosterCount,
+    lastBackupEventCount: stats.eventCount,
+  };
+  const backupSnapshot = { ...snapshot({ backup: true }), backupMeta: nextMeta };
+  const envelope = await wrapVaultWithPassphrase(pass, JSON.stringify(backupSnapshot));
+  state.backupMeta = nextMeta;
+  backupBannerDismissedSignature = null;
+  await saveState({ reportError: false });
   downloadText(
-    `sorane-send-backup-${state.identity.keyHash.slice(0, 8)}.json`,
+    `sorane-send-backup-${formatBackupFileStamp(new Date(savedAt))}-${state.identity.keyHash.slice(0, 8)}.json`,
     JSON.stringify(envelope, null, 2),
     'application/json',
   );
   $('settings-backup-pass').value = '';
+  renderBackupStatus();
   toast('暗号化バックアップを保存しました', 'ok');
 }
 
@@ -582,6 +730,7 @@ function showView(view) {
   if (view === 'home') renderHome();
   else if (view === 'create') renderCreateView();
   else if (view === 'workspace') renderWorkspace();
+  renderBackupStatus();
 }
 
 function setWorkspaceTab(tab) {
@@ -665,6 +814,7 @@ function renderHome() {
     li.append(head, stats, actions);
     list.append(li);
   }
+  renderBackupStatus();
 }
 
 // ============================================================================
@@ -1001,6 +1151,11 @@ async function renderWorkspace() {
     $('ws-share-url').value = share.url;
     $('link-ws-try-form').href = share.url;
     $('ws-qr-caption').textContent = share.caption;
+    $('ws-qr-print-title').textContent = rec.roster.title;
+    $('ws-qr-print-overview').textContent = rec.procedure?.template?.applicant_guide?.overview || 'スマートフォンから安全に回答・登録できます。';
+    $('ws-qr-print-url').textContent = share.url;
+    $('ws-qr-print-code').textContent = rec.organizerCode ? `主催者確認コード: ${rec.organizerCode}` : '';
+    $('ws-qr-print-org').textContent = `受付窓口: ${state.identity?.displayName || '受付担当'}`;
     $('btn-ws-republish').classList.toggle('hidden', share.mode === 'online');
     drawQrCode($('ws-invite-qr'), share.mode === 'online' ? share.url : share.qrPayload);
     if (rec.organizerCode) {
@@ -1015,6 +1170,7 @@ async function renderWorkspace() {
   }
 
   renderResponsesPanel(rec, entries, isEvacuee);
+  renderBackupStatus();
 }
 
 async function checkOnlineLinkStatus(rec) {
@@ -1320,6 +1476,32 @@ async function recordSupplyCheckin(rec, entry, allEntries, roundId) {
   renderWorkspace();
 }
 
+function setPassPrintSize(size) {
+  const valid = size === 'thermal-80' || size === 'thermal-58' ? size : 'a4';
+  selectedPassPrintSize = valid;
+  for (const btn of document.querySelectorAll('[data-pass-print-size]')) {
+    btn.setAttribute('aria-pressed', btn.dataset.passPrintSize === valid ? 'true' : 'false');
+  }
+  const sheet = document.querySelector('#modal-evac-pass .evac-pass-sheet');
+  if (sheet) {
+    sheet.classList.remove('pass-size-a4', 'pass-size-thermal-80', 'pass-size-thermal-58');
+    sheet.classList.add(`pass-size-${valid}`);
+  }
+}
+
+function triggerPrint(classes) {
+  const classList = Array.isArray(classes) ? classes : [classes];
+  for (const cls of classList) document.body.classList.add(cls);
+  const cleanup = () => {
+    for (const cls of classList) document.body.classList.remove(cls);
+  };
+  window.addEventListener('afterprint', cleanup, { once: true });
+  window.print();
+  setTimeout(() => {
+    if (!window.matchMedia?.('print')?.matches) cleanup();
+  }, 1500);
+}
+
 async function showEvacueePass(rec, entry) {
   const { token, payload } = await createEvacueePassToken({
     rosterId: rec.roster.roster_id,
@@ -1328,6 +1510,8 @@ async function showEvacueePass(rec, entry) {
   });
   $('evac-pass-shelter').textContent = rec.roster.title;
   $('evac-pass-code').textContent = `受付番号: ${payload.receipt_code}`;
+  $('evac-pass-issued').textContent = `発行日時: ${EXPIRY_FORMAT.format(new Date())}`;
+  setPassPrintSize(selectedPassPrintSize);
   drawQrCode($('evac-pass-qr'), token);
   $('modal-evac-pass').showModal();
 }
@@ -1643,12 +1827,14 @@ async function handleShelterProxySubmit(event, { keepHousehold = false } = {}) {
 // Wire Up Events & Boot
 // ============================================================================
 
-function openSettingsModal() {
+function openSettingsModal({ focusBackup = false } = {}) {
   $('settings-display-name').textContent = state.identity?.displayName || '—';
   $('settings-protection').textContent = state.identity?.passkeyProtected ? 'パスキーで保護中' : 'パスフレーズで保護中';
   $('settings-relay-url').textContent = state.identity?.relayUrl || DEFAULT_PUBLIC_RELAY_URL;
   $('settings-keyhash').textContent = state.identity?.keyHash || '—';
+  renderBackupStatus();
   $('modal-settings').showModal();
+  if (focusBackup) $('settings-backup-pass')?.focus();
 }
 
 function bindEvents() {
@@ -1672,7 +1858,12 @@ function bindEvents() {
     selectedPreset = 'shelter';
     showView('create');
   });
-  $('btn-top-settings').addEventListener('click', openSettingsModal);
+  $('btn-top-settings').addEventListener('click', () => openSettingsModal());
+  $('btn-backup-banner-open').addEventListener('click', () => openSettingsModal({ focusBackup: true }));
+  $('btn-backup-banner-dismiss').addEventListener('click', () => {
+    backupBannerDismissedSignature = getBackupStatusInfo().signature;
+    renderBackupStatus();
+  });
   $('btn-home-sync-all').addEventListener('click', syncAllRecords);
 
   for (const btn of document.querySelectorAll('[data-start-preset]')) {
@@ -1716,13 +1907,7 @@ function bindEvents() {
   // Distribute Tab
   $('btn-ws-copy-url').addEventListener('click', () => copyToClipboard($('ws-share-url').value, '回答用 URL をコピーしました'));
   $('btn-ws-republish').addEventListener('click', republishOnlineLink);
-  $('btn-ws-print-qr').addEventListener('click', () => {
-    document.body.classList.add('printing-qr');
-    const cleanup = () => document.body.classList.remove('printing-qr');
-    window.addEventListener('afterprint', cleanup, { once: true });
-    window.print();
-    setTimeout(cleanup, 1000);
-  });
+  $('btn-ws-print-qr').addEventListener('click', () => triggerPrint(['printing-qr']));
   $('btn-ws-cam-start').addEventListener('click', startCamera);
   $('btn-ws-cam-stop').addEventListener('click', stopCamera);
   $('btn-ws-ingest-text').addEventListener('click', async () => {
@@ -1777,6 +1962,7 @@ function bindEvents() {
 
   // Manage Tab
   $('btn-manage-renew').addEventListener('click', republishOnlineLink);
+  $('btn-manage-open-backup').addEventListener('click', () => openSettingsModal({ focusBackup: true }));
   $('btn-manage-export-md').addEventListener('click', () => {
     const rec = getActiveRecord();
     if (!rec?.procedure?.source) {
@@ -1801,13 +1987,10 @@ function bindEvents() {
   for (const closeBtn of document.querySelectorAll('[data-close]')) {
     closeBtn.addEventListener('click', () => $(closeBtn.dataset.close)?.close());
   }
-  $('btn-evac-pass-print').addEventListener('click', () => {
-    document.body.classList.add('printing-pass');
-    const cleanup = () => document.body.classList.remove('printing-pass');
-    window.addEventListener('afterprint', cleanup, { once: true });
-    window.print();
-    setTimeout(cleanup, 1000);
-  });
+  for (const sizeBtn of document.querySelectorAll('[data-pass-print-size]')) {
+    sizeBtn.addEventListener('click', () => setPassPrintSize(sizeBtn.dataset.passPrintSize));
+  }
+  $('btn-evac-pass-print').addEventListener('click', () => triggerPrint(['printing-pass', `printing-pass-${selectedPassPrintSize}`]));
   $('form-correction').addEventListener('submit', handleCorrectionSubmit);
   $('btn-copy-correction').addEventListener('click', () => copyToClipboard($('correction-url').value, '再提出用 URL をコピーしました'));
   $('btn-settings-export').addEventListener('click', async () => {
