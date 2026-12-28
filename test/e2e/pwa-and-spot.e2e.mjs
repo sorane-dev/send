@@ -402,6 +402,7 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     const passIssued = await cdp.evaluate(`document.getElementById('evac-pass-issued').textContent`);
     const passSheetText = await cdp.evaluate(`document.querySelector('#modal-evac-pass .evac-pass-sheet').textContent`);
     assert.match(passIssued, /発行日時:/);
+    assert.equal(passSheetText.includes('undefined'), false, 'Evacuee paper pass must not render undefined');
     assert.equal(passSheetText.includes('空音 花子'), false, 'Evacuee paper pass must not contain PII');
 
     await cdp.evaluate(`document.querySelector('[data-pass-print-size="thermal-58"]').click()`);
@@ -412,6 +413,17 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     assert.equal(passToggleState.pressed, 'true');
     assert.equal(passToggleState.hasClass, true);
 
+    const evacPassToken = await cdp.evaluate(`
+      (async () => {
+        await import('/spot/vendor/jsQR.js');
+        const canvas = document.getElementById('evac-pass-qr');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        return globalThis.jsQR(img.data, img.width, img.height)?.data || '';
+      })()
+    `);
+    assert.match(evacPassToken, /^EVAC1:/, 'Evacuee paper pass QR must decode to an EVAC1: token');
+
     // Close pass modal, switch to Responses tab, confirm evacuee & HQ summary rendered
     await cdp.evaluate(`
       document.getElementById('modal-evac-pass').close();
@@ -420,6 +432,69 @@ test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, pro
     await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('空音 花子')`);
     const hqText = await cdp.evaluate(`document.getElementById('ws-hq-summary').textContent`);
     assert.match(hqText, /1 名/);
+
+    // 4a-2. Verify printable list header metadata, mobile data-labels, and initial supply progress
+    const listMeta = await cdp.evaluate(`({
+      title: document.getElementById('ws-list-print-title').textContent,
+      summary: document.getElementById('ws-list-print-summary').textContent,
+      progress: document.getElementById('ws-supply-progress').textContent,
+      labels: [...document.querySelectorAll('#ws-entries-tbody tr:first-child td')].map((td) => td.dataset.label),
+    })`);
+    assert.match(listMeta.title, /E2E 第一小学校 避難所/);
+    assert.match(listMeta.summary, /表示件数: 1 件/);
+    assert.equal(listMeta.progress, '受給済: 0 / 1 名');
+    assert.deepEqual(listMeta.labels, ['氏名・主要項目', 'ステータス', '内容の要約', '操作']);
+
+    // Record supply check-in for 空音 花子 and confirm detail history renders clean Japanese label & date
+    await cdp.evaluate(`(() => {
+      const row = [...document.querySelectorAll('#ws-entries-tbody tr')].find((tr) => tr.textContent.includes('空音 花子'));
+      const btn = [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '配給打刻');
+      btn.click();
+    })()`);
+    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 1 / 1 名'`);
+    await cdp.evaluate(`(() => {
+      const row = [...document.querySelectorAll('#ws-entries-tbody tr')].find((tr) => tr.textContent.includes('空音 花子'));
+      const btn = [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '詳細');
+      btn.click();
+    })()`);
+    await cdp.waitFor(`document.getElementById('modal-entry-detail').open && document.getElementById('detail-checkins').textContent.includes('食料・水 1回目')`);
+    const detailCheckins = await cdp.evaluate(`document.getElementById('detail-checkins').textContent`);
+    assert.equal(detailCheckins.includes('Invalid Date'), false, 'Detail checkin date must be valid');
+    assert.equal(detailCheckins.includes('supply:'), false, 'Detail checkin label must strip internal supply: prefix');
+    await cdp.evaluate(`document.getElementById('modal-entry-detail').close()`);
+
+    // Register second household member 空音 次郎 in HH-01 -> verify duplicate supply guard
+    await cdp.evaluate(`
+      document.getElementById('tab-distribute').click();
+      document.getElementById('proxy-name').value = '空音 次郎';
+      document.getElementById('proxy-hh-id').value = 'HH-01';
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open`);
+    await cdp.evaluate(`
+      document.getElementById('modal-evac-pass').close();
+      document.getElementById('tab-responses').click();
+    `);
+    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 1 / 2 名'`);
+    await cdp.evaluate(`(() => {
+      const row = [...document.querySelectorAll('#ws-entries-tbody tr')].find((tr) => tr.textContent.includes('空音 次郎'));
+      const btn = [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === '配給打刻');
+      btn.click();
+    })()`);
+    await cdp.waitFor(`document.getElementById('toast').textContent.includes('二重配給を防止しました') && document.getElementById('toast').textContent.includes('同一世帯')`);
+    assert.equal(await cdp.evaluate(`document.getElementById('ws-supply-progress').textContent`), '受給済: 1 / 2 名');
+
+    // Switch supply preset chip to 毛布・寝具 -> verify 0 / 2 -> ingest EVAC1 pass -> verify 1 / 2
+    await cdp.evaluate(`document.querySelector('[data-supply-preset="毛布・寝具"]').click()`);
+    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 0 / 2 名'`);
+    await cdp.evaluate(`
+      document.getElementById('tab-distribute').click();
+      document.getElementById('ws-offline-text').value = ${JSON.stringify(evacPassToken)};
+      document.getElementById('btn-ws-ingest-text').click();
+    `);
+    await cdp.waitFor(`document.getElementById('ws-supply-progress').textContent === '受給済: 1 / 2 名'`);
+    await cdp.evaluate(`document.getElementById('tab-responses').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden')`);
 
     // 4b. Verify backup reminder banner appears, exporting encrypted backup clears it, and new update re-surfaces it
     await cdp.waitFor(`!document.getElementById('backup-reminder-banner').classList.contains('hidden')`);

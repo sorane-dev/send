@@ -238,6 +238,7 @@
             </div>
           </div>
           <div class="btn-row">
+            <span id="ws-last-sync" class="small muted sync-meta" aria-live="polite"></span>
             <button type="button" id="btn-ws-refresh" class="btn small-btn">↻ 新着を取得</button>
           </div>
         </div>
@@ -420,6 +421,10 @@
 
           <!-- Controls & Filter Bar -->
           <article class="card">
+            <div id="ws-list-print-header" class="print-only list-print-header">
+              <h2 id="ws-list-print-title"></h2>
+              <p id="ws-list-print-summary" class="small"></p>
+            </div>
             <div class="toolbar">
               <div class="toolbar-filters">
                 <input id="ws-filter-search" type="search" placeholder="氏名や内容で検索...">
@@ -433,10 +438,17 @@
                 </select>
                 <div id="ws-supply-round-wrap" class="supply-round-wrap hidden">
                   <label for="ws-supply-round" class="small muted">配給回:</label>
-                  <input id="ws-supply-round" type="text" value="supply:配給1回目" aria-label="配給ラウンドID">
+                  <input id="ws-supply-round" type="text" value="食料・水 1回目" placeholder="配給名を入力" aria-label="配給回名">
+                  <div class="supply-presets" aria-label="よく使う配給回">
+                    <button type="button" class="chip-btn" data-supply-preset="食料・水 1回目">食料・水 1回目</button>
+                    <button type="button" class="chip-btn" data-supply-preset="食料・水 2回目">食料・水 2回目</button>
+                    <button type="button" class="chip-btn" data-supply-preset="毛布・寝具">毛布・寝具</button>
+                  </div>
+                  <span id="ws-supply-progress" class="pill pill-shelter"></span>
                 </div>
               </div>
               <div class="btn-row">
+                <button type="button" id="btn-ws-print-list" class="btn small-btn">🖨 一覧を印刷</button>
                 <button type="button" id="btn-ws-export-csv" class="btn small-btn">CSV を出力</button>
               </div>
             </div>
