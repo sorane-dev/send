@@ -584,7 +584,7 @@ test('Spot form-view.js renders and reads all field types, v2 options, summary, 
 
 test('the organizer can separate templates and drafts, retry publication, and recover from a failed response save', async () => {
   const { readFile } = await import('node:fs/promises');
-  const { initRosterUi } = await import('../dist/app/roster-ui.js');
+  const { initRosterUi } = await import('../dist/lab/roster-ui.js');
   const siteEntryMd = await readFile(new URL('../docs/templates/site-entry.procedure.md', import.meta.url), 'utf8');
   const studySessionMd = await readFile(new URL('../docs/templates/study-session.procedure.md', import.meta.url), 'utf8');
 
@@ -677,7 +677,7 @@ test('the organizer can separate templates and drafts, retry publication, and re
   await relay.putManifest(keyHash, manifest);
   const onlineForms = createMemoryOnlineFormStore();
   const relayFetch = async (url, init) => {
-    if (url === './study-session.procedure.md') return new Response(studySessionMd);
+    if (url === '../app/study-session.procedure.md') return new Response(studySessionMd);
     if (init?.method === 'POST' && url.endsWith('/inbox/ack')) {
       ackAttempts.push(JSON.parse(init.body).envelope_ids);
       if (ackAttempts.length === 1) return new Response(null, { status: 503 });

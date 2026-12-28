@@ -58,7 +58,7 @@ const escape = (text) => String(text).replaceAll('&', '&amp;').replaceAll('<', '
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 function page(title, description, content, current = '/', locale = 'ja') {
-  const route = (path) => locale === 'ja' && path !== '/app/' ? '/ja' + path : path;
+  const route = (path) => locale === 'ja' && path !== '/app/' && path !== '/lab/' ? '/ja' + path : path;
   const nav = (path, label) => `<a href="${route(path)}"${current === path ? ' aria-current="page"' : ''}>${label}</a>`;
   const ja = locale === 'ja';
   if (ja) {
@@ -93,6 +93,7 @@ function page(title, description, content, current = '/', locale = 'ja') {
   <footer class="site-foot"><div class="shell footer-inner">
     <small>soraneSend</small>
     <nav aria-label="${ja ? '関連資料' : 'Related documentation'}">
+      <a href="/lab/">${ja ? '実験版（Lab）' : 'Lab prototype'}</a>
       <a href="${repository}/blob/main/docs/design/distributed-document-delivery${ja ? '-ja' : ''}.md">${ja ? 'プロトコル設計' : 'Protocol design'}</a>
       <a href="${repository}/blob/main/docs/manual/user-manual-ja.md">${ja ? '取扱説明書' : 'User manual (JA)'}</a>
       <a href="${repository}/blob/main/docs/design/did-management-and-social-graph${ja ? '-ja' : ''}.md">${ja ? 'DID・Social Graph 設計' : 'DID &amp; Social Graph'}</a>
@@ -141,6 +142,7 @@ function landing(locale, copy) {
       <h2>${copy.integrationTitle}</h2>
       <p>${copy.integration}</p>
       <ul class="doc-links">
+        <li><a href="/lab/">${locale === 'ja' ? 'フル機能の実験版（Lab）' : 'Full protocol workbench (Lab)'}</a></li>
         <li><a href="/developers/phase4/">${copy.integrationGuide}</a></li>
         <li><a href="/developers/e-application/">${locale === 'ja' ? '電子申請スイート・文選明朝ガイド' : 'E-Application Suite &amp; Bunsen Mincho'}</a></li>
         <li><a href="/developers/reference/">${copy.api}</a></li>
@@ -152,26 +154,26 @@ function landing(locale, copy) {
 }
 
 const home = landing('ja', {
-  title: 'soraneSend | 暗号化メッセージと文書の送受信',
-  heading: 'メッセージも文書も、暗号化して宛先へ。',
-  description: 'soraneSend は、暗号化したメッセージと文書をやり取りし、必要な証明書の属性をチャットから提示できる文書配信アプリです。',
+  title: 'soraneSend | 暗号化 受付フォーム・被災者台帳',
+  heading: 'サーバーに中身が見えない、暗号化 受付フォーム・被災者台帳。',
+  description: 'soraneSend は、アカウント登録なしで始められるエンドツーエンド暗号化の受付・申請フォームです。オフライン QR による避難所受付や書類回収にも対応し、回答は主催者の端末だけで復号されます。',
   open: 'Web アプリを開く',
-  startNote: '外部アカウントは不要です。Web アプリで「Invite a friend」からリンクを送り、相手が開けばトークを始められます。',
+  startNote: 'アカウント登録は不要です。テンプレートから受付を作成し、発行された URL や QR を配るだけで始められます。',
   guide: '開発者ガイド',
-  flowTitle: '文書の送信から受領確認まで',
+  flowTitle: '受付の作成から回答の復号まで',
   flow: [
-    ['宛先を確認', '受信者が公開した署名付きの配信設定を検証します。'],
-    ['送信側で暗号化', '本文と添付を暗号化し、リレーとストレージを通じて届けます。'],
-    ['受信側で受領', '受信者が端末で検証・復号し、リレーに受領を通知します。'],
+    ['1. 受付を作る', '避難所・被災者台帳、申請・書類提出、かんたん受付から用途を選び、数秒で作成します。'],
+    ['2. URL・QR を配る', '回答者はアカウント不要で入力・ファイル添付できます。圏外でも回答 QR で提出できます。'],
+    ['3. 端末だけで復号・管理', '届いた回答は主催者の端末だけで復号され、一覧管理・配給打刻・CSV 出力を行えます。'],
   ],
-  featuresTitle: 'Web アプリで試せること',
+  featuresTitle: 'Web アプリでできること',
   features: [
-    ['チャット', 'メッセージや添付を暗号化して送り、受け取ったファイルは整合性を検証して保存できます。'],
-    ['AI アシスタント', '同梱ガイドを端末内で検索できます。対応ブラウザーでは端末内モデルを利用できます。GitHub Models への接続は任意で、別途設定が必要です。'],
-    ['ウォレット', 'テスト用の証明書プロフィールを暗号化して保存し、提示する項目を確認してからチャットで共有できます。'],
+    ['避難所・被災者台帳', '入所受付・世帯管理・安否公開区分・要配慮事項に加え、スマホ非所持者の代理登録、紙 QR 避難者証、配給重複防止、本部向け集計に対応します。'],
+    ['申請・書類提出フォーム', '申請内容と添付ファイル（PDF・写真など）を暗号化して回収し、審査ステータス管理や不備の差戻しリンク発行を行えます。'],
+    ['オフライン QR・暗号化バックアップ', '通信が不安定な現場でも QR で受付・取り込みができ、端末データ全体はパスキーや暗号化バックアップで引き継げます。'],
   ],
-  integrationTitle: '外部システムから利用する',
-  integration: '署名付きの配信設定、COSE 封筒、受領確認を使ってクライアントやリレーを実装できます。大容量添付には S3 互換ストレージを利用できます。',
+  integrationTitle: 'プロトコル実装・実験版（Lab）',
+  integration: 'チャット・証明書ウォレット・AI ガイド・PQC 移行監査などの全機能は実験版（Lab）に残しています。外部システムからは署名付き Manifest・COSE 封筒・リレー API を利用できます。',
   integrationGuide: '統合ガイド',
   api: 'API リファレンス',
   protocol: '文書配信の設計',
@@ -467,26 +469,26 @@ const storageDesign = `${repository}/blob/main/docs/design/custom-s3-storage.md`
 const schemasEn = `<p><a href="/developers/spec/delivery-relay-v1.openapi.json">OpenAPI</a> · <a href="/developers/spec/delivery-protocol-v2.schema.json">Protocol JSON Schema</a> · <a href="${protocolDesign}">Protocol design</a> · <a href="${socialGraphDesign}">DID &amp; Social Graph</a></p>`;
 
 const homeEn = landing('en', {
-  title: 'soraneSend | Encrypted messaging and document delivery',
-  heading: 'Send encrypted messages and documents',
-  description: 'soraneSend lets you exchange encrypted messages and documents, and present selected credential details from a conversation.',
+  title: 'soraneSend | Encrypted intake forms & evacuee ledger',
+  heading: 'Encrypted intake forms and disaster ledgers the server cannot read',
+  description: 'soraneSend is a zero-account, end-to-end encrypted intake and application tool with offline QR support. Only the organizer’s device can decrypt responses.',
   open: 'Open the web app',
-  startNote: 'Start without a separate sign-in. Select “Invite a friend” in the web app and send your contact link.',
+  startNote: 'No sign-up required. Pick a template, share the link or printable QR, and decrypt submissions on your device.',
   guide: 'Developer guide',
-  flowTitle: 'From sending to acknowledgment',
+  flowTitle: 'From setup to local decryption',
   flow: [
-    ['Verify the destination', 'The sender checks the recipient’s signed delivery manifest.'],
-    ['Encrypt before sending', 'The sender encrypts the message and attachments and delivers them through the relay and storage service.'],
-    ['Verify and receive', 'The recipient verifies and decrypts locally, then acknowledges receipt to the relay.'],
+    ['1. Create an intake', 'Start from a disaster evacuee ledger, application/document submission, or simple survey template in seconds.'],
+    ['2. Share link or QR', 'Respondents answer and attach files without an account—even offline via encrypted response QR codes.'],
+    ['3. Decrypt on your device', 'Review entries, print PII-free paper QR passes, track supplies or corrections, and export CSV safely.'],
   ],
   featuresTitle: 'What you can do in the web app',
   features: [
-    ['Chat', 'Exchange encrypted messages and attachments. Save received files after verifying their integrity.'],
-    ['AI assistant', 'Search the built-in guide on your device. Use an on-device model in supported browsers, or configure GitHub Models and opt in.'],
-    ['Wallet', 'Store encrypted test credential profiles and review which fields to share in a conversation.'],
+    ['Disaster evacuee ledger', 'Manage shelter intake, households, safety disclosure consent, proxy registration with PII-free paper QR passes, supply check-ins, and HQ summary reports.'],
+    ['Applications & document intake', 'Collect encrypted forms and file attachments (PDF/photos), manage review statuses, and issue resubmission links for corrections.'],
+    ['Offline QR & encrypted backup', 'Keep operating when connectivity drops via camera QR scanning, and transfer your vault with passkey or encrypted backup files.'],
   ],
-  integrationTitle: 'Integrate with soraneSend',
-  integration: 'Build a client or relay around signed delivery manifests, COSE envelopes, and receipt acknowledgment. Use S3-compatible storage for large attachments.',
+  integrationTitle: 'Protocol integration & Lab prototype',
+  integration: 'Full experimental capabilities (chat, credential wallet, AI guide, PQC audit) remain available in the Lab workbench. External systems can integrate via signed manifests, COSE envelopes, and the relay API.',
   integrationGuide: 'Integration guide',
   api: 'API reference',
   protocol: 'Document delivery design',
@@ -719,6 +721,9 @@ async function output(path, write) {
 const appFiles = (await readdir(new URL('site/app/', root), { withFileTypes: true }))
   .filter((entry) => entry.isFile())
   .map((entry) => entry.name);
+const labFiles = (await readdir(new URL('site/lab/', root), { withFileTypes: true }))
+  .filter((entry) => entry.isFile())
+  .map((entry) => entry.name);
 const hasStagedWasm = await stat(new URL('site/app/wasm/', root)).then((s) => s.isDirectory()).catch(() => false);
 const spotFiles = (await readdir(new URL('site/spot/', root))).filter((file) => file !== 'sw.js');
 const onlineFormHtml = (await readFile(new URL('site/spot/index.html', root), 'utf8'))
@@ -906,10 +911,13 @@ await Promise.all([
       "  Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/app/*\n' +
       "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self' data:; connect-src 'self' https: wss:; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
+      '/lab/*\n' +
+      "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self' data:; connect-src 'self' https: wss:; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n" +
       '/spot/*\n' +
       `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${siteOrigin}; img-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\n`,
   }).map(([path, html]) => output(path, (target) => writeFile(target, html))),
   ...appFiles.map((f) => output('app/' + f, (target) => copyFile(new URL('site/app/' + f, root), target))),
+  ...labFiles.map((f) => output('lab/' + f, (target) => copyFile(new URL('site/lab/' + f, root), target))),
   ...(hasStagedWasm
     ? [cp(new URL('site/app/wasm/', root), new URL('dist/app/wasm/', root), { recursive: true })]
     : []),

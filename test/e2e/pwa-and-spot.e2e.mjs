@@ -66,7 +66,7 @@ function startStaticServer() {
         'content-type': MIME_TYPES[ext] || 'application/octet-stream',
         'cache-control': 'no-cache',
       };
-      if (reqUrl.pathname.startsWith('/app/')) {
+      if (reqUrl.pathname.startsWith('/app/') || reqUrl.pathname.startsWith('/lab/')) {
         headers['content-security-policy'] =
           "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' https: wss: http://127.0.0.1:*; img-src 'self' data: blob:; frame-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
       }
@@ -184,13 +184,13 @@ async function launchChromeCdp(chromeBin) {
   return { send, on, evaluate, waitFor, close };
 }
 
-test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW offline reload, and /spot/ intake', async (t) => {
+test('Real browser E2E: /lab/ onboarding, PQC audit & migration, roster mode, SW offline reload, and /spot/ intake', async (t) => {
   const chromeBin = findChromeBinary();
   if (!chromeBin) {
     t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
     return;
   }
-  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+  assert.ok(existsSync(join(DIST_DIR, 'lab', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
 
   const { server, origin } = await startStaticServer();
   const cdp = await launchChromeCdp(chromeBin);
@@ -212,18 +212,18 @@ test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW
       }
     });
 
-    // 1. Open /app/ and create a fresh identity
-    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    // 1. Open /lab/ and create a fresh identity
+    await cdp.send('Page.navigate', { url: `${origin}/lab/` });
     await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('onboarding').classList.contains('hidden')`);
 
-    // Wait for Service Worker precache to finish on /app/
+    // Wait for Service Worker precache to finish on /lab/
     const swState = await cdp.evaluate(`
       (async () => {
         const reg = await navigator.serviceWorker.ready;
         return Boolean(reg && reg.active);
       })()
     `);
-    assert.equal(swState, true, '/app/ Service Worker must activate cleanly');
+    assert.equal(swState, true, '/lab/ Service Worker must activate cleanly');
 
     // Fill vault passphrase (>=12 chars) and click Get started to generate identity
     await cdp.evaluate(`
@@ -304,3 +304,97 @@ test('Real browser E2E: /app/ onboarding, PQC audit & migration, roster mode, SW
     server.close();
   }
 });
+
+test('Real browser E2E: simplified /app/ onboarding, shelter evacuee ledger, proxy QR pass, responses, and offline reload', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const { server, origin } = await startStaticServer();
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+  const failedLocalAssets = [];
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setBlockedURLs', { urls: ['https://send.sorane.dev/*'] });
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      if (params.response.url.startsWith(origin) && params.response.status >= 400) {
+        failedLocalAssets.push(`${params.response.status} ${params.response.url}`);
+      }
+    });
+
+    // 1. Open /app/ and wait for SW activation
+    await cdp.send('Page.navigate', { url: `${origin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('view-onboarding').classList.contains('hidden')`);
+    const swState = await cdp.evaluate(`
+      (async () => {
+        const reg = await navigator.serviceWorker.ready;
+        return Boolean(reg && reg.active);
+      })()
+    `);
+    assert.equal(swState, true, '/app/ Service Worker must activate cleanly');
+
+    // 2. Create account with passphrase
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = '第一小 避難所担当';
+      document.getElementById('onboard-passphrase').value = 'e2e-simplified-passphrase-1234';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && !document.getElementById('home-empty').classList.contains('hidden')`);
+
+    // 3. Click Shelter scenario card -> Create evacuee ledger -> auto-falls back to offline QR cleanly
+    await cdp.evaluate(`document.querySelector('[data-start-preset="shelter"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = 'E2E 第一小学校 避難所';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('ws-title').textContent.includes('E2E 第一小学校 避難所')`);
+
+    // 4. Register an evacuee via Staff Proxy -> verify EVAC1 paper pass modal opens
+    await cdp.evaluate(`
+      document.getElementById('proxy-name').value = '空音 花子';
+      document.getElementById('proxy-hh-id').value = 'HH-01';
+      document.getElementById('proxy-needs-assist').checked = true;
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open && document.getElementById('evac-pass-code').textContent.includes('受付番号')`);
+
+    // Close pass modal, switch to Responses tab, confirm evacuee & HQ summary rendered
+    await cdp.evaluate(`
+      document.getElementById('modal-evac-pass').close();
+      document.getElementById('tab-responses').click();
+    `);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('空音 花子')`);
+    const hqText = await cdp.evaluate(`document.getElementById('ws-hq-summary').textContent`);
+    assert.match(hqText, /1 名/);
+
+    // 5. True offline reload on /app/
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: true,
+      latency: 0,
+      downloadThroughput: 0,
+      uploadThroughput: 0,
+    });
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await cdp.waitFor(`document.readyState === 'complete' && Boolean(navigator.serviceWorker.controller) && !document.getElementById('view-onboarding').classList.contains('hidden')`);
+
+    assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+

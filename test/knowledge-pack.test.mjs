@@ -25,7 +25,7 @@ import {
   listKnowledgePackSummaries,
   readKnowledgePack,
   saveKnowledgePack,
-} from '../site/app/knowledge-pack-store.js';
+} from '../site/lab/knowledge-pack-store.js';
 
 function sha256(str) {
   return createHash('sha256').update(str, 'utf8').digest('hex');
@@ -331,7 +331,7 @@ test('buildGuardedMessages and LocalHelpSearchProvider isolate <untrusted_knowle
 });
 
 test('service worker precaches knowledge pack runtime and protocol modules', async () => {
-  const sw = await readFile(new URL('../site/app/sw.js', import.meta.url), 'utf8');
+  const sw = await readFile(new URL('../site/lab/sw.js', import.meta.url), 'utf8');
   assert.match(sw, /'\.\/knowledge-pack-store\.js'/);
-  assert.match(sw, /'\.\/protocol\/knowledge-pack\.js'/);
+  assert.match(sw, /'\.\.\/app\/protocol\/knowledge-pack\.js'/);
 });

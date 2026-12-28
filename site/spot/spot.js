@@ -343,7 +343,7 @@ function render() {
           relays: [targetRelay],
           displayName: form.title || '主催者',
         });
-        connectLink.href = `/app/#${new URLSearchParams({ contact: uri }).toString()}`;
+        connectLink.href = `/lab/#${new URLSearchParams({ contact: uri }).toString()}`;
       }).catch(() => {
         connectBox.hidden = true;
       });

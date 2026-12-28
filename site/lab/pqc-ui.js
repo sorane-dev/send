@@ -4,7 +4,7 @@
 import {
   assessManifestPqcReadiness,
   migrateIdentityToPqc,
-} from './protocol/pqc-migration.js';
+} from '../app/protocol/pqc-migration.js';
 
 export function initPqcUi({
   $,

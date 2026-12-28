@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Organizer Roster UI controller for soraneSend Web PWA (Field-Ready Shelter Edition).
 
-import { base64UrlDecode, base64UrlEncode, sha256Hex } from './protocol/cose-envelope.js';
-import { ackInboxEnvelopes, deliverEnvelopeToRelays } from './protocol/delivery-client.js';
-import { DEFAULT_PUBLIC_RELAY_URL } from './protocol/findability.js';
-import { getOnlineFormLinkStatus, ONLINE_FORM_PAGE, publishOnlineForm } from './protocol/online-form.js';
-import { isCorrectionRequestId } from './protocol/online-form-link.js';
+import { base64UrlDecode, base64UrlEncode, sha256Hex } from '../app/protocol/cose-envelope.js';
+import { ackInboxEnvelopes, deliverEnvelopeToRelays } from '../app/protocol/delivery-client.js';
+import { DEFAULT_PUBLIC_RELAY_URL } from '../app/protocol/findability.js';
+import { getOnlineFormLinkStatus, ONLINE_FORM_PAGE, publishOnlineForm } from '../app/protocol/online-form.js';
+import { isCorrectionRequestId } from '../app/protocol/online-form-link.js';
 import {
   createSignedManifest,
   generateEncryptionKeyPair,
@@ -13,19 +13,19 @@ import {
   publicJwkFromDidJwk,
   sealDeliveryEnvelope,
   verifySignedManifest,
-} from './protocol/delivery-envelope.js';
-import { createOid4vciPreAuthorizedOffer } from './protocol/mdoc-issuer.js';
-import { compileProcedureTemplate, parseProcedureTemplateMarkdown, prepareProcedureSdJwtEntry } from './protocol/procedure-template.js';
-import { validateProcedureGuidance } from './protocol/procedure-guidance.js';
+} from '../app/protocol/delivery-envelope.js';
+import { createOid4vciPreAuthorizedOffer } from '../app/protocol/mdoc-issuer.js';
+import { compileProcedureTemplate, parseProcedureTemplateMarkdown, prepareProcedureSdJwtEntry } from '../app/protocol/procedure-template.js';
+import { validateProcedureGuidance } from '../app/protocol/procedure-guidance.js';
 import { checkedFieldAnswer, readFieldControl, renderApplicantPreview, renderFieldControl } from '../spot/form-view.js';
-import { assessAttachmentSafety } from './protocol/file-safety.js';
-import { parseExternalRoleKeysJson, validateRoleKeyIsolation } from './protocol/eapp-suite.js';
+import { assessAttachmentSafety } from '../app/protocol/file-safety.js';
+import { parseExternalRoleKeysJson, validateRoleKeyIsolation } from '../app/protocol/eapp-suite.js';
 import {
   buildSpotIdentityVerificationSpec,
   createSpotOid4vpConfig,
   parseIacaCertificateInput,
   verifySpotResponseIdentity,
-} from './protocol/spot-oid4vp.js';
+} from '../app/protocol/spot-oid4vp.js';
 import {
   buildShelterRecipientManifest,
   checkSupplyRoundDuplicate,
@@ -62,11 +62,11 @@ import {
   summarizeRoster,
   validateRosterFieldDefinition,
   verifyEvacueePassToken,
-} from './protocol/roster.js';
+} from '../app/protocol/roster.js';
 import {
   createLocalWebCryptoSdJwtSigner,
   issueSdJwtFromRosterEntry,
-} from './protocol/sdjwt-issuer.js';
+} from '../app/protocol/sdjwt-issuer.js';
 import {
   collectSpotRosterV2,
   downloadSpotAttachmentBlob,
@@ -77,7 +77,7 @@ import {
   spotFormV2FromRoster,
   spotOrganizerCode,
   spotRowV2ToRosterCreatedEvent,
-} from './protocol/spot-intake.js';
+} from '../app/protocol/spot-intake.js';
 
 const STATUS_OPTIONS = [
   ['pending', '受付待ち'],
@@ -534,7 +534,7 @@ export function initRosterUi({ state, saveState, toast, $, attachProcedureGuide,
     showEventError('review');
     const items = [
       ...EVENT_TEMPLATES.map(({ id, title }) => listButton(title, '', () => loadEventTemplate(async () => {
-        const response = await fetch(`./${id}.procedure.md`);
+        const response = await fetch(`../app/${id}.procedure.md`);
         if (!response.ok) throw new Error('テンプレートを読み込めませんでした。もう一度選んでください。');
         return response.text();
       }))),
