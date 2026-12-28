@@ -1298,6 +1298,10 @@ test('offline: an existing account unlocks and the answer page keeps its base st
     await page.evaluate(async () => { await navigator.serviceWorker.ready; });
     await page.reload();
     assert.ok(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)));
+    const appPage = await page.context().newPage();
+    await appPage.goto(origin + '/app/');
+    await appPage.evaluate(async () => { await navigator.serviceWorker.ready; });
+    await appPage.close();
     await page.context().setOffline(true);
     await page.reload();
     await page.locator('#onboard-unlock-passphrase').fill('local synthetic test vault');
@@ -1394,7 +1398,7 @@ test('B2B vendor screening enforces multi-role external key isolation and render
 
     // Generate two distinct X-Wing public JWKs inside browser context and configure them in 詳細設定
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const comp = await generateEncryptionKeyPair('#comp_e2e', 'X-Wing');
       const fin = await generateEncryptionKeyPair('#fin_e2e', 'X-Wing');
       return JSON.stringify({
@@ -1448,9 +1452,9 @@ test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local
   try {
     const page = await enroll('審査 担当');
     const previewState = await page.evaluate(async () => {
-      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
+      const { buildSandboxedPreviewDocument } = await import('../app/protocol/attachment-preview.js');
       const { extractDocumentFontCoverage, createBunsenFontProvider, injectFontCssIntoSandboxedHtml } =
-        await import('./protocol/bunsen-font.js');
+        await import('../app/protocol/bunsen-font.js');
       const sampleHtml = buildSandboxedPreviewDocument(
         '<p>申請者: 葛\u{E0102}飾 太郎 / 辻\u{E0103} 花子 / 𠮷田 髙橋 﨑山</p>',
         { title: 'IVS確認サンプル' },
@@ -1487,8 +1491,8 @@ test('Bunsen Mincho preview sandbox detects IVS/MJ+ characters and injects local
     });
 
     const injectedCheck = await page.evaluate(async () => {
-      const { buildSandboxedPreviewDocument } = await import('./protocol/attachment-preview.js');
-      const { createBunsenFontProvider, injectFontCssIntoSandboxedHtml } = await import('./protocol/bunsen-font.js');
+      const { buildSandboxedPreviewDocument } = await import('../app/protocol/attachment-preview.js');
+      const { createBunsenFontProvider, injectFontCssIntoSandboxedHtml } = await import('../app/protocol/bunsen-font.js');
       const html = buildSandboxedPreviewDocument('<p>葛\u{E0102}飾区</p>', { title: 'LocalFont' });
       const p = createBunsenFontProvider();
       p.setLocalFontBytes(new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01]), 'bunsen-subset.woff2');
@@ -1528,7 +1532,7 @@ test('Risai Shomei requires IACA root and damage_inspector key, verifies synthet
     await owner.locator('#btn-roster-back-responses').click();
     await owner.locator('#btn-roster-settings-panel').click();
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const insp = await generateEncryptionKeyPair('#inspector_e2e', 'X-Wing');
       return JSON.stringify({ damage_inspector: insp.publicJwk });
     });
@@ -1633,7 +1637,7 @@ test('HR My Number onboarding verifies OS wallet mdoc with exact match and enfor
     await owner.locator('#btn-roster-back-responses').click();
     await owner.locator('#btn-roster-settings-panel').click();
     const roleKeysJson = await owner.evaluate(async () => {
-      const { generateEncryptionKeyPair } = await import('./protocol/delivery-envelope.js');
+      const { generateEncryptionKeyPair } = await import('../app/protocol/delivery-envelope.js');
       const myNum = await generateEncryptionKeyPair('#mynum_e2e', 'X-Wing');
       const payroll = await generateEncryptionKeyPair('#payroll_e2e', 'X-Wing');
       return JSON.stringify({
