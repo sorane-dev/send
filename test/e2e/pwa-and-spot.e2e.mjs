@@ -898,4 +898,159 @@ test('Real browser E2E: application form E2EE image/PDF inline preview and corre
   }
 });
 
+test('Real browser E2E: /app/ passkey PRF unlock, encrypted backup restore on fresh terminal, and /lab/ vault interoperability', async (t) => {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chromium/Chrome binary found (set CHROME_BIN to run browser E2E)');
+    return;
+  }
+  assert.ok(existsSync(join(DIST_DIR, 'app', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+  assert.ok(existsSync(join(DIST_DIR, 'lab', 'index.html')), 'Run `npm run build:site` before `npm run test:e2e`');
+
+  const { server, origin } = await startStaticServer();
+  const port = new URL(origin).port;
+  const localhostOrigin = `http://localhost:${port}`;
+  const cdp = await launchChromeCdp(chromeBin);
+  const exceptions = [];
+  const failedLocalAssets = [];
+
+  try {
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('WebAuthn.enable');
+    await cdp.send('WebAuthn.addVirtualAuthenticator', {
+      options: {
+        protocol: 'ctap2',
+        ctap2Version: 'ctap2_1',
+        transport: 'internal',
+        hasResidentKey: true,
+        hasUserVerification: true,
+        hasPrf: true,
+        automaticPresenceSimulation: true,
+        isUserVerified: true,
+      },
+    });
+
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      exceptions.push(params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'unknown');
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      if (params.response.url.startsWith(localhostOrigin) && params.response.status >= 400) {
+        failedLocalAssets.push(`${params.response.status} ${params.response.url}`);
+      }
+    });
+
+    // 1. Onboard in /app/ with Passkey PRF (no passphrase)
+    await cdp.send('Page.navigate', { url: `${localhostOrigin}/app/` });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('onboard-name').value = '引継ぎ検証 窓口';
+      document.getElementById('form-onboard-create').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    const originalProt = await cdp.evaluate(`document.getElementById('settings-protection').textContent.trim()`);
+    const originalKeyHash = await cdp.evaluate(`document.getElementById('settings-keyhash').textContent.trim()`);
+    assert.match(originalProt, /パスキーで保護中/);
+    assert.ok(originalKeyHash.length >= 16, 'Expected valid keyHash from passkey-created account');
+    await cdp.evaluate(`document.getElementById('modal-settings').close()`);
+
+    // 2. Create a shelter ledger and proxy-register an evacuee
+    await cdp.evaluate(`document.querySelector('[data-start-preset="shelter"]').click()`);
+    await cdp.waitFor(`!document.getElementById('view-create').classList.contains('hidden')`);
+    await cdp.evaluate(`
+      document.getElementById('create-title').value = '引継ぎ検証 避難所';
+      document.getElementById('form-create-intake').requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('view-workspace').classList.contains('hidden') && document.getElementById('ws-title').textContent.includes('引継ぎ検証 避難所')`);
+    await cdp.evaluate(`
+      document.getElementById('proxy-name').value = '引継ぎ 太郎';
+      document.getElementById('form-shelter-proxy').requestSubmit();
+    `);
+    await cdp.waitFor(`document.getElementById('modal-evac-pass').open`);
+    await cdp.evaluate(`document.getElementById('modal-evac-pass').close()`);
+
+    // 3. Reload /app/ and unlock with Passkey PRF
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-unlock').classList.contains('hidden')`);
+    await cdp.evaluate(`document.getElementById('btn-onboard-unlock').click()`);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && document.getElementById('home-intake-list').textContent.includes('引継ぎ検証 避難所')`);
+
+    // 4. Export encrypted backup JSON
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    await cdp.evaluate(`
+      window.__exportedBlobs = [];
+      const origCreate = URL.createObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        window.__exportedBlobs.push(blob);
+        return origCreate(blob);
+      };
+      document.getElementById('settings-backup-pass').value = 'handoff-backup-pass-1234';
+      document.getElementById('btn-settings-export').click();
+    `);
+    await cdp.waitFor(`window.__exportedBlobs.length === 1 && document.getElementById('settings-backup-status').textContent.includes('最新の状態')`);
+    const backupJson = await cdp.evaluate(`window.__exportedBlobs[0].text()`);
+    assert.equal(JSON.parse(backupJson).schema, 'sorane.send.wrapped-vault.v1');
+
+    // 5. Simulate a fresh shift-handoff terminal by wiping IndexedDB and localStorage
+    await cdp.evaluate(`
+      new Promise((resolve, reject) => {
+        localStorage.clear();
+        const req = indexedDB.deleteDatabase('sorane-send-vault');
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => resolve(true);
+      })
+    `);
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await cdp.waitFor(`document.readyState === 'complete' && !document.getElementById('form-onboard-create').classList.contains('hidden')`);
+
+    // 6. Restore encrypted backup into /app/ and verify ledger, evacuee, banner cleared, and keyHash match
+    await cdp.evaluate(`
+      window.prompt = () => 'handoff-backup-pass-1234';
+      const file = new File([${JSON.stringify(backupJson)}], 'backup.json', { type: 'application/json' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const input = document.getElementById('input-onboard-import');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden') && document.getElementById('home-intake-list').textContent.includes('引継ぎ検証 避難所')`);
+    const bannerHidden = await cdp.evaluate(`document.getElementById('backup-reminder-banner').classList.contains('hidden')`);
+    assert.equal(bannerHidden, true, 'Restored fresh backup should not immediately trigger backup reminder banner');
+
+    await cdp.evaluate(`document.querySelector('#home-intake-list button.primary').click()`);
+    await cdp.waitFor(`!document.getElementById('panel-responses').classList.contains('hidden') && document.getElementById('ws-entries-tbody').textContent.includes('引継ぎ 太郎')`);
+
+    await cdp.evaluate(`document.getElementById('btn-top-settings').click()`);
+    await cdp.waitFor(`document.getElementById('modal-settings').open`);
+    const restoredKeyHash = await cdp.evaluate(`document.getElementById('settings-keyhash').textContent.trim()`);
+    assert.equal(restoredKeyHash, originalKeyHash, 'Restored account keyHash must match original passkey account');
+
+    // 7. Open /lab/ and verify shared IndexedDB vault interoperability
+    await cdp.send('Page.navigate', { url: `${localhostOrigin}/lab/` });
+    await cdp.waitFor(`document.readyState === 'complete' && Boolean(document.getElementById('onboard-unlock-passphrase')) && !document.getElementById('onboard-unlock-passphrase').disabled`);
+    await cdp.evaluate(`
+      const input = document.getElementById('onboard-unlock-passphrase');
+      input.value = 'handoff-backup-pass-1234';
+      input.form.requestSubmit();
+    `);
+    await cdp.waitFor(`!document.getElementById('app-shell').classList.contains('hidden')`);
+    const labKeyHash = await cdp.evaluate(`document.getElementById('settings-keyhash').value.trim()`);
+    assert.equal(labKeyHash, originalKeyHash, '/lab/ must unlock the exact same shared IndexedDB vault identity');
+
+    assert.deepEqual(failedLocalAssets, [], `Unexpected HTTP >= 400 local asset responses: ${failedLocalAssets.join(', ')}`);
+    assert.deepEqual(exceptions, [], `Unexpected browser JS exceptions: ${exceptions.join('; ')}`);
+  } finally {
+    await cdp.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+
 

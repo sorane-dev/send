@@ -4,13 +4,13 @@
 
 **soraneSend は、暗号アジリティー（crypto agility）とケイパビリティーベースの分散文書配信を検証する working prototype です。** 本番品質には達していません。公開デモ・クライアント・リレーの評価には合成データとテスト鍵を使ってください。
 
-[Web アプリを開く](https://send.sorane.dev/app/) · [プロジェクトサイト・開発者ガイド（日本語）](https://send.sorane.dev/ja/) · [English site](https://send.sorane.dev) · [文書配信プロトコル設計](design/distributed-document-delivery-ja.md) · [DID 管理・Social Graph 設計](design/did-management-and-social-graph-ja.md)
+[Web アプリを開く](https://send.sorane.dev/app/) · [フル機能実験版（Lab）](https://send.sorane.dev/lab/) · [プロジェクトサイト・開発者ガイド（日本語）](https://send.sorane.dev/ja/) · [English site](https://send.sorane.dev) · [文書配信プロトコル設計](design/distributed-document-delivery-ja.md) · [DID 管理・Social Graph 設計](design/did-management-and-social-graph-ja.md)
 
 ---
 
 ## 既存の申請様式から受付を作る
 
-soraneDocs で紙 Excel の入力項目を `.procedure.md` に起こし、原本と照合して申請案内と必須条件を編集します。soraneSend の名簿画面でファイルを読み込み、申請者の入力項目と審査項目を確認してから申請台帳に登録します。[申請テンプレートの読み込み画面](https://send.sorane.dev/app/#procedure-template)
+soraneDocs で紙 Excel の入力項目を `.procedure.md` に起こし、原本と照合して申請案内と必須条件を編集します。シンプルな受付・被災者台帳の運用は [`/app/`](https://send.sorane.dev/app/) の作成画面から、多ロール鍵・本人確認などの詳細設定は実験版 [`/lab/`](https://send.sorane.dev/lab/#procedure-template) から読み込んで申請台帳に登録できます。
 
 [申請テンプレートの作り方と書式](procedure-template-ja.md) · [入構申請の試用サンプル](templates/site-entry.procedure.md)
 
@@ -67,7 +67,7 @@ soraneSend は、自己検証可能な `did:jwk` と署名付き `EndpointManife
 | **Go 相互運用 SDK・CLI** | [`interop/go/`](../interop/go) | Go 標準ライブラリ暗号のみ（`crypto/mlkem` 等）、Core、Multipart/S3、OID4VP、Social Graph、Profile E 代理委任 |
 | **Android / Kotlin SDK・アプリ** | [`sdk/android/`](../sdk/android) | Kotlin/Coroutines SDK、Compose アプリ、NFC IC 書類/旅券読取、Passkey PRF Vault、OID4VP/DC API、Social Graph、Profile E HITL |
 | **iOS / macOS Swift SDK・アプリ** | [`sdk/ios/SendKit/`](../sdk/ios/SendKit) | UniFFI XCFramework 経由の `SendKit` + SwiftUI `SendApp`、NFC 読取、OID4VP、Social Graph、Profile E HITL |
-| **Web PWA** | [`site/app/`](../site/app/index.html), [`site/spot/`](../site/spot/index.html) | `dist/app/`・`dist/spot/` にビルドされる静的ブラウザーアプリ（Passkey PRF Vault、S3 バケット管理、HITL 承認モーダル、名簿/避難所運用 UI：カメラ QR スキャン・代理受付・DV 保護同意・物資配給・本部報告・VC 発行/自動失効・S3 同期、APPI/GDPR・E2EE 通報 UI） |
+| **Web PWA** | [`site/app/`](../site/app/index.html), [`site/spot/`](../site/spot/index.html), [`site/lab/`](../site/lab/index.html) | 暗号化受付フォーム・被災者台帳に特化した `/app/`（3 画面・3 タブ、A4／サーマル印刷、安全な画像・PDF インラインプレビュー、差戻し・再提出紐づけ、バックアップ案内・3 ステップ引継ぎ）、回答者向け `/app/form/`・`/spot/`（3 ステップ案内・受付番号控え・オフライン `SPOT1:` QR）、全実験機能を保持した `/lab/`（同一 IndexedDB Vault `sorane-send-vault` を共有） |
 | **AI エージェント CLI・MCP・Skills** | [`mcp/`](../mcp), [`skills/`](../skills) | ゼロ依存 MCP サーバー（`send_*` 13 種＋`roster_*` 6 種、OAuth 保護 HTTP 転送対応）、委任管理 CLI、7 種の運用 Skill |
 | **Lean 4 形式検証スイート** | [`docs/formal/delivery/`](formal/delivery/README-ja.md) | 17 モジュール（`SocialGraph.lean` の 25 定理、`KvsStateless.lean`、`CryptoAgility.lean`、`Roster.lean`、`Compliance.lean`、`ProcedureTemplate.lean` を含む zero-`sorry` / zero-`axiom` 証明） |
 
