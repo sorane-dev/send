@@ -1188,8 +1188,8 @@ private fun Oid4vpRequestComposerDialog(
                 ) {
                     AssistChip(
                         onClick = {
-                            docType = "jp.go.digital.mynumber.1"
-                            namespace = "jp.go.digital.mynumber.1"
+                            docType = MY_NUMBER_MDOC_TYPE
+                            namespace = MY_NUMBER_MDOC_TYPE
                             claimsCsv = "name, date_of_birth, address, individual_number"
                             lawName = "行政手続における特定の個人を識別するための番号の利用等に関する法律"
                             provision = "第14条第1項"

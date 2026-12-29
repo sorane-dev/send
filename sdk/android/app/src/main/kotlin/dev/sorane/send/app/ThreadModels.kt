@@ -2,8 +2,15 @@
 package dev.sorane.send.app
 
 import dev.sorane.send.android.AndroidSendStorage
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.json.JSONArray
 import org.json.JSONObject
+
+internal const val MY_NUMBER_MDOC_TYPE = "jp.go.digital.mynumber.1"
 
 data class ThreadPeer(
     val peerId: String,
@@ -62,63 +69,61 @@ data class ParsedCredentialRequest(
 object CredentialPayloadCodec {
     const val KIND_SELECTIVE_DISCLOSURE = "credential.disclosure"
 
-    fun parseOid4vpRequest(rawJson: String?): ParsedCredentialRequest {
+    fun parseOid4vpRequest(rawJson: String?, documentType: String? = null): ParsedCredentialRequest {
         if (rawJson.isNullOrBlank()) {
             return ParsedCredentialRequest(null, emptyList(), false)
         }
         return runCatching {
-            val root = JSONObject(rawJson)
-            val basisObj = root.optJSONObject("statutory_basis")
-            val lawName = basisObj?.optString("law_name")?.takeIf { it.isNotBlank() }
-            val purpose = basisObj?.optString("purpose")?.takeIf { it.isNotBlank() }
-            val dcqlRaw = root.optString("dcql_query_json").ifBlank { root.optString("dcql_query") }
-            val dcql = if (dcqlRaw.isNotBlank()) JSONObject(dcqlRaw) else root
-            val creds = dcql.optJSONArray("credentials")
-            var docType: String? = null
-            val specs = mutableListOf<RequestedClaimSpec>()
-            if (creds != null && creds.length() > 0) {
-                val first = creds.getJSONObject(0)
-                docType = first.optJSONObject("meta")?.optString("doctype_value")?.takeIf { it.isNotBlank() }
-                val claimsArr = first.optJSONArray("claims")
-                if (claimsArr != null) {
-                    for (i in 0 until claimsArr.length()) {
-                        val c = claimsArr.getJSONObject(i)
-                        val path = c.optJSONArray("path")
-                        val key = if (path != null && path.length() > 0) {
-                            path.getString(path.length() - 1)
-                        } else {
-                            c.optString("claim_name")
-                        }
-                        if (key.isNotBlank()) {
-                            specs.add(
-                                RequestedClaimSpec(
-                                    key = key,
-                                    label = friendlyClaimLabel(key),
-                                    sensitive = isSensitiveClaimKey(key),
-                                    namespace = path?.takeIf { it.length() == 2 }?.optString(0),
-                                ),
-                            )
-                        }
+            val root = Json.parseToJsonElement(rawJson) as JsonObject
+            val basis = root["statutory_basis"] as? JsonObject
+            val dcql = root["dcql_query_json"].queryObject() ?: root["dcql_query"].queryObject() ?: root
+            val credentials = (dcql["credentials"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            fun docType(credential: JsonObject): String? = (credential["meta"] as? JsonObject)?.string("doctype_value")
+            val selected = if (documentType == null) {
+                credentials.take(1)
+            } else {
+                credentials.filter { docType(it) == documentType }
+            }
+            val specs = selected.flatMap { credential ->
+                (credential["claims"] as? JsonArray).orEmpty().mapNotNull { element ->
+                    val claim = element as JsonObject
+                    val path = claim["path"] as? JsonArray
+                    val key = path?.lastOrNull()?.stringValue() ?: claim.string("claim_name")
+                    key?.let {
+                        RequestedClaimSpec(
+                            key = it,
+                            label = friendlyClaimLabel(it),
+                            sensitive = isSensitiveClaimKey(it),
+                            namespace = path?.takeIf { p -> p.size == 2 }?.get(0)?.stringValue(),
+                        )
                     }
                 }
             }
+            val requestsIndividualNumber = credentials.any { credential ->
+                (credential["claims"] as? JsonArray).orEmpty().any { element ->
+                    val claim = element as? JsonObject ?: return@any false
+                    val path = claim["path"] as? JsonArray
+                    isSensitiveClaimKey(claim.string("claim_name").orEmpty()) ||
+                        (path?.drop(1).orEmpty().any { isSensitiveClaimKey(it.stringValue().orEmpty()) })
+                }
+            }
             ParsedCredentialRequest(
-                docType = docType,
+                docType = selected.firstOrNull()?.let(::docType),
                 claims = specs,
-                requestsIndividualNumber = (0 until (creds?.length() ?: 0)).any { index ->
-                    val claims = creds?.optJSONObject(index)?.optJSONArray("claims") ?: return@any false
-                    (0 until claims.length()).any claimContainsNumber@{ claimIndex ->
-                        val claim = claims.optJSONObject(claimIndex) ?: return@claimContainsNumber false
-                        val path = claim.optJSONArray("path")
-                        isSensitiveClaimKey(claim.optString("claim_name")) ||
-                            (1 until (path?.length() ?: 0)).any { isSensitiveClaimKey(path?.optString(it).orEmpty()) }
-                    }
-                },
-                statutoryLawName = lawName,
-                statutoryPurpose = purpose,
+                requestsIndividualNumber = requestsIndividualNumber,
+                statutoryLawName = basis?.string("law_name"),
+                statutoryPurpose = basis?.string("purpose"),
             )
         }.getOrDefault(ParsedCredentialRequest(null, emptyList(), false))
     }
+
+    private fun JsonObject.string(key: String): String? = get(key).stringValue()
+
+    private fun JsonElement?.stringValue(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+
+    private fun JsonElement?.queryObject(): JsonObject? =
+        (this as? JsonObject) ?: stringValue()?.let { Json.parseToJsonElement(it) as JsonObject }
 
     fun encodeSelectiveDisclosure(
         source: String,
@@ -170,11 +175,10 @@ object CredentialPayloadCodec {
     }
 
     internal val ordinaryClaimKeys = setOf("name", "date_of_birth", "address", "sex", "nationality", "expiry_date")
-    private const val MY_NUMBER_DOCTYPE = "jp.go.digital.mynumber.1"
 
     internal fun myNumberDisclosureKeys(request: ParsedCredentialRequest): Set<String> {
-        if (request.docType != MY_NUMBER_DOCTYPE || request.requestsIndividualNumber) return emptySet()
-        return request.claims.filter { it.namespace == MY_NUMBER_DOCTYPE }.mapNotNull { claim ->
+        if (request.docType != MY_NUMBER_MDOC_TYPE || request.requestsIndividualNumber) return emptySet()
+        return request.claims.filter { it.namespace == MY_NUMBER_MDOC_TYPE }.mapNotNull { claim ->
             when (claim.key.lowercase()) {
                 "name", "full_name" -> "name"
                 "date_of_birth", "birth_date" -> "date_of_birth"
@@ -190,6 +194,28 @@ object CredentialPayloadCodec {
         return listOf("individualnumber", "mynumber", "personalnumber", "kojinbango").any { compact.endsWith(it) }
     }
 }
+
+internal data class MyNumberPresentationRequest(
+    val peer: ThreadPeer,
+    val timestampMs: Long,
+    val claims: List<RequestedClaimSpec>,
+    val purpose: String?,
+)
+
+internal fun pendingMyNumberPresentationRequests(threads: List<ConversationThread>): List<MyNumberPresentationRequest> =
+    threads.flatMap { thread ->
+        thread.messages.mapNotNull { message ->
+            if (message.direction != "in" || message.kind != "oid4vp.request" || message.fulfilled) return@mapNotNull null
+            val request = CredentialPayloadCodec.parseOid4vpRequest(message.rawPayloadJson, MY_NUMBER_MDOC_TYPE)
+            if (request.docType == null) return@mapNotNull null
+            MyNumberPresentationRequest(
+                peer = thread.peer,
+                timestampMs = message.timestampMs,
+                claims = request.claims.distinctBy { it.key },
+                purpose = request.statutoryPurpose,
+            )
+        }
+    }.sortedByDescending { it.timestampMs }
 
 /**
  * Keystore-backed encrypted local persistence for conversation peers and message threads.
