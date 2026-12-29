@@ -140,6 +140,16 @@ export function checkReleaseReadiness(repoRoot = rootDir, options = {}) {
     }
   }
 
+  // 7. Warn if preparing a non-preview release tag without a pinned PQC public key
+  if (releaseTag && !/^v\d+\.\d+\.\d+-preview\.\d+$/.test(releaseTag)) {
+    const pqcPubPath = join(repoRoot, 'docs/security/release-pqc-public.jwk.json');
+    if (!existsSync(pqcPubPath)) {
+      warnings.push(
+        `Non-preview tag ${releaseTag} requires docs/security/release-pqc-public.jwk.json and GitHub Secret RELEASE_PQC_SIGNING_KEY_JWK for sign-release-checksums.sh`,
+      );
+    }
+  }
+
   return {
     ok: errors.length === 0,
     expectedVersion,

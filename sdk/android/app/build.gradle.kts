@@ -14,7 +14,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = providers.gradleProperty("sendVersionCode").orNull?.toInt() ?: 1
-        versionName = providers.gradleProperty("sendVersionName").orNull ?: "0.1.0-beta.1"
+        versionName = providers.gradleProperty("sendVersionName").orNull ?: "0.1.0"
         ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
