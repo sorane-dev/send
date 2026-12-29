@@ -222,7 +222,10 @@ test('credential inbox accepts native text and legacy PWA bodies', () => {
 test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and SW precache', async () => {
   const html = await readFile(new URL('../site/lab/index.html', import.meta.url), 'utf8');
   const css = await readFile(new URL('../site/lab/app.css', import.meta.url), 'utf8');
-  const js = await readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8');
+  const js = (await Promise.all([
+    readFile(new URL('../site/lab/app.js', import.meta.url), 'utf8'),
+    readFile(new URL('../site/lab/wallet-ui.js', import.meta.url), 'utf8'),
+  ])).join('\n');
   const sw = await readFile(new URL('../site/lab/sw.js', import.meta.url), 'utf8');
 
   assert.match(html, /id="btn-mode-chat"/);
@@ -253,4 +256,5 @@ test('PWA assets expose Messenger × Wallet UI, card-face styles, auto-lock, and
   assert.match(js, /syncOid4vpClaimChecksFromInput/);
 
   assert.match(sw, /\.\/wallet-codec\.js/);
+  assert.match(sw, /\.\/wallet-ui\.js/);
 });
